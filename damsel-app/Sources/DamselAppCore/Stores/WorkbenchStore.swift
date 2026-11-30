@@ -95,6 +95,9 @@ public final class WorkbenchStore: ObservableObject {
     private var latestSurfaceRequests: [SurfaceMode: Int] = [:]
     private var lastDisassemblyRequest: DisasmAPIRequest?
     private var activeAddressRoute: UInt64?
+    /// The controls a running jump replaced, keyed by the jump's
+    /// disassembly request id. Cancel puts them back (MAC-D26).
+    private var pendingJump: (requestID: Int, controls: JumpControls)?
     private let validatesLocalFiles: Bool
     private let recordRecentDocument: (URL) -> Void
 
@@ -359,6 +362,12 @@ public final class WorkbenchStore: ObservableObject {
         guard isBusy else {
             return
         }
+        // A cancelled jump leaves the old listing on screen, so the
+        // controls go back to the ones that produced it.
+        if let pendingJump, pendingJump.requestID == disassemblyRequestID {
+            restoreJumpControls(pendingJump.controls)
+        }
+        pendingJump = nil
         loadRequestID += 1
         disassemblyRequestID += 1
         latestSurfaceRequests.removeAll()
@@ -483,6 +492,11 @@ public final class WorkbenchStore: ObservableObject {
         do {
             let url = try await task.value
             client = DamselAPIClient(baseURL: url)
+            serverProcess.onUnexpectedExit = { [weak self] _ in
+                Task { @MainActor in
+                    self?.serverDidExit()
+                }
+            }
             serverState = .ready(url)
             statusText = loadedImage == nil ? "Awaiting local binary" : "Ready"
         } catch {
@@ -828,10 +842,42 @@ public final class WorkbenchStore: ObservableObject {
         }
     }
 
+    /// MAC-D05: the server died after it was ready. Drop its client so the
+    /// next action starts a new server. Image ids belonged to the old
+    /// server, so the user has to open the binary again.
+    private func serverDidExit() {
+        guard client != nil, bootstrapTask == nil else {
+            return
+        }
+        client = nil
+        let message = "The Damsel server stopped unexpectedly. Open the binary again to start a new server."
+        serverState = .failed(message)
+        bannerMessage = message
+        statusText = "Server stopped"
+    }
+
+    private typealias JumpControls = (
+        targetKind: TargetKind,
+        addressText: String,
+        fromText: String,
+        toText: String,
+        bytesText: String
+    )
+
+    private func restoreJumpControls(_ controls: JumpControls) {
+        (targetKind, addressText, fromText, toText, bytesText) = controls
+    }
+
     private func decodeAddressRoute(_ address: UInt64) async -> Bool {
-        let controls = (targetKind, addressText, fromText, toText, bytesText)
+        let controls: JumpControls = (targetKind, addressText, fromText, toText, bytesText)
         // runDisassembly claims this ID before its first suspension.
         let requestID = disassemblyRequestID + 1
+        pendingJump = (requestID, controls)
+        defer {
+            if pendingJump?.requestID == requestID {
+                pendingJump = nil
+            }
+        }
         targetKind = .address
         addressText = AddressValue(address).requestString
         fromText = ""
@@ -847,7 +893,7 @@ public final class WorkbenchStore: ObservableObject {
         // A failed jump keeps the controls that match the listing. A jump that
         // a newer request superseded leaves that request's controls alone.
         if !decoded, requestID == disassemblyRequestID {
-            (targetKind, addressText, fromText, toText, bytesText) = controls
+            restoreJumpControls(controls)
         }
         return decoded
     }
