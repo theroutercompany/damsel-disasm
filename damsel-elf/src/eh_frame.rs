@@ -13,20 +13,29 @@ pub struct FdeEntry {
     pub end: u64,
 }
 
-/// Pointer encoding assumed when an FDE's CIE cannot be read or has no
-/// `R` augmentation: `DW_EH_PE_pcrel | DW_EH_PE_sdata4`, which GCC and
-/// Clang emit on x86_64 and aarch64. This keeps the parser's historical
-/// result for such records (DWARF's own default is `DW_EH_PE_absptr`).
+/// Pointer encoding assumed when an FDE's CIE cannot be read or has no `z`
+/// augmentation: `DW_EH_PE_pcrel | DW_EH_PE_sdata4`, which GCC and Clang
+/// emit on x86_64 and aarch64 (the parser's historical result for such
+/// records). A `z` CIE without `R` uses the DWARF default,
+/// `DW_EH_PE_absptr`.
 const DEFAULT_POINTER_ENCODING: u8 = 0x1b;
+const DW_EH_PE_ABSPTR: u8 = 0x00;
 
 /// Parse `.eh_frame` section bytes into function extents.
 ///
 /// Walks CIE/FDE records. Each FDE's `pc_begin` and `pc_range` are read
 /// with the pointer encoding of its CIE's `R` augmentation. An FDE with an
 /// unsupported encoding, or whose extent leaves the u64 address space, is
-/// skipped.
+/// skipped; [`parse_eh_frame_counted`] also returns how many.
 pub fn parse_eh_frame(data: &[u8], section_vaddr: u64) -> Vec<FdeEntry> {
+    parse_eh_frame_counted(data, section_vaddr).0
+}
+
+/// [`parse_eh_frame`] plus the number of FDEs skipped as unreadable. An FDE
+/// with a zero extent or start describes no function and is not counted.
+pub(crate) fn parse_eh_frame_counted(data: &[u8], section_vaddr: u64) -> (Vec<FdeEntry>, usize) {
     let mut entries = Vec::new();
+    let mut skipped = 0usize;
     let mut offset = 0usize;
 
     while offset + 8 <= data.len() {
@@ -69,11 +78,13 @@ pub fn parse_eh_frame(data: &[u8], section_vaddr: u64) -> Vec<FdeEntry> {
                 .unwrap_or(DEFAULT_POINTER_ENCODING);
             let field = record_start + 8;
             let field_vaddr = i128::from(section_vaddr) + field as i128;
-            if let Some(entry) = data
+            match data
                 .get(field..record_end)
                 .and_then(|fields| fde_extent(fields, encoding, field_vaddr))
             {
-                entries.push(entry);
+                Some(entry) if entry.end > entry.start && entry.start > 0 => entries.push(entry),
+                Some(_) => {}
+                None => skipped += 1,
             }
         }
         // else: CIE — read on demand through the FDEs that point at it.
@@ -81,12 +92,12 @@ pub fn parse_eh_frame(data: &[u8], section_vaddr: u64) -> Vec<FdeEntry> {
         offset = record_end;
     }
 
-    entries
+    (entries, skipped)
 }
 
 /// Decode `pc_begin` and `pc_range` at the start of an FDE's fields. The
 /// sums run in i128, so no file value can overflow them; an extent outside
-/// the u64 address space is rejected.
+/// the u64 address space is rejected. An empty extent is returned as is.
 fn fde_extent(fields: &[u8], encoding: u8, field_vaddr: i128) -> Option<FdeEntry> {
     let base = match encoding & 0xf0 {
         0x00 => 0,           // absolute
@@ -98,8 +109,7 @@ fn fde_extent(fields: &[u8], encoding: u8, field_vaddr: i128) -> Option<FdeEntry
     let (pc_range, _) = read_encoded(fields.get(size..)?, format)?;
     let start = u64::try_from(base + pc_begin).ok()?;
     let end = u64::try_from(base + pc_begin + pc_range).ok()?;
-    // Accept any nonzero-extent function at a nonzero address.
-    (pc_range > 0 && start > 0).then_some(FdeEntry { start, end })
+    Some(FdeEntry { start, end })
 }
 
 /// One fixed-size `DW_EH_PE` value of `format` and its size in bytes.
@@ -119,8 +129,9 @@ fn read_encoded(bytes: &[u8], format: u8) -> Option<(i128, usize)> {
     })
 }
 
-/// The `R` augmentation pointer encoding of the CIE at `cie`, or `None`
-/// when that record is not a readable CIE with a `z...R` augmentation.
+/// The pointer encoding of the CIE at `cie`: its `R` augmentation, or
+/// `DW_EH_PE_absptr` for a `z` augmentation without `R`. `None` when that
+/// record is not a readable CIE with a `z` augmentation.
 fn cie_pointer_encoding(data: &[u8], cie: usize) -> Option<u8> {
     let length = u32::from_le_bytes(data.get(cie..cie.checked_add(4)?)?.try_into().ok()?);
     let body = data.get(cie + 4..(cie + 4).checked_add(length as usize)?)?;
@@ -152,7 +163,7 @@ fn cie_pointer_encoding(data: &[u8], cie: usize) -> Option<u8> {
             _ => return None,
         }
     }
-    None
+    Some(DW_EH_PE_ABSPTR)
 }
 
 fn skip_leb128(bytes: &[u8], cursor: &mut usize) -> Option<()> {

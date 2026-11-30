@@ -34,7 +34,7 @@ pub fn harvest_elf_strings(
     for section in &image.sections {
         let lower = section.name.to_ascii_lowercase();
         let is_rodata = lower.contains("rodata") || lower.contains("str");
-        if !is_rodata || section.size == 0 {
+        if !is_rodata || !section.allocated || section.size == 0 {
             continue;
         }
         let Some(bytes) = image.read_at_vaddr(section.address, section.size as usize) else {
