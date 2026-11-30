@@ -44,8 +44,8 @@ const state = {
   disasm: null,
   selectedInstructionIndex: 0,
   symbolLookupTimer: null,
-  // The upload or decode in flight (its AbortController), or null.
-  request: null,
+  // The `detail` of the last click on the run button that was acted on.
+  lastRunClickCount: null,
   // The File behind `imageId`, kept so that it can be loaded again.
   file: null,
 };
@@ -115,8 +115,23 @@ function runControlState(phase) {
   };
 }
 
-function currentRunAction() {
-  return runControlState(elements.body.dataset.phase).action;
+// What a click on the run button does: "run", "cancel" or "ignore".
+// `clickCount` is the click event's `detail`: 1, 2, 3 ... within one
+// multi-click, 0 for keyboard activation. `lastActedClickCount` is the count
+// of the last click that was acted on. The click that directly follows it in
+// the same multi-click is the second half of a double click and is ignored:
+// it would cancel the request that the first half started, or run it twice.
+function runClickAction(phase, clickCount, lastActedClickCount) {
+  if (lastActedClickCount >= 1 && clickCount === lastActedClickCount + 1) {
+    return "ignore";
+  }
+  return runControlState(phase).action;
+}
+
+// A held Enter key repeats `keydown`, and each repeat clicks the focused
+// button again. One press is one activation.
+function isKeyRepeatActivation(key, repeat) {
+  return repeat && key === "Enter";
 }
 
 function setWorkbenchPhase(phase) {
@@ -127,36 +142,46 @@ function setWorkbenchPhase(phase) {
   elements.listingPane.setAttribute("aria-busy", String(control.busy));
 }
 
-// One upload or decode runs at a time. Starting one aborts the one in
-// flight, so the run button always cancels the request the page waits for.
-function beginRequest(phase) {
-  state.request?.abort();
-  const request = new AbortController();
-  state.request = request;
-  setBanner("");
+// The one upload or decode that the page waits for. `onPhase` is told the
+// phase of each request that starts, and "idle" when the current one ends.
+function createRequestSlot(onPhase) {
+  let current = null;
+  return {
+    // Run `work(request)` as the current request; `request` is its
+    // AbortController. A request still in flight is aborted first, so
+    // cancel() always acts on the request the page waits for. The phase is
+    // reset however the work ends: with a result, an exception or an abort.
+    async run(phase, work) {
+      current?.abort();
+      const request = new AbortController();
+      current = request;
+      try {
+        onPhase(phase);
+        return await work(request);
+      } finally {
+        if (current === request) {
+          current = null;
+          onPhase("idle");
+        }
+      }
+    },
+    // The browser drops the request. The server is not told and may finish it.
+    cancel() {
+      current?.abort();
+    },
+    // False once a newer request has replaced `request`, or it has ended.
+    isCurrent(request) {
+      return current === request;
+    },
+  };
+}
+
+const requests = createRequestSlot((phase) => {
+  if (phase !== "idle") {
+    setBanner("");
+  }
   setWorkbenchPhase(phase);
-  return request;
-}
-
-function endRequest(request) {
-  if (state.request === request) {
-    state.request = null;
-    setWorkbenchPhase("idle");
-  }
-}
-
-// The browser drops the request. The server is not told and may finish it.
-function cancelRequest() {
-  state.request?.abort();
-}
-
-// Say that the user cancelled `request`. A request that a newer one
-// replaced ends silently: the newer one owns the banner.
-function announceCancel(request, message) {
-  if (state.request === request) {
-    setBanner(message, "info");
-  }
-}
+});
 
 function pulseSurface(node) {
   if (!node) {
@@ -372,20 +397,20 @@ function buildDisasmRequest() {
 }
 
 async function loadImage(file) {
-  const request = beginRequest("uploading");
-  pulseSurface(elements.controlsPane);
+  // The decode that follows the upload is a request of its own.
+  const payload = await requests.run("uploading", (request) => {
+    pulseSurface(elements.controlsPane);
 
-  const formData = new FormData();
-  formData.append("file", file, file.name || "uploaded-macho");
+    const formData = new FormData();
+    formData.append("file", file, file.name || "uploaded-macho");
 
-  const payload = await exchange(
-    request,
-    "/api/images",
-    { method: "POST", body: formData },
-    { action: "upload", fileName: file.name, fileSize: file.size },
-  );
-  // The upload is over; the decode that follows is a request of its own.
-  endRequest(request);
+    return exchange(
+      request,
+      "/api/images",
+      { method: "POST", body: formData },
+      { action: "upload", fileName: file.name, fileSize: file.size },
+    );
+  });
   if (payload === null) {
     return;
   }
@@ -454,20 +479,20 @@ async function runDisasm() {
     return;
   }
 
-  const request = beginRequest("decoding");
-  const payload = await exchange(
-    request,
-    `/api/images/${state.imageId}/disasm`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
+  const payload = await requests.run("decoding", (request) =>
+    exchange(
+      request,
+      `/api/images/${state.imageId}/disasm`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(buildDisasmRequest()),
       },
-      body: JSON.stringify(buildDisasmRequest()),
-    },
-    { action: "disasm", fileName: state.fileName },
+      { action: "disasm", fileName: state.fileName },
+    ),
   );
-  endRequest(request);
   if (payload === null) {
     return;
   }
@@ -502,12 +527,16 @@ async function exchange(request, url, options, context) {
     }
   } catch (error) {
     if (request.signal.aborted) {
-      announceCancel(
-        request,
-        context.action === "upload"
-          ? "Upload cancelled."
-          : "Decode cancelled. The listing is unchanged.",
-      );
+      // The user cancelled, or a newer request replaced this one. A
+      // replaced request ends silently: the newer one owns the banner.
+      if (requests.isCurrent(request)) {
+        setBanner(
+          context.action === "upload"
+            ? "Upload cancelled."
+            : "Decode cancelled. The listing is unchanged.",
+          "info",
+        );
+      }
       return null;
     }
     // No response, or the connection closed before the response was
@@ -520,6 +549,11 @@ async function exchange(request, url, options, context) {
 // Mirrors MAX_UPLOAD_BYTES in damsel-cli/src/ui.rs. The server enforces the
 // limit; this copy only explains an upload that already failed.
 const MAX_UPLOAD_BYTES = 128 * 1024 * 1024;
+
+// The limit is on the whole upload request: the file and the multipart
+// framing around it (boundary lines and part headers, far less than this
+// margin). A file this close to the limit can be refused for its size.
+const UPLOAD_FRAMING_MARGIN = 4096;
 
 // Upload failures that mean the server read the file and cannot load it.
 const REJECTED_FILE_CODES = new Set([
@@ -556,10 +590,24 @@ function describeRequestFailure({ action, status, payload = null, fileName, file
       recovery: "reload-file",
     };
   }
-  if (action === "upload" && fileSize > MAX_UPLOAD_BYTES) {
+  // The server answers an upload over its limit with a bare `upload_error`.
+  // A browser can also see the connection close before any answer. Another
+  // answer names its own cause and is not explained with the size.
+  const refusedUpload = action === "upload" && code === "upload_error";
+  const unanswered = action === "upload" && status === 0;
+  const useCommandLine =
+    "Use the command line for a file this large, for example `damsel disasm <binary> --symbol _main`.";
+  if ((refusedUpload || unanswered) && fileSize > MAX_UPLOAD_BYTES) {
     return {
       message: `${fileName || "The file"} is ${formatMiB(fileSize)}; the server accepts uploads up to ${formatMiB(MAX_UPLOAD_BYTES)}.`,
-      fix: "Use the command line for a file this large, for example `damsel disasm <binary> --symbol _main`.",
+      fix: useCommandLine,
+      recovery: "choose-file",
+    };
+  }
+  if (refusedUpload && fileSize > MAX_UPLOAD_BYTES - UPLOAD_FRAMING_MARGIN) {
+    return {
+      message: `${fileName || "The file"} is ${formatMiB(fileSize)}, at the server's upload limit of ${formatMiB(MAX_UPLOAD_BYTES)}. The limit counts the whole upload request, not only the file.`,
+      fix: useCommandLine,
       recovery: "choose-file",
     };
   }
@@ -571,9 +619,15 @@ function describeRequestFailure({ action, status, payload = null, fileName, file
     };
   }
   if (action === "upload" && REJECTED_FILE_CODES.has(code)) {
+    // Only `unsupported_input` means that the file is not a kind the page
+    // can load. The other codes carry their cause in the server's message
+    // (another architecture, a damaged Mach-O, an empty file).
     return {
       message: `Could not load ${fileName || "the file"}: ${payload.message}.`,
-      fix: "The web UI reads Mach-O binaries. Choose another file.",
+      fix:
+        code === "unsupported_input"
+          ? "The web UI loads 64-bit Mach-O binaries for arm64 or arm64e. Choose another file."
+          : "Choose another file.",
       recovery: "choose-file",
     };
   }
@@ -1545,16 +1599,31 @@ function installEventHandlers() {
   document.querySelectorAll('input[name="target-kind"]').forEach((input) => {
     input.addEventListener("change", updateTargetControls);
   });
-  elements.runButton.addEventListener("click", () => {
-    if (currentRunAction() === "cancel") {
-      cancelRequest();
+  elements.runButton.addEventListener("click", (event) => {
+    const action = runClickAction(
+      elements.body.dataset.phase,
+      event.detail,
+      state.lastRunClickCount,
+    );
+    if (action === "ignore") {
+      return;
+    }
+    state.lastRunClickCount = event.detail;
+    if (action === "cancel") {
+      requests.cancel();
     } else {
       runDisasm();
     }
   });
+  elements.runButton.addEventListener("keydown", (event) => {
+    if (isKeyRepeatActivation(event.key, event.repeat)) {
+      event.preventDefault();
+    }
+  });
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && currentRunAction() === "cancel") {
-      cancelRequest();
+    // With nothing in flight this does nothing.
+    if (event.key === "Escape") {
+      requests.cancel();
     }
   });
   elements.symbolInput.addEventListener("input", () => {
@@ -1704,9 +1773,12 @@ if (inPage) {
 // Pure helpers, for the tests in ui/test/. The page imports nothing from here.
 export {
   addressBigInt,
+  createRequestSlot,
   describeRequestFailure,
   escapeHtml,
   formatAddress,
   formatValue,
+  isKeyRepeatActivation,
+  runClickAction,
   runControlState,
 };
