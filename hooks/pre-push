@@ -1,0 +1,12 @@
+#!/bin/sh
+# Reject any push whose remote ref is refs/heads/main, including deletion of main.
+# Input: one line per ref on stdin: <local ref> <local sha> <remote ref> <remote sha>.
+# Install: cp hooks/pre-push .git/hooks/pre-push && chmod 755 .git/hooks/pre-push
+
+while read -r _ _ remote_ref _; do
+    if [ "$remote_ref" = "refs/heads/main" ]; then
+        echo "pre-push: push to main refused. Push a topic branch and open a pull request with 'Closes #N'." >&2
+        exit 1
+    fi
+done
+exit 0
