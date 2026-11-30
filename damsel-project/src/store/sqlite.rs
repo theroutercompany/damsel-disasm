@@ -814,25 +814,55 @@ mod tests {
         );
         assert!(check(&without_shm));
 
-        // SQLite deletes a `-wal` that sits beside a zero-byte database.
+        // SQLite changes or deletes a `-wal` beside a zero-byte database.
         let zero_byte_dir = new_dir(root.path(), "zero-byte");
         std::fs::write(zero_byte_dir.join("project.db"), b"").unwrap();
         copy_files(&interrupted_dir, &zero_byte_dir, &["project.db-wal"]);
         assert!(!check(&zero_byte_dir.join("project.db")));
 
-        // A symlinked database with a `-wal` beside the link: SQLite would
-        // read the `-wal` beside the link's target instead, outside this
-        // directory, so the WAL is not read.
+        // A zero-length `-wal` holds nothing: the empty schema counts.
+        let empty_wal_dir = new_dir(root.path(), "empty-wal");
+        copy_files(&interrupted_dir, &empty_wal_dir, &["project.db"]);
+        std::fs::write(empty_wal_dir.join("project.db-wal"), b"").unwrap();
+        assert!(check(&empty_wal_dir.join("project.db")));
+
         #[cfg(unix)]
         {
             let linked_dir = new_dir(root.path(), "linked");
             let linked = linked_dir.join("project.db");
             std::os::unix::fs::symlink(&interrupted, &linked).unwrap();
-            copy_files(&interrupted_dir, &linked_dir, &["project.db-wal"]);
             let target_before = contents(&interrupted_dir);
+            // With no `-wal` beside the link, only the main file is read; a
+            // refresh removes the link alone.
+            assert!(check(&linked));
+            // With a `-wal` beside the link, SQLite would read the `-wal`
+            // beside the link's target instead, so the WAL is not read.
+            copy_files(&interrupted_dir, &linked_dir, &["project.db-wal"]);
             assert!(!check(&linked));
             assert!(contents(&interrupted_dir) == target_before);
         }
+
+        // An empty schema seen through the `-wal`: a table created and
+        // dropped, both committed to the WAL only, copied while open.
+        let dropped_live = new_dir(root.path(), "dropped-live");
+        let conn = Connection::open(dropped_live.join("project.db")).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE scratch(x);
+             DROP TABLE scratch;",
+        )
+        .unwrap();
+        let dropped = new_dir(root.path(), "dropped").join("project.db");
+        copy_files(
+            &dropped_live,
+            dropped.parent().unwrap(),
+            &["project.db", "project.db-wal"],
+        );
+        drop(conn);
+        let wal = std::fs::metadata(sibling(&dropped, "-wal")).unwrap();
+        assert!(wal.len() > 0);
+        assert!(check(&dropped));
 
         // Another application's tables, committed to its WAL only, copied
         // while its connection is open.
