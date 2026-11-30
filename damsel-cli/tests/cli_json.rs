@@ -3857,7 +3857,8 @@ fn kernelcache_list_and_entry_contract() {
             payload.push(0);
         }
         let cmdsize = (32 + payload.len()) as u32;
-        commands.extend_from_slice(&0x8000_0034u32.to_le_bytes());
+        // LC_FILESET_ENTRY: (0x35 | LC_REQ_DYLD) in <mach-o/loader.h>.
+        commands.extend_from_slice(&(0x35u32 | 0x8000_0000).to_le_bytes());
         commands.extend_from_slice(&cmdsize.to_le_bytes());
         commands.extend_from_slice(&(0xffff_fff0_0000_0000u64 + index as u64).to_le_bytes());
         commands.extend_from_slice(&0u64.to_le_bytes()); // fileoff patched below
@@ -3870,7 +3871,7 @@ fn kernelcache_list_and_entry_contract() {
     file.extend_from_slice(&0xfeed_facfu32.to_le_bytes()); // magic
     file.extend_from_slice(&0x0100_000cu32.to_le_bytes()); // arm64
     file.extend_from_slice(&0u32.to_le_bytes()); // cpusubtype
-    file.extend_from_slice(&11u32.to_le_bytes()); // MH_FILESET
+    file.extend_from_slice(&0xcu32.to_le_bytes()); // MH_FILESET in <mach-o/loader.h>
     file.extend_from_slice(&(payloads.len() as u32).to_le_bytes());
     file.extend_from_slice(&(commands.len() as u32).to_le_bytes());
     file.extend_from_slice(&0u32.to_le_bytes()); // flags
