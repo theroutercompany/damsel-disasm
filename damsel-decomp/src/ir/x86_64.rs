@@ -57,6 +57,22 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
     };
     let mut unknown_count = 0usize;
     let mut writer: Option<FlagWriter> = None;
+    // Every register name an operand of this window uses. A kill covers each
+    // of these that shares a register with a written one, so a later read
+    // through another name (`eax` after a write to `rax`) sees the kill.
+    let read_names: Vec<String> = {
+        let mut names: Vec<String> = Vec::new();
+        for instruction in instructions {
+            for operand in &instruction.operands {
+                for name in operand_register_names(operand) {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+        names
+    };
 
     for original in instructions {
         let lower = original.mnemonic.to_ascii_lowercase();
@@ -145,7 +161,7 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
                     mnemonic: unknown_text(source, &lower),
                     site,
                 });
-                for register in written_registers(source, op, &lower) {
+                for register in written_registers(source, strip_lock(op), &lower, &read_names) {
                     current.statements.push(assign(
                         &register,
                         IrExpr::Value(IrValue::Unknown(op.to_string())),
@@ -703,10 +719,44 @@ fn unknown_text(instruction: &DecodedInstruction, lower: &str) -> String {
     format!("{lower} {}", operands.join(", "))
 }
 
+/// `op` without the `lock`, `xacquire` and `xrelease` prefixes, which
+/// capstone spells as part of the mnemonic. They do not change which
+/// registers the op writes.
+fn strip_lock(op: &str) -> &str {
+    const PREFIXES: &[&str] = &["lock ", "xacquire ", "xrelease "];
+    let mut rest = op;
+    while let Some(stripped) = PREFIXES.iter().find_map(|prefix| rest.strip_prefix(prefix)) {
+        rest = stripped;
+    }
+    rest
+}
+
+/// General-purpose and other register names an operand uses, including the
+/// base and index of a memory operand.
+fn operand_register_names(operand: &Operand) -> Vec<String> {
+    match operand {
+        Operand::Memory { base, index, .. } => {
+            let mut names = Vec::new();
+            if !base.is_empty() {
+                names.push(base.to_ascii_lowercase());
+            }
+            names.extend(index.iter().map(|index| index.to_ascii_lowercase()));
+            names
+        }
+        other => register_of(other).into_iter().collect(),
+    }
+}
+
 /// Registers an unmodelled instruction writes: its first operand when that
-/// is a written register, both operands of an exchange, and the implicit
-/// destinations.
-fn written_registers(instruction: &DecodedInstruction, op: &str, lower: &str) -> Vec<String> {
+/// is a written register, both operands of an exchange, the two destinations
+/// of `mulx`, and the implicit destinations. Each is followed by every other
+/// name in `read_names` for the same register.
+fn written_registers(
+    instruction: &DecodedInstruction,
+    op: &str,
+    lower: &str,
+    read_names: &[String],
+) -> Vec<String> {
     let operands = &instruction.operands;
     let string_op = string_operation(op, operands);
     // mul, imul, div and idiv with one operand: it is the source.
@@ -714,6 +764,8 @@ fn written_registers(instruction: &DecodedInstruction, op: &str, lower: &str) ->
     let mut written: Vec<String> = Vec::new();
     if matches!(op, "xchg" | "xadd") {
         written.extend(operands.iter().filter_map(register_of));
+    } else if op == "mulx" {
+        written.extend(operands.iter().take(2).filter_map(register_of));
     } else if !reads_only_first_operand(op) && !accumulator_op && string_op != Some("scas") {
         written.extend(operands.first().and_then(register_of));
     }
@@ -762,10 +814,16 @@ fn written_registers(instruction: &DecodedInstruction, op: &str, lower: &str) ->
     if string_op.is_some() && lower.starts_with("rep") {
         written.push("rcx".to_string());
     }
-    let mut unique = Vec::with_capacity(written.len());
+    let mut unique: Vec<String> = Vec::with_capacity(written.len());
     for register in written {
-        if !unique.contains(&register) {
-            unique.push(register);
+        let aliases = read_names
+            .iter()
+            .filter(|name| register_family(name) == register_family(&register))
+            .cloned();
+        for name in std::iter::once(register.clone()).chain(aliases) {
+            if !unique.contains(&name) {
+                unique.push(name);
+            }
         }
     }
     unique
