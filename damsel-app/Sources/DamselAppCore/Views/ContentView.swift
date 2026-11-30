@@ -84,7 +84,8 @@ public struct ContentView: View {
                 TitlebarStatusView(
                     text: store.toolbarStatusText,
                     detail: store.toolbarStatusDetail,
-                    isBusy: store.isBusy
+                    isBusy: store.isBusy,
+                    progress: store.operationProgress
                 )
             }
         }
@@ -281,8 +282,28 @@ private struct TitlebarStatusView: View {
     let text: String
     let detail: String
     let isBusy: Bool
+    let progress: OperationProgress?
 
     var body: some View {
+        if let progress {
+            // Redraws each second so the elapsed time moves while the
+            // operation runs.
+            TimelineView(.periodic(from: progress.startedAt, by: 1)) { timeline in
+                // An upload shows its bytes. Any other operation keeps its
+                // status text after the elapsed time.
+                content(
+                    text: progress.bytesText == nil
+                        ? "\(progress.elapsedText(now: timeline.date)) · \(text)"
+                        : progress.compactText(now: timeline.date),
+                    detail: progress.detailText(now: timeline.date)
+                )
+            }
+        } else {
+            content(text: text, detail: detail)
+        }
+    }
+
+    private func content(text: String, detail: String) -> some View {
         HStack(spacing: 6) {
             if isBusy {
                 ProgressView()

@@ -42,6 +42,8 @@ public final class WorkbenchStore: ObservableObject {
     @Published public private(set) var symbolSuggestions: [String] = []
     @Published public private(set) var isBusy = false
     @Published public private(set) var statusText = "Awaiting local binary"
+    /// Progress of the running upload or decode, nil when idle (MAC-F23).
+    @Published public private(set) var operationProgress: OperationProgress?
     @Published public private(set) var bannerMessage: String?
 
     @Published public var targetKind: TargetKind = .section {
@@ -91,6 +93,9 @@ public final class WorkbenchStore: ObservableObject {
     /// so one operation cannot clear another's busy state.
     private var nextOperationID = 0
     private var busyOperations: Set<Int> = []
+    /// Cancels the request of each running operation, keyed by the
+    /// operation's busy id (MAC-D04).
+    private var requestCancellers: [Int: @Sendable () -> Void] = [:]
     /// The newest request per surface; an older surface result is dropped.
     private var latestSurfaceRequests: [SurfaceMode: Int] = [:]
     private var lastDisassemblyRequest: DisasmAPIRequest?
@@ -371,9 +376,45 @@ public final class WorkbenchStore: ObservableObject {
         loadRequestID += 1
         disassemblyRequestID += 1
         latestSurfaceRequests.removeAll()
+        // Cancelling the task cancels its URL session request, so the
+        // connection closes instead of the result only being dropped.
+        let cancellers = Array(requestCancellers.values)
+        requestCancellers.removeAll()
+        cancellers.forEach { $0() }
         busyOperations.removeAll()
         isBusy = false
+        operationProgress = nil
         statusText = "Canceled"
+    }
+
+    /// Runs one request in a task that `cancelCurrentOperation` can
+    /// cancel. Cancelling the caller's task cancels the request too.
+    private func cancellableRequest<T: Sendable>(
+        _ operationID: Int,
+        _ work: @escaping @MainActor () async throws -> T
+    ) async throws -> T {
+        let task = Task { @MainActor in
+            try await work()
+        }
+        requestCancellers[operationID] = { task.cancel() }
+        defer { requestCancellers[operationID] = nil }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func beginProgress(_ title: String) {
+        operationProgress = OperationProgress(title: title, startedAt: Date())
+    }
+
+    private func noteUploadProgress(operationID: Int, sent: Int64, total: Int64) {
+        guard busyOperations.contains(operationID), total > 0 else {
+            return
+        }
+        operationProgress?.bytesSent = sent
+        operationProgress?.totalBytes = total
     }
 
     private func beginBusy() -> Int {
@@ -386,6 +427,9 @@ public final class WorkbenchStore: ObservableObject {
     private func endBusy(_ operationID: Int) {
         busyOperations.remove(operationID)
         isBusy = !busyOperations.isEmpty
+        if !isBusy {
+            operationProgress = nil
+        }
     }
 
     public var canCopySelectedInstruction: Bool {
@@ -526,10 +570,19 @@ public final class WorkbenchStore: ObservableObject {
         let busyID = beginBusy()
         bannerMessage = nil
         statusText = "Loading \(url.lastPathComponent)"
+        beginProgress("Uploading \(url.lastPathComponent)")
         defer { endBusy(busyID) }
 
         do {
-            let upload = try await client.uploadImage(fileURL: url)
+            // The URL session reports progress off the main actor.
+            let onProgress: UploadProgressHandler = { [weak self] sent, total in
+                Task { @MainActor [weak self] in
+                    self?.noteUploadProgress(operationID: busyID, sent: sent, total: total)
+                }
+            }
+            let upload = try await cancellableRequest(busyID) {
+                try await client.uploadImage(fileURL: url, onProgress: onProgress)
+            }
             guard requestID == loadRequestID else {
                 return
             }
@@ -586,9 +639,9 @@ public final class WorkbenchStore: ObservableObject {
         } into: { self.cfg = $0 }
     }
 
-    private func loadFunctionSurface<T>(
+    private func loadFunctionSurface<T: Sendable>(
         _ surface: SurfaceMode,
-        fetch: (any WorkbenchAPIClient, String, DisasmAPIRequest) async throws -> T,
+        fetch: @escaping @MainActor (any WorkbenchAPIClient, String, DisasmAPIRequest) async throws -> T,
         into assign: (T) -> Void
     ) async {
         guard loadedImage != nil else {
@@ -638,9 +691,9 @@ public final class WorkbenchStore: ObservableObject {
 
     /// Runs one surface request and applies its result only while it is the
     /// newest request for that surface and the same image is loaded.
-    private func loadSurface<T>(
+    private func loadSurface<T: Sendable>(
         _ surface: SurfaceMode,
-        fetch: (any WorkbenchAPIClient, String) async throws -> T,
+        fetch: @escaping @MainActor (any WorkbenchAPIClient, String) async throws -> T,
         apply: (T) -> Void
     ) async {
         await bootstrap()
@@ -649,7 +702,9 @@ public final class WorkbenchStore: ObservableObject {
         latestSurfaceRequests[surface] = requestID
         defer { endBusy(requestID) }
         do {
-            let payload = try await fetch(client, imageId)
+            let payload = try await cancellableRequest(requestID) {
+                try await fetch(client, imageId)
+            }
             guard latestSurfaceRequests[surface] == requestID, loadedImage?.imageId == imageId else {
                 return
             }
@@ -692,10 +747,13 @@ public final class WorkbenchStore: ObservableObject {
         let busyID = beginBusy()
         bannerMessage = nil
         statusText = "Decoding \(request.target.value)"
+        beginProgress("Decoding \(request.target.value)")
         defer { endBusy(busyID) }
 
         do {
-            let payload = try await client.disassemble(imageId: imageId, request: request)
+            let payload = try await cancellableRequest(busyID) {
+                try await client.disassemble(imageId: imageId, request: request)
+            }
             guard requestID == disassemblyRequestID, loadedImage?.imageId == imageId else {
                 return false
             }
