@@ -125,3 +125,14 @@ fn x86_sp_takes_the_width_of_a_16_bit_peer() {
     let line = x86_condition_line(&[0x66, 0x39, 0xc4, 0x72, 0x01, 0xc3, 0xc3]);
     assert_c_form(&line, "(uint16_t)sp < (uint16_t)ax");
 }
+
+#[test]
+fn sp_against_a_wide_constant_is_marked_not_guessed() {
+    // cmp sp, -1 (16-bit operand size); jb .+1; ret; ret. The name `sp`
+    // is the 16-bit x86 register here and the 64-bit stack pointer
+    // elsewhere; with a constant that does not fit 16 bits the width
+    // cannot be told from the names, so none is invented.
+    let line = x86_condition_line(&[0x66, 0x83, 0xfc, 0xff, 0x72, 0x01, 0xc3, 0xc3]);
+    assert!(!line.contains("uint"), "no invented width: {line}");
+    assert!(line.contains("/* unsigned */"), "{line}");
+}
