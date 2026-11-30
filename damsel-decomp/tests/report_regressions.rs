@@ -226,6 +226,35 @@ fn duplicate_names_pair_once() {
     assert!(report.added.is_empty() && report.removed.is_empty());
 }
 
+#[test]
+fn duplicate_names_prefer_same_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut left, _) = ingest(dir.path(), "left", "arm64-symbolized");
+    let (mut right, _) = ingest(dir.path(), "right", "arm64-symbolized");
+    let addrs = function_addresses(&left);
+    assert!(addrs.len() >= 2);
+    // Left has `dup` at A and B; right has `dup` only at B.
+    rename(&mut left, addrs[0], "dup");
+    rename(&mut left, addrs[1], "dup");
+    rename(&mut right, addrs[1], "dup");
+
+    let report = diff_functions(&left, &right, "left", "right").unwrap();
+    let dup_pairs: Vec<(u64, u64, MatchStrategy)> = report
+        .matched
+        .iter()
+        .filter(|m| m.name.as_deref() == Some("dup"))
+        .map(|m| (m.left_address, m.right_address, m.strategy))
+        .collect();
+    assert!(
+        dup_pairs.contains(&(addrs[1], addrs[1], MatchStrategy::ExactSymbol)),
+        "the same-name function at the same address pairs by symbol: {dup_pairs:?}"
+    );
+    assert!(
+        !dup_pairs.contains(&(addrs[0], addrs[1], MatchStrategy::ExactSymbol)),
+        "{dup_pairs:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // DECOMP-D15: timeline vectors are indexed by absolute version/interval.
 
