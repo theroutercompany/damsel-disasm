@@ -424,40 +424,106 @@ fn child_interrupts_analyze() {
 
 /// `analyze` commits the schema to the WAL, then writes every fact in one
 /// transaction, so a killed `analyze` leaves the schema in `project.db-wal`
-/// only. A refresh rebuilds it. So it does a copy of that `project.db`
-/// alone, which holds a header and no tables.
+/// only. A refresh rebuilds it, and these subsets of its files:
+/// - `project.db` alone, which holds a header and no tables;
+/// - `project.db` and `-wal` without `-shm`: the store check creates `-shm`;
+/// - `-shm` alone, which a refresh that failed after deleting the store left.
+///
+/// The `-wal` alone may still hold another store's data, so it is refused.
 #[test]
 fn refresh_rebuilds_interrupted_analyze() {
     let dir = scratch("refresh-interrupted");
-    let target = dir.join("tool");
-    copy_fixture(SYMBOLIZED, &target);
-    let project = dir.join("tool.damsel");
-    std::fs::create_dir(&project).unwrap();
+    let interrupted = dir.join("interrupted");
+    std::fs::create_dir(&interrupted).unwrap();
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "child_interrupts_analyze", "--test-threads=1"])
-        .env(INTERRUPT_DB, project.join("project.db"))
+        .env(INTERRUPT_DB, interrupted.join("project.db"))
         .stdout(Stdio::null())
         .status()
         .unwrap();
     assert!(status.success());
-    let wal = std::fs::metadata(project.join("project.db-wal")).unwrap();
+    let wal = std::fs::metadata(interrupted.join("project.db-wal")).unwrap();
     assert!(wal.len() > 0);
+    assert!(interrupted.join("project.db-shm").is_file());
 
-    let header_only_target = dir.join("header-only");
-    copy_fixture(SYMBOLIZED, &header_only_target);
-    let header_only = dir.join("header-only.damsel");
-    std::fs::create_dir(&header_only).unwrap();
-    std::fs::copy(project.join("project.db"), header_only.join("project.db")).unwrap();
+    // A target and a `<target>.damsel` that holds copies of `files`.
+    let project_with = |name: &str, files: &[&str]| {
+        let target = dir.join(name);
+        copy_fixture(SYMBOLIZED, &target);
+        let project = dir.join(format!("{name}.damsel"));
+        std::fs::create_dir(&project).unwrap();
+        for file in files {
+            std::fs::copy(interrupted.join(file), project.join(file)).unwrap();
+        }
+        (target, project)
+    };
+    let rebuilt = [
+        project_with("tool", &["project.db", "project.db-wal", "project.db-shm"]),
+        project_with("header-only", &["project.db"]),
+        project_with("no-shm", &["project.db", "project.db-wal"]),
+        project_with("shm-only", &["project.db-shm"]),
+    ];
+    let (wal_only_target, wal_only) = project_with("wal-only", &["project.db-wal"]);
 
-    for (target, project) in [(&target, &project), (&header_only_target, &header_only)] {
+    for (target, project) in &rebuilt {
         damsel()
             .arg("analyze")
             .arg(target)
             .arg("--refresh")
             .assert()
             .success();
-        assert!(fact_count(project) > 0);
+        assert!(fact_count(project) > 0, "{}", project.display());
     }
+
+    let sentinel = wal_only.join("project.db-wal");
+    let before = std::fs::read(&sentinel).unwrap();
+    let output = damsel()
+        .arg("analyze")
+        .arg(&wal_only_target)
+        .arg("--refresh")
+        .output()
+        .unwrap();
+    assert_refused(&output, &sentinel);
+    assert_eq!(std::fs::read(&sentinel).unwrap(), before);
+}
+
+/// A failed analysis rolls its batch back: `project.db` keeps the schema and
+/// the metadata, with no facts. A refresh rebuilds it.
+#[test]
+fn refresh_rebuilds_rolled_back_analyze() {
+    use damsel_project::{
+        AddressSpaceId, AnalysisSourceKind, ProjectStore, SourceRecord, TypedStore,
+    };
+
+    let dir = scratch("refresh-rolled-back");
+    let target = dir.join("tool");
+    copy_fixture(SYMBOLIZED, &target);
+    let project = dir.join("tool.damsel");
+    let db = project.join("project.db");
+    let mut store =
+        damsel_project::open_store(&db, damsel_project::Create::New, &store_meta()).unwrap();
+    store.begin_batch().unwrap();
+    store
+        .add_source(SourceRecord {
+            source_id: 0,
+            kind: AnalysisSourceKind::MachOImage,
+            label: Some("tool".to_string()),
+            content_hash: None,
+            parent_source_id: None,
+            address_spaces: vec![AddressSpaceId::new(damsel_project::names::IMAGE_VMADDR)],
+        })
+        .unwrap();
+    store.rollback_batch().unwrap();
+    assert!(store.sources().unwrap().is_empty());
+    drop(store);
+
+    damsel()
+        .arg("analyze")
+        .arg(&target)
+        .arg("--refresh")
+        .assert()
+        .success();
+    assert!(fact_count(&project) > 0);
 }
 
 /// A valid two-page SQLite database holding one table (`notes`) that is not
@@ -742,15 +808,6 @@ fn elf_failure_leaves_no_partial_facts() {
             assert_eq!(fact_count(&project), 0, "partial facts after: {stderr}");
         }
     }
-
-    // The rolled-back project is still damsel's: a refresh rebuilds it.
-    damsel()
-        .arg("analyze")
-        .arg(&target)
-        .arg("--refresh")
-        .assert()
-        .success();
-    assert!(fact_count(&project) > 0);
 }
 
 /// `serve` (MCP over stdio) is a long-running server: a client that closes
