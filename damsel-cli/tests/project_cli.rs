@@ -1592,6 +1592,56 @@ fn decompile_applies_type_bindings() {
 
 /// Taint queries (plan feature 10, slice 2): parameter-reachability
 /// with precision — constant kills honored, real transfers resolve.
+/// An unlifted op over a tainted register keeps the taint: its result may
+/// derive from the old value (`rbit x0, x0`).
+#[test]
+fn query_taint_survives_unlifted_op_on_tainted_register() {
+    const RET: u32 = 0xd65f03c0; // ret
+    // _exported_sum at file offset 0x460 (16 slots), _main at 0x4b8
+    // (15 slots); __TEXT starts at file offset 0. Unused slots hold `ret`.
+    let mut exported_sum = [RET; 16];
+    exported_sum[..3].copy_from_slice(&[
+        0x91000400, // add  x0, x0, #0x1
+        0xdac00000, // rbit x0, x0
+        0x9400000e, // bl   _helper (0x100000468 + 0x38)
+    ]);
+    let mut main = [RET; 15];
+    main[0] = 0xdac00000; // rbit x0, x0
+    let dir = smoke_dir("taint-unlifted");
+    let target = dir.join("arm64-symbolized");
+    let mut bytes = std::fs::read(repo_root().join("fixtures/bin/arm64-symbolized")).unwrap();
+    for (offset, first_word, words) in [
+        (0x460, 0xd10083ffu32, &exported_sum[..]), // sub sp, sp, #0x20
+        (0x4b8, 0xd10083ff, &main[..]),
+    ] {
+        assert_eq!(
+            bytes[offset..offset + 4],
+            first_word.to_le_bytes(),
+            "fixture layout changed"
+        );
+        let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        bytes[offset..offset + code.len()].copy_from_slice(&code);
+    }
+    std::fs::write(&target, bytes).unwrap();
+    damsel().arg("analyze").arg(&target).assert().success();
+
+    let query = |args: &[&str]| -> Value {
+        let out = damsel()
+            .arg("query")
+            .arg(&target)
+            .args(args)
+            .arg("--format")
+            .arg("json")
+            .assert()
+            .success();
+        serde_json::from_slice(&out.get_output().stdout).expect("taint json")
+    };
+    let body = query(&["--taint-from", "_exported_sum", "--taint-to", "_helper"]);
+    assert_eq!(body["reachable"], true, "{body:#?}");
+    let body = query(&["--taint-from", "_main"]);
+    assert_eq!(body["returns_taint_slots"], 1, "{body:#?}");
+}
+
 #[test]
 fn query_taint_reachability_with_precision() {
     let dir = smoke_dir("taint");

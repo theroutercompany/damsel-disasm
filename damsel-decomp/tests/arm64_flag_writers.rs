@@ -13,7 +13,7 @@ use damsel_core::{
     DecodedInstruction, DisassemblyLimit, DisassemblyOptions, DisassemblyRequestV2,
     DisassemblyTarget,
 };
-use damsel_decomp::{lift_arm64, render_pseudocode};
+use damsel_decomp::{lift_arm64, render_pseudocode, summarize};
 use damsel_macho::{disassemble_v2, load, load_bytes};
 
 const CMP_X0_X1: u32 = 0xeb01001f; // cmp  x0, x1
@@ -361,4 +361,94 @@ fn unknown_op_without_register_destination_keeps_values() {
         "x9 = 0x7;",
         "{lines:#?}"
     );
+}
+
+const MOVI_V0_0: u32 = 0x6f00e400; // movi.2d v0, #0
+const MOVI_V1_0: u32 = 0x6f00e401; // movi.2d v1, #0
+const MOVI_V2_0: u32 = 0x6f00e402; // movi.2d v2, #0
+const MOVI_V3_0: u32 = 0x6f00e403; // movi.2d v3, #0
+const MOV_X1_7: u32 = 0xd28000e1; // mov  x1, #0x7
+
+/// `v0`..`v3 = 0` and `x1 = 7`, then `op`, then `ret`: returns the last
+/// assignment before `return;` of each of v0..v3 and x1.
+fn last_simd_assignments(op: u32, mnemonic: &str) -> Vec<String> {
+    let words = [
+        MOVI_V0_0, MOVI_V1_0, MOVI_V2_0, MOVI_V3_0, MOV_X1_7, op, RET,
+    ];
+    let (mnemonics, lines) = pseudocode(&words);
+    assert_eq!(mnemonics[5], mnemonic, "{mnemonics:?}");
+    ["v0", "v1", "v2", "v3", "x1"]
+        .iter()
+        .map(|register| last_assignment_before(&lines, register, "return;").to_string())
+        .collect()
+}
+
+#[test]
+fn structure_loads_kill_every_listed_register() {
+    let cases: &[(u32, &str, usize, bool)] = &[
+        (0x4c40a020, "ld1", 2, false),  // ld1.16b { v0, v1 }, [x1]
+        (0x4c406020, "ld1", 3, false),  // ld1.16b { v0, v1, v2 }, [x1]
+        (0x4c402020, "ld1", 4, false),  // ld1.16b { v0, v1, v2, v3 }, [x1]
+        (0x4c408020, "ld2", 2, false),  // ld2.16b { v0, v1 }, [x1]
+        (0x4d40e020, "ld3r", 3, false), // ld3r.16b { v0, v1, v2 }, [x1]
+        (0x4cdf0020, "ld4", 4, true),   // ld4.16b { v0, v1, v2, v3 }, [x1], #64
+    ];
+    for (op, mnemonic, count, post_index) in cases {
+        let expected: Vec<String> = (0..4)
+            .map(|n| {
+                if n < *count {
+                    format!("v{n} = unknown({mnemonic});")
+                } else {
+                    format!("v{n} = 0x0;")
+                }
+            })
+            .chain(std::iter::once(if *post_index {
+                format!("x1 = unknown({mnemonic});")
+            } else {
+                "x1 = 0x7;".to_string()
+            }))
+            .collect();
+        assert_eq!(
+            last_simd_assignments(*op, mnemonic),
+            expected,
+            "{mnemonic} with {count} registers"
+        );
+    }
+}
+
+#[test]
+fn structure_stores_kill_only_a_writeback_base() {
+    let cases: &[(u32, &str, bool)] = &[
+        (0x4c00a020, "st1", false), // st1.16b { v0, v1 }, [x1]
+        (0x4c008020, "st2", false), // st2.16b { v0, v1 }, [x1]
+        (0x4c004020, "st3", false), // st3.16b { v0, v1, v2 }, [x1]
+        (0x4c9f0020, "st4", true),  // st4.16b { v0, v1, v2, v3 }, [x1], #64
+    ];
+    for (op, mnemonic, post_index) in cases {
+        let mut expected: Vec<String> = (0..4).map(|n| format!("v{n} = 0x0;")).collect();
+        expected.push(if *post_index {
+            format!("x1 = unknown({mnemonic});")
+        } else {
+            "x1 = 0x7;".to_string()
+        });
+        assert_eq!(last_simd_assignments(*op, mnemonic), expected, "{mnemonic}");
+    }
+}
+
+const ADD_X0_X0_1: u32 = 0x91000400; // add  x0, x0, #0x1
+const RBIT_X0_X0: u32 = 0xdac00000; // rbit x0, x0
+
+/// An unknown value may still derive from the register's old value, so the
+/// assignment that marks an unlifted op's destination keeps its taint.
+#[test]
+fn unlifted_op_keeps_taint_of_its_destination() {
+    // rbit x0, x0 ; ret
+    let summary = summarize(&lift_arm64(&decode_patched(&[RBIT_X0_X0, RET], false)));
+    assert_eq!(summary.returns_taint, 1, "{summary:?}");
+
+    // add x0, x0, #0x1 ; rbit x0, x0 ; bl .+0x38 (_helper) ; ret
+    let words = [ADD_X0_X0_1, RBIT_X0_X0, 0x9400000e, RET];
+    let summary = summarize(&lift_arm64(&decode_patched(&words, false)));
+    assert_eq!(summary.call_transfers.len(), 1, "{summary:?}");
+    assert_eq!(summary.call_transfers[0].2 & 1, 1, "{summary:?}");
 }
