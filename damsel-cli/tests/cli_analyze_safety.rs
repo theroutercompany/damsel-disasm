@@ -121,6 +121,46 @@ fn refresh_refuses_project_with_foreign_files() {
     assert!(project.join("project.db").is_file());
 }
 
+/// Finder writes `.DS_Store` into any folder a user opens. It carries no user
+/// data, so it does not block a refresh.
+#[test]
+fn refresh_tolerates_finder_metadata() {
+    let dir = scratch("refresh-ds-store");
+    let target = dir.join("tool");
+    copy_fixture(SYMBOLIZED, &target);
+    damsel().arg("analyze").arg(&target).assert().success();
+    let project = dir.join("tool.damsel");
+    std::fs::write(project.join(".DS_Store"), b"Bud1").unwrap();
+
+    damsel()
+        .arg("analyze")
+        .arg(&target)
+        .arg("--refresh")
+        .assert()
+        .success();
+    assert!(fact_count(&project) > 0);
+}
+
+/// A crash before the store writes its header leaves a zero-byte
+/// `project.db`: nothing to lose, so a refresh rebuilds it.
+#[test]
+fn refresh_accepts_zero_byte_project_db() {
+    let dir = scratch("refresh-empty-db");
+    let target = dir.join("tool");
+    copy_fixture(SYMBOLIZED, &target);
+    let project = dir.join("tool.damsel");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("project.db"), b"").unwrap();
+
+    damsel()
+        .arg("analyze")
+        .arg(&target)
+        .arg("--refresh")
+        .assert()
+        .success();
+    assert!(fact_count(&project) > 0);
+}
+
 /// A symlink named like the project is not deleted through: the project it
 /// points to survives.
 #[cfg(unix)]
