@@ -327,3 +327,64 @@ fn facts_of_one_object_are_an_index_search() {
         "lookup by object is not an index search: {plan:?}"
     );
 }
+
+#[test]
+fn remove_finds_an_annotation_in_a_later_source() {
+    use damsel_project::remove_annotation;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("p.damsel").join("project.db");
+    let object = ObjectId::parse("function:0x1000").unwrap();
+    let mut store = open_store(&db, Create::New, &meta()).unwrap();
+    let first = store.add_source(source("first")).unwrap();
+    let second = store.add_source(source("second")).unwrap();
+    // Only the second source owns the object when the tag is written.
+    store
+        .put_fact(fact(second, Some(&object), "seed", "symbol_table"))
+        .unwrap();
+    let stored = put_annotation(&mut store, &object, AnnotationKind::Tag, "crypto", "alice").unwrap();
+    assert_eq!(stored.source_id, second);
+    // Then the first source gains the same object.
+    store
+        .put_fact(fact(first, Some(&object), "seed", "symbol_table"))
+        .unwrap();
+
+    assert!(
+        remove_annotation(&mut store, &object, AnnotationKind::Tag, "crypto", "alice").unwrap(),
+        "the tag stored on the second source is found"
+    );
+    assert!(list_annotations(&store).unwrap().is_empty());
+}
+
+#[test]
+fn losing_a_create_race_keeps_the_winner() {
+    // Several creators of one path: one wins, and a loser must not delete
+    // the winner's files on its way out.
+    for round in 0..20 {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("p.damsel").join("project.db");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let creators: Vec<_> = (0..8)
+            .map(|_| {
+                let db = db.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    open_store(&db, Create::New, &meta()).map(|mut store| {
+                        store.add_source(source("bin")).unwrap();
+                    })
+                })
+            })
+            .collect();
+        let won = creators
+            .into_iter()
+            .map(|creator| creator.join().unwrap())
+            .filter(Result::is_ok)
+            .count();
+        assert_eq!(won, 1, "round {round}: one creator wins");
+        let store = open_store(&db, Create::Existing, &meta())
+            .unwrap_or_else(|error| panic!("round {round}: the winner's project is gone: {error}"));
+        assert_eq!(store.sources().unwrap().len(), 1, "round {round}");
+    }
+}
