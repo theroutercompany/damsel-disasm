@@ -6,7 +6,8 @@ use reqwest::StatusCode;
 use reqwest::blocking::{Client, multipart};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Read as _};
+use std::io::{BufRead, BufReader, Read as _, Write as _};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::thread;
@@ -207,6 +208,61 @@ fn server_exits_cleanly_on_sigterm() {
     let status = wait_with_limit(&mut server.child, Duration::from_secs(10))
         .expect("server must exit after SIGTERM");
     assert!(status.success(), "graceful exit after SIGTERM: {status:?}");
+}
+
+impl UiServer {
+    /// Open an upload and leave it unfinished: the headers and the first
+    /// bytes of a body that promises more. The caller keeps the stream
+    /// open for as long as the request should stay in flight.
+    fn start_unfinished_upload(&self) -> TcpStream {
+        let authority = self
+            .base_url
+            .strip_prefix("http://")
+            .expect("http base url");
+        let mut stream = TcpStream::connect(authority).expect("connect");
+        let head = format!(
+            "POST /api/images HTTP/1.1\r\nHost: {authority}\r\n{TOKEN_HEADER}: {}\r\n\
+             Content-Type: multipart/form-data; boundary=damselboundary\r\n\
+             Content-Length: 100000\r\n\r\n\
+             --damselboundary\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"upload\"\r\n\r\nabc",
+            self.token
+        );
+        stream.write_all(head.as_bytes()).expect("write request");
+        stream.flush().expect("flush request");
+        // Let the server accept the connection and start the handler.
+        thread::sleep(Duration::from_millis(500));
+        stream
+    }
+}
+
+/// An unfinished upload does not keep the server alive after SIGTERM: the
+/// drain has a deadline.
+#[cfg(unix)]
+#[test]
+fn sigterm_exit_is_bounded_with_unfinished_upload() {
+    let mut server = UiServer::spawn(false);
+    let _upload = server.start_unfinished_upload();
+    let sent = Command::new("kill")
+        .args(["-TERM", &server.child.id().to_string()])
+        .status()
+        .expect("run kill");
+    assert!(sent.success(), "kill -TERM");
+    let status = wait_with_limit(&mut server.child, Duration::from_secs(20))
+        .expect("server must exit after SIGTERM even with an unfinished upload");
+    assert!(status.success(), "clean exit after the drain: {status:?}");
+}
+
+/// An unfinished upload does not keep the server alive after its
+/// launcher's stdin pipe closes.
+#[test]
+fn stdin_eof_exit_is_bounded_with_unfinished_upload() {
+    let mut server = UiServer::spawn(true);
+    let _upload = server.start_unfinished_upload();
+    drop(server.stdin.take());
+    let status = wait_with_limit(&mut server.child, Duration::from_secs(20))
+        .expect("server must exit after stdin EOF even with an unfinished upload");
+    assert!(status.success(), "clean exit after the drain: {status:?}");
 }
 
 /// CLI-D49: a closed stdout at start-up ends `damsel ui` quietly, with no
