@@ -184,6 +184,16 @@ fn same_bytes_same_id() {
     assert_eq!(server.image_status(&first), StatusCode::OK);
 }
 
+/// A universal binary uploaded twice is one stored image. The stored
+/// image is compared by its complete bytes, not by the selected slice.
+#[test]
+fn same_universal_bytes_same_id() {
+    let server = UiServer::spawn(false);
+    let first = server.upload(fixture_bytes("universal-hello"));
+    let second = server.upload(fixture_bytes("universal-hello"));
+    assert_eq!(first, second, "same universal bytes must map to one image");
+}
+
 /// MAC-D06: a server launched by an app that asks for it exits when its
 /// stdin closes, so it does not outlive a crashed or killed parent.
 #[test]
