@@ -275,3 +275,30 @@ fn large_load_commands_keep_signature() {
     assert_eq!(info.identifier.as_deref(), Some("objc-sample"));
     assert!(info.adhoc, "flags {:#x}", info.flags);
 }
+
+#[test]
+fn load_command_count_beyond_table_returns_promptly() {
+    // A header that declares far more load commands than `sizeofcmds` can
+    // hold, with a first command that does not advance the walk.
+    let mut bytes = vec![0u8; 64];
+    put_u32(&mut bytes, 0, 0xfeed_facf); // MH_MAGIC_64
+    put_u32(&mut bytes, 4, 0x0100_000c); // CPU_TYPE_ARM64
+    put_u32(&mut bytes, 12, 2); // MH_EXECUTE
+    put_u32(&mut bytes, 16, u32::MAX); // ncmds
+    put_u32(&mut bytes, 20, 8); // sizeofcmds
+    put_u32(&mut bytes, 32, 0x7fff_0001); // cmd
+    put_u32(&mut bytes, 36, 0); // cmdsize
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = load_bytes(Some("load-command-count".to_string()), bytes).map(|_| ());
+        let _ = sender.send(result);
+    });
+    let result = receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("loading a 64-byte header must finish within 5 s");
+    assert!(
+        matches!(result, Err(MachoError::MalformedFatBinary(_))),
+        "expected MalformedFatBinary, got {result:?}"
+    );
+}
