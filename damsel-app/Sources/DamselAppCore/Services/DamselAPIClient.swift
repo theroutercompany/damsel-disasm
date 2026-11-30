@@ -49,14 +49,29 @@ public enum DamselClientError: LocalizedError, Equatable, Sendable {
 }
 
 public final class DamselAPIClient {
+    static let sessionTokenHeader = "X-Damsel-Token"
+
     private let baseURL: URL
+    private let sessionToken: String?
     private let session: URLSession
     private let decoder = JSONDecoder()
     private let encoder = JSONEncoder()
 
+    /// `baseURL` is the URL that `damsel-cli ui` prints. Its fragment
+    /// carries the per-launch session token (`#token=...`), which every
+    /// request sends back in a header.
     public init(baseURL: URL, session: URLSession = .shared) {
         self.baseURL = baseURL
+        self.sessionToken = Self.sessionToken(in: baseURL)
         self.session = session
+    }
+
+    static func sessionToken(in url: URL) -> String? {
+        guard let fragment = url.fragment, fragment.hasPrefix("token=") else {
+            return nil
+        }
+        let token = String(fragment.dropFirst("token=".count))
+        return token.isEmpty ? nil : token
     }
 
     public func uploadImage(fileURL: URL) async throws -> ImageUploadResponse {
@@ -185,6 +200,10 @@ public final class DamselAPIClient {
     }
 
     private func send<Response: Decodable>(_ request: URLRequest, as responseType: Response.Type) async throws -> Response {
+        var request = request
+        if let sessionToken {
+            request.setValue(sessionToken, forHTTPHeaderField: Self.sessionTokenHeader)
+        }
         let (data, response) = try await session.data(for: request)
         guard let response = response as? HTTPURLResponse else {
             throw DamselClientError.invalidResponse

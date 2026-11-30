@@ -46,8 +46,10 @@ pub mod arm64 {
         )
     }
 
+    /// `.inst` is the decoder's entry for a word that does not decode;
+    /// executing it raises an undefined-instruction exception.
     pub fn is_trap(lower: &str) -> bool {
-        matches!(lower, "brk" | "hlt" | "udf")
+        matches!(lower, "brk" | "hlt" | "udf" | ".inst")
     }
 
     pub fn is_conditional_branch(lower: &str) -> bool {
@@ -311,17 +313,35 @@ pub mod x86_64 {
         Indirect,
     }
 
+    /// Capstone spells the `notrack`, `bnd` and `rep` prefixes as part of
+    /// the mnemonic (`notrack jmp`, `bnd ret`, `repz ret`). They do not
+    /// change the transfer, so classification looks past them.
+    pub fn strip_prefixes(lower: &str) -> &str {
+        const PREFIXES: &[&str] = &[
+            "notrack ", "bnd ", "rep ", "repe ", "repz ", "repne ", "repnz ",
+        ];
+        let mut rest = lower;
+        while let Some(stripped) = PREFIXES.iter().find_map(|prefix| rest.strip_prefix(prefix)) {
+            rest = stripped;
+        }
+        rest
+    }
+
     pub fn is_return(lower: &str) -> bool {
-        matches!(lower, "ret" | "retf" | "iretd" | "iretq" | "iretw" | "ud1")
-            || lower.starts_with("ret")
+        let lower = strip_prefixes(lower);
+        matches!(lower, "ret" | "retf" | "iretd" | "iretq" | "iretw") || lower.starts_with("ret")
     }
 
     pub fn is_trap(lower: &str) -> bool {
-        matches!(lower, "int3" | "int1" | "into" | "ud2" | "hlt" | "bnd")
-            || lower.starts_with("int ")
+        let lower = strip_prefixes(lower);
+        matches!(
+            lower,
+            "int3" | "int1" | "into" | "ud1" | "ud2" | "hlt" | "bnd"
+        ) || lower.starts_with("int ")
     }
 
     pub fn is_conditional_branch(lower: &str) -> bool {
+        let lower = strip_prefixes(lower);
         const SET: &[&str] = &[
             "jo", "jno", "js", "jns", "je", "jz", "jne", "jnz", "jb", "jc", "jnae",
             "jnb", "jnc", "jae", "jbe", "jna", "ja", "jnbe", "jl", "jnge", "jge",
@@ -332,12 +352,13 @@ pub mod x86_64 {
     }
 
     pub fn is_unconditional_transfer(lower: &str) -> bool {
-        matches!(lower, "jmp" | "ljmp")
+        matches!(strip_prefixes(lower), "jmp" | "ljmp")
     }
 
     /// Classify with target transfer kind. `syscall` is not a terminator
     /// (it returns to the caller) — v1 keeps it `Other`.
     pub fn classify(lower: &str, transfer: Transfer) -> ControlFlowClass {
+        let lower = strip_prefixes(lower);
         if is_return(lower) {
             ControlFlowClass::Return
         } else if is_trap(lower) {
