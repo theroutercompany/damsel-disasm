@@ -55,21 +55,27 @@ pub fn demangle(mangled: &str) -> Option<Demangled> {
     } else if let Some(r) = rest.strip_prefix("SQ") {
         // Equatable protocol
         ("Swift.Equatable", r)
-    } else if let Some(r) = rest.strip_prefix("SR") {
+    } else if let Some(r) = rest.strip_prefix("SY") {
         // RawRepresentable protocol
         ("Swift.RawRepresentable", r)
+    } else if let Some(r) = rest.strip_prefix("SR") {
+        // UnsafeBufferPointer type
+        ("Swift.UnsafeBufferPointer", r)
     } else if let Some(r) = rest.strip_prefix("SE") {
         // Encodable protocol
         ("Swift.Encodable", r)
-    } else if let Some(r) = rest.strip_prefix("SD") {
+    } else if let Some(r) = rest.strip_prefix("Se") {
         // Decodable protocol
         ("Swift.Decodable", r)
+    } else if let Some(r) = rest.strip_prefix("SD") {
+        // Dictionary type
+        ("Swift.Dictionary", r)
     } else if let Some(r) = rest.strip_prefix("SCT") {
         // CaseIterable protocol (three-char)
         ("Swift.CaseIterable", r)
     } else if let Some(r) = rest.strip_prefix("Bo") {
-        // Builtin.Bool witness
-        ("Builtin.Bool", r)
+        // Builtin.NativeObject
+        ("Builtin.NativeObject", r)
     } else {
         parse_identifier(rest)?
     };
@@ -125,7 +131,8 @@ fn parse_identifier(input: &str) -> Option<(&str, &str)> {
     }
     let len: usize = digits.parse().ok()?;
     let rest = &input[digits.len()..];
-    if rest.len() < len {
+    // `len` counts bytes; it must end inside `rest` on a char boundary.
+    if !rest.is_char_boundary(len) {
         return None;
     }
     let (name, remainder) = rest.split_at(len);
@@ -619,15 +626,10 @@ fn read_i32(data: &[u8], offset: usize) -> Option<i32> {
 
 /// Bytes at `vaddr` when any provided section covers them.
 fn bytes_at<'a>(sections: &'a [SwiftSectionBytes], vaddr: u64, len: usize) -> Option<&'a [u8]> {
-    sections
-        .iter()
-        .find(|section| {
-            vaddr >= section.vaddr
-                && vaddr + len as u64 <= section.vaddr + section.bytes.len() as u64
-        })
-        .map(|section| {
-            &section.bytes[(vaddr - section.vaddr) as usize..(vaddr - section.vaddr) as usize + len]
-        })
+    sections.iter().find_map(|section| {
+        let start = usize::try_from(vaddr.checked_sub(section.vaddr)?).ok()?;
+        section.bytes.get(start..start.checked_add(len)?)
+    })
 }
 
 /// Resolve a relative pointer stored at `pointer_vaddr` (in `sections`).
