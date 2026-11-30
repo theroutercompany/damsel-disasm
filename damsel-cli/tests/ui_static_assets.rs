@@ -53,6 +53,33 @@ impl UiServer {
     }
 }
 
+/// Every `getElementById("...")` in the served script names an element of
+/// the served page.
+#[test]
+fn assets_reference_known_ids() {
+    let server = UiServer::spawn();
+    let script = server.asset("/app.js");
+    let page = server.asset("/");
+
+    let ids: Vec<&str> = script
+        .split("getElementById(\"")
+        .skip(1)
+        .map(|rest| rest.split('"').next().expect("closing quote"))
+        .collect();
+    assert!(
+        ids.len() >= 20,
+        "app.js looks up fewer ids than the page needs: {ids:?}"
+    );
+    let missing: Vec<&str> = ids
+        .into_iter()
+        .filter(|id| !page.contains(&format!("id=\"{id}\"")))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "ids missing from index.html: {missing:?}"
+    );
+}
+
 /// WEB-F24: the script marks the listing busy while a request runs, the
 /// stylesheet draws a bar for that state, and the bar stands still for
 /// users who ask for reduced motion.

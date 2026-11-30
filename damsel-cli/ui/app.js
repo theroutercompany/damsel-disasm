@@ -1,7 +1,12 @@
+// index.html loads this file as a module script. `node --test` imports the
+// same file to test the helpers exported at the end; there is no page then,
+// so the functions are only defined and nothing is looked up or wired.
+const inPage = typeof document !== "undefined";
+
 // `damsel ui` prints and opens its URL with a per-launch session token in
 // the fragment. Keep the token for this tab and take it out of the address
 // bar; every API request sends it back.
-const sessionToken = readSessionToken();
+const sessionToken = inPage ? readSessionToken() : null;
 
 function readSessionToken() {
   const match = /(?:^#|&)token=([0-9a-f]+)/.exec(window.location.hash);
@@ -41,7 +46,7 @@ const state = {
   symbolLookupTimer: null,
 };
 
-const elements = {
+const elements = !inPage ? {} : {
   body: document.body,
   dropzone: document.getElementById("dropzone"),
   fileInput: document.getElementById("file-input"),
@@ -1366,15 +1371,18 @@ function installEventHandlers() {
   });
 }
 
-updateTargetControls();
-updateFileSummary();
-renderDisasm();
-renderInspector();
-syncWorkbenchState();
-installEventHandlers();
+if (inPage) {
+  updateTargetControls();
+  updateFileSummary();
+  renderDisasm();
+  renderInspector();
+  syncWorkbenchState();
+  installEventHandlers();
+}
 
 // --- Project Functions Panel (RE Power Wave 7) ---
 (function() {
+  if (!inPage) return;
   const listEl = document.getElementById("function-list");
   const filterEl = document.getElementById("function-filter");
   const sectionEl = document.getElementById("project-functions-section");
@@ -1444,6 +1452,7 @@ installEventHandlers();
 
 // --- Pseudocode Viewer (RE Power Wave 7) ---
 (function() {
+  if (!inPage) return;
   const viewer = document.createElement("div");
   viewer.id = "pseudocode-viewer";
   viewer.style.cssText = "margin-top:1rem;padding:0.75rem;background:#1e1e1e;color:#d4d4d4;border-radius:6px;font-family:monospace;font-size:0.8em;white-space:pre-wrap;display:none;max-height:400px;overflow-y:auto;";
@@ -1499,3 +1508,6 @@ installEventHandlers();
   window.hidePseudocode = hidePseudocode;
   window.setPseudocodeProject = (p) => { currentProject = p; };
 })();
+
+// Pure helpers, for the tests in ui/test/. The page imports nothing from here.
+export { addressBigInt, escapeHtml, formatAddress, formatValue };

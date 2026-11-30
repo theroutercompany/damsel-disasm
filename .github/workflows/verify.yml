@@ -849,3 +849,20 @@ jobs:
         run: swift build
       - name: Test
         run: swift test
+
+  web-ui:
+    name: web ui tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # damsel-cli/ui/app.js is tested as it is served: no package.json and
+      # no build step. Node 22 takes test files or a glob, not a directory.
+      - name: Run web UI tests
+        run: |
+          node --version
+          node --test "damsel-cli/ui/test/*.test.mjs"
