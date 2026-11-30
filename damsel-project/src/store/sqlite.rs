@@ -12,7 +12,7 @@ use super::{Create, ProjectStore, SourceRecord, StoreError, TypedStore};
 use crate::facts::AnalysisFact;
 use crate::object::ObjectId;
 use crate::project::AnalysisProjectMeta;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
 
 pub struct SqliteStore {
@@ -79,6 +79,42 @@ pub fn open(
     }
 
     Ok(SqliteStore { conn })
+}
+
+/// See [`super::is_project_store`].
+pub fn is_project_store(path: &Path) -> bool {
+    // A plain read-only open of a WAL database creates `-wal` and `-shm`.
+    // `immutable=1` reads the main file with no locks and no side files, but
+    // it ignores frames still in a `-wal`, so an empty schema only counts
+    // when no such frames exist.
+    let Some(path_text) = path.to_str() else {
+        return false;
+    };
+    let uri = format!(
+        "file:{}?immutable=1",
+        path_text
+            .replace('%', "%25")
+            .replace('?', "%3f")
+            .replace('#', "%23")
+    );
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+    let Ok(conn) = Connection::open_with_flags(uri, flags) else {
+        return false;
+    };
+    let schema: Result<(i64, bool), _> = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(type = 'table' AND name = 'project_meta'), 0) > 0
+         FROM sqlite_master",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    );
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let wal_has_frames = std::fs::metadata(wal).is_ok_and(|meta| meta.len() > 0);
+    match schema {
+        Ok((_, true)) => true,
+        Ok((0, false)) => !wal_has_frames,
+        _ => false,
+    }
 }
 
 impl SqliteStore {
@@ -549,6 +585,13 @@ mod tests {
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
         drop(conn);
         assert!(check(&empty));
+
+        // Frames still in a `-wal` may hold tables the main file lacks.
+        let pending = root.path().join("pending/project.db");
+        std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+        std::fs::copy(&empty, &pending).unwrap();
+        std::fs::write(root.path().join("pending/project.db-wal"), [1u8; 64]).unwrap();
+        assert!(!check(&pending));
 
         let foreign = root.path().join("foreign/project.db");
         std::fs::create_dir_all(foreign.parent().unwrap()).unwrap();
