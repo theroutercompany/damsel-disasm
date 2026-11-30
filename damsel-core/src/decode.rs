@@ -772,7 +772,11 @@ pub fn decode_x86_64_with_limit(
                     }
                 }
                 X86OperandType::Mem(ref mem) => Operand::Memory {
-                    base: reg_name(mem.base()),
+                    base: segmented_base(
+                        reg_name(mem.segment()),
+                        reg_name(mem.base()),
+                        cs.reg_name(mem.index()).is_some(),
+                    ),
                     index: cs.reg_name(mem.index()),
                     index_modifier: (mem.scale() > 1)
                         .then(|| format!("*{}", mem.scale()))
@@ -802,6 +806,19 @@ pub fn decode_x86_64_with_limit(
     }
 
     Ok(instructions)
+}
+
+/// In 64-bit mode only an `fs` or `gs` override changes the address: it adds
+/// the thread-local segment base. `fs:[0x28]` gets base `fs`, which the IR
+/// reads as a segment-relative address. With a base or index register the
+/// base is spelled `fs:rax` (or `fs:`), which no consumer reads as a plain
+/// register.
+fn segmented_base(segment: String, base: String, has_index: bool) -> String {
+    match segment.as_str() {
+        "fs" | "gs" if base.is_empty() && !has_index => segment,
+        "fs" | "gs" => format!("{segment}:{base}"),
+        _ => base,
+    }
 }
 
 fn format_memory_operand(

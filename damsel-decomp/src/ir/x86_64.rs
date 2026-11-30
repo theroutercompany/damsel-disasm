@@ -2,32 +2,52 @@ use super::{
     IrBinOp, IrBlock, IrCallTarget, IrCondition, IrExpr, IrFunction, IrStatement, IrTerminator,
     IrValue, memory_expr_from, operand_expr, register_of,
 };
+use damsel_core::semantics_x86_64 as sem;
 use damsel_core::{DecodedInstruction, Operand};
+use std::borrow::Cow;
 
-fn simd_compare(instruction: &DecodedInstruction, op: IrBinOp) -> Option<IrStatement> {
-    let dest = instruction.operands.first().and_then(register_of)?;
-    let src = instruction.operands.get(1).and_then(register_of)?;
-    Some(IrStatement::Assign {
-        destination: dest.clone(),
-        expression: IrExpr::BinOp {
-            op,
-            lhs: Box::new(IrExpr::Value(IrValue::Register(dest))),
-            rhs: Box::new(IrExpr::Value(IrValue::Register(src))),
-        },
-    })
+// ---------------------------------------------------------------------------
+// x86-64 lift (Wave 6; shares the D1 vocabulary). An instruction lifts to IR
+// with exactly its meaning, or to an `Unknown` statement followed by an
+// unknown value for every register it writes (operand or implicit), so no
+// older value survives an unmodelled write.
+//
+// Flags: `cmp`, `test` and `ptest` write a `flags` statement. The other
+// writers are recorded and resolved at the next conditional branch of the
+// block: after `and`/`or`/`xor` the flags equal `cmp result, 0`; after
+// `add`/`sub`/`inc`/`dec`/`neg`/`shl`/`shr` only ZF is known (the zero test of
+// the result), so `je`/`jne` test the result register and every other
+// condition stays raw. Any other writer, call or unmodelled op makes the
+// condition raw.
+// ---------------------------------------------------------------------------
+
+/// The IR name of the x86 stack pointer. The arm64 lift, the frame pass, the
+/// emulator and the renderer all use `sp`. Capstone's 16-bit `sp` (the low
+/// half of rsp) never reaches the IR under this name: an instruction that
+/// names it is left unmodelled.
+const STACK_POINTER: &str = "sp";
+
+/// How a lifted instruction leaves the flags.
+enum Flags {
+    Unchanged,
+    /// The flags are those of `cmp` (Sub) or `test` (And) on the operands.
+    Exact(IrExpr),
+    /// The flags are written. `zero` names a register whose zero test is ZF
+    /// until the register is written again. `logical`: CF and OF are clear,
+    /// so the flags equal `cmp zero, 0`.
+    Written { zero: Option<String>, logical: bool },
 }
 
-// ---------------------------------------------------------------------------
-// x86-64 lift (Wave 6; shares the D1 vocabulary). Floor set: mov/movabs
-// (reg↔imm/reg/mem), lea, add/sub/and/or/xor/shl/shr, call (direct via
-// references, indirect → Unknown target), ret/jmp/jcc/trap terminators.
-// Indexed memory (base+index*scale) stays `Unknown` until D2 models
-// scale — never guessed.
-// ---------------------------------------------------------------------------
+/// The last flag writer of the current block without a `flags` statement.
+struct FlagWriter {
+    mnemonic: String,
+    zero: Option<String>,
+    logical: bool,
+    /// Statement index just after the writer's own statements.
+    end: usize,
+}
 
 pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
-    use damsel_core::semantics_x86_64 as sem;
-
     let mut blocks: Vec<IrBlock> = Vec::new();
     let mut current = IrBlock {
         id: 0,
@@ -36,29 +56,36 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
         terminator: IrTerminator::WindowEnd,
     };
     let mut unknown_count = 0usize;
+    let mut writer: Option<FlagWriter> = None;
 
-    for instruction in instructions {
-        let lower = instruction.mnemonic.to_ascii_lowercase();
-        let site = instruction.address;
+    for original in instructions {
+        let lower = original.mnemonic.to_ascii_lowercase();
+        let op = sem::strip_prefixes(&lower);
+        let site = original.address;
 
-        // Terminator first (x86 terminators emit no statements).
+        // Terminator first (x86 terminators emit no statements of their own).
         if sem::is_return(&lower)
-            || matches!(lower.as_str(), "jmp" | "ljmp")
+            || sem::is_unconditional_transfer(&lower)
             || sem::is_conditional_branch(&lower)
             || sem::is_trap(&lower)
         {
-            let next = instruction.address + instruction.size as u64;
+            let next = original.address + original.size as u64;
             let terminator = if sem::is_return(&lower) {
                 IrTerminator::Return
             } else if sem::is_trap(&lower) {
                 IrTerminator::Trap
-            } else if let Some(target) = instruction.references.iter().find_map(|r| match r {
+            } else if let Some(target) = original.references.iter().find_map(|r| match r {
                 damsel_core::Reference::Branch { target } => Some(*target),
                 _ => None,
             }) {
                 if sem::is_conditional_branch(&lower) {
                     IrTerminator::CondBranch {
-                        condition: IrCondition::Raw(lower.clone()),
+                        condition: branch_condition(
+                            original,
+                            op,
+                            &mut current.statements,
+                            writer.take(),
+                        ),
                         taken: target,
                         fallthrough: next,
                     }
@@ -80,6 +107,7 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
                     terminator: IrTerminator::WindowEnd,
                 },
             ));
+            writer = None;
             unknown_count += usize::from(matches!(
                 blocks.last().unwrap().terminator,
                 IrTerminator::Unknown { .. }
@@ -87,506 +115,47 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
             continue;
         }
 
-        let binary_op = match lower.as_str() {
-            "add" => Some(IrBinOp::Add),
-            "sub" => Some(IrBinOp::Sub),
-            "and" => Some(IrBinOp::And),
-            "or" => Some(IrBinOp::Or),
-            "xor" => Some(IrBinOp::Xor),
-            "shl" => Some(IrBinOp::Shl),
-            "shr" => Some(IrBinOp::Shr),
-            _ => None,
-        };
-        let destination = instruction.operands.first().and_then(register_of);
-
-        // cmp/test write flags without a register destination — model
-        // as an assignment to the synthetic `flags` register so D4 can
-        // resolve jcc conditions later.
-        let flag_op = match lower.as_str() {
-            "cmp" => Some(IrBinOp::Sub),
-            "test" => Some(IrBinOp::And),
-            _ => None,
-        };
-        // Memory-destination arithmetic: add [rax], 5 → Load temp,
-        // Store temp+5 (read-modify-write).
-        if let Some(op) = binary_op {
-            if matches!(instruction.operands.first(), Some(Operand::Memory { .. })) {
-                if let Some(address) = instruction.operands.first().and_then(memory_expr_from) {
-                    let temp = "_mem";
-                    let value = operand_expr(instruction.operands.get(1));
-                    let statement = IrStatement::Store {
-                        address,
-                        value: IrExpr::BinOp {
-                            op,
-                            lhs: Box::new(IrExpr::Value(IrValue::Register(temp.to_string()))),
-                            rhs: Box::new(value),
-                        },
-                    };
-                    current.statements.push(IrStatement::Load {
-                        destination: temp.to_string(),
-                        address: instruction
-                            .operands
-                            .first()
-                            .and_then(memory_expr_from)
-                            .unwrap_or(IrExpr::Value(IrValue::Unknown("mem".to_string()))),
-                    });
-                    current.statements.push(statement);
-                    continue;
+        let instruction = canonical_stack_pointer(original);
+        let lifted = instruction
+            .as_deref()
+            .and_then(|instruction| lift_instruction(instruction, op, &lower));
+        match lifted {
+            Some((statements, flags)) => {
+                current.statements.extend(statements);
+                match flags {
+                    Flags::Unchanged => {}
+                    Flags::Exact(expression) => {
+                        current.statements.push(assign("flags", expression));
+                        writer = None;
+                    }
+                    Flags::Written { zero, logical } => {
+                        writer = Some(FlagWriter {
+                            mnemonic: op.to_string(),
+                            zero,
+                            logical,
+                            end: current.statements.len(),
+                        });
+                    }
                 }
             }
-        }
-        let statement = if let Some(op) = flag_op {
-            Some(IrStatement::Assign {
-                destination: "flags".to_string(),
-                expression: IrExpr::BinOp {
-                    op,
-                    lhs: Box::new(operand_expr(instruction.operands.first())),
-                    rhs: Box::new(operand_expr(instruction.operands.get(1))),
-                },
-            })
-        } else if let (Some(op), Some(dst)) = (binary_op, destination.clone()) {
-            Some(IrStatement::Assign {
-                destination: dst,
-                expression: IrExpr::BinOp {
-                    op,
-                    lhs: Box::new(operand_expr(instruction.operands.first())),
-                    rhs: Box::new(operand_expr(instruction.operands.get(1))),
-                },
-            })
-        } else {
-            match lower.as_str() {
-                "movzx" | "movsx" | "movsxd" => {
-                    // Zero/sign-extend from narrow to wide register.
-                    let destination = destination.clone();
-                    let source = operand_expr(instruction.operands.get(1));
-                    destination.map(|dst| IrStatement::Assign {
-                        destination: dst,
-                        // v1: the extension kind is visible in the
-                        // mnemonic; D2 types will model the width cast.
-                        expression: if lower == "movzx" {
-                            source
-                        } else {
-                            IrExpr::BinOp {
-                                op: IrBinOp::Sub,
-                                lhs: Box::new(source),
-                                rhs: Box::new(IrExpr::Value(IrValue::Const(0))),
-                            }
-                        },
-                    })
-                }
-                "mov" | "movabs" | "movq" | "movl" => {
-                    let first = instruction.operands.first();
-                    let second = instruction.operands.get(1);
-                    match (first, second) {
-                        (Some(dst_op), Some(src_op)) => {
-                            if let Some(dst) = register_of(dst_op) {
-                                if matches!(src_op, Operand::Memory { .. }) {
-                                    memory_expr_from(src_op).map(|address| IrStatement::Load {
-                                        destination: dst,
-                                        address,
-                                    })
-                                } else {
-                                    Some(IrStatement::Assign {
-                                        destination: dst,
-                                        expression: operand_expr(Some(src_op)),
-                                    })
-                                }
-                            } else if let (Some(address), Some(value)) =
-                                (memory_expr_from(dst_op), operand_expr_opt(Some(src_op)))
-                            {
-                                Some(IrStatement::Store { address, value })
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    }
-                }
-                "lea" => {
-                    // lea reg, [rip+disp] → constant (decoder resolved
-                    // the absolute target into a Data reference).
-                    // lea reg, [base+disp] → address expression.
-                    let destination = destination.clone();
-                    let rip_target = instruction.references.iter().find_map(|r| match r {
-                        damsel_core::Reference::Data { target } => Some(*target),
-                        _ => None,
-                    });
-                    if let (Some(dst), Some(target)) = (destination, rip_target) {
-                        Some(IrStatement::Assign {
-                            destination: dst,
-                            expression: IrExpr::Value(IrValue::Const(target)),
-                        })
-                    } else {
-                        instruction
-                            .operands
-                            .get(1)
-                            .and_then(memory_expr_from)
-                            .map(|address| IrStatement::Assign {
-                                destination: instruction
-                                    .operands
-                                    .first()
-                                    .and_then(register_of)
-                                    .unwrap_or_default(),
-                                expression: address,
-                            })
-                    }
-                }
-                "call" | "lcall" => {
-                    let target = instruction.references.iter().find_map(|r| match r {
-                        damsel_core::Reference::Call { target } => {
-                            Some(IrCallTarget::Function(*target))
-                        }
-                        damsel_core::Reference::IndirectCall { via } => {
-                            Some(IrCallTarget::Unknown(via.clone()))
-                        }
-                        _ => None,
-                    });
-                    target.map(|target| IrStatement::Call { target, site })
-                }
-                "xchg" => {
-                    // v1: swap as two assignments through a temp.
-                    let (a, b) = (
-                        instruction.operands.first().and_then(register_of),
-                        instruction.operands.get(1).and_then(register_of),
-                    );
-                    if let (Some(a), Some(b)) = (a, b) {
-                        current.statements.push(IrStatement::Assign {
-                            destination: "_tmp".into(),
-                            expression: IrExpr::Value(IrValue::Register(a.clone())),
-                        });
-                        current.statements.push(IrStatement::Assign {
-                            destination: a,
-                            expression: IrExpr::Value(IrValue::Register(b.clone())),
-                        });
-                        current.statements.push(IrStatement::Assign {
-                            destination: b,
-                            expression: IrExpr::Value(IrValue::Register("_tmp".into())),
-                        });
-                    }
-                    None // handled inline
-                }
-                "imul" | "mul" => {
-                    // v1: single-operand imul/mul = dest = dest * src
-                    let destination = destination.clone();
-                    let source = operand_expr(instruction.operands.get(1));
-                    destination.map(|dst| {
-                        if instruction.operands.len() >= 2 {
-                            IrStatement::Assign {
-                                destination: dst.clone(),
-                                expression: IrExpr::BinOp {
-                                    op: IrBinOp::Mul,
-                                    lhs: Box::new(IrExpr::Value(IrValue::Register(dst))),
-                                    rhs: Box::new(source),
-                                },
-                            }
-                        } else {
-                            IrStatement::Assign {
-                                destination: dst,
-                                expression: IrExpr::Value(IrValue::Register("rax".into())),
-                            }
-                        }
-                    })
-                }
-                "cdq" | "cqo" | "cdqe" => {
-                    // Sign-extend eax→edx:eax (or rax→rdx:rax).
-                    let (src, dst) = if lower == "cdq" {
-                        ("eax", "edx")
-                    } else if lower == "cqo" {
-                        ("rax", "rdx")
-                    } else {
-                        ("eax", "rax")
-                    };
-                    Some(IrStatement::Assign {
-                        destination: dst.to_string(),
-                        expression: IrExpr::Value(IrValue::Register(src.to_string())),
-                    })
-                }
-                "leave" => {
-                    // leave = mov rsp, rbp; pop rbp
-                    Some(IrStatement::Assign {
-                        destination: "rsp".into(),
-                        expression: IrExpr::Value(IrValue::Register("rbp".into())),
-                    })
-                }
-                "movs" | "movsb" | "movsw" | "movsd" | "movsq" => {
-                    // String move: rdi = rsi (simplified; direction flag
-                    // and memory semantics in the string-ops slice).
-                    Some(IrStatement::Assign {
-                        destination: "rdi".into(),
-                        expression: IrExpr::Value(IrValue::Register("rsi".into())),
-                    })
-                }
-                "stos" | "stosb" | "stosw" | "stosd" | "stosq" => {
-                    // String store: [rdi] = rax (simplified).
-                    Some(IrStatement::Store {
-                        address: IrExpr::AddrOf {
-                            base: "rdi".into(),
-                            displacement: 0,
-                        },
-                        value: IrExpr::Value(IrValue::Register("rax".into())),
-                    })
-                }
-                "nop" | "nopl" | "endbr64" => {
-                    // Explicit no-ops: consume a statement slot, no effect.
-                    Some(IrStatement::Assign {
-                        destination: "_nop".to_string(),
-                        expression: IrExpr::Value(IrValue::Const(0)),
-                    })
-                }
-                // SIMD floor set (Wave 6 D-4 quality; SSE2/SSE4.1):
-                // the vector instructions used by glibc strlen/strcmp/
-                // memcpy fast paths. Modeled as readable pseudo-ops —
-                // the vector semantics are described, not simulated.
-                "movdqa" | "movdqu" | "movaps" | "movups" | "movdqu8" | "movd" => {
-                    // Vector move: reg←reg, reg←[mem], or [mem]←reg.
-                    if let Some(dest_reg) = instruction.operands.first().and_then(register_of) {
-                        if let Some(src_reg) = instruction.operands.get(1).and_then(register_of) {
-                            Some(IrStatement::Assign {
-                                destination: dest_reg,
-                                expression: IrExpr::Value(IrValue::Register(src_reg)),
-                            })
-                        } else if let Some(address) =
-                            instruction.operands.get(1).and_then(memory_expr_from)
-                        {
-                            Some(IrStatement::Load {
-                                destination: dest_reg,
-                                address,
-                            })
-                        } else {
-                            None
-                        }
-                    } else if let Some(address) =
-                        instruction.operands.first().and_then(memory_expr_from)
-                    {
-                        let src = instruction
-                            .operands
-                            .get(1)
-                            .and_then(register_of)
-                            .map(|r| IrExpr::Value(IrValue::Register(r)))
-                            .unwrap_or(IrExpr::Value(IrValue::Const(0)));
-                        Some(IrStatement::Store {
-                            address,
-                            value: src,
-                        })
-                    } else {
-                        None
-                    }
-                }
-                "pxor" | "xorps" | "xorpd" => {
-                    // pxor xmm0, xmm0 (self-zero) is the common idiom.
-                    let dest = instruction.operands.first().and_then(register_of);
-                    let src = instruction.operands.get(1).and_then(register_of);
-                    if dest.is_some() && dest == src {
-                        Some(IrStatement::Assign {
-                            destination: dest.unwrap_or_default(),
-                            expression: IrExpr::Value(IrValue::Const(0)),
-                        })
-                    } else if let (Some(d), Some(s)) = (dest, src) {
-                        Some(IrStatement::Assign {
-                            destination: d.clone(),
-                            expression: IrExpr::BinOp {
-                                op: IrBinOp::Xor,
-                                lhs: Box::new(IrExpr::Value(IrValue::Register(d))),
-                                rhs: Box::new(IrExpr::Value(IrValue::Register(s))),
-                            },
-                        })
-                    } else {
-                        None
-                    }
-                }
-                "pcmpeqb" | "pcmpeqw" | "pcmpeqd" | "pcmpeqq" => {
-                    // Element-wise equality mask: dest = (dest == src).
-                    simd_compare(instruction, IrBinOp::CmpEq)
-                }
-                "pcmpgtb" | "pcmpgtw" | "pcmpgtd" | "pcmpgtq" => {
-                    // Element-wise greater-than: dest = (dest > src).
-                    simd_compare(instruction, IrBinOp::CmpGt)
-                }
-                "pmovmskb" => {
-                    // Byte-mask extract: gpr = high-bit mask of each
-                    // byte in xmm. Modeled as reading the integer view
-                    // of the vector register.
-                    let dest = instruction.operands.first().and_then(register_of);
-                    let src = instruction.operands.get(1).and_then(register_of);
-                    (dest.zip(src)).map(|(d, s)| IrStatement::Load {
-                        destination: d,
-                        address: IrExpr::AddrOf {
-                            base: s,
-                            displacement: 0,
-                        },
-                    })
-                }
-                "psrldq" | "pslldq" => {
-                    // Byte-wise 128-bit shift: dest = dest << / >> imm bytes.
-                    let op = if lower == "pslldq" {
-                        IrBinOp::Shl
-                    } else {
-                        IrBinOp::Shr
-                    };
-                    let dest = instruction.operands.first().and_then(register_of);
-                    let count = instruction.operands.get(1).and_then(|o| match o {
-                        Operand::ImmediateUnsigned(v) => Some(*v),
-                        Operand::ImmediateSigned(v) => Some(v.unsigned_abs()),
-                        _ => None,
-                    });
-                    (dest.zip(count)).map(|(d, c)| IrStatement::Assign {
-                        destination: d.clone(),
-                        expression: IrExpr::BinOp {
-                            op,
-                            lhs: Box::new(IrExpr::Value(IrValue::Register(d))),
-                            rhs: Box::new(IrExpr::Value(IrValue::Const(c))),
-                        },
-                    })
-                }
-                "psubb" | "psubw" | "psubd" | "psubq" | "paddb" | "paddw" | "paddd" | "paddq" => {
-                    // Packed integer add/sub: element-wise, modeled as
-                    // scalar add/sub on the vector register.
-                    let op = if lower.starts_with("padd") {
-                        IrBinOp::Add
-                    } else {
-                        IrBinOp::Sub
-                    };
-                    let dest = instruction.operands.first().and_then(register_of);
-                    let src_reg = instruction.operands.get(1).and_then(register_of);
-                    (dest.zip(src_reg)).map(|(d, sr)| IrStatement::Assign {
-                        destination: d.clone(),
-                        expression: IrExpr::BinOp {
-                            op,
-                            lhs: Box::new(IrExpr::Value(IrValue::Register(d))),
-                            rhs: Box::new(IrExpr::Value(IrValue::Register(sr))),
-                        },
-                    })
-                }
-                "por" | "pand" | "pandn" => {
-                    // Packed bitwise ops: element-wise, same as scalar.
-                    let op = match lower.as_str() {
-                        "por" => IrBinOp::Or,
-                        "pand" => IrBinOp::And,
-                        _ => IrBinOp::And, // pandn: AND-NOT, approximated
-                    };
-                    let dest = instruction.operands.first().and_then(register_of);
-                    let src = instruction.operands.get(1).and_then(register_of);
-                    (dest.zip(src)).map(|(d, sr)| IrStatement::Assign {
-                        destination: d.clone(),
-                        expression: IrExpr::BinOp {
-                            op,
-                            lhs: Box::new(IrExpr::Value(IrValue::Register(d))),
-                            rhs: Box::new(IrExpr::Value(IrValue::Register(sr))),
-                        },
-                    })
-                }
-                "movlpd" | "movhpd" | "movlps" | "movhps" => {
-                    // Partial vector load/store (low/high 64 bits).
-                    if let Some(dest_reg) = instruction.operands.first().and_then(register_of) {
-                        if let Some(address) =
-                            instruction.operands.get(1).and_then(memory_expr_from)
-                        {
-                            Some(IrStatement::Load {
-                                destination: dest_reg,
-                                address,
-                            })
-                        } else {
-                            None
-                        }
-                    } else if let Some(address) =
-                        instruction.operands.first().and_then(memory_expr_from)
-                    {
-                        let src = instruction
-                            .operands
-                            .get(1)
-                            .and_then(register_of)
-                            .map(|r| IrExpr::Value(IrValue::Register(r)))
-                            .unwrap_or(IrExpr::Value(IrValue::Const(0)));
-                        Some(IrStatement::Store {
-                            address,
-                            value: src,
-                        })
-                    } else {
-                        None
-                    }
-                }
-                "bsf" | "bsr" | "tzcnt" | "lzcnt" => {
-                    // Bit scan: dest = index of first/last set bit in
-                    // src. Model as reading the integer view of src.
-                    let dest = instruction.operands.first().and_then(register_of);
-                    let _src = instruction.operands.get(1).and_then(|op| {
-                        register_of(op).or_else(|| memory_expr_from(op).map(|_| String::new()))
-                    });
-                    // For memory sources, load from the address.
-                    if let Some(d) = dest {
-                        if let Some(address) =
-                            instruction.operands.get(1).and_then(memory_expr_from)
-                        {
-                            Some(IrStatement::Load {
-                                destination: d,
-                                address,
-                            })
-                        } else if let Some(s) = instruction.operands.get(1).and_then(register_of) {
-                            Some(IrStatement::Load {
-                                destination: d,
-                                address: IrExpr::AddrOf {
-                                    base: s,
-                                    displacement: 0,
-                                },
-                            })
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                }
-                "ptest" => {
-                    // Packed test: ZF = (dest AND src) == 0; CF = (dest
-                    // AND NOT src) == 0. Model the AND (flag substrate).
-                    let lhs = instruction.operands.first().and_then(register_of);
-                    let rhs = instruction.operands.get(1).and_then(register_of);
-                    (lhs.zip(rhs)).map(|(l, r)| IrStatement::Assign {
-                        destination: "flags".to_string(),
-                        expression: IrExpr::BinOp {
-                            op: IrBinOp::And,
-                            lhs: Box::new(IrExpr::Value(IrValue::Register(l))),
-                            rhs: Box::new(IrExpr::Value(IrValue::Register(r))),
-                        },
-                    })
-                }
-                "push" | "pop" => {
-                    // Stack discipline: push = Store [&sp-8] = reg,
-                    // pop = Load reg [&sp]. v1 keeps sp adjustment
-                    // implicit (the frame analyzer reads explicit
-                    // sub/add sp); direction is the operand position.
-                    let register = instruction.operands.first().and_then(register_of);
-                    register.map(|register| {
-                        if lower == "push" {
-                            IrStatement::Store {
-                                address: IrExpr::AddrOf {
-                                    base: "sp".to_string(),
-                                    displacement: -8,
-                                },
-                                value: IrExpr::Value(IrValue::Register(register)),
-                            }
-                        } else {
-                            IrStatement::Load {
-                                destination: register,
-                                address: IrExpr::AddrOf {
-                                    base: "sp".to_string(),
-                                    displacement: 0,
-                                },
-                            }
-                        }
-                    })
-                }
-                _ => None,
-            }
-        };
-
-        match statement {
-            Some(statement) => current.statements.push(statement),
             None => {
+                let source = instruction.as_deref().unwrap_or(original);
                 unknown_count += 1;
                 current.statements.push(IrStatement::Unknown {
-                    mnemonic: lower,
+                    mnemonic: unknown_text(source, &lower),
                     site,
+                });
+                for register in written_registers(source, op, &lower) {
+                    current.statements.push(assign(
+                        &register,
+                        IrExpr::Value(IrValue::Unknown(op.to_string())),
+                    ));
+                }
+                writer = Some(FlagWriter {
+                    mnemonic: op.to_string(),
+                    zero: None,
+                    logical: false,
+                    end: current.statements.len(),
                 });
             }
         }
@@ -603,6 +172,662 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
     }
 }
 
-fn operand_expr_opt(operand: Option<&Operand>) -> Option<IrExpr> {
-    operand.map(|o| operand_expr(Some(o)))
+/// Lift one non-terminator. `None` means no exact lift.
+fn lift_instruction(
+    instruction: &DecodedInstruction,
+    op: &str,
+    lower: &str,
+) -> Option<(Vec<IrStatement>, Flags)> {
+    let operands = &instruction.operands;
+    let first = operands.first();
+    let second = operands.get(1);
+    let destination = first.and_then(register_of);
+
+    // `rep`, `lock` and the other prefixes change the meaning of everything
+    // but a call.
+    if lower != op && !matches!(op, "call" | "lcall") {
+        return None;
+    }
+    if operands.iter().any(|operand| {
+        matches!(operand, Operand::Memory { .. }) && memory_address(instruction, operand).is_none()
+    }) {
+        return None;
+    }
+
+    let lifted = match op {
+        "add" | "sub" | "and" | "or" | "xor" => {
+            let bin_op = match op {
+                "add" => IrBinOp::Add,
+                "sub" => IrBinOp::Sub,
+                "and" => IrBinOp::And,
+                "or" => IrBinOp::Or,
+                _ => IrBinOp::Xor,
+            };
+            let value = operand_expr(second);
+            if matches!(first, Some(Operand::Memory { .. })) {
+                // Read-modify-write: add [rax], 5 → load, then store the sum.
+                let address = memory_address(instruction, first?)?;
+                let temp = "_mem";
+                (
+                    vec![
+                        IrStatement::Load {
+                            destination: temp.to_string(),
+                            address: address.clone(),
+                        },
+                        IrStatement::Store {
+                            address,
+                            value: bin(bin_op, reg(temp), value),
+                        },
+                    ],
+                    Flags::Written {
+                        zero: None,
+                        logical: false,
+                    },
+                )
+            } else {
+                let dst = destination?;
+                (
+                    vec![assign(&dst, bin(bin_op, reg(&dst), value))],
+                    Flags::Written {
+                        zero: Some(dst),
+                        logical: matches!(op, "and" | "or" | "xor"),
+                    },
+                )
+            }
+        }
+        "shl" | "shr" => {
+            let dst = destination?;
+            let mask = if register_width(&dst)? == 64 { 0x3f } else { 0x1f };
+            let (count, flags) = match second? {
+                Operand::ImmediateUnsigned(count) => {
+                    let count = count & mask;
+                    // A masked count of 0 leaves the flags alone.
+                    let flags = if count == 0 {
+                        Flags::Unchanged
+                    } else {
+                        Flags::Written {
+                            zero: Some(dst.clone()),
+                            logical: false,
+                        }
+                    };
+                    (konst(count), flags)
+                }
+                Operand::Register(count) => (
+                    bin(IrBinOp::And, reg(count), konst(mask)),
+                    Flags::Written {
+                        zero: None,
+                        logical: false,
+                    },
+                ),
+                _ => return None,
+            };
+            let shift = if op == "shl" {
+                IrBinOp::Shl
+            } else {
+                IrBinOp::Shr
+            };
+            (vec![assign(&dst, bin(shift, reg(&dst), count))], flags)
+        }
+        "inc" | "dec" | "neg" => {
+            let dst = destination?;
+            let expression = match op {
+                "inc" => bin(IrBinOp::Add, reg(&dst), konst(1)),
+                "dec" => bin(IrBinOp::Sub, reg(&dst), konst(1)),
+                _ => bin(IrBinOp::Sub, konst(0), reg(&dst)),
+            };
+            (
+                vec![assign(&dst, expression)],
+                Flags::Written {
+                    zero: Some(dst),
+                    logical: false,
+                },
+            )
+        }
+        "not" => {
+            let dst = destination?;
+            let mask = u64::MAX >> (64 - register_width(&dst)?);
+            (
+                vec![assign(&dst, bin(IrBinOp::Xor, reg(&dst), konst(mask)))],
+                Flags::Unchanged,
+            )
+        }
+        "cmp" | "test" => {
+            let bin_op = if op == "cmp" {
+                IrBinOp::Sub
+            } else {
+                IrBinOp::And
+            };
+            (
+                Vec::new(),
+                Flags::Exact(bin(bin_op, operand_expr(first), operand_expr(second))),
+            )
+        }
+        "imul" => {
+            let dst = destination?;
+            let product = match operands.as_slice() {
+                [_, source] => bin(IrBinOp::Mul, reg(&dst), operand_expr(Some(source))),
+                [_, source, factor] => bin(
+                    IrBinOp::Mul,
+                    operand_expr(Some(source)),
+                    operand_expr(Some(factor)),
+                ),
+                // One operand: edx:eax = eax * source.
+                _ => return None,
+            };
+            (
+                vec![assign(&dst, product)],
+                Flags::Written {
+                    zero: None,
+                    logical: false,
+                },
+            )
+        }
+        "mov" | "movabs" => {
+            let (first, second) = (first?, second?);
+            let statement = if let Some(dst) = register_of(first) {
+                if matches!(second, Operand::Memory { .. }) {
+                    IrStatement::Load {
+                        destination: dst,
+                        address: memory_address(instruction, second)?,
+                    }
+                } else {
+                    assign(&dst, operand_expr(Some(second)))
+                }
+            } else {
+                IrStatement::Store {
+                    address: memory_address(instruction, first)?,
+                    value: operand_expr(Some(second)),
+                }
+            };
+            (vec![statement], Flags::Unchanged)
+        }
+        "movzx" => {
+            // Zero extension: the narrow value assigned to the wide register.
+            let dst = destination?;
+            (vec![assign(&dst, operand_expr(second))], Flags::Unchanged)
+        }
+        "lea" => {
+            // lea computes the address only: a segment override adds nothing.
+            let dst = destination?;
+            let address = match second? {
+                Operand::Memory { base, .. } if base == "fs" || base == "gs" => return None,
+                memory => memory_address(instruction, memory)?,
+            };
+            (vec![assign(&dst, address)], Flags::Unchanged)
+        }
+        "call" | "lcall" => {
+            let target = instruction.references.iter().find_map(|r| match r {
+                damsel_core::Reference::Call { target } => Some(IrCallTarget::Function(*target)),
+                damsel_core::Reference::IndirectCall { via } => {
+                    Some(IrCallTarget::Unknown(via.clone()))
+                }
+                _ => None,
+            })?;
+            // The callee does not preserve the flags.
+            (
+                vec![IrStatement::Call {
+                    target,
+                    site: instruction.address,
+                }],
+                Flags::Written {
+                    zero: None,
+                    logical: false,
+                },
+            )
+        }
+        "xchg" => {
+            let a = first.and_then(register_of)?;
+            let b = second.and_then(register_of)?;
+            (
+                vec![
+                    assign("_tmp", reg(&a)),
+                    assign(&a, reg(&b)),
+                    assign(&b, reg("_tmp")),
+                ],
+                Flags::Unchanged,
+            )
+        }
+        "leave" => (
+            // mov rsp, rbp; pop rbp
+            vec![
+                assign(STACK_POINTER, reg("rbp")),
+                IrStatement::Load {
+                    destination: "rbp".to_string(),
+                    address: stack_slot(0),
+                },
+                adjust_stack(IrBinOp::Add, 8),
+            ],
+            Flags::Unchanged,
+        ),
+        "push" => {
+            // The store addresses the old stack pointer, so `push rsp` pushes
+            // the value it had before the instruction.
+            let (value, size) = match first? {
+                Operand::Register(register) => (reg(register), register_width(register)? / 8),
+                // push imm8 (6a ib, 2 bytes) and push imm32 (68 id, 5 bytes)
+                // store 8 bytes; the 16-bit forms are 3 and 4 bytes.
+                immediate @ (Operand::ImmediateUnsigned(_) | Operand::ImmediateSigned(_))
+                    if matches!(instruction.size, 2 | 5) =>
+                {
+                    (operand_expr(Some(immediate)), 8)
+                }
+                _ => return None,
+            };
+            (
+                vec![
+                    IrStatement::Store {
+                        address: stack_slot(-i64::from(size)),
+                        value,
+                    },
+                    adjust_stack(IrBinOp::Sub, u64::from(size)),
+                ],
+                Flags::Unchanged,
+            )
+        }
+        "pop" => {
+            let dst = destination?;
+            let size = register_width(&dst)? / 8;
+            let mut statements = vec![IrStatement::Load {
+                destination: dst.clone(),
+                address: stack_slot(0),
+            }];
+            // pop rsp leaves the loaded value in rsp.
+            if dst != STACK_POINTER {
+                statements.push(adjust_stack(IrBinOp::Add, u64::from(size)));
+            }
+            (statements, Flags::Unchanged)
+        }
+        "nop" | "nopl" | "endbr64" => (
+            // Explicit no-ops: consume a statement slot, no effect.
+            vec![assign("_nop", konst(0))],
+            Flags::Unchanged,
+        ),
+        // SSE: full-width moves and bitwise operations only. Lane-wise
+        // arithmetic and compares have no IR operator that keeps the lane
+        // width, so they stay unknown.
+        "movdqa" | "movdqu" | "movaps" | "movups" | "movdqu8" => {
+            let (first, second) = (first?, second?);
+            let statement = match (register_of(first), register_of(second)) {
+                (Some(dst), Some(src)) => assign(&dst, reg(&src)),
+                (Some(dst), None) => IrStatement::Load {
+                    destination: dst,
+                    address: memory_address(instruction, second)?,
+                },
+                (None, Some(src)) => IrStatement::Store {
+                    address: memory_address(instruction, first)?,
+                    value: reg(&src),
+                },
+                (None, None) => return None,
+            };
+            (vec![statement], Flags::Unchanged)
+        }
+        "movd" | "movq" => {
+            // Between a general register and a vector register the value is
+            // truncated or zero-extended to the destination. The memory and
+            // vector-to-vector forms move part of a register.
+            let dst = destination?;
+            let src = second.and_then(register_of)?;
+            if register_width(&dst).is_none() && register_width(&src).is_none() {
+                return None;
+            }
+            (vec![assign(&dst, reg(&src))], Flags::Unchanged)
+        }
+        "pxor" | "xorps" | "xorpd" | "por" | "pand" => {
+            let dst = destination?;
+            let src = second.and_then(register_of)?;
+            let expression = if dst == src && op != "por" && op != "pand" {
+                // pxor xmm0, xmm0: the self-zero idiom.
+                konst(0)
+            } else {
+                let bin_op = match op {
+                    "por" => IrBinOp::Or,
+                    "pand" => IrBinOp::And,
+                    _ => IrBinOp::Xor,
+                };
+                bin(bin_op, reg(&dst), reg(&src))
+            };
+            (vec![assign(&dst, expression)], Flags::Unchanged)
+        }
+        "psrldq" | "pslldq" => {
+            // The count is in bytes; 16 or more clears the register.
+            let dst = destination?;
+            let Some(Operand::ImmediateUnsigned(count)) = second else {
+                return None;
+            };
+            let expression = if *count > 15 {
+                konst(0)
+            } else {
+                let shift = if op == "pslldq" {
+                    IrBinOp::Shl
+                } else {
+                    IrBinOp::Shr
+                };
+                bin(shift, reg(&dst), konst(count * 8))
+            };
+            (vec![assign(&dst, expression)], Flags::Unchanged)
+        }
+        "ptest" => {
+            // ZF = (dest AND src) == 0, which the And flags model gives for
+            // je/jne; CF needs AND-NOT and stays raw.
+            let lhs = first.and_then(register_of)?;
+            let rhs = second.and_then(register_of)?;
+            (
+                Vec::new(),
+                Flags::Exact(bin(IrBinOp::And, reg(&lhs), reg(&rhs))),
+            )
+        }
+        _ => return None,
+    };
+    Some(lifted)
+}
+
+/// The condition of a conditional branch. Materializes the flags of the
+/// block's last recorded writer where they are exact.
+fn branch_condition(
+    instruction: &DecodedInstruction,
+    op: &str,
+    statements: &mut Vec<IrStatement>,
+    writer: Option<FlagWriter>,
+) -> IrCondition {
+    let count_test = |register: &str, nonzero: bool| IrCondition::CompareBranch {
+        register: register.to_string(),
+        nonzero,
+        bit: None,
+    };
+    match op {
+        // loop* decrement rcx without touching the flags. The 2-byte form
+        // (e2/e1/e0 rel8) counts rcx; an address-size prefix counts ecx.
+        "loop" | "loope" | "loopz" | "loopne" | "loopnz" => {
+            if instruction.size != 2 {
+                statements.push(assign("rcx", IrExpr::Value(IrValue::Unknown(op.to_string()))));
+                return IrCondition::Raw(op.to_string());
+            }
+            statements.push(assign("rcx", bin(IrBinOp::Sub, reg("rcx"), konst(1))));
+            return if op == "loop" {
+                count_test("rcx", true)
+            } else {
+                IrCondition::Raw(op.to_string())
+            };
+        }
+        "jrcxz" => return count_test("rcx", false),
+        "jecxz" => return count_test("ecx", false),
+        _ => {}
+    }
+    let Some(writer) = writer else {
+        return IrCondition::Raw(op.to_string());
+    };
+    let zero = writer
+        .zero
+        .filter(|register| !statements[writer.end..].iter().any(|s| defines(s, register)));
+    match zero {
+        Some(register) if writer.logical => {
+            statements.push(assign(
+                "flags",
+                bin(IrBinOp::Sub, reg(&register), konst(0)),
+            ));
+            IrCondition::Raw(op.to_string())
+        }
+        Some(register) if matches!(op, "je" | "jz" | "jne" | "jnz") => {
+            count_test(&register, op.starts_with("jn"))
+        }
+        _ => {
+            statements.push(assign(
+                "flags",
+                IrExpr::Value(IrValue::Unknown(writer.mnemonic)),
+            ));
+            IrCondition::Raw(op.to_string())
+        }
+    }
+}
+
+fn defines(statement: &IrStatement, register: &str) -> bool {
+    matches!(statement,
+        IrStatement::Assign { destination, .. } | IrStatement::Load { destination, .. }
+            if destination == register)
+}
+
+/// Renames `rsp` to [`STACK_POINTER`]. `None` for an instruction that names
+/// capstone's 16-bit `sp`, which the IR cannot tell apart from the stack
+/// pointer.
+fn canonical_stack_pointer(
+    instruction: &DecodedInstruction,
+) -> Option<Cow<'_, DecodedInstruction>> {
+    let names = |operand: &Operand, name: &str| match operand {
+        Operand::Register(register) => register == name,
+        Operand::Memory { base, index, .. } => base == name || index.as_deref() == Some(name),
+        _ => false,
+    };
+    if instruction.operands.iter().any(|o| names(o, "sp")) {
+        return None;
+    }
+    if !instruction.operands.iter().any(|o| names(o, "rsp")) {
+        return Some(Cow::Borrowed(instruction));
+    }
+    let mut renamed = instruction.clone();
+    for operand in &mut renamed.operands {
+        match operand {
+            Operand::Register(register) if register == "rsp" => {
+                *register = STACK_POINTER.to_string()
+            }
+            Operand::Memory { base, .. } if base == "rsp" => *base = STACK_POINTER.to_string(),
+            _ => {}
+        }
+    }
+    Some(Cow::Owned(renamed))
+}
+
+/// The address of an x86 memory operand. RIP-relative and absolute forms
+/// become the constant address. `None` when the IR cannot express it: a
+/// segment override together with a base or index register (the decoder
+/// spells such a base `fs:rax`).
+fn memory_address(instruction: &DecodedInstruction, operand: &Operand) -> Option<IrExpr> {
+    let Operand::Memory {
+        base,
+        index,
+        displacement,
+        ..
+    } = operand
+    else {
+        return None;
+    };
+    if base.contains(':') {
+        return None;
+    }
+    if base == "rip" {
+        let next = instruction.address.wrapping_add(instruction.size as u64);
+        return Some(konst(next.wrapping_add_signed(*displacement)));
+    }
+    if base.is_empty() && index.is_none() {
+        return Some(konst(*displacement as u64));
+    }
+    memory_expr_from(operand)
+}
+
+/// Bit width of a general-purpose register name; `None` for any other
+/// register. [`STACK_POINTER`] is the 64-bit stack pointer here.
+fn register_width(name: &str) -> Option<u32> {
+    match name {
+        STACK_POINTER => Some(64),
+        "al" | "bl" | "cl" | "dl" | "ah" | "bh" | "ch" | "dh" | "sil" | "dil" | "bpl" | "spl" => {
+            Some(8)
+        }
+        "ax" | "bx" | "cx" | "dx" | "si" | "di" | "bp" => Some(16),
+        "eax" | "ebx" | "ecx" | "edx" | "esi" | "edi" | "ebp" | "esp" => Some(32),
+        "rax" | "rbx" | "rcx" | "rdx" | "rsi" | "rdi" | "rbp" | "rsp" => Some(64),
+        _ => {
+            // r8..r15 with an optional d/w/b suffix.
+            let rest = name.strip_prefix('r')?;
+            let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+            let number: u32 = rest[..digits].parse().ok()?;
+            if !(8..=15).contains(&number) {
+                return None;
+            }
+            match &rest[digits..] {
+                "" => Some(64),
+                "d" => Some(32),
+                "w" => Some(16),
+                "b" => Some(8),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// The marker text of an unmodelled instruction: mnemonic and operands.
+fn unknown_text(instruction: &DecodedInstruction, lower: &str) -> String {
+    if instruction.operands.is_empty() {
+        return lower.to_string();
+    }
+    let operands: Vec<String> = instruction.operands.iter().map(Operand::to_string).collect();
+    format!("{lower} {}", operands.join(", "))
+}
+
+/// Registers an unmodelled instruction writes: its first operand when that
+/// is a written register, both operands of an exchange, and the implicit
+/// destinations.
+fn written_registers(instruction: &DecodedInstruction, op: &str, lower: &str) -> Vec<String> {
+    let operands = &instruction.operands;
+    let string_op = string_operation(op, operands);
+    // mul, imul, div and idiv with one operand: it is the source.
+    let accumulator_op = matches!(op, "mul" | "imul" | "div" | "idiv") && operands.len() == 1;
+    let mut written: Vec<String> = Vec::new();
+    if matches!(op, "xchg" | "xadd") {
+        written.extend(operands.iter().filter_map(register_of));
+    } else if !reads_only_first_operand(op) && !accumulator_op && string_op != Some("scas") {
+        written.extend(operands.first().and_then(register_of));
+    }
+    let implicit: &[&str] = match op {
+        _ if accumulator_op => {
+            match operands.first().and_then(register_of).and_then(|r| register_width(&r)) {
+                Some(8) => &["ax"],
+                Some(16) => &["ax", "dx"],
+                Some(32) => &["eax", "edx"],
+                _ => &["rax", "rdx"],
+            }
+        }
+        "cmpxchg" => {
+            match operands.get(1).and_then(register_of).and_then(|r| register_width(&r)) {
+                Some(8) => &["al"],
+                Some(16) => &["ax"],
+                Some(32) => &["eax"],
+                _ => &["rax"],
+            }
+        }
+        "cbw" => &["ax"],
+        "cwde" => &["eax"],
+        "cdqe" => &["rax"],
+        "cwd" => &["dx"],
+        "cdq" => &["edx"],
+        "cqo" => &["rdx"],
+        "cpuid" => &["eax", "ebx", "ecx", "edx"],
+        "rdtsc" | "rdmsr" | "rdpmc" | "xgetbv" | "cmpxchg8b" => &["eax", "edx"],
+        "rdtscp" => &["eax", "ecx", "edx"],
+        "cmpxchg16b" => &["rax", "rdx"],
+        "syscall" => &["rax", "rcx", "r11"],
+        "lahf" => &["ah"],
+        "xlatb" => &["al"],
+        "push" | "pop" | "pushf" | "pushfq" | "popf" | "popfq" => &[STACK_POINTER],
+        "enter" => &[STACK_POINTER, "rbp"],
+        "pcmpestri" | "pcmpistri" | "vpcmpestri" | "vpcmpistri" => &["ecx"],
+        "pcmpestrm" | "pcmpistrm" | "vpcmpestrm" | "vpcmpistrm" => &["xmm0"],
+        _ => match string_op {
+            Some("lods" | "outs") => &["rsi"],
+            Some("stos" | "scas" | "ins") => &["rdi"],
+            Some("movs" | "cmps") => &["rsi", "rdi"],
+            _ => &[],
+        },
+    };
+    written.extend(implicit.iter().map(|register| register.to_string()));
+    if string_op.is_some() && lower.starts_with("rep") {
+        written.push("rcx".to_string());
+    }
+    let mut unique = Vec::with_capacity(written.len());
+    for register in written {
+        if !unique.contains(&register) {
+            unique.push(register);
+        }
+    }
+    unique
+}
+
+/// Instructions whose first operand is a register they only read.
+fn reads_only_first_operand(op: &str) -> bool {
+    matches!(
+        op,
+        "cmp"
+            | "test"
+            | "ptest"
+            | "bt"
+            | "push"
+            | "out"
+            | "verr"
+            | "verw"
+            | "ucomiss"
+            | "ucomisd"
+            | "comiss"
+            | "comisd"
+            | "vucomiss"
+            | "vucomisd"
+            | "vcomiss"
+            | "vcomisd"
+            | "vptest"
+            | "vtestps"
+            | "vtestpd"
+            | "pcmpestri"
+            | "pcmpistri"
+            | "pcmpestrm"
+            | "pcmpistrm"
+            | "vpcmpestri"
+            | "vpcmpistri"
+            | "vpcmpestrm"
+            | "vpcmpistrm"
+    )
+}
+
+/// The string instruction family of `op` (`movsb` → `movs`), or `None`.
+/// The SSE `movsd` and `cmpsd` share mnemonics with string forms; they name
+/// vector registers.
+fn string_operation(op: &str, operands: &[Operand]) -> Option<&'static str> {
+    let family = op.strip_suffix(['b', 'w', 'd', 'q'])?;
+    let family = ["lods", "stos", "scas", "cmps", "movs", "ins", "outs"]
+        .into_iter()
+        .find(|candidate| *candidate == family)?;
+    let names_vector = operands
+        .iter()
+        .any(|o| matches!(o, Operand::Register(r) if r.starts_with("xmm")));
+    (!names_vector).then_some(family)
+}
+
+fn reg(name: &str) -> IrExpr {
+    IrExpr::Value(IrValue::Register(name.to_string()))
+}
+
+fn konst(value: u64) -> IrExpr {
+    IrExpr::Value(IrValue::Const(value))
+}
+
+fn bin(op: IrBinOp, lhs: IrExpr, rhs: IrExpr) -> IrExpr {
+    IrExpr::BinOp {
+        op,
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+    }
+}
+
+fn assign(destination: &str, expression: IrExpr) -> IrStatement {
+    IrStatement::Assign {
+        destination: destination.to_string(),
+        expression,
+    }
+}
+
+fn stack_slot(displacement: i64) -> IrExpr {
+    IrExpr::AddrOf {
+        base: STACK_POINTER.to_string(),
+        displacement,
+    }
+}
+
+fn adjust_stack(op: IrBinOp, amount: u64) -> IrStatement {
+    assign(STACK_POINTER, bin(op, reg(STACK_POINTER), konst(amount)))
 }
