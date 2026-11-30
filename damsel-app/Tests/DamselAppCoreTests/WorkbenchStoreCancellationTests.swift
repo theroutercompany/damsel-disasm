@@ -67,7 +67,7 @@ final class WorkbenchStoreCancellationTests: XCTestCase {
         XCTAssertEqual(progress.title, "Uploading sample-binary")
         XCTAssertEqual(progress.totalBytes, 80_000_000)
         let later = progress.startedAt.addingTimeInterval(7)
-        XCTAssertEqual(progress.compactText(now: later), "2.5 of 80.0 MB · 0:07")
+        XCTAssertEqual(progress.compactText(now: later), "2.5/80.0 MB 0:07")
         XCTAssertEqual(progress.detailText(now: later), "Uploading sample-binary · 2.5 of 80.0 MB · 0:07")
 
         store.cancelCurrentOperation()

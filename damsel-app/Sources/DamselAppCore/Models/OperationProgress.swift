@@ -19,33 +19,41 @@ public struct OperationProgress: Equatable, Sendable {
     public func elapsedText(now: Date) -> String {
         let seconds = max(0, Int(now.timeIntervalSince(startedAt)))
         let minutes = seconds / 60
-        let rest = String(format: "%02d", seconds % 60)
+        let rest = Self.twoDigits(seconds % 60)
         if minutes >= 60 {
-            return "\(minutes / 60):\(String(format: "%02d", minutes % 60)):\(rest)"
+            return "\(minutes / 60):\(Self.twoDigits(minutes % 60)):\(rest)"
         }
         return "\(minutes):\(rest)"
     }
 
+    private static func twoDigits(_ value: Int) -> String {
+        value < 10 ? "0\(value)" : String(value)
+    }
+
     /// `12.3 of 80.0 MB`, or nil when no byte counts are known.
     public var bytesText: String? {
+        bytesText(separator: " of ")
+    }
+
+    private func bytesText(separator: String) -> String? {
         guard let bytesSent, let totalBytes, totalBytes > 0 else {
             return nil
         }
         let unit = Self.unit(for: totalBytes)
         let sent = Self.scaled(min(bytesSent, totalBytes), by: unit.divisor)
         let total = Self.scaled(totalBytes, by: unit.divisor)
-        return "\(sent) of \(total) \(unit.name)"
+        return "\(sent)\(separator)\(total) \(unit.name)"
     }
 
-    /// The short text for the status item: bytes when known, then the
-    /// elapsed time.
+    /// The short text for the narrow status item: `12.3/80.0 MB 0:07`,
+    /// or the elapsed time alone when no byte counts are known.
     public func compactText(now: Date) -> String {
-        [bytesText, elapsedText(now: now)].compactMap { $0 }.joined(separator: " · ")
+        [bytesText(separator: "/"), elapsedText(now: now)].compactMap { $0 }.joined(separator: " ")
     }
 
-    /// The full text for the tooltip and the accessibility label.
+    /// The full text for the tooltip.
     public func detailText(now: Date) -> String {
-        "\(title) · \(compactText(now: now))"
+        [title, bytesText, elapsedText(now: now)].compactMap { $0 }.joined(separator: " · ")
     }
 
     private static func unit(for bytes: Int64) -> (name: String, divisor: Double) {

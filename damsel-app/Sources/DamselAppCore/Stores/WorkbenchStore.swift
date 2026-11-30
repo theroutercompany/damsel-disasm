@@ -98,6 +98,8 @@ public final class WorkbenchStore: ObservableObject {
     /// Cancels the request of each running operation, keyed by the
     /// operation's busy id (MAC-D04).
     private var requestCancellers: [Int: @Sendable () -> Void] = [:]
+    /// The operation `operationProgress` describes.
+    private var progressOperationID: Int?
     /// The newest request per surface; an older surface result is dropped.
     private var latestSurfaceRequests: [SurfaceMode: Int] = [:]
     private var lastDisassemblyRequest: DisasmAPIRequest?
@@ -386,6 +388,7 @@ public final class WorkbenchStore: ObservableObject {
         busyOperations.removeAll()
         isBusy = false
         operationProgress = nil
+        progressOperationID = nil
         statusText = "Canceled"
     }
 
@@ -407,16 +410,28 @@ public final class WorkbenchStore: ObservableObject {
         }
     }
 
-    private func beginProgress(_ title: String) {
+    private func beginProgress(_ title: String, operationID: Int) {
         operationProgress = OperationProgress(title: title, startedAt: Date())
+        progressOperationID = operationID
     }
 
+    /// Applies one upload progress report. Reports arrive through separate
+    /// main-actor hops, so they can be late or out of order: a report for
+    /// another operation, or one that does not move forward, is dropped.
+    /// Small steps are dropped too, so a large upload does not publish
+    /// thousands of changes.
     private func noteUploadProgress(operationID: Int, sent: Int64, total: Int64) {
-        guard busyOperations.contains(operationID), total > 0 else {
+        guard progressOperationID == operationID, total > 0, var progress = operationProgress else {
             return
         }
-        operationProgress?.bytesSent = sent
-        operationProgress?.totalBytes = total
+        let previous = progress.bytesSent ?? -1
+        let step = max(1, total / 200)
+        guard sent > previous, sent >= total || sent - max(previous, 0) >= step || previous < 0 else {
+            return
+        }
+        progress.bytesSent = sent
+        progress.totalBytes = total
+        operationProgress = progress
     }
 
     private func beginBusy() -> Int {
@@ -429,8 +444,9 @@ public final class WorkbenchStore: ObservableObject {
     private func endBusy(_ operationID: Int) {
         busyOperations.remove(operationID)
         isBusy = !busyOperations.isEmpty
-        if !isBusy {
+        if !isBusy || progressOperationID == operationID {
             operationProgress = nil
+            progressOperationID = nil
         }
     }
 
@@ -582,7 +598,7 @@ public final class WorkbenchStore: ObservableObject {
         let busyID = beginBusy()
         bannerMessage = nil
         statusText = "Loading \(url.lastPathComponent)"
-        beginProgress("Uploading \(url.lastPathComponent)")
+        beginProgress("Uploading \(url.lastPathComponent)", operationID: busyID)
         defer { endBusy(busyID) }
 
         do {
@@ -759,7 +775,7 @@ public final class WorkbenchStore: ObservableObject {
         let busyID = beginBusy()
         bannerMessage = nil
         statusText = "Decoding \(request.target.value)"
-        beginProgress("Decoding \(request.target.value)")
+        beginProgress("Decoding \(request.target.value)", operationID: busyID)
         defer { endBusy(busyID) }
 
         do {

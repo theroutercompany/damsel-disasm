@@ -295,15 +295,18 @@ private struct TitlebarStatusView: View {
                     text: progress.bytesText == nil
                         ? "\(progress.elapsedText(now: timeline.date)) · \(text)"
                         : progress.compactText(now: timeline.date),
-                    detail: progress.detailText(now: timeline.date)
+                    detail: progress.detailText(now: timeline.date),
+                    // The spoken label leaves the clock out, so it does
+                    // not change every second.
+                    spokenDetail: progress.title
                 )
             }
         } else {
-            content(text: text, detail: detail)
+            content(text: text, detail: detail, spokenDetail: detail)
         }
     }
 
-    private func content(text: String, detail: String) -> some View {
+    private func content(text: String, detail: String, spokenDetail: String) -> some View {
         HStack(spacing: 6) {
             if isBusy {
                 ProgressView()
@@ -325,7 +328,7 @@ private struct TitlebarStatusView: View {
         .clipped()
         .contentShape(Rectangle())
         .help(detail)
-        .accessibilityLabel(detail)
+        .accessibilityLabel(spokenDetail)
     }
 }
 
