@@ -208,6 +208,14 @@ public struct ContentView: View {
             copySelectedInstruction(.route)
         case .copyDiagnostics:
             copyToPasteboard(store.diagnosticsReport)
+        case .followTarget:
+            Task { await store.followSelectedTarget() }
+        case .showInHex:
+            Task { await store.showSelectedInstructionInHex() }
+        case .showDisassembly, .showPseudocode, .showGraph, .showHex:
+            if let mode = WorkbenchStore.surfaceMode(for: commandID) {
+                store.showSurface(mode)
+            }
         }
     }
 

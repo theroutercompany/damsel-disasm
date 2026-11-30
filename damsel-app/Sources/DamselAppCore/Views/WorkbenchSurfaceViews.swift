@@ -287,7 +287,7 @@ struct HexView: View {
                             Text(row.address)
                                 .foregroundStyle(.secondary)
                                 .frame(width: 90, alignment: .trailing)
-                            Text(row.hexText)
+                            Text(hexText(for: row))
                                 .frame(width: 330, alignment: .leading)
                             Text(row.ascii)
                                 .foregroundStyle(.secondary)
@@ -306,6 +306,28 @@ struct HexView: View {
                 message: "Enter an address (or leave blank for the text section) and press Read."
             )
         }
+    }
+}
+
+extension HexView {
+    /// The row's hex pairs, with the bytes Show in Hex marked (MAC-F28)
+    /// on a tinted background.
+    fileprivate func hexText(for row: HexRow) -> AttributedString {
+        guard let marked = store.hexHighlightIndexes(in: row) else {
+            return AttributedString(row.hexText)
+        }
+        var text = AttributedString()
+        for (index, pair) in row.hex.enumerated() {
+            if index > 0 {
+                text.append(AttributedString(" "))
+            }
+            var piece = AttributedString(pair)
+            if marked.contains(index) {
+                piece.swiftUI.backgroundColor = Color.accentColor.opacity(0.4)
+            }
+            text.append(piece)
+        }
+        return text
     }
 }
 
