@@ -112,6 +112,7 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
             _ => 0,
         };
         let executable = sh_flags & u64::from(object::elf::SHF_EXECINSTR) != 0;
+        let allocated = sh_flags & u64::from(object::elf::SHF_ALLOC) != 0;
         let kind = match section.kind() {
             object::SectionKind::Text => "text",
             object::SectionKind::Data => "data",
@@ -126,8 +127,22 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
             size: section.size(),
             kind: kind.to_string(),
             executable,
+            allocated,
         });
     }
+
+    // Executable section ranges, computed once: symbols are many, sections
+    // few (unnamed sections included, as before).
+    let exec_ranges: Vec<(u64, u64)> = file
+        .sections()
+        .filter(|s| match s.flags() {
+            object::SectionFlags::Elf { sh_flags } => {
+                sh_flags & u64::from(object::elf::SHF_EXECINSTR) != 0
+            }
+            _ => false,
+        })
+        .map(|s| (s.address(), s.address().saturating_add(s.size())))
+        .collect();
 
     // Symbols: dynamic first (linkage truth), then static symtab.
     // `.gnu.version` names resolve via object's VersionTable when the
@@ -138,11 +153,17 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
         .ok()
         .flatten();
     let mut symbols = Vec::new();
+    // `(name, version)` by `.dynsym` index for relocations; the null symbol
+    // and entries that are not listed keep their index with an empty name.
+    let mut dynsym_by_index: Vec<(String, Option<String>)> = vec![(String::new(), None)];
     for (table, dynamic) in [(file.dynamic_symbols(), true), (file.symbols(), false)] {
         // ObjectSymbol iterators skip the null symbol at table index 0;
         // version indices are table-relative, so shift by one.
         for (symbol_position, symbol) in table.enumerate() {
             let symbol_index = symbol_position + usize::from(dynamic);
+            if dynamic {
+                dynsym_by_index.push((String::new(), None));
+            }
             let Ok(name_bytes) = symbol.name_bytes() else { continue };
             let name = String::from_utf8_lossy(name_bytes).into_owned();
             if name.is_empty() {
@@ -150,15 +171,9 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
             }
             let defined = !symbol.is_undefined();
             let address = symbol.address();
-            let exec = file.sections().any(|s| {
-                let flags = match s.flags() {
-                    object::SectionFlags::Elf { sh_flags } => sh_flags,
-                    _ => 0,
-                };
-                s.address() <= address
-                    && address < s.address().saturating_add(s.size())
-                    && flags & u64::from(object::elf::SHF_EXECINSTR) != 0
-            });
+            let exec = exec_ranges
+                .iter()
+                .any(|&(start, end)| start <= address && address < end);
             let version = if dynamic {
                 version_table.as_ref().and_then(|table| {
                     let index = table.version_index(endian, object::SymbolIndex(symbol_index));
@@ -171,12 +186,19 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
             } else {
                 None
             };
+            if dynamic {
+                dynsym_by_index[symbol_index] = (name.clone(), version.clone());
+            }
+            // A defined symbol inside an executable section seeds a function,
+            // STT_NOTYPE included (assembly exports), except marker symbols.
+            let marker = symbol.elf_symbol().st_type() == object::elf::STT_NOTYPE
+                && is_marker_symbol(&name);
             symbols.push(ElfSymbol {
                 name,
                 address,
                 size: symbol.size(),
                 defined,
-                is_text: defined && exec,
+                is_text: defined && exec && !marker,
                 dynamic,
                 is_import: !defined,
                 version,
@@ -211,18 +233,18 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
     // Build-id via the Object trait (sections, PT_NOTE fallback).
     // Dynamic relocations: one raw Rela walker for both paths (DT_JMPREL
     // + DT_RELA; exact r_type values, symbol names by table index).
-    // Table-ordered dynsym names (null symbol occupies index 0).
-    let mut dynsym_by_index: Vec<(String, Option<String>)> = vec![(String::new(), None)];
-    for symbol in symbols.iter().filter(|s| s.dynamic) {
-        dynsym_by_index.push((symbol.name.clone(), symbol.version.clone()));
-    }
     let raw_segments = crate::walker::parse_segments(
         bytes.as_slice(),
         header.e_phoff(endian),
         header.e_phnum(endian),
     )
     .unwrap_or_default();
-    let relocations = crate::walker::walk_relocations(bytes.as_slice(), &raw_segments, &dynsym_by_index);
+    let relocations = crate::walker::walk_relocations(
+        bytes.as_slice(),
+        &raw_segments,
+        architecture,
+        &dynsym_by_index,
+    );
 
     // Build-id: section notes first, PT_NOTE fallback (object skips
     // segment notes when sections exist).
@@ -254,6 +276,7 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
         symbols,
         dynamic,
         relocations,
+        problems: Vec::new(),
     })
 }
 
@@ -292,11 +315,14 @@ fn build_segment_only(
     }
 
     let walked = crate::walker::walk_dynamic(bytes, &raw);
-    let (symbols, dynamic) = match &walked {
-        Some(crate::walker::SegmentOnlyDynamic { symbols, entries }) => {
-            (symbols.clone(), entries.clone())
-        }
-        None => (Vec::new(), Vec::new()),
+    let (symbols, dynsym_by_index, dynamic, problems) = match walked {
+        Some(crate::walker::SegmentOnlyDynamic {
+            symbols,
+            dynsym_by_index,
+            entries,
+            problems,
+        }) => (symbols, dynsym_by_index, entries, problems),
+        None => Default::default(),
     };
     let soname = dynamic.iter().find_map(|e| match e {
         ElfDynamicEntry::Soname(s) => Some(s.clone()),
@@ -308,15 +334,7 @@ fn build_segment_only(
         .filter(|s| s.p_type == object::elf::PT_LOAD)
         .map(|s| (s.p_vaddr, s.p_filesz, s.p_offset))
         .collect();
-    let relocations = {
-        let mut dynsym_by_index: Vec<(String, Option<String>)> = vec![(String::new(), None)];
-        for symbol in &symbols {
-            if symbol.dynamic {
-                dynsym_by_index.push((symbol.name.clone(), symbol.version.clone()));
-            }
-        }
-        crate::walker::walk_relocations(bytes, &raw, &dynsym_by_index)
-    };
+    let relocations = crate::walker::walk_relocations(bytes, &raw, architecture, &dynsym_by_index);
     Ok(ElfImage {
         label,
         data: std::sync::Arc::from(bytes.to_vec().into_boxed_slice()),
@@ -330,7 +348,21 @@ fn build_segment_only(
         symbols,
         dynamic,
         relocations,
+        problems,
     })
+}
+
+/// Toolchain symbols that label a position, not a function: the AArch64
+/// mapping symbols (`$x` code, `$d` data, optionally `$x.<suffix>`).
+// ponytail: GNU ld markers (`_end`, `__bss_start`) normally sit outside
+// executable sections, so they never reach this check; add them here if a
+// binary shows one inside code.
+fn is_marker_symbol(name: &str) -> bool {
+    let mapping = |prefix: &str| {
+        name.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    };
+    mapping("$x") || mapping("$d")
 }
 
 fn map_architecture(machine: u16) -> Result<Architecture> {
