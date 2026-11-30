@@ -60,16 +60,28 @@ impl ElfImage {
 
     /// Translate a virtual address to a file offset via PT_LOAD.
     pub fn vaddr_to_offset(&self, vaddr: u64) -> Option<u64> {
-        self.loads
-            .iter()
-            .find(|(base, size, _)| vaddr >= *base && vaddr < base + size)
-            .map(|(base, _, offset)| offset + (vaddr - base))
+        self.load_span(vaddr).map(|(offset, _)| offset)
     }
 
-    /// Read `len` bytes at a virtual address.
+    /// Read `len` bytes at a virtual address. `None` when the range runs
+    /// past the end of the PT_LOAD's file bytes.
     pub fn read_at_vaddr(&self, vaddr: u64, len: usize) -> Option<&[u8]> {
-        let offset = self.vaddr_to_offset(vaddr)? as usize;
-        self.data.get(offset..offset + len)
+        let (offset, remaining) = self.load_span(vaddr)?;
+        if len as u64 > remaining {
+            return None;
+        }
+        let offset = usize::try_from(offset).ok()?;
+        self.data.get(offset..offset.checked_add(len)?)
+    }
+
+    /// File offset of `vaddr` and the file bytes left in its PT_LOAD from
+    /// there. A segment whose end overflows the address space maps nothing.
+    fn load_span(&self, vaddr: u64) -> Option<(u64, u64)> {
+        let &(base, size, offset) = self.loads.iter().find(|(base, size, _)| {
+            base.checked_add(*size)
+                .is_some_and(|end| vaddr >= *base && vaddr < end)
+        })?;
+        Some((offset.checked_add(vaddr - base)?, size - (vaddr - base)))
     }
 
     pub fn executable_sections(&self) -> Vec<&ElfSection> {
