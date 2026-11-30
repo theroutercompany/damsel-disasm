@@ -47,9 +47,25 @@ pub fn migrate(conn: &Connection, path: &Path) -> Result<i32, StoreError> {
 ///   source, already in `source_id` order;
 ///   `events(kind, actor)` serves the annotation event scans.
 fn v2(conn: &Connection) -> Result<(), StoreError> {
-    conn.execute_batch(
-        r#"
-        BEGIN IMMEDIATE;
+    // The caller read the version before this lock. Another process may
+    // have migrated the store while this one waited for it.
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let step = || -> Result<(), StoreError> {
+        let found: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if found < 2 {
+            conn.execute_batch(V2_SQL)?;
+        }
+        conn.execute_batch("COMMIT")?;
+        Ok(())
+    };
+    let result = step();
+    if result.is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    result
+}
+
+const V2_SQL: &str = r#"
         CREATE TABLE facts_v2 (
             fact_id           INTEGER PRIMARY KEY,
             source_id         INTEGER NOT NULL REFERENCES sources(source_id),
@@ -81,11 +97,7 @@ fn v2(conn: &Connection) -> Result<(), StoreError> {
         CREATE INDEX objects_kind_key ON objects (kind, key, source_id);
         CREATE INDEX events_kind_actor ON events (kind, actor);
         PRAGMA user_version = 2;
-        COMMIT;
-        "#,
-    )?;
-    Ok(())
-}
+        "#;
 
 fn v1(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(

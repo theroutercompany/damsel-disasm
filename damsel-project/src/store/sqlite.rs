@@ -40,6 +40,20 @@ pub fn open(
             }
         }
     }
+    if create == Create::Existing
+        && matches!(
+            read_schema(path, "immutable=1", OpenFlags::empty()),
+            Some(Schema::Other)
+        )
+    {
+        // Another program's database. A read-write connection would fold
+        // its write-ahead log into the main file when it closes, so the
+        // file is refused on a look at the main file alone.
+        return Err(StoreError::ProjectNotFound(format!(
+            "{} is not a damsel project",
+            path.display()
+        )));
+    }
     let conn = Connection::open(path)?;
     if create == Create::Existing {
         // Reads only: a file that is not a damsel project (empty, or a
@@ -357,7 +371,11 @@ impl SqliteStore {
         match body(self) {
             Ok(value) => {
                 if outer {
-                    self.conn.execute_batch("COMMIT")?;
+                    if let Err(error) = self.conn.execute_batch("COMMIT") {
+                        // A failed commit can leave the transaction open.
+                        let _ = self.conn.execute_batch("ROLLBACK");
+                        return Err(error.into());
+                    }
                 } else {
                     self.conn.execute_batch("RELEASE damsel_atomic")?;
                 }
