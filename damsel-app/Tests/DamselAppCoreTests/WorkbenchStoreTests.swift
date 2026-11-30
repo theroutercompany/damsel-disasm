@@ -755,6 +755,165 @@ final class WorkbenchStoreTests: XCTestCase {
         XCTAssertFalse(store.isBusy)
     }
 
+    @MainActor
+    func testDecompileSendsHexAddress() async throws {
+        let client = SurfaceClient()
+        let store = WorkbenchStore(client: client, loadedImage: Self.sampleImage())
+        try await store.runDisassembly()
+        XCTAssertEqual(store.targetKind, .section)
+
+        await store.loadPseudocode()
+        await store.loadCfg()
+
+        let decompile = await client.decompileRequests.last
+        let cfg = await client.cfgRequests.last
+        XCTAssertEqual(decompile?.target.kind, .address)
+        XCTAssertEqual(decompile?.target.value, "0x1000004b0")
+        XCTAssertEqual(cfg?.target.kind, .address)
+        XCTAssertEqual(cfg?.target.value, "0x1000004b0")
+    }
+
+    @MainActor
+    func testLateDecompileResultIsDropped() async throws {
+        let client = SurfaceClient(holding: ["decompile:_f"])
+        let store = WorkbenchStore(client: client, loadedImage: Self.sampleImage())
+        store.targetKind = .symbol
+        store.symbolText = "_f"
+        let first = Task { await store.loadPseudocode() }
+        while await !client.isHolding("decompile:_f") {
+            await Task.yield()
+        }
+
+        store.symbolText = "_g"
+        await store.loadPseudocode()
+        XCTAssertEqual(store.pseudocode?.function, "_g")
+
+        await client.release("decompile:_f")
+        await first.value
+
+        XCTAssertEqual(store.pseudocode?.function, "_g")
+        XCTAssertEqual(store.statusText, "Loaded _g")
+    }
+
+    @MainActor
+    func testLoadingFileClearsSurfacesAndDropsTheirLateResults() async throws {
+        let client = SurfaceClient(holding: ["cfg:_f"])
+        let store = WorkbenchStore(client: client, loadedImage: Self.sampleImage(imageId: "old-fixture"))
+        store.targetKind = .symbol
+        store.symbolText = "_f"
+        await store.loadPseudocode()
+        await store.loadHex()
+        XCTAssertNotNil(store.pseudocode)
+        XCTAssertNotNil(store.hexData)
+        let lateCfg = Task { await store.loadCfg() }
+        while await !client.isHolding("cfg:_f") {
+            await Task.yield()
+        }
+
+        await store.loadFile(URL(fileURLWithPath: "/tmp/new-fixture"))
+
+        XCTAssertEqual(store.loadedImage?.imageId, "new-fixture")
+        XCTAssertNil(store.pseudocode)
+        XCTAssertNil(store.hexData)
+
+        await client.release("cfg:_f")
+        await lateCfg.value
+
+        XCTAssertNil(store.cfg)
+        XCTAssertFalse(store.isBusy)
+    }
+
+    @MainActor
+    func testCancelDropsLateSurfaceResult() async throws {
+        let client = SurfaceClient(holding: ["hex"])
+        let store = WorkbenchStore(client: client, loadedImage: Self.sampleImage())
+        let read = Task { await store.loadHex() }
+        while await !client.isHolding("hex") {
+            await Task.yield()
+        }
+        XCTAssertTrue(store.isBusy)
+
+        store.cancelCurrentOperation()
+        XCTAssertFalse(store.isBusy)
+        await client.release("hex")
+        await read.value
+
+        XCTAssertNil(store.hexData)
+        XCTAssertEqual(store.statusText, "Canceled")
+        XCTAssertFalse(store.isBusy)
+    }
+
+    @MainActor
+    func testSurfaceLoadKeepsBusyWhileDisassemblyRuns() async throws {
+        let client = SurfaceClient(holding: ["disassemble"])
+        let store = WorkbenchStore(client: client, loadedImage: Self.sampleImage())
+        let decode = Task { try? await store.runDisassembly() }
+        while await !client.isHolding("disassemble") {
+            await Task.yield()
+        }
+        store.targetKind = .symbol
+        store.symbolText = "_f"
+
+        await store.loadPseudocode()
+
+        XCTAssertEqual(store.pseudocode?.function, "_f")
+        XCTAssertTrue(store.isBusy, "the disassembly is still running")
+        await client.release("disassemble")
+        _ = await decode.value
+        XCTAssertNotNil(store.disassembly)
+        XCTAssertFalse(store.isBusy)
+    }
+
+    @MainActor
+    func testFailedJumpRestoresControls() async throws {
+        let client = DecodeFailureAfterFirstClient()
+        let store = WorkbenchStore(client: client, loadedImage: Self.sampleImage())
+        store.fromText = "0x1000004b0"
+        try await store.runDisassembly()
+        XCTAssertFalse(store.disassemblyNeedsRefresh)
+
+        await store.jump(to: 0x100000500)
+
+        XCTAssertEqual(store.statusText, "Decode failed")
+        XCTAssertEqual(store.targetKind, .section)
+        XCTAssertEqual(store.selectedSection, "__TEXT:__text")
+        XCTAssertEqual(store.addressText, "")
+        XCTAssertEqual(store.fromText, "0x1000004b0")
+        XCTAssertFalse(store.disassemblyNeedsRefresh)
+    }
+
+    @MainActor
+    func testHexInputsParseLikeAddressFields() async throws {
+        let client = SurfaceClient()
+        let store = WorkbenchStore(client: client, loadedImage: Self.sampleImage())
+
+        store.hexAddressText = "0x100003f40"
+        store.hexLengthText = "0x200"
+        await store.loadHex()
+        var requests = await client.hexRequests
+        XCTAssertEqual(requests.last?.address, "0x100003f40")
+        XCTAssertEqual(requests.last?.length, 512)
+
+        // The server reads unprefixed text as decimal, so hex digits without
+        // `0x` must stop in the app, as they do in the disassembly controls.
+        store.hexAddressText = "100003f40"
+        await store.loadHex()
+        requests = await client.hexRequests
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(store.bannerMessage, "Hex address must be a decimal or hex integer.")
+
+        store.clearBanner()
+        store.hexAddressText = ""
+        store.hexLengthText = "8192"
+        await store.loadHex()
+        requests = await client.hexRequests
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests.last?.address, nil)
+        XCTAssertEqual(requests.last?.length, 8192)
+        XCTAssertEqual(store.hexData?.length, 4096)
+        XCTAssertEqual(store.statusText, "Hex 0x1000004b0 · 4096 of 8192 bytes")
+    }
+
     fileprivate static func sampleDisassembly(target: String = "__TEXT:__text") throws -> DisassemblyResponse {
         let json = """
         {
@@ -1122,4 +1281,102 @@ private actor SuggestionClient: WorkbenchAPIClient {
     }
 
 
+}
+
+/// Answers the surface routes with payloads shaped like `decompile_image`,
+/// `cfg_image` and `image_hex` in damsel-cli `ui.rs`, decoded by the real
+/// `JSONDecoder`. A key in `holding` keeps that call waiting until `release`.
+private actor SurfaceClient: WorkbenchAPIClient {
+    private var heldKeys: Set<String>
+    private var waitingKeys: Set<String> = []
+    private(set) var decompileRequests: [DisasmAPIRequest] = []
+    private(set) var cfgRequests: [DisasmAPIRequest] = []
+    private(set) var hexRequests: [(address: String?, length: Int)] = []
+
+    init(holding keys: Set<String> = []) {
+        heldKeys = keys
+    }
+
+    func isHolding(_ key: String) -> Bool {
+        waitingKeys.contains(key)
+    }
+
+    func release(_ key: String) {
+        heldKeys.remove(key)
+    }
+
+    private func pass(_ key: String) async throws {
+        guard heldKeys.contains(key) else {
+            return
+        }
+        waitingKeys.insert(key)
+        while heldKeys.contains(key) {
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        waitingKeys.remove(key)
+    }
+
+    func uploadImage(fileURL: URL) async throws -> ImageUploadResponse {
+        let name = fileURL.lastPathComponent
+        return WorkbenchStoreTests.sampleImage(imageId: name, fileName: name)
+    }
+
+    func symbolSuggestions(imageId: String, query: String, limit: Int) async throws -> [String] {
+        []
+    }
+
+    func disassemble(imageId: String, request payload: DisasmAPIRequest) async throws -> DisassemblyResponse {
+        try await pass("disassemble")
+        return try WorkbenchStoreTests.sampleDisassembly()
+    }
+
+    func decompile(imageId: String, request payload: DisasmAPIRequest) async throws -> PseudocodeResponse {
+        decompileRequests.append(payload)
+        try await pass("decompile:\(payload.target.value)")
+        return try decode("""
+        {
+          "function": "\(payload.target.value)",
+          "unknownCount": 0,
+          "lines": [{"text": "return;", "addresses": ["0x1000004b0"]}]
+        }
+        """)
+    }
+
+    func cfg(imageId: String, request payload: DisasmAPIRequest) async throws -> CfgResponse {
+        cfgRequests.append(payload)
+        try await pass("cfg:\(payload.target.value)")
+        return try decode("""
+        {
+          "function": "\(payload.target.value)",
+          "blocks": [
+            {"id": 0, "address": "0x1000004b0", "statements": 1, "terminator": "return", "targets": []}
+          ],
+          "edges": []
+        }
+        """)
+    }
+
+    func hex(imageId: String, address: String?, length: Int) async throws -> HexResponse {
+        hexRequests.append((address, length))
+        try await pass("hex")
+        // The server caps the length at 4096 bytes.
+        return try decode("""
+        {
+          "address": "\(address ?? "0x1000004b0")",
+          "section": "__TEXT:__text",
+          "length": \(min(length, 4096)),
+          "rows": [
+            {
+              "address": "\(address ?? "0x1000004b0")",
+              "hex": ["c0", "03", "5f", "d6"],
+              "ascii": ".._."
+            }
+          ]
+        }
+        """)
+    }
+
+    private func decode<T: Decodable>(_ json: String) throws -> T {
+        try JSONDecoder().decode(T.self, from: Data(json.utf8))
+    }
 }
