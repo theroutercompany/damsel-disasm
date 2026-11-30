@@ -7,6 +7,12 @@
 # The job runs only when fixture inputs change, or on demand, because the
 # macOS runner queue is the slowest part of CI. It needs no Rust toolchain.
 #
+# Where the artifact host is unreachable, take a fixture from the job log:
+#   gh api repos/OWNER/REPO/actions/jobs/JOB_ID/logs | cut -d ' ' -f 2- \
+#     | awk '/^BEGIN-FIXTURE NAME /{f=1;next} /^END-FIXTURE/{f=0} f' \
+#     | base64 -d > fixtures/bin/NAME
+# and check its hash against the BEGIN-FIXTURE line.
+#
 # The rebuild of an unchanged fixture can differ from the committed binary
 # when the runner's Xcode differs from the one that built it. The --check
 # step therefore reports drift and does not fail on it.
@@ -25,6 +31,10 @@ on:
         description: "Branch, tag, or commit to build fixtures from"
         required: false
         default: "main"
+      emit:
+        description: "Fixture names to print base64-encoded in the log, space-separated"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -73,6 +83,7 @@ jobs:
             echo "# git status of fixtures/bin"
             git status --short -- fixtures/bin
           } > "${report}"
+          cat "${report}"
           {
             echo "## Rebuilt Mach-O fixtures"
             echo
@@ -90,6 +101,35 @@ jobs:
           done < <(./fixtures/build-fixtures.sh --manifest)
           mv "${report}" fixtures/bin/BUILD-REPORT.txt
           exit "${missing}"
+      # Artifacts live on a storage host that some build environments cannot
+      # reach; the job log can be read through the GitHub API everywhere.
+      # New fixtures (not tracked in git) and the names given in the `emit`
+      # input are printed base64-encoded between BEGIN-FIXTURE and
+      # END-FIXTURE lines.
+      - name: Print new and requested fixtures
+        env:
+          EMIT: ${{ inputs.emit || '' }}
+        run: |
+          set -euo pipefail
+          names="$(git ls-files --others --exclude-standard -- fixtures/bin \
+            | awk -F/ 'NF == 3 && $3 != "BUILD-REPORT.txt" { print $3 }')"
+          names="${names} ${EMIT}"
+          for name in $(printf '%s\n' ${names} | LC_ALL=C sort -u); do
+            case "${name}" in
+              *[!A-Za-z0-9._-]* | .* )
+                echo "::warning::skipping invalid fixture name: ${name}"
+                continue
+                ;;
+            esac
+            path="fixtures/bin/${name}"
+            if [ ! -f "${path}" ]; then
+              echo "::warning::no such fixture: ${name}"
+              continue
+            fi
+            echo "BEGIN-FIXTURE ${name} $(shasum -a 256 "${path}" | cut -d ' ' -f 1)"
+            base64 -i "${path}" | fold -w 76
+            echo "END-FIXTURE ${name}"
+          done
       - name: Upload rebuilt fixtures
         uses: actions/upload-artifact@v4
         with:
