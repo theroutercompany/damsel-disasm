@@ -27,6 +27,11 @@ use std::borrow::Cow;
 /// names it is left unmodelled.
 const STACK_POINTER: &str = "sp";
 
+/// The decoder's entry for a byte that does not decode. What runs after it
+/// is not known (data, or an instruction capstone does not decode), so it
+/// ends the block with an unknown terminator.
+const UNDECODABLE: &str = ".byte";
+
 /// How a lifted instruction leaves the flags.
 enum Flags {
     Unchanged,
@@ -84,6 +89,7 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
             || sem::is_unconditional_transfer(&lower)
             || sem::is_conditional_branch(&lower)
             || sem::is_trap(&lower)
+            || op == UNDECODABLE
         {
             let next = original.address + original.size as u64;
             let terminator = if sem::is_return(&lower) {
