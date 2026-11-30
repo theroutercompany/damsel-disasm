@@ -3,7 +3,9 @@ import XCTest
 @testable import DamselAppCore
 
 /// How the app loads a file and keeps its listing in view: the local
-/// upload size check (MAC-D08) and jumps inside the listing (MAC-D22).
+/// upload size check (MAC-D08), the scroll position (MAC-D11), jumps
+/// inside the listing (MAC-D22) and file checks off the main actor
+/// (MAC-D24).
 final class MacListingTests: XCTestCase {
     private static let mebibyte: UInt64 = 1024 * 1024
 
@@ -85,6 +87,86 @@ final class MacListingTests: XCTestCase {
         XCTAssertEqual(requests.last?.target.value, "0x100000600")
         XCTAssertEqual(store.disassembly?.target, "0x100000600")
         XCTAssertEqual(store.backAddressRoutes, [0x1000004b4, 0x1000004b8, 0x1000004b0])
+    }
+
+    /// MAC-D11: the store publishes for many reasons. Only a new selection
+    /// or new rows may scroll the table to the selected row.
+    func testShouldScrollOnlyOnSelectionChange() {
+        XCTAssertFalse(
+            InstructionTableScroll.shouldScrollToSelection(
+                previousSelection: 0x1000004b0,
+                selection: 0x1000004b0,
+                rowsChanged: false
+            ),
+            "an unrelated update must leave the scroll position alone"
+        )
+        XCTAssertTrue(
+            InstructionTableScroll.shouldScrollToSelection(
+                previousSelection: 0x1000004b0,
+                selection: 0x1000004b4,
+                rowsChanged: false
+            )
+        )
+        XCTAssertTrue(
+            InstructionTableScroll.shouldScrollToSelection(
+                previousSelection: nil,
+                selection: 0x1000004b0,
+                rowsChanged: false
+            )
+        )
+        XCTAssertTrue(
+            InstructionTableScroll.shouldScrollToSelection(
+                previousSelection: 0x1000004b0,
+                selection: 0x1000004b0,
+                rowsChanged: true
+            ),
+            "new rows show the selection again"
+        )
+        XCTAssertFalse(
+            InstructionTableScroll.shouldScrollToSelection(
+                previousSelection: 0x1000004b0,
+                selection: nil,
+                rowsChanged: true
+            ),
+            "there is no row to scroll to"
+        )
+    }
+
+    /// MAC-D24: this test is synchronous and not on the main actor. It
+    /// compiles only while the file checks are free of the main actor, so
+    /// the store can run them on another thread.
+    func testValidatorIsNonisolated() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        XCTAssertEqual(
+            LocalFileValidator.message(for: directory.appendingPathComponent("missing-binary")),
+            "Selected file does not exist: missing-binary"
+        )
+        XCTAssertEqual(
+            LocalFileValidator.message(for: directory),
+            "Choose a Mach-O file, not a folder: \(directory.lastPathComponent)"
+        )
+
+        let emptyFile = directory.appendingPathComponent("empty-binary")
+        try Data().write(to: emptyFile)
+        XCTAssertEqual(LocalFileValidator.message(for: emptyFile), "Selected file is empty: empty-binary")
+
+        let textFile = directory.appendingPathComponent("notes.txt")
+        try Data("not a Mach-O".utf8).write(to: textFile)
+        XCTAssertEqual(
+            LocalFileValidator.message(for: textFile),
+            "Selected file is not a Mach-O or universal binary: notes.txt"
+        )
+
+        let binary = directory.appendingPathComponent("fixture-binary")
+        try Data([0xCF, 0xFA, 0xED, 0xFE]).write(to: binary)
+        XCTAssertNil(LocalFileValidator.message(for: binary))
+        // The server limit covers the whole request, so the file limit
+        // leaves room for the multipart framing.
+        XCTAssertEqual(LocalFileValidator.maxUploadBytes, 128 * 1024 * 1024)
+        XCTAssertEqual(LocalFileValidator.maxFileBytes, 128 * 1024 * 1024 - 64 * 1024)
     }
 
     private func resize(_ fileURL: URL, to size: UInt64) throws {
