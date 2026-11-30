@@ -30,7 +30,8 @@ pub use damsel_core::{
     SymbolicationMatch,
 };
 pub use disasm::{
-    analyze_disassembly, analyze_disassembly_with_image, disassemble, disassemble_v2,
+    AnnotationIndex, analyze_disassembly, analyze_disassembly_with_image, disassemble,
+    disassemble_v2, disassemble_v2_with_index,
 };
 pub use dwarf::{DwarfField, DwarfStruct, import_structs};
 pub use errors::{MachoError, Result};
