@@ -1794,19 +1794,17 @@ fn project_dir_for(target: &Path) -> PathBuf {
 /// schema, or an empty one left by a crash), and every entry must be a file
 /// that `analyze` writes or Finder's `.DS_Store`, as a regular file or a
 /// symlink to one (deleting a symlink removes the link only).
+/// Without a `project.db`, only SQLite's side files of a deleted store may
+/// remain: `project.db-shm` (a rebuildable index), and a zero-length
+/// `project.db-wal` or `project.db-journal`.
 /// Anything else, such as a user directory that shares the `<binary>.damsel`
 /// name, notes saved inside a project, or a FIFO, fails with `not_a_project`
-/// before anything is opened or deleted.
+/// before anything is deleted.
 fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> {
-    const REMOVABLE: [&str; 6] = [
-        "project.db",
-        "project.db-wal",
-        "project.db-shm",
-        "project.db-journal",
-        damsel_project::TARGET_FILE,
-        // Finder view settings, written into any folder a user opens.
-        ".DS_Store",
-    ];
+    const DB: &str = "project.db";
+    const SIDE_FILES: [&str; 3] = ["project.db-wal", "project.db-shm", "project.db-journal"];
+    // Finder view settings, written into any folder a user opens.
+    const FINDER: &str = ".DS_Store";
     let refuse = |reason: String| {
         CliRunError::command(
             "not_a_project",
@@ -1826,12 +1824,24 @@ fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> {
     if !is_real_dir {
         return Err(refuse("it is not a directory".to_string()));
     }
-    // Every entry is checked before any is opened: opening a FIFO blocks.
+    // The store check runs before the listing: its read-only open may create
+    // `project.db-shm`, which the listing must then include. It opens no
+    // file that is not regular, so a FIFO cannot block it.
+    let db_path = project_dir.join(DB);
+    let has_db = std::fs::symlink_metadata(&db_path).is_ok();
+    if has_db && !damsel_project::is_project_store(&db_path) {
+        return Err(refuse(format!("it holds no damsel {DB}")));
+    }
+
     let mut files = Vec::new();
     for entry in std::fs::read_dir(project_dir).map_err(io_error)? {
         let entry = entry.map_err(io_error)?;
         let name = entry.file_name();
-        if !REMOVABLE.iter().any(|known| name == *known) {
+        let known = name == DB
+            || name == FINDER
+            || name == damsel_project::TARGET_FILE
+            || SIDE_FILES.iter().any(|side| name == *side);
+        if !known {
             return Err(refuse(format!(
                 "`{}` was not written by damsel analyze",
                 name.to_string_lossy()
@@ -1844,33 +1854,65 @@ fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> {
                 name.to_string_lossy()
             )));
         }
-        files.push(entry.path());
+        files.push((name, entry.path()));
     }
-    let db_path = project_dir.join("project.db");
-    if !damsel_project::is_project_store(&db_path) {
-        return Err(refuse("it holds no damsel project.db".to_string()));
+
+    if has_db {
+        // A crash before the store writes its header leaves a zero-byte
+        // file. `analyze` writes target.json only after the analysis commits,
+        // so it never sits beside an empty store, and it is always a
+        // descriptor.
+        let empty_store = std::fs::metadata(&db_path).is_ok_and(|meta| meta.len() == 0);
+        let has_target = files
+            .iter()
+            .any(|(name, _)| name == damsel_project::TARGET_FILE);
+        if has_target
+            && (empty_store
+                || !matches!(
+                    damsel_project::read_project_target(project_dir),
+                    Ok(Some(_))
+                ))
+        {
+            return Err(refuse(format!(
+                "`{}` was not written by damsel analyze",
+                damsel_project::TARGET_FILE
+            )));
+        }
+    } else {
+        // What a deletion that stopped after the store was gone leaves: side
+        // files with no data of their own.
+        let leftover = |(name, path): &(std::ffi::OsString, PathBuf)| {
+            let empty = std::fs::metadata(path).is_ok_and(|meta| meta.len() == 0);
+            name == "project.db-shm" || (empty && SIDE_FILES.iter().any(|side| name == *side))
+        };
+        let only_leftovers = files.iter().all(|file| file.0 == FINDER || leftover(file));
+        if !only_leftovers || !files.iter().any(leftover) {
+            return Err(refuse(format!("it holds no damsel {DB}")));
+        }
     }
-    // A crash before the store writes its header leaves a zero-byte file.
-    // `analyze` writes target.json only after the analysis commits, so it
-    // never sits beside an empty store, and it is always a descriptor.
-    let empty_store = std::fs::metadata(&db_path).is_ok_and(|meta| meta.len() == 0);
-    let has_target = project_dir.join(damsel_project::TARGET_FILE).exists();
-    if has_target
-        && (empty_store
-            || !matches!(
-                damsel_project::read_project_target(project_dir),
-                Ok(Some(_))
-            ))
-    {
-        return Err(refuse(format!(
-            "`{}` was not written by damsel analyze",
-            damsel_project::TARGET_FILE
-        )));
+
+    // `project.db` goes last, so a deletion that stops part-way leaves a
+    // directory this check still recognizes.
+    files.sort_by_key(|(name, _)| name == DB);
+    for (_, path) in files {
+        std::fs::remove_file(path).map_err(io_error)?;
     }
-    for file in files {
-        std::fs::remove_file(file).map_err(io_error)?;
-    }
-    std::fs::remove_dir(project_dir).map_err(io_error)
+    std::fs::remove_dir(project_dir).map_err(|e| {
+        let left: Vec<String> = std::fs::read_dir(project_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| format!("`{}`", entry.file_name().to_string_lossy()))
+            .collect();
+        CliRunError::command(
+            "store_error",
+            format!(
+                "failed to remove {}: {e}; it now holds {}",
+                project_dir.display(),
+                left.join(", ")
+            ),
+        )
+    })
 }
 
 fn resolve_project_dir(arg: &Path) -> Result<PathBuf, CliRunError> {
