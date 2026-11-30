@@ -63,8 +63,9 @@ pub fn ingest_elf_image(
     }
 
     // Sections → byte classification ranges (exec flag from sh_flags).
+    // Non-alloc sections are not part of the image and have no address.
     for section in &image.sections {
-        if section.size == 0 {
+        if section.size == 0 || !section.allocated {
             continue;
         }
         let object = ObjectId::new("section", &section.name);
@@ -134,14 +135,24 @@ pub fn ingest_elf_image(
         .sections
         .iter()
         .find(|s| s.name == ".eh_frame");
+    let mut problems = image.problems.clone();
     if let Some(section) = eh_section {
         if let Some(bytes) = image.read_at_vaddr(section.address, section.size as usize) {
-            for fde in crate::eh_frame::parse_eh_frame(bytes, section.address) {
+            let (fdes, skipped) = crate::eh_frame::parse_eh_frame_counted(bytes, section.address);
+            for fde in fdes {
                 let object = ObjectId::new("function", format!("{:#x}", fde.start));
                 let payload = format!("eh_frame|{:#x}-{:#x}", fde.start, fde.end);
                 emit!(Some(object), "seed", payload);
             }
+            if skipped > 0 {
+                problems.push(format!("eh_frame_fdes_skipped|count={skipped}"));
+            }
         }
+    }
+
+    // Load problems stay visible to the caller as project notes.
+    for problem in problems {
+        emit!(None::<ObjectId>, "project_note", format!("load_problem|{problem}"));
     }
 
     emit!(
