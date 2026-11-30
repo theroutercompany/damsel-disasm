@@ -300,3 +300,30 @@ fn existing_open_keeps_foreign_wal() {
         "the other program's write-ahead log is kept"
     );
 }
+
+#[test]
+fn facts_of_one_object_are_an_index_search() {
+    // Annotation writes look facts up by (source, object). The identity
+    // index must serve that lookup: a scan of every fact of the source
+    // costs 0.3 s per annotation on a project with 4 million facts.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("p.damsel").join("project.db");
+    let mut store = open_store(&db, Create::New, &meta()).unwrap();
+    store.add_source(source("bin")).unwrap();
+    drop(store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let plan: Vec<String> = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT fact_id FROM facts
+             WHERE source_id = ?1 AND object_id = ?2 AND kind = 'annotation'",
+        )
+        .unwrap()
+        .query_map([1, 1], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        plan.iter().any(|step| step.contains("object_id=?")),
+        "lookup by object is not an index search: {plan:?}"
+    );
+}
