@@ -86,6 +86,8 @@ public final class WorkbenchStore: ObservableObject {
     private let serverProcess: any DamselServerStarting
     private var client: (any WorkbenchAPIClient)?
     private var bootstrapTask: Task<URL, Error>?
+    /// The server exited while `bootstrap` was still finishing its start.
+    private var serverExitedDuringBootstrap = false
     private var loadRequestID = 0
     private var disassemblyRequestID = 0
     private var symbolSuggestionGeneration = 0
@@ -525,6 +527,14 @@ public final class WorkbenchStore: ObservableObject {
 
         serverState = .starting
         statusText = "Starting local Damsel analysis server"
+        // The handler is in place before the server starts, so an exit
+        // right after the ready line is not missed.
+        serverExitedDuringBootstrap = false
+        serverProcess.onUnexpectedExit = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.serverDidExit()
+            }
+        }
         let bootstrapTask = Task { @MainActor [serverProcess] in
             try await serverProcess.start()
         }
@@ -535,14 +545,16 @@ public final class WorkbenchStore: ObservableObject {
     private func finishBootstrap(_ task: Task<URL, Error>) async {
         do {
             let url = try await task.value
-            client = DamselAPIClient(baseURL: url)
-            serverProcess.onUnexpectedExit = { [weak self] _ in
-                Task { @MainActor in
-                    self?.serverDidExit()
-                }
+            if serverExitedDuringBootstrap {
+                // The server died between its ready line and this point.
+                serverState = .failed(Self.serverStoppedMessage)
+                bannerMessage = Self.serverStoppedMessage
+                statusText = "Server stopped"
+            } else {
+                client = DamselAPIClient(baseURL: url)
+                serverState = .ready(url)
+                statusText = loadedImage == nil ? "Awaiting local binary" : "Ready"
             }
-            serverState = .ready(url)
-            statusText = loadedImage == nil ? "Awaiting local binary" : "Ready"
         } catch {
             serverState = .failed(error.localizedDescription)
             bannerMessage = error.localizedDescription
@@ -904,15 +916,22 @@ public final class WorkbenchStore: ObservableObject {
     /// next action starts a new server. Image ids belonged to the old
     /// server, so the user has to open the binary again.
     private func serverDidExit() {
-        guard client != nil, bootstrapTask == nil else {
+        guard bootstrapTask == nil else {
+            // A start is still being finished; it reports the failure.
+            serverExitedDuringBootstrap = true
+            return
+        }
+        guard client != nil else {
             return
         }
         client = nil
-        let message = "The Damsel server stopped unexpectedly. Open the binary again to start a new server."
-        serverState = .failed(message)
-        bannerMessage = message
+        serverState = .failed(Self.serverStoppedMessage)
+        bannerMessage = Self.serverStoppedMessage
         statusText = "Server stopped"
     }
+
+    private static let serverStoppedMessage =
+        "The Damsel server stopped unexpectedly. Open the binary again to start a new server."
 
     private typealias JumpControls = (
         targetKind: TargetKind,
