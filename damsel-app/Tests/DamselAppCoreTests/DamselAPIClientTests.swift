@@ -59,6 +59,39 @@ final class DamselAPIClientTests: XCTestCase {
         }
     }
 
+    func testSessionTokenFromServerURLIsSentOnEveryRequest() async throws {
+        var capturedRequests: [URLRequest] = []
+        CapturingURLProtocol.handler = { request in
+            capturedRequests.append(request)
+            let response = HTTPURLResponse(
+                url: try XCTUnwrap(request.url),
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )
+            return (try XCTUnwrap(response), Data(#"{"symbols":[]}"#.utf8))
+        }
+        let printedLine = "UI available at http://127.0.0.1:31337/#token=0a1b2c3d\n"
+        let client = DamselAPIClient(
+            baseURL: try XCTUnwrap(DamselServerProcess.parseReadyURL(from: printedLine)),
+            session: Self.stubbedSession()
+        )
+
+        _ = try await client.symbolSuggestions(imageId: "1", query: "main", limit: 3)
+        _ = try await client.symbolSuggestions(imageId: "2", query: "main", limit: 3)
+
+        XCTAssertEqual(capturedRequests.count, 2)
+        for request in capturedRequests {
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Damsel-Token"), "0a1b2c3d")
+            XCTAssertFalse(request.url?.absoluteString.contains("0a1b2c3d") ?? true)
+        }
+    }
+
+    func testReadyStateTextHidesSessionToken() throws {
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:31337/#token=0a1b2c3d"))
+        XCTAssertEqual(ServerState.ready(url).displayText, "Ready at http://127.0.0.1:31337/")
+    }
+
     private static func stubbedSession() -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [CapturingURLProtocol.self]
