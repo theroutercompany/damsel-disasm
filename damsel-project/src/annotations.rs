@@ -256,10 +256,13 @@ pub fn remove_annotation(
     actor: &str,
 ) -> Result<bool, StoreError> {
     store.atomically(|store| {
-        let Some(source_id) = store.source_for_object(object_id)? else {
-            return Ok(false);
-        };
-        let removed = store.delete_annotation_fact_exact(source_id, object_id, kind, value, actor)?;
+        // The annotation sits on the source that owned the object when
+        // it was written, which need not be the lowest owner today.
+        let mut removed = 0;
+        for source_id in store.sources_for_object(object_id)? {
+            removed +=
+                store.delete_annotation_fact_exact(source_id, object_id, kind, value, actor)?;
+        }
         if removed == 0 {
             return Ok(false);
         }

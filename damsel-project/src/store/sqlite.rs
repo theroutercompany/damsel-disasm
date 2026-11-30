@@ -33,6 +33,19 @@ pub fn open(
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            // Reserve the path: of several creators exactly one makes
+            // the file, and only that one may remove it on failure.
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(StoreError::AlreadyExists(path.to_path_buf()));
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
         Create::Existing => {
             if !path.exists() {
@@ -54,7 +67,15 @@ pub fn open(
             path.display()
         )));
     }
-    let conn = Connection::open(path)?;
+    let conn = match Connection::open(path) {
+        Ok(conn) => conn,
+        Err(error) => {
+            if create == Create::New {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(error.into());
+        }
+    };
     if create == Create::Existing {
         // Reads only: a file that is not a damsel project (empty, or a
         // database some other program owns) is refused before the WAL
@@ -292,6 +313,17 @@ impl SqliteStore {
             )
             .optional()?;
         Ok(existing)
+    }
+
+    /// Every source that owns an interned object, lowest first.
+    pub(crate) fn sources_for_object(&self, object_id: &ObjectId) -> Result<Vec<i64>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT source_id FROM objects WHERE kind = ?1 AND key = ?2 ORDER BY source_id",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![object_id.kind(), object_id.key()], |r| {
+            r.get(0)
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Delete all annotation facts of one kind for an object (rename
