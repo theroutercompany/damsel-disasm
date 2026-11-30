@@ -575,7 +575,7 @@ async fn project_pseudocode(
     State(_state): State<AppState>,
     Path((project_id, function)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
-    project_db(&project_id)?;
+    require_project(&project_id)?;
     let project_dir = std::path::PathBuf::from(&project_id);
     let image = crate::load_project_image(&project_dir).map_err(ApiError::from)?;
     let decompiled = crate::decompile_project_function(&image, &function).map_err(|error| {
@@ -615,7 +615,7 @@ async fn project_cfg(
     State(_state): State<AppState>,
     Path((project_id, function)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
-    project_db(&project_id)?;
+    require_project(&project_id)?;
     let project_dir = std::path::PathBuf::from(&project_id);
     let image = crate::load_project_image(&project_dir).map_err(ApiError::from)?;
     let selector = function
@@ -903,6 +903,15 @@ fn project_db(project_id: &str) -> Result<std::path::PathBuf, ApiError> {
 /// does not tell which paths exist.
 fn unknown_project() -> ApiError {
     ApiError::not_found("project_not_found", "no analysed project with this id")
+}
+
+/// Refuse an id unless its `project.db` opens as a project store. For
+/// routes that load the project's binary but not its store.
+fn require_project(project_id: &str) -> Result<(), ApiError> {
+    let db = project_db(project_id)?;
+    damsel_project::open_store(&db, damsel_project::Create::Existing, &open_meta())
+        .map(drop)
+        .map_err(|_| unknown_project())
 }
 
 fn not_found(code: &'static str, message: &str) -> Response {
