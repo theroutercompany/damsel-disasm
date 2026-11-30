@@ -16,13 +16,13 @@ assignees: ''
 
 ## Scope
 
-In:
+### In
 
--
+<!-- What this change touches. -->
 
-Out:
+### Out
 
--
+<!-- What this change leaves alone. -->
 
 ## Acceptance
 
