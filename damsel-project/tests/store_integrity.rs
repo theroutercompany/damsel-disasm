@@ -1,0 +1,197 @@
+//! Store integrity: fact identity, per-actor annotations, atomic
+//! annotation writes, deterministic source choice, and no mutation of a
+//! file that is not a damsel project.
+//!
+//! `fixtures/project_v1.db` is a schema v1 project (the N-1 fixture). It
+//! was written with the v1 DDL from `store/migrations.rs` and holds one
+//! object-less fact twice, as v1 stored it after two analyze runs.
+
+use damsel_project::{
+    AddressSpaceId, AnalysisFact, AnalysisProjectMeta, AnalysisSourceKind, AnnotationKind,
+    Confidence, Create, FactKind, FactProvenance, ObjectId, ProjectId, ProjectStore,
+    SCHEMA_VERSION, SourceRecord, TypedStore, list_annotations, open_store, put_annotation,
+    undo_last_annotation,
+};
+use std::path::Path;
+
+fn meta() -> AnalysisProjectMeta {
+    AnalysisProjectMeta {
+        project_id: ProjectId::new("01a183ce-ed53-743d-bec2-6451f8ed4bc8"),
+        name: "integrity-fixture".to_string(),
+        analyzer_version: "0.1.0".to_string(),
+    }
+}
+
+fn source(label: &str) -> SourceRecord {
+    SourceRecord {
+        source_id: 0,
+        kind: AnalysisSourceKind::MachOImage,
+        label: Some(label.to_string()),
+        content_hash: None,
+        parent_source_id: None,
+        address_spaces: vec![AddressSpaceId::new(damsel_project::names::IMAGE_VMADDR)],
+    }
+}
+
+fn fact(source_id: i64, object: Option<&ObjectId>, kind: &str, payload: &str) -> AnalysisFact {
+    AnalysisFact {
+        source_id,
+        object_id: object.cloned(),
+        kind: FactKind::new(kind),
+        payload: payload.to_string(),
+        confidence: Confidence::Exact,
+        provenance: FactProvenance::analyzer("ingest_v1", "0.1.0"),
+    }
+}
+
+fn project_notes(store: &impl ProjectStore) -> usize {
+    store
+        .facts()
+        .unwrap()
+        .iter()
+        .filter(|f| f.object_id.is_none() && f.kind.as_str() == "project_note")
+        .count()
+}
+
+#[test]
+fn objectless_fact_inserted_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("p.damsel").join("project.db");
+    let mut store = open_store(&db, Create::New, &meta()).unwrap();
+    let source_id = store.add_source(source("bin")).unwrap();
+    for _ in 0..2 {
+        store
+            .put_fact(fact(source_id, None, "project_note", "ingest_complete"))
+            .unwrap();
+    }
+    assert_eq!(project_notes(&store), 1, "an object-less fact is stored once");
+}
+
+#[test]
+fn v1_with_duplicates_migrates() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("project.db");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/project_v1.db"),
+        &db,
+    )
+    .unwrap();
+    let mut store = open_store(&db, Create::Existing, &meta()).unwrap();
+    let (_, _, version) = store.pragmas().unwrap();
+    assert_eq!(version, SCHEMA_VERSION);
+    assert_eq!(project_notes(&store), 1, "the migration keeps one copy");
+    assert_eq!(store.facts().unwrap().len(), 2, "the seed fact survives");
+    // The migrated store keeps the identity rule for new writes.
+    store
+        .put_fact(fact(1, None, "project_note", "ingest_complete"))
+        .unwrap();
+    assert_eq!(project_notes(&store), 1);
+}
+
+#[test]
+fn undo_does_not_remove_other_actor() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("p.damsel").join("project.db");
+    let object = ObjectId::parse("function:0x1000").unwrap();
+    let mut store = open_store(&db, Create::New, &meta()).unwrap();
+    let source_id = store.add_source(source("bin")).unwrap();
+    store
+        .put_fact(fact(source_id, Some(&object), "seed", "symbol_table"))
+        .unwrap();
+    put_annotation(&mut store, &object, AnnotationKind::Tag, "crypto", "alice").unwrap();
+    put_annotation(&mut store, &object, AnnotationKind::Tag, "crypto", "bob").unwrap();
+
+    let undone = undo_last_annotation(&mut store, "bob").unwrap();
+    assert!(undone.is_some(), "bob has an annotation to undo");
+
+    let tags: Vec<_> = list_annotations(&store)
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.kind == AnnotationKind::Tag && a.value == "crypto")
+        .map(|a| a.actor)
+        .collect();
+    assert_eq!(tags, vec!["alice".to_string()], "alice's tag survives bob's undo");
+}
+
+#[test]
+fn failed_put_keeps_prior_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("p.damsel").join("project.db");
+    let object = ObjectId::parse("function:0x1000").unwrap();
+    {
+        let mut store = open_store(&db, Create::New, &meta()).unwrap();
+        let source_id = store.add_source(source("bin")).unwrap();
+        store
+            .put_fact(fact(source_id, Some(&object), "seed", "symbol_table"))
+            .unwrap();
+        put_annotation(&mut store, &object, AnnotationKind::Rename, "first", "alice").unwrap();
+    }
+    // Fault injection: the audit-log write of the next annotation fails, as
+    // it would on a full disk or an I/O error after the fact was written.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_annotation_event BEFORE INSERT ON events
+             WHEN NEW.kind = 'annotation_added'
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+    }
+    let mut store = open_store(&db, Create::Existing, &meta()).unwrap();
+    let result = put_annotation(&mut store, &object, AnnotationKind::Rename, "second", "alice");
+    assert!(result.is_err(), "the injected failure surfaces");
+
+    let renames: Vec<_> = list_annotations(&store)
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.kind == AnnotationKind::Rename)
+        .map(|a| a.value)
+        .collect();
+    assert_eq!(renames, vec!["first".to_string()], "the failed rename changes nothing");
+}
+
+#[test]
+fn annotation_source_is_deterministic() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("p.damsel").join("project.db");
+    let object = ObjectId::parse("function:0x1000").unwrap();
+    let mut store = open_store(&db, Create::New, &meta()).unwrap();
+    let first = store.add_source(source("first")).unwrap();
+    let second = store.add_source(source("second")).unwrap();
+    // The object is interned by the second source before the first.
+    store
+        .put_fact(fact(second, Some(&object), "seed", "symbol_table"))
+        .unwrap();
+    store
+        .put_fact(fact(first, Some(&object), "seed", "symbol_table"))
+        .unwrap();
+    let stored = put_annotation(&mut store, &object, AnnotationKind::Rename, "f", "alice").unwrap();
+    assert_eq!(
+        stored.source_id, first,
+        "the annotation goes to the lowest source that owns the object"
+    );
+}
+
+#[test]
+fn existing_open_does_not_mutate_foreign_file() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // An empty file.
+    let empty = dir.path().join("empty.db");
+    std::fs::write(&empty, b"").unwrap();
+    assert!(open_store(&empty, Create::Existing, &meta()).is_err());
+    assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0, "empty file untouched");
+    assert!(!dir.path().join("empty.db-wal").exists());
+
+    // A SQLite database that some other program owns.
+    let foreign = dir.path().join("foreign.db");
+    {
+        let conn = rusqlite::Connection::open(&foreign).unwrap();
+        conn.execute_batch("CREATE TABLE notes (body TEXT); INSERT INTO notes VALUES ('x');")
+            .unwrap();
+    }
+    let before = std::fs::read(&foreign).unwrap();
+    assert!(open_store(&foreign, Create::Existing, &meta()).is_err());
+    assert_eq!(std::fs::read(&foreign).unwrap(), before, "foreign database untouched");
+    assert!(!dir.path().join("foreign.db-wal").exists());
+}
