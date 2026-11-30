@@ -396,7 +396,7 @@ impl SharedCacheQueryEngine {
         self.images
             .iter()
             .filter(|image| image.contains_address(cache_vmaddr))
-            .min_by_key(|image| (image.image_size, image.image_index))
+            .max_by_key(|image| image.image_base_vmaddr)
     }
 
     fn image_context(
