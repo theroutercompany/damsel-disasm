@@ -470,6 +470,58 @@ fn decompile_command_renders_pseudocode_with_provenance() {
     assert_eq!(out.status.code(), Some(1));
 }
 
+/// DECOMP-D24 and DECOMP-D27 through the user-facing `decompile` text output:
+/// an unlifted `mrs` overwrites x9 and an `fcmp` replaces the flags of `cmp`.
+#[test]
+fn decompile_marks_values_and_flags_unknown_after_unmodelled_ops() {
+    const MAIN_FILE_OFFSET: usize = 0x4b8; // _main at 0x1000004b8, __TEXT at file offset 0
+    let words: [u32; 8] = [
+        0xd28000e9, // mov  x9, #0x7
+        0xd53bd069, // mrs  x9, TPIDRRO_EL0
+        0x9100052a, // add  x10, x9, #0x1
+        0xeb01001f, // cmp  x0, x1
+        0x1e612000, // fcmp d0, d1
+        0x5400004c, // b.gt .+8
+        0xd2800020, // mov  x0, #0x1
+        0xd65f03c0, // ret
+    ];
+    let dir = smoke_dir("decompile-unknown-effects");
+    let target = dir.join("arm64-symbolized");
+    let mut bytes = std::fs::read(repo_root().join("fixtures/bin/arm64-symbolized")).unwrap();
+    assert_eq!(
+        bytes[MAIN_FILE_OFFSET..MAIN_FILE_OFFSET + 4],
+        0xd10083ffu32.to_le_bytes(), // sub sp, sp, #0x20: the fixture's _main
+        "fixture layout changed"
+    );
+    let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    bytes[MAIN_FILE_OFFSET..MAIN_FILE_OFFSET + code.len()].copy_from_slice(&code);
+    std::fs::write(&target, bytes).unwrap();
+    damsel().arg("analyze").arg(&target).assert().success();
+
+    let out = damsel()
+        .arg("decompile")
+        .arg(&target)
+        .arg("--function")
+        .arg("_main")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    let mrs_kill = text.find("x9 = unknown(mrs);");
+    let x10 = text.find("x10 = (x9 + 0x1);");
+    assert!(
+        mrs_kill.is_some() && x10.is_some() && mrs_kill < x10,
+        "x10 must read x9 after the unknown mrs, not the 0x7 before it: {text}"
+    );
+    assert!(text.contains("flags = unknown(fcmp);"), "got: {text}");
+    assert!(text.contains("if (flags:b.gt)"), "got: {text}");
+    assert!(!text.contains("x0 > x1"), "stale cmp condition: {text}");
+}
+
 #[test]
 fn decompile_elf_function_via_x86_lift() {
     let dir = smoke_dir("decompile-elf");
