@@ -17,6 +17,10 @@ use std::io::{self, Read as _, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// How long in-flight requests may run after a shutdown signal before
+/// the server stops anyway.
+const SHUTDOWN_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_JS: &str = include_str!("../ui/app.js");
 const STYLES_CSS: &str = include_str!("../ui/styles.css");
@@ -511,10 +515,36 @@ async fn run_async(config: UiConfig) -> Result<(), CliRunError> {
 
     let exit_on_stdin_eof =
         std::env::var_os(EXIT_ON_STDIN_EOF_ENV).is_some_and(|value| value == "1");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(exit_on_stdin_eof))
-        .await
-        .map_err(|error| CliRunError::command("ui_server_error", error.to_string()))
+    // The graceful shutdown waits for in-flight requests. A request that
+    // never finishes must not keep the process alive, so the wait ends
+    // at a deadline after the signal.
+    let (signalled_tx, signalled_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown_signal(exit_on_stdin_eof).await;
+            let _ = signalled_tx.send(());
+        })
+        .into_future();
+    let drain_deadline = async {
+        match signalled_rx.await {
+            Ok(()) => tokio::time::sleep(SHUTDOWN_DRAIN_LIMIT).await,
+            // The server ended without a signal; it reports its own result.
+            Err(_) => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        result = server => {
+            result.map_err(|error| CliRunError::command("ui_server_error", error.to_string()))
+        }
+        () = drain_deadline => {
+            let _ = writeln!(
+                io::stderr(),
+                "warning: stopped with requests still open after {} s",
+                SHUTDOWN_DRAIN_LIMIT.as_secs()
+            );
+            Ok(())
+        }
+    }
 }
 
 /// Resolves when the server should stop: Ctrl-C, SIGTERM, or, when asked
