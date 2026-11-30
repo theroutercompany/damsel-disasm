@@ -818,3 +818,34 @@ jobs:
             echo "unexpected unsupported-host runtime skip in linux arm64 throughput smoke" >&2
             exit 1
           fi
+
+  clippy:
+    name: clippy
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      # Deny-level lints fail the job. Warnings do not: the tree still has
+      # warnings, and a later batch tightens this to -D warnings.
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --locked
+
+  swift-app:
+    name: swift build and test (macos-15)
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: damsel-app
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      # The default Xcode of the macos-15 image (16.4, Swift 6.1) satisfies
+      # swift-tools-version 5.10 and macOS 14, so no Xcode is selected here.
+      - name: Build
+        run: swift build
+      - name: Test
+        run: swift test
