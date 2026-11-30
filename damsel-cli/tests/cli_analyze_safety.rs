@@ -141,6 +141,26 @@ fn refresh_tolerates_finder_metadata() {
     assert!(fact_count(&project) > 0);
 }
 
+/// A crash in rollback-journal mode (before the WAL switch) can leave
+/// `project.db-journal` beside a real project; a refresh rebuilds it.
+#[test]
+fn refresh_tolerates_rollback_journal() {
+    let dir = scratch("refresh-journal");
+    let target = dir.join("tool");
+    copy_fixture(SYMBOLIZED, &target);
+    damsel().arg("analyze").arg(&target).assert().success();
+    let project = dir.join("tool.damsel");
+    std::fs::write(project.join("project.db-journal"), b"").unwrap();
+
+    damsel()
+        .arg("analyze")
+        .arg(&target)
+        .arg("--refresh")
+        .assert()
+        .success();
+    assert!(fact_count(&project) > 0);
+}
+
 /// A crash before the store writes its header leaves a zero-byte
 /// `project.db`: nothing to lose, so a refresh rebuilds it.
 #[test]
@@ -354,6 +374,37 @@ fn elf_failure_leaves_no_partial_facts() {
             assert_eq!(fact_count(&project), 0, "partial facts after: {stderr}");
         }
     }
+}
+
+/// `serve` (MCP over stdio) is a long-running server: a client that closes
+/// the server's stdout does not kill it. It ignores the failed write, as it
+/// always did, and exits 0 when stdin closes.
+#[cfg(unix)]
+#[test]
+fn serve_survives_closed_stdout() {
+    use std::io::Write;
+    use std::os::unix::process::ExitStatusExt;
+
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("damsel-cli"))
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn damsel serve");
+    let mut stdin = child.stdin.take().expect("serve stdin");
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list"}}"#).unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.signal(),
+        None,
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(0));
 }
 
 /// Every command writes through `println!`. A reader that has gone away
