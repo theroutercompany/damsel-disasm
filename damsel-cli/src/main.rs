@@ -1141,10 +1141,10 @@ enum CacheCommand {
 
 fn main() {
     let cli = Cli::parse();
-    // `ui` keeps SIGPIPE ignored: a browser that drops a connection must not
-    // end the server.
+    // The servers keep SIGPIPE ignored: a browser that drops a connection
+    // (`ui`) or an MCP client that closes stdout (`serve`) must not end them.
     #[cfg(unix)]
-    if !matches!(cli.command, Command::Ui { .. }) {
+    if !matches!(cli.command, Command::Ui { .. } | Command::Serve { .. }) {
         restore_default_sigpipe();
     }
     let output_settings = output::OutputSettings {
@@ -1798,10 +1798,11 @@ fn project_dir_for(target: &Path) -> PathBuf {
 fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> {
     use std::io::Read;
 
-    const REMOVABLE: [&str; 5] = [
+    const REMOVABLE: [&str; 6] = [
         "project.db",
         "project.db-wal",
         "project.db-shm",
+        "project.db-journal",
         damsel_project::TARGET_FILE,
         // Finder view settings, written into any folder a user opens.
         ".DS_Store",
