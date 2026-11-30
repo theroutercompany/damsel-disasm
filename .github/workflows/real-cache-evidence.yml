@@ -14,7 +14,6 @@ on:
         default: "macos-15"
         options:
           - "macos-15"
-          - "macos-14"
           - "macos-26"
       require_external:
         description: "Require LLVM fixture comparison before collecting evidence"
