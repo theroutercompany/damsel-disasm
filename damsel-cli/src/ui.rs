@@ -340,7 +340,7 @@ impl ImageStore {
         let (image_id, stored) = inner.images.iter_mut().find(|(_, stored)| {
             stored.digest == digest
                 && stored.len == bytes.len()
-                && stored.image.slice_bytes() == bytes
+                && stored.image.file_bytes() == bytes
         })?;
         stored.last_used = now;
         Some((
@@ -515,69 +515,105 @@ async fn run_async(config: UiConfig) -> Result<(), CliRunError> {
 
     let exit_on_stdin_eof =
         std::env::var_os(EXIT_ON_STDIN_EOF_ENV).is_some_and(|value| value == "1");
-    // The graceful shutdown waits for in-flight requests. A request that
-    // never finishes must not keep the process alive, so the wait ends
-    // at a deadline after the signal.
-    let (signalled_tx, signalled_rx) = tokio::sync::oneshot::channel::<()>();
-    let server = axum::serve(listener, app)
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    spawn_shutdown_watcher(exit_on_stdin_eof, stop_tx)
+        .map_err(|error| CliRunError::command("ui_runtime_error", error.to_string()))?;
+    axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            shutdown_signal(exit_on_stdin_eof).await;
-            let _ = signalled_tx.send(());
+            if stop_rx.await.is_err() {
+                // The watcher went away without a signal: keep serving.
+                std::future::pending::<()>().await;
+            }
         })
-        .into_future();
-    let drain_deadline = async {
-        match signalled_rx.await {
-            Ok(()) => tokio::time::sleep(SHUTDOWN_DRAIN_LIMIT).await,
-            // The server ended without a signal; it reports its own result.
-            Err(_) => std::future::pending().await,
-        }
+        .await
+        .map_err(|error| CliRunError::command("ui_server_error", error.to_string()))
+}
+
+/// Waits for the shutdown signal on its own thread and runtime, then asks
+/// the server to stop through `stop`.
+///
+/// Request handlers run their analysis on the server's single runtime
+/// thread without yielding, so nothing on that runtime can be relied on to
+/// notice a signal or a deadline while a handler is busy. This thread can.
+/// The graceful shutdown waits for in-flight requests; when they are not
+/// done `SHUTDOWN_DRAIN_LIMIT` after the signal, this thread ends the
+/// process, so a busy or stalled request never keeps it alive.
+fn spawn_shutdown_watcher(
+    exit_on_stdin_eof: bool,
+    stop: tokio::sync::oneshot::Sender<()>,
+) -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    // Signal handlers are registered here, before the server accepts
+    // requests, not at some later point on the new thread.
+    let signalled = {
+        let _context = runtime.enter();
+        ShutdownSignals::register()
     };
-    tokio::select! {
-        result = server => {
-            result.map_err(|error| CliRunError::command("ui_server_error", error.to_string()))
-        }
-        () = drain_deadline => {
+    std::thread::Builder::new()
+        .name("ui-shutdown".to_string())
+        .spawn(move || {
+            runtime.block_on(signalled.wait(exit_on_stdin_eof));
+            let _ = stop.send(());
+            std::thread::sleep(SHUTDOWN_DRAIN_LIMIT);
             let _ = writeln!(
                 io::stderr(),
                 "warning: stopped with requests still open after {} s",
                 SHUTDOWN_DRAIN_LIMIT.as_secs()
             );
-            Ok(())
-        }
-    }
+            std::process::exit(0);
+        })?;
+    Ok(())
 }
 
-/// Resolves when the server should stop: Ctrl-C, SIGTERM, or, when asked
-/// for, end of file on stdin (MAC-D06).
-async fn shutdown_signal(exit_on_stdin_eof: bool) {
-    let stdin_closed = async {
-        if exit_on_stdin_eof {
-            stdin_eof().await;
-        } else {
-            std::future::pending::<()>().await;
-        }
-    };
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        () = terminate_signal() => {}
-        () = stdin_closed => {}
-    }
+/// The registered signals that stop the server.
+struct ShutdownSignals {
+    #[cfg(unix)]
+    terminate: Option<tokio::signal::unix::Signal>,
 }
 
-#[cfg(unix)]
-async fn terminate_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
-    match signal(SignalKind::terminate()) {
-        Ok(mut terminate) => {
-            terminate.recv().await;
+impl ShutdownSignals {
+    /// Registers the SIGTERM handler. Call inside a runtime context.
+    fn register() -> Self {
+        Self {
+            #[cfg(unix)]
+            terminate: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .ok(),
         }
-        Err(_) => std::future::pending::<()>().await,
     }
-}
 
-#[cfg(not(unix))]
-async fn terminate_signal() {
-    std::future::pending::<()>().await;
+    /// Resolves when the server should stop: Ctrl-C, SIGTERM, or, when
+    /// asked for, end of file on stdin (MAC-D06).
+    async fn wait(mut self, exit_on_stdin_eof: bool) {
+        let stdin_closed = async {
+            if exit_on_stdin_eof {
+                stdin_eof().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            () = self.terminated() => {}
+            () = stdin_closed => {}
+        }
+    }
+
+    #[cfg(unix)]
+    async fn terminated(&mut self) {
+        match self.terminate.as_mut() {
+            Some(terminate) => {
+                terminate.recv().await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn terminated(&mut self) {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// Resolves when stdin reaches end of file or fails. Input is discarded.
