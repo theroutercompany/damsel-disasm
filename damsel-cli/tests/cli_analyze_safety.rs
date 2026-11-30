@@ -181,6 +181,28 @@ fn refresh_accepts_zero_byte_project_db() {
     assert!(fact_count(&project) > 0);
 }
 
+/// `analyze` writes `target.json` only after the analysis commits, so a
+/// `target.json` beside an empty `project.db` is the user's, not damsel's.
+#[test]
+fn refresh_refuses_target_json_beside_empty_db() {
+    let dir = scratch("refresh-empty-db-target");
+    let target = dir.join("tool");
+    copy_fixture(SYMBOLIZED, &target);
+    let project = dir.join("tool.damsel");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("project.db"), b"").unwrap();
+    let sentinel = project.join("target.json");
+    std::fs::write(&sentinel, "{\"user\": true}").unwrap();
+
+    let output = damsel()
+        .arg("analyze")
+        .arg(&target)
+        .arg("--refresh")
+        .output()
+        .unwrap();
+    assert_refused(&output, &sentinel);
+}
+
 /// A symlink named like the project is not deleted through: the project it
 /// points to survives.
 #[cfg(unix)]
