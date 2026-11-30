@@ -9,7 +9,45 @@ on:
 permissions:
   contents: read
 
+# One run per pull request: a new push cancels the run for the older
+# commit, so no runner (macOS above all) works on a superseded head.
+# Pushes to main share one group and never cancel a run in progress: one
+# run works, and of the runs that wait only the newest is kept. The
+# newest commit contains the older ones, so main is still verified after
+# a burst of merges, without a queue of runs for commits in between.
+concurrency:
+  group: verify-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# macOS runners are the scarce resource. Every macOS check of the Rust
+# workspace runs in one job (`macos`), which starts only after the Linux
+# workspace tests pass and only when the pull request can affect Rust code
+# (see .github/scripts/changed-paths.sh). `swift-app` runs only when the
+# pull request touches the app or the CLI files that build the JSON it
+# parses. A push to main runs everything, so a path rule that is too
+# narrow shows up there.
 jobs:
+  changes:
+    name: changed paths
+    runs-on: ubuntu-24.04
+    outputs:
+      macos_rust: ${{ steps.paths.outputs.macos_rust }}
+      swift_app: ${{ steps.paths.outputs.swift_app }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Test the path rules
+        run: bash .github/scripts/changed-paths.test.sh
+      - name: Classify changed paths
+        id: paths
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash .github/scripts/changed-paths.sh
+
   release-readiness:
     name: release readiness
     runs-on: ubuntu-24.04
@@ -170,7 +208,6 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - macos-15
           - ubuntu-24.04
           - ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
@@ -190,7 +227,6 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - macos-15
           - ubuntu-24.04
           - ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
@@ -203,17 +239,22 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
-  disasm-external-comparison:
-    name: disasm external comparison
-    runs-on: macos-15
-    needs: fixture-drift
+  # Lints every pull request without a macOS runner. The crates have no
+  # macOS-only cfg code, so this covers the same code as the macOS step.
+  # Deny-level lints fail the job. Warnings do not yet.
+  clippy:
+    name: clippy (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-      - name: Compare Damsel against LLVM tools
-        run: bin/disasm-external-compare.sh
+        with:
+          components: clippy
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --locked
 
   doctor-compatibility:
     name: doctor compatibility (${{ matrix.os }})
@@ -221,11 +262,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
-            expected_host_os: macos
-            expected_bench_runtime_status: supported-with-degraded-features
-            check_fixture_rebuild: "true"
-            expect_strict_bench_runtime_failure: "true"
           - os: ubuntu-24.04
             expected_host_os: linux
             expected_bench_runtime_status: supported-with-degraded-features
@@ -249,368 +285,12 @@ jobs:
           EXPECTED_BENCH_RUNTIME_STATUS: ${{ matrix.expected_bench_runtime_status }}
           CHECK_FIXTURE_REBUILD: ${{ matrix.check_fixture_rebuild }}
           EXPECT_STRICT_BENCH_RUNTIME_FAILURE: ${{ matrix.expect_strict_bench_runtime_failure }}
-        run: |
-          set -euo pipefail
-          tmpdir="$(mktemp -d)"
-          trap 'rm -rf "${tmpdir}"' EXIT
-
-          # Build once: the empty-stderr contracts below assert on doctor
-          # output only, and a fresh `cargo run` emits compile warnings on
-          # stderr that would violate them.
-          cargo build -q -p damsel-cli
-          damsel_bin="target/debug/damsel-cli"
-
-          expect_threshold_failure() {
-            local label="$1"
-            shift
-            local stdout_file="${tmpdir}/${label}.stdout"
-            local stderr_file="${tmpdir}/${label}.stderr"
-            set +e
-            "$@" >"${stdout_file}" 2>"${stderr_file}"
-            local status=$?
-            set -e
-            if [[ "${status}" -ne 2 ]]; then
-              echo "expected exit code 2 for ${label}, got ${status}" >&2
-              cat "${stdout_file}" >&2 || true
-              cat "${stderr_file}" >&2 || true
-              exit 1
-            fi
-            grep -Eq "^(host_os:|Host:)" "${stdout_file}" || {
-              echo "expected doctor report on stdout for ${label}" >&2
-              cat "${stdout_file}" >&2 || true
-              exit 1
-            }
-            if [[ -s "${stderr_file}" ]]; then
-              echo "expected empty stderr for ${label} threshold failure" >&2
-              cat "${stderr_file}" >&2 || true
-              exit 1
-            fi
-          }
-
-          help_text="$("${damsel_bin}" doctor --help)"
-          grep -q -- "--check" <<<"${help_text}"
-          grep -q -- "macho-analysis" <<<"${help_text}"
-          grep -q -- "fixture-rebuild" <<<"${help_text}"
-          grep -q -- "fixture-drift-check" <<<"${help_text}"
-          grep -q -- "bench-compile" <<<"${help_text}"
-          grep -q -- "bench-runtime" <<<"${help_text}"
-
-          "${damsel_bin}" doctor --check "macho-analysis" --require-status "supported"
-          "${damsel_bin}" doctor --check "fixture-drift-check" --require-status "supported"
-          "${damsel_bin}" doctor --check "bench-compile" --require-status "supported"
-          if [[ "${CHECK_FIXTURE_REBUILD}" == "true" ]]; then
-            "${damsel_bin}" doctor --check "fixture-rebuild" --require-status "supported"
-          else
-            expect_threshold_failure "fixture_rebuild_strict" \
-              "${damsel_bin}" doctor --check "fixture-rebuild" --require-status "supported"
-          fi
-          "${damsel_bin}" doctor --check "bench-runtime" --require-status "${EXPECTED_BENCH_RUNTIME_STATUS}"
-          if [[ "${EXPECT_STRICT_BENCH_RUNTIME_FAILURE}" == "true" ]]; then
-            expect_threshold_failure "bench_runtime_strict" \
-              "${damsel_bin}" doctor --check "bench-runtime" --require-status "supported"
-          fi
+        run: bash .github/scripts/doctor-gate.sh
       - name: Validate doctor JSON contract and statuses
         env:
           EXPECTED_HOST_OS: ${{ matrix.expected_host_os }}
           EXPECTED_BENCH_RUNTIME_STATUS: ${{ matrix.expected_bench_runtime_status }}
-        run: |
-          set -euo pipefail
-          case "$(uname -m)" in
-            aarch64|arm64)
-              export EXPECTED_HOST_ARCH="arm64"
-              ;;
-            x86_64|amd64)
-              export EXPECTED_HOST_ARCH="x86_64"
-              ;;
-            *)
-              echo "unexpected host architecture: $(uname -m)" >&2
-              exit 1
-              ;;
-          esac
-
-          status_rank() {
-            case "$1" in
-              supported)
-                echo 0
-                ;;
-              supported-with-degraded-features)
-                echo 1
-                ;;
-              unsupported)
-                echo 2
-                ;;
-              *)
-                echo "unexpected status: $1" >&2
-                exit 1
-                ;;
-            esac
-          }
-
-          max_status() {
-            local left="$1"
-            local right="$2"
-            if [[ "$(status_rank "${left}")" -ge "$(status_rank "${right}")" ]]; then
-              echo "${left}"
-            else
-              echo "${right}"
-            fi
-          }
-
-          hash_tool_usable() {
-            local tool="$1"
-            local path
-            path="$(command -v "${tool}" 2>/dev/null || true)"
-            if [[ -z "${path}" || ! -x "${path}" ]]; then
-              return 1
-            fi
-            case "${tool}" in
-              sha256sum)
-                "${path}" /dev/null >/dev/null 2>&1
-                ;;
-              shasum)
-                "${path}" -a 256 /dev/null >/dev/null 2>&1
-                ;;
-              openssl)
-                "${path}" dgst -sha256 /dev/null >/dev/null 2>&1
-                ;;
-              *)
-                return 1
-                ;;
-            esac
-          }
-
-          select_hash_tool() {
-            local tool
-            for tool in sha256sum shasum openssl; do
-              if hash_tool_usable "${tool}"; then
-                echo "${tool}"
-                return 0
-              fi
-            done
-            return 1
-          }
-
-          resolve_xcrun_or_path_tool() {
-            local tool="$1"
-            local candidate=""
-            if command -v xcrun >/dev/null 2>&1; then
-              candidate="$(xcrun --find "${tool}" 2>/dev/null || true)"
-              if [[ -n "${candidate}" && -x "${candidate}" ]]; then
-                echo "${candidate}"
-                return 0
-              fi
-            fi
-            candidate="$(command -v "${tool}" 2>/dev/null || true)"
-            if [[ -n "${candidate}" && -x "${candidate}" ]]; then
-              echo "${candidate}"
-              return 0
-            fi
-            return 1
-          }
-
-          oracle_fixture_rebuild_status() {
-            if [[ "${EXPECTED_HOST_OS}" != "macos" ]]; then
-              echo "unsupported"
-              return 0
-            fi
-
-            if ! command -v xcrun >/dev/null 2>&1; then
-              echo "unsupported"
-              return 0
-            fi
-
-            local sdkroot
-            if ! sdkroot="$(xcrun --show-sdk-path 2>/dev/null)"; then
-              echo "unsupported"
-              return 0
-            fi
-            if [[ -z "${sdkroot}" ]]; then
-              echo "unsupported"
-              return 0
-            fi
-
-            if ! resolve_xcrun_or_path_tool clang >/dev/null; then
-              echo "unsupported"
-              return 0
-            fi
-            if ! resolve_xcrun_or_path_tool strip >/dev/null; then
-              echo "unsupported"
-              return 0
-            fi
-
-            if ! command -v python3 >/dev/null 2>&1; then
-              echo "unsupported"
-              return 0
-            fi
-            if ! python3 -c 'import sys; sys.exit(0)' >/dev/null 2>&1; then
-              echo "unsupported"
-              return 0
-            fi
-
-            local nm_path
-            nm_path="$(command -v nm 2>/dev/null || true)"
-            if [[ -z "${nm_path}" || ! -x "${nm_path}" ]]; then
-              echo "unsupported"
-              return 0
-            fi
-
-            echo "supported"
-          }
-
-          if [[ "${EXPECTED_HOST_OS}" == "macos" ]] || [[ "${EXPECTED_HOST_OS}" == "linux" && "${EXPECTED_HOST_ARCH}" =~ ^(x86_64|arm64)$ ]]; then
-            export ORACLE_MACHO_ANALYSIS_STATUS="supported"
-            export ORACLE_BENCH_COMPILE_STATUS="supported"
-          else
-            export ORACLE_MACHO_ANALYSIS_STATUS="supported-with-degraded-features"
-            export ORACLE_BENCH_COMPILE_STATUS="supported-with-degraded-features"
-          fi
-
-          export ORACLE_BENCH_RUNTIME_STATUS="${EXPECTED_BENCH_RUNTIME_STATUS}"
-          export ORACLE_BENCHMARK_STATUS="$(max_status "${ORACLE_BENCH_COMPILE_STATUS}" "${ORACLE_BENCH_RUNTIME_STATUS}")"
-
-          if ORACLE_SELECTED_HASH_TOOL="$(select_hash_tool 2>/dev/null)"; then
-            export ORACLE_SELECTED_HASH_TOOL
-            export ORACLE_FIXTURE_DRIFT_STATUS="supported"
-          else
-            export ORACLE_SELECTED_HASH_TOOL=""
-            export ORACLE_FIXTURE_DRIFT_STATUS="unsupported"
-          fi
-
-          export ORACLE_FIXTURE_REBUILD_STATUS="$(oracle_fixture_rebuild_status)"
-          export ORACLE_POLICY_CHECK_ALL="macho_analysis,fixture_rebuild,fixture_drift_check,bench_compile,bench_runtime"
-
-          cargo run -q -p damsel-cli -- --format json doctor > doctor.json
-          python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          payload = json.loads(Path("doctor.json").read_text())
-          assert payload["schema_version"] == 1
-          assert payload["command"] == "doctor"
-          data = payload["data"]
-
-          required_top = {"host", "overall_status", "capabilities", "tools", "issues"}
-          assert set(data.keys()) == required_top
-          assert set(data["host"].keys()) == {"os", "architecture", "target_triple"}
-          assert set(data["capabilities"].keys()) == {
-              "macho_analysis",
-              "fixture_rebuild",
-              "fixture_drift_check",
-              "bench_compile",
-              "bench_runtime",
-              "benchmark",
-          }
-          assert set(data["tools"].keys()) == {
-              "xcrun",
-              "strip",
-              "clang",
-              "python3",
-              "nm",
-              "swiftc",
-              "sdk_path_probe",
-              "hash_tools",
-              "selected_hash_tool",
-          }
-          assert set(data["tools"]["hash_tools"].keys()) == {"sha256sum", "shasum", "openssl"}
-
-          valid = {"supported", "supported-with-degraded-features", "unsupported"}
-          assert data["host"]["os"] == os.environ["EXPECTED_HOST_OS"]
-          assert data["host"]["architecture"] == os.environ["EXPECTED_HOST_ARCH"]
-          assert data["overall_status"] in valid
-
-          for tool_key in ["xcrun", "strip", "clang", "python3", "nm", "swiftc", "sdk_path_probe"]:
-              assert set(data["tools"][tool_key].keys()) == {"detected", "usable", "path"}
-              assert isinstance(data["tools"][tool_key]["detected"], bool)
-              assert isinstance(data["tools"][tool_key]["usable"], bool)
-              assert isinstance(data["tools"][tool_key]["path"], (str, type(None)))
-
-          for tool_key in ["sha256sum", "shasum", "openssl"]:
-              assert set(data["tools"]["hash_tools"][tool_key].keys()) == {"detected", "usable", "path"}
-              assert isinstance(data["tools"]["hash_tools"][tool_key]["detected"], bool)
-              assert isinstance(data["tools"]["hash_tools"][tool_key]["usable"], bool)
-              assert isinstance(data["tools"]["hash_tools"][tool_key]["path"], (str, type(None)))
-
-          for key, capability in data["capabilities"].items():
-              assert set(capability.keys()) == {"status", "reasons"}
-              assert capability["status"] in valid
-              assert isinstance(capability["reasons"], list)
-              if capability["status"] != "supported":
-                  assert capability["reasons"], f"{key} should include reasons when status={capability['status']}"
-
-          tools = data["tools"]
-          capabilities = data["capabilities"]
-
-          selected_hash_tool = tools["selected_hash_tool"]
-          expected_selected_hash_tool = os.environ.get("ORACLE_SELECTED_HASH_TOOL") or None
-          assert selected_hash_tool == expected_selected_hash_tool
-
-          def severity(status: str) -> int:
-              return {"supported": 0, "supported-with-degraded-features": 1, "unsupported": 2}[status]
-
-          def max_status(*statuses: str) -> str:
-              return max(statuses, key=severity)
-
-          expected_policy_check_set = [
-              key.strip()
-              for key in os.environ["ORACLE_POLICY_CHECK_ALL"].split(",")
-              if key.strip()
-          ]
-
-          policy = payload.get("policy") if isinstance(payload, dict) else None
-          if isinstance(policy, dict):
-              check_all = policy.get("doctor_check_all")
-              if isinstance(check_all, list):
-                  assert check_all == expected_policy_check_set
-
-          expected_macho_analysis = os.environ["ORACLE_MACHO_ANALYSIS_STATUS"]
-          expected_fixture_rebuild = os.environ["ORACLE_FIXTURE_REBUILD_STATUS"]
-          expected_fixture_drift_check = os.environ["ORACLE_FIXTURE_DRIFT_STATUS"]
-          expected_bench_compile = os.environ["ORACLE_BENCH_COMPILE_STATUS"]
-          expected_bench_runtime = os.environ["ORACLE_BENCH_RUNTIME_STATUS"]
-          expected_benchmark = os.environ["ORACLE_BENCHMARK_STATUS"]
-
-          expected_by_key = {
-              "macho_analysis": expected_macho_analysis,
-              "fixture_rebuild": expected_fixture_rebuild,
-              "fixture_drift_check": expected_fixture_drift_check,
-              "bench_compile": expected_bench_compile,
-              "bench_runtime": expected_bench_runtime,
-              "benchmark": expected_benchmark,
-          }
-          for key, expected in expected_by_key.items():
-              assert capabilities[key]["status"] == expected, (key, capabilities[key]["status"], expected)
-
-          assert capabilities["benchmark"]["status"] == max_status(
-              capabilities["bench_compile"]["status"],
-              capabilities["bench_runtime"]["status"],
-          )
-
-          expected_overall = max_status(
-              *(capabilities[key]["status"] for key in expected_policy_check_set),
-          )
-          assert data["overall_status"] == expected_overall
-
-          benchmark_reason_union = []
-          seen = set()
-          for key in ["bench_compile", "bench_runtime"]:
-              for reason in capabilities[key]["reasons"]:
-                  reason_key = (reason["code"], reason["message"])
-                  if reason_key not in seen:
-                      benchmark_reason_union.append(reason)
-                      seen.add(reason_key)
-          assert capabilities["benchmark"]["reasons"] == benchmark_reason_union
-
-          issues_union = []
-          issues_seen = set()
-          for key in expected_policy_check_set:
-              for reason in capabilities[key]["reasons"]:
-                  reason_key = (reason["code"], reason["message"])
-                  if reason_key not in issues_seen:
-                      issues_union.append(reason)
-                      issues_seen.add(reason_key)
-          assert data["issues"] == issues_union
-          PY
+        run: bash .github/scripts/doctor-contract.sh
 
   bench-compile:
     name: bench compile (${{ matrix.os }})
@@ -618,7 +298,6 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - macos-15
           - ubuntu-24.04
           - ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
@@ -745,9 +424,6 @@ jobs:
           - os: ubuntu-24.04
             name: linux x86_64
             expected_bench_runtime_status: supported-with-degraded-features
-          - os: macos-15
-            name: macos arm64
-            expected_bench_runtime_status: supported-with-degraded-features
     runs-on: ${{ matrix.os }}
     needs: fixture-drift
     steps:
@@ -759,41 +435,7 @@ jobs:
         shell: bash
         env:
           EXPECTED_BENCH_RUNTIME_STATUS: ${{ matrix.expected_bench_runtime_status }}
-        run: |
-          set -euo pipefail
-          tmpdir="$(mktemp -d)"
-          trap 'rm -rf "${tmpdir}"' EXIT
-
-          # Build once so the empty-stderr assertion below sees doctor
-          # output only (fresh `cargo run` puts compile warnings on stderr).
-          cargo build -q -p damsel-cli
-          damsel_bin="target/debug/damsel-cli"
-
-          set +e
-          "${damsel_bin}" doctor --check "bench-runtime" --require-status "supported" >"${tmpdir}/strict.stdout" 2>"${tmpdir}/strict.stderr"
-          strict_status=$?
-          set -e
-          if [[ "${strict_status}" -ne 2 ]]; then
-            echo "expected strict bench-runtime check to fail with exit 2 on unsupported-host smoke lane" >&2
-            cat "${tmpdir}/strict.stdout" >&2 || true
-            cat "${tmpdir}/strict.stderr" >&2 || true
-            exit 1
-          fi
-          grep -Eq "^(host_os:|Host:)" "${tmpdir}/strict.stdout"
-          [[ ! -s "${tmpdir}/strict.stderr" ]]
-
-          "${damsel_bin}" doctor --check "bench-runtime" --require-status "${EXPECTED_BENCH_RUNTIME_STATUS}"
-
-          cargo bench -p damsel-macho --bench decode_bench -- compatibility::unsupported_host_runtime_skip --warm-up-time 0.01 --measurement-time 0.02 --sample-size 10 | tee bench.log
-          grep -Fq "compatibility::unsupported_host_runtime_skip" bench.log
-          if grep -Fq "arm64_symbolized::__text" bench.log; then
-            echo "unexpected runtime throughput benchmark on unsupported-host smoke lane" >&2
-            exit 1
-          fi
-          if grep -Fq "import_lazy::__text:value_flow_on" bench.log; then
-            echo "unexpected value-flow throughput benchmark on unsupported-host smoke lane" >&2
-            exit 1
-          fi
+        run: bash .github/scripts/decode-bench-unsupported-host.sh
 
   decode-throughput-smoke:
     name: decode throughput smoke (linux arm64)
@@ -819,9 +461,16 @@ jobs:
             exit 1
           fi
 
-  clippy:
-    name: clippy
+  # Every macOS check of the Rust workspace, in one job so that a pull
+  # request waits for one macOS runner instead of seven and compiles the
+  # workspace once. Each check after the first runs even when an earlier
+  # one failed, so one run reports every failure.
+  macos:
+    name: macos checks (macos-15)
     runs-on: macos-15
+    needs: [changes, test-workspace]
+    if: ${{ needs.changes.outputs.macos_rust == 'true' }}
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -829,23 +478,94 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - name: Verify fixture hashes
+        run: ./fixtures/build-fixtures.sh --check
+      - name: Run fixture parity probes
+        if: ${{ !cancelled() }}
+        run: ./fixtures/tests/build-fixtures-parity.sh
+      - name: Run workspace tests
+        if: ${{ !cancelled() }}
+        run: cargo test --workspace
       # Deny-level lints fail the job. Warnings do not: the tree still has
       # warnings, and a later batch tightens this to -D warnings.
       - name: Run clippy
+        if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets --locked
+      - name: Compare Damsel against LLVM tools
+        if: ${{ !cancelled() }}
+        run: bin/disasm-external-compare.sh
+      - name: Gate doctor capabilities via --check
+        if: ${{ !cancelled() }}
+        env:
+          EXPECTED_HOST_OS: macos
+          EXPECTED_BENCH_RUNTIME_STATUS: supported-with-degraded-features
+          CHECK_FIXTURE_REBUILD: "true"
+          EXPECT_STRICT_BENCH_RUNTIME_FAILURE: "true"
+        run: bash .github/scripts/doctor-gate.sh
+      - name: Validate doctor JSON contract and statuses
+        if: ${{ !cancelled() }}
+        env:
+          EXPECTED_HOST_OS: macos
+          EXPECTED_BENCH_RUNTIME_STATUS: supported-with-degraded-features
+        run: bash .github/scripts/doctor-contract.sh
+      - name: Bench compile smoke
+        if: ${{ !cancelled() }}
+        run: cargo bench -p damsel-macho --bench decode_bench --no-run
+      - name: Decode bench unsupported-host runtime path
+        if: ${{ !cancelled() }}
+        env:
+          EXPECTED_BENCH_RUNTIME_STATUS: supported-with-degraded-features
+        run: bash .github/scripts/decode-bench-unsupported-host.sh
 
   swift-app:
     name: swift build and test (macos-15)
     runs-on: macos-15
+    needs: changes
+    if: ${{ needs.changes.outputs.swift_app == 'true' }}
     defaults:
       run:
         working-directory: damsel-app
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      # The end-to-end server test launches the CLI and skips when it finds
+      # no binary, so the CLI is built first.
+      - name: Build damsel-cli
+        working-directory: .
+        run: cargo build -p damsel-cli --locked
       # The default Xcode of the macos-15 image (16.4, Swift 6.1) satisfies
       # swift-tools-version 5.10 and macOS 14, so no Xcode is selected here.
       - name: Build
         run: swift build
+      # A skipped test does not fail `swift test`. Fail the step unless the
+      # log shows that the end-to-end server test passed.
       - name: Test
-        run: swift test
+        env:
+          DAMSEL_CLI_PATH: ${{ github.workspace }}/target/debug/damsel-cli
+        run: |
+          set -o pipefail
+          test -x "$DAMSEL_CLI_PATH"
+          swift test 2>&1 | tee "$RUNNER_TEMP/swift-test.log"
+          if ! grep -F "testLaunchedServerAcceptsClientAndRefusesAnonymousRequests]' passed" "$RUNNER_TEMP/swift-test.log"; then
+            echo "::error::the end-to-end server test did not run and pass"
+            exit 1
+          fi
+
+  web-ui:
+    name: web ui tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # damsel-cli/ui/app.js is tested as it is served: no package.json and
+      # no build step. Node 22 takes test files or a glob, not a directory.
+      - name: Run web UI tests
+        run: |
+          node --version
+          node --test "damsel-cli/ui/test/*.test.mjs"

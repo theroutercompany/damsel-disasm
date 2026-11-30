@@ -4161,6 +4161,12 @@ impl BinaryImage {
         self.symbols.iter().find(|symbol| symbol.name == name)
     }
 
+    /// The complete bytes the image was loaded from. For a universal
+    /// binary this is the whole file, not only the selected slice.
+    pub fn file_bytes(&self) -> &[u8] {
+        &self.data
+    }
+
     pub fn slice_bytes(&self) -> &[u8] {
         self.try_slice_bytes().unwrap_or(&[])
     }

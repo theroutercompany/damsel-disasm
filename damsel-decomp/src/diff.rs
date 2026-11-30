@@ -95,25 +95,56 @@ pub fn diff_functions_with_shapes(
     let mut added = Vec::new();
     let mut removed = Vec::new();
 
-    // Pass 1: exact symbol-name matches
+    // Right-side indices: by address, and by name with the addresses of
+    // each name in ascending order (`function_summaries` is sorted by
+    // address).
+    let right_by_address: std::collections::BTreeMap<u64, &damsel_project::FunctionSummary> =
+        right_functions.iter().map(|f| (f.address, f)).collect();
+    let mut right_by_name: std::collections::BTreeMap<&str, std::collections::VecDeque<u64>> =
+        Default::default();
+    for rfn in &right_functions {
+        if let Some(name) = rfn.name.as_deref() {
+            right_by_name.entry(name).or_default().push_back(rfn.address);
+        }
+    }
+
+    // Pass 1: exact symbol-name matches. Same-name functions pair one to
+    // one: a right function with the same name at the same address wins;
+    // otherwise the lowest-addressed same-name right function that is not
+    // kept for such an exact pair. A surplus on either side stays
+    // unmatched for the later passes.
+    let left_name_at: std::collections::BTreeSet<(&str, u64)> = left_functions
+        .iter()
+        .filter_map(|f| f.name.as_deref().map(|name| (name, f.address)))
+        .collect();
     let mut right_matched: std::collections::BTreeSet<u64> = Default::default();
     let mut left_matched: std::collections::BTreeSet<u64> = Default::default();
     for lfn in &left_functions {
-        if let Some(name) = &lfn.name {
-            if let Some(rfn) = right_functions
-                .iter()
-                .find(|f| f.name.as_deref() == Some(name.as_str()))
-            {
-                matched.push(MatchedFunction {
-                    name: Some(name.clone()),
-                    left_address: lfn.address,
-                    right_address: rfn.address,
-                    strategy: MatchStrategy::ExactSymbol,
-                });
-                right_matched.insert(rfn.address);
-                left_matched.insert(lfn.address);
-            }
-        }
+        let Some(name) = &lfn.name else {
+            continue;
+        };
+        let Some(candidates) = right_by_name.get_mut(name.as_str()) else {
+            continue;
+        };
+        let position = candidates
+            .iter()
+            .position(|&address| address == lfn.address)
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .position(|&address| !left_name_at.contains(&(name.as_str(), address)))
+            });
+        let Some(right_address) = position.and_then(|index| candidates.remove(index)) else {
+            continue;
+        };
+        matched.push(MatchedFunction {
+            name: Some(name.clone()),
+            left_address: lfn.address,
+            right_address,
+            strategy: MatchStrategy::ExactSymbol,
+        });
+        right_matched.insert(right_address);
+        left_matched.insert(lfn.address);
     }
 
     // Pass 2: exact address matches (unmatched leftovers)
@@ -121,7 +152,7 @@ pub fn diff_functions_with_shapes(
         if left_matched.contains(&lfn.address) {
             continue;
         }
-        if let Some(rfn) = right_functions.iter().find(|f| f.address == lfn.address) {
+        if let Some(rfn) = right_by_address.get(&lfn.address) {
             if !right_matched.contains(&rfn.address) {
                 matched.push(MatchedFunction {
                     name: lfn.name.clone().or_else(|| rfn.name.clone()),
@@ -163,9 +194,8 @@ pub fn diff_functions_with_shapes(
                 continue;
             }
             let right_address = candidates[0];
-            let name = right_functions
-                .iter()
-                .find(|f| f.address == right_address)
+            let name = right_by_address
+                .get(&right_address)
                 .and_then(|f| f.name.clone())
                 .or_else(|| lfn.name.clone());
             left_matched.insert(lfn.address);
@@ -214,7 +244,8 @@ pub fn render_diff_markdown(report: &DiffReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "# Diff: {} → {}\n\n",
-        report.left_name, report.right_name
+        markdown_text(&report.left_name),
+        markdown_text(&report.right_name)
     ));
     out.push_str(&format!(
         "| Metric | Count |\n|---|---|\n| Matched | {} |\n| Added | {} |\n| Removed | {} |\n\n",
@@ -234,7 +265,7 @@ pub fn render_diff_markdown(report: &DiffReport) -> String {
             };
             out.push_str(&format!(
                 "| {} | `{:#x}` | `{:#x}` | {} |\n",
-                m.name.as_deref().unwrap_or("—"),
+                markdown_text(m.name.as_deref().unwrap_or("—")),
                 m.left_address,
                 m.right_address,
                 strategy
@@ -248,7 +279,7 @@ pub fn render_diff_markdown(report: &DiffReport) -> String {
             out.push_str(&format!(
                 "- `{:#x}` {}\n",
                 f.address,
-                f.name.as_deref().unwrap_or("—")
+                markdown_text(f.name.as_deref().unwrap_or("—"))
             ));
         }
         out.push('\n');
@@ -259,7 +290,7 @@ pub fn render_diff_markdown(report: &DiffReport) -> String {
             out.push_str(&format!(
                 "- `{:#x}` {}\n",
                 f.address,
-                f.name.as_deref().unwrap_or("—")
+                markdown_text(f.name.as_deref().unwrap_or("—"))
             ));
         }
     }
@@ -291,14 +322,25 @@ th { background: #f5f5f5; }
 </head>
 <body>
 <h1>Binary Diff Report</h1>
-<p><strong>#LEFT#</strong> → <strong>#RIGHT#</strong></p>
-<div class="summary">
-<div class="card"><div class="num matched">#MATCHED#</div>Matched</div>
-<div class="card"><div class="num added">#ADDED#</div>Added</div>
-<div class="card"><div class="num removed">#REMOVED#</div>Removed</div>
-</div>
 "#,
     );
+    // Names are escaped and the counts written in place: no text is
+    // substituted after a name is on the page.
+    out.push_str(&format!(
+        "<p><strong>{}</strong> → <strong>{}</strong></p>\n",
+        html_escape(&report.left_name),
+        html_escape(&report.right_name)
+    ));
+    out.push_str(&format!(
+        "<div class=\"summary\">\n\
+         <div class=\"card\"><div class=\"num matched\">{}</div>Matched</div>\n\
+         <div class=\"card\"><div class=\"num added\">{}</div>Added</div>\n\
+         <div class=\"card\"><div class=\"num removed\">{}</div>Removed</div>\n\
+         </div>\n",
+        report.matched.len(),
+        report.added.len(),
+        report.removed.len()
+    ));
     // Matched table
     if !report.matched.is_empty() {
         out.push_str("<h2>Matched Functions</h2>\n<table>\n<tr><th>Name</th><th>Left</th><th>Right</th><th>Strategy</th></tr>\n");
@@ -311,7 +353,7 @@ th { background: #f5f5f5; }
             };
             out.push_str(&format!(
                 "<tr><td>{}</td><td><code>{:#x}</code></td><td><code>{:#x}</code></td><td>{}</td></tr>\n",
-                m.name.as_deref().unwrap_or("—"),
+                html_escape(m.name.as_deref().unwrap_or("—")),
                 m.left_address, m.right_address, strategy
             ));
         }
@@ -323,7 +365,7 @@ th { background: #f5f5f5; }
             out.push_str(&format!(
                 "<li class=\"added\"><code>{:#x}</code> {}</li>\n",
                 f.address,
-                f.name.as_deref().unwrap_or("—")
+                html_escape(f.name.as_deref().unwrap_or("—"))
             ));
         }
         out.push_str("</ul>\n");
@@ -334,21 +376,82 @@ th { background: #f5f5f5; }
             out.push_str(&format!(
                 "<li class=\"removed\"><code>{:#x}</code> {}</li>\n",
                 f.address,
-                f.name.as_deref().unwrap_or("—")
+                html_escape(f.name.as_deref().unwrap_or("—"))
             ));
         }
         out.push_str("</ul>\n");
     }
     out.push_str("</body>\n</html>\n");
-
-    // Substitute placeholders
-    out = out
-        .replace("#LEFT#", &report.left_name)
-        .replace("#RIGHT#", &report.right_name)
-        .replace("#MATCHED#", &report.matched.len().to_string())
-        .replace("#ADDED#", &report.added.len().to_string())
-        .replace("#REMOVED#", &report.removed.len().to_string());
     out
+}
+
+/// Escape text for an HTML element body or a quoted attribute value.
+pub(crate) fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escape text for a Markdown paragraph, heading or table cell. Callers
+/// never place it at the start of a line. Line breaks become spaces, and
+/// the characters that carry meaning there (emphasis, code, links, inline
+/// HTML, entities, table cells, a heading's closing sequence) are
+/// backslash-escaped, so the text renders literally.
+pub(crate) fn markdown_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\r' | '\n' => out.push(' '),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '#' | '|' | '&' | '~' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c.is_control() => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Print `text` as a Markdown code span that its content cannot close:
+/// the fence is one backtick longer than the longest backtick run in the
+/// text. Line breaks become spaces; inside a GFM table cell a pipe is
+/// escaped (`\|` renders as `|` there, even in a code span).
+pub(crate) fn markdown_code(text: &str, in_table: bool) -> String {
+    let mut body = String::with_capacity(text.len());
+    let mut run = 0usize;
+    let mut longest = 0usize;
+    for c in text.chars() {
+        if c == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+        match c {
+            '\r' | '\n' => body.push(' '),
+            '|' if in_table => body.push_str("\\|"),
+            c if c.is_control() => body.push(' '),
+            _ => body.push(c),
+        }
+    }
+    let fence = "`".repeat(longest + 1);
+    // A span that starts or ends with a backtick needs a space pad, which
+    // CommonMark strips again.
+    if body.starts_with('`') || body.ends_with('`') {
+        format!("{fence} {body} {fence}")
+    } else {
+        format!("{fence}{body}{fence}")
+    }
 }
 
 /// Compute defense-indicator deltas between two detection sets
@@ -398,9 +501,11 @@ pub struct FunctionHistory {
     pub name: Option<String>,
     /// Address per version (`None` before birth / after death).
     pub addresses: Vec<Option<u64>>,
-    /// Per interval: did the body change (pseudocode delta)?
+    /// Per interval (index `i` is version `i` to `i + 1`): did the body
+    /// change (pseudocode delta)? Always one entry per interval.
     pub changed: Vec<bool>,
-    /// Per interval: which match strategy carried it.
+    /// Per version: which match strategy carried the function into it
+    /// (`None` at index 0, at birth, and while absent).
     pub strategies: Vec<Option<MatchStrategy>>,
     /// First and last version index where present.
     pub first_version: usize,
@@ -439,7 +544,8 @@ impl FunctionHistory {
 /// are recorded (the address vector shows them); unmatched functions
 /// start (`+`) or end (`x`) histories.
 pub fn build_timeline(intervals: &[IntervalInput]) -> Vec<FunctionHistory> {
-    let version_count = intervals.len() + 1;
+    let interval_count = intervals.len();
+    let version_count = interval_count + 1;
     let mut version_names: Vec<String> = intervals
         .first()
         .map(|input| vec![input.report.left_name.clone()])
@@ -477,10 +583,11 @@ pub fn build_timeline(intervals: &[IntervalInput]) -> Vec<FunctionHistory> {
                 .unwrap_or_else(|| format!("sub_{:x}", matched.left_address));
             identity_of_right.insert(matched.right_address, identity.clone());
             if let Some(&index) = by_identity.get(&identity) {
-                histories[index].addresses[interval_index + 1] = Some(matched.right_address);
-                histories[index].changed.push(changed);
-                histories[index].strategies.push(Some(matched.strategy));
-                histories[index].last_version = interval_index + 1;
+                let history = &mut histories[index];
+                history.addresses[interval_index + 1] = Some(matched.right_address);
+                history.changed[interval_index] = changed;
+                history.strategies[interval_index + 1] = Some(matched.strategy);
+                history.last_version = interval_index + 1;
             } else {
                 by_identity.insert(identity.clone(), histories.len());
                 let mut addresses = vec![None; version_count];
@@ -488,13 +595,15 @@ pub fn build_timeline(intervals: &[IntervalInput]) -> Vec<FunctionHistory> {
                 addresses[interval_index + 1] = Some(matched.right_address);
                 let mut strategies = vec![None; version_count];
                 strategies[interval_index + 1] = Some(matched.strategy);
+                let mut changed_by_interval = vec![false; interval_count];
+                changed_by_interval[interval_index] = changed;
                 histories.push(FunctionHistory {
                     name: matched
                         .name
                         .clone()
                         .or_else(|| (!identity.starts_with("sub_")).then_some(identity.clone())),
                     addresses,
-                    changed: vec![changed],
+                    changed: changed_by_interval,
                     strategies,
                     first_version: interval_index,
                     last_version: interval_index + 1,
@@ -522,7 +631,7 @@ pub fn build_timeline(intervals: &[IntervalInput]) -> Vec<FunctionHistory> {
             histories.push(FunctionHistory {
                 name: added.name.clone(),
                 addresses,
-                changed: Vec::new(),
+                changed: vec![false; interval_count],
                 strategies: vec![None; version_count],
                 first_version: interval_index + 1,
                 last_version: interval_index + 1,

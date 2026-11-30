@@ -6,9 +6,18 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
     var selectedAddress: UInt64?
     var onSelect: (InstructionRow) -> Void
     var routeForInstruction: (InstructionRow) -> WorkbenchRoute
+    var onFollow: (InstructionRow) -> Void
+    var onShowInHex: (InstructionRow) -> Void
+    var onShowTargetInHex: (InstructionRow) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onSelect: onSelect, routeForInstruction: routeForInstruction)
+        Coordinator(
+            onSelect: onSelect,
+            routeForInstruction: routeForInstruction,
+            onFollow: onFollow,
+            onShowInHex: onShowInHex,
+            onShowTargetInHex: onShowTargetInHex
+        )
     }
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -30,6 +39,12 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         tableView.copySelection = {
             context.coordinator.copySelectedRow()
         }
+        // Return and a double-click follow the row's target (MAC-F04).
+        tableView.followSelection = {
+            context.coordinator.followSelectedRow()
+        }
+        tableView.target = context.coordinator
+        tableView.doubleAction = #selector(Coordinator.followClickedRow(_:))
 
         addColumn("address", title: "Address", width: 138, minWidth: 112, to: tableView)
         addColumn("opcode", title: "Opcode", width: 124, minWidth: 104, to: tableView)
@@ -37,6 +52,31 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
 
         let menu = NSMenu()
         menu.delegate = context.coordinator
+        let followTarget = NSMenuItem(
+            title: "Follow Target",
+            action: #selector(Coordinator.followTarget(_:)),
+            keyEquivalent: ""
+        )
+        followTarget.target = context.coordinator
+        menu.addItem(followTarget)
+
+        let showInHex = NSMenuItem(
+            title: "Show in Hex",
+            action: #selector(Coordinator.showInHex(_:)),
+            keyEquivalent: ""
+        )
+        showInHex.target = context.coordinator
+        menu.addItem(showInHex)
+
+        let showTargetInHex = NSMenuItem(
+            title: "Show Target in Hex",
+            action: #selector(Coordinator.showTargetInHex(_:)),
+            keyEquivalent: ""
+        )
+        showTargetInHex.target = context.coordinator
+        menu.addItem(showTargetInHex)
+        menu.addItem(.separator())
+
         let copyAddress = NSMenuItem(
             title: "Copy Address",
             action: #selector(Coordinator.copyAddress(_:)),
@@ -98,6 +138,9 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         context.coordinator.selectedAddress = selectedAddress
         context.coordinator.onSelect = onSelect
         context.coordinator.routeForInstruction = routeForInstruction
+        context.coordinator.onFollow = onFollow
+        context.coordinator.onShowInHex = onShowInHex
+        context.coordinator.onShowTargetInHex = onShowTargetInHex
 
         if dataChanged {
             tableView.reloadData()
@@ -126,6 +169,9 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         var selectedAddress: UInt64?
         var onSelect: (InstructionRow) -> Void
         var routeForInstruction: (InstructionRow) -> WorkbenchRoute
+        var onFollow: (InstructionRow) -> Void
+        var onShowInHex: (InstructionRow) -> Void
+        var onShowTargetInHex: (InstructionRow) -> Void
         weak var tableView: NSTableView?
 
         private var suppressSelectionCallback = false
@@ -134,10 +180,16 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
 
         init(
             onSelect: @escaping (InstructionRow) -> Void,
-            routeForInstruction: @escaping (InstructionRow) -> WorkbenchRoute
+            routeForInstruction: @escaping (InstructionRow) -> WorkbenchRoute,
+            onFollow: @escaping (InstructionRow) -> Void,
+            onShowInHex: @escaping (InstructionRow) -> Void,
+            onShowTargetInHex: @escaping (InstructionRow) -> Void
         ) {
             self.onSelect = onSelect
             self.routeForInstruction = routeForInstruction
+            self.onFollow = onFollow
+            self.onShowInHex = onShowInHex
+            self.onShowTargetInHex = onShowTargetInHex
         }
 
         func numberOfRows(in tableView: NSTableView) -> Int {
@@ -227,12 +279,62 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             writePasteboard(routeText(for: instruction))
         }
 
+        @objc func followClickedRow(_ sender: Any?) {
+            guard let tableView,
+                  instructions.indices.contains(tableView.clickedRow)
+            else {
+                return
+            }
+            onFollow(instructions[tableView.clickedRow])
+        }
+
+        func followSelectedRow() {
+            guard let tableView,
+                  instructions.indices.contains(tableView.selectedRow)
+            else {
+                return
+            }
+            onFollow(instructions[tableView.selectedRow])
+        }
+
+        @objc func followTarget(_ sender: Any?) {
+            guard let instruction = clickedInstruction else {
+                return
+            }
+            onFollow(instruction)
+        }
+
+        @objc func showInHex(_ sender: Any?) {
+            guard let instruction = clickedInstruction else {
+                return
+            }
+            onShowInHex(instruction)
+        }
+
+        @objc func showTargetInHex(_ sender: Any?) {
+            guard let instruction = clickedInstruction else {
+                return
+            }
+            onShowTargetInHex(instruction)
+        }
+
         func menuNeedsUpdate(_ menu: NSMenu) {
-            menu.items.forEach { $0.isEnabled = clickedInstruction != nil }
+            menu.items.forEach { $0.isEnabled = isEnabled($0) }
         }
 
         func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-            clickedInstruction != nil
+            isEnabled(menuItem)
+        }
+
+        private func isEnabled(_ menuItem: NSMenuItem) -> Bool {
+            guard let instruction = clickedInstruction else {
+                return false
+            }
+            if menuItem.action == #selector(followTarget(_:))
+                || menuItem.action == #selector(showTargetInHex(_:)) {
+                return instruction.followTargetAddress != nil
+            }
+            return true
         }
 
         func copySelectedRow() {
@@ -322,6 +424,18 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
 
 private final class InstructionNSTableView: NSTableView {
     var copySelection: (() -> Void)?
+    var followSelection: (() -> Void)?
+
+    override func keyDown(with event: NSEvent) {
+        // Return and Enter without a modifier follow the selected row.
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let isReturn = event.keyCode == 36 || event.keyCode == 76
+        if isReturn, modifiers.isEmpty {
+            followSelection?()
+            return
+        }
+        super.keyDown(with: event)
+    }
 
     @objc func copy(_ sender: Any?) {
         copySelection?()

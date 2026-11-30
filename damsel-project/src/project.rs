@@ -31,7 +31,7 @@ impl fmt::Display for ProjectId {
 /// Stored in `PRAGMA user_version`. Every bump requires a migration in
 /// [`crate::store::migrations`] and a checked-in N-1 fixture database
 /// (evidence matrix row 4.4).
-pub const SCHEMA_VERSION: i32 = 1;
+pub const SCHEMA_VERSION: i32 = 2;
 
 /// Project metadata recorded at creation and reported by every surface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

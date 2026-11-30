@@ -1,7 +1,12 @@
+// index.html loads this file as a module script. `node --test` imports the
+// same file to test the helpers exported at the end; there is no page then,
+// so the functions are only defined and nothing is looked up or wired.
+const inPage = typeof document !== "undefined";
+
 // `damsel ui` prints and opens its URL with a per-launch session token in
 // the fragment. Keep the token for this tab and take it out of the address
 // bar; every API request sends it back.
-const sessionToken = readSessionToken();
+const sessionToken = inPage ? readSessionToken() : null;
 
 function readSessionToken() {
   const match = /(?:^#|&)token=([0-9a-f]+)/.exec(window.location.hash);
@@ -39,9 +44,13 @@ const state = {
   disasm: null,
   selectedInstructionIndex: 0,
   symbolLookupTimer: null,
+  // The `detail` of the last click on the run button that was acted on.
+  lastRunClickCount: null,
+  // The File behind `imageId`, kept so that it can be loaded again.
+  file: null,
 };
 
-const elements = {
+const elements = !inPage ? {} : {
   body: document.body,
   dropzone: document.getElementById("dropzone"),
   fileInput: document.getElementById("file-input"),
@@ -95,9 +104,84 @@ function syncWorkbenchState() {
   elements.body.dataset.hasSelection = selectedInstruction ? "true" : "false";
 }
 
-function setWorkbenchPhase(phase) {
-  elements.body.dataset.phase = phase;
+// What the run button shows and does in a workbench phase, and whether the
+// listing is busy. An upload and a decode can both be cancelled.
+function runControlState(phase) {
+  const busy = phase === "uploading" || phase === "decoding";
+  return {
+    busy,
+    action: busy ? "cancel" : "run",
+    label: busy ? "Cancel (Esc)" : "Disassemble",
+  };
 }
+
+// What a click on the run button does: "run", "cancel" or "ignore".
+// `clickCount` is the click event's `detail`: 1, 2, 3 ... within one
+// multi-click, 0 for keyboard activation. `lastActedClickCount` is the count
+// of the last click that was acted on. The click that directly follows it in
+// the same multi-click is the second half of a double click and is ignored:
+// it would cancel the request that the first half started, or run it twice.
+function runClickAction(phase, clickCount, lastActedClickCount) {
+  if (lastActedClickCount >= 1 && clickCount === lastActedClickCount + 1) {
+    return "ignore";
+  }
+  return runControlState(phase).action;
+}
+
+// A held Enter key repeats `keydown`, and each repeat clicks the focused
+// button again. One press is one activation.
+function isKeyRepeatActivation(key, repeat) {
+  return repeat && key === "Enter";
+}
+
+function setWorkbenchPhase(phase) {
+  const control = runControlState(phase);
+  elements.body.dataset.phase = phase;
+  elements.runButton.textContent = control.label;
+  elements.runButton.dataset.action = control.action;
+  elements.listingPane.setAttribute("aria-busy", String(control.busy));
+}
+
+// The one upload or decode that the page waits for. `onPhase` is told the
+// phase of each request that starts, and "idle" when the current one ends.
+function createRequestSlot(onPhase) {
+  let current = null;
+  return {
+    // Run `work(request)` as the current request; `request` is its
+    // AbortController. A request still in flight is aborted first, so
+    // cancel() always acts on the request the page waits for. The phase is
+    // reset however the work ends: with a result, an exception or an abort.
+    async run(phase, work) {
+      current?.abort();
+      const request = new AbortController();
+      current = request;
+      try {
+        onPhase(phase);
+        return await work(request);
+      } finally {
+        if (current === request) {
+          current = null;
+          onPhase("idle");
+        }
+      }
+    },
+    // The browser drops the request. The server is not told and may finish it.
+    cancel() {
+      current?.abort();
+    },
+    // False once a newer request has replaced `request`, or it has ended.
+    isCurrent(request) {
+      return current === request;
+    },
+  };
+}
+
+const requests = createRequestSlot((phase) => {
+  if (phase !== "idle") {
+    setBanner("");
+  }
+  setWorkbenchPhase(phase);
+});
 
 function pulseSurface(node) {
   if (!node) {
@@ -313,43 +397,45 @@ function buildDisasmRequest() {
 }
 
 async function loadImage(file) {
-  setBanner("");
-  setWorkbenchPhase("uploading");
-  pulseSurface(elements.controlsPane);
-
-  const formData = new FormData();
-  formData.append("file", file, file.name || "uploaded-macho");
-
-  try {
-    const response = await apiFetch("/api/images", {
-      method: "POST",
-      body: formData,
-    });
-
-    if (!response.ok) {
-      return handleApiError(response);
-    }
-
-    const payload = await response.json();
-    state.imageId = payload.imageId;
-    state.fileName = payload.fileName;
-    state.architecture = payload.architecture;
-    state.entryPoint = payload.entryPoint;
-    state.sections = payload.sections || [];
-    state.defaultSection = payload.defaultSection;
-    populateSections();
-    updateFileSummary();
-    syncWorkbenchState();
-
-    if (payload.defaultSection) {
-      elements.sectionSelect.value = payload.defaultSection;
-    }
-
+  // The decode that follows the upload is a request of its own.
+  const payload = await requests.run("uploading", (request) => {
     pulseSurface(elements.controlsPane);
-    await runDisasm();
-  } finally {
-    setWorkbenchPhase("idle");
+
+    const formData = new FormData();
+    formData.append("file", file, file.name || "uploaded-macho");
+
+    return exchange(
+      request,
+      "/api/images",
+      { method: "POST", body: formData },
+      { action: "upload", fileName: file.name, fileSize: file.size },
+    );
+  });
+  if (payload === null) {
+    return;
   }
+
+  // Loading the same file again keeps the section that was selected.
+  const keptSection = file === state.file ? elements.sectionSelect.value : null;
+  state.file = file;
+  state.imageId = payload.imageId;
+  state.fileName = payload.fileName;
+  state.architecture = payload.architecture;
+  state.entryPoint = payload.entryPoint;
+  state.sections = payload.sections || [];
+  state.defaultSection = payload.defaultSection;
+  populateSections();
+  updateFileSummary();
+  syncWorkbenchState();
+
+  if (keptSection && state.sections.some((section) => section.name === keptSection)) {
+    elements.sectionSelect.value = keptSection;
+  } else if (payload.defaultSection) {
+    elements.sectionSelect.value = payload.defaultSection;
+  }
+
+  pulseSurface(elements.controlsPane);
+  await runDisasm();
 }
 
 function populateSections() {
@@ -393,40 +479,192 @@ async function runDisasm() {
     return;
   }
 
-  setBanner("");
-  setWorkbenchPhase("decoding");
-
-  try {
-    const response = await apiFetch(`/api/images/${state.imageId}/disasm`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
+  const payload = await requests.run("decoding", (request) =>
+    exchange(
+      request,
+      `/api/images/${state.imageId}/disasm`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(buildDisasmRequest()),
       },
-      body: JSON.stringify(buildDisasmRequest()),
-    });
-
-    if (!response.ok) {
-      return handleApiError(response);
-    }
-
-    state.disasm = await response.json();
-    state.selectedInstructionIndex = 0;
-    renderDisasm();
-    renderInspector();
-    syncWorkbenchState();
-    pulseSurface(elements.listingPane);
-    pulseSurface(elements.inspectorPane);
-  } finally {
-    setWorkbenchPhase("idle");
+      { action: "disasm", fileName: state.fileName },
+    ),
+  );
+  if (payload === null) {
+    return;
   }
+
+  state.disasm = payload;
+  state.selectedInstructionIndex = 0;
+  renderDisasm();
+  renderInspector();
+  syncWorkbenchState();
+  pulseSurface(elements.listingPane);
+  pulseSurface(elements.inspectorPane);
 }
 
-async function handleApiError(response) {
-  const payload = await response.json().catch(() => null);
-  const message = payload
-    ? `${payload.code}: ${payload.message}`
-    : `Request failed with status ${response.status}`;
-  setBanner(message);
+// Send the upload or decode `request`. Resolves to the parsed response, or
+// to null after the failure or the cancellation has been shown.
+async function exchange(request, url, options, context) {
+  let status = 0;
+  let payload = null;
+  try {
+    const response = await apiFetch(url, { ...options, signal: request.signal });
+    const body = await response.text();
+    status = response.status;
+    try {
+      payload = JSON.parse(body);
+    } catch (error) {
+      // Not JSON: the status alone describes the failure.
+    }
+    if (payload === null || typeof payload !== "object") {
+      payload = null;
+    } else if (response.ok) {
+      return payload;
+    }
+  } catch (error) {
+    if (request.signal.aborted) {
+      // The user cancelled, or a newer request replaced this one. A
+      // replaced request ends silently: the newer one owns the banner.
+      if (requests.isCurrent(request)) {
+        setBanner(
+          context.action === "upload"
+            ? "Upload cancelled."
+            : "Decode cancelled. The listing is unchanged.",
+          "info",
+        );
+      }
+      return null;
+    }
+    // No response, or the connection closed before the response was
+    // complete: `status` is still 0.
+  }
+  showFailure(describeRequestFailure({ ...context, status, payload }));
+  return null;
+}
+
+// Mirrors MAX_UPLOAD_BYTES in damsel-cli/src/ui.rs. The server enforces the
+// limit; this copy only explains an upload that already failed.
+const MAX_UPLOAD_BYTES = 128 * 1024 * 1024;
+
+// The limit is on the whole upload request: the file and the multipart
+// framing around it (boundary lines and part headers, far less than this
+// margin). A file this close to the limit can be refused for its size.
+const UPLOAD_FRAMING_MARGIN = 4096;
+
+// Upload failures that mean the server read the file and cannot load it.
+const REJECTED_FILE_CODES = new Set([
+  "invalid_args",
+  "load_error",
+  "malformed_input",
+  "unsupported_architecture",
+  "unsupported_input",
+]);
+
+// A size in MiB, rounded up to one decimal: a file just over a limit must
+// not print as the limit.
+function formatMiB(bytes) {
+  return `${Math.ceil((bytes / (1024 * 1024)) * 10) / 10} MiB`;
+}
+
+// What to tell the user about a failed upload ("upload") or decode
+// ("disasm"): what failed, how to fix it, and which recovery to offer
+// ("reload-file", "choose-file" or null). `status` is the HTTP status, or 0
+// when no response arrived; `payload` is the server's error body or null.
+function describeRequestFailure({ action, status, payload = null, fileName, fileSize }) {
+  const code = payload?.code;
+  if (status === 401) {
+    return {
+      message: "This page has no valid session token for the server.",
+      fix: "Open the URL that `damsel ui` printed (it ends in #token=...). After a restart the server prints a new one.",
+      recovery: null,
+    };
+  }
+  if (code === "image_not_found") {
+    return {
+      message: `The server no longer holds ${fileName || "the loaded binary"}.`,
+      fix: "Load the file again; the request is then repeated.",
+      recovery: "reload-file",
+    };
+  }
+  // The server answers an upload over its limit with a bare `upload_error`.
+  // A browser can also see the connection close before any answer. Another
+  // answer names its own cause and is not explained with the size.
+  const refusedUpload = action === "upload" && code === "upload_error";
+  const unanswered = action === "upload" && status === 0;
+  const useCommandLine =
+    "Use the command line for a file this large, for example `damsel disasm <binary> --symbol _main`.";
+  if ((refusedUpload || unanswered) && fileSize > MAX_UPLOAD_BYTES) {
+    return {
+      message: `${fileName || "The file"} is ${formatMiB(fileSize)}; the server accepts uploads up to ${formatMiB(MAX_UPLOAD_BYTES)}.`,
+      fix: useCommandLine,
+      recovery: "choose-file",
+    };
+  }
+  if (refusedUpload && fileSize > MAX_UPLOAD_BYTES - UPLOAD_FRAMING_MARGIN) {
+    return {
+      message: `${fileName || "The file"} is ${formatMiB(fileSize)}, at the server's upload limit of ${formatMiB(MAX_UPLOAD_BYTES)}. The limit counts the whole upload request, not only the file.`,
+      fix: useCommandLine,
+      recovery: "choose-file",
+    };
+  }
+  if (status === 0) {
+    return {
+      message: "The damsel server did not answer.",
+      fix: "Check that `damsel ui` is still running. If it stopped, start it again and open the URL that it prints.",
+      recovery: null,
+    };
+  }
+  if (action === "upload" && REJECTED_FILE_CODES.has(code)) {
+    // Only `unsupported_input` means that the file is not a kind the page
+    // can load. The other codes carry their cause in the server's message
+    // (another architecture, a damaged Mach-O, an empty file).
+    return {
+      message: `Could not load ${fileName || "the file"}: ${payload.message}.`,
+      fix:
+        code === "unsupported_input"
+          ? "The web UI loads 64-bit Mach-O binaries for arm64 or arm64e. Choose another file."
+          : "Choose another file.",
+      recovery: "choose-file",
+    };
+  }
+  return {
+    message: code ? `${code}: ${payload.message}` : `Request failed with status ${status}.`,
+    fix: null,
+    recovery: null,
+  };
+}
+
+// Show a failure in the banner: the message, the fix, and a button for the
+// recovery. All text is set as text, never as HTML.
+function showFailure(failure) {
+  setBanner(failure.message);
+  if (failure.fix) {
+    const fix = document.createElement("span");
+    fix.className = "banner-fix";
+    fix.textContent = failure.fix;
+    elements.banner.append(" ", fix);
+  }
+  if (failure.recovery) {
+    const file = failure.recovery === "reload-file" ? state.file : null;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "banner-action";
+    button.textContent = file ? `Load ${file.name} again` : "Choose file";
+    button.addEventListener("click", () => {
+      if (file) {
+        loadImage(file);
+      } else {
+        elements.fileInput.click();
+      }
+    });
+    elements.banner.append(" ", button);
+  }
+  // The banner is at the top of the page; the user may have scrolled.
+  elements.banner.scrollIntoView({ block: "nearest" });
 }
 
 function renderDisasm() {
@@ -1327,6 +1565,8 @@ function escapeHtml(value) {
 function installUploadHandlers() {
   elements.fileInput.addEventListener("change", async (event) => {
     const [file] = event.target.files || [];
+    // Forget the choice, so that choosing the same file again fires `change`.
+    event.target.value = "";
     if (file) {
       await loadImage(file);
     }
@@ -1359,22 +1599,51 @@ function installEventHandlers() {
   document.querySelectorAll('input[name="target-kind"]').forEach((input) => {
     input.addEventListener("change", updateTargetControls);
   });
-  elements.runButton.addEventListener("click", runDisasm);
+  elements.runButton.addEventListener("click", (event) => {
+    const action = runClickAction(
+      elements.body.dataset.phase,
+      event.detail,
+      state.lastRunClickCount,
+    );
+    if (action === "ignore") {
+      return;
+    }
+    state.lastRunClickCount = event.detail;
+    if (action === "cancel") {
+      requests.cancel();
+    } else {
+      runDisasm();
+    }
+  });
+  elements.runButton.addEventListener("keydown", (event) => {
+    if (isKeyRepeatActivation(event.key, event.repeat)) {
+      event.preventDefault();
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    // With nothing in flight this does nothing.
+    if (event.key === "Escape") {
+      requests.cancel();
+    }
+  });
   elements.symbolInput.addEventListener("input", () => {
     clearTimeout(state.symbolLookupTimer);
     state.symbolLookupTimer = window.setTimeout(fetchSymbolSuggestions, 180);
   });
 }
 
-updateTargetControls();
-updateFileSummary();
-renderDisasm();
-renderInspector();
-syncWorkbenchState();
-installEventHandlers();
+if (inPage) {
+  updateTargetControls();
+  updateFileSummary();
+  renderDisasm();
+  renderInspector();
+  syncWorkbenchState();
+  installEventHandlers();
+}
 
 // --- Project Functions Panel (RE Power Wave 7) ---
 (function() {
+  if (!inPage) return;
   const listEl = document.getElementById("function-list");
   const filterEl = document.getElementById("function-filter");
   const sectionEl = document.getElementById("project-functions-section");
@@ -1444,6 +1713,7 @@ installEventHandlers();
 
 // --- Pseudocode Viewer (RE Power Wave 7) ---
 (function() {
+  if (!inPage) return;
   const viewer = document.createElement("div");
   viewer.id = "pseudocode-viewer";
   viewer.style.cssText = "margin-top:1rem;padding:0.75rem;background:#1e1e1e;color:#d4d4d4;border-radius:6px;font-family:monospace;font-size:0.8em;white-space:pre-wrap;display:none;max-height:400px;overflow-y:auto;";
@@ -1499,3 +1769,16 @@ installEventHandlers();
   window.hidePseudocode = hidePseudocode;
   window.setPseudocodeProject = (p) => { currentProject = p; };
 })();
+
+// Pure helpers, for the tests in ui/test/. The page imports nothing from here.
+export {
+  addressBigInt,
+  createRequestSlot,
+  describeRequestFailure,
+  escapeHtml,
+  formatAddress,
+  formatValue,
+  isKeyRepeatActivation,
+  runClickAction,
+  runControlState,
+};

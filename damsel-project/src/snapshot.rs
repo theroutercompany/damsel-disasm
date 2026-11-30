@@ -7,10 +7,15 @@
 //! excluded by design.
 
 use crate::facts::AnalysisFact;
-use crate::project::{AnalysisProjectMeta, SCHEMA_VERSION};
+use crate::project::AnalysisProjectMeta;
 use crate::store::SourceRecord;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+
+/// Version of the canonical export format. It is separate from the store
+/// schema version: a store migration that keeps the exported shape does
+/// not change it.
+pub const EXPORT_SCHEMA_VERSION: i32 = 1;
 
 /// Serialize the canonical export. No trailing newline; callers write
 /// bytes verbatim.
@@ -20,7 +25,7 @@ pub fn canonical_export(
     facts: &[AnalysisFact],
 ) -> Vec<u8> {
     let mut root = BTreeMap::new();
-    root.insert("schema_version".to_string(), Value::from(SCHEMA_VERSION));
+    root.insert("schema_version".to_string(), Value::from(EXPORT_SCHEMA_VERSION));
     root.insert("project".to_string(), canonical_project(meta));
     root.insert("sources".to_string(), canonical_sources(sources));
     root.insert("facts".to_string(), canonical_facts(facts));

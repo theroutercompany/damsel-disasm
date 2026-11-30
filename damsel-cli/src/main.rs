@@ -1141,6 +1141,12 @@ enum CacheCommand {
 
 fn main() {
     let cli = Cli::parse();
+    // The servers keep SIGPIPE ignored: a browser that drops a connection
+    // (`ui`) or an MCP client that closes stdout (`serve`) must not end them.
+    #[cfg(unix)]
+    if !matches!(cli.command, Command::Ui { .. } | Command::Serve { .. }) {
+        restore_default_sigpipe();
+    }
     let output_settings = output::OutputSettings {
         format: cli.format.into(),
         pretty: cli.pretty,
@@ -1160,6 +1166,25 @@ fn main() {
             );
             std::process::exit(1);
         }
+    }
+}
+
+/// Rust starts with SIGPIPE ignored, so a write to a closed pipe returns
+/// `BrokenPipe` and `println!` panics (`damsel symbols x | head -1` exited
+/// 101). The default action ends the process on that write instead, silently,
+/// as it ends `cat` or `grep` (shell status 141). Every command prints through
+/// `println!`, so this is the one place that covers them all.
+#[cfg(unix)]
+fn restore_default_sigpipe() {
+    const SIGPIPE: std::ffi::c_int = 13; // Linux and macOS
+    const SIG_DFL: usize = 0;
+    unsafe extern "C" {
+        fn signal(signum: std::ffi::c_int, handler: usize) -> usize;
+    }
+    // SAFETY: `signal` with SIG_DFL installs no handler code. It runs before
+    // any thread is spawned.
+    unsafe {
+        signal(SIGPIPE, SIG_DFL);
     }
 }
 
@@ -1763,6 +1788,134 @@ fn project_dir_for(target: &Path) -> PathBuf {
     target.with_file_name(file_name)
 }
 
+/// Deletes a project directory so `analyze --refresh` or `batch` can rebuild
+/// it. Only a directory this tool provably wrote is deleted: its `project.db`
+/// must be a damsel store (`damsel_project::is_project_store`: damsel's
+/// schema, or an empty one left by a crash), and every entry must be a file
+/// that `analyze` writes or Finder's `.DS_Store`, as a regular file or a
+/// symlink to one (deleting a symlink removes the link only).
+/// Without a `project.db`, only SQLite's side files of a deleted store may
+/// remain: `project.db-shm` (a rebuildable index), and a zero-length
+/// `project.db-wal` or `project.db-journal`. An empty directory counts.
+/// Anything else, such as a user directory that shares the `<binary>.damsel`
+/// name, notes saved inside a project, or a FIFO, fails with `not_a_project`
+/// before anything is deleted.
+fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> {
+    const DB: &str = "project.db";
+    const SIDE_FILES: [&str; 3] = ["project.db-wal", "project.db-shm", "project.db-journal"];
+    // Finder view settings, written into any folder a user opens.
+    const FINDER: &str = ".DS_Store";
+    let refuse = |reason: String| {
+        CliRunError::command(
+            "not_a_project",
+            format!("refusing to delete `{}`: {reason}", project_dir.display()),
+        )
+    };
+    let io_error = |e: std::io::Error| {
+        CliRunError::command(
+            "store_error",
+            format!("failed to remove {}: {e}", project_dir.display()),
+        )
+    };
+
+    // A symlink is not followed: deleting through it would empty the
+    // project it points to.
+    let is_real_dir = std::fs::symlink_metadata(project_dir).is_ok_and(|meta| meta.is_dir());
+    if !is_real_dir {
+        return Err(refuse("it is not a directory".to_string()));
+    }
+    // The store check runs before the listing: its read-only open may create
+    // `project.db-shm`, which the listing must then include. It opens no
+    // file that is not regular, so a FIFO cannot block it.
+    let db_path = project_dir.join(DB);
+    let has_db = std::fs::symlink_metadata(&db_path).is_ok();
+    if has_db && !damsel_project::is_project_store(&db_path) {
+        return Err(refuse(format!("it holds no damsel {DB}")));
+    }
+
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(project_dir).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        let name = entry.file_name();
+        let known = name == DB
+            || name == FINDER
+            || name == damsel_project::TARGET_FILE
+            || SIDE_FILES.iter().any(|side| name == *side);
+        if !known {
+            return Err(refuse(format!(
+                "`{}` was not written by damsel analyze",
+                name.to_string_lossy()
+            )));
+        }
+        // `metadata` follows a symlink and opens nothing.
+        if !std::fs::metadata(entry.path()).is_ok_and(|meta| meta.is_file()) {
+            return Err(refuse(format!(
+                "`{}` is not a regular file",
+                name.to_string_lossy()
+            )));
+        }
+        files.push((name, entry.path()));
+    }
+
+    if has_db {
+        // A crash before the store writes its header leaves a zero-byte
+        // file. `analyze` writes target.json only after the analysis commits,
+        // so it never sits beside an empty store, and it is always a
+        // descriptor.
+        let empty_store = std::fs::metadata(&db_path).is_ok_and(|meta| meta.len() == 0);
+        let has_target = files
+            .iter()
+            .any(|(name, _)| name == damsel_project::TARGET_FILE);
+        if has_target
+            && (empty_store
+                || !matches!(
+                    damsel_project::read_project_target(project_dir),
+                    Ok(Some(_))
+                ))
+        {
+            return Err(refuse(format!(
+                "`{}` was not written by damsel analyze",
+                damsel_project::TARGET_FILE
+            )));
+        }
+    } else {
+        // What an `analyze` or a deletion interrupted around the store
+        // leaves: nothing, or side files with no data of their own.
+        let leftover = |(name, path): &(std::ffi::OsString, PathBuf)| {
+            let empty = std::fs::metadata(path).is_ok_and(|meta| meta.len() == 0);
+            name == FINDER
+                || name == "project.db-shm"
+                || (empty && SIDE_FILES.iter().any(|side| name == *side))
+        };
+        if !files.iter().all(leftover) {
+            return Err(refuse(format!("it holds no damsel {DB}")));
+        }
+    }
+
+    // `project.db` goes last, so a deletion that stops part-way leaves a
+    // directory this check still recognizes.
+    files.sort_by_key(|(name, _)| name == DB);
+    for (_, path) in files {
+        std::fs::remove_file(path).map_err(io_error)?;
+    }
+    std::fs::remove_dir(project_dir).map_err(|e| {
+        let left: Vec<String> = std::fs::read_dir(project_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| format!("`{}`", entry.file_name().to_string_lossy()))
+            .collect();
+        CliRunError::command(
+            "store_error",
+            format!(
+                "failed to remove {}: {e}; it now holds {}",
+                project_dir.display(),
+                left.join(", ")
+            ),
+        )
+    })
+}
+
 fn resolve_project_dir(arg: &Path) -> Result<PathBuf, CliRunError> {
     let has_store = |dir: &Path| dir.join("project.db").is_file();
     if arg.is_dir() && has_store(arg) {
@@ -1941,12 +2094,7 @@ fn handle_analyze(
         ));
     }
     if refresh && project_dir.exists() {
-        std::fs::remove_dir_all(&project_dir).map_err(|e| {
-            CliRunError::command(
-                "store_error",
-                format!("failed to remove {}: {e}", project_dir.display()),
-            )
-        })?;
+        remove_project_dir(&project_dir)?;
     }
     let name = path
         .file_stem()
@@ -2064,7 +2212,14 @@ fn handle_analyze_cache_image(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "dyld_shared_cache".to_string());
-    let image_component = sanitize_project_component(&provenance.basename);
+    let mut image_component = sanitize_project_component(&provenance.basename);
+    // Caches ship images that share a basename (`/usr/lib/libz.1.dylib` and
+    // its iOSSupport twin). Only those get the image index in the name, so
+    // every other project keeps its directory.
+    let same_basename = session.cache().images_by_basename(&provenance.basename);
+    if same_basename.len() > 1 {
+        image_component = format!("{image_component}.{}", provenance.image_id.image_index());
+    }
     let project_dir = cache_project_dir(&cache_path, &cache_file_name, &image_component);
 
     if project_dir.exists() && !refresh {
@@ -2077,12 +2232,7 @@ fn handle_analyze_cache_image(
         ));
     }
     if refresh && project_dir.exists() {
-        std::fs::remove_dir_all(&project_dir).map_err(|e| {
-            CliRunError::command(
-                "store_error",
-                format!("failed to remove {}: {e}", project_dir.display()),
-            )
-        })?;
+        remove_project_dir(&project_dir)?;
     }
 
     let meta = AnalysisProjectMeta {
@@ -2267,7 +2417,7 @@ fn handle_batch(
     inputs: PathBuf,
     out_dir: PathBuf,
     fail_fast: bool,
-    _output_settings: &output::OutputSettings,
+    output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
     let list = std::fs::read_to_string(&inputs)
         .map_err(|e| CliRunError::command("invalid_args", format!("{}: {e}", inputs.display())))?;
@@ -2278,12 +2428,17 @@ fn handle_batch(
         CliRunError::command("store_error", format!("{}: {e}", results_path.display()))
     })?;
 
+    let write_error = |e: std::io::Error| {
+        CliRunError::command("store_error", format!("{}: {e}", results_path.display()))
+    };
+
     use std::io::Write;
     let mut passed = 0usize;
     let mut failed = 0usize;
+    let mut used_dirs = BTreeSet::new();
     for line in list.lines().filter(|l| !l.trim().is_empty()) {
         let path = std::path::PathBuf::from(line.trim());
-        let entry = match run_batch_target(&path, &out_dir) {
+        let entry = match run_batch_target(&path, &out_dir, &mut used_dirs) {
             Ok(entry) => {
                 passed += 1;
                 entry
@@ -2291,11 +2446,12 @@ fn handle_batch(
             Err(entry) => {
                 failed += 1;
                 if fail_fast {
-                    let _ = writeln!(
+                    writeln!(
                         results,
                         "{}",
                         serde_json::to_string(&entry).unwrap_or_default()
-                    );
+                    )
+                    .map_err(write_error)?;
                     return Err(CliRunError::command(
                         "batch_failed",
                         format!("{} failed (fail-fast)", path.display()),
@@ -2304,19 +2460,37 @@ fn handle_batch(
                 entry
             }
         };
-        let _ = writeln!(
+        writeln!(
             results,
             "{}",
             serde_json::to_string(&entry).unwrap_or_default()
-        );
+        )
+        .map_err(write_error)?;
     }
 
-    println!(
-        "batch: {passed} passed, {failed} failed -> {}",
-        results_path.display()
-    );
+    if output_settings.format == output::OutputFormat::Json {
+        let value = serde_json::json!({
+            "command": "batch",
+            "passed": passed,
+            "failed": failed,
+            "results": results_path.display().to_string(),
+        });
+        println!("{}", project_json(value));
+    } else {
+        println!(
+            "batch: {passed} passed, {failed} failed -> {}",
+            results_path.display()
+        );
+    }
     if failed > 0 {
-        std::process::exit(1);
+        return Err(CliRunError::command(
+            "batch_failed",
+            format!(
+                "{failed} of {} targets failed; see {}",
+                passed + failed,
+                results_path.display()
+            ),
+        ));
     }
     Ok(())
 }
@@ -2324,6 +2498,7 @@ fn handle_batch(
 fn run_batch_target(
     path: &std::path::Path,
     out_dir: &std::path::Path,
+    used_dirs: &mut BTreeSet<String>,
 ) -> Result<serde_json::Value, serde_json::Value> {
     let name = path
         .file_stem()
@@ -2334,8 +2509,27 @@ fn run_batch_target(
         .map(|bytes| bytes.len() >= 4 && bytes[0..4] == *b"\x7fELF")
         .unwrap_or(false);
 
-    let project_dir = out_dir.join(format!("{name}.damsel"));
-    let _ = std::fs::remove_dir_all(&project_dir);
+    // A later input with the same stem (`libfoo.dylib` from two SDKs) gets a
+    // numbered directory instead of replacing a project made in this run.
+    // Stems compare without case: `Foo` and `foo` share a directory on a
+    // case-insensitive volume.
+    let mut dir_name = format!("{name}.damsel");
+    let mut copy = 1;
+    while !used_dirs.insert(dir_name.to_lowercase()) {
+        copy += 1;
+        dir_name = format!("{name}-{copy}.damsel");
+    }
+    let project_dir = out_dir.join(dir_name);
+    if project_dir.exists()
+        && let Err(error) = remove_project_dir(&project_dir)
+    {
+        return Err(serde_json::json!({
+            "input": line_of(path),
+            "status": "error",
+            "error": error.code,
+            "message": error.message,
+        }));
+    }
     let meta = damsel_project::AnalysisProjectMeta {
         project_id: damsel_project::ProjectId::new(format!("batch-{name}")),
         name: name.clone(),
@@ -2349,6 +2543,12 @@ fn run_batch_target(
         );
     };
 
+    // One transaction per target: one fsync instead of one per fact.
+    if let Err(error) = store.begin_batch() {
+        return Err(
+            serde_json::json!({"input": line_of(path), "status": "error", "error": error.to_string()}),
+        );
+    }
     let outcome = if is_elf {
         match damsel_elf::load(path) {
             Ok(image) => {
@@ -2368,11 +2568,22 @@ fn run_batch_target(
             Err(e) => Err(e.to_string()),
         }
     };
+    let outcome = match outcome {
+        Ok(counts) => store
+            .commit_batch()
+            .map(|()| counts)
+            .map_err(|e| e.to_string()),
+        Err(error) => {
+            let _ = store.rollback_batch();
+            Err(error)
+        }
+    };
 
     match outcome {
         Ok((_source_id, fact_count)) => Ok(serde_json::json!({
             "input": line_of(path),
             "status": "ok",
+            "project": project_dir.display().to_string(),
             "target": name,
             "format": if is_elf { "elf" } else { "macho" },
             "facts": fact_count,
@@ -5942,9 +6153,7 @@ fn handle_analyze_elf(
         ));
     }
     if refresh && project_dir.exists() {
-        std::fs::remove_dir_all(&project_dir).map_err(|e| {
-            CliRunError::command("store_error", format!("{}: {e}", project_dir.display()))
-        })?;
+        remove_project_dir(&project_dir)?;
     }
     let name = path
         .file_stem()
@@ -5961,25 +6170,44 @@ fn handle_analyze_elf(
         &meta,
     )
     .map_err(map_store_error)?;
-    let outcome = damsel_elf::ingest_elf_image(&mut store, &image, analyzer_version())
-        .map_err(|e| CliRunError::command("ingest_error", e.to_string()))?;
-    // Engine passes for ELF (xrefs + bounds via the x86_64 decoder).
-    let seed_addresses: Vec<u64> = damsel_project::function_summaries(&store)
-        .map_err(map_store_error)?
-        .iter()
-        .map(|f| f.address)
-        .collect();
-    let engine = damsel_elf::harvest_elf_xrefs(
-        &mut store,
-        &image,
-        outcome.source_id,
-        &seed_addresses,
-        analyzer_version(),
-    )
-    .map_err(|e| CliRunError::command("engine_error", e.to_string()))?;
-    let strings_outcome =
-        damsel_elf::harvest_elf_strings(&mut store, &image, outcome.source_id, analyzer_version())
-            .map_err(|e| CliRunError::command("strings_error", e.to_string()))?;
+    // One transaction per analysis, as in `handle_analyze`.
+    store.begin_batch().map_err(map_store_error)?;
+    let analysis = (|| {
+        let outcome = damsel_elf::ingest_elf_image(&mut store, &image, analyzer_version())
+            .map_err(|e| CliRunError::command("ingest_error", e.to_string()))?;
+        // Engine passes for ELF (xrefs + bounds via the x86_64 decoder).
+        let seed_addresses: Vec<u64> = damsel_project::function_summaries(&store)
+            .map_err(map_store_error)?
+            .iter()
+            .map(|f| f.address)
+            .collect();
+        let engine = damsel_elf::harvest_elf_xrefs(
+            &mut store,
+            &image,
+            outcome.source_id,
+            &seed_addresses,
+            analyzer_version(),
+        )
+        .map_err(|e| CliRunError::command("engine_error", e.to_string()))?;
+        let strings_outcome = damsel_elf::harvest_elf_strings(
+            &mut store,
+            &image,
+            outcome.source_id,
+            analyzer_version(),
+        )
+        .map_err(|e| CliRunError::command("strings_error", e.to_string()))?;
+        Ok::<_, CliRunError>((outcome, engine, strings_outcome))
+    })();
+    let (outcome, engine, strings_outcome) = match analysis {
+        Ok(values) => {
+            store.commit_batch().map_err(map_store_error)?;
+            values
+        }
+        Err(error) => {
+            let _ = store.rollback_batch();
+            return Err(error);
+        }
+    };
     let source_count = store.sources().map_err(map_store_error)?.len();
     drop(store);
     if output_settings.format == output::OutputFormat::Json {
