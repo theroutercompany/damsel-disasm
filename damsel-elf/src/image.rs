@@ -1,7 +1,10 @@
 //! ELF image model (Wave 5B): format-neutral vocabulary mirroring
 //! `BinaryImage`'s role. No Mach-O types cross this boundary.
 
-use damsel_core::Architecture;
+use damsel_core::{
+    Architecture, ControlFlowClass, DecodeError, DecodedInstruction, DisassemblyLimit,
+    DisassemblyOptions,
+};
 
 /// A loaded ELF64 image. Owns its bytes (mirroring `BinaryImage`) so
 /// analysis passes can decode windows and read strings.
@@ -27,6 +30,10 @@ pub struct ElfImage {
     pub dynamic: Vec<ElfDynamicEntry>,
     /// Dynamic relocations (PLT/GOT bindings; Wave 5B.6).
     pub relocations: Vec<ElfRelocation>,
+    /// Problems found in well-formed-looking but inconsistent tables,
+    /// recorded instead of guessed around (`dynsym_count|declared=..`).
+    /// Ingest stores each as a `project_note` fact `load_problem|<text>`.
+    pub problems: Vec<String>,
 }
 
 /// A dynamic relocation (Elf64_Rela resolved onto the model).
@@ -84,6 +91,28 @@ impl ElfImage {
         Some((offset.checked_add(vaddr - base)?, size - (vaddr - base)))
     }
 
+    /// Decode `bytes` at `address` with the decoder for this image's
+    /// architecture, which the loader takes from `e_machine`. Every ELF
+    /// consumer that decodes code goes through here.
+    pub fn decode(&self, bytes: &[u8], address: u64) -> Result<Vec<DecodedInstruction>, DecodeError> {
+        let decode = match self.architecture {
+            Architecture::Arm64 | Architecture::Arm64e => damsel_core::decode_aarch64_with_limit,
+            Architecture::X86_64 => damsel_core::decode_x86_64_with_limit,
+        };
+        decode(bytes, address, DisassemblyLimit::Unlimited, DisassemblyOptions::default())
+    }
+
+    /// Control-flow class of a lower-case mnemonic from [`Self::decode`].
+    pub fn control_flow(&self, mnemonic: &str) -> ControlFlowClass {
+        match self.architecture {
+            Architecture::Arm64 | Architecture::Arm64e => damsel_core::semantics_arm64::classify(mnemonic),
+            Architecture::X86_64 => damsel_core::semantics_x86_64::classify(
+                mnemonic,
+                damsel_core::semantics_x86_64::Transfer::Direct,
+            ),
+        }
+    }
+
     pub fn executable_sections(&self) -> Vec<&ElfSection> {
         self.sections
             .iter()
@@ -131,6 +160,10 @@ pub struct ElfSection {
     /// resolved from sh_type + flags, mirroring `Section.kind` strings.
     pub kind: String,
     pub executable: bool,
+    /// `SHF_ALLOC`: the section is part of the loaded image. Non-alloc
+    /// sections (`.symtab`, `.strtab`, `.debug_*`) have no address (0), so
+    /// reading them through `read_at_vaddr` would read unrelated bytes.
+    pub allocated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
