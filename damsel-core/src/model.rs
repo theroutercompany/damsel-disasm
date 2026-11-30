@@ -3358,7 +3358,7 @@ impl SharedCache {
         members: Vec<SharedCacheMember>,
         mappings: Vec<SharedCacheMapping>,
         images: Vec<CacheImageRecord>,
-    ) -> Self {
+    ) -> Result<Self, SharedCacheValidationError> {
         Self::new(
             SharedCacheSource::File(path.clone()),
             path,
@@ -3367,7 +3367,6 @@ impl SharedCache {
             mappings,
             images,
         )
-        .expect("SharedCache::from_file_inventory received invalid cache inventory")
     }
 
     pub fn from_memory_inventory(
