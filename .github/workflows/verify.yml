@@ -843,12 +843,30 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      # The end-to-end server test launches the CLI and skips when it finds
+      # no binary, so the CLI is built first.
+      - name: Build damsel-cli
+        working-directory: .
+        run: cargo build -p damsel-cli --locked
       # The default Xcode of the macos-15 image (16.4, Swift 6.1) satisfies
       # swift-tools-version 5.10 and macOS 14, so no Xcode is selected here.
       - name: Build
         run: swift build
+      # A skipped test does not fail `swift test`. Fail the step unless the
+      # log shows that the end-to-end server test passed.
       - name: Test
-        run: swift test
+        env:
+          DAMSEL_CLI_PATH: ${{ github.workspace }}/target/debug/damsel-cli
+        run: |
+          set -o pipefail
+          test -x "$DAMSEL_CLI_PATH"
+          swift test 2>&1 | tee "$RUNNER_TEMP/swift-test.log"
+          if ! grep -F "testLaunchedServerAcceptsClientAndRefusesAnonymousRequests]' passed" "$RUNNER_TEMP/swift-test.log"; then
+            echo "::error::the end-to-end server test did not run and pass"
+            exit 1
+          fi
 
   web-ui:
     name: web ui tests
