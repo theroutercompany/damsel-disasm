@@ -11,6 +11,7 @@
 //! - `DAMSEL_LLM_API_KEY` — required for `--llm`
 //! - `DAMSEL_LLM_MODEL` — default `gpt-4o-mini` / `claude-sonnet-4-5`
 //! - `DAMSEL_LLM_BASE_URL` — override endpoint (self-hosted proxies)
+//! - `DAMSEL_LLM_BATCH_SIZE` — functions per request (default 50)
 
 use damsel_recon_catalog::refine::{FunctionContext, RefinementProposal, Refiner};
 use serde_json::{Value, json};
@@ -46,6 +47,14 @@ impl LlmProvider {
     }
 }
 
+/// Functions per request when `DAMSEL_LLM_BATCH_SIZE` is not set. The
+/// prompt and the completion of one request stay bounded however many
+/// functions the project has.
+const DEFAULT_BATCH_SIZE: usize = 50;
+
+/// Characters of a provider reply quoted in an error message.
+const ERROR_EXCERPT_CHARS: usize = 300;
+
 /// Resolved configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlmConfig {
@@ -53,6 +62,7 @@ pub struct LlmConfig {
     pub api_key: String,
     pub model: String,
     pub base_url: String,
+    pub batch_size: usize,
 }
 
 impl LlmConfig {
@@ -80,11 +90,23 @@ impl LlmConfig {
             .ok()
             .filter(|u| !u.trim().is_empty())
             .unwrap_or_else(|| provider.default_base_url().to_string());
+        let batch_size = match std::env::var("DAMSEL_LLM_BATCH_SIZE") {
+            Ok(raw) if !raw.trim().is_empty() => raw
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|size| *size > 0)
+                .ok_or_else(|| {
+                    format!("DAMSEL_LLM_BATCH_SIZE must be a positive integer, got `{raw}`")
+                })?,
+            _ => DEFAULT_BATCH_SIZE,
+        };
         Ok(Self {
             provider,
             api_key,
             model,
             base_url,
+            batch_size,
         })
     }
 }
@@ -154,6 +176,30 @@ pub fn extract_text(provider: LlmProvider, response: &Value) -> Option<String> {
     }
 }
 
+/// Why the provider stopped generating, when it says so — pure, tested.
+/// `length` (OpenAI) and `max_tokens` (Anthropic) mean the completion
+/// was cut off.
+pub fn extract_stop_reason(provider: LlmProvider, response: &Value) -> Option<String> {
+    match provider {
+        LlmProvider::OpenAi => response
+            .get("choices")?
+            .get(0)?
+            .get("finish_reason")?
+            .as_str()
+            .map(ToString::to_string),
+        LlmProvider::Anthropic => response
+            .get("stop_reason")?
+            .as_str()
+            .map(ToString::to_string),
+    }
+}
+
+/// The first `max_chars` characters of `text`. Counts characters, not
+/// bytes, so a multi-byte character is never split.
+fn excerpt(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
 /// Sanitize a proposed name: identifier-safe, length-capped.
 fn sanitize_name(raw: &str) -> Option<String> {
     let name: String = raw
@@ -173,16 +219,25 @@ fn sanitize_name(raw: &str) -> Option<String> {
 
 /// Parse the completion into proposals — pure, tested. Entries whose
 /// address does not match a context are dropped (the model cannot
-/// invent functions); names are sanitized.
-pub fn parse_completion(completion: &str, contexts: &[FunctionContext]) -> Vec<RefinementProposal> {
+/// invent functions); names are sanitized. A completion without a
+/// parseable JSON array is an error: an empty array is the only way to
+/// say "no proposals", so a cut-off or malformed completion is never
+/// read as one.
+pub fn parse_completion(
+    completion: &str,
+    contexts: &[FunctionContext],
+) -> Result<Vec<RefinementProposal>, String> {
     // Tolerate prose around the JSON array.
-    let start = completion.find('[');
-    let end = completion.rfind(']');
-    let Some((start, end)) = start.zip(end).filter(|(s, e)| s < e) else {
-        return Vec::new();
+    let Some(start) = completion.find('[') else {
+        return Err("it has no JSON array".to_string());
     };
-    let Ok(Value::Array(entries)) = serde_json::from_str(&completion[start..=end]) else {
-        return Vec::new();
+    let Some(end) = completion.rfind(']').filter(|end| start < *end) else {
+        return Err("its JSON array is not closed".to_string());
+    };
+    let entries = match serde_json::from_str::<Value>(&completion[start..=end]) {
+        Ok(Value::Array(entries)) => entries,
+        Ok(_) => return Err("it has no JSON array".to_string()),
+        Err(error) => return Err(format!("its JSON array does not parse ({error})")),
     };
     let by_address: std::collections::BTreeMap<u64, &FunctionContext> = contexts
         .iter()
@@ -220,7 +275,13 @@ pub fn parse_completion(completion: &str, contexts: &[FunctionContext]) -> Vec<R
             evidence,
         });
     }
-    proposals
+    Ok(proposals)
+}
+
+/// One provider reply: the assistant's text and the stop reason.
+struct Completion {
+    text: String,
+    stop_reason: Option<String>,
 }
 
 /// The HTTP-backed refiner.
@@ -247,7 +308,7 @@ impl LlmRefiner {
         }
     }
 
-    fn send(&self, prompt: &str) -> Result<String, String> {
+    fn send(&self, prompt: &str) -> Result<Completion, String> {
         let body = build_request_body(self.config.provider, &self.config.model, prompt);
         let mut request = self
             .http
@@ -272,13 +333,17 @@ impl LlmRefiner {
         if !status.is_success() {
             return Err(format!(
                 "llm http {status}: {}",
-                &text[..text.len().min(300)]
+                excerpt(&text, ERROR_EXCERPT_CHARS)
             ));
         }
         let value: Value =
             serde_json::from_str(&text).map_err(|e| format!("llm response not JSON: {e}"))?;
-        extract_text(self.config.provider, &value)
-            .ok_or_else(|| "llm response missing content".to_string())
+        let text = extract_text(self.config.provider, &value)
+            .ok_or_else(|| "llm response missing content".to_string())?;
+        Ok(Completion {
+            text,
+            stop_reason: extract_stop_reason(self.config.provider, &value),
+        })
     }
 }
 
@@ -306,8 +371,27 @@ impl Refiner for LlmRefiner {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        let completion = self.send(&build_prompt(&candidates))?;
-        Ok(parse_completion(&completion, &candidates))
+        // One request per batch, so that neither the prompt nor the
+        // completion grows with the number of unnamed functions.
+        let batch_size = self.config.batch_size.max(1);
+        let total = candidates.len();
+        let mut proposals = Vec::new();
+        for (index, batch) in candidates.chunks(batch_size).enumerate() {
+            let completion = self.send(&build_prompt(batch))?;
+            let parsed = parse_completion(&completion.text, batch).map_err(|reason| {
+                let first = index * batch_size + 1;
+                format!(
+                    "llm completion for functions {first}-{} of {total} is unusable: {reason} \
+(provider stop reason: {}). If it was cut off, lower DAMSEL_LLM_BATCH_SIZE (now {batch_size}). \
+Completion starts: {}",
+                    first + batch.len() - 1,
+                    completion.stop_reason.as_deref().unwrap_or("not given"),
+                    excerpt(&completion.text, 120)
+                )
+            })?;
+            proposals.extend(parsed);
+        }
+        Ok(proposals)
     }
 }
 
@@ -369,10 +453,44 @@ mod tests {
 [{"address":"0x1000","name":"log_message!","evidence":"calls printf x3"},
  {"address":"0x9999","name":"invented","evidence":"ghost"},
  {"address":"0x2000","name":"","evidence":"empty name dropped"}]"#;
-        let proposals = parse_completion(completion, &contexts);
+        let proposals = parse_completion(completion, &contexts).expect("parseable array");
         assert_eq!(proposals.len(), 1, "only the real function survives");
         assert_eq!(proposals[0].address, 0x1000);
         assert_eq!(proposals[0].proposed_name, "log_message");
+    }
+
+    #[test]
+    fn completion_without_a_parseable_array_is_an_error() {
+        let contexts = vec![context(0x1000, None)];
+        assert_eq!(parse_completion("[]", &contexts), Ok(Vec::new()));
+        assert!(parse_completion("I cannot name these.", &contexts).is_err());
+        assert!(parse_completion(r#"[{"address":"0x1000","na"#, &contexts).is_err());
+        assert!(parse_completion(r#"[{"evidence":"[x]"},{"addr"#, &contexts).is_err());
+    }
+
+    #[test]
+    fn stop_reason_extraction_per_provider() {
+        let openai: serde_json::Value =
+            serde_json::from_str(r#"{"choices":[{"finish_reason":"length"}]}"#).unwrap();
+        assert_eq!(
+            extract_stop_reason(LlmProvider::OpenAi, &openai).as_deref(),
+            Some("length")
+        );
+        let anthropic: serde_json::Value =
+            serde_json::from_str(r#"{"stop_reason":"max_tokens"}"#).unwrap();
+        assert_eq!(
+            extract_stop_reason(LlmProvider::Anthropic, &anthropic).as_deref(),
+            Some("max_tokens")
+        );
+        assert_eq!(extract_stop_reason(LlmProvider::OpenAi, &anthropic), None);
+    }
+
+    #[test]
+    fn excerpt_never_splits_a_character() {
+        let text = format!("{}語語", "x".repeat(299));
+        assert_eq!(excerpt(&text, 300).chars().count(), 300);
+        assert!(excerpt(&text, 300).ends_with('語'));
+        assert_eq!(excerpt("short", 300), "short");
     }
 
     #[test]
