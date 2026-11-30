@@ -3,7 +3,7 @@ use crate::{
 };
 use capstone::arch;
 use capstone::arch::ArchDetail;
-use capstone::arch::arm64::{Arm64Extender, Arm64Operand, Arm64OperandType, Arm64Shift};
+use capstone::arch::arm64::{Arm64CC, Arm64Extender, Arm64Operand, Arm64OperandType, Arm64Shift};
 use capstone::prelude::*;
 use thiserror::Error;
 
@@ -74,75 +74,129 @@ impl InstructionDecoder for Bad64Decoder {
             .detail(true)
             .build()
             .map_err(|err| DecodeError::InvalidInstruction(err.to_string()))?;
-        let insns = cs
-            .disasm_all(bytes, start_address)
-            .map_err(|err| DecodeError::InvalidInstruction(err.to_string()))?;
         let instruction_cap = limit.instruction_cap().unwrap_or(usize::MAX);
         let mut instructions = Vec::new();
+        let mut offset = 0;
 
-        for insn in insns.iter().take(instruction_cap) {
-            let mnemonic = insn.mnemonic().unwrap_or("unknown").to_string();
-            let detail = cs
-                .insn_detail(insn)
+        // Capstone's `disasm_all` stops at the first word it cannot decode.
+        // Record that word as an `.inst` entry and resume after it, so a
+        // data word inside code does not hide the instructions behind it.
+        while offset < bytes.len() && instructions.len() < instruction_cap {
+            let insns = cs
+                .disasm_all(&bytes[offset..], start_address.wrapping_add(offset as u64))
                 .map_err(|err| DecodeError::InvalidInstruction(err.to_string()))?;
-            // Wave 5A.3: enabling capstone's x86 backend makes ArchDetail
-            // multi-variant; the arm64 decoder rejects other architectures
-            // explicitly instead of assuming exhaustiveness.
-            let arm64_detail = match detail.arch_detail() {
-                ArchDetail::Arm64Detail(arm64_detail) => arm64_detail,
-                _ => {
-                    return Err(DecodeError::InvalidInstruction(
-                        "non-arm64 architecture detail in arm64 decoder".to_string(),
-                    ))
-                }
+            for insn in insns.iter().take(instruction_cap - instructions.len()) {
+                instructions.push(decode_arm64_instruction(&cs, insn, start_address, options)?);
+                offset += insn.bytes().len();
+            }
+            if offset >= bytes.len() || instructions.len() >= instruction_cap {
+                break;
+            }
+            let Some(word) = bytes.get(offset..offset + 4) else {
+                break;
             };
-            let arm64_operands = arm64_detail.operands().collect::<Vec<_>>();
-            let direct_control_target =
-                direct_control_target_operand_index(&cs, &detail, &mnemonic, &arm64_operands);
-            let operands = arm64_operands
-                .iter()
-                .enumerate()
-                .map(|(index, operand)| {
-                    map_operand(
-                        &cs,
-                        &mnemonic,
-                        arm64_detail.writeback(),
-                        direct_control_target.map(|(target_index, _)| target_index),
-                        index,
-                        operand,
-                    )
-                })
-                .collect::<Vec<_>>();
-            let derivation = derive_references(&cs, &detail, &mnemonic, &arm64_operands);
-            let mut references = derivation.references;
-            let mut annotations = Vec::new();
-
-            if options.include_annotations && insn.address() == start_address {
-                annotations.push(Annotation::Note("range start".to_string()));
-            }
-            if options.include_annotations {
-                for note in derivation.notes {
-                    annotations.push(Annotation::Note(note));
-                }
-            }
-
-            if references.is_empty() {
-                references.shrink_to_fit();
-            }
-
-            instructions.push(DecodedInstruction {
-                address: insn.address(),
-                size: insn.bytes().len().try_into().unwrap_or(4),
-                opcode: opcode_from_bytes(insn.bytes()),
-                mnemonic,
-                operands,
-                recovered_values: Vec::new(),
-                references,
-                annotations,
-            });
+            instructions.push(undecodable_word(
+                start_address.wrapping_add(offset as u64),
+                word,
+                start_address,
+                options,
+            ));
+            offset += 4;
         }
 
         Ok(instructions)
+    }
+}
+
+fn decode_arm64_instruction(
+    cs: &Capstone,
+    insn: &capstone::Insn<'_>,
+    start_address: u64,
+    options: DisassemblyOptions,
+) -> Result<DecodedInstruction, DecodeError> {
+    let mnemonic = insn.mnemonic().unwrap_or("unknown").to_string();
+    let detail = cs
+        .insn_detail(insn)
+        .map_err(|err| DecodeError::InvalidInstruction(err.to_string()))?;
+    // Wave 5A.3: enabling capstone's x86 backend makes ArchDetail
+    // multi-variant; the arm64 decoder rejects other architectures
+    // explicitly instead of assuming exhaustiveness.
+    let arm64_detail = match detail.arch_detail() {
+        ArchDetail::Arm64Detail(arm64_detail) => arm64_detail,
+        _ => {
+            return Err(DecodeError::InvalidInstruction(
+                "non-arm64 architecture detail in arm64 decoder".to_string(),
+            ));
+        }
+    };
+    let arm64_operands = arm64_detail.operands().collect::<Vec<_>>();
+    let direct_control_target =
+        direct_control_target_operand_index(cs, &detail, &mnemonic, &arm64_operands);
+    let mut operands = Vec::with_capacity(arm64_operands.len() + 1);
+    for (index, operand) in arm64_operands.iter().enumerate() {
+        operands.push(map_operand(
+            cs,
+            &mnemonic,
+            arm64_detail.writeback(),
+            direct_control_target.map(|(target_index, _)| target_index),
+            index,
+            operand,
+        ));
+        operands.extend(trailing_immediate_shift(&mnemonic, operand));
+    }
+    operands.extend(condition_operand(&mnemonic, arm64_detail.cc()));
+    let derivation = derive_references(cs, &detail, &mnemonic, &arm64_operands);
+    let mut references = derivation.references;
+    let mut annotations = Vec::new();
+
+    if options.include_annotations && insn.address() == start_address {
+        annotations.push(Annotation::Note("range start".to_string()));
+    }
+    if options.include_annotations {
+        for note in derivation.notes {
+            annotations.push(Annotation::Note(note));
+        }
+    }
+
+    if references.is_empty() {
+        references.shrink_to_fit();
+    }
+
+    Ok(DecodedInstruction {
+        address: insn.address(),
+        size: insn.bytes().len().try_into().unwrap_or(4),
+        opcode: opcode_from_bytes(insn.bytes()),
+        mnemonic,
+        operands,
+        recovered_values: Vec::new(),
+        references,
+        annotations,
+    })
+}
+
+/// A 4-byte word that does not decode. `semantics::arm64` classifies the
+/// `.inst` mnemonic as a trap: executing it raises an undefined-instruction
+/// exception.
+fn undecodable_word(
+    address: u64,
+    word: &[u8],
+    start_address: u64,
+    options: DisassemblyOptions,
+) -> DecodedInstruction {
+    let opcode = opcode_from_bytes(word);
+    let mut annotations = Vec::new();
+    if options.include_annotations && address == start_address {
+        annotations.push(Annotation::Note("range start".to_string()));
+    }
+    DecodedInstruction {
+        address,
+        size: 4,
+        opcode,
+        mnemonic: ".inst".to_string(),
+        operands: vec![Operand::ImmediateUnsigned(u64::from(opcode))],
+        recovered_values: Vec::new(),
+        references: Vec::new(),
+        annotations,
     }
 }
 
@@ -372,10 +426,16 @@ fn map_operand(
                 || lower == "adrp"
             {
                 Operand::Label(address_from_arm64_immediate(value))
-            } else if value < 0 {
-                Operand::ImmediateSigned(value)
             } else {
-                Operand::ImmediateUnsigned(value as u64)
+                let value = match folded_immediate_shift(&lower, operand.shift) {
+                    Some(amount) => value << amount,
+                    None => value,
+                };
+                if value < 0 {
+                    Operand::ImmediateSigned(value)
+                } else {
+                    Operand::ImmediateUnsigned(value as u64)
+                }
             }
         }
         Arm64OperandType::Mem(mem) => Operand::Memory {
@@ -402,6 +462,56 @@ fn map_operand(
         Arm64OperandType::SMEIndex(value) => Operand::Other(format!("{value:?}")),
         Arm64OperandType::Invalid => Operand::Other("<invalid>".to_string()),
     }
+}
+
+/// Capstone attaches an immediate's shift to the operand. The mov-wide
+/// family keeps its 16-bit payload and carries the lane shift as a
+/// trailing `lsl #n` operand, the shape the mov-wide value flow reads.
+/// Every other `lsl` (add/sub immediates) is applied to the value. Other
+/// shift kinds (`msl`) are not a plain shift and stay a trailing operand.
+fn folded_immediate_shift(lower: &str, shift: Arm64Shift) -> Option<u32> {
+    match shift {
+        Arm64Shift::Lsl(amount) if !matches!(lower, "movz" | "movk" | "movn") => Some(amount),
+        _ => None,
+    }
+}
+
+fn trailing_immediate_shift(mnemonic: &str, operand: &Arm64Operand) -> Option<Operand> {
+    if !matches!(operand.op_type, Arm64OperandType::Imm(_))
+        || folded_immediate_shift(&mnemonic.to_ascii_lowercase(), operand.shift).is_some()
+    {
+        return None;
+    }
+    arm64_shift_text(operand.shift).map(Operand::Other)
+}
+
+/// Capstone keeps the condition code in the instruction detail, not in an
+/// operand. Relative branches (`b.eq`, `bc.ne`) already spell it in the
+/// mnemonic; every other conditional instruction gets it as its last operand.
+fn condition_operand(mnemonic: &str, cc: Arm64CC) -> Option<Operand> {
+    if is_relative_branch(&mnemonic.to_ascii_lowercase()) {
+        return None;
+    }
+    let name = match cc {
+        Arm64CC::ARM64_CC_INVALID => return None,
+        Arm64CC::ARM64_CC_EQ => "eq",
+        Arm64CC::ARM64_CC_NE => "ne",
+        Arm64CC::ARM64_CC_HS => "hs",
+        Arm64CC::ARM64_CC_LO => "lo",
+        Arm64CC::ARM64_CC_MI => "mi",
+        Arm64CC::ARM64_CC_PL => "pl",
+        Arm64CC::ARM64_CC_VS => "vs",
+        Arm64CC::ARM64_CC_VC => "vc",
+        Arm64CC::ARM64_CC_HI => "hi",
+        Arm64CC::ARM64_CC_LS => "ls",
+        Arm64CC::ARM64_CC_GE => "ge",
+        Arm64CC::ARM64_CC_LT => "lt",
+        Arm64CC::ARM64_CC_GT => "gt",
+        Arm64CC::ARM64_CC_LE => "le",
+        Arm64CC::ARM64_CC_AL => "al",
+        Arm64CC::ARM64_CC_NV => "nv",
+    };
+    Some(Operand::Condition(name.to_string()))
 }
 
 fn arm64_register_modifier_text(shift: Arm64Shift, extender: Arm64Extender) -> Option<String> {
@@ -498,12 +608,23 @@ pub fn decode_x86_64_with_limit(
     let insns = cs
         .disasm_all(bytes, start_address)
         .map_err(|err| DecodeError::InvalidInstruction(err.to_string()))?;
-    let instruction_cap = limit.instruction_cap().unwrap_or(usize::MAX);
+    // A byte budget counts bytes from the start address: x86 instructions
+    // are 1 to 15 bytes, so it cannot become a count of 4-byte words.
+    let (instruction_cap, byte_budget) = match limit {
+        DisassemblyLimit::Instructions(count) => (count, u64::MAX),
+        DisassemblyLimit::Bytes(bytes) => (usize::MAX, bytes as u64),
+        DisassemblyLimit::Unlimited => (usize::MAX, u64::MAX),
+    };
     let mut instructions = Vec::new();
 
-    for insn in insns.iter().take(instruction_cap) {
+    for insn in insns
+        .iter()
+        .take(instruction_cap)
+        .take_while(|insn| insn.address().wrapping_sub(start_address) < byte_budget)
+    {
         let mnemonic = insn.mnemonic().unwrap_or("unknown").to_string();
         let lower = mnemonic.to_ascii_lowercase();
+        let transfer = crate::semantics_x86_64::strip_prefixes(&lower);
         let detail = cs
             .insn_detail(insn)
             .map_err(|err| DecodeError::InvalidInstruction(err.to_string()))?;
@@ -518,8 +639,8 @@ pub fn decode_x86_64_with_limit(
             |register: capstone::RegId| -> String { cs.reg_name(register).unwrap_or_default() };
 
         // Control-flow classification with operand-derived directness.
-        let is_call = matches!(lower.as_str(), "call" | "lcall");
-        let is_jump = matches!(lower.as_str(), "jmp" | "ljmp");
+        let is_call = matches!(transfer, "call" | "lcall");
+        let is_jump = matches!(transfer, "jmp" | "ljmp");
         let is_conditional = crate::semantics_x86_64::is_conditional_branch(&lower);
         let mut direct_target: Option<u64> = None;
         let mut indirect_via: Option<String> = None;
