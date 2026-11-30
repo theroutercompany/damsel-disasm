@@ -179,9 +179,9 @@ pub fn parse_transcript(transcript: &str) -> FridaReport {
 }
 
 /// The agent script on disk for one session. The file is removed when
-/// the value is dropped. A process that SIGINT or SIGTERM ends drops
-/// nothing, so the file is also listed in `LIVE_SCRIPTS` for the signal
-/// watcher (Unix).
+/// the value is dropped. A process that SIGINT, SIGTERM or SIGHUP ends
+/// drops nothing, so the file is also listed in `LIVE_SCRIPTS` for the
+/// signal watcher (Unix).
 struct AgentScriptFile {
     path: PathBuf,
 }
@@ -202,28 +202,89 @@ fn live_scripts() -> MutexGuard<'static, Vec<PathBuf>> {
     LIVE_SCRIPTS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Starts, once per process, a thread that waits for SIGINT or SIGTERM.
-/// On either signal it removes the listed script files and ends the
-/// process with the status a shell reports for a command that the
-/// signal ended (128 + the signal number).
+/// The two C library calls that the signal cleanup needs and that
+/// neither the standard library nor tokio offers: one to read or reset
+/// the disposition of a signal, one to raise a signal. This module
+/// holds the only unsafe code of the bridge.
+#[cfg(unix)]
+mod disposition {
+    use std::ffi::c_int;
+
+    // `SIG_DFL` and `SIG_IGN`, as `signal` takes and returns them. The
+    // values are the same on Linux, macOS and the BSDs.
+    const DEFAULT: usize = 0;
+    const IGNORE: usize = 1;
+
+    unsafe extern "C" {
+        // ISO C `signal`. The disposition is a pointer to a function in
+        // C. It is an address-sized integer here, as in the `libc`
+        // crate, because only the two constants above are passed.
+        fn signal(signum: c_int, disposition: usize) -> usize;
+        // ISO C `raise`.
+        fn raise(signum: c_int) -> c_int;
+    }
+
+    /// True when the process was started with the signal ignored. The
+    /// disposition is the same after the call as before.
+    ///
+    /// Call it before the process installs a handler for the signal: a
+    /// new process has only "default" or "ignore" for it.
+    pub(super) fn starts_ignored(signum: c_int) -> bool {
+        // `signal` reports a disposition only by replacing it. The order
+        // is: set "default", look at what was there, and put "ignore"
+        // back only if it was "ignore". So a signal that the process
+        // does not ignore is never ignored, not even for a moment, and
+        // cannot be lost. The other order (set "ignore" first) would
+        // lose a signal that arrives in between.
+        //
+        // SAFETY: `signal` is the C library function with this
+        // signature, and a function pointer and `usize` are passed the
+        // same way on every Unix target. `DEFAULT` is a valid
+        // disposition and names no code of this program. An invalid
+        // signal number makes the call fail and changes nothing.
+        let previous = unsafe { signal(signum, DEFAULT) };
+        if previous != IGNORE {
+            return false;
+        }
+        // SAFETY: as above. `IGNORE` is a valid disposition, and it is
+        // the one the signal had when the process started.
+        unsafe { signal(signum, IGNORE) };
+        true
+    }
+
+    /// Ends the process by the signal, with the default action, as if
+    /// the process had never handled it. Returns only if the signal did
+    /// not end the process.
+    pub(super) fn end_process_by(signum: c_int) {
+        // SAFETY: both are the C library functions with these
+        // signatures. Setting the default disposition and raising a
+        // signal run no code of this program. The caller has finished
+        // its cleanup and wants the process to end here.
+        unsafe {
+            signal(signum, DEFAULT);
+            raise(signum);
+        }
+    }
+}
+
+/// Starts, once per process, a thread that waits for SIGINT, SIGTERM or
+/// SIGHUP. On any of them it removes the listed script files and then
+/// lets the signal end the process with its default action, so the
+/// parent sees a process that the signal ended, as without the cleanup.
+///
+/// A signal that the process was started to ignore stays ignored and
+/// gets no handler: the tool inherits "ignore" as before, and the trace
+/// runs to its end.
 ///
 /// Returns after the handlers are registered, so a file that is created
 /// afterwards is covered. The handlers stay for the life of the process
-/// and so does the thread: both signals keep ending the process. Without
+/// and so does the thread: the signals keep ending the process. Without
 /// a thread or a runtime nothing is registered and the signals keep
 /// their default action.
 #[cfg(unix)]
 fn start_signal_cleanup() {
-    use tokio::signal::unix::{Signal, SignalKind, signal};
-
-    async fn received(signal: &mut Option<Signal>) {
-        if let Some(signal) = signal.as_mut()
-            && signal.recv().await.is_some()
-        {
-            return;
-        }
-        std::future::pending::<()>().await
-    }
+    use std::task::Poll;
+    use tokio::signal::unix::{SignalKind, signal};
 
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
@@ -235,29 +296,38 @@ fn start_signal_cleanup() {
             else {
                 return;
             };
-            let (mut interrupt, mut terminate) = {
+            let mut signals: Vec<_> = {
                 let _context = runtime.enter();
-                (
-                    signal(SignalKind::interrupt()).ok(),
-                    signal(SignalKind::terminate()).ok(),
-                )
+                [
+                    SignalKind::interrupt(),
+                    SignalKind::terminate(),
+                    SignalKind::hangup(),
+                ]
+                .into_iter()
+                .filter(|kind| !disposition::starts_ignored(kind.as_raw_value()))
+                .filter_map(|kind| Some((kind.as_raw_value(), signal(kind).ok()?)))
+                .collect()
             };
-            if interrupt.is_none() && terminate.is_none() {
+            if signals.is_empty() {
                 return;
             }
             let _ = registered_tx.send(());
-            let number = runtime.block_on(async {
-                tokio::select! {
-                    () = received(&mut interrupt) => SignalKind::interrupt().as_raw_value(),
-                    () = received(&mut terminate) => SignalKind::terminate().as_raw_value(),
+            let number = runtime.block_on(std::future::poll_fn(|context| {
+                for (number, signal) in &mut signals {
+                    if let Poll::Ready(Some(())) = signal.poll_recv(context) {
+                        return Poll::Ready(*number);
+                    }
                 }
-            });
+                Poll::Pending
+            }));
             // The list stays locked until the process is gone: no script
             // file can be created after this point.
             let live = live_scripts();
             for path in live.iter() {
                 let _ = std::fs::remove_file(path);
             }
+            disposition::end_process_by(number);
+            // Not reached unless the signal could not be raised.
             std::process::exit(128 + number);
         };
         if std::thread::Builder::new()
