@@ -17,7 +17,7 @@ Follow these steps in order:
 3. Never commit on `main`. Never push to `refs/heads/main`.
 4. Sign every commit. The global git config signs by default. Never bypass signing (no `--no-gpg-sign`, no `commit.gpgsign=false`). If signing fails, stop and ask the owner.
 5. Push the branch and open a pull request. The PR body must contain `Closes #N`, where N is the issue from step 1. The CI check `pr-issue-link` fails without it.
-6. Never merge a pull request. The owner lands changes on `main`.
+6. Do not merge a pull request unless the owner has authorised you to merge. With that authorisation, merge only when CI is green on the PR head and an independent review of the diff has passed, and merge through the pull request. Without it, the owner lands the change.
 7. Never force-push a branch that other people or agents use.
 
 The tracked hook `hooks/pre-push` rejects local pushes to `main`. Install it with `cp hooks/pre-push .git/hooks/pre-push && chmod 755 .git/hooks/pre-push`.
