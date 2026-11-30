@@ -319,7 +319,8 @@ fn handle_list_tools() -> Value {
                     "properties": {
                         "project": { "type": "string", "description": "Path to the .damsel directory or target" },
                         "name": { "type": "string", "description": "Filter by name substring" },
-                        "limit": { "type": "integer", "minimum": 0, "description": "Maximum rows (default 100, maximum 1000)" }
+                        "limit": { "type": "integer", "minimum": 0, "description": "Maximum rows (default 100, maximum 1000)" },
+                        "offset": { "type": "integer", "minimum": 0, "description": "Rows to skip before the first returned row (default 0). To read on, add the number of rows returned so far." }
                     },
                     "required": ["project"]
                 })),
@@ -327,10 +328,11 @@ fn handle_list_tools() -> Value {
                     "type": "object",
                     "properties": {
                         "project": { "type": "string" },
-                        "to": { "type": "string", "description": "Target address (0x…)" },
-                        "from": { "type": "string", "description": "Source address (0x…)" },
+                        "to": { "type": "string", "description": "Target: an address (0x… or decimal), or the exact name or id of an object without an address, such as an import (`_puts` or `import:_puts`)" },
+                        "from": { "type": "string", "description": "Source: an address (0x… or decimal), or an exact object name or id" },
                         "kind": { "type": "string", "description": "Filter by xref kind (call, branch, data, import, …)" },
-                        "limit": { "type": "integer", "minimum": 0, "description": "Maximum rows (default 100, maximum 1000)" }
+                        "limit": { "type": "integer", "minimum": 0, "description": "Maximum rows (default 100, maximum 1000)" },
+                        "offset": { "type": "integer", "minimum": 0, "description": "Rows to skip before the first returned row (default 0). To read on, add the number of rows returned so far." }
                     },
                     "required": ["project"]
                 })),
@@ -340,7 +342,8 @@ fn handle_list_tools() -> Value {
                         "project": { "type": "string" },
                         "query": { "type": "string" },
                         "kind": { "type": "string", "description": "Restrict to one kind (function, symbol, import, section)" },
-                        "limit": { "type": "integer", "minimum": 0, "description": "Maximum rows (default 50, maximum 1000)" }
+                        "limit": { "type": "integer", "minimum": 0, "description": "Maximum rows (default 50, maximum 1000)" },
+                        "offset": { "type": "integer", "minimum": 0, "description": "Rows to skip before the first returned row (default 0). To read on, add the number of rows returned so far." }
                     },
                     "required": ["project", "query"]
                 })),
@@ -349,7 +352,8 @@ fn handle_list_tools() -> Value {
                     "properties": {
                         "project": { "type": "string" },
                         "class": { "type": "string", "description": "Filter by class (url, path, format, selector_like)" },
-                        "limit": { "type": "integer", "minimum": 0, "description": "Maximum rows (default 100, maximum 1000)" }
+                        "limit": { "type": "integer", "minimum": 0, "description": "Maximum rows (default 100, maximum 1000)" },
+                        "offset": { "type": "integer", "minimum": 0, "description": "Rows to skip before the first returned row (default 0). To read on, add the number of rows returned so far." }
                     },
                     "required": ["project"]
                 })),
@@ -451,7 +455,7 @@ fn handle_list_tools() -> Value {
             entry["inputSchema"]["properties"]["max_bytes"] = json!({
                 "type": "integer",
                 "minimum": MIN_MAX_BYTES,
-                "description": "Largest result in bytes (default 65536). A larger result loses rows from the end of its largest list and carries `truncated: true` and `omitted_rows`."
+                "description": "Largest result text in bytes (default 65536); the reply holds the same document once more as structuredContent. A larger result loses rows from the end of its largest list, then the end of its longest text, and carries `truncated: true` with `omitted_rows` or `omitted_bytes`."
             });
         }
     }
@@ -543,7 +547,7 @@ fn handle_call_tool(params: &Value, _config: &McpConfig, state: &mut McpState) -
     };
     let result = checked.and_then(|()| call_tool(name, &arguments, state));
 
-    match result.and_then(|output| bound_output(output, max_bytes)) {
+    match result.map(|output| bound_output(output, max_bytes)) {
         Ok((text, structured)) => {
             // Typed clients get structuredContent (the tools emit JSON);
             // text-only clients keep the raw JSON string.
@@ -637,61 +641,103 @@ fn call_tool(name: &str, arguments: &Value, state: &mut McpState) -> Result<Stri
 }
 
 /// Keep a tool result within `max_bytes`. Returns the result text and,
-/// when the text is a JSON document, its parsed form.
-fn bound_output(output: String, max_bytes: usize) -> Result<(String, Option<Value>), String> {
+/// when the text is a JSON document, its parsed form. The tool has run
+/// by now and may have changed the project, so a result that is too
+/// large is shortened, never turned into an error.
+fn bound_output(output: String, max_bytes: usize) -> (String, Option<Value>) {
     let parsed = serde_json::from_str::<Value>(&output).ok();
     if output.len() <= max_bytes {
-        return Ok((output, parsed));
+        return (output, parsed);
     }
     match parsed {
         Some(mut document) if document.is_object() => {
-            drop_rows_to_fit(&mut document, max_bytes, output.len())?;
-            Ok((document.to_string(), Some(document)))
+            shrink_to_fit(&mut document, max_bytes, output.len());
+            (document.to_string(), Some(document))
         }
-        _ => Ok((truncate_text(output, max_bytes), None)),
+        _ => (truncate_text(output, max_bytes), None),
     }
 }
 
-/// Drop rows from the end of the largest array of `document` until its
-/// serialized form fits `max_bytes`. The document then carries
-/// `truncated: true` and `omitted_rows` (JSON pointer of each shortened
-/// array to the number of rows dropped from it).
-fn drop_rows_to_fit(
-    document: &mut Value,
-    max_bytes: usize,
-    original_len: usize,
-) -> Result<(), String> {
-    let mut omitted: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+/// Shorten `document` until its serialized form fits `max_bytes`:
+///
+/// 1. Drop rows from the end of the largest array. `omitted_rows` maps
+///    the JSON pointer of each shortened array to the rows dropped.
+/// 2. When no array holds a row, cut the end of the longest string.
+///    `omitted_bytes` maps its JSON pointer to the bytes cut. The
+///    top-level `command` is never cut.
+/// 3. When nothing is left to shorten, replace the document by
+///    `command`, the size of the full result and the bound.
+///
+/// In every case the document carries `truncated: true`.
+fn shrink_to_fit(document: &mut Value, max_bytes: usize, original_len: usize) {
+    let mut omitted_rows: std::collections::BTreeMap<String, u64> =
+        std::collections::BTreeMap::new();
+    let mut omitted_bytes: std::collections::BTreeMap<String, u64> =
+        std::collections::BTreeMap::new();
     loop {
         let size = document.to_string().len();
         if size <= max_bytes {
-            return Ok(());
+            return;
         }
+        // The marker fields set below cost bytes too; the next round
+        // pays for them. Every round drops at least one row or cuts at
+        // least one byte, so the loop ends.
+        let excess = size - max_bytes;
+
         let mut largest: Option<(String, usize)> = None;
         find_largest_array(document, &mut String::new(), &mut largest);
         let rows = largest
             .as_ref()
             .and_then(|(pointer, _)| document.pointer_mut(pointer))
             .and_then(Value::as_array_mut);
-        let (Some((pointer, _)), Some(rows)) = (&largest, rows) else {
-            return Err(format!(
-                "result_too_large: the result is {original_len} bytes and has no rows left to drop; `max_bytes` is {max_bytes}"
-            ));
-        };
-        // A dropped row frees its own bytes and one separator. The two
-        // marker fields below cost bytes too; the next round pays for
-        // them. Every round drops at least one row, so the loop ends.
-        let excess = size - max_bytes;
-        let mut freed = 0usize;
-        let mut dropped = 0u64;
-        while freed < excess {
-            let Some(row) = rows.pop() else { break };
-            freed += row.to_string().len() + 1;
-            dropped += 1;
+        if let (Some((pointer, _)), Some(rows)) = (&largest, rows) {
+            // A dropped row frees its own bytes and one separator.
+            let mut freed = 0usize;
+            let mut dropped = 0u64;
+            while freed < excess {
+                let Some(row) = rows.pop() else { break };
+                freed += row.to_string().len() + 1;
+                dropped += 1;
+            }
+            *omitted_rows.entry(pointer.clone()).or_insert(0) += dropped;
+            document["truncated"] = json!(true);
+            document["omitted_rows"] = json!(omitted_rows);
+            continue;
         }
-        *omitted.entry(pointer.clone()).or_insert(0) += dropped;
-        document["truncated"] = json!(true);
-        document["omitted_rows"] = json!(omitted);
+
+        let mut longest: Option<(String, usize)> = None;
+        find_longest_string(document, &mut String::new(), &mut longest);
+        let text = longest
+            .as_ref()
+            .and_then(|(pointer, _)| document.pointer_mut(pointer));
+        if let (Some((pointer, _)), Some(Value::String(text))) = (&longest, text) {
+            // A byte of the string is at least one byte of the
+            // serialized form, so cutting `excess` bytes is enough.
+            let mut keep = text.len().saturating_sub(excess);
+            while !text.is_char_boundary(keep) {
+                keep -= 1;
+            }
+            *omitted_bytes.entry(pointer.clone()).or_insert(0) += (text.len() - keep) as u64;
+            text.truncate(keep);
+            document["truncated"] = json!(true);
+            document["omitted_bytes"] = json!(omitted_bytes);
+            continue;
+        }
+
+        let mut short = json!({
+            "truncated": true,
+            "result_bytes": original_len,
+            "max_bytes": max_bytes,
+        });
+        if let Some(command) = document
+            .get("command")
+            .and_then(Value::as_str)
+            .filter(|command| command.len() <= 64)
+        {
+            short["command"] = json!(command);
+        }
+        *document = short;
+        return;
     }
 }
 
@@ -729,6 +775,38 @@ fn find_largest_array(value: &Value, pointer: &mut String, largest: &mut Option<
     }
 }
 
+/// The longest non-empty string value, as a JSON pointer and its length
+/// in bytes. The top-level `command` is not a candidate.
+fn find_longest_string(value: &Value, pointer: &mut String, longest: &mut Option<(String, usize)>) {
+    let base = pointer.len();
+    match value {
+        Value::String(text) => {
+            if !text.is_empty()
+                && pointer != "/command"
+                && longest.as_ref().is_none_or(|(_, best)| text.len() > *best)
+            {
+                *longest = Some((pointer.clone(), text.len()));
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                pointer.push_str(&format!("/{index}"));
+                find_longest_string(item, pointer, longest);
+                pointer.truncate(base);
+            }
+        }
+        Value::Object(fields) => {
+            for (key, item) in fields {
+                pointer.push('/');
+                pointer.push_str(&key.replace('~', "~0").replace('/', "~1"));
+                find_longest_string(item, pointer, longest);
+                pointer.truncate(base);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Cut plain text to `max_bytes` at a character boundary and mark it.
 fn truncate_text(text: String, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
@@ -741,28 +819,62 @@ fn truncate_text(text: String, max_bytes: usize) -> String {
     format!("{}{TEXT_TRUNCATION_MARK}", &text[..end])
 }
 
-/// The effective row limit of a list tool call.
-fn row_limit(arguments: &Value, default: usize) -> usize {
-    get_usize(arguments, "limit").map_or(default, |limit| limit.min(MAX_ROW_LIMIT))
+/// The rows of a filtered listing that one list tool call returns:
+/// `limit` rows, starting after `offset` rows.
+struct Page {
+    offset: usize,
+    limit: usize,
 }
 
-/// A `0x` hexadecimal or decimal address.
-fn parse_address(text: &str) -> Option<u64> {
-    let text = text.trim();
-    match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-        Some(hex) => u64::from_str_radix(hex, 16).ok(),
-        None => text.parse::<u64>().ok(),
+impl Page {
+    fn of(arguments: &Value, default_limit: usize) -> Self {
+        Self {
+            offset: get_usize(arguments, "offset").unwrap_or(0),
+            limit: get_usize(arguments, "limit")
+                .map_or(default_limit, |limit| limit.min(MAX_ROW_LIMIT)),
+        }
+    }
+
+    /// Keep only this page of `rows`. Returns whether rows follow it.
+    fn cut(&self, rows: &mut Vec<Value>) -> bool {
+        let count = rows.len();
+        rows.drain(..self.offset.min(count));
+        rows.truncate(self.limit);
+        self.offset.saturating_add(rows.len()) < count
     }
 }
 
-/// An optional address argument; text that is not an address is an error.
-fn address_argument(arguments: &Value, key: &str) -> Result<Option<u64>, String> {
-    let Some(text) = arguments.get(key).and_then(|v| v.as_str()) else {
-        return Ok(None);
-    };
-    parse_address(text).map(Some).ok_or_else(|| {
-        format!("argument `{key}` must be an address (0x… or decimal), got `{text}`")
-    })
+/// A `to` or `from` filter of `damsel_xrefs`: an address, or the exact
+/// name or id of an object that has no address (an import).
+enum ObjectFilter {
+    Address(u64),
+    Name(String),
+}
+
+impl ObjectFilter {
+    /// An absent or empty argument is no filter.
+    fn of(arguments: &Value, key: &str) -> Option<Self> {
+        let text = arguments.get(key).and_then(|v| v.as_str())?;
+        if text.is_empty() {
+            return None;
+        }
+        Some(match crate::parse_address(text) {
+            Ok(address) => Self::Address(address),
+            Err(_) => Self::Name(text.to_string()),
+        })
+    }
+
+    /// Addresses are compared as integers and names for equality with
+    /// the object id (`import:_puts`) or its key (`_puts`). Neither is
+    /// matched as a text fragment.
+    fn matches(&self, object: &str) -> bool {
+        match self {
+            Self::Address(want) => object_address(object) == Some(*want),
+            Self::Name(want) => {
+                object == want || object.split_once(':').is_some_and(|(_, key)| key == want)
+            }
+        }
+    }
 }
 
 /// The address of an object id such as `function:0x1000004a0`. Objects
@@ -775,7 +887,7 @@ fn object_address(object: &str) -> Option<u64> {
 fn in_process_functions(state: &mut McpState, arguments: &Value) -> Result<String, String> {
     use damsel_project::ProjectStore;
     let name_filter = arguments.get("name").and_then(|v| v.as_str());
-    let limit = row_limit(arguments, DEFAULT_ROW_LIMIT);
+    let page = Page::of(arguments, DEFAULT_ROW_LIMIT);
     let facts = state.with_store(get_str(arguments, "project"), |store| {
         store.facts().map_err(|e| e.to_string())
     })?;
@@ -812,12 +924,13 @@ fn in_process_functions(state: &mut McpState, arguments: &Value) -> Result<Strin
         })
         .collect();
     let count = rows.len();
-    rows.truncate(limit);
+    let truncated = page.cut(&mut rows);
     Ok(json!({
         "command": "functions",
         "count": count,
-        "limit": limit,
-        "truncated": count > limit,
+        "offset": page.offset,
+        "limit": page.limit,
+        "truncated": truncated,
         "functions": rows,
     })
     .to_string())
@@ -825,10 +938,10 @@ fn in_process_functions(state: &mut McpState, arguments: &Value) -> Result<Strin
 
 fn in_process_xrefs(state: &mut McpState, arguments: &Value) -> Result<String, String> {
     use damsel_project::ProjectStore;
-    let to_filter = address_argument(arguments, "to")?;
-    let from_filter = address_argument(arguments, "from")?;
+    let to_filter = ObjectFilter::of(arguments, "to");
+    let from_filter = ObjectFilter::of(arguments, "from");
     let kind_filter = arguments.get("kind").and_then(|v| v.as_str());
-    let limit = row_limit(arguments, DEFAULT_ROW_LIMIT);
+    let page = Page::of(arguments, DEFAULT_ROW_LIMIT);
     let mut rows: Vec<Value> = Vec::new();
     let mut count = 0usize;
     let facts = state.with_store(get_str(arguments, "project"), |store| {
@@ -845,10 +958,13 @@ fn in_process_xrefs(state: &mut McpState, arguments: &Value) -> Result<String, S
         let Some((kind, to)) = fact.payload.split_once("|to=") else {
             continue;
         };
-        if to_filter.is_some() && object_address(to) != to_filter {
+        if to_filter.as_ref().is_some_and(|filter| !filter.matches(to)) {
             continue;
         }
-        if from_filter.is_some() && object_address(from) != from_filter {
+        if from_filter
+            .as_ref()
+            .is_some_and(|filter| !filter.matches(from))
+        {
             continue;
         }
         if let Some(want) = kind_filter {
@@ -856,16 +972,17 @@ fn in_process_xrefs(state: &mut McpState, arguments: &Value) -> Result<String, S
                 continue;
             }
         }
-        count += 1;
-        if rows.len() < limit {
+        if count >= page.offset && rows.len() < page.limit {
             rows.push(json!({ "from": from, "kind": kind, "to": to }));
         }
+        count += 1;
     }
     Ok(json!({
         "command": "xrefs",
         "count": count,
-        "limit": limit,
-        "truncated": count > rows.len(),
+        "offset": page.offset,
+        "limit": page.limit,
+        "truncated": page.offset.saturating_add(rows.len()) < count,
         "xrefs": rows,
     })
     .to_string())
@@ -878,7 +995,7 @@ fn in_process_search(state: &mut McpState, arguments: &Value) -> Result<String, 
         return Err("query is required".to_string());
     }
     let kind_filter = arguments.get("kind").and_then(|v| v.as_str());
-    let limit = row_limit(arguments, SEARCH_DEFAULT_ROW_LIMIT);
+    let page = Page::of(arguments, SEARCH_DEFAULT_ROW_LIMIT);
     let mut rows: Vec<Value> = Vec::new();
     let summaries = state.with_store(get_str(arguments, "project"), |store| {
         damsel_project::function_summaries(store).map_err(|e| e.to_string())
@@ -915,13 +1032,14 @@ fn in_process_search(state: &mut McpState, arguments: &Value) -> Result<String, 
         }
     }
     let count = rows.len();
-    rows.truncate(limit);
+    let truncated = page.cut(&mut rows);
     Ok(json!({
         "command": "search",
         "query": query,
         "count": count,
-        "limit": limit,
-        "truncated": count > limit,
+        "offset": page.offset,
+        "limit": page.limit,
+        "truncated": truncated,
         "results": rows,
     })
     .to_string())
@@ -930,7 +1048,7 @@ fn in_process_search(state: &mut McpState, arguments: &Value) -> Result<String, 
 fn in_process_strings(state: &mut McpState, arguments: &Value) -> Result<String, String> {
     use damsel_project::ProjectStore;
     let class_filter = arguments.get("class").and_then(|v| v.as_str());
-    let limit = row_limit(arguments, DEFAULT_ROW_LIMIT);
+    let page = Page::of(arguments, DEFAULT_ROW_LIMIT);
     let facts = state.with_store(get_str(arguments, "project"), |store| {
         store.facts().map_err(|e| e.to_string())
     })?;
@@ -968,12 +1086,13 @@ fn in_process_strings(state: &mut McpState, arguments: &Value) -> Result<String,
         }));
     }
     let count = rows.len();
-    rows.truncate(limit);
+    let truncated = page.cut(&mut rows);
     Ok(json!({
         "command": "strings",
         "count": count,
-        "limit": limit,
-        "truncated": count > limit,
+        "offset": page.offset,
+        "limit": page.limit,
+        "truncated": truncated,
         "values_available": false,
         "strings": rows,
     })
