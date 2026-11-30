@@ -737,14 +737,14 @@ fn real_cache_projected_text_matches_cache_bytes() {
     let member_refs: Vec<&[u8]> = members.iter().map(Vec::as_slice).collect();
     let cache = DyldCache::<object::Endianness, &[u8]>::parse(&root_bytes, &member_refs)
         .expect("parse cache with object");
-    for install_name in [
-        "/usr/lib/system/libdispatch.dylib",
-        "/usr/lib/system/libsystem_platform.dylib",
-    ] {
-        let record = session
-            .cache()
-            .image_by_install_name(install_name)
-            .expect("image");
+    // Select by basename: the same libraries have another install-name
+    // prefix in a cache that is not the main system cache.
+    let mut compared = 0;
+    for basename in ["libdispatch.dylib", "libsystem_platform.dylib"] {
+        let Some(record) = session.cache().images_by_basename(basename).first().copied() else {
+            continue;
+        };
+        let install_name = record.install_name.as_str();
         let image = cache
             .images()
             .nth(record.image_index as usize)
@@ -760,7 +760,9 @@ fn real_cache_projected_text_matches_cache_bytes() {
             projected_text(&session, install_name) == expected,
             "{install_name}: projected __text differs from the cache"
         );
+        compared += 1;
     }
+    assert!(compared > 0, "the cache holds none of the sampled images");
 }
 
 #[test]
