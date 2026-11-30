@@ -109,26 +109,42 @@ pub fn diff_functions_with_shapes(
     }
 
     // Pass 1: exact symbol-name matches. Same-name functions pair one to
-    // one in address order; a surplus on either side stays unmatched for
-    // the later passes.
+    // one: a right function with the same name at the same address wins;
+    // otherwise the lowest-addressed same-name right function that is not
+    // kept for such an exact pair. A surplus on either side stays
+    // unmatched for the later passes.
+    let left_name_at: std::collections::BTreeSet<(&str, u64)> = left_functions
+        .iter()
+        .filter_map(|f| f.name.as_deref().map(|name| (name, f.address)))
+        .collect();
     let mut right_matched: std::collections::BTreeSet<u64> = Default::default();
     let mut left_matched: std::collections::BTreeSet<u64> = Default::default();
     for lfn in &left_functions {
-        if let Some(name) = &lfn.name {
-            if let Some(right_address) = right_by_name
-                .get_mut(name.as_str())
-                .and_then(|candidates| candidates.pop_front())
-            {
-                matched.push(MatchedFunction {
-                    name: Some(name.clone()),
-                    left_address: lfn.address,
-                    right_address,
-                    strategy: MatchStrategy::ExactSymbol,
-                });
-                right_matched.insert(right_address);
-                left_matched.insert(lfn.address);
-            }
-        }
+        let Some(name) = &lfn.name else {
+            continue;
+        };
+        let Some(candidates) = right_by_name.get_mut(name.as_str()) else {
+            continue;
+        };
+        let position = candidates
+            .iter()
+            .position(|&address| address == lfn.address)
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .position(|&address| !left_name_at.contains(&(name.as_str(), address)))
+            });
+        let Some(right_address) = position.and_then(|index| candidates.remove(index)) else {
+            continue;
+        };
+        matched.push(MatchedFunction {
+            name: Some(name.clone()),
+            left_address: lfn.address,
+            right_address,
+            strategy: MatchStrategy::ExactSymbol,
+        });
+        right_matched.insert(right_address);
+        left_matched.insert(lfn.address);
     }
 
     // Pass 2: exact address matches (unmatched leftovers)

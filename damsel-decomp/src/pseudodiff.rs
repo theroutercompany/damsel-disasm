@@ -167,6 +167,10 @@ fn hirschberg(a: &[u32], b: &[u32], ops: &mut Vec<Op>) {
     let split = (0..=b.len())
         .max_by_key(|&k| (forward[k] + backward[b.len() - k], std::cmp::Reverse(k)))
         .unwrap_or(0);
+    // Free both rows before recursing so the live rows stay O(len(b)) in
+    // total instead of one pair per recursion level.
+    drop(forward);
+    drop(backward);
     hirschberg(&a[..mid], &b[..split], ops);
     hirschberg(&a[mid..], &b[split..], ops);
 }
