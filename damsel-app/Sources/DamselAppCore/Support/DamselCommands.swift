@@ -12,6 +12,12 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case navigateForward = "navigation.forward"
     case focusInstructionFilter = "navigation.focus_instruction_filter"
     case clearInstructionFilter = "navigation.clear_instruction_filter"
+    case followTarget = "navigation.follow_target"
+    case showInHex = "navigation.show_in_hex"
+    case showDisassembly = "view.show_disassembly"
+    case showPseudocode = "view.show_pseudocode"
+    case showGraph = "view.show_graph"
+    case showHex = "view.show_hex"
     case copySelectedAddress = "edit.copy_selected_address"
     case copySelectedInstruction = "edit.copy_selected_instruction"
     case copySelectedRow = "edit.copy_selected_row"
@@ -149,6 +155,43 @@ public enum DamselCommandRegistry {
             shortcut: DamselCommandShortcut("f", modifiers: [.command, .shift]),
             notificationName: .damselClearInstructionFilterCommand
         ),
+        // Return follows a target in the listing itself. A menu item with
+        // a plain Return shortcut would take the key from every text field.
+        DamselCommandDescriptor(
+            id: .followTarget,
+            title: "Follow Target",
+            menuPath: ["Navigate"]
+        ),
+        DamselCommandDescriptor(
+            id: .showInHex,
+            title: "Show in Hex",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("h", modifiers: [.command, .shift])
+        ),
+        DamselCommandDescriptor(
+            id: .showDisassembly,
+            title: "Show Disassembly",
+            menuPath: ["View"],
+            shortcut: DamselCommandShortcut("1")
+        ),
+        DamselCommandDescriptor(
+            id: .showPseudocode,
+            title: "Show Pseudocode",
+            menuPath: ["View"],
+            shortcut: DamselCommandShortcut("2")
+        ),
+        DamselCommandDescriptor(
+            id: .showGraph,
+            title: "Show Graph",
+            menuPath: ["View"],
+            shortcut: DamselCommandShortcut("3")
+        ),
+        DamselCommandDescriptor(
+            id: .showHex,
+            title: "Show Hex",
+            menuPath: ["View"],
+            shortcut: DamselCommandShortcut("4")
+        ),
         DamselCommandDescriptor(
             id: .copySelectedAddress,
             title: "Copy Selected Address",
@@ -182,6 +225,38 @@ public enum DamselCommandRegistry {
             preconditionFailure("Missing Damsel command descriptor for \(id.rawValue)")
         }
         return descriptor
+    }
+}
+
+public enum NavigationDirection: Equatable, Sendable {
+    case back
+    case forward
+}
+
+/// Maps the extra mouse buttons and the swipe gesture to Back and Forward.
+public enum NavigationGesture {
+    /// Mouse buttons 4 and 5 arrive with the button numbers 3 and 4.
+    public static func direction(forMouseButton buttonNumber: Int) -> NavigationDirection? {
+        switch buttonNumber {
+        case 3:
+            return .back
+        case 4:
+            return .forward
+        default:
+            return nil
+        }
+    }
+
+    /// A swipe event has a positive horizontal delta for Back and a
+    /// negative one for Forward.
+    public static func direction(forSwipeDeltaX deltaX: Double) -> NavigationDirection? {
+        if deltaX > 0 {
+            return .back
+        }
+        if deltaX < 0 {
+            return .forward
+        }
+        return nil
     }
 }
 
