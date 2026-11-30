@@ -89,6 +89,107 @@ impl McpSession {
             serde_json::json!({ "name": name, "arguments": arguments }),
         )
     }
+
+    /// Write bytes to the server as they are (one `write` call).
+    fn send_raw(&mut self, bytes: &[u8]) {
+        self.stdin.write_all(bytes).unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    /// The next non-empty line the server writes, or `None` at end of
+    /// output.
+    fn read_message(&mut self) -> Option<Value> {
+        loop {
+            let mut buffer = String::new();
+            let read = self.stdout.read_line(&mut buffer).expect("read line");
+            if read == 0 {
+                return None;
+            }
+            if buffer.trim().is_empty() {
+                continue;
+            }
+            return Some(serde_json::from_str(buffer.trim()).expect("json line"));
+        }
+    }
+
+    /// Input schema of every listed tool, by tool name.
+    fn tool_schemas(&mut self) -> Vec<(String, Value)> {
+        let list = self.request("tools/list", serde_json::json!({}));
+        list["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .map(|entry| {
+                (
+                    entry["name"].as_str().expect("tool name").to_string(),
+                    entry["inputSchema"].clone(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Copy `fixtures/bin/<fixture>` to `<dir>/<name>` and analyze it with
+/// the real CLI. Returns the target path and the project directory.
+fn analyze_fixture(dir: &Path, fixture: &str, name: &str) -> (PathBuf, PathBuf) {
+    let target = dir.join(name);
+    std::fs::copy(repo_root().join("fixtures/bin").join(fixture), &target).expect("copy fixture");
+    Command::new(assert_cmd::cargo_bin!("damsel-cli"))
+        .arg("analyze")
+        .arg(&target)
+        .assert()
+        .success();
+    (target, dir.join(format!("{name}.damsel")))
+}
+
+fn tool_text(response: &Value) -> &str {
+    response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+}
+
+fn tool_failed(response: &Value) -> bool {
+    response["result"]["isError"].as_bool().unwrap_or(true)
+}
+
+fn structured(response: &Value) -> &Value {
+    &response["result"]["structuredContent"]
+}
+
+fn rows<'a>(response: &'a Value, key: &str) -> &'a Vec<Value> {
+    structured(response)[key]
+        .as_array()
+        .unwrap_or_else(|| panic!("`{key}` rows missing: {response:#}"))
+}
+
+/// Arguments that satisfy the schema of each listed tool. A tool that is
+/// added to the list must be added here.
+fn sample_arguments(tool: &str, target: &Path, project: &Path, out: &Path) -> Value {
+    let target = target.display().to_string();
+    let project = project.display().to_string();
+    let out = out.display().to_string();
+    match tool {
+        "damsel_analyze" | "damsel_recon" => serde_json::json!({ "path": target }),
+        "damsel_functions"
+        | "damsel_xrefs"
+        | "damsel_strings"
+        | "damsel_identify"
+        | "damsel_refine"
+        | "damsel_annotate_undo" => serde_json::json!({ "project": project }),
+        "damsel_search" => serde_json::json!({ "project": project, "query": "main" }),
+        "damsel_summary" | "damsel_decompile" => {
+            serde_json::json!({ "project": project, "function": "_main" })
+        }
+        "damsel_diff" => serde_json::json!({ "left": project, "right": project }),
+        "damsel_query" => serde_json::json!({ "project": project, "callers_of": "_helper" }),
+        "damsel_annotate" => {
+            serde_json::json!({ "project": project, "function": "_main", "comment": "entry" })
+        }
+        "damsel_corpus_export" => {
+            serde_json::json!({ "project": project, "out": out, "library": "sample" })
+        }
+        other => panic!("no sample arguments for listed tool {other}; add them here"),
+    }
 }
 
 impl Drop for McpSession {
@@ -249,4 +350,670 @@ fn mcp_agent_loop_functions_annotate_undo_in_process() {
     );
     let structured = reverted["result"]["structuredContent"].clone();
     assert_eq!(structured["count"], 1, "seed name returns after undo");
+}
+
+#[test]
+fn every_listed_tool_dispatches() {
+    let dir = smoke_dir("dispatch");
+    let (target, project) = analyze_fixture(&dir, "arm64-symbolized", "sample");
+    let out = dir.join("corpus.json");
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+
+    for (name, _schema) in session.tool_schemas() {
+        let response = session.call_tool(&name, sample_arguments(&name, &target, &project, &out));
+        assert!(
+            !tool_text(&response).starts_with("unknown tool"),
+            "{name} is listed but not dispatched: {response:#}"
+        );
+        // The project exists already, so analyze is refused; every other
+        // tool succeeds on its sample arguments.
+        if name != "damsel_analyze" {
+            assert!(!tool_failed(&response), "{name} failed: {response:#}");
+        }
+    }
+
+    let refined = session.call_tool(
+        "damsel_refine",
+        serde_json::json!({ "project": project.display().to_string() }),
+    );
+    assert_eq!(structured(&refined)["command"], "refine", "{refined:#}");
+    assert_eq!(structured(&refined)["applied"], false, "dry-run by default");
+
+    let callers = session.call_tool(
+        "damsel_query",
+        serde_json::json!({ "project": project.display().to_string(), "callers_of": "_helper" }),
+    );
+    assert_eq!(structured(&callers)["command"], "query", "{callers:#}");
+    assert_eq!(structured(&callers)["callers"][0]["name"], "_exported_sum");
+}
+
+#[test]
+fn xrefs_exact_address() {
+    let dir = smoke_dir("xrefs-exact");
+    let (_target, project) = analyze_fixture(&dir, "arm64-symbolized", "sample");
+    let project = project.display().to_string();
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+
+    // `_helper` is at 0x1000004a0 and has one caller.
+    let exact = session.call_tool(
+        "damsel_xrefs",
+        serde_json::json!({ "project": project, "to": "0x1000004a0" }),
+    );
+    assert_eq!(rows(&exact, "xrefs").len(), 1, "{exact:#}");
+    assert_eq!(rows(&exact, "xrefs")[0]["to"], "function:0x1000004a0");
+
+    // 0x4a0 is a different address: it must not match as a text fragment.
+    let fragment = session.call_tool(
+        "damsel_xrefs",
+        serde_json::json!({ "project": project, "to": "0x4a0" }),
+    );
+    assert_eq!(
+        rows(&fragment, "xrefs").len(),
+        0,
+        "0x4a0 is not 0x1000004a0: {fragment:#}"
+    );
+
+    let from_fragment = session.call_tool(
+        "damsel_xrefs",
+        serde_json::json!({ "project": project, "from": "0x4d0" }),
+    );
+    assert_eq!(
+        rows(&from_fragment, "xrefs").len(),
+        0,
+        "0x4d0 is not 0x1000004d0: {from_fragment:#}"
+    );
+
+    let from_exact = session.call_tool(
+        "damsel_xrefs",
+        serde_json::json!({ "project": project, "from": "0x1000004d0" }),
+    );
+    assert!(!rows(&from_exact, "xrefs").is_empty(), "{from_exact:#}");
+    for row in rows(&from_exact, "xrefs") {
+        assert_eq!(row["from"], "instruction:0x1000004d0");
+    }
+
+    // The same number in another spelling is the same address.
+    let padded = session.call_tool(
+        "damsel_xrefs",
+        serde_json::json!({ "project": project, "to": "0x00000001000004A0" }),
+    );
+    assert_eq!(rows(&padded, "xrefs").len(), 1, "{padded:#}");
+
+    // A filter that is not an address is an error, not a text match.
+    let not_an_address = session.call_tool(
+        "damsel_xrefs",
+        serde_json::json!({ "project": project, "to": "puts" }),
+    );
+    assert!(tool_failed(&not_an_address), "{not_an_address:#}");
+    assert!(
+        tool_text(&not_an_address).contains("`to`"),
+        "{not_an_address:#}"
+    );
+}
+
+#[test]
+fn schema_matches_handlers() {
+    let dir = smoke_dir("schema");
+    let (_target, project) = analyze_fixture(&dir, "arm64-symbolized", "sample");
+    let project = project.display().to_string();
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+
+    // Each handler honours these arguments.
+    let limited = session.call_tool(
+        "damsel_functions",
+        serde_json::json!({ "project": project, "limit": 1 }),
+    );
+    assert_eq!(rows(&limited, "functions").len(), 1, "{limited:#}");
+    let limited = session.call_tool(
+        "damsel_xrefs",
+        serde_json::json!({ "project": project, "limit": 2 }),
+    );
+    assert_eq!(rows(&limited, "xrefs").len(), 2, "{limited:#}");
+    let calls = session.call_tool(
+        "damsel_xrefs",
+        serde_json::json!({ "project": project, "kind": "call" }),
+    );
+    assert!(!rows(&calls, "xrefs").is_empty(), "{calls:#}");
+    for row in rows(&calls, "xrefs") {
+        assert_eq!(row["kind"], "call");
+    }
+    let limited = session.call_tool(
+        "damsel_search",
+        serde_json::json!({ "project": project, "query": "e", "limit": 1 }),
+    );
+    assert_eq!(rows(&limited, "results").len(), 1, "{limited:#}");
+    let sections = session.call_tool(
+        "damsel_search",
+        serde_json::json!({ "project": project, "query": "e", "kind": "section" }),
+    );
+    assert!(!rows(&sections, "results").is_empty(), "{sections:#}");
+    for row in rows(&sections, "results") {
+        assert_eq!(row["kind"], "section");
+    }
+
+    // So the schemas must declare them.
+    let schemas = session.tool_schemas();
+    for (tool, argument) in [
+        ("damsel_functions", "limit"),
+        ("damsel_xrefs", "limit"),
+        ("damsel_xrefs", "kind"),
+        ("damsel_search", "limit"),
+        ("damsel_search", "kind"),
+    ] {
+        let (_, schema) = schemas
+            .iter()
+            .find(|(name, _)| name == tool)
+            .unwrap_or_else(|| panic!("{tool} is not listed"));
+        assert!(
+            schema["properties"][argument].is_object(),
+            "{tool} honours `{argument}` but its schema does not declare it: {schema:#}"
+        );
+    }
+    for (tool, schema) in &schemas {
+        for required in schema["required"].as_array().into_iter().flatten() {
+            let required = required.as_str().expect("required name");
+            assert!(
+                schema["properties"][required].is_object(),
+                "{tool} requires `{required}` but does not declare it"
+            );
+        }
+    }
+}
+
+#[test]
+fn missing_required_argument_is_rejected() {
+    let dir = smoke_dir("required");
+    let (target, project) = analyze_fixture(&dir, "arm64-symbolized", "sample");
+    let out = dir.join("corpus.json");
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+
+    // Without `library` nothing may be exported under an empty label.
+    let unlabeled = session.call_tool(
+        "damsel_corpus_export",
+        serde_json::json!({
+            "project": project.display().to_string(),
+            "out": out.display().to_string(),
+        }),
+    );
+    assert!(
+        tool_failed(&unlabeled),
+        "export without `library` must fail: {unlabeled:#}"
+    );
+    assert!(!out.exists(), "no corpus file without `library`");
+
+    for (name, schema) in session.tool_schemas() {
+        for required in schema["required"].as_array().into_iter().flatten() {
+            let required = required.as_str().expect("required name");
+            let mut arguments = sample_arguments(&name, &target, &project, &out);
+            arguments
+                .as_object_mut()
+                .expect("arguments object")
+                .remove(required);
+            let response = session.call_tool(&name, arguments);
+            assert!(
+                tool_failed(&response),
+                "{name} without `{required}`: {response:#}"
+            );
+            assert!(
+                tool_text(&response).contains(&format!("missing required argument `{required}`")),
+                "{name} without `{required}` must name the argument: {response:#}"
+            );
+        }
+    }
+    assert!(!out.exists(), "a rejected call writes nothing");
+
+    // An empty string is not a value for a required argument.
+    let empty = session.call_tool("damsel_functions", serde_json::json!({ "project": "" }));
+    assert!(tool_failed(&empty), "{empty:#}");
+    assert!(
+        tool_text(&empty).contains("argument `project`"),
+        "{empty:#}"
+    );
+}
+
+#[test]
+fn mistyped_argument_is_rejected() {
+    let dir = smoke_dir("mistyped");
+    let (_target, project) = analyze_fixture(&dir, "arm64-symbolized", "sample");
+    let project = project.display().to_string();
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+
+    // A declared argument of the wrong type must not be dropped silently.
+    let text_limit = session.call_tool(
+        "damsel_functions",
+        serde_json::json!({ "project": project, "limit": "1" }),
+    );
+    assert!(
+        tool_failed(&text_limit),
+        "a string `limit` must be rejected, not ignored: {text_limit:#}"
+    );
+    assert!(tool_text(&text_limit).contains("`limit`"), "{text_limit:#}");
+
+    let text_threshold = session.call_tool(
+        "damsel_identify",
+        serde_json::json!({ "project": project, "threshold": "0.9" }),
+    );
+    assert!(tool_failed(&text_threshold), "{text_threshold:#}");
+    assert!(
+        tool_text(&text_threshold).contains("`threshold`"),
+        "{text_threshold:#}"
+    );
+
+    let negative = session.call_tool(
+        "damsel_functions",
+        serde_json::json!({ "project": project, "limit": -1 }),
+    );
+    assert!(tool_failed(&negative), "{negative:#}");
+
+    // `null` means "not set" for an optional argument.
+    let unset = session.call_tool(
+        "damsel_functions",
+        serde_json::json!({ "project": project, "limit": null, "name": null }),
+    );
+    assert!(!tool_failed(&unset), "{unset:#}");
+}
+
+#[test]
+fn positional_cannot_be_flag() {
+    let dir = smoke_dir("positional");
+    std::fs::copy(
+        repo_root().join("fixtures/bin/arm64-symbolized"),
+        dir.join("-dash"),
+    )
+    .expect("copy fixture");
+    let (_target, project) = analyze_fixture(&dir, "objc-sample", "objc");
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+
+    // A path that looks like a flag is still a path.
+    let flag_like = session.call_tool("damsel_recon", serde_json::json!({ "path": "--help" }));
+    assert!(
+        tool_failed(&flag_like),
+        "`--help` is a path that does not exist, not a flag: {flag_like:#}"
+    );
+    assert!(
+        !tool_text(&flag_like).contains("Usage:"),
+        "the path was read as a flag: {flag_like:#}"
+    );
+
+    // A file whose name starts with a dash can be used.
+    let dashed = session.call_tool("damsel_recon", serde_json::json!({ "path": "-dash" }));
+    assert!(!tool_failed(&dashed), "{dashed:#}");
+    assert_eq!(structured(&dashed)["command"], "recon");
+
+    let flag_like = session.call_tool(
+        "damsel_diff",
+        serde_json::json!({ "left": "--help", "right": project.display().to_string() }),
+    );
+    assert!(tool_failed(&flag_like), "{flag_like:#}");
+    assert!(!tool_text(&flag_like).contains("Usage:"), "{flag_like:#}");
+
+    // Option values too: Objective-C method names start with a dash.
+    let callers = session.call_tool(
+        "damsel_query",
+        serde_json::json!({
+            "project": project.display().to_string(),
+            "callers_of": "-[Speaker init]",
+        }),
+    );
+    assert!(!tool_failed(&callers), "{callers:#}");
+    assert_eq!(structured(&callers)["function"], "-[Speaker init]");
+}
+
+#[test]
+fn parse_error_reply() {
+    let dir = smoke_dir("parse-error");
+    let mut session = McpSession::start(&dir);
+
+    // A broken line, an empty line, then a valid request. The server
+    // must answer the broken line with a parse error and stay silent
+    // on the empty one.
+    session.send_raw(
+        b"{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\":\n\n{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/list\"}\n",
+    );
+    let first = session.read_message().expect("a reply");
+    assert_eq!(
+        first["error"]["code"], -32700,
+        "malformed JSON must get a parse-error reply: {first:#}"
+    );
+    assert_eq!(first["jsonrpc"], "2.0");
+    assert!(first["id"].is_null(), "{first:#}");
+    assert!(first.get("result").is_none(), "{first:#}");
+
+    let second = session.read_message().expect("a reply");
+    assert_eq!(second["id"], 99, "{second:#}");
+    assert!(second["result"]["tools"].is_array(), "{second:#}");
+}
+
+#[test]
+fn non_utf8_input_gets_error_reply() {
+    let dir = smoke_dir("non-utf8");
+    let mut session = McpSession::start(&dir);
+
+    // Line 1 is not text at all. Line 2 is a request whose path argument
+    // holds a byte that is not UTF-8. Line 3 is a valid request.
+    let mut input: Vec<u8> = Vec::new();
+    input.extend_from_slice(b"\xff\xfe\x00\x01\n");
+    input.extend_from_slice(
+        b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"damsel_recon\",\"arguments\":{\"path\":\"a\xffb\"}}}\n",
+    );
+    input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}\n");
+    session.send_raw(&input);
+
+    let first = session
+        .read_message()
+        .expect("the server must answer input that is not UTF-8, not exit");
+    assert_eq!(first["error"]["code"], -32700, "{first:#}");
+    assert!(first["id"].is_null(), "{first:#}");
+
+    // The request is not run with altered bytes; its id is still answered.
+    let second = session.read_message().expect("a reply");
+    assert_eq!(second["error"]["code"], -32700, "{second:#}");
+    assert_eq!(second["id"], 5, "{second:#}");
+
+    let third = session.read_message().expect("the server keeps serving");
+    assert_eq!(third["id"], 7, "{third:#}");
+    assert!(third["result"]["tools"].is_array(), "{third:#}");
+}
+
+/// Every xref of the project (the fixture has fewer than the maximum
+/// limit), read with a byte bound that cannot cut it.
+fn all_xrefs(session: &mut McpSession, project: &str) -> usize {
+    let all = session.call_tool(
+        "damsel_xrefs",
+        serde_json::json!({ "project": project, "limit": 1000, "max_bytes": 1_048_576 }),
+    );
+    let total = rows(&all, "xrefs").len();
+    assert!(
+        total > 100 && total < 1000,
+        "the fixture must hold more xrefs than the default limit: {total}"
+    );
+    total
+}
+
+#[test]
+fn list_tools_default_limit() {
+    let dir = smoke_dir("default-limit");
+    let (_target, project) = analyze_fixture(&dir, "adversarial/swift-rich-arm64", "swift-rich");
+    let project = project.display().to_string();
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+    let total = all_xrefs(&mut session, &project);
+
+    // No `limit`: 100 rows, the total count, and the truncation flag.
+    let default = session.call_tool("damsel_xrefs", serde_json::json!({ "project": project }));
+    assert_eq!(
+        rows(&default, "xrefs").len(),
+        100,
+        "default limit is 100 rows (project has {total})"
+    );
+    assert_eq!(structured(&default)["count"], total);
+    assert_eq!(structured(&default)["truncated"], true);
+    assert_eq!(structured(&default)["limit"], 100);
+
+    // A limit above the maximum is lowered to 1000.
+    let capped = session.call_tool(
+        "damsel_xrefs",
+        serde_json::json!({ "project": project, "limit": 5000, "max_bytes": 1_048_576 }),
+    );
+    assert_eq!(structured(&capped)["limit"], 1000);
+    assert_eq!(rows(&capped, "xrefs").len(), total);
+    assert_eq!(structured(&capped)["truncated"], false);
+
+    // The other list tools report the same default and the same fields.
+    let functions = session.call_tool(
+        "damsel_functions",
+        serde_json::json!({ "project": project }),
+    );
+    assert_eq!(
+        structured(&functions)["limit"],
+        100,
+        "functions default limit"
+    );
+    assert_eq!(
+        structured(&functions)["count"],
+        rows(&functions, "functions").len()
+    );
+    assert_eq!(structured(&functions)["truncated"], false);
+
+    let strings = session.call_tool("damsel_strings", serde_json::json!({ "project": project }));
+    assert_eq!(structured(&strings)["limit"], 100, "strings default limit");
+    let one_string = session.call_tool(
+        "damsel_strings",
+        serde_json::json!({ "project": project, "limit": 1 }),
+    );
+    assert_eq!(rows(&one_string, "strings").len(), 1);
+    assert_eq!(
+        structured(&one_string)["count"],
+        structured(&strings)["count"]
+    );
+    assert_eq!(structured(&one_string)["truncated"], true, "{one_string:#}");
+
+    let search = session.call_tool(
+        "damsel_search",
+        serde_json::json!({ "project": project, "query": "s", "limit": 5000 }),
+    );
+    assert_eq!(structured(&search)["limit"], 1000, "search maximum limit");
+}
+
+#[test]
+fn xrefs_count_is_total_with_truncated_flag() {
+    let dir = smoke_dir("xrefs-count");
+    let (_target, project) = analyze_fixture(&dir, "adversarial/swift-rich-arm64", "swift-rich");
+    let project = project.display().to_string();
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+    let total = all_xrefs(&mut session, &project);
+
+    let two = session.call_tool(
+        "damsel_xrefs",
+        serde_json::json!({ "project": project, "limit": 2 }),
+    );
+    assert_eq!(rows(&two, "xrefs").len(), 2);
+    assert_eq!(
+        structured(&two)["count"],
+        total,
+        "count is the number of matching xrefs, not of returned rows"
+    );
+    assert_eq!(structured(&two)["truncated"], true, "{two:#}");
+}
+
+#[test]
+fn cache_reopens_after_refresh() {
+    let dir = smoke_dir("cache-store");
+    let (target, project) = analyze_fixture(&dir, "arm64-symbolized", "target");
+    let project = project.display().to_string();
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+
+    let before = session.call_tool(
+        "damsel_functions",
+        serde_json::json!({ "project": project, "name": "_helper" }),
+    );
+    assert_eq!(structured(&before)["count"], 1, "{before:#}");
+
+    // Another process replaces the target and analyzes it again.
+    std::fs::copy(repo_root().join("fixtures/bin/objc-sample"), &target).expect("replace target");
+    Command::new(assert_cmd::cargo_bin!("damsel-cli"))
+        .arg("analyze")
+        .arg(&target)
+        .arg("--refresh")
+        .assert()
+        .success();
+
+    let after = session.call_tool(
+        "damsel_functions",
+        serde_json::json!({ "project": project, "name": "Speaker" }),
+    );
+    assert!(
+        structured(&after)["count"].as_u64().unwrap_or(0) > 0,
+        "the server must read the project that is on disk now: {after:#}"
+    );
+    let gone = session.call_tool(
+        "damsel_functions",
+        serde_json::json!({ "project": project, "name": "_helper" }),
+    );
+    assert_eq!(structured(&gone)["count"], 0, "{gone:#}");
+
+    // Writes go to the new project too.
+    let annotated = session.call_tool(
+        "damsel_annotate",
+        serde_json::json!({ "project": project, "function": "-[Speaker init]", "tag": "seen" }),
+    );
+    assert!(!tool_failed(&annotated), "{annotated:#}");
+    let listed = Command::new(assert_cmd::cargo_bin!("damsel-cli"))
+        .arg("annotate")
+        .arg(&project)
+        .arg("--list")
+        .output()
+        .expect("list annotations");
+    assert!(
+        String::from_utf8_lossy(&listed.stdout).contains("seen"),
+        "the annotation must reach the project on disk"
+    );
+}
+
+#[test]
+fn image_cache_reopens_after_refresh() {
+    let dir = smoke_dir("cache-image");
+    let (target, project) = analyze_fixture(&dir, "arm64-symbolized", "target");
+    let project = project.display().to_string();
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+
+    // By address, so only the image cache is used. `_main` of the first
+    // binary is at 0x1000004b8.
+    let before = session.call_tool(
+        "damsel_decompile",
+        serde_json::json!({ "project": project, "function": "0x1000004b8" }),
+    );
+    assert!(!tool_failed(&before), "{before:#}");
+
+    std::fs::copy(repo_root().join("fixtures/bin/objc-sample"), &target).expect("replace target");
+    Command::new(assert_cmd::cargo_bin!("damsel-cli"))
+        .arg("analyze")
+        .arg(&target)
+        .arg("--refresh")
+        .assert()
+        .success();
+
+    // `-[Speaker init]` of the second binary is at 0x100000ad4, an
+    // address the first binary does not map.
+    let after = session.call_tool(
+        "damsel_decompile",
+        serde_json::json!({ "project": project, "function": "0x100000ad4" }),
+    );
+    assert!(
+        !tool_failed(&after),
+        "the server must decompile the image that was analyzed last: {after:#}"
+    );
+    assert!(
+        structured(&after)["pseudocode"]["lines"]
+            .as_array()
+            .is_some_and(|lines| !lines.is_empty()),
+        "{after:#}"
+    );
+}
+
+#[test]
+fn max_bytes_truncates_rows() {
+    let dir = smoke_dir("max-bytes");
+    let (target, project) = analyze_fixture(&dir, "adversarial/swift-rich-arm64", "swift-rich");
+    let project = project.display().to_string();
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+    let total = all_xrefs(&mut session, &project);
+
+    // Every listed tool declares the argument.
+    for (name, schema) in session.tool_schemas() {
+        assert!(
+            schema["properties"]["max_bytes"].is_object(),
+            "{name} does not declare `max_bytes`"
+        );
+    }
+
+    // A list tool drops rows from the end until the result fits.
+    let bounded = session.call_tool(
+        "damsel_xrefs",
+        serde_json::json!({ "project": project, "limit": 1000, "max_bytes": 4096 }),
+    );
+    assert!(!tool_failed(&bounded), "{bounded:#}");
+    let text = tool_text(&bounded);
+    assert!(
+        text.len() <= 4096,
+        "result is {} bytes, max_bytes is 4096",
+        text.len()
+    );
+    let parsed: Value = serde_json::from_str(text).expect("a bounded result is still JSON");
+    assert_eq!(&parsed, structured(&bounded));
+    let kept = rows(&bounded, "xrefs").len();
+    assert!(kept > 0 && kept < total, "kept {kept} of {total}");
+    assert_eq!(structured(&bounded)["count"], total);
+    assert_eq!(structured(&bounded)["truncated"], true);
+    assert_eq!(structured(&bounded)["omitted_rows"]["/xrefs"], total - kept);
+
+    // The default bound is 64 KiB. The pseudocode of `_main` is larger.
+    let full = session.call_tool(
+        "damsel_decompile",
+        serde_json::json!({ "project": project, "function": "_main", "max_bytes": 1_048_576 }),
+    );
+    assert!(!tool_failed(&full), "{full:#}");
+    assert!(
+        tool_text(&full).len() > 65_536,
+        "the fixture must exceed the default bound"
+    );
+    assert!(structured(&full).get("truncated").is_none());
+    let all_lines = structured(&full)["pseudocode"]["lines"]
+        .as_array()
+        .expect("lines")
+        .len();
+
+    let default = session.call_tool(
+        "damsel_decompile",
+        serde_json::json!({ "project": project, "function": "_main" }),
+    );
+    assert!(!tool_failed(&default), "{default:#}");
+    assert!(tool_text(&default).len() <= 65_536);
+    assert_eq!(structured(&default)["truncated"], true);
+    let kept_lines = structured(&default)["pseudocode"]["lines"]
+        .as_array()
+        .expect("lines")
+        .len();
+    assert!(kept_lines > 0 && kept_lines < all_lines);
+    assert_eq!(
+        structured(&default)["omitted_rows"]["/pseudocode/lines"],
+        all_lines - kept_lines
+    );
+    // The kept rows are the first rows.
+    assert_eq!(
+        structured(&default)["pseudocode"]["lines"][kept_lines - 1],
+        structured(&full)["pseudocode"]["lines"][kept_lines - 1]
+    );
+
+    // A tool that runs the CLI is bounded the same way.
+    let recon = session.call_tool(
+        "damsel_recon",
+        serde_json::json!({ "path": target.display().to_string(), "max_bytes": 1024 }),
+    );
+    assert!(!tool_failed(&recon), "{recon:#}");
+    assert!(
+        tool_text(&recon).len() <= 1024,
+        "{}",
+        tool_text(&recon).len()
+    );
+    assert_eq!(structured(&recon)["command"], "recon");
+    assert_eq!(structured(&recon)["truncated"], true);
+
+    // A bound too small to hold any result is refused.
+    let tiny = session.call_tool(
+        "damsel_xrefs",
+        serde_json::json!({ "project": project, "max_bytes": 10 }),
+    );
+    assert!(tool_failed(&tiny), "{tiny:#}");
+    assert!(tool_text(&tiny).contains("`max_bytes`"), "{tiny:#}");
 }
