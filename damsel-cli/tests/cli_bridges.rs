@@ -672,4 +672,225 @@ for (const hook of hooks) hook.onEnter(args);
             "an entry the CLI did not create is left alone"
         );
     }
+
+    /// A stand-in for the Frida runtime that records every class name
+    /// the generated agent looks up. Arguments: the agent script, a
+    /// JSON list of the class names that exist, and the file that
+    /// receives the looked-up names as JSON.
+    const CLASS_LOOKUP_HARNESS: &str = r#"
+const fs = require("fs");
+const vm = require("vm");
+const source = fs.readFileSync(process.argv[2], "utf8");
+const known = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+const lookups = [];
+const hooks = [];
+function pointer(text, isNull) {
+    return { isNull: () => isNull, toString: () => text };
+}
+// No $className: the agent prints the name it holds itself.
+const classes = new Proxy({}, {
+    get(target, name) {
+        if (typeof name !== "string") return undefined;
+        lookups.push(name);
+        if (!known.includes(name)) return undefined;
+        return {
+            $ownMethods: ["- greet"],
+            "- greet": { implementation: pointer("0x100", false) },
+        };
+    },
+});
+try {
+    vm.runInNewContext(source, {
+        console,
+        Process: { enumerateModules: () => [{}, {}] },
+        ObjC: { available: true, classes },
+        Interceptor: { attach: (target, callbacks) => hooks.push(callbacks) },
+    });
+} catch (error) {
+    console.error("the agent script did not run: " + error);
+    process.exit(1);
+}
+fs.writeFileSync(process.argv[4], JSON.stringify(lookups));
+const args = [
+    pointer("0x1", false),
+    pointer("0x2", false),
+    pointer("0x1000", false),
+    pointer("0x0", true),
+    pointer("0x3000", false),
+];
+for (const hook of hooks) hook.onEnter(args);
+"#;
+
+    /// `--class` values are data for the generated agent: whatever
+    /// characters a value holds, the agent looks up exactly that name,
+    /// and the trace output names the class unchanged.
+    #[test]
+    fn class_names_reach_agent_as_data() {
+        let node = Command::new("node").arg("--version").output();
+        if !node.is_ok_and(|output| output.status.success()) {
+            eprintln!("skipping: node not on PATH (needed to run the generated agent)");
+            return;
+        }
+        // Characters that have a meaning in script source. The event
+        // line is split on spaces and lines, so the name that is traced
+        // has no white space; the second name has, and is only looked up.
+        let traced = "Quote\"Back\\slash{brace}'single`tick$";
+        let spaced = "two words\nnext line\t{\"key\": [1]}";
+        let plain = "Greeter";
+
+        let scratch = Scratch::new("frida-class-data");
+        let target = analyze_fixture(scratch.path(), "objc-sample");
+        let stubs = scratch.path().join("stubs");
+        std::fs::create_dir_all(&stubs).expect("stub dir");
+        let harness = stubs.join("harness.js");
+        std::fs::write(&harness, CLASS_LOOKUP_HARNESS).expect("write harness");
+        let known = scratch.path().join("known-classes.json");
+        std::fs::write(
+            &known,
+            serde_json::to_string(&[traced, plain]).expect("known classes"),
+        )
+        .expect("write known classes");
+        let lookups = scratch.path().join("lookups.json");
+        write_executable(
+            &stubs.join("frida"),
+            &format!(
+                "#!/bin/sh\n{SCRIPT_ARGUMENT}exec node '{}' \"$script\" '{}' '{}'\n",
+                harness.display(),
+                known.display(),
+                lookups.display()
+            ),
+        );
+
+        let output = damsel_frida(&target, &stubs)
+            .args(["--class", traced, "--class", spaced, "--class", plain])
+            .arg("--format")
+            .arg("json")
+            .output()
+            .expect("frida");
+        assert!(
+            output.status.success(),
+            "the generated agent must run whatever the class names hold: {}",
+            stderr_of(&output)
+        );
+        let looked_up: Vec<String> =
+            serde_json::from_slice(&std::fs::read(&lookups).expect("lookup record"))
+                .expect("lookup json");
+        assert_eq!(
+            looked_up,
+            [traced, spaced, plain],
+            "the agent looks up each value exactly as it was given"
+        );
+        let body: Value = serde_json::from_slice(&output.stdout).expect("frida json");
+        let calls = body["calls"].as_array().expect("calls");
+        assert_eq!(calls.len(), 2, "{body:#?}");
+        assert_eq!(calls[0]["class_name"], traced);
+        assert_eq!(calls[0]["method_name"], "greet");
+        assert_eq!(calls[1]["class_name"], plain);
+    }
+
+    /// A running CLI and the marker file that keeps its stub tool
+    /// alive. Dropping it ends both, also when a test stops early.
+    struct RunningTrace {
+        child: std::process::Child,
+        tool_marker: PathBuf,
+    }
+
+    impl RunningTrace {
+        /// Waits for the CLI to end, for a bounded time.
+        fn wait_for_exit(&mut self) -> std::process::ExitStatus {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                if let Some(status) = self.child.try_wait().expect("poll the CLI") {
+                    return status;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for the CLI to end"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    impl Drop for RunningTrace {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_file(&self.tool_marker);
+        }
+    }
+
+    /// The agent script file does not outlive a CLI that is stopped by
+    /// SIGTERM or SIGINT while the tool runs.
+    #[test]
+    fn agent_script_removed_on_signal() {
+        let scratch = Scratch::new("frida-signal");
+        let target = analyze_fixture(scratch.path(), "objc-sample");
+        for (signal, number) in [("TERM", 15), ("INT", 2)] {
+            let run = scratch.path().join(signal);
+            let stubs = run.join("stubs");
+            let temp = run.join("tmp");
+            std::fs::create_dir_all(&stubs).expect("stub dir");
+            std::fs::create_dir_all(&temp).expect("temp dir");
+            let started = run.join("tool-started");
+            let finished = run.join("tool-finished");
+            // The stub tool records the script it was given in a marker
+            // file (which appears complete, by a rename). It stays
+            // alive while the marker exists, for at most a minute.
+            write_executable(
+                &stubs.join("frida"),
+                &format!(
+                    "#!/bin/sh\n{SCRIPT_ARGUMENT}printf '%s\\n' \"$script\" > '{started}.partial'\nmv '{started}.partial' '{started}'\nn=0\nwhile [ -e '{started}' ] && [ \"$n\" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done\n: > '{finished}'\n",
+                    started = started.display(),
+                    finished = finished.display()
+                ),
+            );
+
+            let mut trace = RunningTrace {
+                child: damsel_frida(&target, &stubs)
+                    .env("TMPDIR", &temp)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn frida command"),
+                tool_marker: started.clone(),
+            };
+            // The tool is running: the script is on disk and the CLI
+            // waits for the tool.
+            wait_for(&started, "the stub tool");
+            let recorded = std::fs::read_to_string(&started).expect("script record");
+            let script_path = PathBuf::from(recorded.trim_end_matches('\n'));
+            assert!(
+                script_path.starts_with(&temp) && script_path.is_file(),
+                "the script is a file in the temporary directory while the tool runs: {}",
+                script_path.display()
+            );
+
+            let sent = Command::new("sh")
+                .arg("-c")
+                .arg(format!("kill -s {signal} {}", trace.child.id()))
+                .status()
+                .expect("send the signal");
+            assert!(sent.success(), "send SIG{signal}");
+            let status = trace.wait_for_exit();
+
+            assert!(
+                !script_path.exists(),
+                "SIG{signal}: the script file is left behind: {}",
+                script_path.display()
+            );
+            let left: Vec<_> = std::fs::read_dir(&temp)
+                .expect("list the temporary directory")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect();
+            assert!(left.is_empty(), "SIG{signal}: left in place: {left:?}");
+            // The exit status is the one a shell reports for a command
+            // that the signal ended.
+            assert_eq!(status.code(), Some(128 + number), "SIG{signal}: {status:?}");
+
+            std::fs::remove_file(&started).expect("let the stub tool end");
+            wait_for(&finished, "the stub tool to end");
+        }
+    }
 }
