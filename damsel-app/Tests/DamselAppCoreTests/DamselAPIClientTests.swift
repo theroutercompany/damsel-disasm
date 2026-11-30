@@ -87,6 +87,32 @@ final class DamselAPIClientTests: XCTestCase {
         }
     }
 
+    /// End to end: the app's server launcher and client against a really
+    /// started `damsel-cli ui` (needs a prior `cargo build`).
+    func testLaunchedServerAcceptsClientAndRefusesAnonymousRequests() async throws {
+        let server = DamselServerProcess()
+        let url: URL
+        do {
+            url = try await server.start()
+        } catch DamselServerError.executableNotFound {
+            throw XCTSkip("Build damsel-cli first (cargo build -p damsel-cli).")
+        }
+        defer { server.stop() }
+
+        let fixture = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("fixtures/bin/arm64-symbolized")
+        let upload = try await DamselAPIClient(baseURL: url).uploadImage(fileURL: fixture)
+        XCTAssertEqual(upload.imageId, "1")
+
+        let anonymous = try XCTUnwrap(URL(string: "api/images/1/symbols?q=main", relativeTo: url))
+        let (_, response) = try await URLSession.shared.data(from: anonymous)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 401)
+    }
+
     func testReadyStateTextHidesSessionToken() throws {
         let url = try XCTUnwrap(URL(string: "http://127.0.0.1:31337/#token=0a1b2c3d"))
         XCTAssertEqual(ServerState.ready(url).displayText, "Ready at http://127.0.0.1:31337/")

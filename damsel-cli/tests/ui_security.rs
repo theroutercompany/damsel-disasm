@@ -241,7 +241,11 @@ fn foreign_host_rejected() {
         .header(HOST, &foreign)
         .send()
         .expect("page with foreign host");
-    assert_eq!(page.status(), StatusCode::FORBIDDEN, "page with foreign host");
+    assert_eq!(
+        page.status(),
+        StatusCode::FORBIDDEN,
+        "page with foreign host"
+    );
 
     let upload = upload_request(&client, &server, fixture_bytes("semantic-switch"))
         .header(HOST, &foreign)
@@ -254,7 +258,10 @@ fn foreign_host_rejected() {
     );
 
     // No side effect: the next legitimate upload is the first one stored.
-    assert_eq!(legitimate_upload(&server, fixture_bytes("semantic-switch")), "1");
+    assert_eq!(
+        legitimate_upload(&server, fixture_bytes("semantic-switch")),
+        "1"
+    );
 
     for host in [
         format!("127.0.0.1:{}", server.port),
@@ -280,8 +287,17 @@ fn cross_origin_request_rejected() {
         .header(ORIGIN, "https://evil.example")
         .send()
         .expect("cross-origin upload");
-    assert_eq!(upload.status(), StatusCode::FORBIDDEN, "cross-origin upload");
-    assert!(upload.headers().get("access-control-allow-origin").is_none());
+    assert_eq!(
+        upload.status(),
+        StatusCode::FORBIDDEN,
+        "cross-origin upload"
+    );
+    assert!(
+        upload
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
 
     let preflight = client
         .request(reqwest::Method::OPTIONS, server.url("/api/images"))
@@ -290,10 +306,21 @@ fn cross_origin_request_rejected() {
         .header("access-control-request-headers", TOKEN_HEADER)
         .send()
         .expect("preflight");
-    assert!(!preflight.status().is_success(), "preflight must not succeed");
-    assert!(preflight.headers().get("access-control-allow-origin").is_none());
+    assert!(
+        !preflight.status().is_success(),
+        "preflight must not succeed"
+    );
+    assert!(
+        preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
 
-    assert_eq!(legitimate_upload(&server, fixture_bytes("semantic-switch")), "1");
+    assert_eq!(
+        legitimate_upload(&server, fixture_bytes("semantic-switch")),
+        "1"
+    );
 
     // The page's own origin is accepted.
     let same_origin = upload_request(&client, &server, fixture_bytes("semantic-switch"))
@@ -335,7 +362,10 @@ fn missing_token_rejected() {
     );
 
     // No side effect: the next legitimate upload is the first one stored.
-    assert_eq!(legitimate_upload(&server, fixture_bytes("semantic-switch")), "1");
+    assert_eq!(
+        legitimate_upload(&server, fixture_bytes("semantic-switch")),
+        "1"
+    );
 
     let symbols = anonymous
         .get(server.url("/api/images/1/symbols?q=main"))
@@ -350,8 +380,15 @@ fn missing_token_rejected() {
     assert_eq!(symbols.status(), StatusCode::OK);
 
     for path in ["/", "/app.js", "/styles.css"] {
-        let asset = anonymous.get(server.url(path)).send().expect("static asset");
-        assert_eq!(asset.status(), StatusCode::OK, "static {path} needs no token");
+        let asset = anonymous
+            .get(server.url(path))
+            .send()
+            .expect("static asset");
+        assert_eq!(
+            asset.status(),
+            StatusCode::OK,
+            "static {path} needs no token"
+        );
     }
 }
 
@@ -504,7 +541,10 @@ fn section_disasm_is_capped() {
     ] {
         let page = disasm(window.clone());
         let count = page["instruction_count"].as_u64().expect("count");
-        assert!(count <= CAP, "window {window} returned {count} instructions");
+        assert!(
+            count <= CAP,
+            "window {window} returned {count} instructions"
+        );
     }
 
     // A bounded request inside the cap is unchanged.
