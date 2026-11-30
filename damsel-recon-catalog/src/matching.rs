@@ -326,6 +326,8 @@ pub fn shape_map(
         }
     }
 
+    // One annotation index serves every function of the image.
+    let index = damsel_macho::AnnotationIndex::build(image);
     let mut map = std::collections::BTreeMap::new();
     for summary in function_summaries(store).map_err(|e| e.to_string())? {
         let Some((start, end)) = bounds.get(&summary.address) else {
@@ -340,7 +342,7 @@ pub fn shape_map(
                 include_value_flow: false,
             },
         };
-        let Ok(result) = damsel_macho::disassemble_v2(image, &request) else {
+        let Ok(result) = damsel_macho::disassemble_v2_with_index(image, &index, &request) else {
             continue;
         };
         if result.instructions.is_empty() {

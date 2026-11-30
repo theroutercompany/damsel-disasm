@@ -6,8 +6,8 @@
 //! every fixture binary and on generated images whose records share
 //! addresses and whose sections overlap.
 //!
-//! `Subject` and `subject_edges` are the only code in this file that calls
-//! the production helpers under test.
+//! `Subject` and `subject_edges` adapt the tests to the signatures of the
+//! lookup helpers; no other code in this file depends on those signatures.
 
 use super::*;
 use damsel_core::{
@@ -25,31 +25,35 @@ use std::sync::Arc;
 
 struct Subject<'a> {
     image: &'a BinaryImage,
+    classes: ValueClassIndex,
 }
 
 impl<'a> Subject<'a> {
     fn new(image: &'a BinaryImage) -> Self {
-        Self { image }
+        Self {
+            image,
+            classes: ValueClassIndex::build(image),
+        }
     }
 
     fn classify(&self, value: u64, fallback: RecoveredValueKind) -> RecoveredValueKind {
-        classify_recovered_value(self.image, value, fallback)
+        classify_recovered_value(self.image, &self.classes, value, fallback)
     }
 
     fn unresolved_load_reference_kind(&self, address: u64) -> Option<RecoveredValueKind> {
-        unresolved_load_reference_kind(self.image, address)
+        unresolved_load_reference_kind(self.image, &self.classes, address)
     }
 
     fn indirect_target_reason(&self, target: u64) -> IndirectTargetReason {
-        indirect_target_reason(self.image, target)
+        indirect_target_reason(&self.classes, target)
     }
 
     fn has_export_at(&self, address: u64) -> bool {
-        self.image.dyld().export_by_address(address).is_some()
+        self.classes.has_export_at(address)
     }
 
     fn relocations_for(&self, instruction: &DecodedInstruction) -> Vec<&'a Relocation> {
-        overlapping_relocations(self.image.relocations(), instruction).collect()
+        overlapping_relocations(self.image, instruction)
     }
 }
 
@@ -59,14 +63,14 @@ fn subject_edges(
     seed: &[ControlFlowEdge],
     window: Option<(&[DecodedInstruction], &[BasicBlock])>,
 ) -> Vec<ControlFlowEdge> {
-    let mut edges = Vec::new();
+    let mut edges = EdgeList::default();
     for edge in seed {
         push_edge(&mut edges, edge.clone());
     }
     if let Some((instructions, blocks)) = window {
         add_fallthrough_edges(instructions, blocks, &mut edges);
     }
-    edges
+    edges.into_edges()
 }
 
 // ---------------------------------------------------------------------
@@ -1167,4 +1171,35 @@ fn shared_annotation_index_matches_an_index_per_window() {
         }
     }
     assert!(windows > 200, "only {windows} windows");
+}
+
+/// An index built from another image is not used: the window is
+/// disassembled as `disassemble_v2` does it.
+#[test]
+fn annotation_index_of_another_image_is_not_used() {
+    let images = fixture_images();
+    let mut would_differ = 0usize;
+    for pair in images.windows(2) {
+        let (other_name, other) = &pair[0];
+        let (name, image) = &pair[1];
+        let other_index = AnnotationIndex::build(other);
+        for range in executable_ranges(image) {
+            let request = window_request(range, true, true);
+            let Ok(expected) = disassemble_v2(image, &request) else {
+                continue;
+            };
+            let actual = disassemble_v2_with_index(image, &other_index, &request)
+                .expect("disassemble with the index of another image");
+            assert_eq!(actual, expected, "{name} with the index of {other_name}");
+
+            let unguarded = disassemble_impl_with_index(image, &other_index, &request)
+                .expect("disassemble without the image check")
+                .into_v2();
+            would_differ += usize::from(unguarded != expected);
+        }
+    }
+    assert!(
+        would_differ > 0,
+        "no fixture pair shows a difference without the image check"
+    );
 }
