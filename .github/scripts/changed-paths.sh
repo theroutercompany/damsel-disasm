@@ -12,13 +12,24 @@
 #               app, documentation, Markdown, issue templates, release-note
 #               templates, the PR-link and fixture-build workflows, and the
 #               Node tests of the web UI (run on Linux by `web-ui`).
-#   swift_app   true when a changed path is the app, the CLI that its
-#               end-to-end test launches (any crate it links), the fixtures
-#               it uploads, the Cargo manifests and config, or verify.yml and
-#               its scripts. Renames count as a delete plus an add, so the
-#               old path is classified too.
+#   swift_app   true when a changed path is the app, one of the two CLI
+#               files that build the JSON the app parses (ui.rs, output.rs),
+#               the fixtures its end-to-end test uploads, the Cargo manifests
+#               and config, or verify.yml and its scripts. Other Rust code
+#               does not request the Swift job: a queued Swift job does not
+#               hold a pull request that has no Swift and changes no output
+#               the app parses (owner ruling, 2026-11-30). The push to main
+#               runs it for every merge. Known gap: the `ui` flags the app
+#               launches the CLI with are parsed in damsel-cli/src/main.rs,
+#               and library crates supply values the server serializes; a
+#               break there shows in the Swift job on main, not on the pull
+#               request. Renames count as a delete plus an add, so the old
+#               path is classified too.
+#
+# core.quotepath is off so a non-ASCII path is matched as written.
 #
 # Local check: .github/scripts/changed-paths.sh --classify < list-of-paths
+# Tests:       .github/scripts/changed-paths.test.sh
 set -euo pipefail
 
 macos_rust_neutral() {
@@ -40,9 +51,9 @@ macos_rust_neutral() {
 swift_app_relevant() {
   case "$1" in
     damsel-app/*) return 0 ;;
-    damsel-cli/*) return 0 ;;
-    damsel-core/* | damsel-macho/* | damsel-elf/* | damsel-decomp/* | damsel-project/* | damsel-recon-catalog/*) return 0 ;;
-    Cargo.toml | Cargo.lock | .cargo/*) return 0 ;;
+    # The server routes and the JSON the app decodes.
+    damsel-cli/src/ui.rs | damsel-cli/src/output.rs) return 0 ;;
+    Cargo.toml | */Cargo.toml | Cargo.lock | .cargo/*) return 0 ;;
     # The end-to-end test uploads a fixture binary.
     fixtures/*) return 0 ;;
     .github/workflows/verify.yml | .github/scripts/*) return 0 ;;
@@ -76,7 +87,7 @@ main() {
   if [ "${EVENT_NAME:-}" != "pull_request" ] || [ -z "${BASE_SHA:-}" ] || [ -z "${HEAD_SHA:-}" ]; then
     decision=$'macos_rust=true\nswift_app=true'
     paths="(not a pull request: every job runs)"
-  elif paths="$(git diff --name-only --no-renames "${BASE_SHA}...${HEAD_SHA}" 2>/dev/null)"; then
+  elif paths="$(git -c core.quotepath=off diff --name-only --no-renames "${BASE_SHA}...${HEAD_SHA}" 2>/dev/null)"; then
     decision="$(classify_paths <<<"${paths}")"
   else
     decision=$'macos_rust=true\nswift_app=true'
