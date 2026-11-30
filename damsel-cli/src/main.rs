@@ -1843,7 +1843,10 @@ fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> {
         let entry = entry.map_err(io_error)?;
         let name = entry.file_name();
         let is_dir = entry.file_type().map_err(io_error)?.is_dir();
-        if is_dir || !REMOVABLE.iter().any(|known| name == *known) {
+        // `analyze` writes target.json only after the analysis commits, so it
+        // never sits beside an empty store.
+        let early_target = empty_store && name == damsel_project::TARGET_FILE;
+        if is_dir || early_target || !REMOVABLE.iter().any(|known| name == *known) {
             return Err(refuse(format!(
                 "`{}` was not written by damsel analyze",
                 name.to_string_lossy()
