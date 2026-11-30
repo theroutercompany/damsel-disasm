@@ -213,15 +213,17 @@ fn server_exits_cleanly_on_sigterm() {
 /// panic message.
 #[test]
 fn closed_stdout_at_startup_exits_quietly() {
+    // The read end is closed before the server starts, so its first write
+    // to stdout always meets a closed pipe.
+    let (reader, writer) = std::io::pipe().expect("stdout pipe");
+    drop(reader);
     let mut child = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
         .args(["ui", "--no-open", "--port", "0"])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(writer)
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn ui server");
-    // Close the read end before the server prints its start-up line.
-    drop(child.stdout.take());
     let mut stderr_pipe = child.stderr.take().expect("stderr pipe");
     let status = wait_with_limit(&mut child, Duration::from_secs(10));
     if status.is_none() {
