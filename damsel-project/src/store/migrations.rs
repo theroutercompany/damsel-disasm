@@ -39,10 +39,13 @@ pub fn migrate(conn: &Connection, path: &Path) -> Result<i32, StoreError> {
 ///   required. Not reversible in place (a v1 damsel refuses the file).
 /// - The `facts` table is rebuilt without its inline UNIQUE constraint,
 ///   because SQLite cannot drop the automatic index behind it. The
-///   `facts_identity` expression index replaces it: NULL-safe on
-///   `object_id`, and per actor for user annotations (the actor is the
-///   provenance version of a `user_asserted` fact), so two actors can hold
-///   the same tag or comment and undo one without the other.
+///   `facts_identity` index replaces it, with the plain `object_id`
+///   column second so a lookup by object stays an index search. A unique
+///   index never matches two NULLs, so `facts_identity_objectless` covers
+///   the facts without an object. Both are per actor for user annotations
+///   (the actor is the provenance version of a `user_asserted` fact), so
+///   two actors can hold the same tag or comment and undo one without the
+///   other.
 /// - `objects(kind, key, source_id)` serves lookups by object id without a
 ///   source, already in `source_id` order;
 ///   `events(kind, actor)` serves the annotation event scans.
@@ -89,11 +92,17 @@ const V2_SQL: &str = r#"
         ALTER TABLE facts_v2 RENAME TO facts;
         CREATE UNIQUE INDEX facts_identity ON facts (
             source_id,
-            ifnull(object_id, 0),
+            object_id,
             kind,
             payload,
             (CASE WHEN confidence = 'user_asserted' THEN analyzer_version ELSE '' END)
         );
+        CREATE UNIQUE INDEX facts_identity_objectless ON facts (
+            source_id,
+            kind,
+            payload,
+            (CASE WHEN confidence = 'user_asserted' THEN analyzer_version ELSE '' END)
+        ) WHERE object_id IS NULL;
         CREATE INDEX objects_kind_key ON objects (kind, key, source_id);
         CREATE INDEX events_kind_actor ON events (kind, actor);
         PRAGMA user_version = 2;

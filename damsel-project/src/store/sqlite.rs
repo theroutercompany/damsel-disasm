@@ -743,7 +743,7 @@ impl SqliteStore {
     }
 
     fn put_fact_row(&mut self, fact: AnalysisFact) -> Result<(), StoreError> {
-        // Insert-only: a fact that matches `facts_identity` is kept as it
+        // Insert-only: a fact that matches an identity index is kept as it
         // is (no update, so the event seq stays the only change marker).
         // Source must exist (FK enforced, but fail with our typed error).
         let exists: bool = self
