@@ -563,6 +563,29 @@ for (const hook of hooks) hook.onEnter(args);
         assert!(stderr.contains("Failed to spawn"), "{stderr}");
     }
 
+    /// A tool run that exits with a failure status after the tracer
+    /// reported ready keeps its captured calls.
+    #[test]
+    fn frida_failure_after_ready_keeps_calls() {
+        let scratch = Scratch::new("frida-late-failure");
+        let target = analyze_fixture(scratch.path(), "objc-sample");
+        let stubs = scratch.path().join("stubs");
+        std::fs::create_dir_all(&stubs).expect("stub dir");
+        write_executable(
+            &stubs.join("frida"),
+            "#!/bin/sh\necho 'DAMSEL_FRIDA_MODULES 2'\necho 'DAMSEL_FRIDA_READY 0'\necho 'DAMSEL_FRIDA_CALL Greeter init - 0x1'\nexit 1\n",
+        );
+
+        let output = damsel_frida(&target, &stubs)
+            .arg("--format")
+            .arg("json")
+            .output()
+            .expect("frida");
+        assert!(output.status.success(), "{}", stderr_of(&output));
+        let body: Value = serde_json::from_slice(&output.stdout).expect("frida json");
+        assert_eq!(body["calls"].as_array().expect("calls").len(), 1);
+    }
+
     fn wait_for(path: &Path, what: &str) {
         let deadline = Instant::now() + Duration::from_secs(60);
         while !path.exists() {
