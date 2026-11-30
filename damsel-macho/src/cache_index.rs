@@ -20,6 +20,7 @@ use damsel_core::{
     SharedCacheMapping, SharedCacheMember, SharedCacheMemberRole,
 };
 use rusqlite::{Connection, OptionalExtension};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const SCHEMA_VERSION: i64 = 1;
@@ -640,13 +641,21 @@ pub fn read_projection(dir: &Path, digest: u64, image_index: u32) -> Option<Vec<
     if std::env::var_os("DAMSEL_NO_PROJECTION_CACHE").is_some() {
         return None;
     }
-    let compressed = std::fs::read(dir.join(projection_file_name(digest, image_index))).ok()?;
-    zstd::bulk::decompress(&compressed, PROJECTION_DECOMPRESS_CAP).ok()
+    let file = std::fs::File::open(dir.join(projection_file_name(digest, image_index))).ok()?;
+    // Stream so the buffer grows with the real output; `bulk::decompress`
+    // reserves the whole cap up front.
+    let mut bytes = Vec::new();
+    zstd::stream::read::Decoder::new(file)
+        .ok()?
+        .take(PROJECTION_DECOMPRESS_CAP + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= PROJECTION_DECOMPRESS_CAP).then_some(bytes)
 }
 
 /// Reconstructed images are bounded by the cache itself; the cap guards
-/// against corrupt files asking for absurd allocations.
-const PROJECTION_DECOMPRESS_CAP: usize = 8 * 1024 * 1024 * 1024;
+/// against corrupt files that decompress to absurd sizes.
+const PROJECTION_DECOMPRESS_CAP: u64 = 8 * 1024 * 1024 * 1024;
 
 /// Persist reconstructed image bytes (zstd-compressed: the shared
 /// `__LINKEDIT` they carry compresses well) under a name that carries

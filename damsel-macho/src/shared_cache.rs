@@ -279,8 +279,7 @@ impl SharedCacheSession {
 
     pub fn exports_for_image(&self, selector: &str) -> Result<Vec<SharedCacheExportRecord>> {
         // Both kinds read the image's export trie, so kinds and flags are
-        // the trie's own (the symbol table carries neither). An absolute
-        // export's value is not a cache address.
+        // the trie's own (the symbol table carries neither).
         let projected;
         let image = match &self.kind {
             SharedCacheSessionKind::Synthetic { engine, .. } => {
@@ -300,9 +299,7 @@ impl SharedCacheSession {
             .iter()
             .map(|record| SharedCacheExportRecord {
                 name: record.name.clone(),
-                cache_vmaddr: record
-                    .address
-                    .filter(|_| record.kind != damsel_core::ExportKind::Absolute),
+                cache_vmaddr: record.address,
                 kind: export_kind_name(&record.kind).to_string(),
                 flags: record.flags.to_string(),
             })
