@@ -432,14 +432,24 @@ impl IntoResponse for ApiError {
 }
 
 pub(crate) fn run(config: UiConfig) -> Result<(), CliRunError> {
+    // The watcher starts here, outside any runtime and before the URL is
+    // printed, so a signal sent as soon as the URL appears is handled.
+    let exit_on_stdin_eof =
+        std::env::var_os(EXIT_ON_STDIN_EOF_ENV).is_some_and(|value| value == "1");
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    spawn_shutdown_watcher(exit_on_stdin_eof, stop_tx)
+        .map_err(|error| CliRunError::command("ui_runtime_error", error.to_string()))?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| CliRunError::command("ui_runtime_error", error.to_string()))?
-        .block_on(run_async(config))
+        .block_on(run_async(config, stop_rx))
 }
 
-async fn run_async(config: UiConfig) -> Result<(), CliRunError> {
+async fn run_async(
+    config: UiConfig,
+    stop_rx: tokio::sync::oneshot::Receiver<()>,
+) -> Result<(), CliRunError> {
     let state = AppState {
         store: Arc::new(ImageStore::new()),
     };
@@ -513,11 +523,6 @@ async fn run_async(config: UiConfig) -> Result<(), CliRunError> {
         );
     }
 
-    let exit_on_stdin_eof =
-        std::env::var_os(EXIT_ON_STDIN_EOF_ENV).is_some_and(|value| value == "1");
-    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    spawn_shutdown_watcher(exit_on_stdin_eof, stop_tx)
-        .map_err(|error| CliRunError::command("ui_runtime_error", error.to_string()))?;
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             if stop_rx.await.is_err() {
@@ -545,8 +550,8 @@ fn spawn_shutdown_watcher(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    // Signal handlers are registered here, before the server accepts
-    // requests, not at some later point on the new thread.
+    // Signal handlers are registered here, by the caller, not at some
+    // later point on the new thread.
     let signalled = {
         let _context = runtime.enter();
         ShutdownSignals::register()
@@ -571,16 +576,24 @@ fn spawn_shutdown_watcher(
 struct ShutdownSignals {
     #[cfg(unix)]
     terminate: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    interrupt: Option<tokio::signal::unix::Signal>,
 }
 
 impl ShutdownSignals {
-    /// Registers the SIGTERM handler. Call inside a runtime context.
+    /// Registers the SIGTERM and SIGINT handlers. Call inside a runtime
+    /// context.
     fn register() -> Self {
-        Self {
-            #[cfg(unix)]
-            terminate: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .ok(),
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Self {
+                terminate: signal(SignalKind::terminate()).ok(),
+                interrupt: signal(SignalKind::interrupt()).ok(),
+            }
         }
+        #[cfg(not(unix))]
+        Self {}
     }
 
     /// Resolves when the server should stop: Ctrl-C, SIGTERM, or, when
@@ -594,25 +607,30 @@ impl ShutdownSignals {
             }
         };
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            () = self.terminated() => {}
+            () = self.signalled() => {}
             () = stdin_closed => {}
         }
     }
 
     #[cfg(unix)]
-    async fn terminated(&mut self) {
-        match self.terminate.as_mut() {
-            Some(terminate) => {
-                terminate.recv().await;
+    async fn signalled(&mut self) {
+        async fn received(signal: &mut Option<tokio::signal::unix::Signal>) {
+            match signal.as_mut() {
+                Some(signal) => {
+                    signal.recv().await;
+                }
+                None => std::future::pending::<()>().await,
             }
-            None => std::future::pending::<()>().await,
+        }
+        tokio::select! {
+            () = received(&mut self.terminate) => {}
+            () = received(&mut self.interrupt) => {}
         }
     }
 
     #[cfg(not(unix))]
-    async fn terminated(&mut self) {
-        std::future::pending::<()>().await;
+    async fn signalled(&mut self) {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 
