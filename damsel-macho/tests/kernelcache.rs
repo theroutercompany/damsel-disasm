@@ -4,8 +4,17 @@
 //! records naming embedded Mach-O images) — plus an env-gated hook for
 //! real hosts (`DAMSEL_KERNELCACHE_PATH`).
 
-use damsel_macho::{inspect_kernelcache, is_kernelcache_bytes, project_entry, resolve_entry};
+use damsel_macho::{
+    inspect_kernelcache, inspect_kernelcache_bytes, is_kernelcache_bytes, project_entry,
+    resolve_entry,
+};
 use std::path::{Path, PathBuf};
+
+/// `<mach-o/loader.h>`: `MH_FILESET` is 0xc and `LC_FILESET_ENTRY` is
+/// `(0x35 | LC_REQ_DYLD)`. Written out here, not imported, so a wrong value
+/// in the crate cannot also make the fixtures wrong.
+const MH_FILESET: u32 = 0xc;
+const LC_FILESET_ENTRY: u32 = 0x35 | 0x8000_0000;
 
 fn fixture_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -46,7 +55,7 @@ fn craft_fileset(payloads: &[(&str, &Path)]) -> PathBuf {
         let fileoff = embedded_offsets[index];
         // cmd, cmdsize, vmaddr, fileoff, entry_id(offset from cmd start),
         // reserved
-        commands.extend_from_slice(&0x8000_0034u32.to_le_bytes());
+        commands.extend_from_slice(&LC_FILESET_ENTRY.to_le_bytes());
         commands.extend_from_slice(&(cmdsize as u32).to_le_bytes());
         commands.extend_from_slice(&(0xffff_fff0_0000_0000u64 + index as u64).to_le_bytes());
         commands.extend_from_slice(&fileoff.to_le_bytes());
@@ -64,7 +73,7 @@ fn craft_fileset(payloads: &[(&str, &Path)]) -> PathBuf {
     file.extend_from_slice(&0xfeed_facfu32.to_le_bytes());
     file.extend_from_slice(&0x0100_000cu32.to_le_bytes()); // arm64
     file.extend_from_slice(&0u32.to_le_bytes());
-    file.extend_from_slice(&11u32.to_le_bytes()); // MH_FILESET
+    file.extend_from_slice(&MH_FILESET.to_le_bytes());
     file.extend_from_slice(&(payloads.len() as u32).to_le_bytes());
     file.extend_from_slice(&(commands.len() as u32).to_le_bytes());
     file.extend_from_slice(&0u32.to_le_bytes());
@@ -156,4 +165,91 @@ fn real_kernelcache_env_smoke() {
     let first = project_entry(&inventory, &inventory.entries[0].entry_id.clone())
         .expect("project first entry");
     assert!(!first.sections().is_empty());
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// A 64-bit header (arm64) with the given file type and load commands.
+fn header_with(filetype: u32, ncmds: u32, commands: &[u8]) -> Vec<u8> {
+    let mut file = Vec::new();
+    push_u32(&mut file, 0xfeed_facf);
+    push_u32(&mut file, 0x0100_000c);
+    push_u32(&mut file, 0);
+    push_u32(&mut file, filetype);
+    push_u32(&mut file, ncmds);
+    push_u32(&mut file, commands.len() as u32);
+    push_u32(&mut file, 0);
+    push_u32(&mut file, 0);
+    file.extend_from_slice(commands);
+    file
+}
+
+/// One 32-byte-header command carrying `entry_id`, laid out as
+/// `fileset_entry_command` in `<mach-o/loader.h>`.
+fn entry_command(cmd: u32, vmaddr: u64, fileoff: u64, entry_id: &str) -> Vec<u8> {
+    let cmdsize = (32 + entry_id.len() + 1).next_multiple_of(8);
+    let mut out = Vec::new();
+    push_u32(&mut out, cmd);
+    push_u32(&mut out, cmdsize as u32);
+    out.extend_from_slice(&vmaddr.to_le_bytes());
+    out.extend_from_slice(&fileoff.to_le_bytes());
+    push_u32(&mut out, 32); // entry_id: offset from the command start
+    push_u32(&mut out, 0); // reserved
+    out.extend_from_slice(entry_id.as_bytes());
+    out.resize(cmdsize, 0);
+    out
+}
+
+/// MACHO-D54: a header built with Apple's constants is a file set. The
+/// command with the next lower number (`LC_DYLD_CHAINED_FIXUPS`) is not an
+/// entry, and the file type with the next lower number (`MH_KEXT_BUNDLE`)
+/// is not a file set.
+#[test]
+fn fileset_constants_match_loader_h() {
+    let mut commands = entry_command(
+        0x35 | 0x8000_0000,
+        0xffff_fe00_0700_0000,
+        0x8000,
+        "com.apple.kernel",
+    );
+    commands.extend(entry_command(
+        0x34 | 0x8000_0000,
+        0xdead,
+        0xbeef,
+        "not.an.entry",
+    ));
+    commands.extend(entry_command(
+        0x35 | 0x8000_0000,
+        0xffff_fe00_0710_0000,
+        0x13_0000,
+        "com.apple.driver.Foo",
+    ));
+    let bytes = header_with(0xc, 3, &commands);
+    assert!(
+        is_kernelcache_bytes(&bytes),
+        "MH_FILESET (0xc) must be accepted"
+    );
+
+    let inventory =
+        inspect_kernelcache_bytes(Path::new("synthetic"), &bytes).expect("inspect file set");
+    let listed: Vec<_> = inventory
+        .entries
+        .iter()
+        .map(|entry| (entry.entry_id.as_str(), entry.vmaddr, entry.fileoff))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("com.apple.kernel", 0xffff_fe00_0700_0000, 0x8000),
+            ("com.apple.driver.Foo", 0xffff_fe00_0710_0000, 0x13_0000),
+        ]
+    );
+
+    let kext_bundle = header_with(0xb, 1, &entry_command(0x35 | 0x8000_0000, 0, 0, "x"));
+    assert!(
+        !is_kernelcache_bytes(&kext_bundle),
+        "MH_KEXT_BUNDLE (0xb) is not a file set"
+    );
 }

@@ -614,8 +614,7 @@ fn tampered_index_falls_back_to_full_parse() {
 
 /// MH_FILESET file with one entry whose `__TEXT_EXEC` segment sits at an
 /// absolute file offset past the entry's own header, as in real kernel
-/// collections. The fileset constants match what `inspect_kernelcache`
-/// accepts today.
+/// collections. The fileset constants are the `<mach-o/loader.h>` values.
 #[test]
 fn kernelcache_entry_absolute_fileoff() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -664,10 +663,10 @@ fn kernelcache_entry_absolute_fileoff() {
     let command_len = (32 + entry_id.len() + 1).next_multiple_of(8);
     put_u32(&mut fileset, 0, 0xfeed_facf);
     put_u32(&mut fileset, 4, 0x0100_000c);
-    put_u32(&mut fileset, 12, 11);
+    put_u32(&mut fileset, 12, 0xc); // MH_FILESET
     put_u32(&mut fileset, 16, 1);
     put_u32(&mut fileset, 20, command_len as u32);
-    put_u32(&mut fileset, 32, 0x8000_0034);
+    put_u32(&mut fileset, 32, 0x35 | 0x8000_0000); // LC_FILESET_ENTRY
     put_u32(&mut fileset, 36, command_len as u32);
     put_u64(&mut fileset, 40, entry_vm);
     put_u64(&mut fileset, 48, entry_off);
@@ -738,14 +737,14 @@ fn real_cache_projected_text_matches_cache_bytes() {
     let member_refs: Vec<&[u8]> = members.iter().map(Vec::as_slice).collect();
     let cache = DyldCache::<object::Endianness, &[u8]>::parse(&root_bytes, &member_refs)
         .expect("parse cache with object");
-    for install_name in [
-        "/usr/lib/system/libdispatch.dylib",
-        "/usr/lib/system/libsystem_platform.dylib",
-    ] {
-        let record = session
-            .cache()
-            .image_by_install_name(install_name)
-            .expect("image");
+    // Select by basename: the same libraries have another install-name
+    // prefix in a cache that is not the main system cache.
+    let mut compared = 0;
+    for basename in ["libdispatch.dylib", "libsystem_platform.dylib"] {
+        let Some(record) = session.cache().images_by_basename(basename).first().copied() else {
+            continue;
+        };
+        let install_name = record.install_name.as_str();
         let image = cache
             .images()
             .nth(record.image_index as usize)
@@ -761,7 +760,9 @@ fn real_cache_projected_text_matches_cache_bytes() {
             projected_text(&session, install_name) == expected,
             "{install_name}: projected __text differs from the cache"
         );
+        compared += 1;
     }
+    assert!(compared > 0, "the cache holds none of the sampled images");
 }
 
 #[test]

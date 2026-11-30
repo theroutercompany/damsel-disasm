@@ -86,9 +86,14 @@ fn limit_and_garbage_are_typed() {
     let code: Vec<u8> = vec![0x55, 0x48, 0x89, 0xE5];
     let limited = decode_x86_64(&code, 0, Some(1)).expect("decode with limit");
     assert_eq!(limited.len(), 1);
-    // Undecodable stream: capstone's disasm_all skips invalid bytes, so
-    // the contract is an empty result, not an error and not a panic.
+    // Undecodable stream (0x06 is invalid in 64-bit mode): each byte becomes
+    // a one-byte `.byte` data entry (CORE-D08), not an error and not a panic.
     let bad = vec![0x06u8; 8];
-    let empty = decode_x86_64(&bad, 0, None).expect("no panic on garbage");
-    assert!(empty.is_empty());
+    let data = decode_x86_64(&bad, 0, None).expect("no panic on garbage");
+    assert_eq!(data.len(), 8);
+    for (offset, entry) in data.iter().enumerate() {
+        assert_eq!(entry.address, offset as u64);
+        assert_eq!(entry.size, 1);
+        assert_eq!(entry.mnemonic, ".byte");
+    }
 }
