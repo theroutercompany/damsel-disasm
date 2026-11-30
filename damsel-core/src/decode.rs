@@ -661,16 +661,11 @@ pub fn decode_x86_64_with_limit(
     limit: DisassemblyLimit,
     options: DisassemblyOptions,
 ) -> Result<Vec<DecodedInstruction>, DecodeError> {
-    use capstone::arch::x86::{X86Operand, X86OperandType};
-
     let cs = Capstone::new()
         .x86()
         .mode(arch::x86::ArchMode::Mode64)
         .detail(true)
         .build()
-        .map_err(|err| DecodeError::InvalidInstruction(err.to_string()))?;
-    let insns = cs
-        .disasm_all(bytes, start_address)
         .map_err(|err| DecodeError::InvalidInstruction(err.to_string()))?;
     // A byte budget counts bytes from the start address: x86 instructions
     // are 1 to 15 bytes, so it cannot become a count of 4-byte words.
@@ -680,128 +675,202 @@ pub fn decode_x86_64_with_limit(
         DisassemblyLimit::Unlimited => (usize::MAX, u64::MAX),
     };
     let mut instructions = Vec::new();
+    let mut offset = 0usize;
 
-    for insn in insns
-        .iter()
-        .take(instruction_cap)
-        .take_while(|insn| insn.address().wrapping_sub(start_address) < byte_budget)
-    {
-        let mnemonic = insn.mnemonic().unwrap_or("unknown").to_string();
-        let lower = mnemonic.to_ascii_lowercase();
-        let transfer = crate::semantics_x86_64::strip_prefixes(&lower);
-        let detail = cs
-            .insn_detail(insn)
+    // Capstone's `disasm_all` stops at the first byte it cannot decode.
+    // Record that byte as a one-byte `.byte` entry and resume at the next
+    // byte, so data inside code does not hide the instructions behind it.
+    // Data entries count against the instruction cap and the byte budget.
+    loop {
+        let insns = cs
+            .disasm_all(&bytes[offset..], start_address.wrapping_add(offset as u64))
             .map_err(|err| DecodeError::InvalidInstruction(err.to_string()))?;
-        let ArchDetail::X86Detail(x86_detail) = detail.arch_detail() else {
-            return Err(DecodeError::InvalidInstruction(
-                "non-x86 architecture detail in x86_64 decoder".to_string(),
-            ));
-        };
-        let x86_operands: Vec<X86Operand> = x86_detail.operands().collect();
-
-        let reg_name =
-            |register: capstone::RegId| -> String { cs.reg_name(register).unwrap_or_default() };
-
-        // Control-flow classification with operand-derived directness.
-        let is_call = matches!(transfer, "call" | "lcall");
-        let is_jump = matches!(transfer, "jmp" | "ljmp");
-        let is_conditional = crate::semantics_x86_64::is_conditional_branch(&lower);
-        let mut direct_target: Option<u64> = None;
-        let mut indirect_via: Option<String> = None;
-        for operand in &x86_operands {
-            match operand.op_type {
-                X86OperandType::Imm(value) if is_call || is_jump || is_conditional => {
-                    if value >= 0 {
-                        direct_target = Some(value as u64);
-                    }
-                }
-                X86OperandType::Reg(register)
-                    if (is_call || is_jump) && direct_target.is_none() =>
-                {
-                    indirect_via = Some(reg_name(register));
-                }
-                X86OperandType::Mem(ref mem)
-                    if (is_call || is_jump) && direct_target.is_none() =>
-                {
-                    indirect_via = Some(format_memory_operand(&reg_name, mem));
-                }
-                _ => {}
+        for insn in insns.iter() {
+            if instructions.len() >= instruction_cap || offset as u64 >= byte_budget {
+                return Ok(instructions);
             }
+            instructions.push(decode_x86_instruction(&cs, insn, start_address, options)?);
+            offset += insn.bytes().len();
         }
-
-        let mut references = Vec::new();
-        if is_call {
-            match (direct_target, &indirect_via) {
-                (Some(target), _) => references.push(Reference::Call { target }),
-                (None, Some(via)) => references.push(Reference::IndirectCall { via: via.clone() }),
-                _ => {}
-            }
-        } else if is_jump || is_conditional {
-            match (direct_target, &indirect_via) {
-                (Some(target), _) => references.push(Reference::Branch { target }),
-                (None, Some(via)) => references.push(Reference::IndirectBranch { via: via.clone() }),
-                _ => {}
-            }
+        if offset >= bytes.len()
+            || instructions.len() >= instruction_cap
+            || offset as u64 >= byte_budget
+        {
+            return Ok(instructions);
         }
+        instructions.push(undecodable_byte(
+            start_address.wrapping_add(offset as u64),
+            bytes[offset],
+            start_address,
+            options,
+        ));
+        offset += 1;
+    }
+}
 
-        // RIP-relative memory references resolve to absolute data targets.
-        for operand in &x86_operands {
-            if let X86OperandType::Mem(ref mem) = operand.op_type {
-                let base = reg_name(mem.base());
-                if base == "rip" {
-                    let next_ip = insn.address() + insn.bytes().len() as u64;
-                    let target = next_ip.wrapping_add_signed(i64::from(mem.disp()));
-                    references.push(Reference::Data { target });
+fn decode_x86_instruction(
+    cs: &Capstone,
+    insn: &capstone::Insn<'_>,
+    start_address: u64,
+    options: DisassemblyOptions,
+) -> Result<DecodedInstruction, DecodeError> {
+    use capstone::arch::x86::{X86Operand, X86OperandType};
+
+    let mnemonic = insn.mnemonic().unwrap_or("unknown").to_string();
+    let lower = mnemonic.to_ascii_lowercase();
+    let transfer = crate::semantics_x86_64::strip_prefixes(&lower);
+    let detail = cs
+        .insn_detail(insn)
+        .map_err(|err| DecodeError::InvalidInstruction(err.to_string()))?;
+    let ArchDetail::X86Detail(x86_detail) = detail.arch_detail() else {
+        return Err(DecodeError::InvalidInstruction(
+            "non-x86 architecture detail in x86_64 decoder".to_string(),
+        ));
+    };
+    let x86_operands: Vec<X86Operand> = x86_detail.operands().collect();
+
+    let reg_name =
+        |register: capstone::RegId| -> String { cs.reg_name(register).unwrap_or_default() };
+
+    // Control-flow classification with operand-derived directness.
+    let is_call = matches!(transfer, "call" | "lcall");
+    let is_jump = matches!(transfer, "jmp" | "ljmp");
+    let is_conditional = crate::semantics_x86_64::is_conditional_branch(&lower);
+    let mut direct_target: Option<u64> = None;
+    let mut indirect_via: Option<String> = None;
+    for operand in &x86_operands {
+        match operand.op_type {
+            X86OperandType::Imm(value) if is_call || is_jump || is_conditional => {
+                if value >= 0 {
+                    direct_target = Some(value as u64);
                 }
             }
+            X86OperandType::Reg(register)
+                if (is_call || is_jump) && direct_target.is_none() =>
+            {
+                indirect_via = Some(reg_name(register));
+            }
+            X86OperandType::Mem(ref mem)
+                if (is_call || is_jump) && direct_target.is_none() =>
+            {
+                indirect_via = Some(format_memory_operand(&reg_name, mem));
+            }
+            _ => {}
         }
+    }
 
-        let mut operands = Vec::with_capacity(x86_operands.len());
-        for operand in &x86_operands {
-            operands.push(match operand.op_type {
-                X86OperandType::Reg(register) => Operand::Register(reg_name(register)),
-                X86OperandType::Imm(value) => {
-                    let is_control_target = (is_call || is_jump || is_conditional)
-                        && direct_target == Some(value.max(0) as u64);
-                    if is_control_target && value >= 0 {
-                        Operand::Label(value as u64)
-                    } else if value < 0 {
-                        Operand::ImmediateSigned(value)
-                    } else {
-                        Operand::ImmediateUnsigned(value as u64)
-                    }
+    let mut references = Vec::new();
+    if is_call {
+        match (direct_target, &indirect_via) {
+            (Some(target), _) => references.push(Reference::Call { target }),
+            (None, Some(via)) => references.push(Reference::IndirectCall { via: via.clone() }),
+            _ => {}
+        }
+    } else if is_jump || is_conditional {
+        match (direct_target, &indirect_via) {
+            (Some(target), _) => references.push(Reference::Branch { target }),
+            (None, Some(via)) => references.push(Reference::IndirectBranch { via: via.clone() }),
+            _ => {}
+        }
+    }
+
+    // RIP-relative memory references resolve to absolute data targets.
+    for operand in &x86_operands {
+        if let X86OperandType::Mem(ref mem) = operand.op_type {
+            let base = reg_name(mem.base());
+            if base == "rip" {
+                let next_ip = insn.address() + insn.bytes().len() as u64;
+                let target = next_ip.wrapping_add_signed(i64::from(mem.disp()));
+                references.push(Reference::Data { target });
+            }
+        }
+    }
+
+    let mut operands = Vec::with_capacity(x86_operands.len());
+    for operand in &x86_operands {
+        operands.push(match operand.op_type {
+            X86OperandType::Reg(register) => Operand::Register(reg_name(register)),
+            X86OperandType::Imm(value) => {
+                let is_control_target = (is_call || is_jump || is_conditional)
+                    && direct_target == Some(value.max(0) as u64);
+                if is_control_target && value >= 0 {
+                    Operand::Label(value as u64)
+                } else if value < 0 {
+                    Operand::ImmediateSigned(value)
+                } else {
+                    Operand::ImmediateUnsigned(value as u64)
                 }
-                X86OperandType::Mem(ref mem) => Operand::Memory {
-                    base: reg_name(mem.base()),
-                    index: cs.reg_name(mem.index()),
-                    index_modifier: (mem.scale() > 1)
-                        .then(|| format!("*{}", mem.scale()))
-                        .or_else(|| None),
-                    displacement: i64::from(mem.disp()),
-                    writeback: None,
-                },
-                _ => Operand::Other(format!("{}", operand.size)),
-            });
-        }
-
-        let mut annotations = Vec::new();
-        if options.include_annotations && insn.address() == start_address {
-            annotations.push(Annotation::Note("range start".to_string()));
-        }
-
-        instructions.push(DecodedInstruction {
-            address: insn.address(),
-            size: insn.bytes().len().try_into().unwrap_or(1),
-            opcode: 0, // x86 has no fixed 32-bit opcode word; bytes carry it
-            mnemonic,
-            operands,
-            recovered_values: Vec::new(),
-            references,
-            annotations,
+            }
+            X86OperandType::Mem(ref mem) => Operand::Memory {
+                base: segmented_base(
+                    reg_name(mem.segment()),
+                    reg_name(mem.base()),
+                    cs.reg_name(mem.index()).is_some(),
+                ),
+                index: cs.reg_name(mem.index()),
+                index_modifier: (mem.scale() > 1)
+                    .then(|| format!("*{}", mem.scale()))
+                    .or_else(|| None),
+                displacement: i64::from(mem.disp()),
+                writeback: None,
+            },
+            _ => Operand::Other(format!("{}", operand.size)),
         });
     }
 
-    Ok(instructions)
+    let mut annotations = Vec::new();
+    if options.include_annotations && insn.address() == start_address {
+        annotations.push(Annotation::Note("range start".to_string()));
+    }
+
+    Ok(DecodedInstruction {
+        address: insn.address(),
+        size: insn.bytes().len().try_into().unwrap_or(1),
+        opcode: 0, // x86 has no fixed 32-bit opcode word; bytes carry it
+        mnemonic,
+        operands,
+        recovered_values: Vec::new(),
+        references,
+        annotations,
+    })
+}
+
+/// A byte that does not decode. Decoding resumes at the next byte: x86
+/// instructions have no fixed length, so the byte is data or the start of
+/// an instruction capstone does not know.
+fn undecodable_byte(
+    address: u64,
+    byte: u8,
+    start_address: u64,
+    options: DisassemblyOptions,
+) -> DecodedInstruction {
+    let mut annotations = Vec::new();
+    if options.include_annotations && address == start_address {
+        annotations.push(Annotation::Note("range start".to_string()));
+    }
+    DecodedInstruction {
+        address,
+        size: 1,
+        opcode: 0,
+        mnemonic: ".byte".to_string(),
+        operands: vec![Operand::ImmediateUnsigned(u64::from(byte))],
+        recovered_values: Vec::new(),
+        references: Vec::new(),
+        annotations,
+    }
+}
+
+/// In 64-bit mode only an `fs` or `gs` override changes the address: it adds
+/// the thread-local segment base. `fs:[0x28]` gets base `fs`, which the IR
+/// reads as a segment-relative address. With a base or index register the
+/// base is spelled `fs:rax` (or `fs:`), which no consumer reads as a plain
+/// register.
+fn segmented_base(segment: String, base: String, has_index: bool) -> String {
+    match segment.as_str() {
+        "fs" | "gs" if base.is_empty() && !has_index => segment,
+        "fs" | "gs" => format!("{segment}:{base}"),
+        _ => base,
+    }
 }
 
 fn format_memory_operand(
