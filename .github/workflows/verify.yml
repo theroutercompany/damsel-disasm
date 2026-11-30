@@ -233,6 +233,23 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
+  # Lints every pull request without a macOS runner. The crates have no
+  # macOS-only cfg code, so this covers the same code as the macOS step.
+  # Deny-level lints fail the job. Warnings do not yet.
+  clippy:
+    name: clippy (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --locked
+
   doctor-compatibility:
     name: doctor compatibility (${{ matrix.os }})
     strategy:
