@@ -1,0 +1,552 @@
+use super::{
+    IrBinOp, IrBlock, IrCallTarget, IrCondition, IrExpr, IrFunction, IrStatement, IrTerminator,
+    IrValue, memory_expr_from, operand_expr, register_of,
+};
+use damsel_core::{DecodedInstruction, Operand};
+
+/// Lift decoded arm64 instructions into D1 IR. Pure function of the
+/// instruction stream (no image context): address resolution beyond
+/// direct targets is deliberately out of scope for v1.
+pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
+    let mut blocks: Vec<IrBlock> = Vec::new();
+    let mut current = IrBlock {
+        id: 0,
+        start_address: instructions.first().map(|i| i.address).unwrap_or(0),
+        statements: Vec::new(),
+        terminator: IrTerminator::WindowEnd,
+    };
+    let mut unknown_count = 0usize;
+
+    let statement_for = |instruction: &DecodedInstruction,
+                         statements: &mut Vec<IrStatement>,
+                         unknowns: &mut usize| {
+        let lower = instruction.mnemonic.to_ascii_lowercase();
+        let site = instruction.address;
+        // Data movement / arithmetic floor set.
+        let binary_op = match lower.as_str() {
+            "add" | "adds" => Some(IrBinOp::Add),
+            "sub" | "subs" => Some(IrBinOp::Sub),
+            "and" | "ands" => Some(IrBinOp::And),
+            "orr" => Some(IrBinOp::Or),
+            "eor" => Some(IrBinOp::Xor),
+            "lsl" => Some(IrBinOp::Shl),
+            "lsr" => Some(IrBinOp::Shr),
+            "asr" => Some(IrBinOp::Asr),
+            "sdiv" | "udiv" | "fdiv" => Some(IrBinOp::Div),
+            "fmul" | "fnmul" | "mul" => Some(IrBinOp::Mul),
+            "fadd" | "fadds" => Some(IrBinOp::Add),
+            "fsub" | "fsubs" => Some(IrBinOp::Sub),
+            _ => None,
+        };
+        // Flag-setting compares (arm64: cmp/cmn/tst) mirror the x86
+        // cmp/test model — the shared substrate for condition resolution.
+        let flag_op = match lower.as_str() {
+            "cmp" | "subs" => Some(IrBinOp::Sub),
+            "cmn" | "adds" => Some(IrBinOp::Add),
+            "tst" | "ands" => Some(IrBinOp::And),
+            _ => None,
+        };
+        let destination = instruction
+            .operands
+            .first()
+            .and_then(register_of)
+            .map(|d| d.clone());
+        // Memory-destination arithmetic: add [rax], 5 → Load temp;
+        // Store temp + 5 back. v1: load to a synthetic temp, apply op,
+        // store back — the D2 renaming gives it a proper name.
+        if let Some(op) = binary_op {
+            let first_is_mem = matches!(instruction.operands.first(), Some(Operand::Memory { .. }));
+            if first_is_mem {
+                if let Some(address) = instruction.operands.first().and_then(memory_expr_from) {
+                    let temp = "_mem";
+                    let value = operand_expr(instruction.operands.get(1));
+                    statements.push(IrStatement::Load {
+                        destination: temp.to_string(),
+                        address: address.clone(),
+                    });
+                    statements.push(IrStatement::Store {
+                        address,
+                        value: IrExpr::BinOp {
+                            op,
+                            lhs: Box::new(IrExpr::Value(IrValue::Register(temp.to_string()))),
+                            rhs: Box::new(value),
+                        },
+                    });
+                    return;
+                }
+            }
+        }
+        if let Some(op) = flag_op {
+            // Register-destination variants (subs/adds/ands) compare
+            // operands [1],[2]; compare-only forms (cmp/cmn/tst) use
+            // [0],[1].
+            let has_destination = destination.is_some() && binary_op.is_some();
+            let (flag_lhs, flag_rhs) = if has_destination { (1, 2) } else { (0, 1) };
+            statements.push(IrStatement::Assign {
+                destination: "flags".to_string(),
+                expression: IrExpr::BinOp {
+                    op,
+                    lhs: Box::new(operand_expr(instruction.operands.get(flag_lhs))),
+                    rhs: Box::new(operand_expr(instruction.operands.get(flag_rhs))),
+                },
+            });
+            if has_destination {
+                let dst = destination.clone().unwrap();
+                statements.push(IrStatement::Assign {
+                    destination: dst,
+                    expression: IrExpr::BinOp {
+                        op,
+                        lhs: Box::new(operand_expr(instruction.operands.get(1))),
+                        rhs: Box::new(operand_expr(instruction.operands.get(2))),
+                    },
+                });
+            }
+            return;
+        }
+        if let (Some(op), Some(dst)) = (binary_op, destination.clone()) {
+            statements.push(IrStatement::Assign {
+                destination: dst,
+                expression: IrExpr::BinOp {
+                    op,
+                    lhs: Box::new(operand_expr(instruction.operands.get(1))),
+                    rhs: Box::new(operand_expr(instruction.operands.get(2))),
+                },
+            });
+            return;
+        }
+        match lower.as_str() {
+            "mov" | "movz" | "movk" => {
+                if let Some(dst) = destination.clone() {
+                    statements.push(IrStatement::Assign {
+                        destination: dst,
+                        expression: operand_expr(instruction.operands.get(1)),
+                    });
+                }
+            }
+            "stp" | "stp.nu" => {
+                // Pair store: reg1 at [base+d], reg2 at [base+d+8].
+                // The pre-index writeback's sp adjustment is tracked by
+                // the stack-frame analyzer via the explicit sub/add sp.
+                if let Some(IrExpr::AddrOf { base, displacement }) = memory_expr(instruction) {
+                    for (index, operand) in instruction.operands.iter().take(2).enumerate() {
+                        if let Some(register) = register_of(operand) {
+                            statements.push(IrStatement::Store {
+                                address: IrExpr::AddrOf {
+                                    base: base.clone(),
+                                    displacement: displacement + 8 * index as i64,
+                                },
+                                value: IrExpr::Value(IrValue::Register(register)),
+                            });
+                        }
+                    }
+                } else {
+                    *unknowns += 1;
+                    statements.push(IrStatement::Unknown {
+                        mnemonic: lower,
+                        site,
+                    });
+                }
+            }
+            "ldp" | "ldp.nu" => {
+                // Pair load: mirrors stp.
+                if let Some(IrExpr::AddrOf { base, displacement }) = memory_expr(instruction) {
+                    for (index, operand) in instruction.operands.iter().take(2).enumerate() {
+                        if let Some(register) = register_of(operand) {
+                            statements.push(IrStatement::Load {
+                                destination: register,
+                                address: IrExpr::AddrOf {
+                                    base: base.clone(),
+                                    displacement: displacement + 8 * index as i64,
+                                },
+                            });
+                        }
+                    }
+                } else {
+                    *unknowns += 1;
+                    statements.push(IrStatement::Unknown {
+                        mnemonic: lower,
+                        site,
+                    });
+                }
+            }
+            "cset" | "cinc" => {
+                // Conditional set: dest = (flags condition) ? 1 : 0.
+                // v1 renders the condition from the mnemonic suffix —
+                // resolved precisely in the D4 pass.
+                if let Some(dst) = destination.clone() {
+                    statements.push(IrStatement::Assign {
+                        destination: dst,
+                        expression: IrExpr::Value(IrValue::Unknown(format!(
+                            "cond:{}",
+                            lower.trim_start_matches("cset").trim_start_matches("cinc")
+                        ))),
+                    });
+                } else {
+                    *unknowns += 1;
+                    statements.push(IrStatement::Unknown {
+                        mnemonic: lower,
+                        site,
+                    });
+                }
+            }
+            "adrp" | "adr" => {
+                // Page/label materialization: the decoder already
+                // resolved the absolute target into a Page/Data
+                // reference — lift as a constant assignment.
+                let target = instruction.references.iter().find_map(|r| match r {
+                    damsel_core::Reference::Page { target }
+                    | damsel_core::Reference::Data { target } => Some(*target),
+                    _ => None,
+                });
+                if let (Some(dst), Some(target)) = (destination.clone(), target) {
+                    statements.push(IrStatement::Assign {
+                        destination: dst,
+                        expression: IrExpr::Value(IrValue::Const(target)),
+                    });
+                } else {
+                    *unknowns += 1;
+                    statements.push(IrStatement::Unknown {
+                        mnemonic: lower,
+                        site,
+                    });
+                }
+            }
+            "ldr" | "ldur" | "ldrb" | "ldurb" | "ldrsb" | "ldursb" | "ldrh" | "ldurh" | "ldrsh"
+            | "ldursh" | "ldrsw" | "ldurw" | "ldar" | "ldarb" | "ldarh" | "ldxr" | "ldxrb"
+            | "ldxrh" => {
+                // Byte/half/word loads share the Load model; the width is
+                // type information (feature 7), not control flow. The
+                // acquire/exclusive flavors differ in ordering only.
+                if let Some(dst) = destination.clone() {
+                    if let Some(address) = memory_expr(instruction) {
+                        statements.push(IrStatement::Load {
+                            destination: dst,
+                            address,
+                        });
+                    } else {
+                        *unknowns += 1;
+                        statements.push(IrStatement::Unknown {
+                            mnemonic: lower,
+                            site,
+                        });
+                    }
+                }
+            }
+            "str" | "stur" | "strb" | "sturb" | "strh" | "sturh" | "stlr" | "stlrb" | "stlrh"
+            | "stxr" | "stxrb" | "stxrh" => {
+                if let Some(address) = memory_expr(instruction) {
+                    let value = operand_expr(instruction.operands.first());
+                    statements.push(IrStatement::Store { address, value });
+                } else {
+                    *unknowns += 1;
+                    statements.push(IrStatement::Unknown {
+                        mnemonic: lower,
+                        site,
+                    });
+                }
+            }
+            "csel" | "csinc" | "csinv" | "csneg" => {
+                // Conditional select: dst = cond ? a : b. The condition
+                // code is not decoded v1 — rendered as `cond` with the
+                // line's provenance pointing at the instruction; D4 flag
+                // resolution replaces it with the real expression.
+                if let Some(dst) = destination.clone() {
+                    statements.push(IrStatement::Assign {
+                        destination: dst,
+                        expression: IrExpr::Select {
+                            condition: "cond".to_string(),
+                            taken: Box::new(operand_expr(instruction.operands.get(1))),
+                            not_taken: Box::new(operand_expr(instruction.operands.get(2))),
+                        },
+                    });
+                } else {
+                    *unknowns += 1;
+                    statements.push(IrStatement::Unknown {
+                        mnemonic: lower,
+                        site,
+                    });
+                }
+            }
+            "fmov" => {
+                // FP register move: dst = src (immediates surface as
+                // constants; the FP-vs-integer distinction is type work).
+                if let Some(dst) = destination.clone() {
+                    statements.push(IrStatement::Assign {
+                        destination: dst,
+                        expression: operand_expr(instruction.operands.get(1)),
+                    });
+                }
+            }
+            "madd" | "msub" => {
+                // Multiply-accumulate: dst = a ± b*c (operands 3..5 for
+                // the 4-register forms: madd Xd, Xn, Xm, Xa).
+                if let Some(dst) = destination.clone() {
+                    let (op, accumul) = if lower == "madd" {
+                        (IrBinOp::Add, 3)
+                    } else {
+                        (IrBinOp::Sub, 3)
+                    };
+                    statements.push(IrStatement::Assign {
+                        destination: dst,
+                        expression: IrExpr::BinOp {
+                            op,
+                            lhs: Box::new(operand_expr(instruction.operands.get(accumul))),
+                            rhs: Box::new(IrExpr::BinOp {
+                                op: IrBinOp::Mul,
+                                lhs: Box::new(operand_expr(instruction.operands.get(1))),
+                                rhs: Box::new(operand_expr(instruction.operands.get(2))),
+                            }),
+                        },
+                    });
+                }
+            }
+            "movi" => {
+                // Vector move-immediate: constant when the decoder gave us
+                // one; vector lane specs stay unknown rather than fake.
+                let immediate = instruction
+                    .operands
+                    .get(1)
+                    .and_then(|operand| match operand {
+                        damsel_core::Operand::ImmediateSigned(value) => {
+                            Some(IrExpr::Value(IrValue::Const(*value as u64)))
+                        }
+                        damsel_core::Operand::ImmediateUnsigned(value) => {
+                            Some(IrExpr::Value(IrValue::Const(*value)))
+                        }
+                        damsel_core::Operand::FloatingImmediate(value) => {
+                            Some(IrExpr::Value(IrValue::Const(u64::from(*value))))
+                        }
+                        _ => None,
+                    });
+                if let (Some(dst), Some(value)) = (destination.clone(), immediate) {
+                    statements.push(IrStatement::Assign {
+                        destination: dst,
+                        expression: value,
+                    });
+                } else {
+                    *unknowns += 1;
+                    statements.push(IrStatement::Unknown {
+                        mnemonic: lower,
+                        site,
+                    });
+                }
+            }
+            "pacibsp" | "paciasp" | "autibsp" | "autiasp" | "bti" | "nop" => {
+                // Pointer-authentication sign/verify and branch targets:
+                // LR transform only, no dataflow effect on the modeled
+                // function body — the standard decompiler treatment (and
+                // the arm64e entry marker). Provenance keeps the site.
+                statements.push(IrStatement::Assign {
+                    destination: "_nop".to_string(),
+                    expression: IrExpr::Value(IrValue::Const(0)),
+                });
+            }
+            "blr" | "blraa" | "blraaz" | "blrab" | "blrabz" => {
+                // Indirect call through a register (arm64e-authenticated
+                // included): modeled as an inline call like `bl`, with the
+                // target register named — PAC signatures surface through
+                // the engine's reference annotations (feature 5).
+                if let Some(via) = instruction.operands.first().and_then(register_of) {
+                    statements.push(IrStatement::Call {
+                        target: IrCallTarget::Register(via),
+                        site,
+                    });
+                } else {
+                    *unknowns += 1;
+                    statements.push(IrStatement::Unknown {
+                        mnemonic: lower,
+                        site,
+                    });
+                }
+            }
+            "bl" => {
+                let call_target = instruction.references.iter().find_map(|r| match r {
+                    damsel_core::Reference::Call { target } => Some(*target),
+                    _ => None,
+                });
+                // ObjC stub calls: the engine resolves stub targets to
+                // names like _objc_msgSend$SELECTOR in TargetSymbol
+                // annotations on the calling instruction. Also check the
+                // Stub/Import references for the same.
+                let objc_name = instruction.annotations.iter().find_map(|a| match a {
+                    damsel_core::Annotation::TargetSymbol { address, name }
+                        if name.contains("objc_msgSend")
+                            && call_target.is_some_and(|t| t == *address) =>
+                    {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                });
+                let import_name = objc_name.or_else(|| {
+                    instruction.references.iter().find_map(|r| match r {
+                        damsel_core::Reference::Stub {
+                            name: Some(name), ..
+                        } if name.contains("objc_msgSend") => Some(name.clone()),
+                        damsel_core::Reference::Import { name, .. }
+                            if name.contains("objc_msgSend") =>
+                        {
+                            Some(name.clone())
+                        }
+                        _ => None,
+                    })
+                });
+                if let Some(name) = import_name {
+                    statements.push(IrStatement::Call {
+                        target: IrCallTarget::Unknown(format!("objc:{name}")),
+                        site,
+                    });
+                } else if let Some(target) = call_target {
+                    statements.push(IrStatement::Call {
+                        target: IrCallTarget::Function(target),
+                        site,
+                    });
+                } else {
+                    *unknowns += 1;
+                    statements.push(IrStatement::Unknown {
+                        mnemonic: lower,
+                        site,
+                    });
+                }
+            }
+            _ if damsel_core::semantics_arm64::is_cfg_boundary(&lower) => {
+                // Handled as terminators below; no statement.
+            }
+            _ => {
+                *unknowns += 1;
+                statements.push(IrStatement::Unknown {
+                    mnemonic: lower,
+                    site,
+                });
+            }
+        }
+    };
+
+    for instruction in instructions {
+        let lower = instruction.mnemonic.to_ascii_lowercase();
+        // Indirect calls (blr family) flow like direct calls: a Call
+        // statement in the block, not a terminator — the callee returns.
+        let is_boundary = damsel_core::semantics_arm64::is_cfg_boundary(&lower)
+            && !matches!(
+                lower.as_str(),
+                "blr" | "blraa" | "blraaz" | "blrab" | "blrabz"
+            );
+        if !is_boundary {
+            statement_for(instruction, &mut current.statements, &mut unknown_count);
+            continue;
+        }
+        // Boundary instruction: close the block with a terminator.
+        let next = instruction.address + instruction.size as u64;
+        let terminator =
+            if damsel_core::semantics_arm64::is_return(&lower) {
+                IrTerminator::Return
+            } else if damsel_core::semantics_arm64::is_trap(&lower) {
+                IrTerminator::Trap
+            } else if let Some(target) = branch_target(instruction) {
+                let target = *target;
+                if damsel_core::semantics_arm64::is_conditional_branch(&lower) {
+                    let condition =
+                        match lower.as_str() {
+                            "cbz" | "cbnz" => instruction.operands.first().map(|operand| {
+                                IrCondition::CompareBranch {
+                                    register: register_name_of(operand),
+                                    nonzero: lower == "cbnz",
+                                    bit: None,
+                                }
+                            }),
+                            "tbz" | "tbnz" => {
+                                let bit =
+                                    instruction
+                                        .operands
+                                        .get(1)
+                                        .and_then(|operand| match operand {
+                                            damsel_core::Operand::ImmediateSigned(value) => {
+                                                u32::try_from(*value).ok()
+                                            }
+                                            damsel_core::Operand::ImmediateUnsigned(value) => {
+                                                u32::try_from(*value).ok()
+                                            }
+                                            _ => None,
+                                        });
+                                instruction.operands.first().map(|operand| {
+                                    IrCondition::CompareBranch {
+                                        register: register_name_of(operand),
+                                        nonzero: lower == "tbnz",
+                                        bit,
+                                    }
+                                })
+                            }
+                            _ => None,
+                        }
+                        .unwrap_or(IrCondition::Raw(lower));
+                    IrTerminator::CondBranch {
+                        condition,
+                        taken: target,
+                        fallthrough: next,
+                    }
+                } else {
+                    IrTerminator::Branch(target)
+                }
+            } else {
+                IrTerminator::Unknown {
+                    mnemonic: lower.clone(),
+                }
+            };
+        current.terminator = terminator;
+        blocks.push(std::mem::replace(
+            &mut current,
+            IrBlock {
+                id: blocks.len() + 1,
+                start_address: next,
+                statements: Vec::new(),
+                terminator: IrTerminator::WindowEnd,
+            },
+        ));
+        unknown_count += usize::from(matches!(
+            blocks.last().unwrap().terminator,
+            IrTerminator::Unknown { .. }
+        ));
+    }
+    // Final open block (e.g. window ended after a return's fallthrough
+    // padding or the last instruction was not a boundary).
+    if !current.statements.is_empty() || (blocks.is_empty() && !instructions.is_empty()) {
+        blocks.push(current);
+    }
+
+    IrFunction {
+        entry_address: instructions.first().map(|i| i.address).unwrap_or(0),
+        blocks,
+        instruction_count: instructions.len(),
+        unknown_count,
+    }
+}
+
+/// Register name of an operand (registers and qualified registers).
+fn register_name_of(operand: &Operand) -> String {
+    match operand {
+        Operand::Register(register) => register.clone(),
+        Operand::QualifiedRegister { register, .. } => register.clone(),
+        _ => "?".to_string(),
+    }
+}
+
+fn memory_expr(instruction: &DecodedInstruction) -> Option<IrExpr> {
+    instruction
+        .operands
+        .iter()
+        .find_map(|operand| match operand {
+            Operand::Memory {
+                base, displacement, ..
+            } => Some(IrExpr::AddrOf {
+                base: base.clone(),
+                displacement: *displacement,
+            }),
+            _ => None,
+        })
+}
+
+fn branch_target(instruction: &DecodedInstruction) -> Option<&u64> {
+    instruction.references.iter().find_map(|r| match r {
+        damsel_core::Reference::Branch { target } => Some(target),
+        _ => None,
+    })
+}
