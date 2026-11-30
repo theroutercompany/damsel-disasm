@@ -421,3 +421,19 @@ fn x86_sub_then_je_renders_relation() {
             .starts_with("if (flags:je) ")
     );
 }
+
+#[test]
+fn undecodable_byte_ends_the_block() {
+    // nop; (0x06, invalid in 64-bit mode); nop: the data byte ends the block
+    // with an unknown terminator; nothing after it falls through silently.
+    let instructions = decode_x86_64(&[0x90, 0x06, 0x90], BASE, None).expect("x86_64 decode");
+    let function = lift_x86_64(&instructions);
+    assert_eq!(function.blocks.len(), 2, "{:?}", function.blocks);
+    assert_eq!(
+        function.blocks[0].terminator,
+        IrTerminator::Unknown {
+            mnemonic: ".byte".to_string()
+        }
+    );
+    assert_eq!(function.blocks[1].start_address, BASE + 2);
+}
