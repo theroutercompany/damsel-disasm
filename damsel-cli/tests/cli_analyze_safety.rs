@@ -6,6 +6,7 @@ use assert_cmd::Command;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 const SYMBOLIZED: &str = "fixtures/bin/arm64-symbolized";
 const AMBIGUOUS_CACHE: &str = "fixtures/shared-cache-corpus/ambiguous-basename.cache";
@@ -43,9 +44,12 @@ fn make_decoy(dir: &Path) -> PathBuf {
 
 fn assert_refused(output: &std::process::Output, sentinel: &Path) {
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
-    assert!(stderr.contains("error [not_a_project]"), "stderr: {stderr}");
-    assert!(sentinel.is_file(), "refresh deleted {}", sentinel.display());
+    let (path, status) = (sentinel.display(), output.status);
+    let context = format!("{path}: {status}, stderr: {stderr}");
+    assert_eq!(output.status.code(), Some(1), "{context}");
+    assert!(stderr.contains("error [not_a_project]"), "{context}");
+    let kept = std::fs::symlink_metadata(sentinel).is_ok();
+    assert!(kept, "refresh deleted {}", sentinel.display());
 }
 
 fn fact_count(project: &Path) -> u64 {
@@ -99,6 +103,24 @@ fn refresh_refuses_non_project_dir() {
         .output()
         .unwrap();
     assert_refused(&output, &sentinel);
+
+    // No `project.db` at all: an empty directory, or Finder's file alone.
+    for (name, file) in [("empty", None), ("finder-only", Some(".DS_Store"))] {
+        let target = dir.join(name);
+        copy_fixture(SYMBOLIZED, &target);
+        let project = dir.join(format!("{name}.damsel"));
+        std::fs::create_dir(&project).unwrap();
+        if let Some(file) = file {
+            std::fs::write(project.join(file), b"Bud1").unwrap();
+        }
+        let output = damsel()
+            .arg("analyze")
+            .arg(&target)
+            .arg("--refresh")
+            .output()
+            .unwrap();
+        assert_refused(&output, &project);
+    }
 }
 
 #[test]
@@ -225,6 +247,219 @@ fn refresh_refuses_symlinked_project_dir() {
     assert_refused(&output, &real.join("project.db"));
 }
 
+/// A `project.db` that is a symlink to a damsel store is accepted: the
+/// refresh removes the link, and the store it points to survives.
+#[cfg(unix)]
+#[test]
+fn refresh_unlinks_symlinked_project_db() {
+    let dir = scratch("refresh-symlink-db");
+    let target = dir.join("tool");
+    copy_fixture(SYMBOLIZED, &target);
+    damsel().arg("analyze").arg(&target).assert().success();
+    let project = dir.join("tool.damsel");
+    let kept = dir.join("kept.db");
+    std::fs::rename(project.join("project.db"), &kept).unwrap();
+    std::os::unix::fs::symlink(&kept, project.join("project.db")).unwrap();
+    let before = std::fs::read(&kept).unwrap();
+
+    damsel()
+        .arg("analyze")
+        .arg(&target)
+        .arg("--refresh")
+        .assert()
+        .success();
+    assert!(fact_count(&project) > 0);
+    assert_eq!(std::fs::read(&kept).unwrap(), before);
+}
+
+fn make_fifo(path: &Path) {
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo {}", path.display());
+}
+
+fn make_dir(path: &Path) {
+    std::fs::create_dir(path).unwrap();
+}
+
+#[cfg(unix)]
+fn link_to_dir(path: &Path) {
+    std::os::unix::fs::symlink(".", path).unwrap();
+}
+
+#[cfg(unix)]
+fn link_to_device(path: &Path) {
+    std::os::unix::fs::symlink("/dev/null", path).unwrap();
+}
+
+/// Each name the guard reads, or SQLite opens beside `project.db`, must be a
+/// regular file or a symlink to one. Anything else is refused before it is
+/// opened: a FIFO would block the guard.
+#[cfg(unix)]
+#[test]
+fn refresh_refuses_special_entries() {
+    let dir = scratch("refresh-special");
+    let template = dir.join("template");
+    copy_fixture(SYMBOLIZED, &template);
+    damsel().arg("analyze").arg(&template).assert().success();
+    let real_db = dir.join("template.damsel/project.db");
+
+    let cases: [(&str, fn(&Path)); 9] = [
+        ("project.db", make_fifo),
+        ("project.db-wal", make_fifo),
+        ("project.db-shm", make_fifo),
+        ("project.db-journal", make_fifo),
+        ("target.json", make_fifo),
+        (".DS_Store", make_fifo),
+        ("project.db", make_dir),
+        ("project.db", link_to_dir),
+        ("project.db-shm", link_to_device),
+    ];
+    for (index, (name, make)) in cases.into_iter().enumerate() {
+        let target = dir.join(format!("tool{index}"));
+        copy_fixture(SYMBOLIZED, &target);
+        let project = dir.join(format!("tool{index}.damsel"));
+        std::fs::create_dir(&project).unwrap();
+        if name != "project.db" {
+            std::fs::copy(&real_db, project.join("project.db")).unwrap();
+        }
+        let entry = project.join(name);
+        make(&entry);
+
+        let output = damsel()
+            .arg("analyze")
+            .arg(&target)
+            .arg("--refresh")
+            .timeout(Duration::from_secs(10))
+            .output()
+            .unwrap();
+        assert_refused(&output, &entry);
+    }
+}
+
+/// Another process holds the project open, so a `-wal` with frames and a
+/// `-shm` sit beside `project.db`. A refresh still rebuilds it.
+#[cfg(unix)]
+#[test]
+fn refresh_rebuilds_project_open_elsewhere() {
+    let dir = scratch("refresh-open");
+    let target = dir.join("tool");
+    copy_fixture(SYMBOLIZED, &target);
+    damsel().arg("analyze").arg(&target).assert().success();
+    let project = dir.join("tool.damsel");
+    // A different analyzer version makes the open write one row.
+    let store = damsel_project::open_store(
+        &project.join("project.db"),
+        damsel_project::Create::Existing,
+        &store_meta(),
+    )
+    .unwrap();
+    let wal = std::fs::metadata(project.join("project.db-wal")).unwrap();
+    assert!(wal.len() > 0);
+    assert!(project.join("project.db-shm").is_file());
+
+    damsel()
+        .arg("analyze")
+        .arg(&target)
+        .arg("--refresh")
+        .assert()
+        .success();
+    drop(store);
+    assert!(fact_count(&project) > 0);
+}
+
+const INTERRUPT_DB: &str = "DAMSEL_TEST_INTERRUPT_DB";
+
+fn store_meta() -> damsel_project::AnalysisProjectMeta {
+    damsel_project::AnalysisProjectMeta {
+        project_id: damsel_project::ProjectId::new("p"),
+        name: "tool".to_string(),
+        analyzer_version: "test".to_string(),
+    }
+}
+
+/// Child of `refresh_rebuilds_interrupted_analyze`; does nothing on its own.
+/// Creates the store at `$DAMSEL_TEST_INTERRUPT_DB`, writes facts in a batch
+/// and exits with neither commit nor close, as an `analyze` that is killed
+/// does.
+#[test]
+fn child_interrupts_analyze() {
+    use damsel_project::{
+        AddressSpaceId, AnalysisFact, AnalysisSourceKind, Confidence, FactKind, FactProvenance,
+        ObjectId, SourceRecord, TypedStore,
+    };
+
+    let Some(path) = std::env::var_os(INTERRUPT_DB) else {
+        return;
+    };
+    let mut store =
+        damsel_project::open_store(Path::new(&path), damsel_project::Create::New, &store_meta())
+            .unwrap();
+    let source_id = store
+        .add_source(SourceRecord {
+            source_id: 0,
+            kind: AnalysisSourceKind::MachOImage,
+            label: Some("tool".to_string()),
+            content_hash: None,
+            parent_source_id: None,
+            address_spaces: vec![AddressSpaceId::new(damsel_project::names::IMAGE_VMADDR)],
+        })
+        .unwrap();
+    store.begin_batch().unwrap();
+    for address in 0..20_000u64 {
+        let fact = AnalysisFact {
+            source_id,
+            object_id: Some(ObjectId::new("function", format!("{address:#x}"))),
+            kind: FactKind::new("seed"),
+            payload: "symbol_table".to_string(),
+            confidence: Confidence::Exact,
+            provenance: FactProvenance::analyzer("test", "0"),
+        };
+        store.put_fact(fact).unwrap();
+    }
+    std::process::exit(0);
+}
+
+/// `analyze` commits the schema to the WAL, then writes every fact in one
+/// transaction, so a killed `analyze` leaves the schema in `project.db-wal`
+/// only. A refresh rebuilds it. So it does a copy of that `project.db`
+/// alone, which holds a header and no tables.
+#[test]
+fn refresh_rebuilds_interrupted_analyze() {
+    let dir = scratch("refresh-interrupted");
+    let target = dir.join("tool");
+    copy_fixture(SYMBOLIZED, &target);
+    let project = dir.join("tool.damsel");
+    std::fs::create_dir(&project).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_interrupts_analyze", "--test-threads=1"])
+        .env(INTERRUPT_DB, project.join("project.db"))
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let wal = std::fs::metadata(project.join("project.db-wal")).unwrap();
+    assert!(wal.len() > 0);
+
+    let header_only_target = dir.join("header-only");
+    copy_fixture(SYMBOLIZED, &header_only_target);
+    let header_only = dir.join("header-only.damsel");
+    std::fs::create_dir(&header_only).unwrap();
+    std::fs::copy(project.join("project.db"), header_only.join("project.db")).unwrap();
+
+    for (target, project) in [(&target, &project), (&header_only_target, &header_only)] {
+        damsel()
+            .arg("analyze")
+            .arg(target)
+            .arg("--refresh")
+            .assert()
+            .success();
+        assert!(fact_count(project) > 0);
+    }
+}
+
 /// A valid two-page SQLite database holding one table (`notes`) that is not
 /// damsel's, as another application would leave it. Built by hand so the
 /// test needs no SQLite library; `sqlite3 <file> .schema` prints
@@ -283,18 +518,28 @@ fn refresh_refuses_foreign_sqlite_project_db() {
     copy_fixture(SYMBOLIZED, &target);
     let project = dir.join("tool.damsel");
     let sentinel = make_foreign_sqlite_decoy(&project);
-    let before = std::fs::read_dir(&project).unwrap().count();
 
-    let output = damsel()
-        .arg("analyze")
-        .arg(&target)
-        .arg("--refresh")
-        .output()
-        .unwrap();
-    assert_refused(&output, &sentinel);
-    assert_eq!(std::fs::read(&sentinel).unwrap(), foreign_sqlite_db());
-    let after = std::fs::read_dir(&project).unwrap().count();
-    assert_eq!(after, before, "the check left SQLite side files behind");
+    // Alone, then beside a descriptor-shaped `target.json`.
+    for with_descriptor in [false, true] {
+        if with_descriptor {
+            let descriptor = damsel_project::ProjectTarget::MachOImage {
+                path: target.display().to_string(),
+            };
+            damsel_project::write_project_target(&project, &descriptor).unwrap();
+        }
+        let before = std::fs::read_dir(&project).unwrap().count();
+        let output = damsel()
+            .arg("analyze")
+            .arg(&target)
+            .arg("--refresh")
+            .output()
+            .unwrap();
+        assert_refused(&output, &sentinel);
+        assert_eq!(std::fs::read(&sentinel).unwrap(), foreign_sqlite_db());
+        let after = std::fs::read_dir(&project).unwrap().count();
+        assert_eq!(after, before, "the check left SQLite side files behind");
+    }
+    assert!(project.join(damsel_project::TARGET_FILE).is_file());
 }
 
 /// A user file named `target.json` inside a Mach-O project (which never
@@ -497,6 +742,15 @@ fn elf_failure_leaves_no_partial_facts() {
             assert_eq!(fact_count(&project), 0, "partial facts after: {stderr}");
         }
     }
+
+    // The rolled-back project is still damsel's: a refresh rebuilds it.
+    damsel()
+        .arg("analyze")
+        .arg(&target)
+        .arg("--refresh")
+        .assert()
+        .success();
+    assert!(fact_count(&project) > 0);
 }
 
 /// `serve` (MCP over stdio) is a long-running server: a client that closes
