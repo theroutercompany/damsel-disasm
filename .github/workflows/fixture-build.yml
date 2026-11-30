@@ -28,9 +28,9 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Branch, tag, or commit to build fixtures from"
+        description: "Branch, tag, or commit to build fixtures from (empty: the dispatched ref)"
         required: false
-        default: "main"
+        default: ""
       emit:
         description: "Fixture names to print base64-encoded in the log, space-separated"
         required: false
@@ -111,6 +111,7 @@ jobs:
           EMIT: ${{ inputs.emit || '' }}
         run: |
           set -euo pipefail
+          set -f
           names="$(git ls-files --others --exclude-standard -- fixtures/bin \
             | awk -F/ 'NF == 3 && $3 != "BUILD-REPORT.txt" { print $3 }')"
           names="${names} ${EMIT}"
@@ -131,6 +132,7 @@ jobs:
             echo "END-FIXTURE ${name}"
           done
       - name: Upload rebuilt fixtures
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: fixtures-macos-15-${{ github.run_id }}
