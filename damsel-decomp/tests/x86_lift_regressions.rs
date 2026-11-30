@@ -420,4 +420,24 @@ fn x86_sub_then_je_renders_relation() {
         condition_line(&[0x31, 0xc0, 0xb8, 0x05, 0x00, 0x00, 0x00, 0x74, 0x00])
             .starts_with("if (flags:je) ")
     );
+    // A write to a wider or narrower name of the same register also
+    // replaces the tested value: sub eax, 5; mov rax, rcx; je and
+    // sub eax, 5; mov al, 1; je.
+    assert!(
+        condition_line(&[0x83, 0xe8, 0x05, 0x48, 0x89, 0xc8, 0x74, 0x00])
+            .starts_with("if (flags:je) ")
+    );
+    assert!(
+        condition_line(&[0x83, 0xe8, 0x05, 0xb0, 0x01, 0x74, 0x00]).starts_with("if (flags:je) ")
+    );
+    // xor r8d, r8d; mov r8b, 1; jl
+    assert!(
+        condition_line(&[0x45, 0x31, 0xc0, 0x41, 0xb0, 0x01, 0x7c, 0x00])
+            .starts_with("if (flags:jl) ")
+    );
+    // cmp eax, 1; imul ecx, edx, 3; je: imul leaves ZF undefined.
+    assert!(
+        condition_line(&[0x83, 0xf8, 0x01, 0x6b, 0xca, 0x03, 0x74, 0x00])
+            .starts_with("if (flags:je) ")
+    );
 }

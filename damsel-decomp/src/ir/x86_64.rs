@@ -580,10 +580,31 @@ fn branch_condition(
     }
 }
 
+/// Whether `statement` writes `register` under any of its names (`al`,
+/// `eax` and `rax` are one register).
 fn defines(statement: &IrStatement, register: &str) -> bool {
     matches!(statement,
         IrStatement::Assign { destination, .. } | IrStatement::Load { destination, .. }
-            if destination == register)
+            if register_family(destination) == register_family(register))
+}
+
+/// The 64-bit name of a general-purpose register; other names unchanged.
+fn register_family(name: &str) -> &str {
+    match name {
+        "al" | "ah" | "ax" | "eax" | "rax" => "rax",
+        "bl" | "bh" | "bx" | "ebx" | "rbx" => "rbx",
+        "cl" | "ch" | "cx" | "ecx" | "rcx" => "rcx",
+        "dl" | "dh" | "dx" | "edx" | "rdx" => "rdx",
+        "sil" | "si" | "esi" | "rsi" => "rsi",
+        "dil" | "di" | "edi" | "rdi" => "rdi",
+        "bpl" | "bp" | "ebp" | "rbp" => "rbp",
+        "spl" | "esp" | "rsp" => STACK_POINTER,
+        // r8..r15 with an optional d/w/b suffix.
+        _ if name.starts_with('r') && name[1..].starts_with(|c: char| c.is_ascii_digit()) => {
+            name.trim_end_matches(['d', 'w', 'b'])
+        }
+        _ => name,
+    }
 }
 
 /// Renames `rsp` to [`STACK_POINTER`]. `None` for an instruction that names
