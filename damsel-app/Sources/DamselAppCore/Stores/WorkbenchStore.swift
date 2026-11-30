@@ -87,6 +87,12 @@ public final class WorkbenchStore: ObservableObject {
     private var loadRequestID = 0
     private var disassemblyRequestID = 0
     private var symbolSuggestionGeneration = 0
+    /// Each running operation holds an ID in `busyOperations` until it ends,
+    /// so one operation cannot clear another's busy state.
+    private var nextOperationID = 0
+    private var busyOperations: Set<Int> = []
+    /// The newest request per surface; an older surface result is dropped.
+    private var latestSurfaceRequests: [SurfaceMode: Int] = [:]
     private var lastDisassemblyRequest: DisasmAPIRequest?
     private var activeAddressRoute: UInt64?
     private let validatesLocalFiles: Bool
@@ -355,8 +361,22 @@ public final class WorkbenchStore: ObservableObject {
         }
         loadRequestID += 1
         disassemblyRequestID += 1
+        latestSurfaceRequests.removeAll()
+        busyOperations.removeAll()
         isBusy = false
         statusText = "Canceled"
+    }
+
+    private func beginBusy() -> Int {
+        nextOperationID += 1
+        busyOperations.insert(nextOperationID)
+        isBusy = true
+        return nextOperationID
+    }
+
+    private func endBusy(_ operationID: Int) {
+        busyOperations.remove(operationID)
+        isBusy = !busyOperations.isEmpty
     }
 
     public var canCopySelectedInstruction: Bool {
@@ -481,7 +501,6 @@ public final class WorkbenchStore: ObservableObject {
         if let validationMessage = localFileValidationMessage(for: url) {
             bannerMessage = validationMessage
             statusText = "Load failed"
-            isBusy = false
             return
         }
 
@@ -490,14 +509,10 @@ public final class WorkbenchStore: ObservableObject {
             return
         }
 
-        isBusy = true
+        let busyID = beginBusy()
         bannerMessage = nil
         statusText = "Loading \(url.lastPathComponent)"
-        defer {
-            if requestID == loadRequestID {
-                isBusy = false
-            }
-        }
+        defer { endBusy(busyID) }
 
         do {
             let upload = try await client.uploadImage(fileURL: url)
@@ -531,7 +546,7 @@ public final class WorkbenchStore: ObservableObject {
             // Fall back to the selected instruction's enclosing symbol
             // when the current target is a section.
             guard let instruction = selectedInstruction else { return nil }
-            return (.address, String(instruction.address, radix: 16))
+            return (.address, AddressValue(instruction.address).requestString)
         }
     }
 
@@ -545,21 +560,22 @@ public final class WorkbenchStore: ObservableObject {
 
     /// Load the pseudocode surface (plan feature 20b).
     public func loadPseudocode() async {
-        await loadFunctionSurface { client, imageId, request in
+        await loadFunctionSurface(.pseudocode) { client, imageId, request in
             try await client.decompile(imageId: imageId, request: request)
         } into: { self.pseudocode = $0 }
     }
 
     /// Load the graph surface (plan feature 20c).
     public func loadCfg() async {
-        await loadFunctionSurface { client, imageId, request in
+        await loadFunctionSurface(.graph) { client, imageId, request in
             try await client.cfg(imageId: imageId, request: request)
         } into: { self.cfg = $0 }
     }
 
     private func loadFunctionSurface<T>(
+        _ surface: SurfaceMode,
         fetch: (any WorkbenchAPIClient, String, DisasmAPIRequest) async throws -> T,
-        into assign: @escaping (T) -> Void
+        into assign: (T) -> Void
     ) async {
         guard loadedImage != nil else {
             bannerMessage = "Load a Mach-O first."
@@ -569,17 +585,12 @@ public final class WorkbenchStore: ObservableObject {
             bannerMessage = "Enter a symbol or address target for this surface."
             return
         }
-        await bootstrap()
-        guard let client, let imageId = loadedImage?.imageId else { return }
         let request = surfaceRequest(kind: target.kind, value: target.value)
-        isBusy = true
-        defer { isBusy = false }
-        do {
-            let payload = try await fetch(client, imageId, request)
+        await loadSurface(surface) { client, imageId in
+            try await fetch(client, imageId, request)
+        } apply: { payload in
             assign(payload)
             statusText = "Loaded \(request.target.value)"
-        } catch {
-            bannerMessage = error.localizedDescription
         }
     }
 
@@ -589,20 +600,50 @@ public final class WorkbenchStore: ObservableObject {
             bannerMessage = "Load a Mach-O first."
             return
         }
+        let address: String?
+        let length: Int
+        do {
+            address = try optionalIntegerRequest(hexAddressText, label: "Hex address")
+            length = try optionalPositiveIntegerRequest(hexLengthText, label: "Hex length")
+                .flatMap(AddressValue.init(text:))
+                .map { Int(clamping: $0.rawValue) } ?? 256
+        } catch {
+            bannerMessage = error.localizedDescription
+            return
+        }
+        await loadSurface(.hex) { client, imageId in
+            try await client.hex(imageId: imageId, address: address, length: length)
+        } apply: { hex in
+            hexData = hex
+            // The server caps the length and stops at the section end.
+            statusText = hex.length < length
+                ? "Hex \(hex.address) · \(hex.length) of \(length) bytes"
+                : "Hex \(hex.address)"
+        }
+    }
+
+    /// Runs one surface request and applies its result only while it is the
+    /// newest request for that surface and the same image is loaded.
+    private func loadSurface<T>(
+        _ surface: SurfaceMode,
+        fetch: (any WorkbenchAPIClient, String) async throws -> T,
+        apply: (T) -> Void
+    ) async {
         await bootstrap()
         guard let client, let imageId = loadedImage?.imageId else { return }
-        let length = Int(hexLengthText) ?? 256
-        let address = hexAddressText.trimmingCharacters(in: .whitespacesAndNewlines)
-        isBusy = true
-        defer { isBusy = false }
+        let requestID = beginBusy()
+        latestSurfaceRequests[surface] = requestID
+        defer { endBusy(requestID) }
         do {
-            hexData = try await client.hex(
-                imageId: imageId,
-                address: address.isEmpty ? nil : address,
-                length: length
-            )
-            statusText = "Hex \(hexData?.address ?? "")"
+            let payload = try await fetch(client, imageId)
+            guard latestSurfaceRequests[surface] == requestID, loadedImage?.imageId == imageId else {
+                return
+            }
+            apply(payload)
         } catch {
+            guard latestSurfaceRequests[surface] == requestID, loadedImage?.imageId == imageId else {
+                return
+            }
             bannerMessage = error.localizedDescription
         }
     }
@@ -634,14 +675,10 @@ public final class WorkbenchStore: ObservableObject {
             return false
         }
 
-        isBusy = true
+        let busyID = beginBusy()
         bannerMessage = nil
         statusText = "Decoding \(request.target.value)"
-        defer {
-            if requestID == disassemblyRequestID {
-                isBusy = false
-            }
-        }
+        defer { endBusy(busyID) }
 
         do {
             let payload = try await client.disassemble(imageId: imageId, request: request)
@@ -792,17 +829,27 @@ public final class WorkbenchStore: ObservableObject {
     }
 
     private func decodeAddressRoute(_ address: UInt64) async -> Bool {
+        let controls = (targetKind, addressText, fromText, toText, bytesText)
+        // runDisassembly claims this ID before its first suspension.
+        let requestID = disassemblyRequestID + 1
         targetKind = .address
         addressText = AddressValue(address).requestString
         fromText = ""
         toText = ""
         bytesText = ""
+        let decoded: Bool
         do {
-            return try await runDisassembly()
+            decoded = try await runDisassembly()
         } catch {
             bannerMessage = error.localizedDescription
-            return false
+            decoded = false
         }
+        // A failed jump keeps the controls that match the listing. A jump that
+        // a newer request superseded leaves that request's controls alone.
+        if !decoded, requestID == disassemblyRequestID {
+            (targetKind, addressText, fromText, toText, bytesText) = controls
+        }
+        return decoded
     }
 
     public func clearBanner() {
@@ -854,6 +901,10 @@ public final class WorkbenchStore: ObservableObject {
         symbolSuggestions = []
         instructionFilterText = ""
         disassembly = nil
+        pseudocode = nil
+        cfg = nil
+        hexData = nil
+        latestSurfaceRequests.removeAll()
         lastDisassemblyRequest = nil
         selectedInstructionAddress = nil
         recentAddressRoutes = []

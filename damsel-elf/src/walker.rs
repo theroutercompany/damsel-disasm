@@ -29,7 +29,7 @@ pub fn parse_segments(bytes: &[u8], phoff: u64, phnum: u16) -> Option<Vec<RawSeg
     let mut out = Vec::new();
     for index in 0..phnum as u64 {
         let base = phoff.checked_add(index * 56)? as usize;
-        if base + 56 > bytes.len() {
+        if base.checked_add(56)? > bytes.len() {
             return None;
         }
         let read_u16 = |off: usize| u16::from_le_bytes([bytes[off], bytes[off + 1]]);
@@ -58,8 +58,17 @@ pub fn vaddr_to_offset(segments: &[RawSegment], vaddr: u64) -> Option<u64> {
     segments
         .iter()
         .filter(|s| s.p_type == object::elf::PT_LOAD)
-        .find(|s| vaddr >= s.p_vaddr && vaddr < s.p_vaddr + s.p_filesz)
-        .map(|s| s.p_offset + (vaddr - s.p_vaddr))
+        .find(|s| {
+            s.p_vaddr
+                .checked_add(s.p_filesz)
+                .is_some_and(|end| vaddr >= s.p_vaddr && vaddr < end)
+        })
+        .and_then(|s| s.p_offset.checked_add(vaddr - s.p_vaddr))
+}
+
+/// `len` bytes at `offset`, or `None` when the range overflows or leaves the file.
+fn bytes_at(bytes: &[u8], offset: usize, len: usize) -> Option<&[u8]> {
+    bytes.get(offset..offset.checked_add(len)?)
 }
 
 struct RawDynamic {
@@ -122,15 +131,13 @@ fn dynamic_symbol_count(
     let syment = get(object::elf::DT_SYMENT as u64).filter(|v| *v == 24).unwrap_or(24);
 
     // 1. SysV hash: nbucket, nchain, … — nchain == symbol count.
-    if let Some(hash) = get(object::elf::DT_HASH as u64) {
-        if let Some(offset) = vaddr_to_offset(segments, hash) {
-            let base = offset as usize;
-            if base + 8 <= bytes.len() {
-                let mut buf = [0u8; 4];
-                buf.copy_from_slice(&bytes[base + 4..base + 8]);
-                return Some(u32::from_le_bytes(buf) as usize);
-            }
-        }
+    if let Some(hash) = get(object::elf::DT_HASH as u64)
+        && let Some(offset) = vaddr_to_offset(segments, hash)
+        && let Some(header) = bytes_at(bytes, offset as usize, 8)
+    {
+        let mut buf = [0u8; 4];
+        buf.copy_from_slice(&header[4..8]);
+        return Some(u32::from_le_bytes(buf) as usize);
     }
 
     // 2. GNU hash walk.
@@ -153,12 +160,14 @@ fn dynamic_symbol_count(
 
 fn gnu_hash_symbol_count(bytes: &[u8], segments: &[RawSegment], gnu_hash: u64) -> Option<usize> {
     let base = vaddr_to_offset(segments, gnu_hash)? as usize;
+    // With `base` inside the file, the offset sums below are at most the
+    // file length plus a few multiples of u32::MAX: no usize overflow.
+    if base > bytes.len() {
+        return None;
+    }
     let read_u32 = |off: usize| -> Option<u32> {
         let mut buf = [0u8; 4];
-        if off + 4 > bytes.len() {
-            return None;
-        }
-        buf.copy_from_slice(&bytes[off..off + 4]);
+        buf.copy_from_slice(bytes_at(bytes, off, 4)?);
         Some(u32::from_le_bytes(buf))
     };
     let nbuckets = read_u32(base)? as usize;
@@ -222,8 +231,13 @@ pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnly
         get(object::elf::DT_SYMTAB as u64),
         dynamic_symbol_count(bytes, segments, &entries),
     ) {
+        // `count` is file data (DT_HASH, GNU hash, or layout): bound it by
+        // the entries the file holds before it sizes any allocation.
+        let symtab_off = vaddr_to_offset(segments, symtab_addr);
+        let available = symtab_off.map_or(0, |off| bytes.len().saturating_sub(off as usize) / 24);
+        let count = count.min(available);
         let versions = resolve_versions(bytes, segments, &entries, strtab, count);
-        if let Some(symtab_off) = vaddr_to_offset(segments, symtab_addr) {
+        if let Some(symtab_off) = symtab_off {
             for index in 0..count {
                 let base = symtab_off as usize + index * 24;
                 if base + 24 > bytes.len() {
@@ -252,13 +266,16 @@ pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnly
                 }
                 let Some(name) = string_at(strtab, name_off) else { continue };
                 let defined = shndx != 0; // SHN_UNDEF
-                let _ = st_info;
+                let is_code = matches!(
+                    st_info & 0xf,
+                    object::elf::STT_FUNC | object::elf::STT_GNU_IFUNC
+                );
                 symbols.push(ElfSymbol {
                     name,
                     address: value,
                     size,
                     defined,
-                    is_text: defined,
+                    is_text: defined && is_code,
                     dynamic: true,
                     is_import: !defined,
                     version: versions.get(index).cloned().flatten(),
@@ -291,31 +308,28 @@ fn resolve_versions(
     if let Some(verneed_addr) = get(object::elf::DT_VERNEED as u64) {
         if let Some(base) = vaddr_to_offset(segments, verneed_addr) {
             let read_u16 = |off: usize| -> Option<u16> {
-                let off = off as usize;
-                if off + 2 > bytes.len() {
-                    return None;
-                }
-                Some(u16::from_le_bytes([bytes[off], bytes[off + 1]]))
+                let b = bytes_at(bytes, off, 2)?;
+                Some(u16::from_le_bytes([b[0], b[1]]))
             };
             let read_u32 = |off: usize| -> Option<u32> {
-                let off = off as usize;
-                if off + 4 > bytes.len() {
-                    return None;
-                }
-                Some(u32::from_le_bytes([
-                    bytes[off],
-                    bytes[off + 1],
-                    bytes[off + 2],
-                    bytes[off + 3],
-                ]))
+                let b = bytes_at(bytes, off, 4)?;
+                Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             };
-            // Walk the Verneed chain, then each Vernaux chain.
+            // Walk the Verneed chain, then each Vernaux chain. Each cursor
+            // is checked against the file length before small fields are
+            // added to it, so the sums cannot overflow.
             let mut need_off = base as usize;
             for _ in 0..64 {
+                if need_off > bytes.len() {
+                    break;
+                }
                 let Some(next) = read_u32(need_off + 12) else { break };
                 let Some(aux_offset) = read_u32(need_off + 8) else { break };
                 let mut aux_off = need_off + aux_offset as usize;
                 for _ in 0..256 {
+                    if aux_off > bytes.len() {
+                        break;
+                    }
                     let Some(aux_next) = read_u32(aux_off + 12) else { break };
                     let (Some(other), Some(name_off)) =
                         (read_u16(aux_off + 6), read_u32(aux_off + 8))
@@ -342,11 +356,13 @@ fn resolve_versions(
     if let Some(versym_addr) = get(object::elf::DT_VERSYM as u64) {
         if let Some(base) = vaddr_to_offset(segments, versym_addr) {
             for (index, slot) in out.iter_mut().enumerate() {
-                let off = base as usize + index * 2;
-                if off + 2 > bytes.len() {
+                let Some(b) = (base as usize)
+                    .checked_add(index * 2)
+                    .and_then(|off| bytes_at(bytes, off, 2))
+                else {
                     break;
-                }
-                let value = u16::from_le_bytes([bytes[off], bytes[off + 1]]) & 0x7fff;
+                };
+                let value = u16::from_le_bytes([b[0], b[1]]) & 0x7fff;
                 if value > 1 {
                     *slot = by_index.get(&value).cloned();
                 }
