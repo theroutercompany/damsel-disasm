@@ -1,0 +1,78 @@
+# Enforces: every pull request is linked to an issue that has a motivation.
+#
+# The check passes only when the PR body contains a closing keyword
+# (close, closes, closed, fix, fixes, fixed, resolve, resolves, resolved;
+# any case) followed by "#N" or the full URL of an issue in this repository,
+# and issue N exists, is an issue (not a pull request), and has a non-empty body.
+# Text inside code fences, inline code, and HTML comments does not count.
+#
+# The PR body is attacker-controlled text. It reaches the script only through
+# env:. No expression interpolation appears inside the run: script.
+# Fix a failure by editing the PR body. The edit re-runs this check.
+# "Re-run jobs" in the UI reuses the old body and cannot pass.
+
+name: pr-issue-link
+
+on:
+  pull_request:
+    types:
+      - opened
+      - edited
+      - reopened
+      - synchronize
+
+permissions:
+  contents: none
+  issues: read
+  pull-requests: read
+
+jobs:
+  pr-issue-link:
+    name: pr-issue-link
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require a linked issue with a description
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+
+          fail() {
+            echo "::error title=PR has no linked issue::$1 Add a line such as 'Closes #123' to the PR body. Issue #123 must exist and must describe the motivation and context."
+            exit 1
+          }
+
+          # Print the issue numbers named by closing keywords, one per line.
+          refs=$(perl -e '
+            $_ = $ENV{PR_BODY} // q{};
+            s/\r//g;
+            s/<!--.*?-->//gs;                                     # HTML comments
+            s/^[ \t]*(`{3,}|~{3,}).*?^[ \t]*\1[ \t]*$//gms;       # closed code fences
+            s/^[ \t]*(?:`{3,}|~{3,}).*\z//ms;                     # unclosed code fence
+            s/`[^`\n]*`//g;                                       # inline code
+            my $repo = quotemeta $ENV{REPO};
+            print "$1\n" while m{\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b:?[ \t]+(?:\#|https://github\.com/$repo/issues/)([0-9]+)\b}gi;
+          ' | awk '!seen[$0]++' | head -n 10)
+
+          [ -n "$refs" ] || fail "The PR body has no closing keyword followed by an issue reference."
+
+          reason=""
+          for n in $refs; do
+            if ! row=$(gh api "repos/$REPO/issues/$n" \
+                --jq '[(.pull_request != null), ((.body // "") | gsub("\\s"; "") | length)] | @tsv' 2>/dev/null); then
+              reason="Issue #$n was not found in $REPO."
+              continue
+            fi
+            read -r is_pr body_len <<<"$row"
+            if [ "$is_pr" = true ]; then
+              reason="#$n is a pull request, not an issue."
+            elif [ "$body_len" -eq 0 ]; then
+              reason="Issue #$n has an empty body."
+            else
+              echo "OK: PR links issue #$n."
+              exit 0
+            fi
+          done
+          fail "$reason"
