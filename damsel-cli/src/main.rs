@@ -1796,7 +1796,7 @@ fn project_dir_for(target: &Path) -> PathBuf {
 /// symlink to one (deleting a symlink removes the link only).
 /// Without a `project.db`, only SQLite's side files of a deleted store may
 /// remain: `project.db-shm` (a rebuildable index), and a zero-length
-/// `project.db-wal` or `project.db-journal`.
+/// `project.db-wal` or `project.db-journal`. An empty directory counts.
 /// Anything else, such as a user directory that shares the `<binary>.damsel`
 /// name, notes saved inside a project, or a FIFO, fails with `not_a_project`
 /// before anything is deleted.
@@ -1879,14 +1879,15 @@ fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> {
             )));
         }
     } else {
-        // What a deletion that stopped after the store was gone leaves: side
-        // files with no data of their own.
+        // What an `analyze` or a deletion interrupted around the store
+        // leaves: nothing, or side files with no data of their own.
         let leftover = |(name, path): &(std::ffi::OsString, PathBuf)| {
             let empty = std::fs::metadata(path).is_ok_and(|meta| meta.len() == 0);
-            name == "project.db-shm" || (empty && SIDE_FILES.iter().any(|side| name == *side))
+            name == FINDER
+                || name == "project.db-shm"
+                || (empty && SIDE_FILES.iter().any(|side| name == *side))
         };
-        let only_leftovers = files.iter().all(|file| file.0 == FINDER || leftover(file));
-        if !only_leftovers || !files.iter().any(leftover) {
+        if !files.iter().all(leftover) {
             return Err(refuse(format!("it holds no damsel {DB}")));
         }
     }
