@@ -205,7 +205,7 @@ fn functions_match_the_fact_summaries() {
             break;
         }
         assert!(page.len() <= 7);
-        after = page.last().map(|f| f.address);
+        after = page.last().map(|f| f.cursor());
         listed.extend(page);
     }
     assert_eq!(listed.len(), expected.len());
@@ -259,7 +259,7 @@ fn functions_match_the_fact_summaries() {
         .collect();
     assert_eq!(got, names[..3]);
     let next = index
-        .functions_by_name(Some((names[2].0.as_str(), names[2].1)), 2)
+        .functions_by_name(Some((names[2].0.as_str(), by_name[2].cursor())), 2)
         .unwrap();
     assert_eq!(next[0].name.as_deref(), Some(names[3].0.as_str()));
 }

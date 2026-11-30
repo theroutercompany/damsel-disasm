@@ -28,22 +28,28 @@ const SCHEMA: &str = r#"
         id   INTEGER PRIMARY KEY,
         name TEXT NOT NULL UNIQUE
     );
-    -- One row per `function:` object with a seed fact. `addr` and every
-    -- other address column hold `address xor 2^63`.
+    -- One row per source and `function:` object with a seed fact. `addr`
+    -- and every other address column hold `address xor 2^63`.
     CREATE TABLE nav_function (
-        addr    INTEGER PRIMARY KEY,
+        addr      INTEGER NOT NULL,
+        source_id INTEGER NOT NULL,
         name    TEXT,
         name_id INTEGER,
         seeds   TEXT NOT NULL,
         bound   TEXT,
         size    INTEGER,
         callers INTEGER NOT NULL DEFAULT 0,
-        callees INTEGER NOT NULL DEFAULT 0
-    );
+        callees INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (addr, source_id)
+    ) WITHOUT ROWID;
     -- Recovered bounds, for the function that contains an address.
+    -- `reach` is the highest `stop` among the bounds up to this one: a
+    -- walk back over nested bounds ends where `reach` no longer covers
+    -- the address.
     CREATE TABLE nav_bound (
         start INTEGER PRIMARY KEY,
-        stop  INTEGER NOT NULL
+        stop  INTEGER NOT NULL,
+        reach INTEGER NOT NULL
     ) WITHOUT ROWID;
     -- `n` orders the references of one instruction by kind, then target.
     -- `dst` is set when the target key is an address; `dst_obj` holds a
@@ -86,7 +92,7 @@ const SCHEMA: &str = r#"
 "#;
 
 const INDEXES: &str = r#"
-    CREATE INDEX nav_function_name ON nav_function (name, addr) WHERE name IS NOT NULL;
+    CREATE INDEX nav_function_name ON nav_function (name, addr, source_id) WHERE name IS NOT NULL;
     CREATE INDEX nav_xref_dst ON nav_xref (dst, src, n) WHERE dst IS NOT NULL;
     CREATE INDEX nav_xref_obj ON nav_xref (dst_obj, src, n) WHERE dst_obj IS NOT NULL;
     INSERT INTO name_fts (name_fts) VALUES ('rebuild');
@@ -134,12 +140,9 @@ fn seed_name(payload: &str) -> Option<&str> {
         .find_map(|part| part.strip_prefix("name="))
 }
 
-/// `start-end|...` of a `function_bound` payload.
+/// `(start, end)` of a `function_bound` payload with a non-empty range.
 fn bound_range(payload: &str) -> Option<(u64, u64)> {
-    let (start, rest) = payload.split_once('-')?;
-    let end = rest.split('|').next()?;
-    let (start, end) = (parse_address(start)?, parse_address(end)?);
-    (end > start).then_some((start, end))
+    crate::FunctionBounds::parse_payload(payload).filter(|(start, end)| end > start)
 }
 
 /// The target of an xref payload as `(kind, address, key)`. `key` is kept
@@ -164,10 +167,10 @@ fn is_user_annotation(kind: &str, confidence: &str, pass: &str) -> bool {
 pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result<(), StoreError> {
     nav.execute_batch(SCHEMA)?;
 
-    let mut functions: BTreeMap<u64, Function> = BTreeMap::new();
-    let mut renames: Vec<(u64, String)> = Vec::new();
+    let mut functions: BTreeMap<(u64, i64), Function> = BTreeMap::new();
+    let mut renames: Vec<((u64, i64), String)> = Vec::new();
     let mut bounds: Vec<(u64, u64)> = Vec::new();
-    let mut bound_text: HashMap<u64, (u64, String)> = HashMap::new();
+    let mut bound_text: HashMap<(u64, i64), (u64, String)> = HashMap::new();
     let mut spellings = false;
     let mut strings: BTreeMap<u64, (String, u64)> = BTreeMap::new();
     let mut string_class: HashMap<u64, String> = HashMap::new();
@@ -221,7 +224,7 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
                 let Some(address) = parse_address(object_key) else {
                     continue;
                 };
-                let function = functions.entry(address).or_default();
+                let function = functions.entry((address, row.get(4)?)).or_default();
                 let tag = payload.split('|').next().unwrap_or(payload);
                 if !function.seeds.iter().any(|seed| seed == tag) {
                     function.seeds.push(tag.to_string());
@@ -238,20 +241,22 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
                 if let Some(range) = bound_range(payload) {
                     bounds.push(range);
                 }
-                // Of several bounds for one function the widest is
-                // shown, the first one written among equals: the rule
-                // containment follows below.
+                // Of several bounds for one function in one source the
+                // widest is shown, the first one written among equals.
+                let source: i64 = row.get(4)?;
                 if let (Some(address), Some((start, end))) =
                     (parse_address(object_key), bound_range(payload))
                 {
                     let width = end - start;
-                    let wider = bound_text.get(&address).is_none_or(|(old, _)| width > *old);
+                    let wider = bound_text
+                        .get(&(address, source))
+                        .is_none_or(|(old, _)| width > *old);
                     if wider {
-                        bound_text.insert(address, (width, payload.to_string()));
+                        bound_text.insert((address, source), (width, payload.to_string()));
                     }
                 } else if let Some(address) = parse_address(object_key) {
                     bound_text
-                        .entry(address)
+                        .entry((address, source))
                         .or_insert_with(|| (0, payload.to_string()));
                 }
             }
@@ -296,7 +301,7 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
                 ])?;
                 if annotation == AnnotationKind::Rename && object_kind == "function" {
                     if let Some(address) = parse_address(object_key) {
-                        renames.push((address, value.to_string()));
+                        renames.push(((address, source_id), value.to_string()));
                     }
                 }
             }
@@ -317,15 +322,8 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
             function.bound = Some(text);
         }
     }
-    // Of several bounds with one start (the same function in two
-    // sources) the widest counts, as in `CallGraph`.
-    bounds.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-    bounds.dedup_by_key(|(start, _)| *start);
-    let containing = |address: u64| -> Option<u64> {
-        let index = bounds.partition_point(|(start, _)| *start <= address);
-        let (start, end) = *bounds.get(index.checked_sub(1)?)?;
-        (address < end).then_some(start)
-    };
+    let bounds = crate::FunctionBounds::new(bounds);
+    let containing = |address: u64| bounds.containing(address);
 
     // References: ordered by instruction, kind, target; duplicates (the
     // same reference from two sources) are dropped.
@@ -409,10 +407,11 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
 
     {
         let mut insert = nav.prepare(
-            "INSERT INTO nav_function (addr, name, name_id, seeds, bound, size, callers, callees)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO nav_function
+                 (addr, name, name_id, seeds, bound, size, callers, callees, source_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
-        for (address, mut function) in functions {
+        for ((address, source_id), mut function) in functions {
             function.seeds.sort();
             let name = function.rename.or(function.seed_name);
             let name_id = match &name {
@@ -436,6 +435,7 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
                 size,
                 callers.get(&address).copied().unwrap_or(0) as i64,
                 callees.get(&address).copied().unwrap_or(0) as i64,
+                source_id,
             ])?;
         }
     }
@@ -443,9 +443,10 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
         insert_name.execute(params![kind, name, Option::<i64>::None])?;
     }
     {
-        let mut insert = nav.prepare("INSERT INTO nav_bound (start, stop) VALUES (?1, ?2)")?;
-        for (start, end) in &bounds {
-            insert.execute(params![key_of(*start), key_of(*end)])?;
+        let mut insert =
+            nav.prepare("INSERT INTO nav_bound (start, stop, reach) VALUES (?1, ?2, ?3)")?;
+        for (start, end, reach) in bounds.iter() {
+            insert.execute(params![key_of(start), key_of(end), key_of(reach)])?;
         }
         let mut insert = nav.prepare(
             "INSERT INTO nav_string (addr, encoding, len, class) VALUES (?1, ?2, ?3, ?4)",
@@ -491,8 +492,8 @@ pub(super) fn patch_object(
         "DELETE FROM nav_annotation WHERE object = ?1",
         [object.as_str()],
     )?;
-    let mut seed: Option<String> = None;
-    let mut rename: Option<String> = None;
+    // Per source: (smallest symbol-table seed name, rename).
+    let mut names: BTreeMap<i64, (Option<String>, Option<String>)> = BTreeMap::new();
     // The two join terms follow the `facts_identity` index.
     let mut read = project.prepare(
         "SELECT f.kind, f.payload, f.confidence, f.provenance_pass, f.analyzer_version, f.source_id
@@ -505,11 +506,13 @@ pub(super) fn patch_object(
     while let Some(row) = rows.next()? {
         let kind: String = row.get(0)?;
         let payload: String = row.get(1)?;
+        let source_id: i64 = row.get(5)?;
+        let (seed, rename) = names.entry(source_id).or_default();
         if kind == "seed" {
             if payload.split('|').next() == Some(crate::functions::SEED_SYMBOL_TABLE) {
                 if let Some(name) = seed_name(&payload) {
                     if seed.as_deref().is_none_or(|old| name < old) {
-                        seed = Some(name.to_string());
+                        *seed = Some(name.to_string());
                     }
                 }
             }
@@ -531,11 +534,11 @@ pub(super) fn patch_object(
                 annotation.as_str(),
                 value,
                 row.get::<_, String>(4)?,
-                row.get::<_, i64>(5)?
+                source_id
             ],
         )?;
         if annotation == AnnotationKind::Rename {
-            rename = Some(value.to_string());
+            *rename = Some(value.to_string());
         }
     }
     if object.kind() != "function" {
@@ -545,17 +548,29 @@ pub(super) fn patch_object(
         return Ok(());
     };
     let addr = key_of(address);
+    for (source_id, (seed, rename)) in names {
+        patch_name(nav, addr, source_id, rename.or(seed))?;
+    }
+    Ok(())
+}
+
+/// Set the name of one function row and its name-index row.
+fn patch_name(
+    nav: &Connection,
+    addr: i64,
+    source_id: i64,
+    name: Option<String>,
+) -> Result<(), StoreError> {
     let Some((old_name, name_id)) = nav
         .query_row(
-            "SELECT name, name_id FROM nav_function WHERE addr = ?1",
-            [addr],
+            "SELECT name, name_id FROM nav_function WHERE addr = ?1 AND source_id = ?2",
+            params![addr, source_id],
             |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?)),
         )
         .optional()?
     else {
         return Ok(());
     };
-    let name = rename.or(seed);
     if name == old_name {
         return Ok(());
     }
@@ -594,8 +609,8 @@ pub(super) fn patch_object(
         )?;
     }
     nav.execute(
-        "UPDATE nav_function SET name = ?1, name_id = ?2 WHERE addr = ?3",
-        params![name, name_id, addr],
+        "UPDATE nav_function SET name = ?1, name_id = ?2 WHERE addr = ?3 AND source_id = ?4",
+        params![name, name_id, addr, source_id],
     )?;
     Ok(())
 }
