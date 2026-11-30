@@ -13,11 +13,18 @@ pub struct FdeEntry {
     pub end: u64,
 }
 
+/// Pointer encoding assumed when an FDE's CIE cannot be read or has no
+/// `R` augmentation: `DW_EH_PE_pcrel | DW_EH_PE_sdata4`, which GCC and
+/// Clang emit on x86_64 and aarch64. This keeps the parser's historical
+/// result for such records (DWARF's own default is `DW_EH_PE_absptr`).
+const DEFAULT_POINTER_ENCODING: u8 = 0x1b;
+
 /// Parse `.eh_frame` section bytes into function extents.
 ///
-/// Walks CIE/FDE records. CIEs (CIE_pointer == 0) are skipped — their
-/// encoding details only matter for augmentation handling; the common
-/// DW_EH_PE_sdata4 pcrel encoding covers the vast majority of binaries.
+/// Walks CIE/FDE records. Each FDE's `pc_begin` and `pc_range` are read
+/// with the pointer encoding of its CIE's `R` augmentation. An FDE with an
+/// unsupported encoding, or whose extent leaves the u64 address space, is
+/// skipped.
 pub fn parse_eh_frame(data: &[u8], section_vaddr: u64) -> Vec<FdeEntry> {
     let mut entries = Vec::new();
     let mut offset = 0usize;
@@ -39,7 +46,9 @@ pub fn parse_eh_frame(data: &[u8], section_vaddr: u64) -> Vec<FdeEntry> {
         }
 
         let record_start = offset;
-        let record_end = offset + 4 + length;
+        let Some(record_end) = (offset + 4).checked_add(length) else {
+            break;
+        };
         if record_end > data.len() {
             break;
         }
@@ -53,42 +62,103 @@ pub fn parse_eh_frame(data: &[u8], section_vaddr: u64) -> Vec<FdeEntry> {
         ]);
 
         if cie_pointer != 0 {
-            // FDE: pc_begin (4-byte PC-relative) + pc_range (4-byte).
-            let pcrel_field_offset = record_start + 8;
-            if pcrel_field_offset + 8 <= record_end {
-                let pcrel = i32::from_le_bytes([
-                    data[pcrel_field_offset],
-                    data[pcrel_field_offset + 1],
-                    data[pcrel_field_offset + 2],
-                    data[pcrel_field_offset + 3],
-                ]);
-                let range = u32::from_le_bytes([
-                    data[pcrel_field_offset + 4],
-                    data[pcrel_field_offset + 5],
-                    data[pcrel_field_offset + 6],
-                    data[pcrel_field_offset + 7],
-                ]);
-
-                // pc_begin is PC-relative to the field's own address.
-                let field_vaddr = section_vaddr + pcrel_field_offset as u64;
-                let start = (field_vaddr as i64 + pcrel as i64) as u64;
-                let end = start + range as u64;
-
-                // Accept any nonzero-extent function; FDEs describe
-                // .text functions which live at lower addresses than
-                // .eh_frame itself.
-                if range > 0 && start > 0 {
-                    entries.push(FdeEntry { start, end });
-                }
+            // CIE_pointer counts back from its own field to the CIE.
+            let encoding = (record_start + 4)
+                .checked_sub(cie_pointer as usize)
+                .and_then(|cie| cie_pointer_encoding(data, cie))
+                .unwrap_or(DEFAULT_POINTER_ENCODING);
+            let field = record_start + 8;
+            let field_vaddr = i128::from(section_vaddr) + field as i128;
+            if let Some(entry) = data
+                .get(field..record_end)
+                .and_then(|fields| fde_extent(fields, encoding, field_vaddr))
+            {
+                entries.push(entry);
             }
         }
-        // else: CIE — skip (its encoding details don't block FDE
-        // parsing for the common sdata4 case).
+        // else: CIE — read on demand through the FDEs that point at it.
 
         offset = record_end;
     }
 
     entries
+}
+
+/// Decode `pc_begin` and `pc_range` at the start of an FDE's fields. The
+/// sums run in i128, so no file value can overflow them; an extent outside
+/// the u64 address space is rejected.
+fn fde_extent(fields: &[u8], encoding: u8, field_vaddr: i128) -> Option<FdeEntry> {
+    let base = match encoding & 0xf0 {
+        0x00 => 0,           // absolute
+        0x10 => field_vaddr, // DW_EH_PE_pcrel
+        _ => return None,    // datarel, textrel, funcrel, aligned, indirect, omit
+    };
+    let format = encoding & 0x0f;
+    let (pc_begin, size) = read_encoded(fields, format)?;
+    let (pc_range, _) = read_encoded(fields.get(size..)?, format)?;
+    let start = u64::try_from(base + pc_begin).ok()?;
+    let end = u64::try_from(base + pc_begin + pc_range).ok()?;
+    // Accept any nonzero-extent function at a nonzero address.
+    (pc_range > 0 && start > 0).then_some(FdeEntry { start, end })
+}
+
+/// One fixed-size `DW_EH_PE` value of `format` and its size in bytes.
+/// The LEB128 formats are not supported.
+fn read_encoded(bytes: &[u8], format: u8) -> Option<(i128, usize)> {
+    fn le<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
+        bytes.get(..N)?.try_into().ok()
+    }
+    Some(match format {
+        0x00 | 0x04 => (u64::from_le_bytes(le(bytes)?).into(), 8), // absptr (ELF64), udata8
+        0x02 => (u16::from_le_bytes(le(bytes)?).into(), 2),
+        0x03 => (u32::from_le_bytes(le(bytes)?).into(), 4),
+        0x0a => (i16::from_le_bytes(le(bytes)?).into(), 2),
+        0x0b => (i32::from_le_bytes(le(bytes)?).into(), 4),
+        0x0c => (i64::from_le_bytes(le(bytes)?).into(), 8),
+        _ => return None,
+    })
+}
+
+/// The `R` augmentation pointer encoding of the CIE at `cie`, or `None`
+/// when that record is not a readable CIE with a `z...R` augmentation.
+fn cie_pointer_encoding(data: &[u8], cie: usize) -> Option<u8> {
+    let length = u32::from_le_bytes(data.get(cie..cie.checked_add(4)?)?.try_into().ok()?);
+    let body = data.get(cie + 4..(cie + 4).checked_add(length as usize)?)?;
+    if body.get(..4)? != [0u8; 4].as_slice() {
+        return None; // CIE id
+    }
+    let version = *body.get(4)?;
+    let augmentation_len = body.get(5..)?.iter().position(|b| *b == 0)?;
+    let letters = body[5..5 + augmentation_len].strip_prefix(b"z")?;
+    let mut cursor = 5 + augmentation_len + 1;
+    skip_leb128(body, &mut cursor)?; // code alignment factor
+    skip_leb128(body, &mut cursor)?; // data alignment factor
+    if version == 1 {
+        cursor += 1; // return address register (u8)
+    } else {
+        skip_leb128(body, &mut cursor)?; // return address register
+    }
+    skip_leb128(body, &mut cursor)?; // augmentation data length
+    for letter in letters {
+        match letter {
+            b'R' => return body.get(cursor).copied(),
+            b'L' => cursor += 1, // LSDA encoding
+            b'P' => {
+                let encoding = *body.get(cursor)?;
+                let (_, size) = read_encoded(body.get(cursor + 1..)?, encoding & 0x0f)?;
+                cursor += 1 + size;
+            }
+            b'S' | b'B' => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn skip_leb128(bytes: &[u8], cursor: &mut usize) -> Option<()> {
+    let len = bytes.get(*cursor..)?.iter().position(|b| b & 0x80 == 0)?;
+    *cursor += len + 1;
+    Some(())
 }
 
 #[cfg(test)]
