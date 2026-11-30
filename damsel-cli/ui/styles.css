@@ -182,6 +182,12 @@ h2 {
   background: rgba(255, 107, 92, 0.07);
 }
 
+.banner[data-tone="info"] {
+  border-left-color: var(--interactive);
+  color: var(--text);
+  background: var(--interactive-softer);
+}
+
 .workspace-frame {
   display: grid;
   grid-template-columns: minmax(15rem, 18rem) minmax(0, 1fr) minmax(24rem, 28rem);
@@ -204,6 +210,31 @@ h2 {
 
 .canvas-pane {
   background: var(--background);
+}
+
+/* Busy bar: app.js sets aria-busy on the listing while a request runs. The
+   bar is pinned to the top of the window, so it shows at any scroll offset. */
+.canvas-pane[aria-busy="true"]::before {
+  content: "";
+  position: fixed;
+  z-index: 20;
+  top: 0;
+  right: 0;
+  left: 0;
+  height: 3px;
+  background: linear-gradient(90deg, transparent, var(--interactive), transparent) no-repeat;
+  background-size: 40% 100%;
+  animation: busy-slide 1.1s linear infinite;
+}
+
+@keyframes busy-slide {
+  0% {
+    background-position: -70% 0;
+  }
+
+  100% {
+    background-position: 170% 0;
+  }
 }
 
 .pane-header,
@@ -369,6 +400,13 @@ select:focus {
   border-color: var(--interactive);
   color: var(--text-inverted);
   font-weight: 600;
+}
+
+/* While a request runs the run button cancels it. */
+.primary-button[data-action="cancel"] {
+  background: transparent;
+  border-color: var(--border-strong);
+  color: var(--text-strong);
 }
 
 .primary-button:hover,
@@ -705,6 +743,13 @@ code,
   100% {
     transform: translateY(0);
     opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .canvas-pane[aria-busy="true"]::before {
+    background: var(--interactive);
+    animation: none;
   }
 }
 

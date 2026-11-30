@@ -44,6 +44,8 @@ const state = {
   disasm: null,
   selectedInstructionIndex: 0,
   symbolLookupTimer: null,
+  // The upload or decode in flight (its AbortController), or null.
+  request: null,
 };
 
 const elements = !inPage ? {} : {
@@ -100,8 +102,58 @@ function syncWorkbenchState() {
   elements.body.dataset.hasSelection = selectedInstruction ? "true" : "false";
 }
 
+// What the run button shows and does in a workbench phase, and whether the
+// listing is busy. An upload and a decode can both be cancelled.
+function runControlState(phase) {
+  const busy = phase === "uploading" || phase === "decoding";
+  return {
+    busy,
+    action: busy ? "cancel" : "run",
+    label: busy ? "Cancel (Esc)" : "Disassemble",
+  };
+}
+
+function currentRunAction() {
+  return runControlState(elements.body.dataset.phase).action;
+}
+
 function setWorkbenchPhase(phase) {
+  const control = runControlState(phase);
   elements.body.dataset.phase = phase;
+  elements.runButton.textContent = control.label;
+  elements.runButton.dataset.action = control.action;
+  elements.listingPane.setAttribute("aria-busy", String(control.busy));
+}
+
+// One upload or decode runs at a time. Starting one aborts the one in
+// flight, so the run button always cancels the request the page waits for.
+function beginRequest(phase) {
+  state.request?.abort();
+  const request = new AbortController();
+  state.request = request;
+  setBanner("");
+  setWorkbenchPhase(phase);
+  return request;
+}
+
+function endRequest(request) {
+  if (state.request === request) {
+    state.request = null;
+    setWorkbenchPhase("idle");
+  }
+}
+
+// The browser drops the request. The server is not told and may finish it.
+function cancelRequest() {
+  state.request?.abort();
+}
+
+// Say that the user cancelled `request`. A request that a newer one
+// replaced ends silently: the newer one owns the banner.
+function announceCancel(request, message) {
+  if (state.request === request) {
+    setBanner(message, "info");
+  }
 }
 
 function pulseSurface(node) {
@@ -318,8 +370,7 @@ function buildDisasmRequest() {
 }
 
 async function loadImage(file) {
-  setBanner("");
-  setWorkbenchPhase("uploading");
+  const request = beginRequest("uploading");
   pulseSurface(elements.controlsPane);
 
   const formData = new FormData();
@@ -329,6 +380,7 @@ async function loadImage(file) {
     const response = await apiFetch("/api/images", {
       method: "POST",
       body: formData,
+      signal: request.signal,
     });
 
     if (!response.ok) {
@@ -351,9 +403,16 @@ async function loadImage(file) {
     }
 
     pulseSurface(elements.controlsPane);
+    // The upload is done; the decode that follows is a request of its own.
+    endRequest(request);
     await runDisasm();
+  } catch (error) {
+    if (!request.signal.aborted) {
+      throw error;
+    }
+    announceCancel(request, "Upload cancelled.");
   } finally {
-    setWorkbenchPhase("idle");
+    endRequest(request);
   }
 }
 
@@ -398,8 +457,7 @@ async function runDisasm() {
     return;
   }
 
-  setBanner("");
-  setWorkbenchPhase("decoding");
+  const request = beginRequest("decoding");
 
   try {
     const response = await apiFetch(`/api/images/${state.imageId}/disasm`, {
@@ -408,6 +466,7 @@ async function runDisasm() {
         "Content-Type": "application/json",
       },
       body: JSON.stringify(buildDisasmRequest()),
+      signal: request.signal,
     });
 
     if (!response.ok) {
@@ -421,8 +480,13 @@ async function runDisasm() {
     syncWorkbenchState();
     pulseSurface(elements.listingPane);
     pulseSurface(elements.inspectorPane);
+  } catch (error) {
+    if (!request.signal.aborted) {
+      throw error;
+    }
+    announceCancel(request, "Decode cancelled. The listing is unchanged.");
   } finally {
-    setWorkbenchPhase("idle");
+    endRequest(request);
   }
 }
 
@@ -1364,7 +1428,18 @@ function installEventHandlers() {
   document.querySelectorAll('input[name="target-kind"]').forEach((input) => {
     input.addEventListener("change", updateTargetControls);
   });
-  elements.runButton.addEventListener("click", runDisasm);
+  elements.runButton.addEventListener("click", () => {
+    if (currentRunAction() === "cancel") {
+      cancelRequest();
+    } else {
+      runDisasm();
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && currentRunAction() === "cancel") {
+      cancelRequest();
+    }
+  });
   elements.symbolInput.addEventListener("input", () => {
     clearTimeout(state.symbolLookupTimer);
     state.symbolLookupTimer = window.setTimeout(fetchSymbolSuggestions, 180);
@@ -1510,4 +1585,4 @@ if (inPage) {
 })();
 
 // Pure helpers, for the tests in ui/test/. The page imports nothing from here.
-export { addressBigInt, escapeHtml, formatAddress, formatValue };
+export { addressBigInt, escapeHtml, formatAddress, formatValue, runControlState };
