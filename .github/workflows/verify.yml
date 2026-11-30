@@ -23,8 +23,9 @@ concurrency:
 # workspace runs in one job (`macos`), which starts only after the Linux
 # workspace tests pass and only when the pull request can affect Rust code
 # (see .github/scripts/changed-paths.sh). `swift-app` runs only when the
-# pull request touches the app or the CLI it launches. A push to main runs
-# everything, so a path rule that is too narrow shows up there.
+# pull request touches the app or the CLI files that build the JSON it
+# parses. A push to main runs everything, so a path rule that is too
+# narrow shows up there.
 jobs:
   changes:
     name: changed paths
@@ -37,6 +38,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Test the path rules
+        run: bash .github/scripts/changed-paths.test.sh
       - name: Classify changed paths
         id: paths
         env:
