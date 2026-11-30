@@ -490,13 +490,41 @@ const args = [
 for (const hook of hooks) hook.onEnter(args);
 "#;
 
+    fn node_on_path() -> bool {
+        Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+
+    /// Whether a test that runs the generated agent under Node goes ahead.
+    /// Without Node it skips on a developer machine. Under CI a missing
+    /// Node fails the test, so a runner image cannot turn it into a pass.
+    fn node_test_runs(node_found: bool, ci: bool) -> bool {
+        if !node_found {
+            eprintln!("skipping: node not on PATH (needed to run the generated agent)");
+        }
+        node_found
+    }
+
+    #[test]
+    fn node_test_skips_without_node_outside_ci() {
+        assert!(!node_test_runs(false, false));
+        assert!(node_test_runs(true, false));
+        assert!(node_test_runs(true, true));
+    }
+
+    #[test]
+    #[should_panic(expected = "node is required under CI")]
+    fn node_test_fails_without_node_under_ci() {
+        node_test_runs(false, true);
+    }
+
     /// The arguments the agent prints for a call come back as separate
     /// values.
     #[test]
     fn frida_args_round_trip() {
-        let node = Command::new("node").arg("--version").output();
-        if !node.is_ok_and(|output| output.status.success()) {
-            eprintln!("skipping: node not on PATH (needed to run the generated agent)");
+        if !node_test_runs(node_on_path(), std::env::var_os("CI").is_some()) {
             return;
         }
         let scratch = Scratch::new("frida-args");
