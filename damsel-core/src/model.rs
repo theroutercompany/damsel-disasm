@@ -3358,7 +3358,7 @@ impl SharedCache {
         members: Vec<SharedCacheMember>,
         mappings: Vec<SharedCacheMapping>,
         images: Vec<CacheImageRecord>,
-    ) -> Self {
+    ) -> Result<Self, SharedCacheValidationError> {
         Self::new(
             SharedCacheSource::File(path.clone()),
             path,
@@ -3367,7 +3367,6 @@ impl SharedCache {
             mappings,
             images,
         )
-        .expect("SharedCache::from_file_inventory received invalid cache inventory")
     }
 
     pub fn from_memory_inventory(
@@ -4160,6 +4159,12 @@ impl BinaryImage {
 
     pub fn symbol_by_name_exact(&self, name: &str) -> Option<&Symbol> {
         self.symbols.iter().find(|symbol| symbol.name == name)
+    }
+
+    /// The complete bytes the image was loaded from. For a universal
+    /// binary this is the whole file, not only the selected slice.
+    pub fn file_bytes(&self) -> &[u8] {
+        &self.data
     }
 
     pub fn slice_bytes(&self) -> &[u8] {

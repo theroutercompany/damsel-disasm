@@ -15,10 +15,12 @@ use crate::errors::MachoError;
 use damsel_core::BinaryImage;
 use std::path::{Path, PathBuf};
 
-/// MH_FILESET filetype.
-const MH_FILESET: u32 = 11;
-/// LC_FILESET_ENTRY.
-const LC_FILESET_ENTRY: u32 = 0x34 | 0x8000_0000;
+/// MH_FILESET filetype (`<mach-o/loader.h>`). 0xb is `MH_KEXT_BUNDLE`.
+const MH_FILESET: u32 = 0xc;
+/// LC_FILESET_ENTRY, `(0x35 | LC_REQ_DYLD)`. 0x34 is
+/// `LC_DYLD_CHAINED_FIXUPS`.
+const LC_FILESET_ENTRY: u32 = 0x35 | 0x8000_0000;
+const LC_SEGMENT_64: u32 = 0x19;
 
 /// One embedded image (kernel or KEXT) named by an LC_FILESET_ENTRY.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -151,35 +153,82 @@ pub fn resolve_entry<'a>(
 }
 
 /// Project one embedded entry through the standalone Mach-O pipeline.
-/// The slice runs from the entry's file offset to the next entry (or
-/// EOF), which is how fileset entries partition the file.
+/// In Apple's kernel collections entry segments and `__LINKEDIT` offsets
+/// are absolute file offsets (segments are grouped by kind and one
+/// `__LINKEDIT` is shared), so the projection is the whole file with the
+/// entry's header and load commands copied to offset 0, where the loader
+/// reads them. A self-contained entry (a segment at file offset 0) is
+/// sliced from its offset to the next entry instead.
 pub fn project_entry(
     inventory: &KernelcacheInventory,
     selector: &str,
 ) -> Result<BinaryImage, MachoError> {
     let entry = resolve_entry(inventory, selector)?;
-    let bytes = std::fs::read(&inventory.path).map_err(|error| {
+    let mut bytes = std::fs::read(&inventory.path).map_err(|error| {
         MachoError::MalformedSharedCache(format!(
             "kernelcache read {}: {error}",
             inventory.path.display()
         ))
     })?;
-    let start = usize::try_from(entry.fileoff)
-        .map_err(|_| MachoError::MalformedSharedCache("entry offset overflow".to_string()))?;
-    let end = inventory
-        .entries
-        .iter()
-        .map(|other| other.fileoff)
-        .filter(|offset| *offset > entry.fileoff)
-        .min()
-        .unwrap_or(inventory.file_size);
-    let end = usize::try_from(end)
-        .map_err(|_| MachoError::MalformedSharedCache("entry end overflow".to_string()))?;
-    let slice = bytes
-        .get(start..end.min(bytes.len()))
-        .ok_or_else(|| MachoError::MalformedSharedCache("entry slice out of range".to_string()))?;
-    crate::loader::load_bytes(
-        Some(format!("kernelcache:{}", entry.entry_id)),
-        slice.to_vec(),
-    )
+    let start = entry.fileoff as usize; // bounded by `absolute_entry_header_len`
+    match absolute_entry_header_len(&bytes, entry.fileoff)? {
+        Some(header_len) => bytes.copy_within(start..start + header_len, 0),
+        None => {
+            let end = inventory
+                .entries
+                .iter()
+                .map(|other| other.fileoff)
+                .filter(|offset| *offset > entry.fileoff)
+                .min()
+                .map_or(bytes.len(), |end| end.min(bytes.len() as u64) as usize);
+            bytes.truncate(end);
+            bytes.drain(..start);
+        }
+    }
+    crate::loader::load_bytes(Some(format!("kernelcache:{}", entry.entry_id)), bytes)
+}
+
+/// Length of the entry's mach header plus load commands when its segments
+/// use absolute file offsets, checked to lie in the file and to overwrite
+/// none of the entry's file-backed segments when copied to offset 0.
+/// `None` for a self-contained entry (a file-backed segment at offset 0).
+fn absolute_entry_header_len(bytes: &[u8], fileoff: u64) -> Result<Option<usize>, MachoError> {
+    let malformed =
+        |what: &str| MachoError::MalformedSharedCache(format!("kernelcache entry {what}"));
+    let start = usize::try_from(fileoff)
+        .ok()
+        .filter(|start| *start < bytes.len())
+        .ok_or_else(|| malformed("offset out of range"))?;
+    if le_u32(bytes, start) != Some(0xfeed_facf) {
+        return Err(malformed("is not a 64-bit Mach-O"));
+    }
+    let ncmds = le_u32(bytes, start + 16).ok_or_else(|| malformed("header truncated"))?;
+    let sizeofcmds = le_u32(bytes, start + 20).ok_or_else(|| malformed("header truncated"))?;
+    let header_len = 32 + sizeofcmds as usize;
+    let commands = bytes
+        .get(start + 32..start + header_len)
+        .ok_or_else(|| malformed("load commands out of range"))?;
+    let mut offset = 0usize;
+    for _ in 0..ncmds {
+        let cmd = le_u32(commands, offset).ok_or_else(|| malformed("load commands truncated"))?;
+        let cmdsize = le_u32(commands, offset + 4)
+            .ok_or_else(|| malformed("load commands truncated"))? as usize;
+        if cmdsize < 8 || cmdsize > commands.len() - offset {
+            return Err(malformed("load command size out of range"));
+        }
+        if cmd == LC_SEGMENT_64 {
+            let segment_fileoff =
+                le_u64(commands, offset + 40).ok_or_else(|| malformed("segment truncated"))?;
+            let segment_filesize =
+                le_u64(commands, offset + 48).ok_or_else(|| malformed("segment truncated"))?;
+            if segment_filesize > 0 && segment_fileoff == 0 {
+                return Ok(None);
+            }
+            if segment_filesize > 0 && segment_fileoff < header_len as u64 {
+                return Err(malformed("segment overlaps the projected header"));
+            }
+        }
+        offset += cmdsize;
+    }
+    Ok(Some(header_len))
 }

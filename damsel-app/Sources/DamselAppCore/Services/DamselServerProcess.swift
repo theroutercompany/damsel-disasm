@@ -13,7 +13,11 @@ public enum ServerState: Equatable, Sendable {
         case .starting:
             return "Starting Damsel server"
         case let .ready(url):
-            return "Ready at \(url.absoluteString)"
+            // The fragment holds the session token; keep it out of the UI
+            // and the diagnostics report.
+            var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            components?.fragment = nil
+            return "Ready at \(components?.string ?? "the local server")"
         case let .failed(message):
             return "Server failed: \(message)"
         }
@@ -43,11 +47,36 @@ public enum DamselServerError: LocalizedError, Equatable, Sendable {
 protocol DamselServerStarting: AnyObject {
     func start() async throws -> URL
     func stop()
+    /// Called, on any thread, when a server that reported ready exits
+    /// without `stop()`. The argument is the tail of its stderr.
+    var onUnexpectedExit: (@Sendable (String) -> Void)? { get set }
 }
 
-public final class DamselServerProcess {
+extension DamselServerStarting {
+    var onUnexpectedExit: (@Sendable (String) -> Void)? {
+        get { nil }
+        set {}
+    }
+}
+
+/// Launches and supervises `damsel-cli ui`.
+///
+/// The server gets a stdin pipe and `DAMSEL_UI_EXIT_ON_STDIN_EOF=1`, so it
+/// exits when the app closes the pipe or dies for any reason (MAC-D06).
+/// Every handler is installed before `run()`, stdout and stderr are read
+/// for the life of the process (MAC-D23), and an exit after the ready
+/// line is reported through `onUnexpectedExit` (MAC-D05). State changes
+/// are serialized by one lock; `stop()` during `start()` ends the launch.
+public final class DamselServerProcess: @unchecked Sendable {
+    static let exitOnStdinEOFVariable = "DAMSEL_UI_EXIT_ON_STDIN_EOF"
+
+    private let lock = NSLock()
     private var process: Process?
+    private var stdinPipe: Pipe?
     private var readyURL: URL?
+    private var generation = 0
+    private var unexpectedExitHandler: (@Sendable (String) -> Void)?
+    private let stderrTail = OutputTail(capacity: 16 * 1024)
 
     public init() {}
 
@@ -55,82 +84,158 @@ public final class DamselServerProcess {
         stop()
     }
 
+    public var onUnexpectedExit: (@Sendable (String) -> Void)? {
+        get { lock.withLock { unexpectedExitHandler } }
+        set { lock.withLock { unexpectedExitHandler = newValue } }
+    }
+
+    /// The last bytes the server wrote to stderr, for diagnostics.
+    public var recentStderr: String {
+        stderrTail.text
+    }
+
     public func start() async throws -> URL {
         if let externalURL = externalBaseURL() {
-            readyURL = externalURL
+            lock.withLock { readyURL = externalURL }
             return externalURL
         }
 
-        if let readyURL, process?.isRunning == true {
-            return readyURL
+        let (running, launchGeneration): (URL?, Int) = lock.withLock {
+            if let readyURL = self.readyURL, self.process?.isRunning == true {
+                return (readyURL, generation)
+            }
+            generation += 1
+            return (nil, generation)
+        }
+        if let running {
+            return running
         }
 
         let executable = try resolveExecutable()
         let process = Process()
         process.executableURL = executable
         process.arguments = ["ui", "--no-open", "--port", "0"]
+        var environment = ProcessInfo.processInfo.environment
+        environment[Self.exitOnStdinEOFVariable] = "1"
+        process.environment = environment
 
+        let stdin = Pipe()
         let stdout = Pipe()
         let stderr = Pipe()
+        process.standardInput = stdin
         process.standardOutput = stdout
         process.standardError = stderr
 
-        do {
-            try process.run()
-        } catch {
-            throw DamselServerError.launchFailed(error.localizedDescription)
+        let tail = stderrTail
+        tail.reset()
+        stderr.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+            } else {
+                tail.append(chunk)
+            }
         }
 
-        self.process = process
-
+        let url: URL
         do {
-            let url = try await waitForServerURL(process: process, stdout: stdout, stderr: stderr)
-            readyURL = url
-            return url
+            url = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
+                let coordinator = ServerStartupCoordinator(stderrTail: tail, continuation: continuation)
+                stdout.fileHandleForReading.readabilityHandler = { handle in
+                    let chunk = handle.availableData
+                    if chunk.isEmpty {
+                        handle.readabilityHandler = nil
+                    } else {
+                        coordinator.appendStdout(chunk)
+                    }
+                }
+                process.terminationHandler = { [weak self] exited in
+                    coordinator.failFromTermination()
+                    self?.handleExit(of: exited)
+                }
+
+                let launchError: Error? = lock.withLock {
+                    guard launchGeneration == generation else {
+                        return DamselServerError.launchFailed("The server was stopped while it was starting.")
+                    }
+                    do {
+                        try process.run()
+                    } catch {
+                        return DamselServerError.launchFailed(error.localizedDescription)
+                    }
+                    self.process = process
+                    self.stdinPipe = stdin
+                    return nil
+                }
+                if let launchError {
+                    stdout.fileHandleForReading.readabilityHandler = nil
+                    stderr.fileHandleForReading.readabilityHandler = nil
+                    process.terminationHandler = nil
+                    coordinator.fail(launchError)
+                    return
+                }
+
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 10) {
+                    coordinator.failFromTimeout()
+                }
+            }
         } catch {
-            process.terminate()
+            // A launched server that never became ready must not linger.
+            stop(ifGeneration: launchGeneration)
             throw error
         }
+
+        let current = lock.withLock { () -> Bool in
+            guard launchGeneration == generation, self.process === process else {
+                return false
+            }
+            readyURL = url
+            return true
+        }
+        guard current else {
+            throw DamselServerError.launchFailed("The server was stopped while it was starting.")
+        }
+        return url
     }
 
     public func stop() {
-        guard let process else {
-            return
+        let (process, stdin): (Process?, Pipe?) = lock.withLock {
+            generation += 1
+            defer {
+                self.process = nil
+                self.stdinPipe = nil
+                readyURL = nil
+            }
+            return (self.process, stdinPipe)
         }
-        if process.isRunning {
+        // Closing stdin asks the server to shut down; SIGTERM makes sure.
+        try? stdin?.fileHandleForWriting.close()
+        if let process, process.isRunning {
             process.terminate()
         }
-        self.process = nil
-        readyURL = nil
     }
 
-    private func waitForServerURL(process: Process, stdout: Pipe, stderr: Pipe) async throws -> URL {
-        try await withCheckedThrowingContinuation { continuation in
-            let stdoutHandle = stdout.fileHandleForReading
-            let stderrHandle = stderr.fileHandleForReading
-            let coordinator = ServerStartupCoordinator(
-                process: process,
-                stdoutHandle: stdoutHandle,
-                stderrHandle: stderrHandle,
-                continuation: continuation
-            )
-
-            stdoutHandle.readabilityHandler = { handle in
-                let chunk = handle.availableData
-                guard !chunk.isEmpty else {
-                    return
-                }
-                coordinator.appendStdout(chunk)
-            }
-
-            process.terminationHandler = { _ in
-                coordinator.failFromTermination()
-            }
-
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 10) {
-                coordinator.failFromTimeout()
-            }
+    private func stop(ifGeneration launchGeneration: Int) {
+        let matches = lock.withLock { launchGeneration == generation }
+        if matches {
+            stop()
         }
+    }
+
+    /// Runs when a launched server exits. A deliberate `stop()` already
+    /// cleared `process`, so only an unexpected exit reaches the handler.
+    private func handleExit(of exited: Process) {
+        let handler: (@Sendable (String) -> Void)? = lock.withLock {
+            guard self.process === exited else {
+                return nil
+            }
+            let wasReady = readyURL != nil
+            self.process = nil
+            self.stdinPipe = nil
+            readyURL = nil
+            return wasReady ? unexpectedExitHandler : nil
+        }
+        handler?(stderrTail.text)
     }
 
     private func externalBaseURL() -> URL? {
@@ -197,33 +302,57 @@ public final class DamselServerProcess {
 
 extension DamselServerProcess: DamselServerStarting {}
 
+/// The last `capacity` bytes written to a stream.
+final class OutputTail: @unchecked Sendable {
+    private let lock = NSLock()
+    private let capacity: Int
+    private var buffer = Data()
+
+    init(capacity: Int) {
+        self.capacity = capacity
+    }
+
+    func append(_ chunk: Data) {
+        lock.withLock {
+            buffer.append(chunk)
+            if buffer.count > capacity {
+                buffer = Data(buffer.suffix(capacity))
+            }
+        }
+    }
+
+    func reset() {
+        lock.withLock { buffer = Data() }
+    }
+
+    var text: String {
+        lock.withLock { String(decoding: buffer, as: UTF8.self) }
+    }
+}
+
 private final class ServerStartupCoordinator: @unchecked Sendable {
-    private let process: Process
-    private let stdoutHandle: FileHandle
-    private let stderrHandle: FileHandle
+    private let stderrTail: OutputTail
     private let continuation: CheckedContinuation<URL, Error>
     private let lock = NSLock()
     private var output = Data()
     private var completed = false
 
-    init(
-        process: Process,
-        stdoutHandle: FileHandle,
-        stderrHandle: FileHandle,
-        continuation: CheckedContinuation<URL, Error>
-    ) {
-        self.process = process
-        self.stdoutHandle = stdoutHandle
-        self.stderrHandle = stderrHandle
+    init(stderrTail: OutputTail, continuation: CheckedContinuation<URL, Error>) {
+        self.stderrTail = stderrTail
         self.continuation = continuation
     }
 
     func appendStdout(_ chunk: Data) {
-        lock.lock()
-        output.append(chunk)
-        let text = String(data: output, encoding: .utf8)
-        lock.unlock()
-
+        let text: String? = lock.withLock {
+            guard !completed else {
+                return nil
+            }
+            // The ready line is short; stop collecting once it is past.
+            if output.count < 64 * 1024 {
+                output.append(chunk)
+            }
+            return String(data: output, encoding: .utf8)
+        }
         guard let text, let url = DamselServerProcess.parseReadyURL(from: text) else {
             return
         }
@@ -231,25 +360,28 @@ private final class ServerStartupCoordinator: @unchecked Sendable {
     }
 
     func failFromTermination() {
-        let stderrText = String(data: stderrHandle.availableData, encoding: .utf8) ?? ""
-        finish(.failure(DamselServerError.terminatedBeforeReady(stderrText)))
+        finish(.failure(DamselServerError.terminatedBeforeReady(stderrTail.text)))
     }
 
     func failFromTimeout() {
         finish(.failure(DamselServerError.startupTimedOut("No readiness banner arrived on stdout.")))
     }
 
+    func fail(_ error: Error) {
+        finish(.failure(error))
+    }
+
     private func finish(_ result: Result<URL, Error>) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !completed else {
+        let first: Bool = lock.withLock {
+            guard !completed else {
+                return false
+            }
+            completed = true
+            return true
+        }
+        guard first else {
             return
         }
-        completed = true
-        stdoutHandle.readabilityHandler = nil
-        stderrHandle.readabilityHandler = nil
-        process.terminationHandler = nil
-
         switch result {
         case let .success(url):
             continuation.resume(returning: url)

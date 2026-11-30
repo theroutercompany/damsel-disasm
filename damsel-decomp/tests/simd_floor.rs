@@ -57,29 +57,41 @@ fn pxor_self_is_zero() {
     assert!(text.contains("Const(0)"), "expected zero, got: {text}");
 }
 
-#[test]
-fn pcmpeqb_is_compare_not_unknown() {
-    let inst = simd_instruction(0x1000, "pcmpeqb", vec![reg("xmm0"), reg("xmm1")]);
+/// The lane-wise compares and the byte-mask extract have no IR operator
+/// that keeps their lane width (DECOMP-D20): they lift as unknown and their
+/// destination becomes unknown.
+fn assert_unknown_kills(inst: DecodedInstruction, destination: &str) {
     let func = lift_x86_64(&[inst]);
-    assert_eq!(func.unknown_count, 0, "pcmpeqb should not be unknown");
-    let text = format!("{:?}", func.blocks[0].statements[0]);
-    assert!(text.contains("CmpEq"), "expected CmpEq, got: {text}");
+    assert_eq!(func.unknown_count, 1);
+    let text = format!("{:?}", func.blocks[0].statements);
+    assert!(
+        text.contains(&format!("Assign {{ destination: \"{destination}\", expression: Value(Unknown(")),
+        "got: {text}"
+    );
 }
 
 #[test]
-fn pcmpgtb_is_greater_than() {
-    let inst = simd_instruction(0x1000, "pcmpgtb", vec![reg("xmm0"), reg("xmm1")]);
-    let func = lift_x86_64(&[inst]);
-    assert_eq!(func.unknown_count, 0);
-    let text = format!("{:?}", func.blocks[0].statements[0]);
-    assert!(text.contains("CmpGt"), "expected CmpGt, got: {text}");
+fn pcmpeqb_is_unknown_with_its_destination() {
+    assert_unknown_kills(
+        simd_instruction(0x1000, "pcmpeqb", vec![reg("xmm0"), reg("xmm1")]),
+        "xmm0",
+    );
 }
 
 #[test]
-fn pmovmskb_is_load_not_unknown() {
-    let inst = simd_instruction(0x1000, "pmovmskb", vec![reg("eax"), reg("xmm0")]);
-    let func = lift_x86_64(&[inst]);
-    assert_eq!(func.unknown_count, 0, "pmovmskb should not be unknown");
+fn pcmpgtb_is_unknown_with_its_destination() {
+    assert_unknown_kills(
+        simd_instruction(0x1000, "pcmpgtb", vec![reg("xmm0"), reg("xmm1")]),
+        "xmm0",
+    );
+}
+
+#[test]
+fn pmovmskb_is_unknown_with_its_destination() {
+    assert_unknown_kills(
+        simd_instruction(0x1000, "pmovmskb", vec![reg("eax"), reg("xmm0")]),
+        "eax",
+    );
 }
 
 #[test]
@@ -107,8 +119,10 @@ fn strlen_sse2_pattern_decompiles() {
         simd_instruction(0x1010, "test", vec![reg("eax"), reg("eax")]),
     ];
     let func = lift_x86_64(&insts);
+    // pcmpeqb and pmovmskb are unknown (DECOMP-D20); the loads, the zeroing
+    // and the test lift.
     assert_eq!(
-        func.unknown_count, 0,
-        "the entire SSE2 strlen pattern should have zero unknowns"
+        func.unknown_count, 2,
+        "only pcmpeqb and pmovmskb are unknown in the SSE2 strlen pattern"
     );
 }

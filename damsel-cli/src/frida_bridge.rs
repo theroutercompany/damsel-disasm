@@ -7,7 +7,8 @@
 //! — typed error when absent; every other failure is reported, never
 //! fabricated. Method-call facts carry `frida_v1` provenance.
 
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// One captured ObjC/Swift method invocation.
@@ -129,9 +130,11 @@ pub fn parse_event_line(line: &str) -> Option<MethodCall> {
     let method_name = parts.next()?.to_string();
     let kind_marker = parts.next()?;
     let is_class_method = kind_marker == "+";
+    // The agent joins the values with "," (no space). Split on the
+    // comma and trim, so a transcript that uses ", " parses as well.
     let args = parts
         .next()
-        .map(|raw| raw.split(", ").map(|s| s.to_string()).collect())
+        .map(|raw| raw.split(',').map(|s| s.trim().to_string()).collect())
         .unwrap_or_default();
     Some(MethodCall {
         class_name,
@@ -177,6 +180,81 @@ pub fn parse_transcript(transcript: &str) -> FridaReport {
     }
 }
 
+/// The agent script on disk for one session. The file is removed when
+/// the value is dropped, on every exit path.
+struct AgentScriptFile {
+    path: PathBuf,
+}
+
+impl Drop for AgentScriptFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A value that another process cannot predict: a hash keyed by the
+/// per-process random state of the standard library.
+fn unpredictable_token() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    if let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        hasher.write_u128(elapsed.as_nanos());
+    }
+    hasher.finish()
+}
+
+/// Write the agent script to a new file in the temporary directory.
+/// The file must not exist before (an existing file or link is never
+/// opened), its name is not predictable, and only the owner can read
+/// or write it.
+fn write_agent_script(script: &str) -> Result<AgentScriptFile, String> {
+    let dir = std::env::temp_dir();
+    for _ in 0..16 {
+        let path = dir.join(format!(
+            "damsel-frida-agent-{:016x}.js",
+            unpredictable_token()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(mut file) => {
+                // From here the file is ours: remove it on any error.
+                let script_file = AgentScriptFile { path };
+                file.write_all(script.as_bytes())
+                    .map_err(|e| format!("script write: {e}"))?;
+                return Ok(script_file);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("script write: {error}")),
+        }
+    }
+    Err("script write: no unused file name in the temporary directory".to_string())
+}
+
+/// True when the transcript holds the tracer's ready line.
+fn tracer_reported_ready(transcript: &str) -> bool {
+    transcript
+        .lines()
+        .any(|line| line.trim_start().starts_with("DAMSEL_FRIDA_READY"))
+}
+
+/// The last lines of the tool's output, for an error message.
+fn output_excerpt(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let tail = lines[lines.len().saturating_sub(5)..].join(" | ");
+    tail.chars().take(400).collect()
+}
+
 /// Run a Frida session: spawn the binary, trace ObjC calls for the
 /// given duration, and return the parsed report.
 pub fn trace_method_calls(
@@ -190,23 +268,41 @@ pub fn trace_method_calls(
         return Err("frida not found on PATH; install with `pip install frida-tools`".to_string());
     }
     let script = generate_trace_script(classes, max_calls);
-    let script_path =
-        std::env::temp_dir().join(format!("damsel-frida-agent-{}.js", std::process::id()));
-    std::fs::write(&script_path, &script).map_err(|e| format!("script write: {e}"))?;
+    let script_file = write_agent_script(&script)?;
 
     // frida ≥17: quiet mode runs the script and terminates after -t
     // seconds (the interactive REPL would wait on stdin).
     let output = Command::new("frida")
         .args(["-q", "-t", &duration_secs.to_string()])
         .arg("-l")
-        .arg(&script_path)
+        .arg(&script_file.path)
         .arg("-f")
         .arg(binary)
         .output();
 
-    let _ = std::fs::remove_file(&script_path);
+    drop(script_file);
     let output = output.map_err(|e| format!("failed to run frida: {e}"))?;
     let transcript = String::from_utf8_lossy(&output.stdout).into_owned();
+    // A failed run that never reached the tracer has captured nothing:
+    // report the failure, not an empty session. A run that fails after
+    // the tracer was ready keeps the calls it captured.
+    if !output.status.success() && !tracer_reported_ready(&transcript) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = if stderr.trim().is_empty() {
+            output_excerpt(&transcript)
+        } else {
+            output_excerpt(&stderr)
+        };
+        return Err(format!(
+            "frida failed ({}) before the tracer was ready: {}",
+            output.status,
+            if detail.is_empty() {
+                "no output"
+            } else {
+                detail.as_str()
+            }
+        ));
+    }
     let mut report = parse_transcript(&transcript);
     report.target = binary.display().to_string();
     Ok(report)
@@ -238,6 +334,13 @@ mod tests {
         assert!(class_method.is_class_method);
 
         assert!(parse_event_line("random lldb noise").is_none());
+    }
+
+    #[test]
+    fn parses_arguments_as_the_agent_prints_them() {
+        let call =
+            parse_event_line("DAMSEL_FRIDA_CALL Greeter greet: - 0x1000,NULL,?").expect("parse");
+        assert_eq!(call.args, ["0x1000", "NULL", "?"]);
     }
 
     #[test]

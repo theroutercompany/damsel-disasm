@@ -103,8 +103,15 @@ fn refresh_refuses_non_project_dir() {
         .output()
         .unwrap();
     assert_refused(&output, &sentinel);
+}
 
-    // No `project.db` at all: an empty directory, or Finder's file alone.
+/// An `analyze` interrupted before it creates `project.db`, or a refresh
+/// interrupted before `remove_dir`, can leave an empty project directory.
+/// Plain `analyze` still says `project_exists` there, as the base build
+/// does; a refresh rebuilds it, also with Finder's `.DS_Store` inside.
+#[test]
+fn refresh_rebuilds_empty_project_dir() {
+    let dir = scratch("refresh-empty-dir");
     for (name, file) in [("empty", None), ("finder-only", Some(".DS_Store"))] {
         let target = dir.join(name);
         copy_fixture(SYMBOLIZED, &target);
@@ -113,13 +120,20 @@ fn refresh_refuses_non_project_dir() {
         if let Some(file) = file {
             std::fs::write(project.join(file), b"Bud1").unwrap();
         }
-        let output = damsel()
+
+        let plain = damsel().arg("analyze").arg(&target).output().unwrap();
+        let stderr = String::from_utf8_lossy(&plain.stderr);
+        assert_eq!(plain.status.code(), Some(1), "{name}: {stderr}");
+        let exists = stderr.contains("error [project_exists]");
+        assert!(exists, "{name}: {stderr}");
+
+        damsel()
             .arg("analyze")
             .arg(&target)
             .arg("--refresh")
-            .output()
-            .unwrap();
-        assert_refused(&output, &project);
+            .assert()
+            .success();
+        assert!(fact_count(&project) > 0, "{name}");
     }
 }
 

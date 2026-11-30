@@ -1,8 +1,9 @@
 use crate::{
     CliRunError, DisasmFlagArgs, execute_disassembly, map_macho_error, output, parse_address,
 };
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -11,14 +12,36 @@ use damsel_macho::{analyze_disassembly_with_image, load_bytes};
 use serde::{Deserialize, Deserializer, de};
 use serde_json::json;
 use std::collections::HashMap;
-use std::io::{self, Write as _};
+use std::hash::{BuildHasher as _, RandomState};
+use std::io::{self, Read as _, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// How long in-flight requests may run after a shutdown signal before
+/// the server stops anyway.
+const SHUTDOWN_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_JS: &str = include_str!("../ui/app.js");
 const STYLES_CSS: &str = include_str!("../ui/styles.css");
 const MAX_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
+/// Most uploaded images the server keeps. The least recently used one is
+/// dropped first; a request that already holds it finishes normally.
+const MAX_STORED_IMAGES: usize = 8;
+/// Most uploaded bytes the server keeps across all images. The newest
+/// image always stays, even when it alone passes the budget.
+const MAX_STORED_IMAGE_BYTES: usize = 4 * MAX_UPLOAD_BYTES;
+/// With this variable set to `1`, the server exits when its stdin reaches
+/// end of file. A launching app passes a pipe, so the server ends with the
+/// app even when the app is killed.
+const EXIT_ON_STDIN_EOF_ENV: &str = "DAMSEL_UI_EXIT_ON_STDIN_EOF";
+/// Most instructions, and most window bytes, one disassembly response
+/// decodes.
+const MAX_DISASM_INSTRUCTIONS: usize = 4096;
+const MAX_DISASM_WINDOW_BYTES: usize = MAX_DISASM_INSTRUCTIONS * 4;
+const SESSION_TOKEN_HEADER: &str = "x-damsel-token";
+/// The page and its assets carry no secret, so they load without a token.
+const PAGE_ASSET_PATHS: [&str; 4] = ["/", "/app.js", "/styles.css", "/favicon.ico"];
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct UiConfig {
@@ -31,13 +54,26 @@ struct AppState {
     store: Arc<ImageStore>,
 }
 
+/// Uploaded images, bounded by count and bytes (WEB-D17). The same bytes
+/// uploaded again map to the image already stored.
 struct ImageStore {
     next_id: AtomicU64,
-    images: Mutex<HashMap<String, StoredImage>>,
+    digest_state: RandomState,
+    inner: Mutex<StoreInner>,
+}
+
+#[derive(Default)]
+struct StoreInner {
+    images: HashMap<String, StoredImage>,
+    clock: u64,
+    total_bytes: usize,
 }
 
 struct StoredImage {
     image: Arc<BinaryImage>,
+    digest: u64,
+    len: usize,
+    last_used: u64,
 }
 
 #[derive(Clone)]
@@ -56,35 +92,17 @@ async fn project_functions(
     Path(project_id): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    // For now, project_id is the path to the .damsel directory.
-    let project_path = std::path::PathBuf::from(&project_id);
-    let db = project_path.join("project.db");
-    if !db.is_file() {
-        return ApiError {
-            status: StatusCode::NOT_FOUND,
-            error: crate::output::ErrorResponse {
-                code: "project_not_found",
-                message: format!("no project at {}", project_path.display()),
-                details: None,
-            },
-        }
-        .into_response();
-    }
+    let db = match project_db(&project_id) {
+        Ok(db) => db,
+        Err(error) => return error.into_response(),
+    };
     let meta = damsel_project::AnalysisProjectMeta {
         project_id: damsel_project::ProjectId::new("ui"),
         name: String::new(),
         analyzer_version: env!("CARGO_PKG_VERSION").to_string(),
     };
     let Ok(store) = damsel_project::open_store(&db, damsel_project::Create::Existing, &meta) else {
-        return ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            error: crate::output::ErrorResponse {
-                code: "store_error",
-                message: "failed to open project".into(),
-                details: None,
-            },
-        }
-        .into_response();
+        return unknown_project().into_response();
     };
     let Ok(functions) = damsel_project::function_summaries(&store) else {
         return ApiError {
@@ -130,41 +148,19 @@ async fn project_xrefs(
     Path(project_id): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let project_path = std::path::PathBuf::from(&project_id);
-    let db = project_path.join("project.db");
-    if !db.is_file() {
-        return ApiError {
-            status: StatusCode::NOT_FOUND,
-            error: crate::output::ErrorResponse {
-                code: "project_not_found",
-                message: format!("no project at {}", project_path.display()),
-                details: None,
-            },
-        }
-        .into_response();
-    }
+    let db = match project_db(&project_id) {
+        Ok(db) => db,
+        Err(error) => return error.into_response(),
+    };
     let meta = damsel_project::AnalysisProjectMeta {
         project_id: damsel_project::ProjectId::new("ui"),
         name: String::new(),
         analyzer_version: env!("CARGO_PKG_VERSION").to_string(),
     };
     let Ok(store) = damsel_project::open_store(&db, damsel_project::Create::Existing, &meta) else {
-        return ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            error: crate::output::ErrorResponse {
-                code: "store_error",
-                message: "failed to open project".into(),
-                details: None,
-            },
-        }
-        .into_response();
+        return unknown_project().into_response();
     };
-    let Some(to_addr) = query.get("to").and_then(|v| {
-        v.trim_start_matches("0x")
-            .parse::<u64>()
-            .ok()
-            .or_else(|| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
-    }) else {
+    let Some(to_addr) = query.get("to").and_then(|v| parse_address(v).ok()) else {
         return ApiError {
             status: StatusCode::BAD_REQUEST,
             error: crate::output::ErrorResponse {
@@ -208,34 +204,17 @@ async fn project_decompile(
     State(_state): State<AppState>,
     Path((project_id, function)): Path<(String, String)>,
 ) -> Response {
-    let project_path = std::path::PathBuf::from(&project_id);
-    let db = project_path.join("project.db");
-    if !db.is_file() {
-        return ApiError {
-            status: StatusCode::NOT_FOUND,
-            error: crate::output::ErrorResponse {
-                code: "project_not_found",
-                message: format!("no project at {}", project_path.display()),
-                details: None,
-            },
-        }
-        .into_response();
-    }
+    let db = match project_db(&project_id) {
+        Ok(db) => db,
+        Err(error) => return error.into_response(),
+    };
     let meta = damsel_project::AnalysisProjectMeta {
         project_id: damsel_project::ProjectId::new("ui"),
         name: String::new(),
         analyzer_version: env!("CARGO_PKG_VERSION").to_string(),
     };
     let Ok(store) = damsel_project::open_store(&db, damsel_project::Create::Existing, &meta) else {
-        return ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            error: crate::output::ErrorResponse {
-                code: "store_error",
-                message: "failed to open project".into(),
-                details: None,
-            },
-        }
-        .into_response();
+        return unknown_project().into_response();
     };
     let Ok(sources) = damsel_project::ProjectStore::sources(&store) else {
         return ApiError {
@@ -342,29 +321,81 @@ impl ImageStore {
     fn new() -> Self {
         Self {
             next_id: AtomicU64::new(1),
-            images: Mutex::new(HashMap::new()),
+            digest_state: RandomState::new(),
+            inner: Mutex::new(StoreInner::default()),
         }
     }
 
-    fn insert(&self, image: BinaryImage) -> String {
+    /// Keyed digest of uploaded bytes. A match is confirmed by comparing
+    /// the bytes, so a collision never maps two inputs to one image.
+    fn digest(&self, bytes: &[u8]) -> u64 {
+        self.digest_state.hash_one(bytes)
+    }
+
+    /// The id of a stored image loaded from exactly these bytes.
+    fn find_same(&self, digest: u64, bytes: &[u8]) -> Option<(String, StoredImageHandle)> {
+        let mut inner = self.inner.lock().expect("image store lock");
+        inner.clock += 1;
+        let now = inner.clock;
+        let (image_id, stored) = inner.images.iter_mut().find(|(_, stored)| {
+            stored.digest == digest
+                && stored.len == bytes.len()
+                && stored.image.file_bytes() == bytes
+        })?;
+        stored.last_used = now;
+        Some((
+            image_id.clone(),
+            StoredImageHandle {
+                image: Arc::clone(&stored.image),
+            },
+        ))
+    }
+
+    fn insert(&self, image: BinaryImage, digest: u64, len: usize) -> (String, StoredImageHandle) {
         let image_id = format!("{:x}", self.next_id.fetch_add(1, Ordering::Relaxed));
-        self.images.lock().expect("image store lock").insert(
+        let image = Arc::new(image);
+        let mut inner = self.inner.lock().expect("image store lock");
+        inner.clock += 1;
+        let now = inner.clock;
+        inner.total_bytes += len;
+        inner.images.insert(
             image_id.clone(),
             StoredImage {
-                image: Arc::new(image),
+                image: Arc::clone(&image),
+                digest,
+                len,
+                last_used: now,
             },
         );
-        image_id
+        while inner.images.len() > MAX_STORED_IMAGES
+            || (inner.total_bytes > MAX_STORED_IMAGE_BYTES && inner.images.len() > 1)
+        {
+            let Some(oldest) = inner
+                .images
+                .iter()
+                .filter(|(id, _)| **id != image_id)
+                .min_by_key(|(_, stored)| stored.last_used)
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = inner.images.remove(&oldest) {
+                inner.total_bytes -= evicted.len;
+            }
+        }
+        (image_id, StoredImageHandle { image })
     }
 
     fn get(&self, image_id: &str) -> Option<StoredImageHandle> {
-        self.images
-            .lock()
-            .expect("image store lock")
-            .get(image_id)
-            .map(|stored| StoredImageHandle {
+        let mut inner = self.inner.lock().expect("image store lock");
+        inner.clock += 1;
+        let now = inner.clock;
+        inner.images.get_mut(image_id).map(|stored| {
+            stored.last_used = now;
+            StoredImageHandle {
                 image: Arc::clone(&stored.image),
-            })
+            }
+        })
     }
 }
 
@@ -401,14 +432,24 @@ impl IntoResponse for ApiError {
 }
 
 pub(crate) fn run(config: UiConfig) -> Result<(), CliRunError> {
+    // The watcher starts here, outside any runtime and before the URL is
+    // printed, so a signal sent as soon as the URL appears is handled.
+    let exit_on_stdin_eof =
+        std::env::var_os(EXIT_ON_STDIN_EOF_ENV).is_some_and(|value| value == "1");
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    spawn_shutdown_watcher(exit_on_stdin_eof, stop_tx)
+        .map_err(|error| CliRunError::command("ui_runtime_error", error.to_string()))?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| CliRunError::command("ui_runtime_error", error.to_string()))?
-        .block_on(run_async(config))
+        .block_on(run_async(config, stop_rx))
 }
 
-async fn run_async(config: UiConfig) -> Result<(), CliRunError> {
+async fn run_async(
+    config: UiConfig,
+    stop_rx: tokio::sync::oneshot::Receiver<()>,
+) -> Result<(), CliRunError> {
     let state = AppState {
         store: Arc::new(ImageStore::new()),
     };
@@ -455,27 +496,284 @@ async fn run_async(config: UiConfig) -> Result<(), CliRunError> {
     let address = listener
         .local_addr()
         .map_err(|error| CliRunError::command("ui_bind_error", error.to_string()))?;
-    let url = format!("http://{address}");
+    // The token rides in the URL fragment: the browser never sends a
+    // fragment to a server, and the page moves it out of the address bar.
+    let token = session_token()?;
+    let url = format!("http://{address}/#token={token}");
+    let guard = Arc::new(RequestGuard::new(address.port(), token));
+    let app = app.layer(middleware::from_fn_with_state(guard, check_request));
 
-    println!("UI available at {url}");
-    io::stdout()
-        .flush()
-        .map_err(|error| CliRunError::command("ui_stdout_error", error.to_string()))?;
+    // The URL is the only way to reach the server. When nobody reads
+    // stdout (CLI-D49), nobody can use it: end quietly instead of panicking
+    // in `println!`. SIGPIPE stays ignored for `ui`, so this is an error.
+    let mut stdout = io::stdout().lock();
+    match writeln!(stdout, "UI available at {url}").and_then(|()| stdout.flush()) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+        Err(error) => return Err(CliRunError::command("ui_stdout_error", error.to_string())),
+    }
+    drop(stdout);
 
     if config.open_browser
         && let Err(error) = webbrowser::open(&url)
     {
-        eprintln!("warning: failed to open browser automatically: {error}");
+        let _ = writeln!(
+            io::stderr(),
+            "warning: failed to open browser automatically: {error}"
+        );
     }
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            if stop_rx.await.is_err() {
+                // The watcher went away without a signal: keep serving.
+                std::future::pending::<()>().await;
+            }
+        })
         .await
         .map_err(|error| CliRunError::command("ui_server_error", error.to_string()))
 }
 
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+/// Waits for the shutdown signal on its own thread and runtime, then asks
+/// the server to stop through `stop`.
+///
+/// Request handlers run their analysis on the server's single runtime
+/// thread without yielding, so nothing on that runtime can be relied on to
+/// notice a signal or a deadline while a handler is busy. This thread can.
+/// The graceful shutdown waits for in-flight requests; when they are not
+/// done `SHUTDOWN_DRAIN_LIMIT` after the signal, this thread ends the
+/// process, so a busy or stalled request never keeps it alive.
+fn spawn_shutdown_watcher(
+    exit_on_stdin_eof: bool,
+    stop: tokio::sync::oneshot::Sender<()>,
+) -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    // Signal handlers are registered here, by the caller, not at some
+    // later point on the new thread.
+    let signalled = {
+        let _context = runtime.enter();
+        ShutdownSignals::register()
+    };
+    std::thread::Builder::new()
+        .name("ui-shutdown".to_string())
+        .spawn(move || {
+            runtime.block_on(signalled.wait(exit_on_stdin_eof));
+            let _ = stop.send(());
+            std::thread::sleep(SHUTDOWN_DRAIN_LIMIT);
+            let _ = writeln!(
+                io::stderr(),
+                "warning: stopped with requests still open after {} s",
+                SHUTDOWN_DRAIN_LIMIT.as_secs()
+            );
+            std::process::exit(0);
+        })?;
+    Ok(())
+}
+
+/// The registered signals that stop the server.
+struct ShutdownSignals {
+    #[cfg(unix)]
+    terminate: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    interrupt: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignals {
+    /// Registers the SIGTERM and SIGINT handlers. Call inside a runtime
+    /// context.
+    fn register() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Self {
+                terminate: signal(SignalKind::terminate()).ok(),
+                interrupt: signal(SignalKind::interrupt()).ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        Self {}
+    }
+
+    /// Resolves when the server should stop: Ctrl-C, SIGTERM, or, when
+    /// asked for, end of file on stdin (MAC-D06).
+    async fn wait(mut self, exit_on_stdin_eof: bool) {
+        let stdin_closed = async {
+            if exit_on_stdin_eof {
+                stdin_eof().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            () = self.signalled() => {}
+            () = stdin_closed => {}
+        }
+    }
+
+    #[cfg(unix)]
+    async fn signalled(&mut self) {
+        async fn received(signal: &mut Option<tokio::signal::unix::Signal>) {
+            match signal.as_mut() {
+                Some(signal) => {
+                    signal.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        }
+        tokio::select! {
+            () = received(&mut self.terminate) => {}
+            () = received(&mut self.interrupt) => {}
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn signalled(&mut self) {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Resolves when stdin reaches end of file or fails. Input is discarded.
+/// The reader is a detached thread: a blocking read cannot be cancelled,
+/// and the process exits right after the server stops.
+async fn stdin_eof() {
+    let (closed, wait) = tokio::sync::oneshot::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("ui-stdin-watch".to_string())
+        .spawn(move || {
+            let mut stdin = io::stdin().lock();
+            let mut buffer = [0_u8; 256];
+            loop {
+                match stdin.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = closed.send(());
+        });
+    if spawned.is_err() {
+        std::future::pending::<()>().await;
+    }
+    let _ = wait.await;
+}
+
+/// Per-launch checks that run before any route. A request must name
+/// this server's loopback address (stops DNS rebinding), must not come
+/// from another web origin, and outside the page assets must carry the
+/// session token that only the launching client received.
+struct RequestGuard {
+    token: String,
+    hosts: [String; 2],
+    origins: [String; 2],
+}
+
+impl RequestGuard {
+    fn new(port: u16, token: String) -> Self {
+        let hosts = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+        let origins = hosts.clone().map(|host| format!("http://{host}"));
+        Self {
+            token,
+            hosts,
+            origins,
+        }
+    }
+
+    fn refusal(&self, request: &Request) -> Option<ApiError> {
+        let headers = request.headers();
+        let text = |name| headers.get(name).and_then(|value| value.to_str().ok());
+        let allowed = |value: &str, set: &[String; 2]| {
+            set.iter().any(|entry| entry.eq_ignore_ascii_case(value))
+        };
+        let refuse = |status, code, message: &str| {
+            Some(ApiError {
+                status,
+                error: output::ErrorResponse {
+                    code,
+                    message: message.to_string(),
+                    details: None,
+                },
+            })
+        };
+        if !text(header::HOST).is_some_and(|host| allowed(host, &self.hosts)) {
+            return refuse(
+                StatusCode::FORBIDDEN,
+                "forbidden_host",
+                "the request host is not this server's loopback address",
+            );
+        }
+        if text(header::ORIGIN).is_some_and(|origin| !allowed(origin, &self.origins)) {
+            return refuse(
+                StatusCode::FORBIDDEN,
+                "forbidden_origin",
+                "requests from other web origins are not accepted",
+            );
+        }
+        let public = PAGE_ASSET_PATHS.contains(&request.uri().path());
+        let token_ok = headers
+            .get(SESSION_TOKEN_HEADER)
+            .is_some_and(|value| constant_time_eq(value.as_bytes(), self.token.as_bytes()));
+        if !public && !token_ok {
+            return refuse(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "missing or wrong session token; open the URL that `damsel ui` printed",
+            );
+        }
+        None
+    }
+}
+
+async fn check_request(
+    State(guard): State<Arc<RequestGuard>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    match guard.refusal(&request) {
+        None => next.run(request).await,
+        Some(refusal) => {
+            discard_body(request.into_body()).await;
+            refusal.into_response()
+        }
+    }
+}
+
+/// Read and drop a refused request's body, up to the upload limit. If
+/// the server closed the connection with body bytes still unread, the
+/// client would see a connection reset instead of the refusal.
+async fn discard_body(body: axum::body::Body) {
+    use axum::body::HttpBody as _;
+    let mut body = std::pin::pin!(body);
+    let mut remaining = MAX_UPLOAD_BYTES;
+    while let Some(Ok(frame)) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+        let size = frame.data_ref().map_or(0, |data| data.len());
+        let Some(left) = remaining.checked_sub(size) else {
+            break;
+        };
+        remaining = left;
+    }
+}
+
+/// 32 bytes from the operating system's random source, hex-encoded.
+fn session_token() -> Result<String, CliRunError> {
+    let mut bytes = [0_u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut bytes))
+        .map_err(|error| CliRunError::command("ui_token_error", error.to_string()))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Equality without an early exit, so the time taken does not tell how
+/// many leading bytes of a guess were right.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .fold(0, |difference, (l, r)| difference | (l ^ r))
+            == 0
 }
 
 async fn index() -> Html<&'static str> {
@@ -503,6 +801,7 @@ async fn project_pseudocode(
     State(_state): State<AppState>,
     Path((project_id, function)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
+    require_project(&project_id)?;
     let project_dir = std::path::PathBuf::from(&project_id);
     let image = crate::load_project_image(&project_dir).map_err(ApiError::from)?;
     let decompiled = crate::decompile_project_function(&image, &function).map_err(|error| {
@@ -542,6 +841,7 @@ async fn project_cfg(
     State(_state): State<AppState>,
     Path((project_id, function)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
+    require_project(&project_id)?;
     let project_dir = std::path::PathBuf::from(&project_id);
     let image = crate::load_project_image(&project_dir).map_err(ApiError::from)?;
     let selector = function
@@ -714,17 +1014,16 @@ async fn project_search(
     Path(project_id): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let project_path = std::path::PathBuf::from(&project_id);
-    let db = project_path.join("project.db");
-    if !db.is_file() {
-        return not_found("project_not_found", &project_path.display().to_string());
-    }
+    let db = match project_db(&project_id) {
+        Ok(db) => db,
+        Err(error) => return error.into_response(),
+    };
     let Some(q) = query.get("q") else {
         return bad_request("invalid_args", "missing `q` parameter");
     };
     let meta = open_meta();
     let Ok(store) = damsel_project::open_store(&db, damsel_project::Create::Existing, &meta) else {
-        return internal_error("store_error", "failed to open project");
+        return unknown_project().into_response();
     };
     let Ok(functions) = damsel_project::function_summaries(&store) else {
         return internal_error("store_error", "failed to list functions");
@@ -747,14 +1046,13 @@ async fn project_strings(
     Path(project_id): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let project_path = std::path::PathBuf::from(&project_id);
-    let db = project_path.join("project.db");
-    if !db.is_file() {
-        return not_found("project_not_found", &project_path.display().to_string());
-    }
+    let db = match project_db(&project_id) {
+        Ok(db) => db,
+        Err(error) => return error.into_response(),
+    };
     let meta = open_meta();
     let Ok(store) = damsel_project::open_store(&db, damsel_project::Create::Existing, &meta) else {
-        return internal_error("store_error", "failed to open project");
+        return unknown_project().into_response();
     };
     let Ok(facts) = damsel_project::ProjectStore::facts(&store) else {
         return internal_error("store_error", "failed to read facts");
@@ -785,14 +1083,13 @@ async fn project_summary(
     State(_state): State<AppState>,
     Path((project_id, function)): Path<(String, String)>,
 ) -> Response {
-    let project_path = std::path::PathBuf::from(&project_id);
-    let db = project_path.join("project.db");
-    if !db.is_file() {
-        return not_found("project_not_found", &project_path.display().to_string());
-    }
+    let db = match project_db(&project_id) {
+        Ok(db) => db,
+        Err(error) => return error.into_response(),
+    };
     let meta = open_meta();
     let Ok(store) = damsel_project::open_store(&db, damsel_project::Create::Existing, &meta) else {
-        return internal_error("store_error", "failed to open project");
+        return unknown_project().into_response();
     };
     let Ok(sources) = damsel_project::ProjectStore::sources(&store) else {
         return internal_error("store_error", "failed to list sources");
@@ -815,11 +1112,39 @@ fn open_meta() -> damsel_project::AnalysisProjectMeta {
     }
 }
 
-fn not_found(code: &str, message: &str) -> Response {
+/// The `project.db` of the project at `project_id` (a `.damsel`
+/// directory path), or the one fixed error for any id that is not an
+/// analysed project.
+fn project_db(project_id: &str) -> Result<std::path::PathBuf, ApiError> {
+    let db = std::path::Path::new(project_id).join("project.db");
+    if db.is_file() {
+        Ok(db)
+    } else {
+        Err(unknown_project())
+    }
+}
+
+/// The same status, code and text for every project id that cannot be
+/// served, whether it is missing or cannot be opened, so the response
+/// does not tell which paths exist.
+fn unknown_project() -> ApiError {
+    ApiError::not_found("project_not_found", "no analysed project with this id")
+}
+
+/// Refuse an id unless its `project.db` opens as a project store. For
+/// routes that load the project's binary but not its store.
+fn require_project(project_id: &str) -> Result<(), ApiError> {
+    let db = project_db(project_id)?;
+    damsel_project::open_store(&db, damsel_project::Create::Existing, &open_meta())
+        .map(drop)
+        .map_err(|_| unknown_project())
+}
+
+fn not_found(code: &'static str, message: &str) -> Response {
     ApiError {
         status: StatusCode::NOT_FOUND,
         error: crate::output::ErrorResponse {
-            code: leak_code(code),
+            code,
             message: message.to_string(),
             details: None,
         },
@@ -827,11 +1152,11 @@ fn not_found(code: &str, message: &str) -> Response {
     .into_response()
 }
 
-fn bad_request(code: &str, message: &str) -> Response {
+fn bad_request(code: &'static str, message: &str) -> Response {
     ApiError {
         status: StatusCode::BAD_REQUEST,
         error: crate::output::ErrorResponse {
-            code: leak_code(code),
+            code,
             message: message.to_string(),
             details: None,
         },
@@ -839,11 +1164,11 @@ fn bad_request(code: &str, message: &str) -> Response {
     .into_response()
 }
 
-fn internal_error(code: &str, message: &str) -> Response {
+fn internal_error(code: &'static str, message: &str) -> Response {
     ApiError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         error: crate::output::ErrorResponse {
-            code: leak_code(code),
+            code,
             message: message.to_string(),
             details: None,
         },
@@ -879,7 +1204,19 @@ async fn upload_image(
         return Err(CliRunError::invalid_args("uploaded file is empty").into());
     }
 
-    let image = load_bytes(Some(file_name.clone()), bytes.to_vec()).map_err(map_macho_error)?;
+    let digest = state.store.digest(&bytes);
+    let len = bytes.len();
+    let (image_id, stored) = match state.store.find_same(digest, &bytes) {
+        Some(found) => found,
+        None => {
+            // `Vec::from` reuses the upload's buffer when nothing else
+            // holds it, where `to_vec` always copied it.
+            let image =
+                load_bytes(Some(file_name.clone()), Vec::from(bytes)).map_err(map_macho_error)?;
+            state.store.insert(image, digest, len)
+        }
+    };
+    let image = &stored.image;
     let default_section = choose_default_section(image.sections());
     let sections = image
         .sections()
@@ -895,10 +1232,6 @@ async fn upload_image(
             })
         })
         .collect::<Vec<_>>();
-    let image_id = state.store.insert(image);
-    let stored = state.store.get(&image_id).ok_or_else(|| {
-        ApiError::not_found("image_not_found", format!("image not found: {image_id}"))
-    })?;
 
     Ok(Json(json!({
         "imageId": image_id,
@@ -1115,6 +1448,36 @@ async fn disassemble_image(
         _ => None,
     };
 
+    // One response holds at most one page; the client continues from
+    // `end_address`. Without a bound a section target would decode the
+    // whole section into one body.
+    let mut window = request.window;
+    if window.limit.is_none() && window.bytes.is_none() && window.to.is_none() {
+        window.limit = Some(MAX_DISASM_INSTRUCTIONS);
+    }
+    window.limit = window.limit.map(|limit| limit.min(MAX_DISASM_INSTRUCTIONS));
+    window.bytes = window.bytes.map(|bytes| bytes.min(MAX_DISASM_WINDOW_BYTES));
+    if let Some(to) = window.to {
+        let start = match request.target.kind {
+            TargetKind::Address => address,
+            TargetKind::Section => window.from.or_else(|| {
+                stored
+                    .image
+                    .section_by_name(&request.target.value)
+                    .map(|section| section.address)
+            }),
+            TargetKind::Symbol => window.from.or_else(|| {
+                stored
+                    .image
+                    .symbol_by_name(&request.target.value)
+                    .map(|symbol| symbol.address)
+            }),
+        };
+        if let Some(start) = start {
+            window.to = Some(to.min(start.saturating_add(MAX_DISASM_WINDOW_BYTES as u64)));
+        }
+    }
+
     let args = match request.target.kind {
         TargetKind::Section => DisasmFlagArgs {
             symbol: None,
@@ -1125,10 +1488,10 @@ async fn disassemble_image(
             objc_selector: None,
             objc_method_kind: None,
             count: None,
-            limit: request.window.limit,
-            bytes: request.window.bytes,
-            from: request.window.from,
-            to: request.window.to,
+            limit: window.limit,
+            bytes: window.bytes,
+            from: window.from,
+            to: window.to,
         },
         TargetKind::Symbol => DisasmFlagArgs {
             symbol: Some(request.target.value),
@@ -1139,10 +1502,10 @@ async fn disassemble_image(
             objc_selector: None,
             objc_method_kind: None,
             count: None,
-            limit: request.window.limit,
-            bytes: request.window.bytes,
-            from: request.window.from,
-            to: request.window.to,
+            limit: window.limit,
+            bytes: window.bytes,
+            from: window.from,
+            to: window.to,
         },
         TargetKind::Address => DisasmFlagArgs {
             symbol: None,
@@ -1153,10 +1516,10 @@ async fn disassemble_image(
             objc_selector: None,
             objc_method_kind: None,
             count: None,
-            limit: request.window.limit,
-            bytes: request.window.bytes,
+            limit: window.limit,
+            bytes: window.bytes,
             from: None,
-            to: request.window.to,
+            to: window.to,
         },
     };
 
@@ -1275,8 +1638,4 @@ fn optional_u64_from_json(value: serde_json::Value) -> Result<Option<u64>, Strin
             "expected an unsigned integer or integer string, got {other}"
         )),
     }
-}
-
-fn leak_code(code: &str) -> &'static str {
-    Box::leak(code.to_string().into_boxed_str())
 }
