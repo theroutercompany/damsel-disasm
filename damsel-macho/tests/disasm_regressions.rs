@@ -109,8 +109,9 @@ fn fccmp_clears_known_flags() {
 
 #[test]
 fn msr_pstate_clears_known_flags() {
-    // The register form (`msr nzcv, xN`) is not exercised here: see the
-    // results file of the batch that added this test.
+    // `msr dit, #1` does not itself write NZCV. The analysis does not inspect
+    // the system-register operand, so it treats every `msr` as a writer to
+    // cover `msr nzcv, xN`; that register form has no real-path test yet.
     assert_flags_unknown_after([0x5f, 0x41, 0x03, 0xd5], "msr"); // msr dit, #1
 }
 
