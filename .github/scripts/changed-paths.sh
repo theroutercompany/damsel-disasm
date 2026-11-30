@@ -13,8 +13,10 @@
 #               templates, the PR-link and fixture-build workflows, and the
 #               Node tests of the web UI (run on Linux by `web-ui`).
 #   swift_app   true when a changed path is the app, the CLI that its
-#               end-to-end test launches (any crate it links), the Cargo
-#               manifests, or verify.yml and its scripts.
+#               end-to-end test launches (any crate it links), the fixtures
+#               it uploads, the Cargo manifests and config, or verify.yml and
+#               its scripts. Renames count as a delete plus an add, so the
+#               old path is classified too.
 #
 # Local check: .github/scripts/changed-paths.sh --classify < list-of-paths
 set -euo pipefail
@@ -40,7 +42,9 @@ swift_app_relevant() {
     damsel-app/*) return 0 ;;
     damsel-cli/*) return 0 ;;
     damsel-core/* | damsel-macho/* | damsel-elf/* | damsel-decomp/* | damsel-project/* | damsel-recon-catalog/*) return 0 ;;
-    Cargo.toml | Cargo.lock) return 0 ;;
+    Cargo.toml | Cargo.lock | .cargo/*) return 0 ;;
+    # The end-to-end test uploads a fixture binary.
+    fixtures/*) return 0 ;;
     .github/workflows/verify.yml | .github/scripts/*) return 0 ;;
     *) return 1 ;;
   esac
@@ -72,7 +76,7 @@ main() {
   if [ "${EVENT_NAME:-}" != "pull_request" ] || [ -z "${BASE_SHA:-}" ] || [ -z "${HEAD_SHA:-}" ]; then
     decision=$'macos_rust=true\nswift_app=true'
     paths="(not a pull request: every job runs)"
-  elif paths="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}" 2>/dev/null)"; then
+  elif paths="$(git diff --name-only --no-renames "${BASE_SHA}...${HEAD_SHA}" 2>/dev/null)"; then
     decision="$(classify_paths <<<"${paths}")"
   else
     decision=$'macos_rust=true\nswift_app=true'
