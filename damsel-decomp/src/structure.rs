@@ -170,18 +170,20 @@ pub fn find_diamonds(function: &IrFunction) -> Vec<Diamond> {
 pub fn render_condition_text(condition: &ResolvedCondition) -> String {
     match condition {
         ResolvedCondition::Relational { lhs, op, rhs } => match op.strip_suffix('u') {
-            // Unsigned relations (`<u`, `>=u`, …) in C form: both register
-            // operands cast to the unsigned type of the compare's width.
-            // A constant keeps its literal; C's usual conversions then
-            // compare unsigned.
-            Some(c_op) => {
-                let width = register_width(lhs).or_else(|| register_width(rhs));
-                format!(
+            // Unsigned relations (`<u`, `>=u`, …) in C form: register
+            // operands are cast to the unsigned type of the compare's
+            // width and a constant is truncated to that width (the IR
+            // holds immediates sign-extended to 64 bits). When no operand
+            // gives a width, no type is invented: the relation keeps a
+            // visible `/* unsigned */` marker.
+            Some(c_op) => match compare_width(lhs, rhs) {
+                Some(bits) => format!(
                     "{} {c_op} {}",
-                    unsigned_operand(lhs, width),
-                    unsigned_operand(rhs, width)
-                )
-            }
+                    unsigned_operand(lhs, bits),
+                    unsigned_operand(rhs, bits)
+                ),
+                None => format!("{lhs} {c_op} {rhs} /* unsigned */"),
+            },
             None => format!("{lhs} {op} {rhs}"),
         },
         ResolvedCondition::Mask { lhs, rhs, nonzero } => {
@@ -237,11 +239,36 @@ fn register_width(operand: &str) -> Option<u32> {
     }
 }
 
-fn unsigned_operand(operand: &str, width: Option<u32>) -> String {
-    if register_width(operand).is_none() && operand.starts_with("0x") {
-        return operand.to_string();
+/// Width of an unsigned compare from its operands. x86 `sp` shares its
+/// name with the 64-bit arm64 stack pointer, so next to a 16-bit
+/// register it is the 16-bit one.
+fn compare_width(lhs: &str, rhs: &str) -> Option<u32> {
+    match (register_width(lhs), register_width(rhs)) {
+        (Some(16), Some(_)) if rhs == "sp" => Some(16),
+        (Some(_), Some(16)) if lhs == "sp" => Some(16),
+        (Some(bits), _) | (None, Some(bits)) => Some(bits),
+        (None, None) => None,
     }
-    let bits = register_width(operand).or(width).unwrap_or(64);
+}
+
+fn unsigned_operand(operand: &str, bits: u32) -> String {
+    if let Some(value) = operand
+        .strip_prefix("0x")
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+    {
+        let mask = if bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        return format!("{:#x}", value & mask);
+    }
+    let bits = match register_width(operand) {
+        // See `compare_width` for `sp`.
+        Some(_) if operand == "sp" => bits,
+        Some(own) => own,
+        None => bits,
+    };
     format!("(uint{bits}_t){operand}")
 }
 
