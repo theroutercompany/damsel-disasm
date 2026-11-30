@@ -1,0 +1,627 @@
+//! Bridge contract tests: `refine --llm` against a loopback stub
+//! provider, and `frida` against a stub `frida` executable on PATH.
+//! No real network service, API key or Frida install is involved.
+
+use assert_cmd::cargo_bin;
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+/// A per-test directory, removed when the test ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "damsel-bridges-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn analyze_fixture(dir: &Path, name: &str) -> PathBuf {
+    let target = dir.join(name);
+    std::fs::copy(repo_root().join("fixtures/bin").join(name), &target).expect("copy fixture");
+    let status = Command::new(cargo_bin!("damsel-cli"))
+        .arg("analyze")
+        .arg(&target)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("analyze");
+    assert!(status.success(), "analyze failed");
+    target
+}
+
+fn stderr_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+// ---------------------------------------------------------------------
+// Loopback stub provider
+// ---------------------------------------------------------------------
+
+/// A stub LLM provider on a free loopback port. It answers every POST
+/// with whatever `respond` returns for the request body, records the
+/// bodies, and shuts down when dropped.
+struct StubProvider {
+    address: SocketAddr,
+    bodies: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StubProvider {
+    fn start(respond: impl Fn(&str) -> (u16, String) + Send + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback stub");
+        let address = listener.local_addr().expect("stub address");
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let bodies = Arc::clone(&bodies);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { continue };
+                    let Some(body) = read_request_body(&mut stream) else {
+                        continue;
+                    };
+                    let (status, reply) = respond(&body);
+                    bodies.lock().expect("bodies lock").push(body);
+                    let head = format!(
+                        "HTTP/1.1 {status} Stub\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        reply.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(reply.as_bytes());
+                    let _ = stream.flush();
+                }
+            })
+        };
+        Self {
+            address,
+            bodies,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}", self.address)
+    }
+
+    fn bodies(&self) -> Vec<String> {
+        self.bodies.lock().expect("bodies lock").clone()
+    }
+}
+
+impl Drop for StubProvider {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Wake the accept loop so it sees the stop flag.
+        let _ = TcpStream::connect(self.address);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Read one HTTP request and return its body (by Content-Length).
+fn read_request_body(stream: &mut TcpStream) -> Option<String> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .ok()?;
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let header_end = loop {
+        if let Some(position) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position + 4;
+        }
+        let size = stream.read(&mut chunk).ok()?;
+        if size == 0 {
+            return None;
+        }
+        data.extend_from_slice(&chunk[..size]);
+    };
+    let head = String::from_utf8_lossy(&data[..header_end]).to_ascii_lowercase();
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    while data.len() < header_end + length {
+        let size = stream.read(&mut chunk).ok()?;
+        if size == 0 {
+            return None;
+        }
+        data.extend_from_slice(&chunk[..size]);
+    }
+    Some(String::from_utf8_lossy(&data[header_end..header_end + length]).into_owned())
+}
+
+fn openai_completion(text: &str, finish_reason: &str) -> String {
+    serde_json::json!({
+        "id": "chatcmpl-stub",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": text},
+            "finish_reason": finish_reason,
+        }]
+    })
+    .to_string()
+}
+
+fn anthropic_completion(text: &str, stop_reason: &str) -> String {
+    serde_json::json!({
+        "id": "msg_stub",
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": stop_reason,
+    })
+    .to_string()
+}
+
+/// `damsel refine <target> --llm` pointed at the stub provider.
+fn refine_llm(target: &Path, stub: &StubProvider, provider: &str) -> Command {
+    let mut command = Command::new(cargo_bin!("damsel-cli"));
+    command
+        .arg("refine")
+        .arg(target)
+        .arg("--llm")
+        .env("DAMSEL_LLM_API_KEY", "stub-key")
+        .env("DAMSEL_LLM_MODEL", "stub-model")
+        .env("DAMSEL_LLM_BASE_URL", stub.base_url())
+        .env("DAMSEL_LLM_PROVIDER", provider)
+        .env_remove("DAMSEL_LLM_BATCH_SIZE");
+    command
+}
+
+/// The function addresses a request asks about (the JSON context list
+/// that follows the instructions in the prompt).
+fn prompt_addresses(request_body: &str) -> Vec<String> {
+    let body: Value = serde_json::from_str(request_body).expect("request body json");
+    let prompt = body["messages"][0]["content"].as_str().expect("prompt");
+    let (_, payload) = prompt.split_once("\n\n").expect("context list in prompt");
+    let contexts: Value = serde_json::from_str(payload).expect("context list json");
+    contexts
+        .as_array()
+        .expect("context array")
+        .iter()
+        .map(|context| context["address"].as_str().expect("address").to_string())
+        .collect()
+}
+
+fn annotation_values(target: &Path) -> Vec<String> {
+    let list = Command::new(cargo_bin!("damsel-cli"))
+        .arg("annotate")
+        .arg(target)
+        .arg("--list")
+        .arg("--format")
+        .arg("json")
+        .output()
+        .expect("annotate list");
+    assert!(list.status.success(), "{}", stderr_of(&list));
+    let body: Value = serde_json::from_slice(&list.stdout).expect("annotations json");
+    body["annotations"]
+        .as_array()
+        .expect("annotations")
+        .iter()
+        .filter_map(|annotation| annotation["value"].as_str().map(ToString::to_string))
+        .collect()
+}
+
+// ---------------------------------------------------------------------
+// refine --llm
+// ---------------------------------------------------------------------
+
+/// A provider error whose body has a multi-byte character across the
+/// excerpt limit is reported as a typed error, not a crash.
+#[test]
+fn llm_error_body_multibyte() {
+    let scratch = Scratch::new("error-body");
+    let target = analyze_fixture(scratch.path(), "arm64-stripped");
+
+    let mut body = String::from(r#"{"error":{"message":""#);
+    while body.len() < 299 {
+        body.push('x');
+    }
+    body.push_str("語語語 upstream overloaded\"}}");
+    assert!(
+        !body.is_char_boundary(300),
+        "the excerpt limit must fall inside a multi-byte character"
+    );
+
+    let stub = StubProvider::start(move |_| (500, body.clone()));
+    let output = refine_llm(&target, &stub, "openai")
+        .output()
+        .expect("refine --llm");
+    let stderr = stderr_of(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a provider error must be a typed error: {stderr}"
+    );
+    assert!(stderr.contains("refine_error"), "{stderr}");
+    assert!(stderr.contains("llm http 500"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(stub.bodies().len(), 1, "one request reached the stub");
+}
+
+/// A completion that stops before its JSON array is closed is an
+/// error. It must not be reported as "0 proposals".
+#[test]
+fn truncated_completion_is_error() {
+    let scratch = Scratch::new("truncated");
+    let target = analyze_fixture(scratch.path(), "arm64-stripped");
+
+    // One complete entry for the real stripped function, then the
+    // completion is cut off inside the next entry.
+    let cut_off = r#"[{"address":"0x1000004a0","name":"add_five_helper","evidence":"leaf arithmetic"},{"address":"0x1000004b"#;
+    let cases = [
+        ("openai", openai_completion(cut_off, "length")),
+        ("anthropic", anthropic_completion(cut_off, "max_tokens")),
+    ];
+    for (provider, response) in cases {
+        let stub = StubProvider::start(move |_| (200, response.clone()));
+        let output = refine_llm(&target, &stub, provider)
+            .arg("--apply")
+            .arg("--format")
+            .arg("json")
+            .output()
+            .expect("refine --llm");
+        let stderr = stderr_of(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{provider}: a cut-off completion must be an error, got stdout {} stderr {stderr}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(stderr.contains("refine_error"), "{provider}: {stderr}");
+        assert_eq!(stub.bodies().len(), 1, "{provider}: one request");
+    }
+    assert!(
+        annotation_values(&target).is_empty(),
+        "nothing is applied from a cut-off completion"
+    );
+}
+
+/// Contexts go to the provider in bounded batches, not in one request
+/// that grows with the number of unnamed functions.
+#[test]
+fn llm_contexts_are_batched() {
+    let scratch = Scratch::new("batched");
+    let target = analyze_fixture(scratch.path(), "arm64-stripped");
+
+    // The fixture has one unnamed function. Give two more functions
+    // placeholder names (as a name import from another tool does), so
+    // that three functions need a name.
+    for (function, placeholder) in [
+        ("_exported_sum", "sub_100000460"),
+        ("_main", "sub_1000004b8"),
+    ] {
+        let renamed = Command::new(cargo_bin!("damsel-cli"))
+            .arg("annotate")
+            .arg(&target)
+            .arg("--function")
+            .arg(function)
+            .arg("--rename")
+            .arg(placeholder)
+            .output()
+            .expect("annotate rename");
+        assert!(renamed.status.success(), "{}", stderr_of(&renamed));
+    }
+
+    let stub = StubProvider::start(|request| {
+        let entries: Vec<Value> = prompt_addresses(request)
+            .iter()
+            .map(|address| {
+                serde_json::json!({
+                    "address": address,
+                    "name": format!("named_{}", address.trim_start_matches("0x")),
+                    "evidence": "stub",
+                })
+            })
+            .collect();
+        let text = serde_json::to_string(&entries).expect("completion json");
+        (200, openai_completion(&text, "stop"))
+    });
+    let output = refine_llm(&target, &stub, "openai")
+        .env("DAMSEL_LLM_BATCH_SIZE", "2")
+        .arg("--format")
+        .arg("json")
+        .output()
+        .expect("refine --llm");
+    assert!(output.status.success(), "{}", stderr_of(&output));
+
+    let per_request: Vec<Vec<String>> = stub
+        .bodies()
+        .iter()
+        .map(|body| prompt_addresses(body))
+        .collect();
+    let mut asked: Vec<String> = per_request.iter().flatten().cloned().collect();
+    asked.sort();
+    assert_eq!(
+        asked,
+        ["0x100000460", "0x1000004a0", "0x1000004b8"],
+        "every unnamed function is asked about exactly once"
+    );
+    assert!(
+        per_request.iter().all(|addresses| addresses.len() <= 2),
+        "no request may carry more contexts than the batch bound: {per_request:?}"
+    );
+
+    // Proposals from every batch are merged into one report.
+    let body: Value = serde_json::from_slice(&output.stdout).expect("refine json");
+    assert_eq!(body["proposals"], 3, "{body:#?}");
+}
+
+// ---------------------------------------------------------------------
+// frida
+// ---------------------------------------------------------------------
+
+#[cfg(unix)]
+mod frida {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    fn write_executable(path: &Path, text: &str) {
+        std::fs::write(path, text).expect("write stub");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("mark stub executable");
+    }
+
+    /// PATH with `dir` in front, so the CLI finds the stub tool.
+    fn path_with(dir: &Path) -> std::ffi::OsString {
+        let mut entries = vec![dir.to_path_buf()];
+        if let Some(path) = std::env::var_os("PATH") {
+            entries.extend(std::env::split_paths(&path));
+        }
+        std::env::join_paths(entries).expect("PATH")
+    }
+
+    /// Shell fragment that puts the value of `-l` into `$script`.
+    const SCRIPT_ARGUMENT: &str = r#"script=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -l) script="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+"#;
+
+    fn damsel_frida(target: &Path, stub_dir: &Path) -> Command {
+        let mut command = Command::new(cargo_bin!("damsel-cli"));
+        command
+            .arg("frida")
+            .arg(target)
+            .env("PATH", path_with(stub_dir));
+        command
+    }
+
+    /// A stand-in for the Frida runtime: it runs the agent script the
+    /// CLI generated, with one fake class, and then calls every hook
+    /// the agent installed once.
+    const AGENT_HARNESS: &str = r#"
+const fs = require("fs");
+const vm = require("vm");
+const source = fs.readFileSync(process.argv[2], "utf8");
+const hooks = [];
+function pointer(text, isNull) {
+    return { isNull: () => isNull, toString: () => text };
+}
+const greeter = {
+    $className: "Greeter",
+    $ownMethods: ["- greet:", "+ shared"],
+    "- greet:": { implementation: pointer("0x100", false) },
+    "+ shared": { implementation: pointer("0x200", false) },
+};
+vm.runInNewContext(source, {
+    console,
+    Process: { enumerateModules: () => [{}, {}] },
+    ObjC: { available: true, classes: { Greeter: greeter } },
+    Interceptor: { attach: (target, callbacks) => hooks.push(callbacks) },
+});
+// self, _cmd, then three argument slots.
+const args = [
+    pointer("0x1", false),
+    pointer("0x2", false),
+    pointer("0x1000", false),
+    pointer("0x0", true),
+    pointer("0x3000", false),
+];
+for (const hook of hooks) hook.onEnter(args);
+"#;
+
+    /// The arguments the agent prints for a call come back as separate
+    /// values.
+    #[test]
+    fn frida_args_round_trip() {
+        let node = Command::new("node").arg("--version").output();
+        if !node.is_ok_and(|output| output.status.success()) {
+            eprintln!("skipping: node not on PATH (needed to run the generated agent)");
+            return;
+        }
+        let scratch = Scratch::new("frida-args");
+        let target = analyze_fixture(scratch.path(), "objc-sample");
+        let stubs = scratch.path().join("stubs");
+        std::fs::create_dir_all(&stubs).expect("stub dir");
+        let harness = stubs.join("harness.js");
+        std::fs::write(&harness, AGENT_HARNESS).expect("write harness");
+        write_executable(
+            &stubs.join("frida"),
+            &format!(
+                "#!/bin/sh\n{SCRIPT_ARGUMENT}exec node '{}' \"$script\"\n",
+                harness.display()
+            ),
+        );
+
+        let output = damsel_frida(&target, &stubs)
+            .arg("--class")
+            .arg("Greeter")
+            .arg("--format")
+            .arg("json")
+            .output()
+            .expect("frida");
+        assert!(output.status.success(), "{}", stderr_of(&output));
+        let body: Value = serde_json::from_slice(&output.stdout).expect("frida json");
+        let calls = body["calls"].as_array().expect("calls");
+        assert_eq!(calls.len(), 2, "{body:#?}");
+        assert_eq!(calls[0]["class_name"], "Greeter");
+        assert_eq!(calls[0]["method_name"], "greet:");
+        assert_eq!(calls[0]["is_class_method"], false);
+        assert_eq!(calls[1]["method_name"], "shared");
+        assert_eq!(calls[1]["is_class_method"], true);
+        for call in calls {
+            assert_eq!(
+                call["args"],
+                serde_json::json!(["0x1000", "NULL", "0x3000"]),
+                "each printed argument is one value: {call:#?}"
+            );
+        }
+    }
+
+    /// When the tool fails before the tracer is ready, the command
+    /// fails and shows the tool's message.
+    #[test]
+    fn frida_failure_is_error() {
+        let scratch = Scratch::new("frida-failure");
+        let target = analyze_fixture(scratch.path(), "objc-sample");
+        let stubs = scratch.path().join("stubs");
+        std::fs::create_dir_all(&stubs).expect("stub dir");
+        write_executable(
+            &stubs.join("frida"),
+            "#!/bin/sh\necho 'Failed to spawn: unable to find executable' >&2\nexit 1\n",
+        );
+
+        let output = damsel_frida(&target, &stubs).output().expect("frida");
+        let stderr = stderr_of(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "a failed tool run must be an error, got stdout {} stderr {stderr}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(stderr.contains("frida_error"), "{stderr}");
+        assert!(stderr.contains("Failed to spawn"), "{stderr}");
+    }
+
+    fn wait_for(path: &Path, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !path.exists() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The agent script is written to a new private file. A link that
+    /// already exists in the temporary directory is never written
+    /// through.
+    #[test]
+    fn agent_script_path_not_followed() {
+        let scratch = Scratch::new("frida-script");
+        let target = analyze_fixture(scratch.path(), "objc-sample");
+        let stubs = scratch.path().join("stubs");
+        let temp = scratch.path().join("tmp");
+        std::fs::create_dir_all(&stubs).expect("stub dir");
+        std::fs::create_dir_all(&temp).expect("temp dir");
+        let reached = scratch.path().join("tool-check-reached");
+        let gate = scratch.path().join("gate");
+        let record = scratch.path().join("script-record");
+        let bystander = scratch.path().join("bystander.txt");
+        std::fs::write(&bystander, "keep").expect("write bystander");
+
+        // The tool check runs before the script is written. This stub
+        // holds the CLI there until the test opens the gate.
+        write_executable(
+            &stubs.join("which"),
+            &format!(
+                "#!/bin/sh\n: > '{}'\nn=0\nwhile [ ! -e '{}' ] && [ \"$n\" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done\nexit 0\n",
+                reached.display(),
+                gate.display()
+            ),
+        );
+        // The stub tool records what it was given as the script.
+        write_executable(
+            &stubs.join("frida"),
+            &format!(
+                "#!/bin/sh\n{SCRIPT_ARGUMENT}{{ printf '%s\\n' \"$script\"; ls -ld \"$script\"; }} > '{}'\necho 'DAMSEL_FRIDA_READY 0'\n",
+                record.display()
+            ),
+        );
+
+        let child = damsel_frida(&target, &stubs)
+            .env("TMPDIR", &temp)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn frida command");
+        wait_for(&reached, "the tool check");
+        // A link that is already in place in the temporary directory
+        // before the script is written.
+        let link = temp.join(format!("damsel-frida-agent-{}.js", child.id()));
+        std::os::unix::fs::symlink(&bystander, &link).expect("create link");
+        std::fs::write(&gate, "").expect("open gate");
+        let output = child.wait_with_output().expect("frida command");
+        assert!(output.status.success(), "{}", stderr_of(&output));
+
+        assert_eq!(
+            std::fs::read_to_string(&bystander).expect("read bystander"),
+            "keep",
+            "a file behind an existing link must not be written"
+        );
+        let recorded = std::fs::read_to_string(&record).expect("script record");
+        let mut lines = recorded.lines();
+        let script_path = PathBuf::from(lines.next().expect("script path"));
+        let listing = lines.next().expect("script listing");
+        assert_ne!(
+            script_path, link,
+            "the script path is not the existing link"
+        );
+        assert!(
+            listing.starts_with("-rw-------"),
+            "the script is a regular file that only its owner can read: {listing}"
+        );
+        assert!(
+            !script_path.exists(),
+            "the script is removed after the run: {}",
+            script_path.display()
+        );
+        assert!(
+            link.symlink_metadata().is_ok(),
+            "an entry the CLI did not create is left alone"
+        );
+    }
+}
