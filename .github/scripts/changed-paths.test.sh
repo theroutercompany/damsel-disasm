@@ -53,6 +53,15 @@ check "true true" fixtures/README.md
 check "true true" .github/workflows/verify.yml
 check "true true" .github/scripts/changed-paths.sh
 check "false false" .github/workflows/fixture-build.yml
+check "false false" .github/workflows/pr-issue-link.yml
+check "false false" .github/ISSUE_TEMPLATE/change.md
+
+# Every crate manifest counts, since a feature change there rebuilds the CLI.
+check "true true" damsel-core/Cargo.toml
+
+# Near misses stay out of the Swift rule.
+check "true false" damsel-cli/tests/ui_api.rs
+check "true false" damsel-cli/build.rs
 
 if [ "${failures}" -ne 0 ]; then
   echo "${failures} case(s) failed"
