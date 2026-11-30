@@ -504,3 +504,65 @@ impl TypedStore for SqliteStore {
             .collect())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{AnalysisProjectMeta, Create, ProjectId, is_project_store, open_store};
+    use rusqlite::Connection;
+    use std::path::Path;
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Runs the check and asserts it left the directory exactly as it was.
+    fn check(path: &Path) -> bool {
+        let dir = path.parent().unwrap();
+        let before = entries(dir);
+        let result = is_project_store(path);
+        assert_eq!(entries(dir), before, "the check changed {}", dir.display());
+        result
+    }
+
+    #[test]
+    fn project_store_check_accepts_damsel_and_empty_schemas_only() {
+        let root = tempfile::tempdir().unwrap();
+
+        let damsel = root.path().join("damsel/project.db");
+        let meta = AnalysisProjectMeta {
+            project_id: ProjectId::new("p"),
+            name: "p".to_string(),
+            analyzer_version: "test".to_string(),
+        };
+        drop(open_store(&damsel, Create::New, &meta).unwrap());
+        assert!(check(&damsel));
+
+        // A crash right after the journal-mode pragma: header, no tables.
+        let empty = root.path().join("empty/project.db");
+        std::fs::create_dir_all(empty.parent().unwrap()).unwrap();
+        let conn = Connection::open(&empty).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        drop(conn);
+        assert!(check(&empty));
+
+        let foreign = root.path().join("foreign/project.db");
+        std::fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+        let conn = Connection::open(&foreign).unwrap();
+        conn.execute_batch("CREATE TABLE notes(body); INSERT INTO notes VALUES ('x');")
+            .unwrap();
+        drop(conn);
+        assert!(!check(&foreign));
+
+        let garbage = root.path().join("garbage/project.db");
+        std::fs::create_dir_all(garbage.parent().unwrap()).unwrap();
+        std::fs::write(&garbage, vec![0xa5; 8192]).unwrap();
+        assert!(!check(&garbage));
+
+        assert!(!check(&root.path().join("garbage/missing.db")));
+    }
+}

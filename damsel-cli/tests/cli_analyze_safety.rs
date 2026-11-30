@@ -225,9 +225,110 @@ fn refresh_refuses_symlinked_project_dir() {
     assert_refused(&output, &real.join("project.db"));
 }
 
+/// A valid two-page SQLite database holding one table (`notes`) that is not
+/// damsel's, as another application would leave it. Built by hand so the
+/// test needs no SQLite library; `sqlite3 <file> .schema` prints
+/// `CREATE TABLE notes(body);` and `PRAGMA integrity_check` prints `ok`.
+fn foreign_sqlite_db() -> Vec<u8> {
+    const PAGE: usize = 4096;
+    let mut db = vec![0u8; 2 * PAGE];
+    db[..16].copy_from_slice(b"SQLite format 3\0");
+    db[16..18].copy_from_slice(&(PAGE as u16).to_be_bytes());
+    db[18] = 1; // legacy write format
+    db[19] = 1; // legacy read format
+    db[21] = 64; // max embedded payload fraction
+    db[22] = 32; // min embedded payload fraction
+    db[23] = 32; // leaf payload fraction
+    db[24..28].copy_from_slice(&1u32.to_be_bytes()); // change counter
+    db[28..32].copy_from_slice(&2u32.to_be_bytes()); // size in pages
+    db[40..44].copy_from_slice(&1u32.to_be_bytes()); // schema cookie
+    db[44..48].copy_from_slice(&4u32.to_be_bytes()); // schema format
+    db[56..60].copy_from_slice(&1u32.to_be_bytes()); // UTF-8
+    db[92..96].copy_from_slice(&1u32.to_be_bytes()); // version-valid-for
+    db[96..100].copy_from_slice(&3_045_000u32.to_be_bytes());
+
+    // Page 1: the schema table, one row ("table", "notes", "notes", 2, sql).
+    let sql = b"CREATE TABLE notes(body)";
+    let mut record = vec![6, 23, 23, 23, 1, (sql.len() * 2 + 13) as u8];
+    record.extend_from_slice(b"tablenotesnotes");
+    record.push(2);
+    record.extend_from_slice(sql);
+    let mut cell = vec![record.len() as u8, 1];
+    cell.extend_from_slice(&record);
+    let start = PAGE - cell.len();
+    db[start..PAGE].copy_from_slice(&cell);
+    db[100] = 0x0d; // leaf table b-tree page
+    db[103..105].copy_from_slice(&1u16.to_be_bytes()); // one cell
+    db[105..107].copy_from_slice(&(start as u16).to_be_bytes());
+    db[108..110].copy_from_slice(&(start as u16).to_be_bytes());
+
+    // Page 2: the empty `notes` table.
+    db[PAGE] = 0x0d;
+    db[PAGE + 5..PAGE + 7].copy_from_slice(&(PAGE as u16).to_be_bytes());
+    db
+}
+
+/// A directory that holds another application's SQLite `project.db`.
+fn make_foreign_sqlite_decoy(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).expect("create decoy dir");
+    let db = dir.join("project.db");
+    std::fs::write(&db, foreign_sqlite_db()).expect("write foreign db");
+    db
+}
+
+#[test]
+fn refresh_refuses_foreign_sqlite_project_db() {
+    let dir = scratch("refresh-foreign-sqlite");
+    let target = dir.join("tool");
+    copy_fixture(SYMBOLIZED, &target);
+    let project = dir.join("tool.damsel");
+    let sentinel = make_foreign_sqlite_decoy(&project);
+    let before = std::fs::read_dir(&project).unwrap().count();
+
+    let output = damsel()
+        .arg("analyze")
+        .arg(&target)
+        .arg("--refresh")
+        .output()
+        .unwrap();
+    assert_refused(&output, &sentinel);
+    assert_eq!(std::fs::read(&sentinel).unwrap(), foreign_sqlite_db());
+    let after = std::fs::read_dir(&project).unwrap().count();
+    assert_eq!(after, before, "the check left SQLite side files behind");
+}
+
+/// A user file named `target.json` inside a Mach-O project (which never
+/// writes one) is not a damsel descriptor, so it blocks the refresh.
+#[test]
+fn refresh_refuses_user_target_json() {
+    let dir = scratch("refresh-user-target");
+    let target = dir.join("tool");
+    copy_fixture(SYMBOLIZED, &target);
+    damsel().arg("analyze").arg(&target).assert().success();
+    let sentinel = dir.join("tool.damsel/target.json");
+    std::fs::write(&sentinel, "{\"user\": true}").unwrap();
+
+    let output = damsel()
+        .arg("analyze")
+        .arg(&target)
+        .arg("--refresh")
+        .output()
+        .unwrap();
+    assert_refused(&output, &sentinel);
+}
+
 #[test]
 fn batch_refuses_non_project_dir() {
-    let dir = scratch("batch-decoy");
+    assert_batch_refuses("batch-decoy", make_decoy);
+}
+
+#[test]
+fn batch_refuses_foreign_sqlite_dir() {
+    assert_batch_refuses("batch-foreign-sqlite", make_foreign_sqlite_decoy);
+}
+
+fn assert_batch_refuses(scratch_name: &str, make_decoy: fn(&Path) -> PathBuf) {
+    let dir = scratch(scratch_name);
     let target = dir.join("tool");
     copy_fixture(SYMBOLIZED, &target);
     let out = dir.join("out");
