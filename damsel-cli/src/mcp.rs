@@ -7,7 +7,20 @@
 
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Rows a list tool returns when the call gives no `limit`.
+const DEFAULT_ROW_LIMIT: usize = 100;
+/// `damsel_search` keeps its earlier default.
+const SEARCH_DEFAULT_ROW_LIMIT: usize = 50;
+/// Largest `limit` a list tool honours; a larger one is lowered to it.
+const MAX_ROW_LIMIT: usize = 1000;
+/// Result size bound when the call gives no `max_bytes`.
+const DEFAULT_MAX_BYTES: usize = 64 * 1024;
+/// Smallest `max_bytes` a call may give.
+const MIN_MAX_BYTES: usize = 1024;
+/// Appended to a plain-text result that was cut to `max_bytes`.
+const TEXT_TRUNCATION_MARK: &str = "\n[truncated by max_bytes]";
 
 pub(crate) struct McpConfig {
     /// Reserved: default project for tools that accept relative targets.
@@ -23,6 +36,36 @@ pub(crate) struct McpState {
     stores: std::collections::HashMap<PathBuf, damsel_project::StoreHandle>,
     images: std::collections::HashMap<PathBuf, damsel_core::BinaryImage>,
     sessions: std::collections::HashMap<PathBuf, damsel_macho::SharedCacheSession>,
+    /// The `project.db` each project's cached store and image belong to.
+    identities: std::collections::HashMap<PathBuf, StoreIdentity>,
+}
+
+/// Which file `project.db` is. A project that is analyzed again gets a
+/// new database file, so a change means the cached store and image are
+/// stale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StoreIdentity {
+    device: u64,
+    inode: u64,
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+fn store_identity(project_dir: &Path) -> Option<StoreIdentity> {
+    let metadata = std::fs::metadata(project_dir.join("project.db")).ok()?;
+    #[cfg(unix)]
+    let (device, inode) = {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev(), metadata.ino())
+    };
+    #[cfg(not(unix))]
+    let (device, inode) = (0, 0);
+    Some(StoreIdentity {
+        device,
+        inode,
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+    })
 }
 
 impl McpState {
@@ -31,6 +74,33 @@ impl McpState {
             stores: std::collections::HashMap::new(),
             images: std::collections::HashMap::new(),
             sessions: std::collections::HashMap::new(),
+            identities: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Drop the cached store and image of a project whose `project.db`
+    /// is no longer the file they were built from.
+    fn drop_stale(&mut self, dir: &Path) {
+        let current = store_identity(dir);
+        if self.identities.get(dir) == current.as_ref() {
+            return;
+        }
+        self.stores.remove(dir);
+        self.images.remove(dir);
+        match current {
+            Some(identity) => self.identities.insert(dir.to_path_buf(), identity),
+            None => self.identities.remove(dir),
+        };
+    }
+
+    /// A write through the cached store can change the modification time
+    /// and size of the same database file. That is not a new project.
+    fn note_own_write(&mut self, dir: &Path) {
+        if let (Some(known), Some(current)) = (self.identities.get_mut(dir), store_identity(dir))
+            && known.device == current.device
+            && known.inode == current.inode
+        {
+            *known = current;
         }
     }
 
@@ -45,6 +115,7 @@ impl McpState {
         f: impl FnOnce(&damsel_project::StoreHandle) -> Result<R, String>,
     ) -> Result<R, String> {
         let dir = self.project_dir(project)?;
+        self.drop_stale(&dir);
         if !self.stores.contains_key(&dir) {
             let meta = damsel_project::AnalysisProjectMeta {
                 project_id: damsel_project::ProjectId::new("mcp"),
@@ -69,6 +140,7 @@ impl McpState {
         f: impl FnOnce(&mut damsel_project::StoreHandle) -> Result<R, String>,
     ) -> Result<R, String> {
         let dir = self.project_dir(project)?;
+        self.drop_stale(&dir);
         if !self.stores.contains_key(&dir) {
             let meta = damsel_project::AnalysisProjectMeta {
                 project_id: damsel_project::ProjectId::new("mcp"),
@@ -83,7 +155,9 @@ impl McpState {
             .map_err(|e| e.to_string())?;
             self.stores.insert(dir.clone(), store);
         }
-        f(self.stores.get_mut(&dir).expect("just inserted"))
+        let result = f(self.stores.get_mut(&dir).expect("just inserted"));
+        self.note_own_write(&dir);
+        result
     }
 
     /// The analyzed image for a project, materialized once and cached.
@@ -91,6 +165,7 @@ impl McpState {
     /// second image from the same cache skips the subcache reads.
     fn image_for(&mut self, project: &str) -> Result<damsel_core::BinaryImage, String> {
         let dir = self.project_dir(project)?;
+        self.drop_stale(&dir);
         if let Some(image) = self.images.get(&dir) {
             return Ok(image.clone());
         }
@@ -128,10 +203,21 @@ pub(crate) fn run_mcp(config: McpConfig) -> Result<(), crate::CliRunError> {
     let mut writer = stdout.lock();
     let mut state = McpState::new();
 
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        let Ok(request) = serde_json::from_str::<Value>(&line) else {
-            continue;
+    let mut reader = stdin.lock();
+    let mut raw: Vec<u8> = Vec::new();
+    loop {
+        raw.clear();
+        match reader.read_until(b'\n', &mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let request = match parse_request_line(&raw) {
+            Ok(Some(request)) => request,
+            Ok(None) => continue,
+            Err(reply) => {
+                write_message(&mut writer, &reply);
+                continue;
+            }
         };
 
         let method = request.get("method").and_then(|m| m.as_str()).unwrap_or("");
@@ -151,15 +237,54 @@ pub(crate) fn run_mcp(config: McpConfig) -> Result<(), crate::CliRunError> {
 
         if let (Some(mut response), Some(request_id)) = (response, id_value) {
             response["id"] = request_id;
-            let _ = writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&response).unwrap_or_default()
-            );
-            let _ = writer.flush();
+            write_message(&mut writer, &response);
         }
     }
     Ok(())
+}
+
+fn write_message(writer: &mut impl Write, message: &Value) {
+    let _ = writeln!(
+        writer,
+        "{}",
+        serde_json::to_string(message).unwrap_or_default()
+    );
+    let _ = writer.flush();
+}
+
+/// One input line as a request. `Ok(None)` is an empty line. `Err` holds
+/// the JSON-RPC parse-error reply (-32700) for a line that is not JSON.
+fn parse_request_line(raw: &[u8]) -> Result<Option<Value>, Value> {
+    let parse_error = |id: Value, detail: &str| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32700, "message": format!("parse error: {detail}") }
+        })
+    };
+    let Ok(line) = std::str::from_utf8(raw) else {
+        // JSON is UTF-8, so this line is not a request and is not run
+        // with replaced bytes. The lossy text only recovers the id, so
+        // that a client waiting for this request gets its answer. An id
+        // that itself held the bad bytes cannot be recovered.
+        let lossy = String::from_utf8_lossy(raw);
+        let id = serde_json::from_str::<Value>(&lossy)
+            .ok()
+            .and_then(|request| request.get("id").cloned())
+            .filter(|id| match id {
+                Value::Number(_) => true,
+                Value::String(text) => !text.contains(char::REPLACEMENT_CHARACTER),
+                _ => false,
+            })
+            .unwrap_or(Value::Null);
+        return Err(parse_error(id, "the request is not valid UTF-8"));
+    };
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str::<Value>(line)
+        .map(Some)
+        .map_err(|error| parse_error(Value::Null, &error.to_string()))
 }
 
 fn handle_initialize() -> Option<Value> {
@@ -193,7 +318,9 @@ fn handle_list_tools() -> Value {
                     "type": "object",
                     "properties": {
                         "project": { "type": "string", "description": "Path to the .damsel directory or target" },
-                        "name": { "type": "string", "description": "Filter by name substring" }
+                        "name": { "type": "string", "description": "Filter by name substring" },
+                        "limit": { "type": "integer", "minimum": 0, "description": "Maximum rows (default 100, maximum 1000)" },
+                        "offset": { "type": "integer", "minimum": 0, "description": "Rows to skip before the first returned row (default 0). To read on, add the number of rows returned so far." }
                     },
                     "required": ["project"]
                 })),
@@ -201,8 +328,11 @@ fn handle_list_tools() -> Value {
                     "type": "object",
                     "properties": {
                         "project": { "type": "string" },
-                        "to": { "type": "string", "description": "Target address (0x…)" },
-                        "from": { "type": "string", "description": "Source address (0x…)" }
+                        "to": { "type": "string", "description": "Target: an address (0x… or decimal), or the exact name or id of an object without an address, such as an import (`_puts` or `import:_puts`)" },
+                        "from": { "type": "string", "description": "Source: an address (0x… or decimal), or an exact object name or id" },
+                        "kind": { "type": "string", "description": "Filter by xref kind (call, branch, data, import, …)" },
+                        "limit": { "type": "integer", "minimum": 0, "description": "Maximum rows (default 100, maximum 1000)" },
+                        "offset": { "type": "integer", "minimum": 0, "description": "Rows to skip before the first returned row (default 0). To read on, add the number of rows returned so far." }
                     },
                     "required": ["project"]
                 })),
@@ -210,7 +340,10 @@ fn handle_list_tools() -> Value {
                     "type": "object",
                     "properties": {
                         "project": { "type": "string" },
-                        "query": { "type": "string" }
+                        "query": { "type": "string" },
+                        "kind": { "type": "string", "description": "Restrict to one kind (function, symbol, import, section)" },
+                        "limit": { "type": "integer", "minimum": 0, "description": "Maximum rows (default 50, maximum 1000)" },
+                        "offset": { "type": "integer", "minimum": 0, "description": "Rows to skip before the first returned row (default 0). To read on, add the number of rows returned so far." }
                     },
                     "required": ["project", "query"]
                 })),
@@ -219,7 +352,8 @@ fn handle_list_tools() -> Value {
                     "properties": {
                         "project": { "type": "string" },
                         "class": { "type": "string", "description": "Filter by class (url, path, format, selector_like)" },
-                        "limit": { "type": "integer", "description": "Maximum rows" }
+                        "limit": { "type": "integer", "minimum": 0, "description": "Maximum rows (default 100, maximum 1000)" },
+                        "offset": { "type": "integer", "minimum": 0, "description": "Rows to skip before the first returned row (default 0). To read on, add the number of rows returned so far." }
                     },
                     "required": ["project"]
                 })),
@@ -314,12 +448,79 @@ fn handle_list_tools() -> Value {
     });
     // Every tool returns a JSON document; declare a permissive output
     // schema so typed clients accept the structuredContent payloads.
+    // Every tool also takes the result size bound.
     if let Some(tools) = list["result"]["tools"].as_array_mut() {
         for entry in tools {
             entry["outputSchema"] = json!({ "type": "object" });
+            entry["inputSchema"]["properties"]["max_bytes"] = json!({
+                "type": "integer",
+                "minimum": MIN_MAX_BYTES,
+                "description": "Largest result text in bytes (default 65536); the reply holds the same document once more as structuredContent. A larger result loses rows from the end of its largest list, then the end of its longest text, and carries `truncated: true` with `omitted_rows` or `omitted_bytes`."
+            });
         }
     }
     list
+}
+
+/// The input schema of a listed tool.
+fn tool_input_schema(name: &str) -> Option<Value> {
+    handle_list_tools()["result"]["tools"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["name"] == name)
+        .map(|entry| entry["inputSchema"].clone())
+}
+
+/// Check a call against the tool's schema before the tool runs: every
+/// required argument is present, and every declared argument that is
+/// given has the declared type. `null` counts as "not given".
+fn validate_arguments(schema: &Value, arguments: &Value) -> Result<(), String> {
+    let Some(given) = arguments.as_object() else {
+        return Err("arguments must be an object".to_string());
+    };
+    for required in schema["required"].as_array().into_iter().flatten() {
+        let Some(name) = required.as_str() else {
+            continue;
+        };
+        match given.get(name) {
+            None | Some(Value::Null) => {
+                return Err(format!("missing required argument `{name}`"));
+            }
+            Some(Value::String(text)) if text.is_empty() => {
+                return Err(format!("argument `{name}` must not be empty"));
+            }
+            Some(_) => {}
+        }
+    }
+    for (name, value) in given {
+        if value.is_null() {
+            continue;
+        }
+        let Some(declared) = schema["properties"].get(name) else {
+            continue;
+        };
+        let (matches, expected) = match declared["type"].as_str() {
+            Some("string") => (value.is_string(), "a string"),
+            Some("boolean") => (value.is_boolean(), "a boolean"),
+            Some("number") => (value.is_number(), "a number"),
+            Some("integer") => (
+                value.is_u64()
+                    || value.is_i64()
+                    || value.as_f64().is_some_and(|number| number.fract() == 0.0),
+                "an integer",
+            ),
+            _ => (true, ""),
+        };
+        if !matches {
+            return Err(format!("argument `{name}` must be {expected}"));
+        }
+        if let (Some(minimum), Some(number)) = (declared["minimum"].as_f64(), value.as_f64())
+            && number < minimum
+        {
+            return Err(format!("argument `{name}` must be at least {minimum}"));
+        }
+    }
+    Ok(())
 }
 
 fn tool(name: &str, description: &str, schema: Value) -> Value {
@@ -328,94 +529,365 @@ fn tool(name: &str, description: &str, schema: Value) -> Value {
 
 fn handle_call_tool(params: &Value, _config: &McpConfig, state: &mut McpState) -> Value {
     let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
-    let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+    let arguments = params
+        .get("arguments")
+        .filter(|arguments| !arguments.is_null())
+        .cloned()
+        .unwrap_or(json!({}));
 
-    let result = match name {
-        "damsel_analyze" => {
-            let path = get_str(&arguments, "path");
-            match arguments.get("image").and_then(|v| v.as_str()) {
-                Some(image) => run_cli(&["analyze", path, "--image", image]),
-                None => run_cli(&["analyze", path]),
-            }
-        }
-        // In-process tools: typed reads and mutations over the project
-        // store, no subprocess per call (plan feature 19, slice 1).
-        "damsel_functions" => in_process_functions(state, &arguments),
-        "damsel_xrefs" => in_process_xrefs(state, &arguments),
-        "damsel_search" => in_process_search(state, &arguments),
-        "damsel_strings" => in_process_strings(state, &arguments),
-        "damsel_summary" => in_process_summary(state, &arguments),
-        "damsel_annotate" => in_process_annotate(state, &arguments),
-        "damsel_annotate_undo" => in_process_annotate_undo(state, &arguments),
-        "damsel_decompile" => in_process_decompile(state, &arguments),
-        "damsel_recon" => run_cli(&["recon", get_str(&arguments, "path")]),
-        "damsel_diff" => run_cli(&[
-            "diff",
-            get_str(&arguments, "left"),
-            get_str(&arguments, "right"),
-        ]),
-        "damsel_identify" => {
-            let mut args = vec![
-                "identify".to_string(),
-                get_str(&arguments, "project").to_string(),
-            ];
-            if let Some(corpus) = arguments.get("corpus").and_then(|v| v.as_str()) {
-                args.push("--corpus".to_string());
-                args.push(corpus.to_string());
-            }
-            if let Some(threshold) = arguments.get("threshold").and_then(|v| v.as_f64()) {
-                args.push("--threshold".to_string());
-                args.push(threshold.to_string());
-            }
-            let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-            run_cli(&refs)
-        }
-        "damsel_corpus_export" => {
-            let args = [
-                "corpus-export",
-                get_str(&arguments, "project"),
-                "--out",
-                get_str(&arguments, "out"),
-                "--library",
-                get_str(&arguments, "library"),
-            ];
-            run_cli(&args)
-        }
-        _ => Err(format!("unknown tool: {name}")),
+    let checked = match tool_input_schema(name) {
+        Some(schema) => validate_arguments(&schema, &arguments),
+        None => Err(format!("unknown tool: {name}")),
     };
+    // An invalid call has no usable `max_bytes`, so its error message
+    // gets the default bound.
+    let max_bytes = match &checked {
+        Ok(()) => get_usize(&arguments, "max_bytes").unwrap_or(DEFAULT_MAX_BYTES),
+        Err(_) => DEFAULT_MAX_BYTES,
+    };
+    let result = checked.and_then(|()| call_tool(name, &arguments, state));
 
-    match result {
-        Ok(output) => {
+    match result.map(|output| bound_output(output, max_bytes)) {
+        Ok((text, structured)) => {
             // Typed clients get structuredContent (the tools emit JSON);
             // text-only clients keep the raw JSON string.
             let mut result = json!({
-                "content": [{ "type": "text", "text": output }],
+                "content": [{ "type": "text", "text": text }],
                 "isError": false
             });
-            if let Ok(parsed) =
-                serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap_or(""))
-            {
-                result["structuredContent"] = parsed;
+            if let Some(structured) = structured {
+                result["structuredContent"] = structured;
             }
             json!({ "jsonrpc": "2.0", "result": result })
         }
         Err(error) => json!({
             "jsonrpc": "2.0",
             "result": {
-                "content": [{ "type": "text", "text": error }],
+                "content": [{ "type": "text", "text": truncate_text(error, max_bytes) }],
                 "isError": true
             }
         }),
     }
 }
 
+fn call_tool(name: &str, arguments: &Value, state: &mut McpState) -> Result<String, String> {
+    match name {
+        "damsel_analyze" => {
+            let mut options = Vec::new();
+            if let Some(image) = arguments.get("image").and_then(|v| v.as_str()) {
+                options.push(format!("--image={image}"));
+            }
+            run_cli("analyze", &options, &[get_str(arguments, "path")])
+        }
+        // In-process tools: typed reads and mutations over the project
+        // store, no subprocess per call (plan feature 19, slice 1).
+        "damsel_functions" => in_process_functions(state, arguments),
+        "damsel_xrefs" => in_process_xrefs(state, arguments),
+        "damsel_search" => in_process_search(state, arguments),
+        "damsel_strings" => in_process_strings(state, arguments),
+        "damsel_summary" => in_process_summary(state, arguments),
+        "damsel_annotate" => in_process_annotate(state, arguments),
+        "damsel_annotate_undo" => in_process_annotate_undo(state, arguments),
+        "damsel_decompile" => in_process_decompile(state, arguments),
+        "damsel_recon" => run_cli("recon", &[], &[get_str(arguments, "path")]),
+        "damsel_diff" => run_cli(
+            "diff",
+            &[],
+            &[get_str(arguments, "left"), get_str(arguments, "right")],
+        ),
+        "damsel_identify" => {
+            let mut options = Vec::new();
+            if let Some(corpus) = arguments.get("corpus").and_then(|v| v.as_str()) {
+                options.push(format!("--corpus={corpus}"));
+            }
+            if let Some(threshold) = arguments.get("threshold").and_then(|v| v.as_f64()) {
+                options.push(format!("--threshold={threshold}"));
+            }
+            run_cli("identify", &options, &[get_str(arguments, "project")])
+        }
+        "damsel_refine" => {
+            let mut options = Vec::new();
+            for (key, flag) in [("apply", "--apply"), ("llm", "--llm")] {
+                if arguments.get(key).and_then(|v| v.as_bool()) == Some(true) {
+                    options.push(flag.to_string());
+                }
+            }
+            run_cli("refine", &options, &[get_str(arguments, "project")])
+        }
+        "damsel_query" => {
+            let mut options = Vec::new();
+            for (key, flag) in [
+                ("from", "--from"),
+                ("to", "--to"),
+                ("callers_of", "--callers-of"),
+                ("taint_from", "--taint-from"),
+                ("taint_to", "--taint-to"),
+            ] {
+                if let Some(value) = arguments.get(key).and_then(|v| v.as_str()) {
+                    options.push(format!("{flag}={value}"));
+                }
+            }
+            run_cli("query", &options, &[get_str(arguments, "project")])
+        }
+        "damsel_corpus_export" => {
+            let options = [
+                format!("--out={}", get_str(arguments, "out")),
+                format!("--library={}", get_str(arguments, "library")),
+            ];
+            run_cli("corpus-export", &options, &[get_str(arguments, "project")])
+        }
+        _ => Err(format!("unknown tool: {name}")),
+    }
+}
+
+/// Keep a tool result within `max_bytes`. Returns the result text and,
+/// when the text is a JSON document, its parsed form. The tool has run
+/// by now and may have changed the project, so a result that is too
+/// large is shortened, never turned into an error.
+fn bound_output(output: String, max_bytes: usize) -> (String, Option<Value>) {
+    let parsed = serde_json::from_str::<Value>(&output).ok();
+    if output.len() <= max_bytes {
+        return (output, parsed);
+    }
+    match parsed {
+        Some(mut document) if document.is_object() => {
+            shrink_to_fit(&mut document, max_bytes, output.len());
+            (document.to_string(), Some(document))
+        }
+        _ => (truncate_text(output, max_bytes), None),
+    }
+}
+
+/// Shorten `document` until its serialized form fits `max_bytes`:
+///
+/// 1. Drop rows from the end of the largest array. `omitted_rows` maps
+///    the JSON pointer of each shortened array to the rows dropped.
+/// 2. When no array holds a row, cut the end of the longest string.
+///    `omitted_bytes` maps its JSON pointer to the bytes cut. The
+///    top-level `command` is never cut.
+/// 3. When nothing is left to shorten, replace the document by
+///    `command`, the size of the full result and the bound.
+///
+/// In every case the document carries `truncated: true`.
+fn shrink_to_fit(document: &mut Value, max_bytes: usize, original_len: usize) {
+    let mut omitted_rows: std::collections::BTreeMap<String, u64> =
+        std::collections::BTreeMap::new();
+    let mut omitted_bytes: std::collections::BTreeMap<String, u64> =
+        std::collections::BTreeMap::new();
+    loop {
+        let size = document.to_string().len();
+        if size <= max_bytes {
+            return;
+        }
+        // The marker fields set below cost bytes too; the next round
+        // pays for them. Every round drops at least one row or cuts at
+        // least one byte, so the loop ends.
+        let excess = size - max_bytes;
+
+        let mut largest: Option<(String, usize)> = None;
+        find_largest_array(document, &mut String::new(), &mut largest);
+        let rows = largest
+            .as_ref()
+            .and_then(|(pointer, _)| document.pointer_mut(pointer))
+            .and_then(Value::as_array_mut);
+        if let (Some((pointer, _)), Some(rows)) = (&largest, rows) {
+            // A dropped row frees its own bytes and one separator.
+            let mut freed = 0usize;
+            let mut dropped = 0u64;
+            while freed < excess {
+                let Some(row) = rows.pop() else { break };
+                freed += row.to_string().len() + 1;
+                dropped += 1;
+            }
+            *omitted_rows.entry(pointer.clone()).or_insert(0) += dropped;
+            document["truncated"] = json!(true);
+            document["omitted_rows"] = json!(omitted_rows);
+            continue;
+        }
+
+        let mut longest: Option<(String, usize)> = None;
+        find_longest_string(document, &mut String::new(), &mut longest);
+        let text = longest
+            .as_ref()
+            .and_then(|(pointer, _)| document.pointer_mut(pointer));
+        if let (Some((pointer, _)), Some(Value::String(text))) = (&longest, text) {
+            // A byte of the string is at least one byte of the
+            // serialized form, so cutting `excess` bytes is enough.
+            let mut keep = text.len().saturating_sub(excess);
+            while !text.is_char_boundary(keep) {
+                keep -= 1;
+            }
+            *omitted_bytes.entry(pointer.clone()).or_insert(0) += (text.len() - keep) as u64;
+            text.truncate(keep);
+            document["truncated"] = json!(true);
+            document["omitted_bytes"] = json!(omitted_bytes);
+            continue;
+        }
+
+        let mut short = json!({
+            "truncated": true,
+            "result_bytes": original_len,
+            "max_bytes": max_bytes,
+        });
+        if let Some(command) = document
+            .get("command")
+            .and_then(Value::as_str)
+            .filter(|command| command.len() <= 64)
+        {
+            short["command"] = json!(command);
+        }
+        *document = short;
+        return;
+    }
+}
+
+/// The non-empty array with the longest serialized form, as a JSON
+/// pointer and its length in bytes.
+fn find_largest_array(value: &Value, pointer: &mut String, largest: &mut Option<(String, usize)>) {
+    let base = pointer.len();
+    match value {
+        Value::Array(items) => {
+            if !items.is_empty() {
+                let size = value.to_string().len();
+                if largest.as_ref().is_none_or(|(_, best)| size > *best) {
+                    *largest = Some((pointer.clone(), size));
+                }
+            }
+            for (index, item) in items.iter().enumerate() {
+                if item.is_array() || item.is_object() {
+                    pointer.push_str(&format!("/{index}"));
+                    find_largest_array(item, pointer, largest);
+                    pointer.truncate(base);
+                }
+            }
+        }
+        Value::Object(fields) => {
+            for (key, item) in fields {
+                if item.is_array() || item.is_object() {
+                    pointer.push('/');
+                    pointer.push_str(&key.replace('~', "~0").replace('/', "~1"));
+                    find_largest_array(item, pointer, largest);
+                    pointer.truncate(base);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The longest non-empty string value, as a JSON pointer and its length
+/// in bytes. The top-level `command` is not a candidate.
+fn find_longest_string(value: &Value, pointer: &mut String, longest: &mut Option<(String, usize)>) {
+    let base = pointer.len();
+    match value {
+        Value::String(text) => {
+            if !text.is_empty()
+                && pointer != "/command"
+                && longest.as_ref().is_none_or(|(_, best)| text.len() > *best)
+            {
+                *longest = Some((pointer.clone(), text.len()));
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                pointer.push_str(&format!("/{index}"));
+                find_longest_string(item, pointer, longest);
+                pointer.truncate(base);
+            }
+        }
+        Value::Object(fields) => {
+            for (key, item) in fields {
+                pointer.push('/');
+                pointer.push_str(&key.replace('~', "~0").replace('/', "~1"));
+                find_longest_string(item, pointer, longest);
+                pointer.truncate(base);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Cut plain text to `max_bytes` at a character boundary and mark it.
+fn truncate_text(text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes.saturating_sub(TEXT_TRUNCATION_MARK.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{TEXT_TRUNCATION_MARK}", &text[..end])
+}
+
+/// The rows of a filtered listing that one list tool call returns:
+/// `limit` rows, starting after `offset` rows.
+struct Page {
+    offset: usize,
+    limit: usize,
+}
+
+impl Page {
+    fn of(arguments: &Value, default_limit: usize) -> Self {
+        Self {
+            offset: get_usize(arguments, "offset").unwrap_or(0),
+            limit: get_usize(arguments, "limit")
+                .map_or(default_limit, |limit| limit.min(MAX_ROW_LIMIT)),
+        }
+    }
+
+    /// Keep only this page of `rows`. Returns whether rows follow it.
+    fn cut(&self, rows: &mut Vec<Value>) -> bool {
+        let count = rows.len();
+        rows.drain(..self.offset.min(count));
+        rows.truncate(self.limit);
+        self.offset.saturating_add(rows.len()) < count
+    }
+}
+
+/// A `to` or `from` filter of `damsel_xrefs`: an address, or the exact
+/// name or id of an object that has no address (an import).
+enum ObjectFilter {
+    Address(u64),
+    Name(String),
+}
+
+impl ObjectFilter {
+    /// An absent or empty argument is no filter.
+    fn of(arguments: &Value, key: &str) -> Option<Self> {
+        let text = arguments.get(key).and_then(|v| v.as_str())?;
+        if text.is_empty() {
+            return None;
+        }
+        Some(match crate::parse_address(text) {
+            Ok(address) => Self::Address(address),
+            Err(_) => Self::Name(text.to_string()),
+        })
+    }
+
+    /// Addresses are compared as integers and names for equality with
+    /// the object id (`import:_puts`) or its key (`_puts`). Neither is
+    /// matched as a text fragment.
+    fn matches(&self, object: &str) -> bool {
+        match self {
+            Self::Address(want) => object_address(object) == Some(*want),
+            Self::Name(want) => {
+                object == want || object.split_once(':').is_some_and(|(_, key)| key == want)
+            }
+        }
+    }
+}
+
+/// The address of an object id such as `function:0x1000004a0`. Objects
+/// that are not keyed by an address (`import:_puts`) have none.
+fn object_address(object: &str) -> Option<u64> {
+    let (_, key) = object.split_once(':')?;
+    u64::from_str_radix(key.strip_prefix("0x")?, 16).ok()
+}
+
 fn in_process_functions(state: &mut McpState, arguments: &Value) -> Result<String, String> {
     use damsel_project::ProjectStore;
     let name_filter = arguments.get("name").and_then(|v| v.as_str());
-    let limit = arguments
-        .get("limit")
-        .and_then(|v| v.as_u64())
-        .map(|l| l as usize);
+    let page = Page::of(arguments, DEFAULT_ROW_LIMIT);
     let facts = state.with_store(get_str(arguments, "project"), |store| {
         store.facts().map_err(|e| e.to_string())
     })?;
@@ -452,13 +924,13 @@ fn in_process_functions(state: &mut McpState, arguments: &Value) -> Result<Strin
         })
         .collect();
     let count = rows.len();
-    if let Some(limit) = limit {
-        rows.truncate(limit);
-    }
+    let truncated = page.cut(&mut rows);
     Ok(json!({
         "command": "functions",
         "count": count,
-        "truncated": limit.is_some_and(|l| count > l),
+        "offset": page.offset,
+        "limit": page.limit,
+        "truncated": truncated,
         "functions": rows,
     })
     .to_string())
@@ -466,14 +938,12 @@ fn in_process_functions(state: &mut McpState, arguments: &Value) -> Result<Strin
 
 fn in_process_xrefs(state: &mut McpState, arguments: &Value) -> Result<String, String> {
     use damsel_project::ProjectStore;
-    let to_filter = arguments.get("to").and_then(|v| v.as_str());
-    let from_filter = arguments.get("from").and_then(|v| v.as_str());
+    let to_filter = ObjectFilter::of(arguments, "to");
+    let from_filter = ObjectFilter::of(arguments, "from");
     let kind_filter = arguments.get("kind").and_then(|v| v.as_str());
-    let limit = arguments
-        .get("limit")
-        .and_then(|v| v.as_u64())
-        .map(|l| l as usize);
+    let page = Page::of(arguments, DEFAULT_ROW_LIMIT);
     let mut rows: Vec<Value> = Vec::new();
+    let mut count = 0usize;
     let facts = state.with_store(get_str(arguments, "project"), |store| {
         store.facts().map_err(|e| e.to_string())
     })?;
@@ -488,31 +958,31 @@ fn in_process_xrefs(state: &mut McpState, arguments: &Value) -> Result<String, S
         let Some((kind, to)) = fact.payload.split_once("|to=") else {
             continue;
         };
-        if let Some(want) = to_filter {
-            if !to.contains(want.trim_start_matches("0x")) {
-                continue;
-            }
+        if to_filter.as_ref().is_some_and(|filter| !filter.matches(to)) {
+            continue;
         }
-        if let Some(want) = from_filter {
-            if !from.contains(want.trim_start_matches("0x")) {
-                continue;
-            }
+        if from_filter
+            .as_ref()
+            .is_some_and(|filter| !filter.matches(from))
+        {
+            continue;
         }
         if let Some(want) = kind_filter {
             if kind != want {
                 continue;
             }
         }
-        rows.push(json!({ "from": from, "kind": kind, "to": to }));
-        if let Some(limit) = limit {
-            if rows.len() >= limit {
-                break;
-            }
+        if count >= page.offset && rows.len() < page.limit {
+            rows.push(json!({ "from": from, "kind": kind, "to": to }));
         }
+        count += 1;
     }
     Ok(json!({
         "command": "xrefs",
-        "count": rows.len(),
+        "count": count,
+        "offset": page.offset,
+        "limit": page.limit,
+        "truncated": page.offset.saturating_add(rows.len()) < count,
         "xrefs": rows,
     })
     .to_string())
@@ -525,10 +995,7 @@ fn in_process_search(state: &mut McpState, arguments: &Value) -> Result<String, 
         return Err("query is required".to_string());
     }
     let kind_filter = arguments.get("kind").and_then(|v| v.as_str());
-    let limit = arguments
-        .get("limit")
-        .and_then(|v| v.as_u64())
-        .map_or(50, |l| l as usize);
+    let page = Page::of(arguments, SEARCH_DEFAULT_ROW_LIMIT);
     let mut rows: Vec<Value> = Vec::new();
     let summaries = state.with_store(get_str(arguments, "project"), |store| {
         damsel_project::function_summaries(store).map_err(|e| e.to_string())
@@ -565,12 +1032,14 @@ fn in_process_search(state: &mut McpState, arguments: &Value) -> Result<String, 
         }
     }
     let count = rows.len();
-    rows.truncate(limit);
+    let truncated = page.cut(&mut rows);
     Ok(json!({
         "command": "search",
         "query": query,
         "count": count,
-        "truncated": count > limit,
+        "offset": page.offset,
+        "limit": page.limit,
+        "truncated": truncated,
         "results": rows,
     })
     .to_string())
@@ -579,10 +1048,7 @@ fn in_process_search(state: &mut McpState, arguments: &Value) -> Result<String, 
 fn in_process_strings(state: &mut McpState, arguments: &Value) -> Result<String, String> {
     use damsel_project::ProjectStore;
     let class_filter = arguments.get("class").and_then(|v| v.as_str());
-    let limit = arguments
-        .get("limit")
-        .and_then(|v| v.as_u64())
-        .map(|l| l as usize);
+    let page = Page::of(arguments, DEFAULT_ROW_LIMIT);
     let facts = state.with_store(get_str(arguments, "project"), |store| {
         store.facts().map_err(|e| e.to_string())
     })?;
@@ -620,12 +1086,13 @@ fn in_process_strings(state: &mut McpState, arguments: &Value) -> Result<String,
         }));
     }
     let count = rows.len();
-    if let Some(limit) = limit {
-        rows.truncate(limit);
-    }
+    let truncated = page.cut(&mut rows);
     Ok(json!({
         "command": "strings",
         "count": count,
+        "offset": page.offset,
+        "limit": page.limit,
+        "truncated": truncated,
         "values_available": false,
         "strings": rows,
     })
@@ -737,7 +1204,7 @@ fn in_process_decompile(state: &mut McpState, arguments: &Value) -> Result<Strin
         crate::project_image_source(&dir).map_err(|e| e.to_string())?
     {
         if crate::is_elf_file(&target) {
-            return run_cli(&["decompile", project, "--function", function]);
+            return run_cli("decompile", &[format!("--function={function}")], &[project]);
         }
     }
     let image = state.image_for(project)?;
@@ -779,12 +1246,33 @@ fn get_str<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(|v| v.as_str()).unwrap_or("")
 }
 
-fn run_cli(args: &[&str]) -> Result<String, String> {
+/// A non-negative integer argument. A JSON number with a zero fraction
+/// (`5.0`) counts as an integer.
+fn get_usize(value: &Value, key: &str) -> Option<usize> {
+    let number = value.get(key)?;
+    number
+        .as_u64()
+        .or_else(|| {
+            number
+                .as_f64()
+                .filter(|float| *float >= 0.0 && float.fract() == 0.0)
+                .map(|float| float as u64)
+        })
+        .map(|integer| usize::try_from(integer).unwrap_or(usize::MAX))
+}
+
+/// Run one CLI command with JSON output. Option values are passed as
+/// `--name=value` and positional arguments come after `--`, so the CLI
+/// reads no argument value as a flag.
+fn run_cli(command: &str, options: &[String], positionals: &[&str]) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| format!("failed to find damsel binary: {e}"))?;
     let output = std::process::Command::new(exe)
-        .args(args)
+        .arg(command)
+        .args(options)
         .arg("--format")
         .arg("json")
+        .arg("--")
+        .args(positionals)
         .output()
         .map_err(|e| format!("failed to run damsel: {e}"))?;
     if output.status.success() {

@@ -129,9 +129,12 @@ fn movzx_and_movsx_lift_as_assignments() {
         .iter()
         .flat_map(|b| b.statements.iter())
         .collect();
-    // Both lift as assignments, not unknowns
+    // movzx lifts as an assignment. movsxd has no exact lift (the IR has no
+    // sign extension, DECOMP-D20): it is unknown and rax becomes unknown.
     assert!(statements.iter().any(|s| matches!(s,
         IrStatement::Assign { destination, .. } if destination == "eax")));
-    assert!(statements.len() >= 2, "both movzx and movsxd produce statements: {statements:?}");
-    assert_eq!(function.unknown_count, 0, "movzx/movsx modeled");
+    assert!(statements.iter().any(|s| matches!(s,
+        IrStatement::Assign { destination, expression: damsel_decomp::IrExpr::Value(damsel_decomp::IrValue::Unknown(_)) }
+            if destination == "rax")), "movsxd kills rax: {statements:?}");
+    assert_eq!(function.unknown_count, 1, "only movsxd is unknown");
 }

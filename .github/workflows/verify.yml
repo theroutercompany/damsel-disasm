@@ -11,17 +11,21 @@ permissions:
 
 # One run per pull request: a new push cancels the run for the older
 # commit, so no runner (macOS above all) works on a superseded head.
-# Pushes to main never cancel each other.
+# Pushes to main share one group and never cancel a run in progress: one
+# run works, and of the runs that wait only the newest is kept. The
+# newest commit contains the older ones, so main is still verified after
+# a burst of merges, without a queue of runs for commits in between.
 concurrency:
-  group: verify-${{ github.event.pull_request.number || github.sha }}
+  group: verify-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # macOS runners are the scarce resource. Every macOS check of the Rust
 # workspace runs in one job (`macos`), which starts only after the Linux
 # workspace tests pass and only when the pull request can affect Rust code
 # (see .github/scripts/changed-paths.sh). `swift-app` runs only when the
-# pull request touches the app or the CLI it launches. A push to main runs
-# everything, so a path rule that is too narrow shows up there.
+# pull request touches the app or the CLI files that build the JSON it
+# parses. A push to main runs everything, so a path rule that is too
+# narrow shows up there.
 jobs:
   changes:
     name: changed paths
@@ -34,6 +38,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Test the path rules
+        run: bash .github/scripts/changed-paths.test.sh
       - name: Classify changed paths
         id: paths
         env:

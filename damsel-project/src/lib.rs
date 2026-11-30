@@ -39,7 +39,8 @@ pub use project::{AnalysisProjectMeta, ProjectId, SCHEMA_VERSION};
 pub use snapshot::canonical_export;
 pub use source::AnalysisSourceKind;
 pub use store::{
-    Create, ProjectStore, SourceRecord, StoreError, StoreHandle, TypedStore, open_store,
+    Create, ProjectStore, SourceRecord, StoreError, StoreHandle, TypedStore, is_project_store,
+    open_store,
 };
 pub use target::{
     ProjectTarget, ProjectTargetError, TARGET_FILE, read as read_project_target,

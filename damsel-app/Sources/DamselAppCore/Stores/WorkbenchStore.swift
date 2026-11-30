@@ -39,9 +39,13 @@ public final class WorkbenchStore: ObservableObject {
     @Published public private(set) var hexData: HexResponse?
     @Published public var hexAddressText = ""
     @Published public var hexLengthText = "256"
+    /// The addresses Show in Hex marks in the hex rows (MAC-F28).
+    @Published public private(set) var hexHighlight: Range<UInt64>?
     @Published public private(set) var symbolSuggestions: [String] = []
     @Published public private(set) var isBusy = false
     @Published public private(set) var statusText = "Awaiting local binary"
+    /// Progress of the running upload or decode, nil when idle (MAC-F23).
+    @Published public private(set) var operationProgress: OperationProgress?
     @Published public private(set) var bannerMessage: String?
 
     @Published public var targetKind: TargetKind = .section {
@@ -84,6 +88,8 @@ public final class WorkbenchStore: ObservableObject {
     private let serverProcess: any DamselServerStarting
     private var client: (any WorkbenchAPIClient)?
     private var bootstrapTask: Task<URL, Error>?
+    /// The server exited while `bootstrap` was still finishing its start.
+    private var serverExitedDuringBootstrap = false
     private var loadRequestID = 0
     private var disassemblyRequestID = 0
     private var symbolSuggestionGeneration = 0
@@ -91,10 +97,18 @@ public final class WorkbenchStore: ObservableObject {
     /// so one operation cannot clear another's busy state.
     private var nextOperationID = 0
     private var busyOperations: Set<Int> = []
+    /// Cancels the request of each running operation, keyed by the
+    /// operation's busy id (MAC-D04).
+    private var requestCancellers: [Int: @Sendable () -> Void] = [:]
+    /// The operation `operationProgress` describes.
+    private var progressOperationID: Int?
     /// The newest request per surface; an older surface result is dropped.
     private var latestSurfaceRequests: [SurfaceMode: Int] = [:]
     private var lastDisassemblyRequest: DisasmAPIRequest?
     private var activeAddressRoute: UInt64?
+    /// The controls a running jump replaced, keyed by the jump's
+    /// disassembly request id. Cancel puts them back (MAC-D26).
+    private var pendingJump: (requestID: Int, controls: JumpControls)?
     private let validatesLocalFiles: Bool
     private let recordRecentDocument: (URL) -> Void
 
@@ -359,12 +373,67 @@ public final class WorkbenchStore: ObservableObject {
         guard isBusy else {
             return
         }
+        // A cancelled jump leaves the old listing on screen, so the
+        // controls go back to the ones that produced it.
+        if let pendingJump, pendingJump.requestID == disassemblyRequestID {
+            restoreJumpControls(pendingJump.controls)
+        }
+        pendingJump = nil
         loadRequestID += 1
         disassemblyRequestID += 1
         latestSurfaceRequests.removeAll()
+        // Cancelling the task cancels its URL session request, so the
+        // connection closes instead of the result only being dropped.
+        let cancellers = Array(requestCancellers.values)
+        requestCancellers.removeAll()
+        cancellers.forEach { $0() }
         busyOperations.removeAll()
         isBusy = false
+        operationProgress = nil
+        progressOperationID = nil
         statusText = "Canceled"
+    }
+
+    /// Runs one request in a task that `cancelCurrentOperation` can
+    /// cancel. Cancelling the caller's task cancels the request too.
+    private func cancellableRequest<T: Sendable>(
+        _ operationID: Int,
+        _ work: @escaping @MainActor () async throws -> T
+    ) async throws -> T {
+        let task = Task { @MainActor in
+            try await work()
+        }
+        requestCancellers[operationID] = { task.cancel() }
+        defer { requestCancellers[operationID] = nil }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func beginProgress(_ title: String, operationID: Int) {
+        operationProgress = OperationProgress(title: title, startedAt: Date())
+        progressOperationID = operationID
+    }
+
+    /// Applies one upload progress report. Reports arrive through separate
+    /// main-actor hops, so they can be late or out of order: a report for
+    /// another operation, or one that does not move forward, is dropped.
+    /// Small steps are dropped too, so a large upload does not publish
+    /// thousands of changes.
+    private func noteUploadProgress(operationID: Int, sent: Int64, total: Int64) {
+        guard progressOperationID == operationID, total > 0, var progress = operationProgress else {
+            return
+        }
+        let previous = progress.bytesSent ?? -1
+        let step = max(1, total / 200)
+        guard sent > previous, sent >= total || sent - max(previous, 0) >= step || previous < 0 else {
+            return
+        }
+        progress.bytesSent = sent
+        progress.totalBytes = total
+        operationProgress = progress
     }
 
     private func beginBusy() -> Int {
@@ -377,6 +446,10 @@ public final class WorkbenchStore: ObservableObject {
     private func endBusy(_ operationID: Int) {
         busyOperations.remove(operationID)
         isBusy = !busyOperations.isEmpty
+        if !isBusy || progressOperationID == operationID {
+            operationProgress = nil
+            progressOperationID = nil
+        }
     }
 
     public var canCopySelectedInstruction: Bool {
@@ -438,7 +511,45 @@ public final class WorkbenchStore: ObservableObject {
                 return .disabled("Select an instruction first.")
             }
             return .enabled
+        case .followTarget:
+            guard let instruction = selectedInstruction else {
+                return .disabled("Select an instruction first.")
+            }
+            guard instruction.followTargetAddress != nil else {
+                return .disabled("The selected instruction has no branch, call or data target.")
+            }
+            guard !isBusy else {
+                return .disabled("Wait for the current Damsel operation to finish.")
+            }
+            return .enabled
+        case .showInHex:
+            guard selectedInstruction != nil else {
+                return .disabled("Select an instruction first.")
+            }
+            return .enabled
+        case .showDisassembly, .showPseudocode, .showGraph, .showHex:
+            return .enabled
         }
+    }
+
+    /// The surface a View command shows, nil for any other command (MAC-F06).
+    nonisolated public static func surfaceMode(for commandID: DamselCommandID) -> SurfaceMode? {
+        switch commandID {
+        case .showDisassembly:
+            return .disassembly
+        case .showPseudocode:
+            return .pseudocode
+        case .showGraph:
+            return .graph
+        case .showHex:
+            return .hex
+        default:
+            return nil
+        }
+    }
+
+    public func showSurface(_ mode: SurfaceMode) {
+        surfaceMode = mode
     }
 
     public var disassemblyNeedsRefresh: Bool {
@@ -472,6 +583,14 @@ public final class WorkbenchStore: ObservableObject {
 
         serverState = .starting
         statusText = "Starting local Damsel analysis server"
+        // The handler is in place before the server starts, so an exit
+        // right after the ready line is not missed.
+        serverExitedDuringBootstrap = false
+        serverProcess.onUnexpectedExit = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.serverDidExit()
+            }
+        }
         let bootstrapTask = Task { @MainActor [serverProcess] in
             try await serverProcess.start()
         }
@@ -482,9 +601,16 @@ public final class WorkbenchStore: ObservableObject {
     private func finishBootstrap(_ task: Task<URL, Error>) async {
         do {
             let url = try await task.value
-            client = DamselAPIClient(baseURL: url)
-            serverState = .ready(url)
-            statusText = loadedImage == nil ? "Awaiting local binary" : "Ready"
+            if serverExitedDuringBootstrap {
+                // The server died between its ready line and this point.
+                serverState = .failed(Self.serverStoppedMessage)
+                bannerMessage = Self.serverStoppedMessage
+                statusText = "Server stopped"
+            } else {
+                client = DamselAPIClient(baseURL: url)
+                serverState = .ready(url)
+                statusText = loadedImage == nil ? "Awaiting local binary" : "Ready"
+            }
         } catch {
             serverState = .failed(error.localizedDescription)
             bannerMessage = error.localizedDescription
@@ -512,10 +638,19 @@ public final class WorkbenchStore: ObservableObject {
         let busyID = beginBusy()
         bannerMessage = nil
         statusText = "Loading \(url.lastPathComponent)"
+        beginProgress("Uploading \(url.lastPathComponent)", operationID: busyID)
         defer { endBusy(busyID) }
 
         do {
-            let upload = try await client.uploadImage(fileURL: url)
+            // The URL session reports progress off the main actor.
+            let onProgress: UploadProgressHandler = { [weak self] sent, total in
+                Task { @MainActor [weak self] in
+                    self?.noteUploadProgress(operationID: busyID, sent: sent, total: total)
+                }
+            }
+            let upload = try await cancellableRequest(busyID) {
+                try await client.uploadImage(fileURL: url, onProgress: onProgress)
+            }
             guard requestID == loadRequestID else {
                 return
             }
@@ -572,9 +707,9 @@ public final class WorkbenchStore: ObservableObject {
         } into: { self.cfg = $0 }
     }
 
-    private func loadFunctionSurface<T>(
+    private func loadFunctionSurface<T: Sendable>(
         _ surface: SurfaceMode,
-        fetch: (any WorkbenchAPIClient, String, DisasmAPIRequest) async throws -> T,
+        fetch: @escaping @MainActor (any WorkbenchAPIClient, String, DisasmAPIRequest) async throws -> T,
         into assign: (T) -> Void
     ) async {
         guard loadedImage != nil else {
@@ -624,9 +759,9 @@ public final class WorkbenchStore: ObservableObject {
 
     /// Runs one surface request and applies its result only while it is the
     /// newest request for that surface and the same image is loaded.
-    private func loadSurface<T>(
+    private func loadSurface<T: Sendable>(
         _ surface: SurfaceMode,
-        fetch: (any WorkbenchAPIClient, String) async throws -> T,
+        fetch: @escaping @MainActor (any WorkbenchAPIClient, String) async throws -> T,
         apply: (T) -> Void
     ) async {
         await bootstrap()
@@ -635,7 +770,9 @@ public final class WorkbenchStore: ObservableObject {
         latestSurfaceRequests[surface] = requestID
         defer { endBusy(requestID) }
         do {
-            let payload = try await fetch(client, imageId)
+            let payload = try await cancellableRequest(requestID) {
+                try await fetch(client, imageId)
+            }
             guard latestSurfaceRequests[surface] == requestID, loadedImage?.imageId == imageId else {
                 return
             }
@@ -678,10 +815,13 @@ public final class WorkbenchStore: ObservableObject {
         let busyID = beginBusy()
         bannerMessage = nil
         statusText = "Decoding \(request.target.value)"
+        beginProgress("Decoding \(request.target.value)", operationID: busyID)
         defer { endBusy(busyID) }
 
         do {
-            let payload = try await client.disassemble(imageId: imageId, request: request)
+            let payload = try await cancellableRequest(busyID) {
+                try await client.disassemble(imageId: imageId, request: request)
+            }
             guard requestID == disassemblyRequestID, loadedImage?.imageId == imageId else {
                 return false
             }
@@ -791,19 +931,85 @@ public final class WorkbenchStore: ObservableObject {
     }
 
     public func jump(to address: UInt64) async {
+        await jumpReportingResult(to: address)
+    }
+
+    @discardableResult
+    private func jumpReportingResult(to address: UInt64) async -> Bool {
         let source = activeAddressRoute
         guard await decodeAddressRoute(address) else {
-            return
+            return false
         }
         pushAddressRouteForNavigation(from: source, to: address, clearsForward: true)
+        return true
+    }
+
+    /// Follows the instruction's branch, call or data target (MAC-F04).
+    /// A target inside the listing is selected without a request, any
+    /// other target is decoded. The instruction becomes the Back entry.
+    /// Returns false when there is no target or the move did not happen.
+    @discardableResult
+    public func followTarget(of instruction: InstructionRow) async -> Bool {
+        guard let target = instruction.followTargetAddress,
+              selectInstruction(instruction)
+        else {
+            return false
+        }
+        if let targetRow = disassembly?.instructions.first(where: { $0.address == target }) {
+            if !visibleInstructions.contains(where: { $0.address == target }) {
+                // The filter hides the target row.
+                clearInstructionFilter()
+            }
+            return selectInstruction(targetRow, recordsNavigation: true)
+        }
+        guard !isBusy else {
+            return false
+        }
+        return await jumpReportingResult(to: target)
+    }
+
+    @discardableResult
+    public func followSelectedTarget() async -> Bool {
+        guard let instruction = selectedInstruction else {
+            return false
+        }
+        return await followTarget(of: instruction)
+    }
+
+    /// The Back stack as menu entries, nearest first (MAC-F05).
+    public var backStackEntries: [NavigationStackEntry] {
+        Self.stackEntries(backAddressRoutes)
+    }
+
+    /// The Forward stack as menu entries, nearest first (MAC-F05).
+    public var forwardStackEntries: [NavigationStackEntry] {
+        Self.stackEntries(forwardAddressRoutes)
+    }
+
+    private static func stackEntries(_ routes: [UInt64]) -> [NavigationStackEntry] {
+        routes.enumerated().map { index, address in
+            NavigationStackEntry(index: index, address: address, title: DamselFormat.address(address))
+        }
     }
 
     public func navigateBack() async {
-        guard !isBusy, let destination = backAddressRoutes.first else {
+        await navigateBack(toStackIndex: 0)
+    }
+
+    public func navigateForward() async {
+        await navigateForward(toStackIndex: 0)
+    }
+
+    /// Moves to the Back entry at `index` in one decode. The entries
+    /// nearer than it, and the current position, become Forward entries.
+    public func navigateBack(toStackIndex index: Int) async {
+        guard !isBusy, backAddressRoutes.indices.contains(index) else {
             return
         }
+        let destination = backAddressRoutes[index]
         let source = activeAddressRoute
-        let remainingBackRoutes = Array(backAddressRoutes.dropFirst())
+        let skippedRoutes = Array(backAddressRoutes[..<index])
+        let remainingBackRoutes = Array(backAddressRoutes[(index + 1)...])
         guard await decodeAddressRoute(destination) else {
             return
         }
@@ -811,14 +1017,21 @@ public final class WorkbenchStore: ObservableObject {
         if let source, source != destination {
             insertNavigationRoute(source, into: &forwardAddressRoutes)
         }
+        for route in skippedRoutes {
+            insertNavigationRoute(route, into: &forwardAddressRoutes)
+        }
     }
 
-    public func navigateForward() async {
-        guard !isBusy, let destination = forwardAddressRoutes.first else {
+    /// Moves to the Forward entry at `index` in one decode. The entries
+    /// nearer than it, and the current position, become Back entries.
+    public func navigateForward(toStackIndex index: Int) async {
+        guard !isBusy, forwardAddressRoutes.indices.contains(index) else {
             return
         }
+        let destination = forwardAddressRoutes[index]
         let source = activeAddressRoute
-        let remainingForwardRoutes = Array(forwardAddressRoutes.dropFirst())
+        let skippedRoutes = Array(forwardAddressRoutes[..<index])
+        let remainingForwardRoutes = Array(forwardAddressRoutes[(index + 1)...])
         guard await decodeAddressRoute(destination) else {
             return
         }
@@ -826,12 +1039,121 @@ public final class WorkbenchStore: ObservableObject {
         if let source, source != destination {
             insertNavigationRoute(source, into: &backAddressRoutes)
         }
+        for route in skippedRoutes {
+            insertNavigationRoute(route, into: &backAddressRoutes)
+        }
+    }
+
+    /// Opens the Hex surface at the instruction and marks its bytes
+    /// (MAC-F28).
+    public func showInHex(_ instruction: InstructionRow) async {
+        await showInHex(address: instruction.address, markedLength: byteLength(of: instruction))
+    }
+
+    public func showSelectedInstructionInHex() async {
+        guard let instruction = selectedInstruction else {
+            return
+        }
+        await showInHex(instruction)
+    }
+
+    /// Opens the Hex surface at the instruction's followed target. The
+    /// length of the target is not known, so no byte is marked.
+    @discardableResult
+    public func showTargetInHex(of instruction: InstructionRow) async -> Bool {
+        guard let target = instruction.followTargetAddress else {
+            return false
+        }
+        await showInHex(address: target, markedLength: 0)
+        return true
+    }
+
+    private func showInHex(address: UInt64, markedLength: UInt64) async {
+        hexAddressText = AddressValue(address).requestString
+        if markedLength > 0 {
+            let (end, overflow) = address.addingReportingOverflow(markedLength)
+            hexHighlight = address..<(overflow ? UInt64.max : end)
+        } else {
+            hexHighlight = nil
+        }
+        surfaceMode = .hex
+        await loadHex()
+    }
+
+    /// The byte count of an instruction: the distance to the next row,
+    /// or the fixed arm64 width for the last row of a listing.
+    private func byteLength(of instruction: InstructionRow) -> UInt64 {
+        if let instructions = disassembly?.instructions,
+           let index = instructions.firstIndex(where: { $0.address == instruction.address }),
+           instructions.indices.contains(index + 1) {
+            let next = instructions[index + 1].address
+            // No arm64 or x86_64 instruction is longer than 15 bytes.
+            if next > instruction.address, next - instruction.address <= 15 {
+                return next - instruction.address
+            }
+        }
+        return loadedImage?.architecture.hasPrefix("arm64") == true ? 4 : 1
+    }
+
+    /// The positions in `row.hex` that Show in Hex marked, nil when the
+    /// row holds none of them.
+    public func hexHighlightIndexes(in row: HexRow) -> Range<Int>? {
+        guard let hexHighlight, let rowStart = row.numericAddress else {
+            return nil
+        }
+        let (sum, overflow) = rowStart.addingReportingOverflow(UInt64(row.hex.count))
+        let rowEnd = overflow ? UInt64.max : sum
+        let lower = max(hexHighlight.lowerBound, rowStart)
+        let upper = min(hexHighlight.upperBound, rowEnd)
+        guard lower < upper else {
+            return nil
+        }
+        return Int(lower - rowStart)..<Int(upper - rowStart)
+    }
+
+    /// MAC-D05: the server died after it was ready. Drop its client so the
+    /// next action starts a new server. Image ids belonged to the old
+    /// server, so the user has to open the binary again.
+    private func serverDidExit() {
+        guard bootstrapTask == nil else {
+            // A start is still being finished; it reports the failure.
+            serverExitedDuringBootstrap = true
+            return
+        }
+        guard client != nil else {
+            return
+        }
+        client = nil
+        serverState = .failed(Self.serverStoppedMessage)
+        bannerMessage = Self.serverStoppedMessage
+        statusText = "Server stopped"
+    }
+
+    private static let serverStoppedMessage =
+        "The Damsel server stopped unexpectedly. Open the binary again to start a new server."
+
+    private typealias JumpControls = (
+        targetKind: TargetKind,
+        addressText: String,
+        fromText: String,
+        toText: String,
+        bytesText: String
+    )
+
+    private func restoreJumpControls(_ controls: JumpControls) {
+        (targetKind, addressText, fromText, toText, bytesText) = controls
     }
 
     private func decodeAddressRoute(_ address: UInt64) async -> Bool {
-        let controls = (targetKind, addressText, fromText, toText, bytesText)
+        let controls: JumpControls = (targetKind, addressText, fromText, toText, bytesText)
         // runDisassembly claims this ID before its first suspension.
         let requestID = disassemblyRequestID + 1
+        pendingJump = (requestID, controls)
+        defer {
+            if pendingJump?.requestID == requestID {
+                pendingJump = nil
+            }
+        }
         targetKind = .address
         addressText = AddressValue(address).requestString
         fromText = ""
@@ -847,7 +1169,7 @@ public final class WorkbenchStore: ObservableObject {
         // A failed jump keeps the controls that match the listing. A jump that
         // a newer request superseded leaves that request's controls alone.
         if !decoded, requestID == disassemblyRequestID {
-            (targetKind, addressText, fromText, toText, bytesText) = controls
+            restoreJumpControls(controls)
         }
         return decoded
     }
@@ -904,6 +1226,7 @@ public final class WorkbenchStore: ObservableObject {
         pseudocode = nil
         cfg = nil
         hexData = nil
+        hexHighlight = nil
         latestSurfaceRequests.removeAll()
         lastDisassemblyRequest = nil
         selectedInstructionAddress = nil
@@ -1226,6 +1549,36 @@ public final class WorkbenchStore: ObservableObject {
             }
             return startAddress <= address && address < endAddress
         }
+    }
+}
+
+/// One entry of the Back or Forward stack as a menu shows it. `index` is
+/// its position in the stack, 0 for the nearest entry.
+public struct NavigationStackEntry: Equatable, Identifiable, Sendable {
+    public let index: Int
+    public let address: UInt64
+    public let title: String
+
+    public init(index: Int, address: UInt64, title: String) {
+        self.index = index
+        self.address = address
+        self.title = title
+    }
+
+    public var id: Int { index }
+}
+
+public extension InstructionRow {
+    /// The address that Return or a double-click follows: the call or
+    /// branch target, else the data target, else any reference that
+    /// names an address.
+    var followTargetAddress: UInt64? {
+        for preferred in ["call", "branch", "data"] {
+            if let reference = references.first(where: { $0.type == preferred && $0.target != nil }) {
+                return reference.target
+            }
+        }
+        return references.first(where: { $0.target != nil })?.target
     }
 }
 
