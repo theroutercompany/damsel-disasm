@@ -2133,8 +2133,9 @@ const LC_DYLD_INFO_ONLY: u32 = 0x8000_0022;
 const LC_MAIN: u32 = 0x8000_0028;
 /// `linkedit_data_command`s: code signature, split info, function starts,
 /// data in code, code-sign DRs, optimization hints, exports trie, chained
-/// fixups, atom info, function variants, function variant fixups.
-const LINKEDIT_DATA_COMMANDS: [u32; 11] = [
+/// fixups, atom info, function variants, function variant fixups, lazy-load
+/// dylib info (the list in `struct linkedit_data_command`, mach-o/loader.h).
+const LINKEDIT_DATA_COMMANDS: [u32; 12] = [
     0x1d,
     0x1e,
     0x26,
@@ -2146,6 +2147,7 @@ const LINKEDIT_DATA_COMMANDS: [u32; 11] = [
     0x36,
     0x37,
     0x38,
+    0x3a,
 ];
 
 /// One segment of a reconstructed image: its file range in its cache
