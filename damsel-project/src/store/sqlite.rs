@@ -85,7 +85,10 @@ pub fn open(
     let result = init(conn, path, create, meta);
     if result.is_err() && create == Create::New {
         // A half-created store would later open as an empty project.
-        for suffix in ["", "-wal", "-shm", "-journal"] {
+        // The main file goes last: while it exists no other creator can
+        // reserve the path, so the side files removed here are this
+        // store's own.
+        for suffix in ["-wal", "-shm", "-journal", ""] {
             let mut name = path.as_os_str().to_owned();
             name.push(suffix);
             let _ = std::fs::remove_file(name);
