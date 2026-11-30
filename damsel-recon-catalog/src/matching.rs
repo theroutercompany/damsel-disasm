@@ -224,6 +224,8 @@ pub fn match_projects(
                 bounds.insert(address, (start, end));
             }
         }
+        // One annotation index serves every function of the image.
+        let index = damsel_macho::AnnotationIndex::build(image);
         let mut out: Vec<(u64, usize, ShapeSignature, Option<String>)> = Vec::new();
         for summary in function_summaries(store).map_err(|e| e.to_string())? {
             let Some((start, end)) = bounds.get(&summary.address) else {
@@ -241,7 +243,8 @@ pub fn match_projects(
                     include_value_flow: false,
                 },
             };
-            let Ok(result) = damsel_macho::disassemble_v2(image, &request) else {
+            let Ok(result) = damsel_macho::disassemble_v2_with_index(image, &index, &request)
+            else {
                 continue;
             };
             if result.instructions.is_empty() {
@@ -407,6 +410,8 @@ pub fn match_projects_tiered(
                 bounds.insert(address, (start, end));
             }
         }
+        // One annotation index serves every function of the image.
+        let index = damsel_macho::AnnotationIndex::build(image);
         let mut rows: Vec<(u64, usize, ShapeSignature, FuzzySignature, Option<String>)> =
             Vec::new();
         for summary in function_summaries(store).map_err(|e| e.to_string())? {
@@ -422,7 +427,8 @@ pub fn match_projects_tiered(
                     include_value_flow: false,
                 },
             };
-            let Ok(result) = damsel_macho::disassemble_v2(image, &request) else {
+            let Ok(result) = damsel_macho::disassemble_v2_with_index(image, &index, &request)
+            else {
                 continue;
             };
             if result.instructions.is_empty() {
