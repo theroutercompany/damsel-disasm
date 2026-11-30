@@ -1,8 +1,9 @@
 use crate::{
     CliRunError, DisasmFlagArgs, execute_disassembly, map_macho_error, output, parse_address,
 };
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -11,7 +12,7 @@ use damsel_macho::{analyze_disassembly_with_image, load_bytes};
 use serde::{Deserialize, Deserializer, de};
 use serde_json::json;
 use std::collections::HashMap;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -19,6 +20,13 @@ const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_JS: &str = include_str!("../ui/app.js");
 const STYLES_CSS: &str = include_str!("../ui/styles.css");
 const MAX_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
+/// Most instructions, and most window bytes, one disassembly response
+/// decodes.
+const MAX_DISASM_INSTRUCTIONS: usize = 4096;
+const MAX_DISASM_WINDOW_BYTES: usize = MAX_DISASM_INSTRUCTIONS * 4;
+const SESSION_TOKEN_HEADER: &str = "x-damsel-token";
+/// The page and its assets carry no secret, so they load without a token.
+const PAGE_ASSET_PATHS: [&str; 4] = ["/", "/app.js", "/styles.css", "/favicon.ico"];
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct UiConfig {
@@ -56,35 +64,17 @@ async fn project_functions(
     Path(project_id): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    // For now, project_id is the path to the .damsel directory.
-    let project_path = std::path::PathBuf::from(&project_id);
-    let db = project_path.join("project.db");
-    if !db.is_file() {
-        return ApiError {
-            status: StatusCode::NOT_FOUND,
-            error: crate::output::ErrorResponse {
-                code: "project_not_found",
-                message: format!("no project at {}", project_path.display()),
-                details: None,
-            },
-        }
-        .into_response();
-    }
+    let db = match project_db(&project_id) {
+        Ok(db) => db,
+        Err(error) => return error.into_response(),
+    };
     let meta = damsel_project::AnalysisProjectMeta {
         project_id: damsel_project::ProjectId::new("ui"),
         name: String::new(),
         analyzer_version: env!("CARGO_PKG_VERSION").to_string(),
     };
     let Ok(store) = damsel_project::open_store(&db, damsel_project::Create::Existing, &meta) else {
-        return ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            error: crate::output::ErrorResponse {
-                code: "store_error",
-                message: "failed to open project".into(),
-                details: None,
-            },
-        }
-        .into_response();
+        return unknown_project().into_response();
     };
     let Ok(functions) = damsel_project::function_summaries(&store) else {
         return ApiError {
@@ -130,41 +120,19 @@ async fn project_xrefs(
     Path(project_id): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let project_path = std::path::PathBuf::from(&project_id);
-    let db = project_path.join("project.db");
-    if !db.is_file() {
-        return ApiError {
-            status: StatusCode::NOT_FOUND,
-            error: crate::output::ErrorResponse {
-                code: "project_not_found",
-                message: format!("no project at {}", project_path.display()),
-                details: None,
-            },
-        }
-        .into_response();
-    }
+    let db = match project_db(&project_id) {
+        Ok(db) => db,
+        Err(error) => return error.into_response(),
+    };
     let meta = damsel_project::AnalysisProjectMeta {
         project_id: damsel_project::ProjectId::new("ui"),
         name: String::new(),
         analyzer_version: env!("CARGO_PKG_VERSION").to_string(),
     };
     let Ok(store) = damsel_project::open_store(&db, damsel_project::Create::Existing, &meta) else {
-        return ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            error: crate::output::ErrorResponse {
-                code: "store_error",
-                message: "failed to open project".into(),
-                details: None,
-            },
-        }
-        .into_response();
+        return unknown_project().into_response();
     };
-    let Some(to_addr) = query.get("to").and_then(|v| {
-        v.trim_start_matches("0x")
-            .parse::<u64>()
-            .ok()
-            .or_else(|| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
-    }) else {
+    let Some(to_addr) = query.get("to").and_then(|v| parse_address(v).ok()) else {
         return ApiError {
             status: StatusCode::BAD_REQUEST,
             error: crate::output::ErrorResponse {
@@ -208,34 +176,17 @@ async fn project_decompile(
     State(_state): State<AppState>,
     Path((project_id, function)): Path<(String, String)>,
 ) -> Response {
-    let project_path = std::path::PathBuf::from(&project_id);
-    let db = project_path.join("project.db");
-    if !db.is_file() {
-        return ApiError {
-            status: StatusCode::NOT_FOUND,
-            error: crate::output::ErrorResponse {
-                code: "project_not_found",
-                message: format!("no project at {}", project_path.display()),
-                details: None,
-            },
-        }
-        .into_response();
-    }
+    let db = match project_db(&project_id) {
+        Ok(db) => db,
+        Err(error) => return error.into_response(),
+    };
     let meta = damsel_project::AnalysisProjectMeta {
         project_id: damsel_project::ProjectId::new("ui"),
         name: String::new(),
         analyzer_version: env!("CARGO_PKG_VERSION").to_string(),
     };
     let Ok(store) = damsel_project::open_store(&db, damsel_project::Create::Existing, &meta) else {
-        return ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            error: crate::output::ErrorResponse {
-                code: "store_error",
-                message: "failed to open project".into(),
-                details: None,
-            },
-        }
-        .into_response();
+        return unknown_project().into_response();
     };
     let Ok(sources) = damsel_project::ProjectStore::sources(&store) else {
         return ApiError {
@@ -455,7 +406,12 @@ async fn run_async(config: UiConfig) -> Result<(), CliRunError> {
     let address = listener
         .local_addr()
         .map_err(|error| CliRunError::command("ui_bind_error", error.to_string()))?;
-    let url = format!("http://{address}");
+    // The token rides in the URL fragment: the browser never sends a
+    // fragment to a server, and the page moves it out of the address bar.
+    let token = session_token()?;
+    let url = format!("http://{address}/#token={token}");
+    let guard = Arc::new(RequestGuard::new(address.port(), token));
+    let app = app.layer(middleware::from_fn_with_state(guard, check_request));
 
     println!("UI available at {url}");
     io::stdout()
@@ -476,6 +432,122 @@ async fn run_async(config: UiConfig) -> Result<(), CliRunError> {
 
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Per-launch checks that run before any route. A request must name
+/// this server's loopback address (stops DNS rebinding), must not come
+/// from another web origin, and outside the page assets must carry the
+/// session token that only the launching client received.
+struct RequestGuard {
+    token: String,
+    hosts: [String; 2],
+    origins: [String; 2],
+}
+
+impl RequestGuard {
+    fn new(port: u16, token: String) -> Self {
+        let hosts = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+        let origins = hosts.clone().map(|host| format!("http://{host}"));
+        Self {
+            token,
+            hosts,
+            origins,
+        }
+    }
+
+    fn refusal(&self, request: &Request) -> Option<ApiError> {
+        let headers = request.headers();
+        let text = |name| headers.get(name).and_then(|value| value.to_str().ok());
+        let allowed = |value: &str, set: &[String; 2]| {
+            set.iter().any(|entry| entry.eq_ignore_ascii_case(value))
+        };
+        let refuse = |status, code, message: &str| {
+            Some(ApiError {
+                status,
+                error: output::ErrorResponse {
+                    code,
+                    message: message.to_string(),
+                    details: None,
+                },
+            })
+        };
+        if !text(header::HOST).is_some_and(|host| allowed(host, &self.hosts)) {
+            return refuse(
+                StatusCode::FORBIDDEN,
+                "forbidden_host",
+                "the request host is not this server's loopback address",
+            );
+        }
+        if text(header::ORIGIN).is_some_and(|origin| !allowed(origin, &self.origins)) {
+            return refuse(
+                StatusCode::FORBIDDEN,
+                "forbidden_origin",
+                "requests from other web origins are not accepted",
+            );
+        }
+        let public = PAGE_ASSET_PATHS.contains(&request.uri().path());
+        let token_ok = headers
+            .get(SESSION_TOKEN_HEADER)
+            .is_some_and(|value| constant_time_eq(value.as_bytes(), self.token.as_bytes()));
+        if !public && !token_ok {
+            return refuse(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "missing or wrong session token; open the URL that `damsel ui` printed",
+            );
+        }
+        None
+    }
+}
+
+async fn check_request(
+    State(guard): State<Arc<RequestGuard>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    match guard.refusal(&request) {
+        None => next.run(request).await,
+        Some(refusal) => {
+            discard_body(request.into_body()).await;
+            refusal.into_response()
+        }
+    }
+}
+
+/// Read and drop a refused request's body, up to the upload limit. If
+/// the server closed the connection with body bytes still unread, the
+/// client would see a connection reset instead of the refusal.
+async fn discard_body(body: axum::body::Body) {
+    use axum::body::HttpBody as _;
+    let mut body = std::pin::pin!(body);
+    let mut remaining = MAX_UPLOAD_BYTES;
+    while let Some(Ok(frame)) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+        let size = frame.data_ref().map_or(0, |data| data.len());
+        let Some(left) = remaining.checked_sub(size) else {
+            break;
+        };
+        remaining = left;
+    }
+}
+
+/// 32 bytes from the operating system's random source, hex-encoded.
+fn session_token() -> Result<String, CliRunError> {
+    let mut bytes = [0_u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut bytes))
+        .map_err(|error| CliRunError::command("ui_token_error", error.to_string()))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Equality without an early exit, so the time taken does not tell how
+/// many leading bytes of a guess were right.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .fold(0, |difference, (l, r)| difference | (l ^ r))
+            == 0
 }
 
 async fn index() -> Html<&'static str> {
@@ -503,6 +575,7 @@ async fn project_pseudocode(
     State(_state): State<AppState>,
     Path((project_id, function)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
+    require_project(&project_id)?;
     let project_dir = std::path::PathBuf::from(&project_id);
     let image = crate::load_project_image(&project_dir).map_err(ApiError::from)?;
     let decompiled = crate::decompile_project_function(&image, &function).map_err(|error| {
@@ -542,6 +615,7 @@ async fn project_cfg(
     State(_state): State<AppState>,
     Path((project_id, function)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
+    require_project(&project_id)?;
     let project_dir = std::path::PathBuf::from(&project_id);
     let image = crate::load_project_image(&project_dir).map_err(ApiError::from)?;
     let selector = function
@@ -714,17 +788,16 @@ async fn project_search(
     Path(project_id): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let project_path = std::path::PathBuf::from(&project_id);
-    let db = project_path.join("project.db");
-    if !db.is_file() {
-        return not_found("project_not_found", &project_path.display().to_string());
-    }
+    let db = match project_db(&project_id) {
+        Ok(db) => db,
+        Err(error) => return error.into_response(),
+    };
     let Some(q) = query.get("q") else {
         return bad_request("invalid_args", "missing `q` parameter");
     };
     let meta = open_meta();
     let Ok(store) = damsel_project::open_store(&db, damsel_project::Create::Existing, &meta) else {
-        return internal_error("store_error", "failed to open project");
+        return unknown_project().into_response();
     };
     let Ok(functions) = damsel_project::function_summaries(&store) else {
         return internal_error("store_error", "failed to list functions");
@@ -747,14 +820,13 @@ async fn project_strings(
     Path(project_id): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let project_path = std::path::PathBuf::from(&project_id);
-    let db = project_path.join("project.db");
-    if !db.is_file() {
-        return not_found("project_not_found", &project_path.display().to_string());
-    }
+    let db = match project_db(&project_id) {
+        Ok(db) => db,
+        Err(error) => return error.into_response(),
+    };
     let meta = open_meta();
     let Ok(store) = damsel_project::open_store(&db, damsel_project::Create::Existing, &meta) else {
-        return internal_error("store_error", "failed to open project");
+        return unknown_project().into_response();
     };
     let Ok(facts) = damsel_project::ProjectStore::facts(&store) else {
         return internal_error("store_error", "failed to read facts");
@@ -785,14 +857,13 @@ async fn project_summary(
     State(_state): State<AppState>,
     Path((project_id, function)): Path<(String, String)>,
 ) -> Response {
-    let project_path = std::path::PathBuf::from(&project_id);
-    let db = project_path.join("project.db");
-    if !db.is_file() {
-        return not_found("project_not_found", &project_path.display().to_string());
-    }
+    let db = match project_db(&project_id) {
+        Ok(db) => db,
+        Err(error) => return error.into_response(),
+    };
     let meta = open_meta();
     let Ok(store) = damsel_project::open_store(&db, damsel_project::Create::Existing, &meta) else {
-        return internal_error("store_error", "failed to open project");
+        return unknown_project().into_response();
     };
     let Ok(sources) = damsel_project::ProjectStore::sources(&store) else {
         return internal_error("store_error", "failed to list sources");
@@ -815,11 +886,39 @@ fn open_meta() -> damsel_project::AnalysisProjectMeta {
     }
 }
 
-fn not_found(code: &str, message: &str) -> Response {
+/// The `project.db` of the project at `project_id` (a `.damsel`
+/// directory path), or the one fixed error for any id that is not an
+/// analysed project.
+fn project_db(project_id: &str) -> Result<std::path::PathBuf, ApiError> {
+    let db = std::path::Path::new(project_id).join("project.db");
+    if db.is_file() {
+        Ok(db)
+    } else {
+        Err(unknown_project())
+    }
+}
+
+/// The same status, code and text for every project id that cannot be
+/// served, whether it is missing or cannot be opened, so the response
+/// does not tell which paths exist.
+fn unknown_project() -> ApiError {
+    ApiError::not_found("project_not_found", "no analysed project with this id")
+}
+
+/// Refuse an id unless its `project.db` opens as a project store. For
+/// routes that load the project's binary but not its store.
+fn require_project(project_id: &str) -> Result<(), ApiError> {
+    let db = project_db(project_id)?;
+    damsel_project::open_store(&db, damsel_project::Create::Existing, &open_meta())
+        .map(drop)
+        .map_err(|_| unknown_project())
+}
+
+fn not_found(code: &'static str, message: &str) -> Response {
     ApiError {
         status: StatusCode::NOT_FOUND,
         error: crate::output::ErrorResponse {
-            code: leak_code(code),
+            code,
             message: message.to_string(),
             details: None,
         },
@@ -827,11 +926,11 @@ fn not_found(code: &str, message: &str) -> Response {
     .into_response()
 }
 
-fn bad_request(code: &str, message: &str) -> Response {
+fn bad_request(code: &'static str, message: &str) -> Response {
     ApiError {
         status: StatusCode::BAD_REQUEST,
         error: crate::output::ErrorResponse {
-            code: leak_code(code),
+            code,
             message: message.to_string(),
             details: None,
         },
@@ -839,11 +938,11 @@ fn bad_request(code: &str, message: &str) -> Response {
     .into_response()
 }
 
-fn internal_error(code: &str, message: &str) -> Response {
+fn internal_error(code: &'static str, message: &str) -> Response {
     ApiError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         error: crate::output::ErrorResponse {
-            code: leak_code(code),
+            code,
             message: message.to_string(),
             details: None,
         },
@@ -1115,6 +1214,36 @@ async fn disassemble_image(
         _ => None,
     };
 
+    // One response holds at most one page; the client continues from
+    // `end_address`. Without a bound a section target would decode the
+    // whole section into one body.
+    let mut window = request.window;
+    if window.limit.is_none() && window.bytes.is_none() && window.to.is_none() {
+        window.limit = Some(MAX_DISASM_INSTRUCTIONS);
+    }
+    window.limit = window.limit.map(|limit| limit.min(MAX_DISASM_INSTRUCTIONS));
+    window.bytes = window.bytes.map(|bytes| bytes.min(MAX_DISASM_WINDOW_BYTES));
+    if let Some(to) = window.to {
+        let start = match request.target.kind {
+            TargetKind::Address => address,
+            TargetKind::Section => window.from.or_else(|| {
+                stored
+                    .image
+                    .section_by_name(&request.target.value)
+                    .map(|section| section.address)
+            }),
+            TargetKind::Symbol => window.from.or_else(|| {
+                stored
+                    .image
+                    .symbol_by_name(&request.target.value)
+                    .map(|symbol| symbol.address)
+            }),
+        };
+        if let Some(start) = start {
+            window.to = Some(to.min(start.saturating_add(MAX_DISASM_WINDOW_BYTES as u64)));
+        }
+    }
+
     let args = match request.target.kind {
         TargetKind::Section => DisasmFlagArgs {
             symbol: None,
@@ -1125,10 +1254,10 @@ async fn disassemble_image(
             objc_selector: None,
             objc_method_kind: None,
             count: None,
-            limit: request.window.limit,
-            bytes: request.window.bytes,
-            from: request.window.from,
-            to: request.window.to,
+            limit: window.limit,
+            bytes: window.bytes,
+            from: window.from,
+            to: window.to,
         },
         TargetKind::Symbol => DisasmFlagArgs {
             symbol: Some(request.target.value),
@@ -1139,10 +1268,10 @@ async fn disassemble_image(
             objc_selector: None,
             objc_method_kind: None,
             count: None,
-            limit: request.window.limit,
-            bytes: request.window.bytes,
-            from: request.window.from,
-            to: request.window.to,
+            limit: window.limit,
+            bytes: window.bytes,
+            from: window.from,
+            to: window.to,
         },
         TargetKind::Address => DisasmFlagArgs {
             symbol: None,
@@ -1153,10 +1282,10 @@ async fn disassemble_image(
             objc_selector: None,
             objc_method_kind: None,
             count: None,
-            limit: request.window.limit,
-            bytes: request.window.bytes,
+            limit: window.limit,
+            bytes: window.bytes,
             from: None,
-            to: request.window.to,
+            to: window.to,
         },
     };
 
@@ -1275,8 +1404,4 @@ fn optional_u64_from_json(value: serde_json::Value) -> Result<Option<u64>, Strin
             "expected an unsigned integer or integer string, got {other}"
         )),
     }
-}
-
-fn leak_code(code: &str) -> &'static str {
-    Box::leak(code.to_string().into_boxed_str())
 }

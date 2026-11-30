@@ -20,6 +20,7 @@ fn fixture(name: &str) -> PathBuf {
 struct UiServer {
     child: Child,
     base_url: String,
+    token: String,
 }
 
 impl Drop for UiServer {
@@ -41,15 +42,30 @@ impl UiServer {
         let mut stdout = BufReader::new(stdout);
         let mut line = String::new();
         stdout.read_line(&mut line).expect("read ui server line");
-        let base_url = line
-            .split_whitespace()
-            .last()
-            .expect("ui server url")
-            .trim()
-            .to_string();
+        // The printed URL carries the session token: `http://host:port/#token=...`.
+        let printed = line.split_whitespace().last().expect("ui server url");
+        let (base_url, token) = printed.split_once("/#token=").expect("token in ui url");
         let client = http_client();
-        wait_until_ready(&client, &base_url);
-        Self { child, base_url }
+        wait_until_ready(&client, base_url);
+        Self {
+            child,
+            base_url: base_url.to_string(),
+            token: token.to_string(),
+        }
+    }
+
+    /// A client that sends the session token like the real UI clients.
+    fn client(&self) -> Client {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "x-damsel-token",
+            reqwest::header::HeaderValue::from_str(&self.token).expect("token header"),
+        );
+        Client::builder()
+            .timeout(Duration::from_secs(5))
+            .default_headers(headers)
+            .build()
+            .expect("http client")
     }
 }
 
@@ -99,8 +115,8 @@ fn parse_json(response: Response) -> Value {
 
 #[test]
 fn ui_upload_returns_metadata_and_default_section() {
-    let client = http_client();
     let server = UiServer::spawn();
+    let client = server.client();
 
     let payload = upload_fixture(&client, &server, "semantic-switch");
 
@@ -118,8 +134,8 @@ fn ui_upload_returns_metadata_and_default_section() {
 
 #[test]
 fn ui_disasm_supports_section_symbol_and_address_targets() {
-    let client = http_client();
     let server = UiServer::spawn();
+    let client = server.client();
     let upload = upload_fixture(&client, &server, "semantic-switch");
     let image_id = upload["imageId"].as_str().expect("image id");
 
@@ -204,8 +220,8 @@ fn ui_disasm_supports_section_symbol_and_address_targets() {
 
 #[test]
 fn ui_disasm_returns_typed_errors_for_invalid_windows_and_missing_targets() {
-    let client = http_client();
     let server = UiServer::spawn();
+    let client = server.client();
     let upload = upload_fixture(&client, &server, "semantic-switch");
     let image_id = upload["imageId"].as_str().expect("image id");
 
@@ -260,8 +276,8 @@ fn ui_disasm_returns_typed_errors_for_invalid_windows_and_missing_targets() {
 
 #[test]
 fn ui_shell_smoke_test_serves_html_assets_and_api() {
-    let client = http_client();
     let server = UiServer::spawn();
+    let client = server.client();
 
     let html = client
         .get(&server.base_url)
@@ -468,8 +484,8 @@ fn encode_segment(raw: &str) -> String {
 /// returns decompiled lines with source addresses.
 #[test]
 fn ui_pseudocode_route_returns_lines() {
-    let client = http_client();
     let server = UiServer::spawn();
+    let client = server.client();
     let dir = std::env::temp_dir().join(format!("damsel-ui-pseudo-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let project = analyze_fixture(&dir, "arm64-symbolized");
@@ -510,8 +526,8 @@ fn ui_pseudocode_route_returns_lines() {
 /// function with real branching.
 #[test]
 fn ui_cfg_route_returns_blocks_and_edges() {
-    let client = http_client();
     let server = UiServer::spawn();
+    let client = server.client();
     let dir = std::env::temp_dir().join(format!("damsel-ui-cfg-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let project = analyze_fixture(&dir, "swift-sample");
@@ -564,8 +580,8 @@ fn ui_cfg_route_returns_blocks_and_edges() {
 /// section-resolved rows with hex + ascii, and typed errors off-map.
 #[test]
 fn ui_hex_route_returns_rows() {
-    let client = http_client();
     let server = UiServer::spawn();
+    let client = server.client();
     let payload = upload_fixture(&client, &server, "arm64-symbolized");
     let image_id = payload["imageId"].as_str().unwrap();
 
@@ -616,8 +632,8 @@ fn ui_hex_route_returns_rows() {
 /// target shape.
 #[test]
 fn ui_image_decompile_and_cfg_routes() {
-    let client = http_client();
     let server = UiServer::spawn();
+    let client = server.client();
     let payload = upload_fixture(&client, &server, "arm64-symbolized");
     let image_id = payload["imageId"].as_str().unwrap();
 
