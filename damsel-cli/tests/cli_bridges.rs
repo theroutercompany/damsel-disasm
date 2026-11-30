@@ -387,6 +387,31 @@ fn llm_contexts_are_batched() {
     assert_eq!(body["proposals"], 3, "{body:#?}");
 }
 
+/// The batch bound must be a positive integer.
+#[test]
+fn llm_batch_size_must_be_positive() {
+    let scratch = Scratch::new("batch-size");
+    let target = analyze_fixture(scratch.path(), "arm64-stripped");
+    let stub = StubProvider::start(|_| (200, openai_completion("[]", "stop")));
+    for invalid in ["0", "many"] {
+        let output = refine_llm(&target, &stub, "openai")
+            .env("DAMSEL_LLM_BATCH_SIZE", invalid)
+            .output()
+            .expect("refine --llm");
+        let stderr = stderr_of(&output);
+        assert_eq!(output.status.code(), Some(1), "{invalid}: {stderr}");
+        assert!(
+            stderr.contains("refine_unconfigured"),
+            "{invalid}: {stderr}"
+        );
+        assert!(
+            stderr.contains("DAMSEL_LLM_BATCH_SIZE"),
+            "{invalid}: {stderr}"
+        );
+    }
+    assert!(stub.bodies().is_empty(), "no request with an invalid bound");
+}
+
 // ---------------------------------------------------------------------
 // frida
 // ---------------------------------------------------------------------
