@@ -236,3 +236,67 @@ fn remove_annotation_deletes_one() {
     assert_eq!(undone.value, "network");
     assert!(undo_last_annotation(&mut store, "alice").unwrap().is_none());
 }
+
+#[test]
+fn concurrent_first_opens_of_v1_all_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("project.db");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/project_v1.db"),
+        &db,
+    )
+    .unwrap();
+    // A writer holds the lock while two openers start, so both read schema
+    // version 1 and then queue for the migration.
+    let holder = rusqlite::Connection::open(&db).unwrap();
+    holder
+        .execute_batch("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE;")
+        .unwrap();
+    let openers: Vec<_> = (0..2)
+        .map(|_| {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                open_store(&db, Create::Existing, &meta()).map(|store| project_notes(&store))
+            })
+        })
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    holder.execute_batch("ROLLBACK").unwrap();
+    for opener in openers {
+        let notes = opener.join().unwrap();
+        assert_eq!(notes.ok(), Some(1), "every opener gets the migrated project");
+    }
+}
+
+#[test]
+fn existing_open_keeps_foreign_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live.db");
+    let foreign = dir.path().join("foreign.db");
+    let wal = dir.path().join("foreign.db-wal");
+    {
+        // Copy a WAL database while its owner still has it open: the copy
+        // keeps a `-wal` with frames that are not yet in the main file.
+        let conn = rusqlite::Connection::open(&live).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE notes (body TEXT);
+             PRAGMA wal_checkpoint(TRUNCATE);
+             INSERT INTO notes VALUES ('x');",
+        )
+        .unwrap();
+        std::fs::copy(&live, &foreign).unwrap();
+        std::fs::copy(dir.path().join("live.db-wal"), &wal).unwrap();
+    }
+    let main_before = std::fs::read(&foreign).unwrap();
+    let wal_before = std::fs::read(&wal).unwrap();
+    assert!(!wal_before.is_empty());
+
+    assert!(open_store(&foreign, Create::Existing, &meta()).is_err());
+
+    assert!(std::fs::read(&foreign).unwrap() == main_before, "main file untouched");
+    assert!(
+        std::fs::read(&wal).ok() == Some(wal_before),
+        "the other program's write-ahead log is kept"
+    );
+}
