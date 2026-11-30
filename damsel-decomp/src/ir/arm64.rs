@@ -563,8 +563,8 @@ fn mark_unmodelled_effects(
 }
 
 /// Registers that an instruction without a lifted model may write: the
-/// engine's destination model, a destination register list, and writeback
-/// bases. When operand 0 of a writing instruction is no register, the written
+/// engine's destination model, every register of a structure load, and
+/// writeback bases. When operand 0 of a writing instruction is no register, the written
 /// operand is not known, so every register operand counts. Compare-only flag
 /// writers write no register; system and zero registers are no variables.
 fn unlifted_written_registers(instruction: &DecodedInstruction, lower: &str) -> Vec<String> {
@@ -581,17 +581,32 @@ fn unlifted_written_registers(instruction: &DecodedInstruction, lower: &str) -> 
             | "ctermeq"
             | "ctermne"
     );
+    let structure_load = matches!(
+        lower,
+        "ld1" | "ld2" | "ld3" | "ld4" | "ld1r" | "ld2r" | "ld3r" | "ld4r"
+    );
     let mut written = Vec::new();
-    if !compare_only && damsel_core::semantics_arm64::instruction_writes_destination(lower) {
+    if structure_load {
+        // The decoder lists each vector register of `{ v0, v1, .. }` as its
+        // own operand before the address; every one is loaded.
+        written.extend(
+            instruction
+                .operands
+                .iter()
+                .take_while(|operand| !matches!(operand, Operand::Memory { .. }))
+                .filter_map(register_of),
+        );
+    } else if !compare_only && damsel_core::semantics_arm64::instruction_writes_destination(lower) {
         written = damsel_core::semantics_arm64::written_destination_registers(instruction, lower);
-        match instruction.operands.first() {
+        if !matches!(
+            instruction.operands.first(),
             Some(
                 Operand::Register(_)
-                | Operand::QualifiedRegister { .. }
-                | Operand::SystemRegister(_),
-            ) => {}
-            Some(Operand::MultiRegister(registers)) => written.extend(registers.iter().cloned()),
-            _ => written.extend(instruction.operands.iter().filter_map(register_of)),
+                    | Operand::QualifiedRegister { .. }
+                    | Operand::SystemRegister(_)
+            )
+        ) {
+            written.extend(instruction.operands.iter().filter_map(register_of));
         }
     }
     written.extend(
