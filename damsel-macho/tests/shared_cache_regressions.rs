@@ -7,7 +7,8 @@
 use damsel_core::CacheLookupResult;
 use damsel_macho::{
     MachoError, SharedCacheSession, build_index, inspect_kernelcache, inspect_shared_cache,
-    project_entry, read_projection_cache_for_test, write_projection,
+    project_entry, projection_digest, projection_dir_for, read_projection_cache_for_test,
+    write_projection,
 };
 use object::LittleEndian;
 use object::macho::{
@@ -45,6 +46,7 @@ const CACHE_MAGIC_ARM64E: [u8; 16] = *b"dyld_v1  arm64e\0";
 const CACHE_BASE: u64 = 0x1_8000_0000;
 const LINKEDIT_BASE: u64 = 0x1_9000_0000;
 const PAGE: u64 = 0x4000;
+const LINKEDIT_FILEOFF: u64 = 2 * PAGE;
 /// Offset of `__text` inside each fabricated image's `__TEXT` segment.
 const TEXT_SECTION_OFFSET: u64 = 0x400;
 
@@ -52,6 +54,7 @@ const LC_SYMTAB: u32 = 0x2;
 const LC_ID_DYLIB: u32 = 0xd;
 const LC_SEGMENT_64: u32 = 0x19;
 const LC_DYLD_EXPORTS_TRIE: u32 = 0x8000_0033;
+const LC_LAZY_LOAD_DYLIB_INFO: u32 = 0x3a;
 
 fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -263,8 +266,17 @@ fn write_cache(dir: &Path, root_len: u64, images: &[CacheImage]) -> PathBuf {
         let entry = 0x1f0 + offset_of!(DyldSubCacheEntryV1<LittleEndian>, uuid);
         root[entry..entry + 16].copy_from_slice(&sub_uuid);
     }
-    let mut sub = vec![0u8; (2 * PAGE) as usize];
-    cache_header(&mut sub, sub_uuid, (LINKEDIT_BASE, PAGE, PAGE), 0, 0);
+    // `__LINKEDIT` sits at member offset LINKEDIT_FILEOFF, which differs
+    // from its packed offset in a projection (PAGE), so an offset that is
+    // not rewritten points at the wrong bytes.
+    let mut sub = vec![0u8; (LINKEDIT_FILEOFF + PAGE) as usize];
+    cache_header(
+        &mut sub,
+        sub_uuid,
+        (LINKEDIT_BASE, PAGE, LINKEDIT_FILEOFF),
+        0,
+        0,
+    );
 
     let mut name_offset = 0x300usize;
     for (index, image) in images.iter().enumerate() {
@@ -410,7 +422,7 @@ fn projected_text_matches_cache_bytes() {
             seed: 0x3c,
             linkedit: Some(Linkedit {
                 vmaddr: LINKEDIT_BASE,
-                fileoff: PAGE,
+                fileoff: LINKEDIT_FILEOFF,
                 trie: weak_export_trie(),
             }),
         }],
@@ -420,6 +432,56 @@ fn projected_text_matches_cache_bytes() {
         projected_text(&session, "/usr/lib/libsplit.dylib"),
         text_pattern(0x3c),
         "projected __text must hold the image's own bytes"
+    );
+}
+
+#[test]
+fn projected_linkedit_data_offsets_rewritten() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = write_cache(
+        dir.path(),
+        2 * PAGE,
+        &[CacheImage {
+            install_name: "/usr/lib/liblazy.dylib",
+            vmaddr: CACHE_BASE + PAGE,
+            seed: 0x4c,
+            linkedit: Some(Linkedit {
+                vmaddr: LINKEDIT_BASE,
+                fileoff: LINKEDIT_FILEOFF,
+                trie: weak_export_trie(),
+            }),
+        }],
+    );
+    // Turn the export-trie command into LC_LAZY_LOAD_DYLIB_INFO, which uses
+    // the same linkedit_data_command layout. Commands: __TEXT segment with
+    // one section (152 bytes), __LINKEDIT segment (72), then the trie.
+    let command = (PAGE + 32 + 152 + 72) as usize;
+    let mut bytes = std::fs::read(&root).expect("read root member");
+    assert_eq!(
+        &bytes[command..command + 4],
+        &LC_DYLD_EXPORTS_TRIE.to_le_bytes()
+    );
+    put_u32(&mut bytes, command, LC_LAZY_LOAD_DYLIB_INFO);
+    std::fs::write(&root, bytes).expect("write root member");
+
+    let session = inspect_shared_cache(&root).expect("inspect fabricated cache");
+    session
+        .project_image("/usr/lib/liblazy.dylib")
+        .expect("project image");
+    let projected = read_projection_cache_for_test(
+        &projection_dir_for(&root),
+        projection_digest(session.cache()),
+        0,
+    )
+    .expect("stored projection");
+    let read = |at: usize| u32::from_le_bytes(projected[at..at + 4].try_into().unwrap()) as usize;
+    let command = 32 + 152 + 72;
+    assert_eq!(read(command) as u32, LC_LAZY_LOAD_DYLIB_INFO);
+    let (dataoff, datasize) = (read(command + 8), read(command + 12));
+    assert_eq!(
+        projected.get(dataoff..dataoff + datasize),
+        Some(weak_export_trie().as_slice()),
+        "LC_LAZY_LOAD_DYLIB_INFO dataoff {dataoff:#x} must point at its payload"
     );
 }
 
@@ -467,7 +529,7 @@ fn cache_exports_report_trie_kinds() {
             seed: 4,
             linkedit: Some(Linkedit {
                 vmaddr: LINKEDIT_BASE,
-                fileoff: PAGE,
+                fileoff: LINKEDIT_FILEOFF,
                 trie: weak_export_trie(),
             }),
         }],
@@ -730,7 +792,7 @@ fn malformed_cache_errors_are_typed() {
             seed: 1,
             linkedit: Some(Linkedit {
                 vmaddr: LINKEDIT_BASE,
-                fileoff: PAGE,
+                fileoff: LINKEDIT_FILEOFF,
                 trie: weak_export_trie(),
             }),
         }],
