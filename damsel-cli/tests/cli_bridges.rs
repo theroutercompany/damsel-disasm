@@ -501,6 +501,10 @@ for (const hook of hooks) hook.onEnter(args);
     /// Without Node it skips on a developer machine. Under CI a missing
     /// Node fails the test, so a runner image cannot turn it into a pass.
     fn node_test_runs(node_found: bool, ci: bool) -> bool {
+        assert!(
+            node_found || !ci,
+            "node is required under CI: install it in the job that runs this test"
+        );
         if !node_found {
             eprintln!("skipping: node not on PATH (needed to run the generated agent)");
         }
