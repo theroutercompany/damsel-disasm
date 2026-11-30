@@ -129,10 +129,24 @@ fn decode_arm64_instruction(
             ));
         }
     };
-    let arm64_operands = arm64_detail.operands().collect::<Vec<_>>();
+    // capstone 0.14 builds system-class operands (system registers, PSTATE
+    // fields, SYS operations, barrier options) by reading values from the C
+    // operand union as Rust enums that do not contain them. That is
+    // undefined behaviour inside `operands()` itself, so the class is
+    // decided from the instruction word first and those operands are built
+    // from capstone's operand text instead.
+    let word = opcode_from_bytes(insn.bytes());
+    let system_operands = is_system_instruction(word)
+        .then(|| system_instruction_operands(word, insn.op_str().unwrap_or("")));
+    let arm64_operands = if system_operands.is_some() {
+        Vec::new()
+    } else {
+        arm64_detail.operands().collect::<Vec<_>>()
+    };
     let direct_control_target =
         direct_control_target_operand_index(cs, &detail, &mnemonic, &arm64_operands);
-    let mut operands = Vec::with_capacity(arm64_operands.len() + 1);
+    let mut operands =
+        system_operands.unwrap_or_else(|| Vec::with_capacity(arm64_operands.len() + 1));
     for (index, operand) in arm64_operands.iter().enumerate() {
         operands.push(map_operand(
             cs,
@@ -462,6 +476,56 @@ fn map_operand(
         Arm64OperandType::SMEIndex(value) => Operand::Other(format!("{value:?}")),
         Arm64OperandType::Invalid => Operand::Other("<invalid>".to_string()),
     }
+}
+
+/// The system instruction class: bits 31..22 are `1101010100`. It holds
+/// hints, barriers, PSTATE writes, SYS/SYSL with their DC/IC/AT/TLBI
+/// aliases, and MRS/MSR, which are the only instructions capstone gives
+/// system-register, PSTATE, SYS, barrier or SVCR operands.
+fn is_system_instruction(word: u32) -> bool {
+    word & 0xffc0_0000 == 0xd500_0000
+}
+
+/// Operands of a system-class instruction, from capstone's operand text
+/// (`x0, tpidr_el0`, `daifset, #2`, `zva, x0`, `#3, c15, c2, #1, x0`).
+/// The text names unknown system registers by their encoded fields
+/// (`s3_0_c15_c2_1`), as other disassemblers do.
+fn system_instruction_operands(word: u32, op_str: &str) -> Vec<Operand> {
+    // MRS and the register form of MSR have op0 (bits 20..19) of 2 or 3.
+    // L (bit 21) puts the system register second (MRS) or first (MSR).
+    let system_register_index =
+        (word & 0xffd0_0000 == 0xd510_0000).then_some(usize::from(word & (1 << 21) != 0));
+    op_str
+        .split(", ")
+        .filter(|token| !token.is_empty())
+        .enumerate()
+        .map(|(index, token)| {
+            if system_register_index == Some(index) {
+                Operand::SystemRegister(token.to_string())
+            } else if let Some(value) = token.strip_prefix('#').and_then(parse_unsigned) {
+                Operand::ImmediateUnsigned(value)
+            } else if is_general_register(token) {
+                Operand::Register(token.to_string())
+            } else {
+                Operand::Other(token.to_string())
+            }
+        })
+        .collect()
+}
+
+fn parse_unsigned(text: &str) -> Option<u64> {
+    match text.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None => text.parse().ok(),
+    }
+}
+
+fn is_general_register(token: &str) -> bool {
+    matches!(token, "xzr" | "wzr" | "sp" | "wsp")
+        || token
+            .strip_prefix(['x', 'w'])
+            .and_then(|number| number.parse::<u8>().ok())
+            .is_some_and(|number| number <= 30)
 }
 
 /// Capstone attaches an immediate's shift to the operand. The mov-wide
