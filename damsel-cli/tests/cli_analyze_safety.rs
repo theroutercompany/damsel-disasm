@@ -121,6 +121,28 @@ fn refresh_refuses_project_with_foreign_files() {
     assert!(project.join("project.db").is_file());
 }
 
+/// A symlink named like the project is not deleted through: the project it
+/// points to survives.
+#[cfg(unix)]
+#[test]
+fn refresh_refuses_symlinked_project_dir() {
+    let dir = scratch("refresh-symlink");
+    let target = dir.join("tool");
+    copy_fixture(SYMBOLIZED, &target);
+    damsel().arg("analyze").arg(&target).assert().success();
+    let real = dir.join("elsewhere.damsel");
+    std::fs::rename(dir.join("tool.damsel"), &real).unwrap();
+    std::os::unix::fs::symlink(&real, dir.join("tool.damsel")).unwrap();
+
+    let output = damsel()
+        .arg("analyze")
+        .arg(&target)
+        .arg("--refresh")
+        .output()
+        .unwrap();
+    assert_refused(&output, &real.join("project.db"));
+}
+
 #[test]
 fn batch_refuses_non_project_dir() {
     let dir = scratch("batch-decoy");
@@ -149,11 +171,22 @@ fn batch_refuses_non_project_dir() {
 
 #[test]
 fn batch_same_stem_keeps_both() {
-    let dir = scratch("batch-same-stem");
+    assert_batch_keeps_both("batch-same-stem", "tool", "tool");
+}
+
+/// Stems that differ only in case name one directory on a case-insensitive
+/// volume (the macOS default), so they count as the same stem.
+#[test]
+fn batch_case_variant_stems_keep_both() {
+    assert_batch_keeps_both("batch-case-stem", "Tool", "tool");
+}
+
+fn assert_batch_keeps_both(scratch_name: &str, first_name: &str, second_name: &str) {
+    let dir = scratch(scratch_name);
     std::fs::create_dir_all(dir.join("a")).unwrap();
     std::fs::create_dir_all(dir.join("b")).unwrap();
-    let first = dir.join("a/tool");
-    let second = dir.join("b/tool");
+    let first = dir.join("a").join(first_name);
+    let second = dir.join("b").join(second_name);
     copy_fixture(SYMBOLIZED, &first);
     copy_fixture(SYMBOLIZED, &second);
     let list = dir.join("list.txt");
