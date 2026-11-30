@@ -788,14 +788,103 @@ for (const hook of hooks) hook.onEnter(args);
         assert_eq!(calls[1]["class_name"], plain);
     }
 
-    /// A running CLI and the marker file that keeps its stub tool
-    /// alive. Dropping it ends both, also when a test stops early.
-    struct RunningTrace {
+    /// A `damsel frida` run that is held at the point where the CLI has
+    /// written the agent script and waits for the stub tool. Dropping
+    /// it ends the CLI and the stub, also when a test stops early.
+    struct HeldTrace {
         child: std::process::Child,
+        /// Written by the stub tool when it runs. The stub stays alive
+        /// while this file exists, for at most a minute.
         tool_marker: PathBuf,
+        /// Written by the stub tool when it ends.
+        tool_finished: PathBuf,
+        /// The temporary directory of the CLI.
+        temp: PathBuf,
+        script_path: PathBuf,
+        stderr: PathBuf,
     }
 
-    impl RunningTrace {
+    impl HeldTrace {
+        /// Starts the CLI in the new directory `run` and returns when
+        /// the stub tool is running. `ignored` names a signal that the
+        /// CLI is started with as ignored. `tool_ending` is shell text
+        /// that the stub tool runs after it is let go.
+        fn start(run: &Path, target: &Path, ignored: Option<&str>, tool_ending: &str) -> Self {
+            let stubs = run.join("stubs");
+            let temp = run.join("tmp");
+            std::fs::create_dir_all(&stubs).expect("stub dir");
+            std::fs::create_dir_all(&temp).expect("temp dir");
+            let tool_marker = run.join("tool-started");
+            let tool_finished = run.join("tool-finished");
+            let stderr = run.join("cli-stderr");
+            // The marker holds the script path and appears complete, by
+            // a rename.
+            write_executable(
+                &stubs.join("frida"),
+                &format!(
+                    "#!/bin/sh\n{SCRIPT_ARGUMENT}printf '%s\\n' \"$script\" > '{started}.partial'\nmv '{started}.partial' '{started}'\nn=0\nwhile [ -e '{started}' ] && [ \"$n\" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done\n{tool_ending}: > '{finished}'\n",
+                    started = tool_marker.display(),
+                    finished = tool_finished.display()
+                ),
+            );
+
+            let mut command = match ignored {
+                None => damsel_frida(target, &stubs),
+                // A shell sets the signal to "ignore" and then becomes
+                // the CLI, which inherits that.
+                Some(signal) => {
+                    let mut command = Command::new("sh");
+                    command
+                        .arg("-c")
+                        .arg(format!("trap '' {signal}; exec \"$0\" \"$@\""))
+                        .arg(cargo_bin!("damsel-cli"))
+                        .arg("frida")
+                        .arg(target)
+                        .env("PATH", path_with(&stubs));
+                    command
+                }
+            };
+            let child = command
+                .env("TMPDIR", &temp)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(&stderr).expect("stderr file"))
+                .spawn()
+                .expect("spawn frida command");
+            let mut trace = Self {
+                child,
+                tool_marker,
+                tool_finished,
+                temp,
+                script_path: PathBuf::new(),
+                stderr,
+            };
+            wait_for(&trace.tool_marker, "the stub tool");
+            let recorded = std::fs::read_to_string(&trace.tool_marker).expect("script record");
+            trace.script_path = PathBuf::from(recorded.trim_end_matches('\n'));
+            assert!(
+                trace.script_path.starts_with(&trace.temp) && trace.script_path.is_file(),
+                "the script is a file in the temporary directory while the tool runs: {}",
+                trace.script_path.display()
+            );
+            trace
+        }
+
+        /// Sends a signal to the CLI.
+        fn send(&self, signal: &str) {
+            let sent = Command::new("sh")
+                .arg("-c")
+                .arg(format!("kill -s {signal} {}", self.child.id()))
+                .status()
+                .expect("send the signal");
+            assert!(sent.success(), "send SIG{signal}");
+        }
+
+        /// Lets the stub tool go on to its ending.
+        fn release_tool(&self) {
+            std::fs::remove_file(&self.tool_marker).expect("let the stub tool go");
+        }
+
         /// Waits for the CLI to end, for a bounded time.
         fn wait_for_exit(&mut self) -> std::process::ExitStatus {
             let deadline = Instant::now() + Duration::from_secs(60);
@@ -810,9 +899,21 @@ for (const hook of hooks) hook.onEnter(args);
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
+
+        /// What the CLI left in its temporary directory.
+        fn left_in_temp(&self) -> Vec<std::ffi::OsString> {
+            std::fs::read_dir(&self.temp)
+                .expect("list the temporary directory")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect()
+        }
+
+        fn stderr(&self) -> String {
+            std::fs::read_to_string(&self.stderr).unwrap_or_default()
+        }
     }
 
-    impl Drop for RunningTrace {
+    impl Drop for HeldTrace {
         fn drop(&mut self) {
             let _ = self.child.kill();
             let _ = self.child.wait();
@@ -820,77 +921,104 @@ for (const hook of hooks) hook.onEnter(args);
         }
     }
 
-    /// The agent script file does not outlive a CLI that is stopped by
-    /// SIGTERM or SIGINT while the tool runs.
-    #[test]
-    fn agent_script_removed_on_signal() {
-        let scratch = Scratch::new("frida-signal");
-        let target = analyze_fixture(scratch.path(), "objc-sample");
-        for (signal, number) in [("TERM", 15), ("INT", 2)] {
-            let run = scratch.path().join(signal);
-            let stubs = run.join("stubs");
-            let temp = run.join("tmp");
-            std::fs::create_dir_all(&stubs).expect("stub dir");
-            std::fs::create_dir_all(&temp).expect("temp dir");
-            let started = run.join("tool-started");
-            let finished = run.join("tool-finished");
-            // The stub tool records the script it was given in a marker
-            // file (which appears complete, by a rename). It stays
-            // alive while the marker exists, for at most a minute.
-            write_executable(
-                &stubs.join("frida"),
-                &format!(
-                    "#!/bin/sh\n{SCRIPT_ARGUMENT}printf '%s\\n' \"$script\" > '{started}.partial'\nmv '{started}.partial' '{started}'\nn=0\nwhile [ -e '{started}' ] && [ \"$n\" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done\n: > '{finished}'\n",
-                    started = started.display(),
-                    finished = finished.display()
-                ),
-            );
+    /// True when this test process ignores the signal, and with it
+    /// every process it starts: a shell that sends the signal to itself
+    /// survives only then.
+    fn ignored_in_this_environment(signal: &str) -> bool {
+        Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -s {signal} $$; exit 0"))
+            .status()
+            .expect("probe the signal")
+            .success()
+    }
 
-            let mut trace = RunningTrace {
-                child: damsel_frida(&target, &stubs)
-                    .env("TMPDIR", &temp)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .expect("spawn frida command"),
-                tool_marker: started.clone(),
-            };
-            // The tool is running: the script is on disk and the CLI
-            // waits for the tool.
-            wait_for(&started, "the stub tool");
-            let recorded = std::fs::read_to_string(&started).expect("script record");
-            let script_path = PathBuf::from(recorded.trim_end_matches('\n'));
-            assert!(
-                script_path.starts_with(&temp) && script_path.is_file(),
-                "the script is a file in the temporary directory while the tool runs: {}",
-                script_path.display()
-            );
-
-            let sent = Command::new("sh")
-                .arg("-c")
-                .arg(format!("kill -s {signal} {}", trace.child.id()))
-                .status()
-                .expect("send the signal");
-            assert!(sent.success(), "send SIG{signal}");
-            let status = trace.wait_for_exit();
-
-            assert!(
-                !script_path.exists(),
-                "SIG{signal}: the script file is left behind: {}",
-                script_path.display()
-            );
-            let left: Vec<_> = std::fs::read_dir(&temp)
-                .expect("list the temporary directory")
-                .map(|entry| entry.expect("entry").file_name())
-                .collect();
-            assert!(left.is_empty(), "SIG{signal}: left in place: {left:?}");
-            // The exit status is the one a shell reports for a command
-            // that the signal ended.
-            assert_eq!(status.code(), Some(128 + number), "SIG{signal}: {status:?}");
-
-            std::fs::remove_file(&started).expect("let the stub tool end");
-            wait_for(&finished, "the stub tool to end");
+    /// Stops a held trace with the signal. The agent script file must
+    /// not outlive the CLI, and the CLI must end by the signal, as it
+    /// does without the cleanup: not with an exit code.
+    fn signal_removes_script_and_ends_cli(signal: &str, number: i32) {
+        use std::os::unix::process::ExitStatusExt;
+        if ignored_in_this_environment(signal) {
+            eprintln!("skipping: SIG{signal} is ignored in this environment");
+            return;
         }
+        let scratch = Scratch::new(&format!("frida-sig{}", signal.to_lowercase()));
+        let target = analyze_fixture(scratch.path(), "objc-sample");
+        let mut trace = HeldTrace::start(&scratch.path().join("run"), &target, None, "");
+
+        trace.send(signal);
+        let status = trace.wait_for_exit();
+
+        assert!(
+            !trace.script_path.exists(),
+            "SIG{signal}: the script file is left behind: {}",
+            trace.script_path.display()
+        );
+        let left = trace.left_in_temp();
+        assert!(left.is_empty(), "SIG{signal}: left in place: {left:?}");
+        assert_eq!(
+            status.signal(),
+            Some(number),
+            "SIG{signal}: the CLI must end by the signal, not with an exit code: {status:?} {}",
+            trace.stderr()
+        );
+
+        trace.release_tool();
+        wait_for(&trace.tool_finished, "the stub tool to end");
+    }
+
+    #[test]
+    fn agent_script_removed_on_sigterm() {
+        signal_removes_script_and_ends_cli("TERM", 15);
+    }
+
+    #[test]
+    fn agent_script_removed_on_sigint() {
+        signal_removes_script_and_ends_cli("INT", 2);
+    }
+
+    #[test]
+    fn agent_script_removed_on_sighup() {
+        signal_removes_script_and_ends_cli("HUP", 1);
+    }
+
+    /// A CLI that was started with SIGINT ignored, as a shell starts a
+    /// background job of a script, keeps ignoring it, and so does the
+    /// tool it starts. The trace completes and the script file is
+    /// removed the normal way.
+    #[test]
+    fn ignored_sigint_stays_ignored() {
+        let scratch = Scratch::new("frida-sigint-ignored");
+        let target = analyze_fixture(scratch.path(), "objc-sample");
+        // Once it is let go, the stub tool sends SIGINT to itself. It
+        // goes on only if it inherited "ignore" through the CLI.
+        let mut trace = HeldTrace::start(
+            &scratch.path().join("run"),
+            &target,
+            Some("INT"),
+            "kill -s INT $$\necho 'DAMSEL_FRIDA_READY 0'\n",
+        );
+
+        trace.send("INT");
+        trace.release_tool();
+        let status = trace.wait_for_exit();
+
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "an ignored SIGINT must not change the run: {status:?} {}",
+            trace.stderr()
+        );
+        assert!(
+            trace.tool_finished.exists(),
+            "the tool must survive SIGINT as well"
+        );
+        assert!(
+            !trace.script_path.exists(),
+            "the script file is left behind: {}",
+            trace.script_path.display()
+        );
+        let left = trace.left_in_temp();
+        assert!(left.is_empty(), "left in place: {left:?}");
     }
 }
