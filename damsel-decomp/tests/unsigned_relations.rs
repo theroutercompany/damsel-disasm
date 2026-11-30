@@ -95,3 +95,33 @@ fn x86_unsigned_relations_use_c_cast() {
     let ja = x86_condition_line(&[0x48, 0x39, 0xf7, 0x77, 0x01, 0xc3, 0xc3]);
     assert_c_form(&ja, "(uint64_t)rdi > (uint64_t)rsi");
 }
+
+#[test]
+fn unsigned_constant_is_truncated_to_the_compare_width() {
+    // cmp eax, -2; jb .+1; ret; ret. The immediate is sign-extended to
+    // 64 bits in the IR; the compare is 32-bit, so the literal must be
+    // 0xfffffffe, or C would compare 64-bit values.
+    let line = x86_condition_line(&[0x83, 0xf8, 0xfe, 0x72, 0x01, 0xc3, 0xc3]);
+    assert_c_form(&line, "(uint32_t)eax < 0xfffffffe)");
+    assert!(!line.contains("0xfffffffffffffffe"), "{line}");
+}
+
+#[test]
+fn unsigned_relation_of_unknown_width_is_marked_not_guessed() {
+    // cmp byte ptr [rdi], 0x41; jb .+1; ret; ret. The resolver does not
+    // render the memory operand, so no width is known: no type is
+    // invented, and the relation carries a visible marker.
+    let line = x86_condition_line(&[0x80, 0x3f, 0x41, 0x72, 0x01, 0xc3, 0xc3]);
+    assert!(!line.contains("uint"), "no invented width: {line}");
+    assert!(line.contains("/* unsigned */"), "{line}");
+    for non_c in ["<u", ">u", "<=u", ">=u"] {
+        assert!(!line.contains(non_c), "non-C operator `{non_c}` in `{line}`");
+    }
+}
+
+#[test]
+fn x86_sp_takes_the_width_of_a_16_bit_peer() {
+    // cmp sp, ax; jb .+1; ret; ret
+    let line = x86_condition_line(&[0x66, 0x39, 0xc4, 0x72, 0x01, 0xc3, 0xc3]);
+    assert_c_form(&line, "(uint16_t)sp < (uint16_t)ax");
+}
