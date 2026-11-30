@@ -188,6 +188,30 @@ h2 {
   background: var(--interactive-softer);
 }
 
+/* A failure banner can carry a fix and a button that starts the recovery. */
+.banner-fix {
+  color: var(--text-strong);
+}
+
+.banner-action {
+  margin-left: 8px;
+  padding: 4px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-strong);
+  cursor: pointer;
+}
+
+.banner-action:hover {
+  background: hsla(0, 0%, 100%, 0.06);
+}
+
+.banner-action:focus-visible {
+  outline: none;
+  box-shadow: var(--focus);
+}
+
 .workspace-frame {
   display: grid;
   grid-template-columns: minmax(15rem, 18rem) minmax(0, 1fr) minmax(24rem, 28rem);
