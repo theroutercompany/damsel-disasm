@@ -111,7 +111,11 @@ pub fn put_annotation(
     value: &str,
     actor: &str,
 ) -> Result<StoredAnnotation, StoreError> {
-    store.atomically(|store| put_annotation_rows(store, object_id, kind, value, actor))
+    let before = crate::nav::key_before_write(store);
+    let stored =
+        store.atomically(|store| put_annotation_rows(store, object_id, kind, value, actor))?;
+    crate::nav::patch_annotation(store, before, object_id);
+    Ok(stored)
 }
 
 fn put_annotation_rows(
@@ -211,7 +215,12 @@ pub fn undo_last_annotation(
     store: &mut SqliteStore,
     actor: &str,
 ) -> Result<Option<AnnotationRecord>, StoreError> {
-    store.atomically(|store| undo_last_annotation_rows(store, actor))
+    let before = crate::nav::key_before_write(store);
+    let undone = store.atomically(|store| undo_last_annotation_rows(store, actor))?;
+    if let Some(record) = &undone {
+        crate::nav::patch_annotation(store, before, &record.object_id);
+    }
+    Ok(undone)
 }
 
 fn undo_last_annotation_rows(
@@ -255,7 +264,8 @@ pub fn remove_annotation(
     value: &str,
     actor: &str,
 ) -> Result<bool, StoreError> {
-    store.atomically(|store| {
+    let before = crate::nav::key_before_write(store);
+    let removed = store.atomically(|store| {
         // The annotation sits on the source that owned the object when
         // it was written, which need not be the lowest owner today.
         let mut removed = 0;
@@ -268,7 +278,11 @@ pub fn remove_annotation(
         }
         store.retire_annotation_events_for(actor, object_id, kind, value)?;
         Ok(true)
-    })
+    })?;
+    if removed {
+        crate::nav::patch_annotation(store, before, object_id);
+    }
+    Ok(removed)
 }
 
 /// All annotations in canonical order (by object, kind, value).
