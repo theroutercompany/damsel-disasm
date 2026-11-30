@@ -360,9 +360,14 @@ fn check_entry_point_arithmetic(bytes: &[u8]) -> std::result::Result<(), String>
         }
     };
 
-    let Some(ncmds) = field(16, 4) else {
+    let (Some(ncmds), Some(sizeofcmds)) = (field(16, 4), field(20, 4)) else {
         return Ok(());
     };
+    // goblin's own precheck. It also bounds this walk by the file size: a
+    // command with cmdsize below 8 does not move `offset` past the table.
+    if ncmds > sizeofcmds / 8 || sizeofcmds > bytes.len() as u64 {
+        return Ok(());
+    }
     let mut text = None;
     let mut entryoff = None;
     let mut offset = MACH_HEADER_64_SIZE;
