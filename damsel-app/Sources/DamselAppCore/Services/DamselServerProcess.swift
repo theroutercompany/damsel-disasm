@@ -101,7 +101,7 @@ public final class DamselServerProcess: @unchecked Sendable {
         }
 
         let (running, launchGeneration): (URL?, Int) = lock.withLock {
-            if let readyURL, process?.isRunning == true {
+            if let readyURL = self.readyURL, self.process?.isRunning == true {
                 return (readyURL, generation)
             }
             generation += 1
