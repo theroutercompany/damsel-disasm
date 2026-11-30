@@ -1,0 +1,192 @@
+import Foundation
+import XCTest
+@testable import DamselAppCore
+
+/// How the app loads a file and keeps its listing in view: the local
+/// upload size check (MAC-D08) and jumps inside the listing (MAC-D22).
+final class MacListingTests: XCTestCase {
+    private static let mebibyte: UInt64 = 1024 * 1024
+
+    /// MAC-D08: the server refuses an upload above 128 MiB, so the app
+    /// must refuse the file before it reads and sends it.
+    @MainActor
+    func testOversizeFileRejectedLocally() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        // A Mach-O magic followed by a hole: the file has the size without
+        // the disk blocks.
+        let fileURL = directory.appendingPathComponent("oversize-binary")
+        try Data([0xCF, 0xFA, 0xED, 0xFE]).write(to: fileURL)
+        try resize(fileURL, to: 129 * Self.mebibyte)
+
+        let client = ListingClient()
+        let store = WorkbenchStore(client: client, validatesLocalFiles: true)
+
+        await store.loadFile(fileURL)
+
+        XCTAssertEqual(store.statusText, "Load failed")
+        XCTAssertEqual(
+            store.bannerMessage,
+            "Selected file is larger than the 128 MiB upload limit: oversize-binary"
+        )
+        XCTAssertNil(store.loadedImage)
+        var uploads = await client.uploadCount
+        XCTAssertEqual(uploads, 0, "an oversize file must not reach the client")
+
+        // A file of exactly the limit is still sent.
+        try resize(fileURL, to: 128 * Self.mebibyte)
+        store.clearBanner()
+        await store.loadFile(fileURL)
+        uploads = await client.uploadCount
+        XCTAssertEqual(uploads, 1)
+        XCTAssertNil(store.bannerMessage)
+        XCTAssertEqual(store.loadedImage?.imageId, "fixture")
+    }
+
+    /// MAC-D22: a jump to a row the listing already shows selects that row.
+    /// It sends no request and keeps the rows before the target.
+    @MainActor
+    func testInListingJumpSelectsLocally() async throws {
+        let client = ListingClient()
+        let store = WorkbenchStore(client: client, loadedImage: listingSampleImage())
+        try await store.runDisassembly()
+        XCTAssertEqual(store.visibleInstructions.map(\.address), [0x1000004b0, 0x1000004b4, 0x1000004b8])
+        XCTAssertEqual(store.selectedInstructionAddress, 0x1000004b0)
+
+        await store.jump(to: 0x1000004b8)
+
+        var requests = await client.disassemblyRequests
+        XCTAssertEqual(requests.count, 1, "a listed address needs no decode")
+        XCTAssertEqual(store.selectedInstructionAddress, 0x1000004b8)
+        XCTAssertEqual(store.disassembly?.target, "__TEXT:__text", "the listing stays")
+        XCTAssertEqual(store.disassembly?.instructionCount, 3)
+        XCTAssertEqual(store.targetKind, .section, "the controls still match the listing")
+        XCTAssertFalse(store.disassemblyNeedsRefresh)
+        XCTAssertEqual(store.backAddressRoutes, [0x1000004b0])
+        XCTAssertEqual(store.recentAddressRoutes, [0x1000004b8, 0x1000004b0])
+
+        // A filter that hides the target row is cleared, so the row shows.
+        store.instructionFilterText = "ldr"
+        XCTAssertEqual(store.visibleInstructions.map(\.address), [0x1000004b8])
+        await store.jump(to: 0x1000004b4)
+        requests = await client.disassemblyRequests
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(store.instructionFilterText, "")
+        XCTAssertEqual(store.selectedInstruction?.address, 0x1000004b4)
+        XCTAssertEqual(store.backAddressRoutes, [0x1000004b8, 0x1000004b0])
+
+        // An address outside the listing is decoded as before.
+        await store.jump(to: 0x100000600)
+        requests = await client.disassemblyRequests
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests.last?.target.kind, .address)
+        XCTAssertEqual(requests.last?.target.value, "0x100000600")
+        XCTAssertEqual(store.disassembly?.target, "0x100000600")
+        XCTAssertEqual(store.backAddressRoutes, [0x1000004b4, 0x1000004b8, 0x1000004b0])
+    }
+
+    private func resize(_ fileURL: URL, to size: UInt64) throws {
+        let handle = try FileHandle(forWritingTo: fileURL)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: size)
+    }
+}
+
+private func listingSampleImage() -> ImageUploadResponse {
+    ImageUploadResponse(
+        imageId: "fixture",
+        fileName: "semantic-switch",
+        architecture: "arm64",
+        entryPoint: 0x1000004b0,
+        sections: [
+            SectionSummary(
+                name: "__TEXT:__text",
+                shortName: "__text",
+                segmentName: "__TEXT",
+                address: 0x1000004b0,
+                size: 256,
+                executable: true
+            ),
+        ],
+        defaultSection: "__TEXT:__text"
+    )
+}
+
+/// Answers a section request with three instructions and an address
+/// request with one `ret` at that address. An upload never reads the
+/// file. The payloads go through the real `JSONDecoder`.
+private actor ListingClient: WorkbenchAPIClient {
+    private(set) var uploadCount = 0
+    private(set) var disassemblyRequests: [DisasmAPIRequest] = []
+
+    func uploadImage(fileURL: URL) async throws -> ImageUploadResponse {
+        uploadCount += 1
+        return listingSampleImage()
+    }
+
+    func symbolSuggestions(imageId: String, query: String, limit: Int) async throws -> [String] {
+        []
+    }
+
+    func disassemble(imageId: String, request payload: DisasmAPIRequest) async throws -> DisassemblyResponse {
+        disassemblyRequests.append(payload)
+        let json: String
+        if payload.target.kind == .address,
+           let address = AddressValue(text: payload.target.value)?.rawValue {
+            json = """
+            {
+              "target": "\(payload.target.value)",
+              "start_address": \(address),
+              "end_address": \(address + 4),
+              "instruction_count": 1,
+              "stop_reason": "limit",
+              "instructions": [
+                {
+                  "address": \(address),
+                  "opcode": 3596551104,
+                  "mnemonic": "ret",
+                  "rendered": "ret",
+                  "references": []
+                }
+              ]
+            }
+            """
+        } else {
+            json = """
+            {
+              "target": "\(payload.target.value)",
+              "start_address": 4294968496,
+              "end_address": 4294968508,
+              "instruction_count": 3,
+              "stop_reason": "limit",
+              "instructions": [
+                {
+                  "address": 4294968496,
+                  "opcode": 3573751839,
+                  "mnemonic": "nop",
+                  "rendered": "nop",
+                  "references": []
+                },
+                {
+                  "address": 4294968500,
+                  "opcode": 2852127712,
+                  "mnemonic": "mov",
+                  "rendered": "mov x0, x1",
+                  "references": []
+                },
+                {
+                  "address": 4294968504,
+                  "opcode": 1476395040,
+                  "mnemonic": "ldr",
+                  "rendered": "ldr x0, 0x100004010",
+                  "references": [{"type": "data", "target": 4294983696}]
+                }
+              ]
+            }
+            """
+        }
+        return try JSONDecoder().decode(DisassemblyResponse.self, from: Data(json.utf8))
+    }
+}
