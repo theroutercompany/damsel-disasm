@@ -409,3 +409,44 @@ fn notype_seeding_rule_per_path() {
     assert_eq!(name.as_deref(), Some("exported_func"));
 }
 
+// ---------------------------------------------------------------------
+// ELF-D07 (with the fix): the decoder entry point every ELF consumer
+// shares. Not red on main: `ElfImage::decode` is new.
+
+#[test]
+fn elf_image_decode_follows_e_machine() {
+    let mnemonics = |bytes: Vec<u8>, address: u64, len: usize| -> Vec<String> {
+        let image = load_bytes(None, bytes).expect("loads");
+        let code = image.read_at_vaddr(address, len).expect("code bytes");
+        image
+            .decode(code, address)
+            .expect("decodes")
+            .iter()
+            .map(|i| i.mnemonic.to_string())
+            .collect()
+    };
+    assert_eq!(
+        mnemonics(synth::aarch64_shared_object(), synth::AARCH64_EXPORTED_FUNC, 60),
+        [
+            "stp", "add", "str", "mov", "add", "add", "cmp", "b.lt", "nop", "adr", "bl", "mov",
+            "ldr", "ldp", "ret"
+        ]
+    );
+    assert_eq!(
+        mnemonics(synth::shared_object(), 0xe8, 11),
+        ["push", "mov", "call", "pop", "ret"]
+    );
+}
+
+/// Pin (passes on main): a machine other than x86_64 and aarch64 is a
+/// typed load error, never a silent default.
+#[test]
+fn unsupported_machine_is_typed_error() {
+    let mut bytes = synth::shared_object();
+    bytes[0x12..0x14].copy_from_slice(&243u16.to_le_bytes()); // EM_RISCV
+    let error = load_bytes(None, bytes).expect_err("EM_RISCV must be refused");
+    assert!(
+        matches!(&error, damsel_elf::ElfError::UnsupportedLayout(m) if m.contains("243")),
+        "got {error:?}"
+    );
+}
