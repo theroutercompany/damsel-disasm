@@ -615,6 +615,13 @@ fn parse_chained_imports(
             "chained symbols offset out of range: {symbols_offset:#x}"
         ))
     })?;
+    let imports_capacity = chain_data.len().saturating_sub(imports_offset) / entry_size;
+    if imports_count > imports_capacity {
+        return Err(MachoError::MalformedDyldPayload(format!(
+            "chained imports count {imports_count} exceeds the {imports_capacity} entries \
+             that fit after offset {imports_offset:#x}"
+        )));
+    }
     let mut imports = Vec::with_capacity(imports_count);
 
     for index in 0..imports_count {
