@@ -69,7 +69,7 @@ Notes:
 - The checked-in binaries are parse-only artifacts used by tests and benches;
   they are never executed by the suite.
 - The hash check is intended to detect fixture drift in CI and local workflows.
-- CI drift and bench compatibility checks run on macOS 14, Linux x86_64, and
+- CI drift and bench compatibility checks run on macOS 15, Linux x86_64, and
   Linux arm64; decode throughput runtime smoke remains Linux arm64-focused,
   while Linux x86_64 validates the explicit unsupported-host bench runtime path.
 - The malformed helper fixtures are expected to fail with typed dyld metadata
