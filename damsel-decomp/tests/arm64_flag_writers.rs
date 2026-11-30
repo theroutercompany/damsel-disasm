@@ -298,6 +298,19 @@ fn unknown_op_kills_its_destination() {
     );
 }
 
+/// A lifted arm that falls back to `Unknown` kills its destination too:
+/// `ldr` with a literal operand has no memory operand to load from.
+#[test]
+fn lifted_arm_fallback_kills_its_destination() {
+    // ldr x9, .+0x10 (literal)
+    assert_unlifted_op_kills(
+        &[MOV_X9_7, 0x58000089, ADD_X10_X9_1, RET],
+        "ldr",
+        "x9",
+        "x10 = ",
+    );
+}
+
 #[test]
 fn unknown_atomic_kills_its_second_operand() {
     // mov x12, #0x7 ; ldadd x1, x12, [x3] ; add x10, x12, #0x1
