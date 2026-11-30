@@ -441,16 +441,95 @@ fn xrefs_exact_address() {
     );
     assert_eq!(rows(&padded, "xrefs").len(), 1, "{padded:#}");
 
-    // A filter that is not an address is an error, not a text match.
-    let not_an_address = session.call_tool(
+    // A filter that is not an address is a name. A fragment of a name
+    // matches nothing; it is not an error and not a text match.
+    let fragment = session.call_tool(
         "damsel_xrefs",
         serde_json::json!({ "project": project, "to": "puts" }),
     );
-    assert!(tool_failed(&not_an_address), "{not_an_address:#}");
     assert!(
-        tool_text(&not_an_address).contains("`to`"),
-        "{not_an_address:#}"
+        !tool_failed(&fragment),
+        "a name filter is not an error: {fragment:#}"
     );
+    assert_eq!(rows(&fragment, "xrefs").len(), 0, "{fragment:#}");
+}
+
+#[test]
+fn xrefs_exact_import_name() {
+    let dir = smoke_dir("xrefs-import");
+    let (_target, project) = analyze_fixture(&dir, "objc-sample", "objc");
+    let project = project.display().to_string();
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+
+    let all = session.call_tool(
+        "damsel_xrefs",
+        serde_json::json!({ "project": project, "limit": 1000, "max_bytes": 1_048_576 }),
+    );
+    let all = rows(&all, "xrefs").clone();
+    let expected = |target: &str| -> Vec<Value> {
+        all.iter()
+            .filter(|row| row["to"] == target)
+            .cloned()
+            .collect()
+    };
+    let to_log = expected("import:_NSLog");
+    let to_super = expected("import:_objc_msgSendSuper2");
+    assert!(
+        !to_log.is_empty() && !to_super.is_empty(),
+        "fixture imports"
+    );
+
+    // An import has no address. Its name selects the references to it.
+    let by_name = session.call_tool(
+        "damsel_xrefs",
+        serde_json::json!({ "project": project, "to": "_NSLog", "limit": 1000 }),
+    );
+    assert!(
+        !tool_failed(&by_name),
+        "an import name must select its references: {by_name:#}"
+    );
+    assert_eq!(rows(&by_name, "xrefs"), &to_log);
+    assert_eq!(structured(&by_name)["count"], to_log.len());
+
+    // The whole object id works too.
+    let by_id = session.call_tool(
+        "damsel_xrefs",
+        serde_json::json!({ "project": project, "to": "import:_NSLog", "limit": 1000 }),
+    );
+    assert_eq!(rows(&by_id, "xrefs"), &to_log, "{by_id:#}");
+
+    // The name must be whole: a prefix of another import matches nothing.
+    let exact = session.call_tool(
+        "damsel_xrefs",
+        serde_json::json!({ "project": project, "to": "_objc_msgSendSuper2" }),
+    );
+    assert_eq!(rows(&exact, "xrefs"), &to_super, "{exact:#}");
+    let prefix = session.call_tool(
+        "damsel_xrefs",
+        serde_json::json!({ "project": project, "to": "_objc_msgSendSuper" }),
+    );
+    assert_eq!(rows(&prefix, "xrefs").len(), 0, "{prefix:#}");
+
+    // The source side takes an object id as well.
+    let source = to_log[0]["from"].as_str().expect("from").to_string();
+    let by_source = session.call_tool(
+        "damsel_xrefs",
+        serde_json::json!({ "project": project, "from": source, "to": "_NSLog" }),
+    );
+    assert!(!rows(&by_source, "xrefs").is_empty(), "{by_source:#}");
+    for row in rows(&by_source, "xrefs") {
+        assert_eq!(row["from"], source.as_str());
+        assert_eq!(row["to"], "import:_NSLog");
+    }
+
+    // An empty filter is no filter.
+    let unfiltered = session.call_tool(
+        "damsel_xrefs",
+        serde_json::json!({ "project": project, "to": "", "from": "", "limit": 1000 }),
+    );
+    assert!(!tool_failed(&unfiltered), "{unfiltered:#}");
+    assert_eq!(structured(&unfiltered)["count"], all.len());
 }
 
 #[test]
@@ -1016,4 +1095,231 @@ fn max_bytes_truncates_rows() {
     );
     assert!(tool_failed(&tiny), "{tiny:#}");
     assert!(tool_text(&tiny).contains("`max_bytes`"), "{tiny:#}");
+}
+
+/// Read a whole listing page by page: each call starts where the page
+/// before it ended.
+fn walk_pages(session: &mut McpSession, tool: &str, key: &str, arguments: Value) -> Vec<Value> {
+    let mut collected: Vec<Value> = Vec::new();
+    for _ in 0..1000 {
+        let mut page_arguments = arguments.clone();
+        page_arguments["offset"] = serde_json::json!(collected.len());
+        let page = session.call_tool(tool, page_arguments);
+        assert!(!tool_failed(&page), "{tool}: {page:#}");
+        assert_eq!(
+            structured(&page)["offset"],
+            collected.len(),
+            "{tool} must report the offset it applied: {:#}",
+            structured(&page)["offset"]
+        );
+        let page_rows = rows(&page, key);
+        collected.extend(page_rows.iter().cloned());
+        if structured(&page)["truncated"] == false {
+            assert_eq!(structured(&page)["count"], collected.len(), "{tool}");
+            return collected;
+        }
+        assert!(!page_rows.is_empty(), "{tool}: a cut page must hold rows");
+    }
+    panic!("{tool}: the listing did not end");
+}
+
+#[test]
+fn offset_pages_cover_every_row_once() {
+    let dir = smoke_dir("offset");
+    let (_target, project) = analyze_fixture(&dir, "adversarial/swift-rich-arm64", "swift-rich");
+    let project = project.display().to_string();
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+
+    for (tool, key, filter) in [
+        ("damsel_xrefs", "xrefs", serde_json::json!({})),
+        (
+            "damsel_xrefs",
+            "xrefs",
+            serde_json::json!({ "kind": "call" }),
+        ),
+        ("damsel_functions", "functions", serde_json::json!({})),
+        ("damsel_strings", "strings", serde_json::json!({})),
+        (
+            "damsel_search",
+            "results",
+            serde_json::json!({ "query": "s" }),
+        ),
+    ] {
+        let mut arguments = filter.clone();
+        arguments["project"] = serde_json::json!(project);
+
+        // The whole listing in one call (every fixture listing is under
+        // the maximum limit).
+        let mut whole_arguments = arguments.clone();
+        whole_arguments["limit"] = serde_json::json!(1000);
+        whole_arguments["max_bytes"] = serde_json::json!(1_048_576);
+        let whole = session.call_tool(tool, whole_arguments);
+        assert_eq!(structured(&whole)["truncated"], false, "{tool}");
+        let whole = rows(&whole, key).clone();
+        assert!(whole.len() > 1, "{tool}: the fixture must hold rows");
+
+        // Two pages: the first holds half of the rows.
+        let half = whole.len().div_ceil(2);
+        let mut first_arguments = arguments.clone();
+        first_arguments["limit"] = serde_json::json!(half);
+        let first = session.call_tool(tool, first_arguments.clone());
+        assert_eq!(structured(&first)["truncated"], true, "{tool}");
+        let mut second_arguments = first_arguments;
+        second_arguments["offset"] = serde_json::json!(half);
+        let second = session.call_tool(tool, second_arguments);
+        assert_eq!(
+            structured(&second)["offset"],
+            half,
+            "{tool} must apply and report `offset`: {second:#}"
+        );
+        assert_eq!(structured(&second)["truncated"], false, "{tool}");
+        assert_eq!(structured(&second)["count"], whole.len(), "{tool}");
+        let mut two_pages = rows(&first, key).clone();
+        two_pages.extend(rows(&second, key).iter().cloned());
+        assert_eq!(two_pages, whole, "{tool}: two pages hold every row once");
+
+        // Many pages, cut by the row limit and by the byte bound.
+        let mut small_arguments = arguments.clone();
+        small_arguments["limit"] = serde_json::json!(7);
+        assert_eq!(walk_pages(&mut session, tool, key, small_arguments), whole);
+        let mut bounded_arguments = arguments.clone();
+        bounded_arguments["limit"] = serde_json::json!(1000);
+        bounded_arguments["max_bytes"] = serde_json::json!(2048);
+        assert_eq!(
+            walk_pages(&mut session, tool, key, bounded_arguments),
+            whole,
+            "{tool}: pages cut by `max_bytes`"
+        );
+
+        // Past the end: no rows, and nothing more to read.
+        let mut past_arguments = arguments.clone();
+        past_arguments["offset"] = serde_json::json!(whole.len() + 5);
+        let past = session.call_tool(tool, past_arguments);
+        assert_eq!(rows(&past, key).len(), 0, "{tool}");
+        assert_eq!(structured(&past)["truncated"], false, "{tool}");
+        assert_eq!(structured(&past)["count"], whole.len(), "{tool}");
+    }
+
+    for (name, schema) in session.tool_schemas() {
+        if schema["properties"]["limit"].is_object() {
+            assert!(
+                schema["properties"]["offset"].is_object(),
+                "{name} has a row limit but does not declare `offset`"
+            );
+        }
+    }
+    let negative = session.call_tool(
+        "damsel_functions",
+        serde_json::json!({ "project": project, "offset": -1 }),
+    );
+    assert!(tool_failed(&negative), "{negative:#}");
+    assert!(tool_text(&negative).contains("`offset`"), "{negative:#}");
+}
+
+#[test]
+fn undo_over_byte_bound_still_succeeds() {
+    let dir = smoke_dir("undo-bound");
+    let (_target, project) = analyze_fixture(&dir, "arm64-symbolized", "sample");
+    let project = project.display().to_string();
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+
+    // Two comments on two functions. The newer one is longer than the
+    // smallest byte bound.
+    let long_comment = "long note ".repeat(120);
+    for (function, comment) in [("_helper", "short note"), ("_main", long_comment.as_str())] {
+        let added = session.call_tool(
+            "damsel_annotate",
+            serde_json::json!({ "project": project, "function": function, "comment": comment }),
+        );
+        assert!(!tool_failed(&added), "{added:#}");
+    }
+
+    // The undo is applied, so the reply must say so, whatever the bound.
+    let undone = session.call_tool(
+        "damsel_annotate_undo",
+        serde_json::json!({ "project": project, "max_bytes": 1024 }),
+    );
+    assert!(
+        !tool_failed(&undone),
+        "an applied undo must not be reported as an error: {undone:#}"
+    );
+    assert!(tool_text(&undone).len() <= 1024);
+    assert_eq!(structured(&undone)["action"], "undo");
+    assert_eq!(structured(&undone)["truncated"], true);
+    // The reply still says which annotation was removed.
+    assert_eq!(
+        structured(&undone)["annotation"]["object"],
+        "function:0x1000004b8"
+    );
+    assert_eq!(structured(&undone)["annotation"]["kind"], "comment");
+    let kept = structured(&undone)["annotation"]["value"]
+        .as_str()
+        .expect("value");
+    assert!(!kept.is_empty() && long_comment.starts_with(kept), "{kept}");
+    assert_eq!(
+        structured(&undone)["omitted_bytes"]["/annotation/value"],
+        long_comment.len() - kept.len()
+    );
+
+    // Exactly one annotation is gone.
+    let listed = Command::new(assert_cmd::cargo_bin!("damsel-cli"))
+        .arg("annotate")
+        .arg(&project)
+        .arg("--list")
+        .output()
+        .expect("list annotations");
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    assert!(listed.contains("short note"), "{listed}");
+    assert!(!listed.contains("long note"), "{listed}");
+
+    // A long value in the reply of the write itself is not an error
+    // either, and the write is reported.
+    let added = session.call_tool(
+        "damsel_annotate",
+        serde_json::json!({
+            "project": project,
+            "function": "_main",
+            "comment": long_comment,
+            "max_bytes": 1024,
+        }),
+    );
+    assert!(!tool_failed(&added), "{added:#}");
+    assert!(tool_text(&added).len() <= 1024);
+    assert_eq!(structured(&added)["action"], "added");
+    assert_eq!(structured(&added)["truncated"], true);
+}
+
+#[test]
+fn analyze_over_byte_bound_still_succeeds() {
+    // A target path long enough that the analyze summary, which holds no
+    // list, is larger than the smallest byte bound.
+    let dir = smoke_dir("analyze-bound")
+        .join("d".repeat(200))
+        .join("e".repeat(200));
+    std::fs::create_dir_all(&dir).expect("create nested dir");
+    let target = dir.join("f".repeat(200));
+    std::fs::copy(repo_root().join("fixtures/bin/arm64-symbolized"), &target)
+        .expect("copy fixture");
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+
+    let analyzed = session.call_tool(
+        "damsel_analyze",
+        serde_json::json!({ "path": target.display().to_string(), "max_bytes": 1024 }),
+    );
+    assert!(
+        !tool_failed(&analyzed),
+        "a project was created, so the reply must not be an error: {analyzed:#}"
+    );
+    assert!(tool_text(&analyzed).len() <= 1024);
+    assert_eq!(structured(&analyzed)["command"], "analyze");
+    assert_eq!(structured(&analyzed)["truncated"], true);
+    assert!(structured(&analyzed)["facts"].as_u64().unwrap_or(0) > 0);
+    assert!(
+        dir.join(format!("{}.damsel", "f".repeat(200)))
+            .join("project.db")
+            .is_file()
+    );
 }
