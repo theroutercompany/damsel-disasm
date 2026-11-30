@@ -1,3 +1,34 @@
+// `damsel ui` prints and opens its URL with a per-launch session token in
+// the fragment. Keep the token for this tab and take it out of the address
+// bar; every API request sends it back.
+const sessionToken = readSessionToken();
+
+function readSessionToken() {
+  const match = /(?:^#|&)token=([0-9a-f]+)/.exec(window.location.hash);
+  if (match) {
+    try {
+      window.sessionStorage.setItem("damsel-token", match[1]);
+    } catch (error) {
+      // Storage can be unavailable; the token still works until reload.
+    }
+    window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    return match[1];
+  }
+  try {
+    return window.sessionStorage.getItem("damsel-token");
+  } catch (error) {
+    return null;
+  }
+}
+
+function apiFetch(url, options = {}) {
+  const headers = new Headers(options.headers);
+  if (sessionToken) {
+    headers.set("X-Damsel-Token", sessionToken);
+  }
+  return fetch(url, { ...options, headers });
+}
+
 const state = {
   imageId: null,
   fileName: null,
@@ -290,7 +321,7 @@ async function loadImage(file) {
   formData.append("file", file, file.name || "uploaded-macho");
 
   try {
-    const response = await fetch("/api/images", {
+    const response = await apiFetch("/api/images", {
       method: "POST",
       body: formData,
     });
@@ -341,7 +372,7 @@ async function fetchSymbolSuggestions() {
     q: elements.symbolInput.value.trim(),
     limit: "20",
   });
-  const response = await fetch(`/api/images/${state.imageId}/symbols?${query.toString()}`);
+  const response = await apiFetch(`/api/images/${state.imageId}/symbols?${query.toString()}`);
   if (!response.ok) {
     return;
   }
@@ -366,7 +397,7 @@ async function runDisasm() {
   setWorkbenchPhase("decoding");
 
   try {
-    const response = await fetch(`/api/images/${state.imageId}/disasm`, {
+    const response = await apiFetch(`/api/images/${state.imageId}/disasm`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -1354,7 +1385,7 @@ installEventHandlers();
   async function loadProjectFunctions(projectPath) {
     if (!projectPath) return;
     try {
-      const response = await fetch(`/api/projects/${encodeURIComponent(projectPath)}/functions?limit=500`);
+      const response = await apiFetch(`/api/projects/${encodeURIComponent(projectPath)}/functions?limit=500`);
       if (!response.ok) return;
       const data = await response.json();
       allFunctions = data.functions || [];
@@ -1370,13 +1401,22 @@ installEventHandlers();
     const items = allFunctions.filter(f =>
       !filter || (f.name || "").toLowerCase().includes(lower)
     );
-    listEl.innerHTML = items.length
-      ? items.map(f =>
-          `<div class="function-row" data-address="${f.address}" style="padding:2px 4px;cursor:pointer;border-bottom:1px solid #eee;">
-             <code>${f.address}</code> ${f.name || "<em>unnamed</em>"}
-           </div>`
-        ).join("")
-      : "<div class='hint'>No matching functions</div>";
+    // Names come from the analysed binary: build rows as text, never as HTML.
+    listEl.replaceChildren(...items.map(f => {
+      const row = document.createElement("div");
+      row.className = "function-row";
+      row.dataset.address = f.address;
+      row.style.cssText = "padding:2px 4px;cursor:pointer;border-bottom:1px solid #eee;";
+      const address = document.createElement("code");
+      address.textContent = f.address;
+      const name = document.createElement(f.name ? "span" : "em");
+      name.textContent = f.name || "unnamed";
+      row.append(address, " ", name);
+      return row;
+    }));
+    if (!items.length) {
+      listEl.innerHTML = "<div class='hint'>No matching functions</div>";
+    }
 
     // Click to disassemble at function address
     listEl.querySelectorAll(".function-row").forEach(row => {
@@ -1419,7 +1459,7 @@ installEventHandlers();
   async function showPseudocode(projectPath, functionName) {
     if (!projectPath || !functionName) return;
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         `/api/projects/${encodeURIComponent(projectPath)}/decompile/${encodeURIComponent(functionName)}`
       );
       if (!response.ok) {
