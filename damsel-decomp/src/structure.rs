@@ -205,7 +205,7 @@ fn register_width(operand: &str) -> Option<u32> {
             .strip_prefix(prefix)
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     };
-    // arm64
+    // arm64; `sp` is also the IR name of the x86_64 stack pointer.
     if numbered('x') || matches!(operand, "xzr" | "sp" | "fp" | "lr") {
         return Some(64);
     }
@@ -239,28 +239,9 @@ fn register_width(operand: &str) -> Option<u32> {
     }
 }
 
-/// Width of an unsigned compare from its operands. x86 `sp` shares its
-/// name with the 64-bit arm64 stack pointer, so next to a 16-bit
-/// register it is the 16-bit one.
+/// Width of an unsigned compare from its operands.
 fn compare_width(lhs: &str, rhs: &str) -> Option<u32> {
-    // `sp` next to a constant that does not fit 16 bits: the names
-    // cannot tell a 16-bit compare with a sign-extended immediate from a
-    // 64-bit one, so the width is unknown.
-    let wide_constant = |operand: &str| {
-        operand
-            .strip_prefix("0x")
-            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-            .is_some_and(|value| value > 0xffff)
-    };
-    if (lhs == "sp" && wide_constant(rhs)) || (rhs == "sp" && wide_constant(lhs)) {
-        return None;
-    }
-    match (register_width(lhs), register_width(rhs)) {
-        (Some(16), Some(_)) if rhs == "sp" => Some(16),
-        (Some(_), Some(16)) if lhs == "sp" => Some(16),
-        (Some(bits), _) | (None, Some(bits)) => Some(bits),
-        (None, None) => None,
-    }
+    register_width(lhs).or_else(|| register_width(rhs))
 }
 
 fn unsigned_operand(operand: &str, bits: u32) -> String {
@@ -275,12 +256,7 @@ fn unsigned_operand(operand: &str, bits: u32) -> String {
         };
         return format!("{:#x}", value & mask);
     }
-    let bits = match register_width(operand) {
-        // See `compare_width` for `sp`.
-        Some(_) if operand == "sp" => bits,
-        Some(own) => own,
-        None => bits,
-    };
+    let bits = register_width(operand).unwrap_or(bits);
     format!("(uint{bits}_t){operand}")
 }
 

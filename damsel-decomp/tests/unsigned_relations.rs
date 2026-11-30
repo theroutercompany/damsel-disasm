@@ -120,19 +120,23 @@ fn unsigned_relation_of_unknown_width_is_marked_not_guessed() {
 }
 
 #[test]
-fn x86_sp_takes_the_width_of_a_16_bit_peer() {
+fn x86_16_bit_sp_compare_gets_no_invented_width() {
+    // `sp` in the IR is the full stack pointer on both architectures.
+    // The x86 lift does not model a compare of the 16-bit `sp`, so the
+    // branch keeps its raw flags marker and no 64-bit cast appears.
     // cmp sp, ax; jb .+1; ret; ret
-    let line = x86_condition_line(&[0x66, 0x39, 0xc4, 0x72, 0x01, 0xc3, 0xc3]);
-    assert_c_form(&line, "(uint16_t)sp < (uint16_t)ax");
+    let reg = x86_condition_line(&[0x66, 0x39, 0xc4, 0x72, 0x01, 0xc3, 0xc3]);
+    // cmp sp, -1; jb .+1; ret; ret
+    let imm = x86_condition_line(&[0x66, 0x83, 0xfc, 0xff, 0x72, 0x01, 0xc3, 0xc3]);
+    for line in [reg, imm] {
+        assert!(!line.contains("uint64_t"), "invented width: {line}");
+        assert!(line.contains("flags:jb"), "{line}");
+    }
 }
 
 #[test]
-fn sp_against_a_wide_constant_is_marked_not_guessed() {
-    // cmp sp, -1 (16-bit operand size); jb .+1; ret; ret. The name `sp`
-    // is the 16-bit x86 register here and the 64-bit stack pointer
-    // elsewhere; with a constant that does not fit 16 bits the width
-    // cannot be told from the names, so none is invented.
-    let line = x86_condition_line(&[0x66, 0x83, 0xfc, 0xff, 0x72, 0x01, 0xc3, 0xc3]);
-    assert!(!line.contains("uint"), "no invented width: {line}");
-    assert!(line.contains("/* unsigned */"), "{line}");
+fn full_stack_pointer_compares_at_64_bits() {
+    // cmp rsp, -1; jb .+1; ret; ret
+    let line = x86_condition_line(&[0x48, 0x83, 0xfc, 0xff, 0x72, 0x01, 0xc3, 0xc3]);
+    assert_c_form(&line, "(uint64_t)sp < 0xffffffffffffffff");
 }
