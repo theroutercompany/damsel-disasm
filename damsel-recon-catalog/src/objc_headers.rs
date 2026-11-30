@@ -19,10 +19,19 @@ use damsel_core::{
 /// Decode the first type in an Objective-C type encoding, returning
 /// `(c_type, consumed, fully_decoded)`.
 fn decode_one(encoding: &[u8]) -> Option<(String, usize, bool)> {
+    // Method qualifiers (const, in, inout, out, bycopy, byref, oneway)
+    // precede the type they qualify; they are not types themselves.
+    let qualifiers = encoding
+        .iter()
+        .take_while(|byte| b"rnNoORV".contains(byte))
+        .count();
+    if qualifiers > 0 {
+        let (ty, len, clean) = decode_one(&encoding[qualifiers..])?;
+        return Some((ty, len + qualifiers, clean));
+    }
     let first = *encoding.first()?;
     let (ty, len, clean) = match first {
         b'v' => ("void".to_string(), 1, true),
-        b'V' => ("void".to_string(), 1, true),
         b'c' => ("char".to_string(), 1, true),
         b'C' => ("unsigned char".to_string(), 1, true),
         b's' => ("short".to_string(), 1, true),
@@ -161,14 +170,15 @@ fn render_method(method: &ObjcMethodRecord, indent: &str) -> String {
         if method.is_class_method { "+" } else { "-" }
     );
     for (index, arg_type) in arg_types.iter().enumerate() {
-        let label = parts.next();
+        // Keyword 0 is already on the line; later arguments take their own.
+        let label = if index > 0 { parts.next() } else { None };
         let name = names
             .get(index)
             .cloned()
             .unwrap_or_else(|| format!("arg{index}"));
         match label {
-            Some(label) if index > 0 => line.push_str(&format!(" {label}:({arg_type}){name}")),
-            _ => line.push_str(&format!(":({arg_type}){name}")),
+            Some(label) => line.push_str(&format!(" {label}:({arg_type}){name}")),
+            None => line.push_str(&format!(":({arg_type}){name}")),
         }
     }
     line.push(';');
