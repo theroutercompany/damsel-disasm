@@ -1,0 +1,543 @@
+use crate::cli::{ImportSortArg, SectionSortArg, SymbolSortArg};
+use crate::output;
+use damsel_core::{BinaryImage, Import, Section, Symbol};
+use damsel_macho::{inspect_shared_cache, load};
+use std::error::Error;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug)]
+pub(crate) struct CliRunError {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+    pub(crate) details: Option<String>,
+}
+
+impl CliRunError {
+    pub(crate) fn invalid_args(message: impl Into<String>) -> Self {
+        Self {
+            code: "invalid_args",
+            message: message.into(),
+            details: None,
+        }
+    }
+
+    pub(crate) fn command(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            details: None,
+        }
+    }
+
+    pub(crate) fn to_error_response(&self) -> output::ErrorResponse {
+        output::ErrorResponse {
+            code: self.code,
+            message: self.message.clone(),
+            details: self.details.clone(),
+        }
+    }
+}
+
+impl fmt::Display for CliRunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.details {
+            Some(details) => write!(f, "{}: {} ({details})", self.code, self.message),
+            None => write!(f, "{}: {}", self.code, self.message),
+        }
+    }
+}
+
+impl Error for CliRunError {}
+
+pub(crate) fn analyzer_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+pub(crate) fn project_dir_for(target: &Path) -> PathBuf {
+    let file_name = format!(
+        "{}.damsel",
+        target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    );
+    target.with_file_name(file_name)
+}
+
+/// Deletes a project directory so `analyze --refresh` or `batch` can rebuild
+/// it. Only a directory this tool provably wrote is deleted: its `project.db`
+/// must be a damsel store (`damsel_project::is_project_store`: damsel's
+/// schema, or an empty one left by a crash), and every entry must be a file
+/// that `analyze` writes or Finder's `.DS_Store`, as a regular file or a
+/// symlink to one (deleting a symlink removes the link only).
+/// Without a `project.db`, only SQLite's side files of a deleted store may
+/// remain: `project.db-shm` (a rebuildable index), and a zero-length
+/// `project.db-wal` or `project.db-journal`.
+/// Anything else, such as a user directory that shares the `<binary>.damsel`
+/// name, notes saved inside a project, or a FIFO, fails with `not_a_project`
+/// before anything is deleted.
+pub(crate) fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> {
+    const DB: &str = "project.db";
+    const SIDE_FILES: [&str; 3] = ["project.db-wal", "project.db-shm", "project.db-journal"];
+    // Finder view settings, written into any folder a user opens.
+    const FINDER: &str = ".DS_Store";
+    let refuse = |reason: String| {
+        CliRunError::command(
+            "not_a_project",
+            format!("refusing to delete `{}`: {reason}", project_dir.display()),
+        )
+    };
+    let io_error = |e: std::io::Error| {
+        CliRunError::command(
+            "store_error",
+            format!("failed to remove {}: {e}", project_dir.display()),
+        )
+    };
+
+    // A symlink is not followed: deleting through it would empty the
+    // project it points to.
+    let is_real_dir = std::fs::symlink_metadata(project_dir).is_ok_and(|meta| meta.is_dir());
+    if !is_real_dir {
+        return Err(refuse("it is not a directory".to_string()));
+    }
+    // The store check runs before the listing: its read-only open may create
+    // `project.db-shm`, which the listing must then include. It opens no
+    // file that is not regular, so a FIFO cannot block it.
+    let db_path = project_dir.join(DB);
+    let has_db = std::fs::symlink_metadata(&db_path).is_ok();
+    if has_db && !damsel_project::is_project_store(&db_path) {
+        return Err(refuse(format!("it holds no damsel {DB}")));
+    }
+
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(project_dir).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        let name = entry.file_name();
+        let known = name == DB
+            || name == FINDER
+            || name == damsel_project::TARGET_FILE
+            || SIDE_FILES.iter().any(|side| name == *side);
+        if !known {
+            return Err(refuse(format!(
+                "`{}` was not written by damsel analyze",
+                name.to_string_lossy()
+            )));
+        }
+        // `metadata` follows a symlink and opens nothing.
+        if !std::fs::metadata(entry.path()).is_ok_and(|meta| meta.is_file()) {
+            return Err(refuse(format!(
+                "`{}` is not a regular file",
+                name.to_string_lossy()
+            )));
+        }
+        files.push((name, entry.path()));
+    }
+
+    if has_db {
+        // A crash before the store writes its header leaves a zero-byte
+        // file. `analyze` writes target.json only after the analysis commits,
+        // so it never sits beside an empty store, and it is always a
+        // descriptor.
+        let empty_store = std::fs::metadata(&db_path).is_ok_and(|meta| meta.len() == 0);
+        let has_target = files
+            .iter()
+            .any(|(name, _)| name == damsel_project::TARGET_FILE);
+        if has_target
+            && (empty_store
+                || !matches!(
+                    damsel_project::read_project_target(project_dir),
+                    Ok(Some(_))
+                ))
+        {
+            return Err(refuse(format!(
+                "`{}` was not written by damsel analyze",
+                damsel_project::TARGET_FILE
+            )));
+        }
+    } else {
+        // What a deletion that stopped after the store was gone leaves: side
+        // files with no data of their own.
+        let leftover = |(name, path): &(std::ffi::OsString, PathBuf)| {
+            let empty = std::fs::metadata(path).is_ok_and(|meta| meta.len() == 0);
+            name == "project.db-shm" || (empty && SIDE_FILES.iter().any(|side| name == *side))
+        };
+        let only_leftovers = files.iter().all(|file| file.0 == FINDER || leftover(file));
+        if !only_leftovers || !files.iter().any(leftover) {
+            return Err(refuse(format!("it holds no damsel {DB}")));
+        }
+    }
+
+    // `project.db` goes last, so a deletion that stops part-way leaves a
+    // directory this check still recognizes.
+    files.sort_by_key(|(name, _)| name == DB);
+    for (_, path) in files {
+        std::fs::remove_file(path).map_err(io_error)?;
+    }
+    std::fs::remove_dir(project_dir).map_err(|e| {
+        let left: Vec<String> = std::fs::read_dir(project_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| format!("`{}`", entry.file_name().to_string_lossy()))
+            .collect();
+        CliRunError::command(
+            "store_error",
+            format!(
+                "failed to remove {}: {e}; it now holds {}",
+                project_dir.display(),
+                left.join(", ")
+            ),
+        )
+    })
+}
+
+pub(crate) fn resolve_project_dir(arg: &Path) -> Result<PathBuf, CliRunError> {
+    let has_store = |dir: &Path| dir.join("project.db").is_file();
+    if arg.is_dir() && has_store(arg) {
+        return Ok(arg.to_path_buf());
+    }
+    let adjacent = project_dir_for(arg);
+    if adjacent.is_dir() && has_store(&adjacent) {
+        return Ok(adjacent);
+    }
+    Err(CliRunError::command(
+        "project_not_found",
+        format!("no project database found for `{}`", arg.display()),
+    ))
+}
+
+/// Where a project's analyzed bytes can be re-materialized from.
+#[derive(Debug, Clone)]
+pub(crate) enum ProjectImageSource {
+    /// A file on disk (legacy adjacent-file convention or an explicit
+    /// `target.json` descriptor).
+    File(PathBuf),
+    /// An image projected from a dyld shared cache.
+    SharedCache { cache: PathBuf, selector: String },
+}
+
+fn legacy_project_target_path(project_dir: &Path) -> Option<PathBuf> {
+    project_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix(".damsel"))
+        .map(|stem| project_dir.with_file_name(stem))
+}
+
+/// Resolve the image source for a project: descriptor first, then the
+/// legacy adjacent-file convention.
+pub(crate) fn project_image_source(
+    project_dir: &Path,
+) -> Result<Option<ProjectImageSource>, CliRunError> {
+    match damsel_project::read_project_target(project_dir) {
+        Ok(Some(damsel_project::ProjectTarget::SharedCacheProjectedImage {
+            cache_path,
+            image_selector,
+            ..
+        })) => {
+            return Ok(Some(ProjectImageSource::SharedCache {
+                cache: PathBuf::from(cache_path),
+                selector: image_selector,
+            }));
+        }
+        Ok(Some(damsel_project::ProjectTarget::MachOImage { path })) => {
+            return Ok(Some(ProjectImageSource::File(PathBuf::from(path))));
+        }
+        Ok(None) => {}
+        Err(error) => {
+            return Err(CliRunError::command(
+                "target_read_error",
+                format!("{}: {error}", project_dir.display()),
+            ));
+        }
+    }
+    Ok(legacy_project_target_path(project_dir)
+        .filter(|path| path.is_file())
+        .map(ProjectImageSource::File))
+}
+
+/// Load the exact image a project was analyzed from.
+pub(crate) fn load_project_image(project_dir: &Path) -> Result<BinaryImage, CliRunError> {
+    match project_image_source(project_dir)? {
+        Some(ProjectImageSource::File(path)) => load_image(path),
+        Some(ProjectImageSource::SharedCache { cache, selector }) => {
+            let session = inspect_shared_cache(&cache).map_err(map_cache_error)?;
+            session
+                .project_image(&selector)
+                .map(|projected| projected.image)
+                .map_err(map_cache_error)
+        }
+        None => Err(CliRunError::command(
+            "project_not_found",
+            "project has no resolvable target; re-run `damsel analyze`",
+        )),
+    }
+}
+
+pub(crate) fn is_elf_file(path: &Path) -> bool {
+    std::fs::read(path)
+        .map(|bytes| bytes.len() >= 4 && bytes[0..4] == *b"\x7fELF")
+        .unwrap_or(false)
+}
+
+pub(crate) fn looks_like_shared_cache(path: &Path) -> bool {
+    std::fs::read(path)
+        .map(|bytes| bytes.starts_with(b"dyld_v1"))
+        .unwrap_or(false)
+}
+
+pub(crate) fn map_store_error(error: damsel_project::StoreError) -> CliRunError {
+    match error {
+        damsel_project::StoreError::AlreadyExists(path) => CliRunError::command(
+            "project_exists",
+            format!(
+                "project already exists at `{}`; pass --refresh to rebuild",
+                path.parent()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            ),
+        ),
+        damsel_project::StoreError::UnsupportedSchema {
+            path,
+            found,
+            supported,
+        } => CliRunError {
+            code: "stale_schema",
+            message: format!(
+                "project at `{}` has schema version {found}; this damsel supports {supported}",
+                path.display()
+            ),
+            details: None,
+        },
+        damsel_project::StoreError::ProjectNotFound(p) => {
+            CliRunError::command("project_not_found", p)
+        }
+        other => CliRunError {
+            code: "store_error",
+            message: other.to_string(),
+            details: None,
+        },
+    }
+}
+
+pub(crate) fn project_json(value: serde_json::Value) -> String {
+    serde_json::to_string(&value).unwrap_or_default()
+}
+
+pub(crate) fn resolve_query_target(
+    store: &damsel_project::StoreHandle,
+    target: &str,
+) -> Result<u64, CliRunError> {
+    if let Some(hex) = target.strip_prefix("0x") {
+        return u64::from_str_radix(hex, 16)
+            .map_err(|_| CliRunError::invalid_args(format!("bad address: {target}")));
+    }
+    let summaries = damsel_project::function_summaries(store).map_err(map_store_error)?;
+    let matches: Vec<_> = summaries
+        .iter()
+        .filter(|summary| summary.name.as_deref() == Some(target))
+        .collect();
+    match matches.as_slice() {
+        [one] => Ok(one.address),
+        [] => Err(CliRunError::command(
+            "function_not_found",
+            format!("no function named `{target}` (renames included)"),
+        )),
+        many => Err(CliRunError::command(
+            "ambiguous_function",
+            format!("`{target}` matches {} functions; pass 0xADDR", many.len()),
+        )),
+    }
+}
+
+pub(crate) fn resolve_function_object(
+    store: &damsel_project::StoreHandle,
+    target: &str,
+) -> Result<damsel_project::ObjectId, CliRunError> {
+    if let Some(hex) = target.strip_prefix("0x") {
+        let address = u64::from_str_radix(hex, 16)
+            .map_err(|_| CliRunError::invalid_args(format!("bad address: {target}")))?;
+        return Ok(damsel_project::ObjectId::new(
+            "function",
+            format!("{address:#x}"),
+        ));
+    }
+    let summaries = damsel_project::function_summaries(store).map_err(map_store_error)?;
+    let matches: Vec<_> = summaries
+        .iter()
+        .filter(|summary| summary.name.as_deref() == Some(target))
+        .collect();
+    match matches.as_slice() {
+        [one] => Ok(damsel_project::ObjectId::new(
+            "function",
+            format!("{:#x}", one.address),
+        )),
+        [] => Err(CliRunError::command(
+            "function_not_found",
+            format!("no function named `{target}` (renames included); pass 0xADDR otherwise"),
+        )),
+        many => Err(CliRunError::command(
+            "ambiguous_function",
+            format!("`{target}` matches {} functions; pass 0xADDR", many.len()),
+        )),
+    }
+}
+
+pub(crate) fn annotation_json(record: &damsel_project::AnnotationRecord) -> serde_json::Value {
+    serde_json::json!({
+        "object": record.object_id.as_str(),
+        "kind": record.kind.as_str(),
+        "value": record.value,
+        "actor": record.actor,
+        "source_id": record.source_id,
+    })
+}
+
+/// `project show/export` open with the current analyzer version; the store
+/// records observed-version drift without rewriting stored metadata.
+pub(crate) struct AnalysisProjectMetaShim;
+impl AnalysisProjectMetaShim {
+    pub(crate) fn meta_for_open(version: &str) -> damsel_project::AnalysisProjectMeta {
+        damsel_project::AnalysisProjectMeta {
+            project_id: damsel_project::ProjectId::new("open"),
+            name: String::new(),
+            analyzer_version: version.to_string(),
+        }
+    }
+}
+
+pub(crate) fn load_image(path: PathBuf) -> Result<BinaryImage, CliRunError> {
+    load(path).map_err(map_macho_error)
+}
+
+pub(crate) fn map_cache_error(error: damsel_macho::MachoError) -> CliRunError {
+    match error {
+        damsel_macho::MachoError::UnsupportedInputKind(kind) => CliRunError::command(
+            "unsupported_input",
+            format!("unsupported input kind: {kind}"),
+        ),
+        damsel_macho::MachoError::UnsupportedSharedCacheArchitecture(_) => {
+            CliRunError::command("unsupported_architecture", error.to_string())
+        }
+        damsel_macho::MachoError::UnsupportedThinArchitecture { .. }
+        | damsel_macho::MachoError::MissingArm64SliceInUniversal
+        | damsel_macho::MachoError::UnsupportedArchitecture(_) => {
+            CliRunError::command("unsupported_architecture", error.to_string())
+        }
+        damsel_macho::MachoError::IncompleteSharedCacheSet(_) => {
+            CliRunError::command("cache_incomplete", error.to_string())
+        }
+        damsel_macho::MachoError::CacheImageNotFound(_) => {
+            CliRunError::command("cache_image_not_found", error.to_string())
+        }
+        damsel_macho::MachoError::CacheImageAmbiguous(_) => {
+            CliRunError::command("cache_image_ambiguous", error.to_string())
+        }
+        damsel_macho::MachoError::AddressNotMapped(address) => CliRunError::command(
+            "address_not_mapped",
+            format!("address {address:#x} is not mapped"),
+        ),
+        damsel_macho::MachoError::SymbolNotFound(symbol) => {
+            CliRunError::command("symbol_not_found", format!("symbol not found: {symbol}"))
+        }
+        damsel_macho::MachoError::MalformedSharedCache(_) => {
+            CliRunError::command("malformed_input", error.to_string())
+        }
+        damsel_macho::MachoError::MalformedFatBinary(_)
+        | damsel_macho::MachoError::MalformedDyldPayload(_)
+        | damsel_macho::MachoError::SliceOutOfBounds { .. }
+        | damsel_macho::MachoError::LinkeditRangeOutOfBounds { .. } => {
+            CliRunError::command("malformed_input", error.to_string())
+        }
+        other => CliRunError::command("load_error", other.to_string()),
+    }
+}
+
+pub(crate) fn map_macho_error(error: damsel_macho::MachoError) -> CliRunError {
+    match error {
+        damsel_macho::MachoError::UnsupportedInputKind(kind) => CliRunError::command(
+            "unsupported_input",
+            format!("unsupported input kind: {kind}"),
+        ),
+        damsel_macho::MachoError::UnsupportedThinArchitecture { .. }
+        | damsel_macho::MachoError::MissingArm64SliceInUniversal
+        | damsel_macho::MachoError::UnsupportedArchitecture(_) => {
+            CliRunError::command("unsupported_architecture", error.to_string())
+        }
+        damsel_macho::MachoError::SymbolNotFound(symbol) => {
+            CliRunError::command("symbol_not_found", format!("symbol not found: {symbol}"))
+        }
+        damsel_macho::MachoError::SectionNotFound(section) => {
+            CliRunError::command("section_not_found", format!("section not found: {section}"))
+        }
+        damsel_macho::MachoError::AddressNotMapped(address) => CliRunError::command(
+            "address_not_mapped",
+            format!("address {address:#x} is not mapped"),
+        ),
+        damsel_macho::MachoError::Decode(inner) => {
+            CliRunError::command("decode_error", format!("decode error: {inner}"))
+        }
+        damsel_macho::MachoError::MalformedFatBinary(_)
+        | damsel_macho::MachoError::MalformedDyldPayload(_)
+        | damsel_macho::MachoError::SliceOutOfBounds { .. }
+        | damsel_macho::MachoError::LinkeditRangeOutOfBounds { .. } => {
+            CliRunError::command("malformed_input", error.to_string())
+        }
+        other => CliRunError::command("load_error", other.to_string()),
+    }
+}
+
+pub(crate) fn parse_address(value: &str) -> Result<u64, String> {
+    let value = value.trim();
+    if let Some(stripped) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        u64::from_str_radix(stripped, 16).map_err(|error| error.to_string())
+    } else {
+        value.parse::<u64>().map_err(|error| error.to_string())
+    }
+}
+
+pub(crate) fn contains_case_insensitive(value: &str, needle: &str) -> bool {
+    value
+        .to_ascii_lowercase()
+        .contains(&needle.to_ascii_lowercase())
+}
+
+pub(crate) fn sort_sections(sections: &mut [Section], sort: SectionSortArg) {
+    match sort {
+        SectionSortArg::Address => sections.sort_by_key(|section| section.address),
+        SectionSortArg::Name => sections.sort_by_key(|section| section.full_name()),
+        SectionSortArg::Size => sections.sort_by_key(|section| section.size),
+    }
+}
+
+pub(crate) fn sort_symbols(symbols: &mut [Symbol], sort: SymbolSortArg) {
+    match sort {
+        SymbolSortArg::Address => symbols.sort_by_key(|symbol| symbol.address),
+        SymbolSortArg::Name => symbols.sort_by_key(|symbol| symbol.name.clone()),
+        SymbolSortArg::Size => symbols.sort_by_key(|symbol| symbol.size),
+    }
+}
+
+pub(crate) fn sort_imports(imports: &mut [Import], sort: ImportSortArg) {
+    match sort {
+        ImportSortArg::Address => imports.sort_by_key(|import| import.address.unwrap_or_default()),
+        ImportSortArg::Dylib => {
+            imports.sort_by_key(|import| (import.dylib.clone(), import.name.clone()))
+        }
+        ImportSortArg::Name => imports.sort_by_key(|import| import.name.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_address_accepts_uppercase_hex_prefix() {
+        assert_eq!(parse_address("0X1000004b0"), Ok(0x1000004b0));
+    }
+}
