@@ -407,6 +407,11 @@ fn unknown_project_is_uniform_404() {
     // A plain binary next to a non-project id must not be loaded.
     std::fs::copy(fixture("arm64-symbolized"), dir.join("plain")).expect("copy binary");
     let sibling = dir.join("plain.damsel");
+    // Nor when the id only holds a file named `project.db` that is not one.
+    std::fs::copy(fixture("arm64-symbolized"), dir.join("fake")).expect("copy binary");
+    let fake = dir.join("fake.damsel");
+    std::fs::create_dir_all(&fake).expect("fake dir");
+    std::fs::write(fake.join("project.db"), b"not a database").expect("write db");
 
     let mut bodies = Vec::new();
     for (project, route) in [
@@ -416,6 +421,8 @@ fn unknown_project_is_uniform_404() {
         (&unopenable, "strings"),
         (&sibling, "pseudocode/_main"),
         (&sibling, "cfg/_main"),
+        (&fake, "pseudocode/_main"),
+        (&fake, "cfg/_main"),
     ] {
         let response = client
             .get(project_url(&server, project, route))
