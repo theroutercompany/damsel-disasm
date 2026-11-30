@@ -13,7 +13,11 @@ public enum ServerState: Equatable, Sendable {
         case .starting:
             return "Starting Damsel server"
         case let .ready(url):
-            return "Ready at \(url.absoluteString)"
+            // The fragment holds the session token; keep it out of the UI
+            // and the diagnostics report.
+            var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            components?.fragment = nil
+            return "Ready at \(components?.string ?? "the local server")"
         case let .failed(message):
             return "Server failed: \(message)"
         }

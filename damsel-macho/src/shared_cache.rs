@@ -278,52 +278,34 @@ impl SharedCacheSession {
     }
 
     pub fn exports_for_image(&self, selector: &str) -> Result<Vec<SharedCacheExportRecord>> {
-        match &self.kind {
+        // Both kinds read the image's export trie, so kinds and flags are
+        // the trie's own (the symbol table carries neither).
+        let projected;
+        let image = match &self.kind {
             SharedCacheSessionKind::Synthetic { engine, .. } => {
-                let projected = engine
+                &engine
                     .project_image(selector)
-                    .map_err(map_query_error_to_macho_error)?;
-                let mut exports = projected
+                    .map_err(map_query_error_to_macho_error)?
                     .binary_image
-                    .dyld()
-                    .exported_symbols
-                    .iter()
-                    .map(|record| SharedCacheExportRecord {
-                        name: record.name.clone(),
-                        cache_vmaddr: record.address,
-                        kind: export_kind_name(&record.kind).to_string(),
-                        flags: record.flags.to_string(),
-                    })
-                    .collect::<Vec<_>>();
-                exports.sort_by_key(|record| (record.cache_vmaddr, record.name.clone()));
-                Ok(exports)
             }
-            SharedCacheSessionKind::Real { root_path, .. } => {
-                let image = self.resolve_image(selector)?;
-                self.with_real_cache_cached(root_path, |cache| {
-                    let dyld_image = dyld_cache_image_by_index(cache, image.image_index as usize)?;
-                    let object_file =
-                        dyld_image.parse_object().map_err(|error: object::Error| {
-                            MachoError::MalformedSharedCache(error.to_string())
-                        })?;
-                    let mut exports = object_file
-                        .exports()
-                        .map_err(|error: object::Error| {
-                            MachoError::MalformedSharedCache(error.to_string())
-                        })?
-                        .into_iter()
-                        .map(|export: Export<'_>| SharedCacheExportRecord {
-                            name: String::from_utf8_lossy(export.name()).into_owned(),
-                            cache_vmaddr: Some(export.address()),
-                            kind: "regular".to_string(),
-                            flags: ExportFlags::from_bits(0).to_string(),
-                        })
-                        .collect::<Vec<_>>();
-                    exports.sort_by_key(|record| (record.cache_vmaddr, record.name.clone()));
-                    Ok(exports)
-                })
+            SharedCacheSessionKind::Real { .. } => {
+                projected = self.project_image(selector)?;
+                &projected.image
             }
-        }
+        };
+        let mut exports = image
+            .dyld()
+            .exported_symbols
+            .iter()
+            .map(|record| SharedCacheExportRecord {
+                name: record.name.clone(),
+                cache_vmaddr: record.address,
+                kind: export_kind_name(&record.kind).to_string(),
+                flags: record.flags.to_string(),
+            })
+            .collect::<Vec<_>>();
+        exports.sort_by_key(|record| (record.cache_vmaddr, record.name.clone()));
+        Ok(exports)
     }
 
     pub fn lookup_cache_vmaddr(&self, cache_vmaddr: u64) -> Result<CacheLookupResult> {
@@ -346,7 +328,16 @@ impl SharedCacheSession {
                             "mapping file offset overflow for address {cache_vmaddr:#x}"
                         ))
                     })?;
-                let Some(image) = self.cache.image_for_vm_address(cache_vmaddr) else {
+                // Image ranges run to the end of their mapping, so earlier
+                // images contain the address too: the owner is the
+                // containing image with the greatest base.
+                let Some(image) = self
+                    .cache
+                    .images()
+                    .iter()
+                    .filter(|image| image.contains_cache_vmaddr(cache_vmaddr))
+                    .max_by_key(|image| image.image_base_vmaddr)
+                else {
                     return Ok(CacheLookupResult::MappingOnly {
                         cache_vmaddr,
                         mapping: cache_mapping_context(&self.cache, mapping, member_file_offset),
@@ -2131,65 +2122,262 @@ fn parse_real_member_header(bytes: &[u8]) -> Result<ParsedMemberHeader> {
     })
 }
 
+/// Alignment of each packed segment in a reconstructed image.
+const PROJECTED_SEGMENT_ALIGN: usize = 0x4000;
+
+const LC_SYMTAB: u32 = 0x2;
+const LC_DYSYMTAB: u32 = 0xb;
+const LC_SEGMENT_64: u32 = 0x19;
+const LC_DYLD_INFO: u32 = 0x22;
+const LC_DYLD_INFO_ONLY: u32 = 0x8000_0022;
+const LC_MAIN: u32 = 0x8000_0028;
+/// `linkedit_data_command`s: code signature, split info, function starts,
+/// data in code, code-sign DRs, optimization hints, exports trie, chained
+/// fixups, atom info, function variants, function variant fixups, lazy-load
+/// dylib info (the list in `struct linkedit_data_command`, mach-o/loader.h).
+const LINKEDIT_DATA_COMMANDS: [u32; 12] = [
+    0x1d,
+    0x1e,
+    0x26,
+    0x29,
+    0x2b,
+    0x2e,
+    0x8000_0033,
+    0x8000_0034,
+    0x36,
+    0x37,
+    0x38,
+    0x3a,
+];
+
+/// One segment of a reconstructed image: its file range in its cache
+/// member and its file offset in the projection.
+#[derive(Debug, Clone, Copy)]
+struct PackedSegment {
+    member_fileoff: u64,
+    filesize: u64,
+    fileoff: u64,
+}
+
+impl PackedSegment {
+    /// Projection offset of `member_offset`, when `[member_offset, +size)`
+    /// lies in this segment's member range.
+    fn relocate(&self, member_offset: u64, size: u64) -> Option<u64> {
+        let delta = member_offset.checked_sub(self.member_fileoff)?;
+        (delta.checked_add(size)? <= self.filesize).then(|| self.fileoff + delta)
+    }
+}
+
+/// Rebuild a standalone Mach-O from a cache image. In a split cache each
+/// segment lives in its own member file and every `fileoff` is an offset
+/// into that member, so the offsets of different segments overlap. The
+/// projection packs the file-backed segments one after another (the segment
+/// that starts with the header first, at offset 0) and rewrites every file
+/// offset in the copied load commands to match. Overlapping source ranges
+/// are rejected, so the buffer never exceeds what the cache members hold.
 fn reconstruct_projected_image_bytes<'data>(
     file: &MachOFile64<'data, ObjectEndianness, &'data [u8]>,
     image_data: &'data [u8],
     header_offset: u64,
 ) -> Result<Vec<u8>> {
-    let mut segments = Vec::<(u64, Vec<u8>)>::new();
-    let mut max_end = 0u64;
-    let header_size = std::mem::size_of_val(file.macho_header()) as u64;
-    let load_commands_size = u64::from(file.macho_header().sizeofcmds(file.endian()));
-    let header_span = header_size.checked_add(load_commands_size).ok_or_else(|| {
-        MachoError::MalformedSharedCache("projected image header size overflow".to_string())
-    })?;
+    let malformed =
+        |what: &str| MachoError::MalformedSharedCache(format!("projected image {what}"));
+    if !file.is_little_endian() {
+        return Err(malformed("is not little-endian"));
+    }
+    let header_size = std::mem::size_of_val(file.macho_header());
+    let load_commands_size = file.macho_header().sizeofcmds(file.endian()) as usize;
+    let header_len = header_size + load_commands_size;
+    let header_start =
+        usize::try_from(header_offset).map_err(|_| malformed("header offset overflow"))?;
+    let header = header_start
+        .checked_add(header_len)
+        .and_then(|header_end| image_data.get(header_start..header_end))
+        .ok_or_else(|| malformed("header range out of bounds"))?;
 
+    let mut sources = Vec::new();
     for segment in file.segments() {
-        let (file_offset, file_size) = segment.file_range();
-        if file_size == 0 {
-            continue;
+        let (member_fileoff, filesize) = segment.file_range();
+        let data = if filesize == 0 {
+            &[][..]
+        } else {
+            segment
+                .data()
+                .map_err(|error| malformed(&error.to_string()))?
+        };
+        let is_linkedit = segment.name_bytes().ok().flatten() == Some(&b"__LINKEDIT"[..]);
+        sources.push((member_fileoff, data, is_linkedit));
+    }
+    let mut ranges = sources
+        .iter()
+        .filter(|(_, data, _)| !data.is_empty())
+        .map(|(_, data, _)| data.as_ptr_range())
+        .collect::<Vec<_>>();
+    ranges.sort_by_key(|range| range.start);
+    if ranges.windows(2).any(|pair| pair[1].start < pair[0].end) {
+        return Err(malformed("segments overlap in the cache members"));
+    }
+    let header_segment = sources
+        .iter()
+        .find(|(_, data, _)| data.as_ptr() == header.as_ptr() && data.len() >= header_len)
+        .ok_or_else(|| malformed("header lies outside its __TEXT segment"))?;
+
+    let mut len = header_segment.1.len();
+    let mut packed = Vec::with_capacity(sources.len());
+    let mut linkedit = None;
+    for (member_fileoff, data, is_linkedit) in &sources {
+        let fileoff = if data.is_empty() || data.as_ptr() == header.as_ptr() {
+            0
+        } else {
+            let start = len
+                .checked_next_multiple_of(PROJECTED_SEGMENT_ALIGN)
+                .ok_or_else(|| malformed("size overflow"))?;
+            len = start + data.len();
+            start
+        };
+        let segment = PackedSegment {
+            member_fileoff: *member_fileoff,
+            filesize: data.len() as u64,
+            fileoff: fileoff as u64,
+        };
+        if *is_linkedit {
+            linkedit = Some(segment);
         }
-        let data = segment
-            .data()
-            .map_err(|error| MachoError::MalformedSharedCache(error.to_string()))?;
-        if data.is_empty() {
-            continue;
-        }
-        let copy_len = usize::min(data.len(), file_size as usize);
-        let end = file_offset.checked_add(copy_len as u64).ok_or_else(|| {
-            MachoError::MalformedSharedCache("projected image size overflow".to_string())
-        })?;
-        max_end = max_end.max(end);
-        segments.push((file_offset, data[..copy_len].to_vec()));
+        packed.push(segment);
     }
 
-    if max_end == 0 {
-        return Err(MachoError::MalformedSharedCache(
-            "projected image has no file-backed segments".to_string(),
-        ));
+    let mut bytes = vec![0u8; len];
+    for ((_, data, _), segment) in sources.iter().zip(&packed) {
+        let start = segment.fileoff as usize;
+        bytes[start..start + data.len()].copy_from_slice(data);
     }
-
-    max_end = max_end.max(header_span);
-    let mut bytes = vec![0u8; max_end as usize];
-    let header_start = usize::try_from(header_offset).map_err(|_| {
-        MachoError::MalformedSharedCache("projected image header offset overflow".to_string())
-    })?;
-    let header_len = usize::try_from(header_span).map_err(|_| {
-        MachoError::MalformedSharedCache("projected image header span overflow".to_string())
-    })?;
-    let header_end = header_start.checked_add(header_len).ok_or_else(|| {
-        MachoError::MalformedSharedCache("projected image header range overflow".to_string())
-    })?;
-    let header_bytes = image_data.get(header_start..header_end).ok_or_else(|| {
-        MachoError::MalformedSharedCache("projected image header range out of bounds".to_string())
-    })?;
-    bytes[..header_len].copy_from_slice(header_bytes);
-    for (offset, data) in segments {
-        let start = offset as usize;
-        let end = start + data.len();
-        bytes[start..end].copy_from_slice(&data);
-    }
+    let ncmds = file.macho_header().ncmds(file.endian());
+    rewrite_projected_load_commands(
+        &mut bytes[header_size..header_len],
+        ncmds,
+        &packed,
+        linkedit.as_ref(),
+    )?;
     Ok(bytes)
+}
+
+/// Point every file offset in a reconstructed image's load commands at the
+/// packed layout: segment and section offsets move with their segment,
+/// `__LINKEDIT` payload offsets move with `__LINKEDIT`, and `LC_MAIN` moves
+/// with the header segment.
+fn rewrite_projected_load_commands(
+    commands: &mut [u8],
+    ncmds: u32,
+    segments: &[PackedSegment],
+    linkedit: Option<&PackedSegment>,
+) -> Result<()> {
+    let malformed = |what: String| {
+        MachoError::MalformedSharedCache(format!("projected image load commands: {what}"))
+    };
+    let read_u32 = |bytes: &[u8], at: usize| -> Result<u32> {
+        bytes
+            .get(at..at + 4)
+            .map(|raw| u32::from_le_bytes(raw.try_into().expect("4 bytes")))
+            .ok_or_else(|| malformed(format!("field at {at:#x} truncated")))
+    };
+    // Move a u32 offset whose payload of `size` bytes lies in `segment`.
+    // A zero offset with no payload means "absent" and stays zero.
+    let relocate_u32 =
+        |command: &mut [u8], at: usize, size: u64, segment: Option<&PackedSegment>| -> Result<()> {
+            let old = u64::from(read_u32(command, at)?);
+            if old == 0 && size == 0 {
+                return Ok(());
+            }
+            let new = segment
+                .and_then(|segment| segment.relocate(old, size))
+                .ok_or_else(|| malformed(format!("offset {old:#x} outside its segment")))?;
+            let new =
+                u32::try_from(new).map_err(|_| malformed(format!("offset {new:#x} overflow")))?;
+            command[at..at + 4].copy_from_slice(&new.to_le_bytes());
+            Ok(())
+        };
+
+    // Payload size of a count field holding `width`-byte entries.
+    let count =
+        |command: &[u8], at: usize, width: u64| read_u32(command, at).map(|n| u64::from(n) * width);
+    let header_segment = segments
+        .iter()
+        .find(|segment| segment.fileoff == 0 && segment.filesize > 0);
+    let mut segment_index = 0usize;
+    let mut offset = 0usize;
+    for _ in 0..ncmds {
+        let cmd = read_u32(commands, offset)?;
+        let cmdsize = read_u32(commands, offset + 4)? as usize;
+        let end = offset
+            .checked_add(cmdsize)
+            .filter(|end| cmdsize >= 8 && *end <= commands.len())
+            .ok_or_else(|| malformed(format!("command size {cmdsize:#x} out of range")))?;
+        let command = &mut commands[offset..end];
+        match cmd {
+            LC_SEGMENT_64 => {
+                let segment = segments
+                    .get(segment_index)
+                    .ok_or_else(|| malformed("more segment commands than segments".to_string()))?;
+                segment_index += 1;
+                command
+                    .get_mut(40..48)
+                    .ok_or_else(|| malformed("segment command truncated".to_string()))?
+                    .copy_from_slice(&segment.fileoff.to_le_bytes());
+                let nsects = read_u32(command, 64)? as usize;
+                for section in (0..nsects).map(|index| 72 + 80 * index) {
+                    relocate_u32(command, section + 48, 0, Some(segment))?;
+                    let relocations = count(command, section + 60, 8)?;
+                    relocate_u32(command, section + 56, relocations, linkedit)?;
+                }
+            }
+            LC_SYMTAB => {
+                let (symbols, strings) = (count(command, 12, 16)?, count(command, 20, 1)?);
+                relocate_u32(command, 8, symbols, linkedit)?;
+                relocate_u32(command, 16, strings, linkedit)?;
+            }
+            LC_DYSYMTAB => {
+                // (offset field, count field, entry size): toc, module
+                // table, external refs, indirect symbols, ext/local relocs.
+                for (at, count_at, width) in [
+                    (32, 36, 8),
+                    (40, 44, 56),
+                    (48, 52, 4),
+                    (56, 60, 4),
+                    (64, 68, 8),
+                    (72, 76, 8),
+                ] {
+                    let size = count(command, count_at, width)?;
+                    relocate_u32(command, at, size, linkedit)?;
+                }
+            }
+            LC_DYLD_INFO | LC_DYLD_INFO_ONLY => {
+                // rebase, bind, weak bind, lazy bind, export.
+                for at in [8, 16, 24, 32, 40] {
+                    let size = count(command, at + 4, 1)?;
+                    relocate_u32(command, at, size, linkedit)?;
+                }
+            }
+            LC_MAIN => {
+                let raw = command
+                    .get(8..16)
+                    .ok_or_else(|| malformed("LC_MAIN truncated".to_string()))?;
+                let entryoff = u64::from_le_bytes(raw.try_into().expect("8 bytes"));
+                let moved = header_segment
+                    .and_then(|segment| segment.relocate(entryoff, 0))
+                    .ok_or_else(|| {
+                        malformed(format!("entry offset {entryoff:#x} outside __TEXT"))
+                    })?;
+                command[8..16].copy_from_slice(&moved.to_le_bytes());
+            }
+            cmd if LINKEDIT_DATA_COMMANDS.contains(&cmd) => {
+                let size = count(command, 12, 1)?;
+                relocate_u32(command, 8, size, linkedit)?;
+            }
+            _ => {}
+        }
+        offset = end;
+    }
+    Ok(())
 }
 
 fn projected_image_provenance(
