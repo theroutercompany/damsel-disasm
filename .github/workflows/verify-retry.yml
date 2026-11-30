@@ -6,8 +6,11 @@ name: verify-retry
 # run still ends as failed. This workflow re-runs the failed jobs of such
 # a `verify` run, at most twice.
 #
-# It reacts only to that annotation. A job cancelled by a newer push, by
-# a person, or by a real failure is left alone. It checks out nothing and
+# It reacts only to that annotation: a run whose jobs were cancelled by a
+# newer push or by a person is left alone. The re-run covers every failed
+# job of the run, so a job that really failed in the same run runs again
+# too. A run for a commit that is no longer the tip of its branch, or
+# whose pull request is closed, is not retried. It checks out nothing and
 # runs no code from the pull request.
 
 on:
@@ -21,6 +24,7 @@ permissions:
   actions: write
   checks: read
   contents: read
+  pull-requests: read
 
 jobs:
   retry:
@@ -38,6 +42,9 @@ jobs:
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
           set -euo pipefail
           cancelled=$(gh api \
@@ -45,15 +52,38 @@ jobs:
             --jq '.jobs[] | select(.conclusion == "cancelled") | .id')
           starved=0
           for job in $cancelled; do
-            if gh api "repos/$REPO/check-runs/$job/annotations" --jq '.[].message' \
-              | grep -q 'was not acquired by Runner'; then
-              echo "job $job was never picked up by a runner"
-              starved=1
-            fi
+            # A failed call stops the step: an error must not read as
+            # "no annotation".
+            messages=$(gh api "repos/$REPO/check-runs/$job/annotations?per_page=100" \
+              --jq '.[].message')
+            case "$messages" in
+              *'was not acquired by Runner'*)
+                echo "job $job was never picked up by a runner"
+                starved=1
+                ;;
+            esac
           done
           if [ "$starved" -eq 0 ]; then
             echo "no job was cancelled for lack of a runner; nothing to do"
             exit 0
+          fi
+
+          # Retry only the current commit. A re-run of an older commit
+          # would spend runners on it and, in the same concurrency group,
+          # push aside the run for the newer one.
+          branch_path=$(jq -rn --arg b "$HEAD_BRANCH" '$b | @uri')
+          tip=$(gh api "repos/$REPO/branches/$branch_path" --jq '.commit.sha' 2>/dev/null || true)
+          if [ "$tip" != "$HEAD_SHA" ]; then
+            echo "$HEAD_SHA is not the tip of its branch in this repository; not retrying"
+            exit 0
+          fi
+          if [ "$RUN_EVENT" = "pull_request" ]; then
+            open=$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" \
+              --jq '[.[] | select(.state == "open" and .head.sha == "'"$HEAD_SHA"'")] | length')
+            if [ "$open" -eq 0 ]; then
+              echo "no open pull request has $HEAD_SHA as its head; not retrying"
+              exit 0
+            fi
           fi
           echo "re-running the failed jobs of run $RUN_ID (attempt $RUN_ATTEMPT)"
           gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/rerun-failed-jobs"
