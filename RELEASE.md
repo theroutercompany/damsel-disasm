@@ -150,7 +150,7 @@ bin/shared-cache-evidence-audit-test.sh
 ```
 
 For hosted independent evidence, manually run the `real-cache evidence`
-workflow on `macos-15` or `macos-14`, download the uploaded
+workflow on `macos-15` or `macos-26`, download the uploaded
 `damsel-real-cache-evidence-*` artifact zip, verify it directly with
 `bin/shared-cache-evidence-package.sh --verify`, and include that downloaded
 zip in the same `--beta-evidence`/audit commands above.

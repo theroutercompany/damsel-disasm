@@ -158,7 +158,7 @@ jobs:
 
   build-macos-arm64:
     name: build macos arm64
-    runs-on: macos-14
+    runs-on: macos-15
     needs: [resolve-channel, verify-release-inputs]
     steps:
       - name: Checkout
@@ -207,7 +207,7 @@ jobs:
 
   package-artifact:
     name: package artifact
-    runs-on: macos-14
+    runs-on: macos-15
     needs: [resolve-channel, build-macos-arm64]
     steps:
       - name: Checkout
@@ -247,7 +247,7 @@ jobs:
 
   sign-and-notarize:
     name: sign and notarize
-    runs-on: macos-14
+    runs-on: macos-15
     needs: [resolve-channel, package-artifact]
     outputs:
       signing_state: ${{ steps.finalize.outputs.signing_state }}
