@@ -72,34 +72,52 @@ fn cstring_at(data: &[u8], offset: usize) -> Option<String> {
     Some(String::from_utf8_lossy(bytes).into_owned())
 }
 
-/// Locate the LC_CODE_SIGNATURE blob range, if any.
-fn code_signature_range(image: &BinaryImage) -> Option<(u64, u64)> {
-    // Big binaries carry load commands well past 4 KiB (dozens of dylibs,
-    // sections); size the read from sizeofcmds.
-    let header_probe = image.bytes_for_file_range(0, 32)?;
-    let sizeofcmds = le_u32(header_probe, 20)? as u64;
-    let commands_bytes = sizeofcmds.saturating_add(32).min(64 * 1024);
-    let header = image.bytes_for_file_range(0, commands_bytes)?;
+/// Locate the LC_CODE_SIGNATURE blob range, if any. A load-command table
+/// that cannot be walked is an error, not an unsigned binary.
+fn code_signature_range(image: &BinaryImage) -> Result<Option<(u64, u64)>, MachoError> {
+    let malformed = MachoError::MalformedSharedCache;
     // The Mach-O header and load commands are little-endian on damsel's
     // targets; only the signature blobs are big-endian.
-    let ncmds = le_u32(header, 16)? as usize;
+    let truncated = || malformed("Mach-O header is truncated".to_string());
+    let sizeofcmds = image
+        .bytes_for_file_range(0, 32)
+        .and_then(|header| le_u32(header, 20))
+        .ok_or_else(truncated)?;
+    let header = image
+        .bytes_for_file_range(0, u64::from(sizeofcmds) + 32)
+        .ok_or_else(|| {
+            malformed(format!(
+                "load commands ({sizeofcmds:#x} bytes) extend past the image"
+            ))
+        })?;
+    let ncmds = le_u32(header, 16).ok_or_else(truncated)?;
     let mut offset = 32usize; // mach_header_64
-    for _ in 0..ncmds {
-        let (cmd, cmdsize) = (
-            le_u32(header, offset)?,
-            le_u32(header, offset + 4)? as usize,
-        );
+    for index in 0..ncmds {
+        let (Some(cmd), Some(cmdsize)) = (le_u32(header, offset), le_u32(header, offset + 4))
+        else {
+            return Err(malformed(format!(
+                "load command {index} at {offset:#x} is outside sizeofcmds"
+            )));
+        };
+        let cmdsize = cmdsize as usize;
         if cmdsize < 8 || offset + cmdsize > header.len() {
-            return None;
+            return Err(malformed(format!(
+                "load command {index} at {offset:#x} has invalid cmdsize {cmdsize:#x}"
+            )));
         }
         if cmd == LC_CODE_SIGNATURE {
-            let dataoff = le_u32(header, offset + 8)? as u64;
-            let datasize = le_u32(header, offset + 12)? as u64;
-            return Some((dataoff, datasize));
+            let (Some(dataoff), Some(datasize)) =
+                (le_u32(header, offset + 8), le_u32(header, offset + 12))
+            else {
+                return Err(malformed(format!(
+                    "LC_CODE_SIGNATURE at {offset:#x} is truncated"
+                )));
+            };
+            return Ok(Some((u64::from(dataoff), u64::from(datasize))));
         }
         offset += cmdsize;
     }
-    None
+    Ok(None)
 }
 
 /// Parse an entitlements plist (XML) into key/value pairs. Best-effort:
@@ -240,7 +258,7 @@ pub fn parse_signature_blob(blob: &[u8]) -> Result<CodesignInfo, MachoError> {
 /// Read the code signature from a standalone Mach-O image. `Ok(None)`
 /// means the binary carries no LC_CODE_SIGNATURE.
 pub fn read_codesign(image: &BinaryImage) -> Result<Option<CodesignInfo>, MachoError> {
-    let Some((dataoff, datasize)) = code_signature_range(image) else {
+    let Some((dataoff, datasize)) = code_signature_range(image)? else {
         return Ok(None);
     };
     let Some(blob) = image.bytes_for_file_range(dataoff, datasize) else {

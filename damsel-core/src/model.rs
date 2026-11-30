@@ -3340,7 +3340,7 @@ impl SharedCache {
         members: Vec<SharedCacheMember>,
         mappings: Vec<SharedCacheMapping>,
         images: Vec<CacheImageRecord>,
-    ) -> Self {
+    ) -> Result<Self, SharedCacheValidationError> {
         SharedCacheBuilder {
             source,
             path,
@@ -3350,7 +3350,6 @@ impl SharedCache {
             images,
         }
         .build()
-        .expect("SharedCache::new received invalid cache inventory")
     }
 
     pub fn from_file_inventory(
@@ -3368,6 +3367,7 @@ impl SharedCache {
             mappings,
             images,
         )
+        .expect("SharedCache::from_file_inventory received invalid cache inventory")
     }
 
     pub fn from_memory_inventory(
@@ -3376,7 +3376,7 @@ impl SharedCache {
         members: Vec<SharedCacheMember>,
         mappings: Vec<SharedCacheMapping>,
         images: Vec<CacheImageRecord>,
-    ) -> Self {
+    ) -> Result<Self, SharedCacheValidationError> {
         let source = SharedCacheSource::Memory {
             label: label.clone(),
         };

@@ -56,7 +56,7 @@ fn load_from_source(
             MachoError::MalformedFatBinary(format!("thin Mach-O object parse error: {error}"))
         }
     })?;
-    let goblin_mach = match Mach::parse(slice_bytes).map_err(|error| {
+    let goblin_mach = match parse_mach(slice_bytes).map_err(|error| {
         if slice.is_universal {
             MachoError::MalformedFatBinary(format!(
                 "selected arm64 slice mach-o parse error: {error}"
@@ -136,7 +136,7 @@ fn select_slice(bytes: &[u8]) -> Result<(SliceInfo, Vec<SliceDescriptor>)> {
     };
     match kind {
         object::FileKind::MachO64 => {
-            let mach = match Mach::parse(bytes).map_err(|error| {
+            let mach = match parse_mach(bytes).map_err(|error| {
                 MachoError::MalformedFatBinary(format!("thin Mach-O parse error: {error}"))
             })? {
                 Mach::Binary(binary) => binary,
@@ -306,7 +306,7 @@ fn validate_arm64_slice_parseability(bytes: &[u8], slice: &SliceInfo) -> Result<
             "arm64 slice has unexpected file kind: {kind:?}"
         )));
     }
-    let mach = Mach::parse(slice_bytes).map_err(|error| {
+    let mach = parse_mach(slice_bytes).map_err(|error| {
         MachoError::MalformedFatBinary(format!("arm64 slice parse error: {error}"))
     })?;
     let header = match mach {
@@ -323,6 +323,82 @@ fn validate_arm64_slice_parseability(bytes: &[u8], slice: &SliceInfo) -> Result<
             MachoError::MalformedFatBinary(format!(
                 "arm64 slice has unsupported architecture: {error}"
             ))
+        })
+}
+
+/// `Mach::parse` with its `LC_MAIN` entry arithmetic checked first. goblin
+/// computes `__TEXT.vmaddr - __TEXT.fileoff + entryoff` unchecked, which
+/// panics in debug builds and wraps in release builds on crafted values.
+fn parse_mach(bytes: &[u8]) -> std::result::Result<Mach<'_>, String> {
+    check_entry_point_arithmetic(bytes)?;
+    Mach::parse(bytes).map_err(|error| error.to_string())
+}
+
+/// Walks the load commands the way goblin does (first `__TEXT` segment,
+/// first `LC_MAIN`). Anything goblin itself rejects before the entry
+/// computation is left for goblin to report.
+fn check_entry_point_arithmetic(bytes: &[u8]) -> std::result::Result<(), String> {
+    const LC_SEGMENT: u32 = 0x1;
+    const LC_SEGMENT_64: u32 = 0x19;
+    const LC_MAIN: u32 = 0x8000_0028;
+    const MACH_HEADER_64_SIZE: usize = 32;
+
+    let little_endian = match bytes.get(..4) {
+        Some([0xcf, 0xfa, 0xed, 0xfe]) => true,
+        Some([0xfe, 0xed, 0xfa, 0xcf]) => false,
+        _ => return Ok(()),
+    };
+    let field = |offset: usize, width: usize| -> Option<u64> {
+        let raw = bytes.get(offset..offset.checked_add(width)?)?;
+        let mut value = [0u8; 8];
+        if little_endian {
+            value[..width].copy_from_slice(raw);
+            Some(u64::from_le_bytes(value))
+        } else {
+            value[8 - width..].copy_from_slice(raw);
+            Some(u64::from_be_bytes(value))
+        }
+    };
+
+    let Some(ncmds) = field(16, 4) else {
+        return Ok(());
+    };
+    let mut text = None;
+    let mut entryoff = None;
+    let mut offset = MACH_HEADER_64_SIZE;
+    for _ in 0..ncmds {
+        let (Some(cmd), Some(cmdsize)) = (field(offset, 4), field(offset + 4, 4)) else {
+            return Ok(());
+        };
+        let is_text = bytes.get(offset + 8..offset + 15) == Some(b"__TEXT\0".as_slice());
+        match cmd as u32 {
+            LC_SEGMENT_64 if text.is_none() && is_text => {
+                text = field(offset + 24, 8).zip(field(offset + 40, 8));
+            }
+            LC_SEGMENT if text.is_none() && is_text => {
+                text = field(offset + 24, 4).zip(field(offset + 32, 4));
+            }
+            LC_MAIN if entryoff.is_none() => entryoff = field(offset + 8, 8),
+            _ => {}
+        }
+        offset = match offset.checked_add(cmdsize as usize) {
+            Some(next) => next,
+            None => return Ok(()),
+        };
+    }
+
+    let (Some((vmaddr, fileoff)), Some(entryoff)) = (text, entryoff) else {
+        return Ok(());
+    };
+    vmaddr
+        .checked_sub(fileoff)
+        .and_then(|base| base.checked_add(entryoff))
+        .map(|_| ())
+        .ok_or_else(|| {
+            format!(
+                "LC_MAIN entry overflows: __TEXT vmaddr {vmaddr:#x}, fileoff {fileoff:#x}, \
+                 entryoff {entryoff:#x}"
+            )
         })
 }
 
