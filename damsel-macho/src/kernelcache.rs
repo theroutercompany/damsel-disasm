@@ -15,10 +15,11 @@ use crate::errors::MachoError;
 use damsel_core::BinaryImage;
 use std::path::{Path, PathBuf};
 
-/// MH_FILESET filetype.
-const MH_FILESET: u32 = 11;
-/// LC_FILESET_ENTRY.
-const LC_FILESET_ENTRY: u32 = 0x34 | 0x8000_0000;
+/// MH_FILESET filetype (`<mach-o/loader.h>`). 0xb is `MH_KEXT_BUNDLE`.
+const MH_FILESET: u32 = 0xc;
+/// LC_FILESET_ENTRY, `(0x35 | LC_REQ_DYLD)`. 0x34 is
+/// `LC_DYLD_CHAINED_FIXUPS`.
+const LC_FILESET_ENTRY: u32 = 0x35 | 0x8000_0000;
 const LC_SEGMENT_64: u32 = 0x19;
 
 /// One embedded image (kernel or KEXT) named by an LC_FILESET_ENTRY.

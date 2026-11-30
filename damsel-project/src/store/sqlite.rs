@@ -12,7 +12,7 @@ use super::{Create, ProjectStore, SourceRecord, StoreError, TypedStore};
 use crate::facts::AnalysisFact;
 use crate::object::ObjectId;
 use crate::project::AnalysisProjectMeta;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
 
 pub struct SqliteStore {
@@ -33,6 +33,19 @@ pub fn open(
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            // Reserve the path: of several creators exactly one makes
+            // the file, and only that one may remove it on failure.
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(StoreError::AlreadyExists(path.to_path_buf()));
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
         Create::Existing => {
             if !path.exists() {
@@ -40,7 +53,85 @@ pub fn open(
             }
         }
     }
-    let conn = Connection::open(path)?;
+    if create == Create::Existing
+        && matches!(
+            read_schema(path, "immutable=1", OpenFlags::empty()),
+            Some(Schema::Other)
+        )
+    {
+        // Another program's database. A read-write connection would fold
+        // its write-ahead log into the main file when it closes, so the
+        // file is refused on a look at the main file alone.
+        return Err(StoreError::ProjectNotFound(format!(
+            "{} is not a damsel project",
+            path.display()
+        )));
+    }
+    let conn = match Connection::open(path) {
+        Ok(conn) => conn,
+        Err(error) => {
+            if create == Create::New {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(error.into());
+        }
+    };
+    if create == Create::Existing {
+        // Reads only: a file that is not a damsel project (empty, or a
+        // database some other program owns) is refused before the WAL
+        // switch or the migration can write to it.
+        require_project(&conn, path)?;
+    }
+    let result = init(conn, path, create, meta);
+    if result.is_err() && create == Create::New {
+        // A half-created store would later open as an empty project.
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            let _ = std::fs::remove_file(name);
+        }
+    }
+    result
+}
+
+/// Fails with [`StoreError::ProjectNotFound`] unless `conn` holds a damsel
+/// project: a schema version and a `project_meta` row for `project_id`.
+fn require_project(conn: &Connection, path: &Path) -> Result<(), StoreError> {
+    let not_project = || StoreError::ProjectNotFound(format!("{} is not a damsel project", path.display()));
+    let version: i32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|_| not_project())?;
+    if version < 1 {
+        return Err(not_project());
+    }
+    let has_id: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master
+                            WHERE type = 'table' AND name = 'project_meta')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|_| not_project())?;
+    let has_id = has_id
+        && conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM project_meta WHERE key = 'project_id')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|_| not_project())?;
+    if !has_id {
+        return Err(not_project());
+    }
+    Ok(())
+}
+
+fn init(
+    conn: Connection,
+    path: &Path,
+    create: Create,
+    meta: &AnalysisProjectMeta,
+) -> Result<SqliteStore, StoreError> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     migrations::migrate(&conn, path)?;
@@ -79,6 +170,98 @@ pub fn open(
     }
 
     Ok(SqliteStore { conn })
+}
+
+/// See [`super::is_project_store`].
+pub fn is_project_store(path: &Path) -> bool {
+    // Opening a FIFO would block, so only a regular file (or a symlink to
+    // one) is opened.
+    let Ok(db) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !db.is_file() {
+        return false;
+    }
+    // `immutable=1` reads the main file alone: no locks, no side files. It
+    // ignores frames still in a `-wal`.
+    match read_schema(path, "immutable=1", OpenFlags::empty()) {
+        Some(Schema::Damsel) => return true,
+        Some(Schema::Empty) => {}
+        Some(Schema::Other) | None => return false,
+    }
+    // `symlink_metadata` of `path` plus `suffix`; "" is `path` itself.
+    let entry = |suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        std::fs::symlink_metadata(name)
+    };
+    match entry("-wal") {
+        Ok(wal) if wal.len() > 0 => {}
+        Ok(wal) => return wal.is_file(),
+        Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
+    }
+    // A killed `analyze` leaves its schema in the `-wal` only: `analyze`
+    // commits the schema there and writes every fact in one transaction.
+    // A plain read-only open reads the `-wal`. It never writes `project.db`
+    // or the `-wal`, but it may create or rewrite `-shm`, SQLite's rebuildable
+    // index, so only regular files, not symlinks, are let near it. SQLite
+    // also deletes a `-wal` beside a zero-byte database, and looks for the
+    // `-wal` of a symlinked database beside the link's target.
+    let plain = |suffix: &str| entry(suffix).is_ok_and(|meta| meta.is_file());
+    let plain_or_absent = |suffix: &str| match entry(suffix) {
+        Ok(meta) => meta.is_file(),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    let readable_wal = db.len() > 0
+        && plain("")
+        && plain("-wal")
+        && plain_or_absent("-shm")
+        && plain_or_absent("-journal");
+    readable_wal
+        && matches!(
+            read_schema(path, "mode=ro", OpenFlags::empty()),
+            Some(Schema::Damsel | Schema::Empty)
+        )
+}
+
+/// What a read-only look at a database's schema found.
+enum Schema {
+    /// No tables: a crash after the header, before the migration.
+    Empty,
+    /// The tables of migration v1 that only damsel creates together.
+    Damsel,
+    Other,
+}
+
+/// Opens `path` read-only with the URI query `query` and classifies its
+/// schema. `None` when it cannot be opened or read.
+fn read_schema(path: &Path, query: &str, flags: OpenFlags) -> Option<Schema> {
+    let path_text = path.to_str()?;
+    let uri = format!(
+        "file:{}?{query}",
+        path_text
+            .replace('%', "%25")
+            .replace('?', "%3f")
+            .replace('#', "%23")
+    );
+    let flags = flags | OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+    let conn = Connection::open_with_flags(uri, flags).ok()?;
+    let (tables, damsel): (i64, bool) = conn
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM sqlite_master),
+                    (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+                        AND name IN ('project_meta', 'sources', 'facts')) = 3
+                    AND (SELECT COUNT(*) FROM pragma_table_info('project_meta')
+                        WHERE name IN ('key', 'value')) = 2",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok()?;
+    Some(match (tables, damsel) {
+        (0, _) => Schema::Empty,
+        (_, true) => Schema::Damsel,
+        _ => Schema::Other,
+    })
 }
 
 impl SqliteStore {
@@ -123,12 +306,24 @@ impl SqliteStore {
         let existing: Option<i64> = self
             .conn
             .query_row(
-                "SELECT source_id FROM objects WHERE kind = ?1 AND key = ?2 LIMIT 1",
+                "SELECT source_id FROM objects WHERE kind = ?1 AND key = ?2
+                 ORDER BY source_id LIMIT 1",
                 rusqlite::params![object_id.kind(), object_id.key()],
                 |r| r.get(0),
             )
             .optional()?;
         Ok(existing)
+    }
+
+    /// Every source that owns an interned object, lowest first.
+    pub(crate) fn sources_for_object(&self, object_id: &ObjectId) -> Result<Vec<i64>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT source_id FROM objects WHERE kind = ?1 AND key = ?2 ORDER BY source_id",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![object_id.kind(), object_id.key()], |r| {
+            r.get(0)
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Delete all annotation facts of one kind for an object (rename
@@ -159,31 +354,77 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Delete the exact annotation fact for `(object, kind, value)`.
+    /// Delete the exact annotation fact for `(object, kind, value)` written
+    /// by `actor`; returns the number of facts removed (0 or 1).
     pub(crate) fn delete_annotation_fact_exact(
         &mut self,
         source_id: i64,
         object_id: &ObjectId,
         kind: crate::annotations::AnnotationKind,
         value: &str,
-    ) -> Result<(), StoreError> {
-        self.conn.execute(
+        actor: &str,
+    ) -> Result<usize, StoreError> {
+        let removed = self.conn.execute(
             "DELETE FROM facts
              WHERE source_id = ?1
                AND object_id = (SELECT object_id FROM objects
                                 WHERE source_id = ?1 AND kind = ?2 AND key = ?3)
                AND kind = ?4
                AND confidence = 'user_asserted'
-               AND payload = ?5",
+               AND payload = ?5
+               AND provenance_pass = ?6
+               AND analyzer_version = ?7",
             rusqlite::params![
                 source_id,
                 object_id.kind(),
                 object_id.key(),
                 crate::annotations::ANNOTATION_FACT_KIND,
                 crate::annotations::payload_for(kind, value),
+                crate::annotations::ANNOTATION_PASS,
+                actor,
             ],
         )?;
-        Ok(())
+        Ok(removed)
+    }
+
+    /// Run `body` as one atomic unit: `BEGIN IMMEDIATE` when no transaction
+    /// is open, a savepoint inside a caller's batch. On error every write of
+    /// `body` is rolled back and the caller's batch stays open.
+    pub(crate) fn atomically<T>(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let outer = self.conn.is_autocommit();
+        if outer {
+            self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        } else {
+            self.conn.execute_batch("SAVEPOINT damsel_atomic")?;
+        }
+        match body(self) {
+            Ok(value) => {
+                if outer {
+                    if let Err(error) = self.conn.execute_batch("COMMIT") {
+                        // A failed commit can leave the transaction open.
+                        let _ = self.conn.execute_batch("ROLLBACK");
+                        return Err(error.into());
+                    }
+                } else {
+                    self.conn.execute_batch("RELEASE damsel_atomic")?;
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                let undo = if outer {
+                    "ROLLBACK"
+                } else {
+                    "ROLLBACK TO damsel_atomic; RELEASE damsel_atomic"
+                };
+                // The body's error is the one to report; a failed rollback
+                // leaves SQLite to roll back when the connection closes.
+                let _ = self.conn.execute_batch(undo);
+                Err(error)
+            }
+        }
     }
 
     /// Append an annotation audit event; returns its seq.
@@ -295,6 +536,64 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Retire `actor`'s active `annotation_added` events for one
+    /// `(object, kind, value)`, so undo never returns a removed annotation.
+    pub(crate) fn retire_annotation_events_for(
+        &self,
+        actor: &str,
+        object_id: &ObjectId,
+        kind: crate::annotations::AnnotationKind,
+        value: &str,
+    ) -> Result<(), StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, kind, payload FROM events
+             WHERE (kind = 'annotation_added' AND actor = ?1)
+                OR kind = 'annotation_undone'
+             ORDER BY seq",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![actor], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut added: Vec<(i64, serde_json::Value)> = Vec::new();
+        let mut undone = std::collections::BTreeSet::new();
+        for (seq, event_kind, payload) in rows {
+            let Ok(json) = serde_json::from_str::<serde_json::Value>(&payload) else {
+                continue;
+            };
+            if event_kind == "annotation_added" {
+                added.push((seq, json));
+            } else if let Some(seq) = json.get("added_seq").and_then(|v| v.as_i64()) {
+                undone.insert(seq);
+            }
+        }
+        for (seq, json) in added {
+            let same = json.get("object").and_then(|v| v.as_str()) == Some(object_id.as_str())
+                && json.get("kind").and_then(|v| v.as_str()) == Some(kind.as_str())
+                && json.get("value").and_then(|v| v.as_str()) == Some(value);
+            if !same || undone.contains(&seq) {
+                continue;
+            }
+            self.log_annotation_event(
+                actor,
+                "annotation_undone",
+                &serde_json::json!({
+                    "added_seq": seq,
+                    "object": object_id.as_str(),
+                    "kind": kind.as_str(),
+                    "value": value,
+                })
+                .to_string(),
+            )?;
+        }
+        Ok(())
+    }
+
     fn intern_object(&mut self, source_id: i64, object_id: &ObjectId) -> Result<i64, StoreError> {
         let existing: Option<i64> = self
             .conn
@@ -391,7 +690,7 @@ impl ProjectStore for SqliteStore {
             "SELECT f.source_id, o.kind, o.key, f.kind, f.payload, f.confidence,
                     f.provenance_pass, f.analyzer_version
              FROM facts f LEFT JOIN objects o ON o.object_id = f.object_id
-             ORDER BY f.source_id, o.kind, o.key, f.kind, f.payload",
+             ORDER BY f.source_id, o.kind, o.key, f.kind, f.payload, f.analyzer_version",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -439,6 +738,20 @@ impl ProjectStore for SqliteStore {
 
 impl TypedStore for SqliteStore {
     fn add_source(&mut self, record: SourceRecord) -> Result<i64, StoreError> {
+        self.atomically(|store| store.add_source_rows(&record))
+    }
+
+    fn put_fact(&mut self, fact: AnalysisFact) -> Result<(), StoreError> {
+        self.put_fact_row(fact)
+    }
+
+    fn facts_for_source(&self, source_id: i64) -> Result<Vec<AnalysisFact>, StoreError> {
+        self.facts_for_source_rows(source_id)
+    }
+}
+
+impl SqliteStore {
+    fn add_source_rows(&mut self, record: &SourceRecord) -> Result<i64, StoreError> {
         self.conn.execute(
             "INSERT INTO sources (kind, label, content_hash, parent_source_id)
              VALUES (?1, ?2, ?3, ?4)",
@@ -461,7 +774,9 @@ impl TypedStore for SqliteStore {
         Ok(id)
     }
 
-    fn put_fact(&mut self, fact: AnalysisFact) -> Result<(), StoreError> {
+    fn put_fact_row(&mut self, fact: AnalysisFact) -> Result<(), StoreError> {
+        // Insert-only: a fact that matches an identity index is kept as it
+        // is (no update, so the event seq stays the only change marker).
         // Source must exist (FK enforced, but fail with our typed error).
         let exists: bool = self
             .conn
@@ -482,7 +797,7 @@ impl TypedStore for SqliteStore {
             "INSERT INTO facts (source_id, object_id, kind, payload, confidence,
                                 provenance_pass, analyzer_version)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT (source_id, object_id, kind, payload) DO NOTHING",
+             ON CONFLICT DO NOTHING",
             rusqlite::params![
                 fact.source_id,
                 object_row,
@@ -496,11 +811,336 @@ impl TypedStore for SqliteStore {
         Ok(())
     }
 
-    fn facts_for_source(&self, source_id: i64) -> Result<Vec<AnalysisFact>, StoreError> {
+    fn facts_for_source_rows(&self, source_id: i64) -> Result<Vec<AnalysisFact>, StoreError> {
         Ok(self
             .facts()?
             .into_iter()
             .filter(|f| f.source_id == source_id)
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        AddressSpaceId, AnalysisFact, AnalysisProjectMeta, AnalysisSourceKind, Confidence, Create,
+        FactKind, FactProvenance, ObjectId, ProjectId, SourceRecord, TypedStore, is_project_store,
+        names, open_store,
+    };
+    use rusqlite::{Connection, OpenFlags};
+    use std::collections::BTreeMap;
+    use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const INTERRUPT_DB: &str = "DAMSEL_TEST_INTERRUPT_DB";
+    const LOCK_DB: &str = "DAMSEL_TEST_LOCK_DB";
+    const LOCK_JOURNAL_MODE: &str = "DAMSEL_TEST_LOCK_JOURNAL_MODE";
+    const LOCK_READY: &str = "DAMSEL_TEST_LOCK_READY";
+
+    /// The bytes of every file in `dir` except `project.db-shm`, SQLite's
+    /// shared-memory index, which holds no user data and may be rebuilt.
+    fn contents(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_name() != "project.db-shm")
+            .map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name, std::fs::read(entry.path()).unwrap())
+            })
+            .collect()
+    }
+
+    /// Runs the check and asserts that it added, removed or changed no file
+    /// in the directory other than `project.db-shm`.
+    fn check(path: &Path) -> bool {
+        let dir = path.parent().unwrap();
+        let before = contents(dir);
+        let result = is_project_store(path);
+        let after = contents(dir);
+        assert!(after == before, "the check changed {}", dir.display());
+        result
+    }
+
+    fn meta() -> AnalysisProjectMeta {
+        AnalysisProjectMeta {
+            project_id: ProjectId::new("p"),
+            name: "p".to_string(),
+            analyzer_version: "test".to_string(),
+        }
+    }
+
+    fn sibling(db: &Path, suffix: &str) -> PathBuf {
+        let mut path = db.as_os_str().to_owned();
+        path.push(suffix);
+        PathBuf::from(path)
+    }
+
+    fn new_dir(root: &Path, name: &str) -> PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn copy_files(from: &Path, to: &Path, names: &[&str]) {
+        for name in names {
+            std::fs::copy(from.join(name), to.join(name)).unwrap();
+        }
+    }
+
+    /// Tables in the main database file alone, ignoring any `-wal`.
+    fn main_file_tables(db: &Path) -> i64 {
+        let uri = format!("file:{}?immutable=1", db.display());
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+        let conn = Connection::open_with_flags(uri, flags).unwrap();
+        conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    /// Runs one test of this binary in a child process. The child tests below
+    /// do nothing unless their environment variables are set.
+    fn spawn_child(test: &str, env: &[(&str, &OsStr)]) -> Child {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .envs(env.iter().copied())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Child of `spawn_child`: creates the store at `$DAMSEL_TEST_INTERRUPT_DB`,
+    /// writes facts in a batch and exits with neither commit nor close, as
+    /// an `analyze` that is killed does.
+    #[test]
+    fn child_interrupts_a_batch() {
+        let Some(path) = std::env::var_os(INTERRUPT_DB) else {
+            return;
+        };
+        let mut store = open_store(Path::new(&path), Create::New, &meta()).unwrap();
+        let source_id = store
+            .add_source(SourceRecord {
+                source_id: 0,
+                kind: AnalysisSourceKind::MachOImage,
+                label: Some("tool".to_string()),
+                content_hash: None,
+                parent_source_id: None,
+                address_spaces: vec![AddressSpaceId::new(names::IMAGE_VMADDR)],
+            })
+            .unwrap();
+        store.begin_batch().unwrap();
+        for address in 0..20_000u64 {
+            let fact = AnalysisFact {
+                source_id,
+                object_id: Some(ObjectId::new("function", format!("{address:#x}"))),
+                kind: FactKind::new("seed"),
+                payload: "symbol_table".to_string(),
+                confidence: Confidence::Exact,
+                provenance: FactProvenance::analyzer("test", "0"),
+            };
+            store.put_fact(fact).unwrap();
+        }
+        std::process::exit(0);
+    }
+
+    /// Child of `spawn_child`: another application's database, mid-write,
+    /// that holds its write lock until the test kills it.
+    #[test]
+    fn child_holds_a_write_lock() {
+        let (Some(path), Some(mode), Some(ready)) = (
+            std::env::var_os(LOCK_DB),
+            std::env::var(LOCK_JOURNAL_MODE).ok(),
+            std::env::var_os(LOCK_READY),
+        ) else {
+            return;
+        };
+        let conn = Connection::open(path).unwrap();
+        conn.pragma_update(None, "journal_mode", mode).unwrap();
+        conn.execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE notes(body);
+             BEGIN EXCLUSIVE;
+             INSERT INTO notes VALUES ('user data');",
+        )
+        .unwrap();
+        std::fs::write(ready, "").unwrap();
+        std::thread::sleep(Duration::from_secs(60));
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn project_store_check_accepts_damsel_and_empty_schemas_only() {
+        let root = tempfile::tempdir().unwrap();
+
+        let damsel = new_dir(root.path(), "damsel").join("project.db");
+        drop(open_store(&damsel, Create::New, &meta()).unwrap());
+        assert!(check(&damsel));
+
+        // A crash right after the journal-mode pragma: header, no tables.
+        let empty = new_dir(root.path(), "empty").join("project.db");
+        let conn = Connection::open(&empty).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        drop(conn);
+        assert!(check(&empty));
+
+        // Another application's tables, including one named like damsel's.
+        for (name, schema) in [
+            ("foreign", "CREATE TABLE notes(body)"),
+            ("lookalike", "CREATE TABLE project_meta(a, b, c)"),
+            (
+                "meta-only",
+                "CREATE TABLE project_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            ),
+        ] {
+            let db = new_dir(root.path(), name).join("project.db");
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(schema).unwrap();
+            drop(conn);
+            assert!(!check(&db), "{name}");
+        }
+
+        let garbage = new_dir(root.path(), "garbage").join("project.db");
+        std::fs::write(&garbage, vec![0xa5; 8192]).unwrap();
+        assert!(!check(&garbage));
+
+        assert!(!check(&root.path().join("garbage/missing.db")));
+    }
+
+    /// `analyze` commits the schema to the WAL, then writes every fact in one
+    /// transaction, so a killed `analyze` leaves the schema in the `-wal`
+    /// only. The check must read it there and change neither `project.db`
+    /// nor `project.db-wal`.
+    #[test]
+    fn project_store_check_reads_a_schema_left_in_the_wal() {
+        let root = tempfile::tempdir().unwrap();
+
+        let interrupted_dir = new_dir(root.path(), "interrupted");
+        let interrupted = interrupted_dir.join("project.db");
+        let status = spawn_child(
+            "store::sqlite::tests::child_interrupts_a_batch",
+            &[(INTERRUPT_DB, interrupted.as_os_str())],
+        )
+        .wait()
+        .unwrap();
+        assert!(status.success());
+        assert_eq!(main_file_tables(&interrupted), 0);
+        let wal = std::fs::metadata(sibling(&interrupted, "-wal")).unwrap();
+        assert!(wal.len() > 0);
+        assert!(check(&interrupted));
+
+        let without_shm = new_dir(root.path(), "without-shm").join("project.db");
+        copy_files(
+            &interrupted_dir,
+            without_shm.parent().unwrap(),
+            &["project.db", "project.db-wal"],
+        );
+        assert!(check(&without_shm));
+
+        // SQLite changes or deletes a `-wal` beside a zero-byte database.
+        let zero_byte_dir = new_dir(root.path(), "zero-byte");
+        std::fs::write(zero_byte_dir.join("project.db"), b"").unwrap();
+        copy_files(&interrupted_dir, &zero_byte_dir, &["project.db-wal"]);
+        assert!(!check(&zero_byte_dir.join("project.db")));
+
+        // A zero-length `-wal` holds nothing: the empty schema counts.
+        let empty_wal_dir = new_dir(root.path(), "empty-wal");
+        copy_files(&interrupted_dir, &empty_wal_dir, &["project.db"]);
+        std::fs::write(empty_wal_dir.join("project.db-wal"), b"").unwrap();
+        assert!(check(&empty_wal_dir.join("project.db")));
+
+        #[cfg(unix)]
+        {
+            let linked_dir = new_dir(root.path(), "linked");
+            let linked = linked_dir.join("project.db");
+            std::os::unix::fs::symlink(&interrupted, &linked).unwrap();
+            let target_before = contents(&interrupted_dir);
+            // With no `-wal` beside the link, only the main file is read; a
+            // refresh removes the link alone.
+            assert!(check(&linked));
+            // With a `-wal` beside the link, SQLite would read the `-wal`
+            // beside the link's target instead, so the WAL is not read.
+            copy_files(&interrupted_dir, &linked_dir, &["project.db-wal"]);
+            assert!(!check(&linked));
+            assert!(contents(&interrupted_dir) == target_before);
+        }
+
+        // An empty schema seen through the `-wal`: a table created and
+        // dropped, both committed to the WAL only, copied while open.
+        let dropped_live = new_dir(root.path(), "dropped-live");
+        let conn = Connection::open(dropped_live.join("project.db")).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE scratch(x);
+             DROP TABLE scratch;",
+        )
+        .unwrap();
+        let dropped = new_dir(root.path(), "dropped").join("project.db");
+        copy_files(
+            &dropped_live,
+            dropped.parent().unwrap(),
+            &["project.db", "project.db-wal"],
+        );
+        drop(conn);
+        let wal = std::fs::metadata(sibling(&dropped, "-wal")).unwrap();
+        assert!(wal.len() > 0);
+        assert!(check(&dropped));
+
+        // Another application's tables, committed to its WAL only, copied
+        // while its connection is open.
+        let live_dir = new_dir(root.path(), "live");
+        let conn = Connection::open(live_dir.join("project.db")).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE notes(body);
+             INSERT INTO notes VALUES ('user data');",
+        )
+        .unwrap();
+        let foreign = new_dir(root.path(), "foreign").join("project.db");
+        copy_files(
+            &live_dir,
+            foreign.parent().unwrap(),
+            &["project.db", "project.db-wal"],
+        );
+        let foreign_shm = new_dir(root.path(), "foreign-shm").join("project.db");
+        copy_files(
+            &live_dir,
+            foreign_shm.parent().unwrap(),
+            &["project.db", "project.db-wal", "project.db-shm"],
+        );
+        drop(conn);
+        assert_eq!(main_file_tables(&foreign), 0);
+        assert!(!check(&foreign));
+        assert!(!check(&foreign_shm));
+    }
+
+    /// Another application that holds its database open mid-write: the check
+    /// neither waits for the lock nor changes a byte, and still refuses.
+    #[test]
+    fn project_store_check_refuses_a_locked_foreign_store() {
+        let root = tempfile::tempdir().unwrap();
+        for mode in ["DELETE", "WAL"] {
+            let db = new_dir(root.path(), mode).join("project.db");
+            let ready = root.path().join(format!("{mode}.ready"));
+            let mut child = spawn_child(
+                "store::sqlite::tests::child_holds_a_write_lock",
+                &[
+                    (LOCK_DB, db.as_os_str()),
+                    (LOCK_JOURNAL_MODE, OsStr::new(mode)),
+                    (LOCK_READY, ready.as_os_str()),
+                ],
+            );
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !ready.exists() {
+                assert!(Instant::now() < deadline, "{mode}: the child took no lock");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let refused = !check(&db);
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert!(refused, "{mode}");
+        }
     }
 }

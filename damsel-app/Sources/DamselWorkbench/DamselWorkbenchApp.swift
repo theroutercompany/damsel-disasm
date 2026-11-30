@@ -13,6 +13,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     private let openRecentMenu = NSMenu(title: "Open Recent")
     private var mainWindowController: NSWindowController?
     private var openedLaunchFile = false
+    private var navigationGestureMonitor: Any?
 
     static func main() {
         let application = NSApplication.shared
@@ -26,6 +27,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
+        installNavigationGestureMonitor()
         DispatchQueue.main.async { [weak self] in
             guard let self else {
                 return
@@ -73,6 +75,10 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
             return true
         }
         let availability = store.commandAvailability(for: commandID)
+        if let mode = WorkbenchStore.surfaceMode(for: commandID) {
+            // The View menu checks the surface on screen.
+            menuItem.state = store.surfaceMode == mode ? .on : .off
+        }
         menuItem.toolTip = availability.disabledReason
         return availability.isEnabled
     }
@@ -132,6 +138,83 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         Task { await store.navigateForward() }
     }
 
+    @objc private func followTarget(_ sender: Any?) {
+        guard store.commandAvailability(for: .followTarget).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.followSelectedTarget() }
+    }
+
+    @objc private func showInHex(_ sender: Any?) {
+        guard store.commandAvailability(for: .showInHex).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.showSelectedInstructionInHex() }
+    }
+
+    @objc private func showSurface(_ sender: NSMenuItem) {
+        guard let rawCommandID = sender.representedObject as? String,
+              let commandID = DamselCommandID(rawValue: rawCommandID),
+              let mode = WorkbenchStore.surfaceMode(for: commandID)
+        else {
+            NSSound.beep()
+            return
+        }
+        openMainWindow()
+        store.showSurface(mode)
+    }
+
+    /// Mouse buttons 4 and 5 and the swipe gesture go back and forward
+    /// in the main window (MAC-F05).
+    private func installNavigationGestureMonitor() {
+        guard navigationGestureMonitor == nil else {
+            return
+        }
+        navigationGestureMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.otherMouseDown, .swipe]
+        ) { [weak self] event in
+            // AppKit calls a local monitor on the main thread.
+            let handled = MainActor.assumeIsolated {
+                self?.handleNavigationGesture(event) ?? false
+            }
+            return handled ? nil : event
+        }
+    }
+
+    private func handleNavigationGesture(_ event: NSEvent) -> Bool {
+        guard let window = mainWindowController?.window, event.window === window else {
+            return false
+        }
+        let direction: NavigationDirection?
+        switch event.type {
+        case .otherMouseDown:
+            direction = NavigationGesture.direction(forMouseButton: event.buttonNumber)
+        case .swipe:
+            direction = NavigationGesture.direction(forSwipeDeltaX: Double(event.deltaX))
+        default:
+            direction = nil
+        }
+        guard let direction else {
+            return false
+        }
+        // With nowhere to go the event passes on unhandled, without a beep.
+        switch direction {
+        case .back:
+            guard store.canNavigateBack else {
+                return false
+            }
+            navigateBack(nil)
+        case .forward:
+            guard store.canNavigateForward else {
+                return false
+            }
+            navigateForward(nil)
+        }
+        return true
+    }
+
     @objc private func focusInstructionFilter(_ sender: Any?) {
         NotificationCenter.default.post(name: .damselFocusInstructionFilterCommand, object: nil)
     }
@@ -185,6 +268,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         mainMenu.addItem(menu("Damsel Workbench", submenu: appMenu()))
         mainMenu.addItem(menu("File", submenu: fileMenu()))
         mainMenu.addItem(menu("Edit", submenu: editMenu()))
+        mainMenu.addItem(menu("View", submenu: viewMenu()))
         mainMenu.addItem(menu("Analyze", submenu: analyzeMenu()))
         mainMenu.addItem(menu("Navigate", submenu: navigateMenu()))
 
@@ -291,6 +375,14 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         return menu
     }
 
+    private func viewMenu() -> NSMenu {
+        let menu = NSMenu(title: "View")
+        for commandID in [DamselCommandID.showDisassembly, .showPseudocode, .showGraph, .showHex] {
+            menu.addItem(commandMenuItem(commandID, action: #selector(showSurface(_:))))
+        }
+        return menu
+    }
+
     private func analyzeMenu() -> NSMenu {
         let menu = NSMenu(title: "Analyze")
         menu.addItem(commandMenuItem(.runDisassembly, action: #selector(runDisassembly(_:))))
@@ -306,6 +398,8 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(.separator())
         menu.addItem(commandMenuItem(.navigateBack, action: #selector(navigateBack(_:))))
         menu.addItem(commandMenuItem(.navigateForward, action: #selector(navigateForward(_:))))
+        menu.addItem(commandMenuItem(.followTarget, action: #selector(followTarget(_:))))
+        menu.addItem(commandMenuItem(.showInHex, action: #selector(showInHex(_:))))
         menu.addItem(.separator())
         menu.addItem(commandMenuItem(.focusInstructionFilter, action: #selector(focusInstructionFilter(_:))))
         menu.addItem(commandMenuItem(.clearInstructionFilter, action: #selector(clearInstructionFilter(_:))))

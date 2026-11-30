@@ -77,6 +77,19 @@ pub fn open_store(
     sqlite::open(path, create, meta)
 }
 
+/// True when `path` is a project store this crate created: its schema has
+/// the first migration's `project_meta (key, value)`, `sources` and `facts`
+/// tables, or it is empty (a crash after the header was written, before the
+/// migration). A schema still in the `-wal`, as a killed `analyze` leaves
+/// it, counts. Reads only: nothing is migrated, `path` and its `-wal` are
+/// never changed, and only SQLite's rebuildable `-shm` index may be created
+/// or rewritten. A file that is not regular (or a symlink to one), a
+/// missing, unreadable or corrupt file, or a database with other tables, is
+/// not a project store.
+pub fn is_project_store(path: &Path) -> bool {
+    sqlite::is_project_store(path)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Create {
     New,

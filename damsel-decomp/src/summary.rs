@@ -3,6 +3,7 @@
 //! provenance implicitly (the store's pass names); unresolved evidence
 //! is surfaced, never dropped.
 
+use crate::diff::{markdown_code, markdown_text};
 use damsel_project::{ProjectStore, StoreError, TypedStore, function_summaries};
 use thiserror::Error;
 
@@ -82,7 +83,14 @@ pub fn summarize_function<S: ProjectStore + TypedStore>(
 
     // Window: bound range when recovered, else the bound-less function
     // still summarizes its instruction-level evidence via xref facts
-    // attributed by nearest-below (v1, same heuristic as the CLI).
+    // attributed by nearest-below (v1, same heuristic as the CLI): every
+    // site from its address up to the next function start.
+    let next_start = summaries
+        .iter()
+        .map(|s| s.address)
+        .filter(|a| *a > address)
+        .min()
+        .unwrap_or(u64::MAX);
     let window = bound
         .as_deref()
         .and_then(|payload| {
@@ -92,7 +100,7 @@ pub fn summarize_function<S: ProjectStore + TypedStore>(
             let end = u64::from_str_radix(end.trim_start_matches("0x"), 16).ok()?;
             Some(start..end)
         })
-        .unwrap_or(address..address);
+        .unwrap_or(address..next_start);
 
     // String objects (for data-target joins).
     let string_objects: std::collections::BTreeSet<String> = facts
@@ -187,22 +195,29 @@ pub fn summarize_named<S: ProjectStore + TypedStore>(
 /// Render a D0 summary as Markdown (evidence profile).
 pub fn render_summary_markdown(report: &FunctionSummaryReport) -> String {
     let mut out = String::new();
-    let name = report.name.as_deref().unwrap_or("—");
+    let name = markdown_text(report.name.as_deref().unwrap_or("—"));
     out.push_str(&format!("# Function: {name}\n\n"));
-    out.push_str(&format!("**ID:** `{}`\n\n", report.function));
+    out.push_str(&format!(
+        "**ID:** {}\n\n",
+        markdown_code(&report.function, false)
+    ));
     if let Some(bound) = &report.bound {
-        out.push_str(&format!("**Bound:** `{bound}`\n\n"));
+        out.push_str(&format!("**Bound:** {}\n\n", markdown_code(bound, false)));
     }
     if !report.seeds.is_empty() {
-        out.push_str(&format!("**Seeds:** {}\n\n", report.seeds.join(", ")));
+        let seeds: Vec<String> = report.seeds.iter().map(|s| markdown_text(s)).collect();
+        out.push_str(&format!("**Seeds:** {}\n\n", seeds.join(", ")));
     }
     if !report.calls.is_empty() {
         out.push_str("## Call Sites\n\n| From | Kind | Target | Unresolved |\n|---|---|---|---|\n");
         for call in &report.calls {
             let flag = if call.unresolved { "⚠️" } else { "" };
             out.push_str(&format!(
-                "| `{}` | {} | `{}` | {} |\n",
-                call.from, call.kind, call.target, flag
+                "| {} | {} | {} | {} |\n",
+                markdown_code(&call.from, true),
+                markdown_text(&call.kind),
+                markdown_code(&call.target, true),
+                flag
             ));
         }
         out.push('\n');
@@ -210,21 +225,21 @@ pub fn render_summary_markdown(report: &FunctionSummaryReport) -> String {
     if !report.imports.is_empty() {
         out.push_str("## Imports\n\n");
         for import in &report.imports {
-            out.push_str(&format!("- `{import}`\n"));
+            out.push_str(&format!("- {}\n", markdown_code(import, false)));
         }
         out.push('\n');
     }
     if !report.strings.is_empty() {
         out.push_str("## Strings Referenced\n\n");
         for string in &report.strings {
-            out.push_str(&format!("- `{string}`\n"));
+            out.push_str(&format!("- {}\n", markdown_code(string, false)));
         }
         out.push('\n');
     }
     if !report.problems.is_empty() {
         out.push_str("## Problems\n\n");
         for problem in &report.problems {
-            out.push_str(&format!("- ⚠️ `{problem}`\n"));
+            out.push_str(&format!("- ⚠️ {}\n", markdown_code(problem, false)));
         }
     }
     out

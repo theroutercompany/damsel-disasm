@@ -7,12 +7,15 @@
 //! Symbol count resolution order:
 //! 1. `DT_HASH` — `nchain` equals the dynamic symbol count.
 //! 2. GNU hash walk — highest bucket, then chain until the end marker.
-//! 3. Layout heuristic — dynsym usually directly precedes `.dynstr`, so
-//!    `(DT_STRTAB - DT_SYMTAB) / DT_SYMENT` bounds the table. This is
-//!    the standard toolchain practice and is what the synthetic
-//!    fixtures exercise.
+//! 3. Layout — linkers place another dynamic table (`.gnu.hash`, `.hash`,
+//!    `.dynstr`, …) right after `.dynsym`, so the nearest table address
+//!    above `DT_SYMTAB` bounds the table.
+//!
+//! A count from 1 or 2 is file data: it is clamped to the layout bound and
+//! to end of file, and a larger declared count is recorded as a problem.
 
 use crate::image::{ElfDynamicEntry, ElfSymbol};
+use damsel_core::Architecture;
 
 /// A raw `Elf64_Phdr` view (little-endian, ELF64).
 #[derive(Debug, Clone, Copy)]
@@ -120,15 +123,13 @@ fn string_at(strtab: &[u8], offset: u64) -> Option<String> {
     Some(String::from_utf8_lossy(&strtab[start..end]).into_owned())
 }
 
-/// Resolve the dynamic symbol count (documented order in the module docs).
-fn dynamic_symbol_count(
+/// The symbol count a hash table declares (steps 1 and 2 in the module docs).
+fn declared_symbol_count(
     bytes: &[u8],
     segments: &[RawSegment],
     entries: &[RawDynamic],
 ) -> Option<usize> {
     let get = |tag: u64| entries.iter().find(|e| e.tag == tag).map(|e| e.value);
-    let symtab = get(object::elf::DT_SYMTAB as u64)?;
-    let syment = get(object::elf::DT_SYMENT as u64).filter(|v| *v == 24).unwrap_or(24);
 
     // 1. SysV hash: nbucket, nchain, … — nchain == symbol count.
     if let Some(hash) = get(object::elf::DT_HASH as u64)
@@ -141,21 +142,31 @@ fn dynamic_symbol_count(
     }
 
     // 2. GNU hash walk.
-    if let Some(gnu_hash) = get(object::elf::DT_GNU_HASH as u64) {
-        if let Some(count) = gnu_hash_symbol_count(bytes, segments, gnu_hash) {
-            return Some(count);
-        }
-    }
+    let gnu_hash = get(object::elf::DT_GNU_HASH as u64)?;
+    gnu_hash_symbol_count(bytes, segments, gnu_hash)
+}
 
-    // 3. Layout heuristic: dynsym directly precedes dynstr.
-    let strtab = get(object::elf::DT_STRTAB as u64)?;
-    if strtab > symtab {
-        let span = strtab - symtab;
-        if span % syment == 0 {
-            return Some((span / syment) as usize);
-        }
-    }
-    None
+/// Step 3 in the module docs: the entries between `DT_SYMTAB` and the
+/// nearest dynamic table above it, or `None` when no table follows.
+fn layout_symbol_count(symtab: u64, entries: &[RawDynamic]) -> Option<usize> {
+    const FOLLOWING_TABLES: [i64; 9] = [
+        object::elf::DT_STRTAB,
+        object::elf::DT_HASH,
+        object::elf::DT_GNU_HASH,
+        object::elf::DT_VERSYM,
+        object::elf::DT_VERDEF,
+        object::elf::DT_VERNEED,
+        object::elf::DT_RELA,
+        object::elf::DT_REL,
+        object::elf::DT_JMPREL,
+    ];
+    let next = entries
+        .iter()
+        .filter(|e| FOLLOWING_TABLES.iter().any(|tag| *tag as u64 == e.tag))
+        .map(|e| e.value)
+        .filter(|address| *address > symtab)
+        .min()?;
+    Some(usize::try_from((next - symtab) / 24).unwrap_or(usize::MAX))
 }
 
 fn gnu_hash_symbol_count(bytes: &[u8], segments: &[RawSegment], gnu_hash: u64) -> Option<usize> {
@@ -201,8 +212,16 @@ fn gnu_hash_symbol_count(bytes: &[u8], segments: &[RawSegment], gnu_hash: u64) -
 
 /// Segment-only dynamic info: symbols + entries of interest.
 pub struct SegmentOnlyDynamic {
+    /// Named dynamic symbols (the null symbol and nameless entries are not
+    /// listed, matching the section path).
     pub symbols: Vec<ElfSymbol>,
+    /// `(name, version)` for every `.dynsym` index, the null symbol and
+    /// nameless entries included as `("", None)`: relocations name their
+    /// symbol by table index.
+    pub dynsym_by_index: Vec<(String, Option<String>)>,
     pub entries: Vec<ElfDynamicEntry>,
+    /// Inconsistencies found while walking (see `ElfImage::problems`).
+    pub problems: Vec<String>,
 }
 
 /// Walk `PT_DYNAMIC` for symbols and entries. Returns `None` when the
@@ -227,18 +246,29 @@ pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnly
     }
 
     let mut symbols = Vec::new();
-    if let (Some(symtab_addr), Some(count)) = (
-        get(object::elf::DT_SYMTAB as u64),
-        dynamic_symbol_count(bytes, segments, &entries),
-    ) {
-        // `count` is file data (DT_HASH, GNU hash, or layout): bound it by
-        // the entries the file holds before it sizes any allocation.
+    let mut dynsym_by_index = Vec::new();
+    let mut problems = Vec::new();
+    if let Some(symtab_addr) = get(object::elf::DT_SYMTAB as u64) {
+        // Every count is bounded by the entries the file holds before it
+        // sizes any allocation. A declared (hash table) count is file data:
+        // it is also bounded by the layout, and an excess is recorded.
         let symtab_off = vaddr_to_offset(segments, symtab_addr);
         let available = symtab_off.map_or(0, |off| bytes.len().saturating_sub(off as usize) / 24);
-        let count = count.min(available);
+        let layout = layout_symbol_count(symtab_addr, &entries);
+        let bound = layout.map_or(available, |layout| layout.min(available));
+        let count = match declared_symbol_count(bytes, segments, &entries) {
+            Some(declared) if declared > bound => {
+                problems.push(format!("dynsym_count|declared={declared}|table_bound={bound}"));
+                bound
+            }
+            Some(declared) => declared,
+            None => layout.map_or(0, |layout| layout.min(available)),
+        };
         let versions = resolve_versions(bytes, segments, &entries, strtab, count);
         if let Some(symtab_off) = symtab_off {
             for index in 0..count {
+                // Holds the table index for entries that are not listed.
+                dynsym_by_index.push((String::new(), None));
                 let base = symtab_off as usize + index * 24;
                 if base + 24 > bytes.len() {
                     break;
@@ -265,7 +295,15 @@ pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnly
                     continue; // null symbol
                 }
                 let Some(name) = string_at(strtab, name_off) else { continue };
+                if name.is_empty() {
+                    continue;
+                }
+                let version = versions.get(index).cloned().flatten();
+                dynsym_by_index[index] = (name.clone(), version.clone());
                 let defined = shndx != 0; // SHN_UNDEF
+                // Without sections nothing tells code from data, so only
+                // STT_FUNC and STT_GNU_IFUNC seed functions; STT_NOTYPE
+                // (linker markers such as `_end`) does not.
                 let is_code = matches!(
                     st_info & 0xf,
                     object::elf::STT_FUNC | object::elf::STT_GNU_IFUNC
@@ -278,7 +316,7 @@ pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnly
                     is_text: defined && is_code,
                     dynamic: true,
                     is_import: !defined,
-                    version: versions.get(index).cloned().flatten(),
+                    version,
                 });
             }
         }
@@ -286,7 +324,9 @@ pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnly
 
     Some(SegmentOnlyDynamic {
         symbols,
+        dynsym_by_index,
         entries: out_entries,
+        problems,
     })
 }
 
@@ -372,11 +412,36 @@ fn resolve_versions(
     out
 }
 
+/// Kind name of a dynamic relocation type. The type numbers belong to the
+/// machine: 7 is `R_X86_64_JUMP_SLOT` but `R_AARCH64_JUMP_SLOT` is 1026.
+fn relocation_kind(architecture: Architecture, r_type: u32) -> &'static str {
+    use object::elf::*;
+    match architecture {
+        Architecture::X86_64 => match r_type {
+            R_X86_64_JUMP_SLOT => "jump_slot",
+            R_X86_64_GLOB_DAT => "glob_dat",
+            R_X86_64_RELATIVE => "relative",
+            R_X86_64_IRELATIVE => "irelative",
+            _ => "other",
+        },
+        Architecture::Arm64 | Architecture::Arm64e => match r_type {
+            R_AARCH64_JUMP_SLOT => "jump_slot",
+            R_AARCH64_GLOB_DAT => "glob_dat",
+            R_AARCH64_RELATIVE => "relative",
+            R_AARCH64_IRELATIVE => "irelative",
+            _ => "other",
+        },
+    }
+}
+
 /// Walk dynamic relocations (Elf64_Rela) from DT_JMPREL (PLT) and
 /// DT_RELA tables: `{r_offset, r_info = sym<<32|type, r_addend}`.
+/// `dynsym` holds `(name, version)` by `.dynsym` index; an empty name
+/// marks an entry with no symbol to name.
 pub fn walk_relocations(
     bytes: &[u8],
     segments: &[RawSegment],
+    architecture: Architecture,
     dynsym: &[(String, Option<String>)],
 ) -> Vec<crate::image::ElfRelocation> {
     use crate::image::{ElfRelocation, ElfRelocationSymbol};
@@ -417,21 +482,15 @@ pub fn walk_relocations(
             let addend = read_u64(16) as i64;
             let r_type = (info & 0xffff_ffff) as u32;
             let sym_index = (info >> 32) as usize;
-            let kind = match r_type {
-                7 => "jump_slot",
-                6 => "glob_dat",
-                8 => "relative",
-                37 => "irelative",
-                _ => "other",
-            }
-            .to_string();
+            let kind = relocation_kind(architecture, r_type).to_string();
             let symbol = if sym_index > 0 {
-                dynsym.get(sym_index).map(|(name, version)| {
-                    ElfRelocationSymbol {
+                dynsym
+                    .get(sym_index)
+                    .filter(|(name, _)| !name.is_empty())
+                    .map(|(name, version)| ElfRelocationSymbol {
                         name: name.clone(),
                         version: version.clone(),
-                    }
-                })
+                    })
             } else {
                 None
             };
