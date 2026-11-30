@@ -184,7 +184,11 @@ fn sectionless_data_symbol_not_seeded() {
 
     // Control: the fixture's STT_FUNC export stays text on this path.
     let control = load_bytes(Some("func".into()), synth::elf_nosections()).unwrap();
-    let func = control.symbols.iter().find(|s| s.name == "exported_func").unwrap();
+    let func = control
+        .symbols
+        .iter()
+        .find(|s| s.name == "exported_func")
+        .unwrap();
     assert!(func.is_text, "STT_FUNC symbol must stay text");
 
     let mut bytes = synth::elf_nosections();
@@ -193,7 +197,11 @@ fn sectionless_data_symbol_not_seeded() {
     bytes[st_info] = 0x11; // STB_GLOBAL | STT_OBJECT
 
     let image = load_bytes(Some("data".into()), bytes).unwrap();
-    let data = image.symbols.iter().find(|s| s.name == "exported_func").unwrap();
+    let data = image
+        .symbols
+        .iter()
+        .find(|s| s.name == "exported_func")
+        .unwrap();
     assert!(data.defined);
 
     let dir = tempfile::tempdir().unwrap();
@@ -208,7 +216,10 @@ fn sectionless_data_symbol_not_seeded() {
         .filter(|f| f.object_id.as_ref().is_some_and(|o| o.key() == data_key))
         .map(|f| f.payload)
         .collect();
-    assert!(seeded.is_empty(), "data object seeded as a function: {seeded:?}");
+    assert!(
+        seeded.is_empty(),
+        "data object seeded as a function: {seeded:?}"
+    );
 }
 
 fn meta() -> damsel_project::AnalysisProjectMeta {
@@ -244,7 +255,10 @@ fn frame_with_fde(pc_begin: i32, pc_range: u32) -> Vec<u8> {
 fn fde_overflow_is_skipped() {
     // pc_begin + pc_range runs past the top of the address space.
     let data = frame_with_fde(0x100, 0x1_0000);
-    assert_eq!(parse_eh_frame(&data, 0xffff_ffff_ffff_f000), Vec::<FdeEntry>::new());
+    assert_eq!(
+        parse_eh_frame(&data, 0xffff_ffff_ffff_f000),
+        Vec::<FdeEntry>::new()
+    );
 
     // Section address + field offset runs past the top of the address space.
     let data = frame_with_fde(0x100, 0x10);
@@ -261,7 +275,10 @@ fn fde_pcrel_above_sign_bit_is_exact() {
     let start = section + 24 + 0x7fff_ffff; // FDE pc_begin field at offset 24
     assert_eq!(
         parse_eh_frame(&data, section),
-        vec![FdeEntry { start, end: start + 0x10 }]
+        vec![FdeEntry {
+            start,
+            end: start + 0x10
+        }]
     );
 }
 
@@ -305,7 +322,10 @@ fn fde_uses_cie_pointer_encoding() {
     let data = frame_with_encoding(0x04, &fields);
     assert_eq!(
         parse_eh_frame(&data, 0x60_0000),
-        vec![FdeEntry { start: 0x40_1000, end: 0x40_1040 }]
+        vec![FdeEntry {
+            start: 0x40_1000,
+            end: 0x40_1040
+        }]
     );
 
     // DW_EH_PE_pcrel | DW_EH_PE_sdata4: what toolchains emit.
@@ -316,7 +336,10 @@ fn fde_uses_cie_pointer_encoding() {
     let pc_begin_field = 0x60_0000 + 20 + 8; // CIE is 20 bytes; FDE header 8
     assert_eq!(
         parse_eh_frame(&data, 0x60_0000),
-        vec![FdeEntry { start: pc_begin_field - 0x100, end: pc_begin_field - 0x100 + 0x20 }]
+        vec![FdeEntry {
+            start: pc_begin_field - 0x100,
+            end: pc_begin_field - 0x100 + 0x20
+        }]
     );
 }
 
@@ -343,7 +366,10 @@ fn read_at_vaddr_stops_at_segment_end() {
     let bytes = synth::elf_nosections();
     let load = phdr_of_type(&bytes, PT_LOAD);
     let segment_end = u64_at(&bytes, load + P_FILESZ);
-    assert!((segment_end as usize) < bytes.len(), "fixture has bytes after PT_LOAD");
+    assert!(
+        (segment_end as usize) < bytes.len(),
+        "fixture has bytes after PT_LOAD"
+    );
 
     let image = load_bytes(Some("segment-end".into()), bytes).expect("loads");
     assert!(image.read_at_vaddr(segment_end - 8, 8).is_some());
