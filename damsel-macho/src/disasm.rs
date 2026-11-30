@@ -5695,6 +5695,9 @@ impl DerivedAnnotation {
 }
 
 #[cfg(test)]
+mod equivalence_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use damsel_core::{
