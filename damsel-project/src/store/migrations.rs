@@ -43,7 +43,8 @@ pub fn migrate(conn: &Connection, path: &Path) -> Result<i32, StoreError> {
 ///   `object_id`, and per actor for user annotations (the actor is the
 ///   provenance version of a `user_asserted` fact), so two actors can hold
 ///   the same tag or comment and undo one without the other.
-/// - `objects(kind, key)` serves lookups by object id without a source;
+/// - `objects(kind, key, source_id)` serves lookups by object id without a
+///   source, already in `source_id` order;
 ///   `events(kind, actor)` serves the annotation event scans.
 fn v2(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(
@@ -77,7 +78,7 @@ fn v2(conn: &Connection) -> Result<(), StoreError> {
             payload,
             (CASE WHEN confidence = 'user_asserted' THEN analyzer_version ELSE '' END)
         );
-        CREATE INDEX objects_kind_key ON objects (kind, key);
+        CREATE INDEX objects_kind_key ON objects (kind, key, source_id);
         CREATE INDEX events_kind_actor ON events (kind, actor);
         PRAGMA user_version = 2;
         COMMIT;
