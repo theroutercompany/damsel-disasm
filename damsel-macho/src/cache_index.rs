@@ -429,13 +429,16 @@ pub fn try_load_fresh(cache_path: &Path) -> Option<SharedCache> {
         })
         .collect();
 
-    Some(SharedCache::from_file_inventory(
+    // An inventory the model rejects is a stale index: fall back to the
+    // full parse like any other freshness miss.
+    SharedCache::from_file_inventory(
         PathBuf::from(canonical_root),
         header,
         members,
         mappings,
         images,
-    ))
+    )
+    .ok()
 }
 
 /// Build the symbol table over every image in the cache (unit I3).
@@ -579,8 +582,9 @@ pub fn query_symbols_named(
 // Projection cache (plan feature 2, slice 4): persist the reconstructed
 // standalone image bytes so a fresh process skips the member re-read and
 // reconstruction on warm projection. Files live in `<cache>.dproj/`
-// (same read-only-volume fallback as the index), one `<index>.macho` per
-// image, fresh while the cache's member (path, size) digest is unchanged.
+// (same read-only-volume fallback as the index), one
+// `<digest>-<index>.macho.zst` per image. The digest in the name binds each
+// file to the cache state and projection layout it was built from.
 
 /// Directory holding projected image files for a cache.
 pub fn projection_dir_for(cache: &Path) -> PathBuf {
@@ -606,10 +610,17 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Digest binding projection files to a cache state: UUID + every
-/// member's (path, size). Stat-only — no bytes read.
+/// Version of the reconstructed image layout. Bump it whenever
+/// `reconstruct_projected_image_bytes` changes its output, so files built
+/// by an older layout are never served.
+const PROJECTION_LAYOUT_VERSION: u32 = 2;
+
+/// Digest binding projection files to a cache state and projection layout:
+/// layout version + UUID + every member's (path, size). Stat-only — no
+/// bytes read.
 pub fn projection_digest(cache: &SharedCache) -> u64 {
     let mut acc = Vec::new();
+    acc.extend_from_slice(&PROJECTION_LAYOUT_VERSION.to_le_bytes());
     acc.extend_from_slice(cache.header().cache_uuid.as_bytes());
     for member in cache.members() {
         acc.extend_from_slice(member.path.display().to_string().as_bytes());
@@ -618,36 +629,18 @@ pub fn projection_digest(cache: &SharedCache) -> u64 {
     fnv1a(&acc)
 }
 
-fn projection_meta_path(dir: &Path) -> PathBuf {
-    dir.join("meta.json")
-}
-
-fn read_projection_digest(dir: &Path) -> Option<u64> {
-    let text = std::fs::read_to_string(projection_meta_path(dir)).ok()?;
-    let meta = serde_json::from_str::<serde_json::Value>(&text).ok()?;
-    let raw = meta.get("digest")?.as_str()?;
-    u64::from_str_radix(raw.trim_start_matches("0x"), 16).ok()
-}
-
-fn write_projection_meta(dir: &Path, digest: u64) {
-    let _ = std::fs::create_dir_all(dir);
-    let _ = std::fs::write(
-        projection_meta_path(dir),
-        serde_json::json!({ "digest": format!("{digest:#x}") }).to_string(),
-    );
+fn projection_file_name(digest: u64, image_index: u32) -> String {
+    format!("{digest:016x}-{image_index}.macho.zst")
 }
 
 /// Load the reconstructed image bytes for `image_index` when the
-/// projection store is fresh for `digest`. Set `DAMSEL_NO_PROJECTION_CACHE`
-/// to bypass.
+/// projection store holds a file built for `digest`. Set
+/// `DAMSEL_NO_PROJECTION_CACHE` to bypass.
 pub fn read_projection(dir: &Path, digest: u64, image_index: u32) -> Option<Vec<u8>> {
     if std::env::var_os("DAMSEL_NO_PROJECTION_CACHE").is_some() {
         return None;
     }
-    if read_projection_digest(dir) != Some(digest) {
-        return None;
-    }
-    let compressed = std::fs::read(dir.join(format!("{image_index}.macho.zst"))).ok()?;
+    let compressed = std::fs::read(dir.join(projection_file_name(digest, image_index))).ok()?;
     zstd::bulk::decompress(&compressed, PROJECTION_DECOMPRESS_CAP).ok()
 }
 
@@ -655,9 +648,9 @@ pub fn read_projection(dir: &Path, digest: u64, image_index: u32) -> Option<Vec<
 /// against corrupt files asking for absurd allocations.
 const PROJECTION_DECOMPRESS_CAP: usize = 8 * 1024 * 1024 * 1024;
 
-/// Persist reconstructed image bytes (zstd-compressed: reconstructed
-/// images are vm-range padded and compress by an order of magnitude);
-/// the meta digest is (re)written so subsequent reads validate against it.
+/// Persist reconstructed image bytes (zstd-compressed: the shared
+/// `__LINKEDIT` they carry compresses well) under a name that carries
+/// `digest`.
 pub fn write_projection(dir: &Path, digest: u64, image_index: u32, bytes: &[u8]) {
     if std::fs::create_dir_all(dir).is_err() {
         return;
@@ -666,13 +659,12 @@ pub fn write_projection(dir: &Path, digest: u64, image_index: u32, bytes: &[u8])
         Ok(compressed) => compressed,
         Err(_) => return,
     };
-    let temp = dir.join(format!(".{image_index}.macho.zst.tmp"));
+    let name = projection_file_name(digest, image_index);
+    let temp = dir.join(format!(".{name}.tmp"));
     if std::fs::write(&temp, compressed).is_err() {
         return;
     }
-    if std::fs::rename(&temp, dir.join(format!("{image_index}.macho.zst"))).is_err() {
+    if std::fs::rename(&temp, dir.join(name)).is_err() {
         let _ = std::fs::remove_file(&temp);
-        return;
     }
-    write_projection_meta(dir, digest);
 }

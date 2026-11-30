@@ -62,7 +62,8 @@ fn fabricate_real_cache(dir: &std::path::Path) -> (PathBuf, SharedCache) {
             image_size: 0x10000,
             member_index: 1,
         }],
-    );
+    )
+    .expect("valid fabricated inventory");
     (root, cache)
 }
 

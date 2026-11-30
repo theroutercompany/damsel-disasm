@@ -295,7 +295,7 @@ fn weak_export_trie() -> Vec<u8> {
     trie
 }
 
-fn image_named<'a>(result: &'a CacheLookupResult) -> Option<&'a str> {
+fn image_named(result: &CacheLookupResult) -> Option<&str> {
     match result {
         CacheLookupResult::ExactSymbol { image, .. }
         | CacheLookupResult::NearestSymbol { image, .. } => Some(image.install_name.as_str()),
