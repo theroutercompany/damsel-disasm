@@ -1,9 +1,10 @@
-//! ELF engine passes (Wave 5B.4): xrefs and recovery over the x86_64
-//! decoder — the same fact vocabulary as the Mach-O passes, so Wave 4
-//! queries work unchanged. Strings arrive with the ELF strings unit.
+//! ELF engine passes (Wave 5B.4): xrefs and recovery over the decoder of
+//! the image's architecture (`ElfImage::decode`) — the same fact
+//! vocabulary as the Mach-O passes, so Wave 4 queries work unchanged.
+//! Strings arrive with the ELF strings unit.
 
 use crate::image::ElfImage;
-use damsel_core::{ControlFlowClass, Reference, decode_x86_64_with_limit};
+use damsel_core::{ControlFlowClass, Reference};
 use damsel_project::{AnalysisFact, Confidence, FactKind, FactProvenance, ObjectId, TypedStore};
 use thiserror::Error;
 
@@ -71,12 +72,7 @@ pub fn harvest_elf_xrefs(
         let Some(bytes) = image.read_at_vaddr(address, (window_end - address) as usize) else {
             continue;
         };
-        let instructions = decode_x86_64_with_limit(
-            bytes,
-            address,
-            damsel_core::DisassemblyLimit::Unlimited,
-            damsel_core::DisassemblyOptions::default(),
-        )?;
+        let instructions = image.decode(bytes, address)?;
         if instructions.is_empty() {
             continue;
         }
@@ -87,10 +83,7 @@ pub fn harvest_elf_xrefs(
         let mut stop_reason = "seed_boundary";
         for instruction in &instructions {
             let lower = instruction.mnemonic.to_ascii_lowercase();
-            match damsel_core::semantics_x86_64::classify(
-                &lower,
-                damsel_core::semantics_x86_64::Transfer::Direct,
-            ) {
+            match image.control_flow(&lower) {
                 ControlFlowClass::Return => {
                     bound_end = Some(instruction.address + instruction.size as u64);
                     stop_reason = "return";
