@@ -12,6 +12,7 @@ use damsel_macho::{analyze_disassembly_with_image, load_bytes};
 use serde::{Deserialize, Deserializer, de};
 use serde_json::json;
 use std::collections::HashMap;
+use std::hash::{BuildHasher as _, RandomState};
 use std::io::{self, Read as _, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,6 +21,16 @@ const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_JS: &str = include_str!("../ui/app.js");
 const STYLES_CSS: &str = include_str!("../ui/styles.css");
 const MAX_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
+/// Most uploaded images the server keeps. The least recently used one is
+/// dropped first; a request that already holds it finishes normally.
+const MAX_STORED_IMAGES: usize = 8;
+/// Most uploaded bytes the server keeps across all images. The newest
+/// image always stays, even when it alone passes the budget.
+const MAX_STORED_IMAGE_BYTES: usize = 4 * MAX_UPLOAD_BYTES;
+/// With this variable set to `1`, the server exits when its stdin reaches
+/// end of file. A launching app passes a pipe, so the server ends with the
+/// app even when the app is killed.
+const EXIT_ON_STDIN_EOF_ENV: &str = "DAMSEL_UI_EXIT_ON_STDIN_EOF";
 /// Most instructions, and most window bytes, one disassembly response
 /// decodes.
 const MAX_DISASM_INSTRUCTIONS: usize = 4096;
@@ -39,13 +50,26 @@ struct AppState {
     store: Arc<ImageStore>,
 }
 
+/// Uploaded images, bounded by count and bytes (WEB-D17). The same bytes
+/// uploaded again map to the image already stored.
 struct ImageStore {
     next_id: AtomicU64,
-    images: Mutex<HashMap<String, StoredImage>>,
+    digest_state: RandomState,
+    inner: Mutex<StoreInner>,
+}
+
+#[derive(Default)]
+struct StoreInner {
+    images: HashMap<String, StoredImage>,
+    clock: u64,
+    total_bytes: usize,
 }
 
 struct StoredImage {
     image: Arc<BinaryImage>,
+    digest: u64,
+    len: usize,
+    last_used: u64,
 }
 
 #[derive(Clone)]
@@ -293,29 +317,81 @@ impl ImageStore {
     fn new() -> Self {
         Self {
             next_id: AtomicU64::new(1),
-            images: Mutex::new(HashMap::new()),
+            digest_state: RandomState::new(),
+            inner: Mutex::new(StoreInner::default()),
         }
     }
 
-    fn insert(&self, image: BinaryImage) -> String {
+    /// Keyed digest of uploaded bytes. A match is confirmed by comparing
+    /// the bytes, so a collision never maps two inputs to one image.
+    fn digest(&self, bytes: &[u8]) -> u64 {
+        self.digest_state.hash_one(bytes)
+    }
+
+    /// The id of a stored image loaded from exactly these bytes.
+    fn find_same(&self, digest: u64, bytes: &[u8]) -> Option<(String, StoredImageHandle)> {
+        let mut inner = self.inner.lock().expect("image store lock");
+        inner.clock += 1;
+        let now = inner.clock;
+        let (image_id, stored) = inner.images.iter_mut().find(|(_, stored)| {
+            stored.digest == digest
+                && stored.len == bytes.len()
+                && stored.image.slice_bytes() == bytes
+        })?;
+        stored.last_used = now;
+        Some((
+            image_id.clone(),
+            StoredImageHandle {
+                image: Arc::clone(&stored.image),
+            },
+        ))
+    }
+
+    fn insert(&self, image: BinaryImage, digest: u64, len: usize) -> (String, StoredImageHandle) {
         let image_id = format!("{:x}", self.next_id.fetch_add(1, Ordering::Relaxed));
-        self.images.lock().expect("image store lock").insert(
+        let image = Arc::new(image);
+        let mut inner = self.inner.lock().expect("image store lock");
+        inner.clock += 1;
+        let now = inner.clock;
+        inner.total_bytes += len;
+        inner.images.insert(
             image_id.clone(),
             StoredImage {
-                image: Arc::new(image),
+                image: Arc::clone(&image),
+                digest,
+                len,
+                last_used: now,
             },
         );
-        image_id
+        while inner.images.len() > MAX_STORED_IMAGES
+            || (inner.total_bytes > MAX_STORED_IMAGE_BYTES && inner.images.len() > 1)
+        {
+            let Some(oldest) = inner
+                .images
+                .iter()
+                .filter(|(id, _)| **id != image_id)
+                .min_by_key(|(_, stored)| stored.last_used)
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = inner.images.remove(&oldest) {
+                inner.total_bytes -= evicted.len;
+            }
+        }
+        (image_id, StoredImageHandle { image })
     }
 
     fn get(&self, image_id: &str) -> Option<StoredImageHandle> {
-        self.images
-            .lock()
-            .expect("image store lock")
-            .get(image_id)
-            .map(|stored| StoredImageHandle {
+        let mut inner = self.inner.lock().expect("image store lock");
+        inner.clock += 1;
+        let now = inner.clock;
+        inner.images.get_mut(image_id).map(|stored| {
+            stored.last_used = now;
+            StoredImageHandle {
                 image: Arc::clone(&stored.image),
-            })
+            }
+        })
     }
 }
 
@@ -413,25 +489,91 @@ async fn run_async(config: UiConfig) -> Result<(), CliRunError> {
     let guard = Arc::new(RequestGuard::new(address.port(), token));
     let app = app.layer(middleware::from_fn_with_state(guard, check_request));
 
-    println!("UI available at {url}");
-    io::stdout()
-        .flush()
-        .map_err(|error| CliRunError::command("ui_stdout_error", error.to_string()))?;
+    // The URL is the only way to reach the server. When nobody reads
+    // stdout (CLI-D49), nobody can use it: end quietly instead of panicking
+    // in `println!`. SIGPIPE stays ignored for `ui`, so this is an error.
+    let mut stdout = io::stdout().lock();
+    match writeln!(stdout, "UI available at {url}").and_then(|()| stdout.flush()) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+        Err(error) => return Err(CliRunError::command("ui_stdout_error", error.to_string())),
+    }
+    drop(stdout);
 
     if config.open_browser
         && let Err(error) = webbrowser::open(&url)
     {
-        eprintln!("warning: failed to open browser automatically: {error}");
+        let _ = writeln!(
+            io::stderr(),
+            "warning: failed to open browser automatically: {error}"
+        );
     }
 
+    let exit_on_stdin_eof =
+        std::env::var_os(EXIT_ON_STDIN_EOF_ENV).is_some_and(|value| value == "1");
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(exit_on_stdin_eof))
         .await
         .map_err(|error| CliRunError::command("ui_server_error", error.to_string()))
 }
 
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+/// Resolves when the server should stop: Ctrl-C, SIGTERM, or, when asked
+/// for, end of file on stdin (MAC-D06).
+async fn shutdown_signal(exit_on_stdin_eof: bool) {
+    let stdin_closed = async {
+        if exit_on_stdin_eof {
+            stdin_eof().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = terminate_signal() => {}
+        () = stdin_closed => {}
+    }
+}
+
+#[cfg(unix)]
+async fn terminate_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::terminate()) {
+        Ok(mut terminate) => {
+            terminate.recv().await;
+        }
+        Err(_) => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(not(unix))]
+async fn terminate_signal() {
+    std::future::pending::<()>().await;
+}
+
+/// Resolves when stdin reaches end of file or fails. Input is discarded.
+/// The reader is a detached thread: a blocking read cannot be cancelled,
+/// and the process exits right after the server stops.
+async fn stdin_eof() {
+    let (closed, wait) = tokio::sync::oneshot::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("ui-stdin-watch".to_string())
+        .spawn(move || {
+            let mut stdin = io::stdin().lock();
+            let mut buffer = [0_u8; 256];
+            loop {
+                match stdin.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = closed.send(());
+        });
+    if spawned.is_err() {
+        std::future::pending::<()>().await;
+    }
+    let _ = wait.await;
 }
 
 /// Per-launch checks that run before any route. A request must name
@@ -978,7 +1120,19 @@ async fn upload_image(
         return Err(CliRunError::invalid_args("uploaded file is empty").into());
     }
 
-    let image = load_bytes(Some(file_name.clone()), bytes.to_vec()).map_err(map_macho_error)?;
+    let digest = state.store.digest(&bytes);
+    let len = bytes.len();
+    let (image_id, stored) = match state.store.find_same(digest, &bytes) {
+        Some(found) => found,
+        None => {
+            // `Vec::from` reuses the upload's buffer when nothing else
+            // holds it, where `to_vec` always copied it.
+            let image =
+                load_bytes(Some(file_name.clone()), Vec::from(bytes)).map_err(map_macho_error)?;
+            state.store.insert(image, digest, len)
+        }
+    };
+    let image = &stored.image;
     let default_section = choose_default_section(image.sections());
     let sections = image
         .sections()
@@ -994,10 +1148,6 @@ async fn upload_image(
             })
         })
         .collect::<Vec<_>>();
-    let image_id = state.store.insert(image);
-    let stored = state.store.get(&image_id).ok_or_else(|| {
-        ApiError::not_found("image_not_found", format!("image not found: {image_id}"))
-    })?;
 
     Ok(Json(json!({
         "imageId": image_id,
