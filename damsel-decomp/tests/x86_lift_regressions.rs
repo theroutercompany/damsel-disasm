@@ -441,3 +441,59 @@ fn x86_sub_then_je_renders_relation() {
             .starts_with("if (flags:je) ")
     );
 }
+
+/// The last definition of `register` before the final read is an unknown
+/// value: the unmodelled op killed it under the name the read uses, so the
+/// read does not see an earlier constant.
+fn assert_redefined(bytes: &[u8], register: &str) {
+    let function = lift(bytes);
+    let lines = texts(&function);
+    let last = statements(&function).into_iter().rev().find_map(|statement| match statement {
+        IrStatement::Assign {
+            destination,
+            expression,
+        } if destination == register => Some(expression),
+        _ => None,
+    });
+    assert!(
+        matches!(last, Some(IrExpr::Value(IrValue::Unknown(_)))),
+        "{register} must be killed before the read: {lines:?}"
+    );
+}
+
+#[test]
+fn lock_prefixed_ops_kill_their_destinations() {
+    // Bytes assembled with GNU as (Intel syntax) and checked with objdump.
+    // lock xadd dword ptr [rdi], eax: eax receives the old memory value.
+    assert_unknown_with_kills(&[0xf0, 0x0f, 0xc1, 0x07], &["eax"]);
+    // xacquire lock xadd dword ptr [rdi], eax.
+    assert_unknown_with_kills(&[0xf2, 0xf0, 0x0f, 0xc1, 0x07], &["eax"]);
+    // lock cmpxchg qword ptr [rdi], rcx: rax receives the old value on failure.
+    assert_unknown_with_kills(&[0xf0, 0x48, 0x0f, 0xb1, 0x0f], &["rax"]);
+    // lock cmpxchg16b xmmword ptr [rdi]: rdx:rax on failure.
+    assert_unknown_with_kills(&[0xf0, 0x48, 0x0f, 0xc7, 0x0f], &["rax", "rdx"]);
+    // mov eax, 1; lock xadd dword ptr [rdi], eax; add ecx, eax.
+    assert_redefined(
+        &[0xb8, 0x01, 0x00, 0x00, 0x00, 0xf0, 0x0f, 0xc1, 0x07, 0x01, 0xc1],
+        "eax",
+    );
+}
+
+#[test]
+fn accumulator_ops_kill_every_name_the_function_reads() {
+    // mov eax, 7; mul dword ptr [rcx]; add esi, eax: the memory operand
+    // gives no width, and the read uses the 32-bit name.
+    assert_redefined(&[0xb8, 0x07, 0x00, 0x00, 0x00, 0xf7, 0x21, 0x01, 0xc6], "eax");
+    // mov eax, 7; div dword ptr [rcx]; add esi, edx.
+    assert_redefined(&[0xb8, 0x07, 0x00, 0x00, 0x00, 0xf7, 0x31, 0x01, 0xd6], "edx");
+    // mov al, 7; mul cl; add sil, al: the product lands in ax, the read is al.
+    assert_redefined(&[0xb0, 0x07, 0xf6, 0xe1, 0x40, 0x00, 0xc6], "al");
+    // mov al, 7; div byte ptr [rcx]; add sil, al.
+    assert_redefined(&[0xb0, 0x07, 0xf6, 0x31, 0x40, 0x00, 0xc6], "al");
+}
+
+#[test]
+fn mulx_kills_both_destinations() {
+    // mulx r8, r9, rax: r8 = high half, r9 = low half of rdx * rax.
+    assert_unknown_with_kills(&[0xc4, 0x62, 0xb3, 0xf6, 0xc0], &["r8", "r9"]);
+}
