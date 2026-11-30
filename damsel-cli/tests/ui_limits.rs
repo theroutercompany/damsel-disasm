@@ -236,6 +236,15 @@ impl UiServer {
     }
 }
 
+/// The upload was in flight when the signal came: an idle server exits at
+/// once, and one with an open request waits for the drain first.
+fn assert_drained(signalled: Instant) {
+    assert!(
+        signalled.elapsed() >= Duration::from_secs(1),
+        "the server exited at once, so the upload was not in flight"
+    );
+}
+
 /// An unfinished upload does not keep the server alive after SIGTERM: the
 /// drain has a deadline.
 #[cfg(unix)]
@@ -248,8 +257,10 @@ fn sigterm_exit_is_bounded_with_unfinished_upload() {
         .status()
         .expect("run kill");
     assert!(sent.success(), "kill -TERM");
+    let signalled = Instant::now();
     let status = wait_with_limit(&mut server.child, Duration::from_secs(20))
         .expect("server must exit after SIGTERM even with an unfinished upload");
+    assert_drained(signalled);
     assert!(status.success(), "clean exit after the drain: {status:?}");
 }
 
@@ -260,8 +271,10 @@ fn stdin_eof_exit_is_bounded_with_unfinished_upload() {
     let mut server = UiServer::spawn(true);
     let _upload = server.start_unfinished_upload();
     drop(server.stdin.take());
+    let signalled = Instant::now();
     let status = wait_with_limit(&mut server.child, Duration::from_secs(20))
         .expect("server must exit after stdin EOF even with an unfinished upload");
+    assert_drained(signalled);
     assert!(status.success(), "clean exit after the drain: {status:?}");
 }
 

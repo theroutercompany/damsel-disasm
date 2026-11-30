@@ -536,7 +536,14 @@ async fn run_async(config: UiConfig) -> Result<(), CliRunError> {
         result = server => {
             result.map_err(|error| CliRunError::command("ui_server_error", error.to_string()))
         }
-        () = drain_deadline => Ok(()),
+        () = drain_deadline => {
+            let _ = writeln!(
+                io::stderr(),
+                "warning: stopped with requests still open after {} s",
+                SHUTDOWN_DRAIN_LIMIT.as_secs()
+            );
+            Ok(())
+        }
     }
 }
 
