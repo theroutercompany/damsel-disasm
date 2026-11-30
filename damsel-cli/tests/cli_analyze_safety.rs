@@ -1,0 +1,316 @@
+//! `analyze` and `batch` safety contracts: refresh deletes only what damsel
+//! wrote, same-name targets never overwrite each other, a failed ELF analysis
+//! leaves no partial facts, and a closed stdout is not a panic.
+
+use assert_cmd::Command;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+const SYMBOLIZED: &str = "fixtures/bin/arm64-symbolized";
+const AMBIGUOUS_CACHE: &str = "fixtures/shared-cache-corpus/ambiguous-basename.cache";
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+/// A fresh, empty scratch directory per test.
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cli-analyze-safety-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    dir
+}
+
+fn damsel() -> Command {
+    Command::cargo_bin("damsel-cli").expect("damsel-cli binary")
+}
+
+fn copy_fixture(fixture: &str, to: &Path) {
+    std::fs::copy(repo_root().join(fixture), to).expect("copy fixture");
+}
+
+/// A directory that shares a project's name but was not written by damsel.
+fn make_decoy(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).expect("create decoy dir");
+    let sentinel = dir.join("notes.txt");
+    std::fs::write(&sentinel, "user data").expect("write sentinel");
+    sentinel
+}
+
+fn assert_refused(output: &std::process::Output, sentinel: &Path) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(stderr.contains("error [not_a_project]"), "stderr: {stderr}");
+    assert!(sentinel.is_file(), "refresh deleted {}", sentinel.display());
+}
+
+fn fact_count(project: &Path) -> u64 {
+    let show = damsel()
+        .args(["project", "show", "--format", "json"])
+        .arg(project)
+        .output()
+        .expect("run project show");
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let body: Value = serde_json::from_slice(&show.stdout).expect("project show json");
+    body["facts"].as_u64().expect("facts count")
+}
+
+#[test]
+fn refresh_refuses_non_project_dir() {
+    let dir = scratch("refresh-decoy");
+
+    let macho = dir.join("tool");
+    copy_fixture(SYMBOLIZED, &macho);
+    let sentinel = make_decoy(&dir.join("tool.damsel"));
+    let output = damsel()
+        .arg("analyze")
+        .arg(&macho)
+        .arg("--refresh")
+        .output()
+        .unwrap();
+    assert_refused(&output, &sentinel);
+
+    let elf = dir.join("libfake.so.1");
+    std::fs::write(&elf, damsel_elf::synth::shared_object()).unwrap();
+    let sentinel = make_decoy(&dir.join("libfake.so.1.damsel"));
+    let output = damsel()
+        .arg("analyze")
+        .arg(&elf)
+        .arg("--refresh")
+        .output()
+        .unwrap();
+    assert_refused(&output, &sentinel);
+
+    let cache = dir.join("ambiguous-basename.cache");
+    copy_fixture(AMBIGUOUS_CACHE, &cache);
+    let sentinel = make_decoy(&dir.join("ambiguous-basename.cache.libsqlite3.dylib.damsel"));
+    let output = damsel()
+        .arg("analyze")
+        .arg(&cache)
+        .args(["--image", "/usr/lib/libsqlite3.dylib", "--refresh"])
+        .output()
+        .unwrap();
+    assert_refused(&output, &sentinel);
+}
+
+#[test]
+fn refresh_refuses_project_with_foreign_files() {
+    let dir = scratch("refresh-foreign");
+    let target = dir.join("tool");
+    copy_fixture(SYMBOLIZED, &target);
+    damsel().arg("analyze").arg(&target).assert().success();
+    let project = dir.join("tool.damsel");
+    let sentinel = project.join("notes.txt");
+    std::fs::write(&sentinel, "user data").unwrap();
+
+    let output = damsel()
+        .arg("analyze")
+        .arg(&target)
+        .arg("--refresh")
+        .output()
+        .unwrap();
+    assert_refused(&output, &sentinel);
+    assert!(project.join("project.db").is_file());
+}
+
+#[test]
+fn batch_refuses_non_project_dir() {
+    let dir = scratch("batch-decoy");
+    let target = dir.join("tool");
+    copy_fixture(SYMBOLIZED, &target);
+    let out = dir.join("out");
+    let sentinel = make_decoy(&out.join("tool.damsel"));
+    let list = dir.join("list.txt");
+    std::fs::write(&list, format!("{}\n", target.display())).unwrap();
+
+    let output = damsel()
+        .arg("batch")
+        .arg("--inputs")
+        .arg(&list)
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(sentinel.is_file(), "batch deleted {}", sentinel.display());
+    let jsonl = std::fs::read_to_string(out.join("batch.jsonl")).unwrap();
+    let entry: Value = serde_json::from_str(jsonl.lines().next().unwrap()).unwrap();
+    assert_eq!(entry["status"], "error");
+    assert_eq!(entry["error"], "not_a_project");
+}
+
+#[test]
+fn batch_same_stem_keeps_both() {
+    let dir = scratch("batch-same-stem");
+    std::fs::create_dir_all(dir.join("a")).unwrap();
+    std::fs::create_dir_all(dir.join("b")).unwrap();
+    let first = dir.join("a/tool");
+    let second = dir.join("b/tool");
+    copy_fixture(SYMBOLIZED, &first);
+    copy_fixture(SYMBOLIZED, &second);
+    let list = dir.join("list.txt");
+    std::fs::write(
+        &list,
+        format!("{}\n{}\n", first.display(), second.display()),
+    )
+    .unwrap();
+    let out = dir.join("out");
+
+    damsel()
+        .arg("batch")
+        .arg("--inputs")
+        .arg(&list)
+        .arg("--out")
+        .arg(&out)
+        .assert()
+        .success();
+
+    let projects: Vec<PathBuf> = std::fs::read_dir(&out)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.join("project.db").is_file())
+        .collect();
+    assert_eq!(projects.len(), 2, "projects: {projects:?}");
+    for project in &projects {
+        assert!(fact_count(project) > 0, "{} is empty", project.display());
+    }
+}
+
+#[test]
+fn batch_json_summary_parses() {
+    let dir = scratch("batch-json");
+    let target = dir.join("tool");
+    copy_fixture(SYMBOLIZED, &target);
+    let missing = dir.join("missing");
+    let list = dir.join("list.txt");
+    std::fs::write(
+        &list,
+        format!("{}\n{}\n", target.display(), missing.display()),
+    )
+    .unwrap();
+    let out = dir.join("out");
+
+    let output = damsel()
+        .args(["--format", "json", "batch", "--inputs"])
+        .arg(&list)
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "one failure keeps exit 1");
+    let summary: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "stdout is not JSON ({error}): {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_eq!(summary["command"], "batch");
+    assert_eq!(summary["passed"], 1);
+    assert_eq!(summary["failed"], 1);
+    let stderr: Value = serde_json::from_slice(&output.stderr).expect("stderr error json");
+    assert_eq!(stderr["data"]["code"], "batch_failed");
+}
+
+#[test]
+fn cache_same_basename_distinct_dirs() {
+    let dir = scratch("cache-same-basename");
+    let cache = dir.join("ambiguous-basename.cache");
+    copy_fixture(AMBIGUOUS_CACHE, &cache);
+
+    let mut project_paths = Vec::new();
+    for install_name in [
+        "/usr/lib/CommonCrypto",
+        "/System/Library/PrivateFrameworks/CommonCrypto.framework/CommonCrypto",
+    ] {
+        let output = damsel()
+            .args(["--format", "json", "analyze"])
+            .arg(&cache)
+            .args(["--image", install_name])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{install_name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(body["image"]["install_name"], install_name);
+        project_paths.push(body["project_path"].as_str().unwrap().to_string());
+    }
+    assert_ne!(project_paths[0], project_paths[1]);
+    for path in &project_paths {
+        assert!(Path::new(path).join("project.db").is_file(), "{path}");
+    }
+}
+
+/// The ELF passes write their facts in one transaction, so a store failure
+/// part-way through leaves no partial facts. The failure is a real I/O error:
+/// the child runs under a file-size limit with SIGXFSZ ignored, so a write
+/// past the limit fails with EFBIG. Autocommit grows the WAL by several pages
+/// per fact and hits the limit; one transaction stays well below it.
+#[cfg(unix)]
+#[test]
+fn elf_failure_leaves_no_partial_facts() {
+    let dir = scratch("elf-partial");
+    let target = dir.join("libfake.so.1");
+    std::fs::write(&target, damsel_elf::synth::shared_object()).unwrap();
+    let project = dir.join("libfake.so.1.damsel");
+
+    // bash counts `ulimit -f` in KiB outside POSIX mode (macOS and Linux).
+    // Measured with the synthetic ELF: the schema alone needs about 64 KiB,
+    // autocommit fails below 1 MiB, one transaction succeeds from 128 KiB.
+    let output = std::process::Command::new("/bin/bash")
+        .arg("-c")
+        .arg(r#"trap '' XFSZ; ulimit -f 256 && exec "$0" analyze "$1""#)
+        .arg(assert_cmd::cargo::cargo_bin("damsel-cli"))
+        .arg(&target)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        assert!(stderr.contains("error ["), "untyped failure: {stderr}");
+        if project.join("project.db").is_file() {
+            assert_eq!(fact_count(&project), 0, "partial facts after: {stderr}");
+        }
+    }
+}
+
+/// Every command writes through `println!`. A reader that has gone away
+/// (`damsel symbols x | head -1`) must end the process the way it ends `cat`:
+/// killed by SIGPIPE, with nothing on stderr. Before the fix `println!`
+/// panicked with exit status 101.
+#[cfg(unix)]
+#[test]
+fn closed_stdout_exits_quietly() {
+    use std::os::unix::process::ExitStatusExt;
+
+    const SIGPIPE: i32 = 13;
+    let fixture = repo_root().join(SYMBOLIZED);
+    for args in [&["symbols"][..], &["--format", "json", "info"][..]] {
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        drop(reader);
+        let output = std::process::Command::new(assert_cmd::cargo::cargo_bin("damsel-cli"))
+            .args(args)
+            .arg(&fixture)
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.signal(),
+            Some(SIGPIPE),
+            "{args:?}: status {:?}, stderr: {stderr}",
+            output.status
+        );
+        assert!(stderr.is_empty(), "{args:?}: stderr: {stderr}");
+    }
+}
