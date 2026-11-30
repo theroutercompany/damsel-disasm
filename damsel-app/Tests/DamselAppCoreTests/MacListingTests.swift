@@ -31,14 +31,26 @@ final class MacListingTests: XCTestCase {
         XCTAssertEqual(store.statusText, "Load failed")
         XCTAssertEqual(
             store.bannerMessage,
-            "Selected file is larger than the 128 MiB upload limit: oversize-binary"
+            "Selected file is too large for the 128 MiB upload limit: oversize-binary"
         )
         XCTAssertNil(store.loadedImage)
         var uploads = await client.uploadCount
         XCTAssertEqual(uploads, 0, "an oversize file must not reach the client")
 
-        // A file of exactly the limit is still sent.
+        // The server's limit covers the whole request, so a file of
+        // exactly 128 MiB cannot fit with its multipart framing.
         try resize(fileURL, to: 128 * Self.mebibyte)
+        store.clearBanner()
+        await store.loadFile(fileURL)
+        uploads = await client.uploadCount
+        XCTAssertEqual(uploads, 0)
+        XCTAssertEqual(
+            store.bannerMessage,
+            "Selected file is too large for the 128 MiB upload limit: oversize-binary"
+        )
+
+        // A file that fits is still sent.
+        try resize(fileURL, to: 127 * Self.mebibyte)
         store.clearBanner()
         await store.loadFile(fileURL)
         uploads = await client.uploadCount
