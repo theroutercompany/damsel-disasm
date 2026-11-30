@@ -1816,6 +1816,12 @@ fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> {
         )
     };
 
+    // A symlink is not followed: deleting through it would empty the
+    // project it points to.
+    let is_real_dir = std::fs::symlink_metadata(project_dir).is_ok_and(|meta| meta.is_dir());
+    if !is_real_dir {
+        return Err(refuse("it is not a directory".to_string()));
+    }
     let mut header = [0u8; 16];
     let holds_store = std::fs::File::open(project_dir.join("project.db"))
         .and_then(|mut db| db.read_exact(&mut header))
@@ -2438,9 +2444,11 @@ fn run_batch_target(
 
     // A later input with the same stem (`libfoo.dylib` from two SDKs) gets a
     // numbered directory instead of replacing a project made in this run.
+    // Stems compare without case: `Foo` and `foo` share a directory on a
+    // case-insensitive volume.
     let mut dir_name = format!("{name}.damsel");
     let mut copy = 1;
-    while !used_dirs.insert(dir_name.clone()) {
+    while !used_dirs.insert(dir_name.to_lowercase()) {
         copy += 1;
         dir_name = format!("{name}-{copy}.damsel");
     }
