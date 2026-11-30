@@ -847,5 +847,29 @@ jobs:
       # swift-tools-version 5.10 and macOS 14, so no Xcode is selected here.
       - name: Build
         run: swift build
+      # The end-to-end server test skips when it finds no damsel-cli binary.
+      # Fail the job unless the log shows that this test passed.
       - name: Test
-        run: swift test
+        run: |
+          set -o pipefail
+          swift test 2>&1 | tee "$RUNNER_TEMP/swift-test.log"
+          if ! grep -F "testLaunchedServerAcceptsClientAndRefusesAnonymousRequests]' passed" "$RUNNER_TEMP/swift-test.log"; then
+            echo "::error::the end-to-end server test did not run and pass"
+            exit 1
+          fi
+
+  web-ui:
+    name: web ui tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # Pure helpers of damsel-cli/ui/app.js: no package.json, no build step.
+      - name: Run web UI tests
+        run: |
+          node --version
+          node --test damsel-cli/ui/test/
