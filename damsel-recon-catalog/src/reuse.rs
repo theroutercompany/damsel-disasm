@@ -238,7 +238,20 @@ pub fn find_reuse_report(
         let is_exact_size = stripped.instruction_count > 0
             && stripped.instruction_count == known.fingerprint.instruction_count;
 
-        if unique_size && is_exact_size {
+        // Size alone is not identity: the boost needs a matched string
+        // or constant as well.
+        let content_matched = known
+            .fingerprint
+            .strings
+            .iter()
+            .any(|s| stripped.strings.contains(s))
+            || known
+                .fingerprint
+                .constants
+                .iter()
+                .any(|c| stripped.constants.contains(c));
+
+        if unique_size && is_exact_size && content_matched {
             // Unique size match: boost to confident.
             m.score = m.score.max(threshold.max(0.85));
             m.evidence

@@ -4089,6 +4089,30 @@ fn extend_register_alias_value(mnemonic: &str, value: u64) -> Option<u64> {
     }
 }
 
+/// NZCV writers that `synthesize_condition_flags` does not model, so the
+/// flags are unknown after them. Source: the `Defs = [NZCV]` instructions
+/// of LLVM's AArch64 TableGen files (LLVM 19.1), plus `msr nzcv` and
+/// `svc`/`hvc`/`smc`, whose exception return restores NZCV from SPSR
+/// (Darwin syscalls report errors in C). Every `msr`/`mrs` counts: the
+/// decoder does not render the system register reliably, and `mrs` of
+/// RNDR/RNDRRS writes NZCV.
+const UNMODELLED_NZCV_WRITERS: &[&str] = &[
+    // Base A64.
+    "fcmp", "fcmpe", "fccmp", "fccmpe", "fjcvtzs", "rmif", "setf8", "setf16", "cfinv", "axflag",
+    "xaflag", "subps", "cmpp", "msr", "mrs", "smstart", "smstop", "svc", "hvc", "smc",
+    // SVE predicate-setting forms (`ands`/`bics` share the modelled
+    // mnemonics and yield `None` for predicate registers).
+    "ptest", "ptrues", "pfirst", "pnext", "rdffrs", "ctermeq", "ctermne", "match", "nmatch",
+    "brkas", "brkbs", "brkns", "brkpas", "brkpbs", "eors", "nands", "nors", "orns", "orrs", "movs",
+    "nots", "cmpeq", "cmpne", "cmpge", "cmpgt", "cmphi", "cmphs", "cmple", "cmplt", "cmplo",
+    "cmpls",
+];
+
+/// Mnemonic families that write NZCV: SVE `while*`, the MOPS prologues
+/// (`cpyfp*`, `cpyp*`, `setp*`, `setgp*`) and the FEAT_THE `rcw*` atomics.
+const UNMODELLED_NZCV_WRITER_PREFIXES: &[&str] =
+    &["while", "cpyfp", "cpyp", "setp", "setgp", "rcw"];
+
 fn instruction_updates_condition_flags(mnemonic: &str) -> bool {
     matches!(
         mnemonic,
@@ -4105,7 +4129,10 @@ fn instruction_updates_condition_flags(mnemonic: &str) -> bool {
             | "tst"
             | "ccmp"
             | "ccmn"
-    )
+    ) || UNMODELLED_NZCV_WRITERS.contains(&mnemonic)
+        || UNMODELLED_NZCV_WRITER_PREFIXES
+            .iter()
+            .any(|prefix| mnemonic.starts_with(prefix))
 }
 
 fn synthesize_condition_flags(

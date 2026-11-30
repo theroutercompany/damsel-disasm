@@ -29,6 +29,9 @@ const SYNTHETIC_CACHE_MAGIC: &str = "SYNTHETIC_DYLD_CACHE";
 const SYNTHETIC_SUBCACHE_MAGIC: &str = "SYNTHETIC_DYLD_CACHE_SUBCACHE";
 const SYNTHETIC_SYMBOLS_MAGIC: &str = "SYNTHETIC_DYLD_CACHE_SYMBOLS";
 const DEFAULT_SYNTHETIC_IMAGE_SIZE: u64 = 0x10_0000;
+/// Subcaches are sibling files, so the root document cannot bound their
+/// count; real caches ship a few dozen.
+const MAX_SYNTHETIC_SUBCACHES: usize = 65_536;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedCacheExportRecord {
@@ -1515,14 +1518,15 @@ fn build_real_shared_cache(discovered: &RealCacheDiscovery) -> Result<SharedCach
             .any(|member| matches!(member.role, SharedCacheMemberRole::Symbols)),
     };
 
-    Ok(SharedCache::new(
+    SharedCache::new(
         discovered.source.clone(),
         discovered.root_path.clone(),
         header,
         members,
         mappings,
         images,
-    ))
+    )
+    .map_err(|error| MachoError::MalformedSharedCache(error.to_string()))
 }
 
 fn build_synthetic_session(
@@ -1660,7 +1664,8 @@ fn build_synthetic_session(
         members,
         mappings.clone(),
         images.clone(),
-    );
+    )
+    .map_err(|error| MachoError::MalformedSharedCache(error.to_string()))?;
 
     let mapping_records = mappings
         .iter()
@@ -1711,6 +1716,14 @@ fn synthetic_images(
         .map_err(|error| {
             MachoError::MalformedSharedCache(format!("invalid synthetic image count: {error}"))
         })?;
+    // Every image needs its own field lines, so a count above the number of
+    // fields cannot be satisfied.
+    if image_count > root_doc.fields.len() {
+        return Err(MachoError::MalformedSharedCache(format!(
+            "synthetic image count {image_count} exceeds the document's {} fields",
+            root_doc.fields.len()
+        )));
+    }
     let mut images = Vec::with_capacity(image_count);
     let fallback_member_index = if members.len() > 1 { 1 } else { 0 };
     for index in 0..image_count {
@@ -2410,10 +2423,14 @@ fn synthetic_required_suffixes(root_doc: &SyntheticDocument) -> Result<Vec<Strin
         .transpose()
         .map_err(|error| {
             MachoError::MalformedSharedCache(format!("invalid synthetic subcache count: {error}"))
-        })?;
-    Ok((1..=count.unwrap_or(0))
-        .map(|index| format!(".{index}"))
-        .collect())
+        })?
+        .unwrap_or(0);
+    if count > MAX_SYNTHETIC_SUBCACHES {
+        return Err(MachoError::MalformedSharedCache(format!(
+            "synthetic subcache count {count} exceeds {MAX_SYNTHETIC_SUBCACHES}"
+        )));
+    }
+    Ok((1..=count).map(|index| format!(".{index}")).collect())
 }
 
 #[derive(Debug, Clone)]

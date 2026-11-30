@@ -3340,7 +3340,7 @@ impl SharedCache {
         members: Vec<SharedCacheMember>,
         mappings: Vec<SharedCacheMapping>,
         images: Vec<CacheImageRecord>,
-    ) -> Self {
+    ) -> Result<Self, SharedCacheValidationError> {
         SharedCacheBuilder {
             source,
             path,
@@ -3350,7 +3350,6 @@ impl SharedCache {
             images,
         }
         .build()
-        .expect("SharedCache::new received invalid cache inventory")
     }
 
     pub fn from_file_inventory(
@@ -3368,6 +3367,7 @@ impl SharedCache {
             mappings,
             images,
         )
+        .expect("SharedCache::from_file_inventory received invalid cache inventory")
     }
 
     pub fn from_memory_inventory(
@@ -3376,7 +3376,7 @@ impl SharedCache {
         members: Vec<SharedCacheMember>,
         mappings: Vec<SharedCacheMapping>,
         images: Vec<CacheImageRecord>,
-    ) -> Self {
+    ) -> Result<Self, SharedCacheValidationError> {
         let source = SharedCacheSource::Memory {
             label: label.clone(),
         };
@@ -4056,17 +4056,26 @@ impl BinaryImage {
     }
 
     pub fn read_c_string_at_address(&self, address: u64, max_len: usize) -> Option<String> {
-        let (section, data) = self.bytes_for_virtual_range(address, max_len)?;
+        let section = self.containing_section(address)?;
+        let readable_end = section
+            .address
+            .checked_add(section.size.min(section.file_size))?;
+        let remaining = usize::try_from(readable_end.saturating_sub(address)).unwrap_or(usize::MAX);
+        let window = max_len.min(remaining);
+        let (section, data) = self.bytes_for_virtual_range(address, window)?;
         if !section.kind.to_ascii_lowercase().contains("string")
             && !section.name.contains("cstring")
             && !section.name.contains("objc")
         {
             return None;
         }
-        let length = data
-            .iter()
-            .position(|byte| *byte == 0)
-            .unwrap_or(data.len());
+        // A string cut off by `max_len` is truncated; one cut off by the
+        // section end has no terminator and is not a C string.
+        let length = match data.iter().position(|byte| *byte == 0) {
+            Some(length) => length,
+            None if window == max_len => data.len(),
+            None => return None,
+        };
         if length == 0 {
             return None;
         }

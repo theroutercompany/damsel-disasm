@@ -1,0 +1,225 @@
+//! D1 low-level IR (Wave 6; decompiler-ir-strategy §Low-Level IR).
+//!
+//! v1 lift covers the strategy's floor instruction set for arm64
+//! (data movement, arithmetic, loads/stores, direct control flow);
+//! anything else lifts as `Unknown` — visible, never guessed. Values
+//! carry widths where the operand names encode them (`x0`/`w0`).
+
+use damsel_core::Operand;
+use serde::{Deserialize, Serialize};
+
+mod arm64;
+mod x86_64;
+
+pub use arm64::lift_arm64;
+pub use x86_64::lift_x86_64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IrValue {
+    Const(u64),
+    Register(String),
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IrBinOp {
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    /// Arithmetic (sign-preserving) shift right — arm64 `asr`.
+    Asr,
+    /// Integer/FP division — arm64 `sdiv`/`udiv`/`fdiv`.
+    Div,
+    /// Element-wise equality mask (SSE pcmpeqb family).
+    CmpEq,
+    /// Element-wise greater-than mask (SSE pcmpgtb family).
+    CmpGt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IrExpr {
+    Value(IrValue),
+    BinOp {
+        op: IrBinOp,
+        lhs: Box<IrExpr>,
+        rhs: Box<IrExpr>,
+    },
+    /// Conditional select (arm64 `csel`/`csinc`/…). The condition is the
+    /// raw condition site v1 — flag resolution in D4 replaces `cond`
+    /// with the real expression; renderers must show it, not invent one.
+    Select {
+        condition: String,
+        taken: Box<IrExpr>,
+        not_taken: Box<IrExpr>,
+    },
+    /// Memory address: base register + displacement.
+    AddrOf {
+        base: String,
+        displacement: i64,
+    },
+    /// Indexed address: base + index * scale + displacement
+    /// (scale 1 = plain index; models x86 [base+idx*scale+disp] and
+    /// arm64 [base, idx, lsl #n] once the lift forwards shifts).
+    IndexedAddr {
+        base: String,
+        index: String,
+        scale: u64,
+        displacement: i64,
+    },
+    /// Segment-relative address (x86 fs:/gs: TLS access).
+    SegmentAddr {
+        segment: String,
+        displacement: i64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IrCallTarget {
+    Function(u64),
+    /// Indirect call through a register (arm64 `blr` family).
+    Register(String),
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IrStatement {
+    Assign {
+        destination: String,
+        expression: IrExpr,
+    },
+    Load {
+        destination: String,
+        address: IrExpr,
+    },
+    Store {
+        address: IrExpr,
+        value: IrExpr,
+    },
+    Call {
+        target: IrCallTarget,
+        site: u64,
+    },
+    /// Instructions without v1 semantics — surfaced honestly.
+    Unknown {
+        mnemonic: String,
+        site: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IrCondition {
+    /// Flag condition not yet modeled — kept as the mnemonic so
+    /// renderers can show it instead of inventing one.
+    Raw(String),
+    /// Combined compare-and-branch (arm64 cbz/cbnz/tbz/tbnz): the
+    /// tested register IS the condition — `reg != 0` (cbnz), `reg == 0`
+    /// (cbz), `reg & (1 << bit) == 0` (tbz), `!= 0` (tbnz).
+    CompareBranch {
+        register: String,
+        nonzero: bool,
+        bit: Option<u32>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IrTerminator {
+    Return,
+    Branch(u64),
+    CondBranch {
+        condition: IrCondition,
+        taken: u64,
+        fallthrough: u64,
+    },
+    Trap,
+    /// End of the decoded window without a hard terminator.
+    WindowEnd,
+    Unknown {
+        mnemonic: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrBlock {
+    pub id: usize,
+    pub start_address: u64,
+    pub statements: Vec<IrStatement>,
+    pub terminator: IrTerminator,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrFunction {
+    pub entry_address: u64,
+    pub blocks: Vec<IrBlock>,
+    pub instruction_count: usize,
+    pub unknown_count: usize,
+}
+
+fn register_of(operand: &Operand) -> Option<String> {
+    match operand {
+        Operand::Register(register) => Some(register.clone()),
+        Operand::QualifiedRegister { register, .. } => Some(register.clone()),
+        _ => None,
+    }
+}
+
+fn operand_expr(operand: Option<&Operand>) -> IrExpr {
+    match operand {
+        Some(Operand::Register(register)) | Some(Operand::QualifiedRegister { register, .. }) => {
+            IrExpr::Value(IrValue::Register(register.clone()))
+        }
+        Some(Operand::ImmediateSigned(value)) => IrExpr::Value(IrValue::Const(*value as u64)),
+        Some(Operand::ImmediateUnsigned(value)) => IrExpr::Value(IrValue::Const(*value)),
+        Some(Operand::Label(target)) => IrExpr::Value(IrValue::Const(*target)),
+        _ => IrExpr::Value(IrValue::Unknown("operand".to_string())),
+    }
+}
+
+fn memory_expr_from(operand: &Operand) -> Option<IrExpr> {
+    match operand {
+        Operand::Memory {
+            base,
+            index,
+            index_modifier,
+            displacement,
+            ..
+        } => {
+            // Segment-prefixed memory (fs:/gs:) → SegmentAddr.
+            if base == "fs" || base == "gs" {
+                return Some(IrExpr::SegmentAddr {
+                    segment: base.clone(),
+                    displacement: *displacement,
+                });
+            }
+            match (index, index_modifier) {
+                (Some(index), Some(modifier)) => {
+                    let scale = modifier
+                        .strip_prefix('*')
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .unwrap_or(1);
+                    Some(IrExpr::IndexedAddr {
+                        base: base.clone(),
+                        index: index.clone(),
+                        scale,
+                        displacement: *displacement,
+                    })
+                }
+                (Some(index), None) => Some(IrExpr::IndexedAddr {
+                    base: base.clone(),
+                    index: index.clone(),
+                    scale: 1,
+                    displacement: *displacement,
+                }),
+                _ => Some(IrExpr::AddrOf {
+                    base: base.clone(),
+                    displacement: *displacement,
+                }),
+            }
+        }
+        _ => None,
+    }
+}

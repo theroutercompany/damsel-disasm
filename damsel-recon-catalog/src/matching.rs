@@ -198,20 +198,6 @@ pub fn match_projects(
     let window = |store: &StoreHandle,
                   image: &damsel_core::BinaryImage|
      -> Result<Vec<(u64, usize, ShapeSignature, Option<String>)>, String> {
-        let mut rows: Vec<(u64, u64, u64, Option<String>)> = Vec::new(); // addr,start,end,name
-        for summary in function_summaries(store).map_err(|e| e.to_string())? {
-            for fact in store.facts().map_err(|e| e.to_string())? {
-                let _ = &fact;
-                break;
-            }
-            rows.push((
-                summary.address,
-                summary.address,
-                summary.address,
-                summary.name,
-            ));
-            break;
-        }
         // bounds come from function_bound facts
         let mut bounds: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
         for fact in store.facts().map_err(|e| e.to_string())? {

@@ -2,6 +2,9 @@ import Foundation
 
 public enum JSONValue: Decodable, Equatable, Sendable {
     case string(String)
+    /// JSON integers decode exactly: u64 operand values do not fit a Double.
+    case unsigned(UInt64)
+    case signed(Int64)
     case number(Double)
     case bool(Bool)
     case object([String: JSONValue])
@@ -14,6 +17,10 @@ public enum JSONValue: Decodable, Equatable, Sendable {
             self = .null
         } else if let value = try? container.decode(Bool.self) {
             self = .bool(value)
+        } else if let value = try? container.decode(UInt64.self) {
+            self = .unsigned(value)
+        } else if let value = try? container.decode(Int64.self) {
+            self = .signed(value)
         } else if let value = try? container.decode(Double.self) {
             self = .number(value)
         } else if let value = try? container.decode(String.self) {
@@ -29,9 +36,13 @@ public enum JSONValue: Decodable, Equatable, Sendable {
         switch self {
         case let .string(value):
             return value
+        case let .unsigned(value):
+            return String(value)
+        case let .signed(value):
+            return String(value)
         case let .number(value):
-            if value.rounded(.towardZero) == value {
-                return String(Int64(value))
+            if let integer = Int64(exactly: value) {
+                return String(integer)
             }
             return String(value)
         case let .bool(value):
