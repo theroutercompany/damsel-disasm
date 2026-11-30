@@ -45,8 +45,8 @@ fn decode_patched(words: &[u32], value_flow: bool) -> Vec<DecodedInstruction> {
             start_address >= section.address && start_address < section.address + section.size
         })
         .expect("section holds _exported_sum");
-    let file_offset = section.file_offset.expect("file-backed section")
-        + (start_address - section.address);
+    let file_offset =
+        section.file_offset.expect("file-backed section") + (start_address - section.address);
     let start = usize::try_from(file_offset).expect("offset fits usize");
 
     let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
@@ -283,21 +283,41 @@ fn assert_unlifted_op_kills(words: &[u32], mnemonic: &str, register: &str, consu
 #[test]
 fn unknown_op_kills_its_destination() {
     // mrs x9, TPIDRRO_EL0
-    assert_unlifted_op_kills(&[MOV_X9_7, 0xd53bd069, ADD_X10_X9_1, RET], "mrs", "x9", "x10 = ");
+    assert_unlifted_op_kills(
+        &[MOV_X9_7, 0xd53bd069, ADD_X10_X9_1, RET],
+        "mrs",
+        "x9",
+        "x10 = ",
+    );
     // rbit x9, x1
-    assert_unlifted_op_kills(&[MOV_X9_7, 0xdac00029, ADD_X10_X9_1, RET], "rbit", "x9", "x10 = ");
+    assert_unlifted_op_kills(
+        &[MOV_X9_7, 0xdac00029, ADD_X10_X9_1, RET],
+        "rbit",
+        "x9",
+        "x10 = ",
+    );
 }
 
 #[test]
 fn unknown_atomic_kills_its_second_operand() {
     // mov x12, #0x7 ; ldadd x1, x12, [x3] ; add x10, x12, #0x1
-    assert_unlifted_op_kills(&[0xd28000ec, 0xf821006c, 0x9100058a, RET], "ldadd", "x12", "x10 = ");
+    assert_unlifted_op_kills(
+        &[0xd28000ec, 0xf821006c, 0x9100058a, RET],
+        "ldadd",
+        "x12",
+        "x10 = ",
+    );
 }
 
 #[test]
 fn unknown_op_kills_its_writeback_base() {
     // ld1.16b { v0 }, [x9], #16
-    assert_unlifted_op_kills(&[MOV_X9_7, 0x4cdf7120, ADD_X10_X9_1, RET], "ld1", "x9", "x10 = ");
+    assert_unlifted_op_kills(
+        &[MOV_X9_7, 0x4cdf7120, ADD_X10_X9_1, RET],
+        "ld1",
+        "x9",
+        "x10 = ",
+    );
 }
 
 #[test]
@@ -305,9 +325,15 @@ fn msr_to_system_register_leaves_its_source_known() {
     // mov x11, #0x4 ; msr TPIDR_EL0, x11 ; add x12, x11, #0x1
     let (mnemonics, lines) = pseudocode(&[0xd280008b, 0xd51bd04b, 0x9100056c, RET]);
     assert_eq!(mnemonics[1], "msr", "{mnemonics:?}");
-    assert_eq!(last_assignment_before(&lines, "x11", "x12 = "), "x11 = 0x4;", "{lines:#?}");
+    assert_eq!(
+        last_assignment_before(&lines, "x11", "x12 = "),
+        "x11 = 0x4;",
+        "{lines:#?}"
+    );
     assert!(
-        !lines.iter().any(|line| line.to_ascii_lowercase().starts_with("tpidr_el0 =")),
+        !lines
+            .iter()
+            .any(|line| line.to_ascii_lowercase().starts_with("tpidr_el0 =")),
         "the system register is not a pseudocode variable: {lines:#?}"
     );
 }
@@ -317,5 +343,9 @@ fn unknown_op_without_register_destination_keeps_values() {
     // dmb ish
     let (mnemonics, lines) = pseudocode(&[MOV_X9_7, 0xd5033bbf, ADD_X10_X9_1, RET]);
     assert_eq!(mnemonics[1], "dmb", "{mnemonics:?}");
-    assert_eq!(last_assignment_before(&lines, "x9", "x10 = "), "x9 = 0x7;", "{lines:#?}");
+    assert_eq!(
+        last_assignment_before(&lines, "x9", "x10 = "),
+        "x9 = 0x7;",
+        "{lines:#?}"
+    );
 }
