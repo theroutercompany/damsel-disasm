@@ -1,0 +1,59 @@
+name: verify-retry
+
+# GitHub cancels a job that no hosted runner picked up after about two
+# hours ("The job was not acquired by Runner of type hosted even after
+# multiple attempts"). That is a capacity problem, not a result, but the
+# run still ends as failed. This workflow re-runs the failed jobs of such
+# a `verify` run, at most twice.
+#
+# It reacts only to that annotation. A job cancelled by a newer push, by
+# a person, or by a real failure is left alone. It checks out nothing and
+# runs no code from the pull request.
+
+on:
+  workflow_run:
+    workflows:
+      - verify
+    types:
+      - completed
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+jobs:
+  retry:
+    name: retry jobs without a runner
+    if: >-
+      github.event.workflow_run.run_attempt < 3 &&
+      (github.event.workflow_run.conclusion == 'cancelled' ||
+       github.event.workflow_run.conclusion == 'failure')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Re-run when a job was never picked up
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          cancelled=$(gh api \
+            "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion == "cancelled") | .id')
+          starved=0
+          for job in $cancelled; do
+            if gh api "repos/$REPO/check-runs/$job/annotations" --jq '.[].message' \
+              | grep -q 'was not acquired by Runner'; then
+              echo "job $job was never picked up by a runner"
+              starved=1
+            fi
+          done
+          if [ "$starved" -eq 0 ]; then
+            echo "no job was cancelled for lack of a runner; nothing to do"
+            exit 0
+          fi
+          echo "re-running the failed jobs of run $RUN_ID (attempt $RUN_ATTEMPT)"
+          gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/rerun-failed-jobs"
