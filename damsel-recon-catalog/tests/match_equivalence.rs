@@ -3,6 +3,11 @@
 //! projects. The references below disassemble each function with a separate
 //! `disassemble_v2` call; the two entry points must return the same pairs
 //! however they share work between the functions of one image.
+//!
+//! The fuzzy tier has its own reference, which calls neither `match_fuzzy`
+//! nor `sequence_similarity`: it scores every pair of leftover functions and
+//! pairs them at any threshold, so the tier must return the same pairs
+//! however it decides which scores it needs.
 
 use damsel_core::{
     BinaryImage, DisassemblyLimit, DisassemblyOptions, DisassemblyRequestV2, DisassemblyTarget,
@@ -269,59 +274,170 @@ fn pair_exact(left_rows: &[FunctionRow], right_rows: &[FunctionRow]) -> Vec<Func
     matches
 }
 
-/// The pairing of `match_projects_tiered`: a right function is used by at
-/// most one exact pair, and the fuzzy tier runs over the functions that no
-/// exact pair used.
-fn pair_tiered(
-    left_rows: &[FunctionRow],
-    right_rows: &[FunctionRow],
-    fuzzy_threshold: f64,
-) -> (Vec<FunctionMatch>, Vec<FuzzyMatch>) {
-    // The first right function of each shape, in row order.
-    let mut first_right_by_shape: BTreeMap<(u64, usize), usize> = BTreeMap::new();
-    for (index, (_address, count, shape, _, _)) in right_rows.iter().enumerate() {
-        first_right_by_shape
-            .entry((shape.hash, *count))
-            .or_insert(index);
+/// A function as the fuzzy tier takes it: address, instruction count, token
+/// sequence, name.
+type FuzzyRow = (u64, usize, FuzzySignature, Option<String>);
+
+/// The similarity of two token sequences: twice the length of their longest
+/// common subsequence over the sum of their lengths, and 0.0 when one of
+/// them is empty. So a score is never below 0.0, never above 1.0, never NaN,
+/// and it is 1.0 only for two equal sequences.
+fn reference_similarity(left: &[u64], right: &[u64]) -> f64 {
+    if left.is_empty() || right.is_empty() {
+        return 0.0;
     }
-    let mut exact = Vec::new();
-    let mut left_matched: BTreeSet<usize> = BTreeSet::new();
-    let mut right_matched: BTreeSet<usize> = BTreeSet::new();
-    for (left_index, (address, count, shape, _, _)) in left_rows.iter().enumerate() {
-        let Some(&right_index) = first_right_by_shape.get(&(shape.hash, *count)) else {
-            continue;
-        };
-        // Only the first left function of a shape gets the exact pair; later
-        // ones go to the fuzzy tier.
-        if !right_matched.insert(right_index) {
+    // `after[j]`: the longest common subsequence of the left tokens behind
+    // the current one and `right[j..]`. `from[j]`: the same with the current
+    // left token included.
+    let mut after = vec![0usize; right.len() + 1];
+    let mut from = vec![0usize; right.len() + 1];
+    for left_token in left.iter().rev() {
+        for j in (0..right.len()).rev() {
+            from[j] = if *left_token == right[j] {
+                after[j + 1] + 1
+            } else {
+                after[j].max(from[j + 1])
+            };
+        }
+        std::mem::swap(&mut after, &mut from);
+    }
+    (2 * after[0]) as f64 / (left.len() + right.len()) as f64
+}
+
+/// The score of every left function with every right function.
+fn reference_scores(left: &[FuzzyRow], right: &[FuzzyRow]) -> Vec<Vec<f64>> {
+    left.iter()
+        .map(|left_row| {
+            right
+                .iter()
+                .map(|right_row| reference_similarity(&left_row.2.tokens, &right_row.2.tokens))
+                .collect()
+        })
+        .collect()
+}
+
+/// The fuzzy pairing at one threshold: the pairs with a score at or above
+/// the threshold, best score first, each function in at most one pair.
+fn reference_fuzzy_pairs(
+    left: &[FuzzyRow],
+    right: &[FuzzyRow],
+    scores: &[Vec<f64>],
+    threshold: f64,
+) -> Vec<FuzzyMatch> {
+    let mut candidates: Vec<(f64, usize, usize)> = Vec::new();
+    for (left_index, row) in scores.iter().enumerate() {
+        for (right_index, score) in row.iter().enumerate() {
+            // False for every score when the threshold is NaN.
+            if *score >= threshold {
+                candidates.push((*score, left_index, right_index));
+            }
+        }
+    }
+    // Among equal scores the earlier left function goes first, then the
+    // earlier right function.
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+
+    let mut left_taken: BTreeSet<usize> = BTreeSet::new();
+    let mut right_taken: BTreeSet<usize> = BTreeSet::new();
+    let mut pairs = Vec::new();
+    for (score, left_index, right_index) in candidates {
+        if left_taken.contains(&left_index) || right_taken.contains(&right_index) {
             continue;
         }
-        left_matched.insert(left_index);
-        exact.push(FunctionMatch {
-            left_address: *address,
-            right_address: right_rows[right_index].0,
-            right_name: right_rows[right_index].4.clone(),
-            instruction_count: *count,
-            tier: "shape-exact",
+        left_taken.insert(left_index);
+        right_taken.insert(right_index);
+        pairs.push(FuzzyMatch {
+            left_address: left[left_index].0,
+            right_address: right[right_index].0,
+            right_name: right[right_index].3.clone(),
+            // Scores are reported to four decimals.
+            score: (score * 10_000.0).round() / 10_000.0,
+            instruction_count: left[left_index].1,
         });
     }
+    pairs.sort_by_key(|pair| pair.left_address);
+    pairs
+}
 
-    let fuzzy_left: Vec<_> = left_rows
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| !left_matched.contains(index))
-        .map(|(_, row)| (row.0, row.1, row.3.clone(), row.4.clone()))
-        .collect();
-    let fuzzy_right: Vec<_> = right_rows
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| !right_matched.contains(index))
-        .map(|(_, row)| (row.0, row.1, row.3.clone(), row.4.clone()))
-        .collect();
-    let fuzzy = match_fuzzy(&fuzzy_left, &fuzzy_right, fuzzy_threshold);
+/// The pairing of `match_projects_tiered` for one pair of projects: a right
+/// function is used by at most one exact pair, and the fuzzy tier runs over
+/// the functions that no exact pair used. The scores of the leftover
+/// functions do not depend on the threshold, so they are computed once.
+struct TieredReference {
+    exact: Vec<FunctionMatch>,
+    fuzzy_left: Vec<FuzzyRow>,
+    fuzzy_right: Vec<FuzzyRow>,
+    scores: Vec<Vec<f64>>,
+}
 
-    exact.sort_by_key(|m| m.left_address);
-    (exact, fuzzy)
+impl TieredReference {
+    fn new(left_rows: &[FunctionRow], right_rows: &[FunctionRow]) -> Self {
+        // The first right function of each shape, in row order.
+        let mut first_right_by_shape: BTreeMap<(u64, usize), usize> = BTreeMap::new();
+        for (index, (_address, count, shape, _, _)) in right_rows.iter().enumerate() {
+            first_right_by_shape
+                .entry((shape.hash, *count))
+                .or_insert(index);
+        }
+        let mut exact = Vec::new();
+        let mut left_matched: BTreeSet<usize> = BTreeSet::new();
+        let mut right_matched: BTreeSet<usize> = BTreeSet::new();
+        for (left_index, (address, count, shape, _, _)) in left_rows.iter().enumerate() {
+            let Some(&right_index) = first_right_by_shape.get(&(shape.hash, *count)) else {
+                continue;
+            };
+            // Only the first left function of a shape gets the exact pair;
+            // later ones go to the fuzzy tier.
+            if !right_matched.insert(right_index) {
+                continue;
+            }
+            left_matched.insert(left_index);
+            exact.push(FunctionMatch {
+                left_address: *address,
+                right_address: right_rows[right_index].0,
+                right_name: right_rows[right_index].4.clone(),
+                instruction_count: *count,
+                tier: "shape-exact",
+            });
+        }
+        exact.sort_by_key(|m| m.left_address);
+
+        let leftovers = |rows: &[FunctionRow], matched: &BTreeSet<usize>| -> Vec<FuzzyRow> {
+            rows.iter()
+                .enumerate()
+                .filter(|(index, _)| !matched.contains(index))
+                .map(|(_, row)| (row.0, row.1, row.3.clone(), row.4.clone()))
+                .collect()
+        };
+        let fuzzy_left = leftovers(left_rows, &left_matched);
+        let fuzzy_right = leftovers(right_rows, &right_matched);
+        let scores = reference_scores(&fuzzy_left, &fuzzy_right);
+        Self {
+            exact,
+            fuzzy_left,
+            fuzzy_right,
+            scores,
+        }
+    }
+
+    /// The fuzzy pairs at one threshold.
+    fn fuzzy_at(&self, threshold: f64) -> Vec<FuzzyMatch> {
+        reference_fuzzy_pairs(&self.fuzzy_left, &self.fuzzy_right, &self.scores, threshold)
+    }
+
+    /// Both tiers at one threshold, as `match_projects_tiered` returns them.
+    fn at(&self, threshold: f64) -> (Vec<FunctionMatch>, Vec<FuzzyMatch>) {
+        (self.exact.clone(), self.fuzzy_at(threshold))
+    }
+
+    /// The number of leftover pairs with a score of exactly 1.0.
+    fn leftover_pairs_scoring_one(&self) -> usize {
+        self.scores
+            .iter()
+            .flatten()
+            .filter(|score| **score == 1.0)
+            .count()
+    }
 }
 
 /// What the comparisons of one test saw, so that the test can refuse to pass
@@ -349,8 +465,9 @@ fn assert_pair_matches_reference(left: &Project, right: &Project, coverage: &mut
         coverage.pairs_with_unmatched_left += 1;
     }
 
+    let reference = TieredReference::new(&left.tiered_rows, &right.tiered_rows);
     for threshold in [FUZZY_DISABLED, FUZZY_DEFAULT, FUZZY_PERMISSIVE] {
-        let expected = pair_tiered(&left.tiered_rows, &right.tiered_rows, threshold);
+        let expected = reference.at(threshold);
         let actual = match_projects_tiered(
             &left.store,
             &right.store,
@@ -459,7 +576,7 @@ fn matching_two_different_fixtures_matches_one_disassembly_per_function() {
             .expect("match_projects_tiered");
             assert_eq!(
                 actual,
-                pair_tiered(&left.tiered_rows, &other_tiered_rows, FUZZY_DEFAULT),
+                TieredReference::new(&left.tiered_rows, &other_tiered_rows).at(FUZZY_DEFAULT),
                 "{label}: match_projects_tiered"
             );
             // The replaced binary matched with itself: every window that
@@ -516,5 +633,265 @@ fn matching_two_different_fixtures_matches_one_disassembly_per_function() {
     assert!(
         failed_window_before_a_row >= 10,
         "only {failed_window_before_a_row} pairs have a failed window before a good one"
+    );
+}
+
+/// Thresholds on both sides of 1.0, the largest score a pair can have, and
+/// the values that are not ordinary numbers.
+fn thresholds_around_the_largest_score() -> Vec<f64> {
+    let largest_below_one = 1.0 - f64::EPSILON / 2.0;
+    let smallest_above_one = 1.0 + f64::EPSILON;
+    assert!(largest_below_one < 1.0 && smallest_above_one > 1.0);
+    vec![
+        f64::NEG_INFINITY,
+        0.0,
+        FUZZY_PERMISSIVE,
+        FUZZY_DEFAULT,
+        largest_below_one,
+        1.0,
+        smallest_above_one,
+        FUZZY_DISABLED,
+        f64::INFINITY,
+        f64::NAN,
+    ]
+}
+
+/// What the threshold comparisons saw.
+#[derive(Default)]
+struct ThresholdCoverage {
+    comparisons: usize,
+    /// Pairs of row sets with a function on both sides.
+    with_rows_on_both_sides: usize,
+    /// Pairs of row sets with at least one score of exactly 1.0.
+    with_a_score_of_one: usize,
+    /// Fuzzy pairs kept at a threshold of exactly 1.0.
+    pairs_at_one: usize,
+    /// Fuzzy pairs kept at the default threshold with a score below 1.0.
+    pairs_below_one: usize,
+    /// Fuzzy pairs kept at a threshold of 0.0 with a score of 0.0.
+    pairs_scoring_zero: usize,
+}
+
+/// Checks the expected fuzzy pairs of one threshold against what follows
+/// from the range of the scores alone, and counts what they exercise.
+fn check_expected_fuzzy_pairs(
+    label: &str,
+    threshold: f64,
+    expected: &[FuzzyMatch],
+    left: &[FuzzyRow],
+    right: &[FuzzyRow],
+    coverage: &mut ThresholdCoverage,
+) {
+    coverage.comparisons += 1;
+    if threshold.is_nan() || threshold > 1.0 {
+        assert!(
+            expected.is_empty(),
+            "{label}: a fuzzy pair at threshold {threshold}, which no score reaches"
+        );
+    }
+    if threshold <= 0.0 {
+        // Every score reaches the threshold, so the smaller side is used up.
+        assert_eq!(
+            expected.len(),
+            left.len().min(right.len()),
+            "{label}: fuzzy pairs at threshold {threshold}"
+        );
+    }
+    if threshold == 1.0 {
+        assert!(expected.iter().all(|pair| pair.score == 1.0));
+        coverage.pairs_at_one += expected.len();
+    }
+    if threshold == FUZZY_DEFAULT {
+        coverage.pairs_below_one += expected.iter().filter(|pair| pair.score < 1.0).count();
+    }
+    if threshold == 0.0 {
+        coverage.pairs_scoring_zero += expected.iter().filter(|pair| pair.score == 0.0).count();
+    }
+}
+
+/// Compares `match_projects_tiered` with the reference at every threshold.
+fn assert_tiers_match_reference_at_every_threshold(
+    left: &Project,
+    right: &Project,
+    coverage: &mut ThresholdCoverage,
+) {
+    let label = format!("{} -> {}", left.name, right.name);
+    let reference = TieredReference::new(&left.tiered_rows, &right.tiered_rows);
+    assert!(
+        reference
+            .scores
+            .iter()
+            .flatten()
+            .all(|score| (0.0..=1.0).contains(score)),
+        "{label}: a score outside 0.0..=1.0"
+    );
+    if !reference.fuzzy_left.is_empty() && !reference.fuzzy_right.is_empty() {
+        coverage.with_rows_on_both_sides += 1;
+    }
+    if reference.leftover_pairs_scoring_one() > 0 {
+        coverage.with_a_score_of_one += 1;
+    }
+    for threshold in thresholds_around_the_largest_score() {
+        let expected = reference.at(threshold);
+        check_expected_fuzzy_pairs(
+            &label,
+            threshold,
+            &expected.1,
+            &reference.fuzzy_left,
+            &reference.fuzzy_right,
+            coverage,
+        );
+        let actual = match_projects_tiered(
+            &left.store,
+            &right.store,
+            &left.image,
+            &right.image,
+            threshold,
+        )
+        .expect("match_projects_tiered");
+        assert_eq!(
+            actual, expected,
+            "{label}: match_projects_tiered at threshold {threshold}"
+        );
+    }
+}
+
+#[test]
+fn fuzzy_tier_matches_its_reference_at_thresholds_around_the_largest_score() {
+    let scratch = ScratchDir::new("match-equivalence-thresholds");
+    let projects = analyzed_fixtures(&scratch.0, "only");
+    assert!(
+        projects.len() >= 20,
+        "only {} fixtures analyzed",
+        projects.len()
+    );
+
+    let mut coverage = ThresholdCoverage::default();
+    for left in &projects {
+        for right in &projects {
+            assert_tiers_match_reference_at_every_threshold(left, right, &mut coverage);
+        }
+    }
+    let project_pairs = projects.len() * projects.len();
+    assert_eq!(
+        coverage.comparisons,
+        project_pairs * thresholds_around_the_largest_score().len()
+    );
+    println!(
+        "{project_pairs} pairs of fixtures: {} with leftover functions on both sides, {} with a \
+         leftover pair that scores 1.0; fuzzy pairs kept at threshold 1.0: {}, kept at {FUZZY_DEFAULT} \
+         with a lower score: {}, kept at 0.0 with a score of 0.0: {}",
+        coverage.with_rows_on_both_sides,
+        coverage.with_a_score_of_one,
+        coverage.pairs_at_one,
+        coverage.pairs_below_one,
+        coverage.pairs_scoring_zero
+    );
+    // The inputs must be able to show a threshold that is cut off at the
+    // wrong value: leftover functions on both sides for most pairs, leftover
+    // pairs that score exactly 1.0 (kept at 1.0, dropped just above it), and
+    // pairs that score less.
+    assert!(
+        coverage.with_rows_on_both_sides * 2 > project_pairs,
+        "only {} of {project_pairs} pairs have leftover functions on both sides",
+        coverage.with_rows_on_both_sides
+    );
+    assert!(
+        coverage.with_a_score_of_one >= 10,
+        "only {} pairs have a leftover pair that scores 1.0",
+        coverage.with_a_score_of_one
+    );
+    assert!(
+        coverage.pairs_at_one >= 50,
+        "only {} fuzzy pairs kept at a threshold of 1.0",
+        coverage.pairs_at_one
+    );
+    assert!(
+        coverage.pairs_below_one >= 100,
+        "only {} fuzzy pairs with a score below 1.0",
+        coverage.pairs_below_one
+    );
+    assert!(
+        coverage.pairs_scoring_zero >= 1,
+        "no fuzzy pair with a score of 0.0"
+    );
+}
+
+#[test]
+fn match_fuzzy_matches_its_reference_at_thresholds_around_the_largest_score() {
+    let scratch = ScratchDir::new("match-equivalence-fuzzy");
+    let projects = analyzed_fixtures(&scratch.0, "only");
+    assert!(
+        projects.len() >= 20,
+        "only {} fixtures analyzed",
+        projects.len()
+    );
+    // Every function of every fixture, not only the leftovers of the exact
+    // tier: each function of a fixture then has a partner that scores 1.0
+    // in the same fixture.
+    let rows: Vec<Vec<FuzzyRow>> = projects
+        .iter()
+        .map(|project| {
+            project
+                .tiered_rows
+                .iter()
+                .map(|row| (row.0, row.1, row.3.clone(), row.4.clone()))
+                .collect()
+        })
+        .collect();
+
+    let mut coverage = ThresholdCoverage::default();
+    for (left_project, left) in projects.iter().zip(&rows) {
+        for (right_project, right) in projects.iter().zip(&rows) {
+            let label = format!("{} ~ {}", left_project.name, right_project.name);
+            let scores = reference_scores(left, right);
+            if !left.is_empty() && !right.is_empty() {
+                coverage.with_rows_on_both_sides += 1;
+            }
+            if scores.iter().flatten().any(|score| *score == 1.0) {
+                coverage.with_a_score_of_one += 1;
+            }
+            for threshold in thresholds_around_the_largest_score() {
+                let expected = reference_fuzzy_pairs(left, right, &scores, threshold);
+                check_expected_fuzzy_pairs(
+                    &label,
+                    threshold,
+                    &expected,
+                    left,
+                    right,
+                    &mut coverage,
+                );
+                assert_eq!(
+                    match_fuzzy(left, right, threshold),
+                    expected,
+                    "{label}: match_fuzzy at threshold {threshold}"
+                );
+            }
+        }
+    }
+    let row_set_pairs = rows.len() * rows.len();
+    assert_eq!(
+        coverage.comparisons,
+        row_set_pairs * thresholds_around_the_largest_score().len()
+    );
+    println!(
+        "{row_set_pairs} pairs of fixtures, every function: {} with a pair that scores 1.0; fuzzy \
+         pairs kept at threshold 1.0: {}, kept at {FUZZY_DEFAULT} with a lower score: {}",
+        coverage.with_a_score_of_one, coverage.pairs_at_one, coverage.pairs_below_one
+    );
+    assert!(
+        coverage.with_a_score_of_one >= rows.len(),
+        "only {} pairs have a pair of functions that scores 1.0",
+        coverage.with_a_score_of_one
+    );
+    assert!(
+        coverage.pairs_at_one >= 200,
+        "only {} fuzzy pairs kept at a threshold of 1.0",
+        coverage.pairs_at_one
+    );
+    assert!(
+        coverage.pairs_below_one >= 100,
+        "only {} fuzzy pairs with a score below 1.0",
+        coverage.pairs_below_one
     );
 }
