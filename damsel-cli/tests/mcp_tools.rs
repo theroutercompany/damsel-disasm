@@ -1293,13 +1293,12 @@ fn undo_over_byte_bound_still_succeeds() {
 
 #[test]
 fn analyze_over_byte_bound_still_succeeds() {
-    // A target path long enough that the analyze summary, which holds no
-    // list, is larger than the smallest byte bound.
-    let dir = smoke_dir("analyze-bound")
-        .join("d".repeat(200))
-        .join("e".repeat(200));
-    std::fs::create_dir_all(&dir).expect("create nested dir");
-    let target = dir.join("f".repeat(200));
+    // The analyze summary holds no list. JSON writes each control
+    // character of the file name as six bytes, so the summary is larger
+    // than the smallest byte bound while the path stays short.
+    let dir = smoke_dir("analyze-bound");
+    let name = "\u{1}".repeat(150);
+    let target = dir.join(&name);
     std::fs::copy(repo_root().join("fixtures/bin/arm64-symbolized"), &target)
         .expect("copy fixture");
     let mut session = McpSession::start(&dir);
@@ -1310,6 +1309,12 @@ fn analyze_over_byte_bound_still_succeeds() {
         serde_json::json!({ "path": target.display().to_string(), "max_bytes": 1024 }),
     );
     assert!(
+        dir.join(format!("{name}.damsel"))
+            .join("project.db")
+            .is_file(),
+        "the project must exist for this test to mean anything: {analyzed:#}"
+    );
+    assert!(
         !tool_failed(&analyzed),
         "a project was created, so the reply must not be an error: {analyzed:#}"
     );
@@ -1317,9 +1322,4 @@ fn analyze_over_byte_bound_still_succeeds() {
     assert_eq!(structured(&analyzed)["command"], "analyze");
     assert_eq!(structured(&analyzed)["truncated"], true);
     assert!(structured(&analyzed)["facts"].as_u64().unwrap_or(0) > 0);
-    assert!(
-        dir.join(format!("{}.damsel", "f".repeat(200)))
-            .join("project.db")
-            .is_file()
-    );
 }
