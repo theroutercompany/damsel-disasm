@@ -42,6 +42,8 @@ public final class WorkbenchStore: ObservableObject {
     @Published public private(set) var symbolSuggestions: [String] = []
     @Published public private(set) var isBusy = false
     @Published public private(set) var statusText = "Awaiting local binary"
+    /// Progress of the running upload or decode, nil when idle (MAC-F23).
+    @Published public private(set) var operationProgress: OperationProgress?
     @Published public private(set) var bannerMessage: String?
 
     @Published public var targetKind: TargetKind = .section {
@@ -84,6 +86,8 @@ public final class WorkbenchStore: ObservableObject {
     private let serverProcess: any DamselServerStarting
     private var client: (any WorkbenchAPIClient)?
     private var bootstrapTask: Task<URL, Error>?
+    /// The server exited while `bootstrap` was still finishing its start.
+    private var serverExitedDuringBootstrap = false
     private var loadRequestID = 0
     private var disassemblyRequestID = 0
     private var symbolSuggestionGeneration = 0
@@ -91,10 +95,18 @@ public final class WorkbenchStore: ObservableObject {
     /// so one operation cannot clear another's busy state.
     private var nextOperationID = 0
     private var busyOperations: Set<Int> = []
+    /// Cancels the request of each running operation, keyed by the
+    /// operation's busy id (MAC-D04).
+    private var requestCancellers: [Int: @Sendable () -> Void] = [:]
+    /// The operation `operationProgress` describes.
+    private var progressOperationID: Int?
     /// The newest request per surface; an older surface result is dropped.
     private var latestSurfaceRequests: [SurfaceMode: Int] = [:]
     private var lastDisassemblyRequest: DisasmAPIRequest?
     private var activeAddressRoute: UInt64?
+    /// The controls a running jump replaced, keyed by the jump's
+    /// disassembly request id. Cancel puts them back (MAC-D26).
+    private var pendingJump: (requestID: Int, controls: JumpControls)?
     private let validatesLocalFiles: Bool
     private let recordRecentDocument: (URL) -> Void
 
@@ -359,12 +371,67 @@ public final class WorkbenchStore: ObservableObject {
         guard isBusy else {
             return
         }
+        // A cancelled jump leaves the old listing on screen, so the
+        // controls go back to the ones that produced it.
+        if let pendingJump, pendingJump.requestID == disassemblyRequestID {
+            restoreJumpControls(pendingJump.controls)
+        }
+        pendingJump = nil
         loadRequestID += 1
         disassemblyRequestID += 1
         latestSurfaceRequests.removeAll()
+        // Cancelling the task cancels its URL session request, so the
+        // connection closes instead of the result only being dropped.
+        let cancellers = Array(requestCancellers.values)
+        requestCancellers.removeAll()
+        cancellers.forEach { $0() }
         busyOperations.removeAll()
         isBusy = false
+        operationProgress = nil
+        progressOperationID = nil
         statusText = "Canceled"
+    }
+
+    /// Runs one request in a task that `cancelCurrentOperation` can
+    /// cancel. Cancelling the caller's task cancels the request too.
+    private func cancellableRequest<T: Sendable>(
+        _ operationID: Int,
+        _ work: @escaping @MainActor () async throws -> T
+    ) async throws -> T {
+        let task = Task { @MainActor in
+            try await work()
+        }
+        requestCancellers[operationID] = { task.cancel() }
+        defer { requestCancellers[operationID] = nil }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func beginProgress(_ title: String, operationID: Int) {
+        operationProgress = OperationProgress(title: title, startedAt: Date())
+        progressOperationID = operationID
+    }
+
+    /// Applies one upload progress report. Reports arrive through separate
+    /// main-actor hops, so they can be late or out of order: a report for
+    /// another operation, or one that does not move forward, is dropped.
+    /// Small steps are dropped too, so a large upload does not publish
+    /// thousands of changes.
+    private func noteUploadProgress(operationID: Int, sent: Int64, total: Int64) {
+        guard progressOperationID == operationID, total > 0, var progress = operationProgress else {
+            return
+        }
+        let previous = progress.bytesSent ?? -1
+        let step = max(1, total / 200)
+        guard sent > previous, sent >= total || sent - max(previous, 0) >= step || previous < 0 else {
+            return
+        }
+        progress.bytesSent = sent
+        progress.totalBytes = total
+        operationProgress = progress
     }
 
     private func beginBusy() -> Int {
@@ -377,6 +444,10 @@ public final class WorkbenchStore: ObservableObject {
     private func endBusy(_ operationID: Int) {
         busyOperations.remove(operationID)
         isBusy = !busyOperations.isEmpty
+        if !isBusy || progressOperationID == operationID {
+            operationProgress = nil
+            progressOperationID = nil
+        }
     }
 
     public var canCopySelectedInstruction: Bool {
@@ -472,6 +543,14 @@ public final class WorkbenchStore: ObservableObject {
 
         serverState = .starting
         statusText = "Starting local Damsel analysis server"
+        // The handler is in place before the server starts, so an exit
+        // right after the ready line is not missed.
+        serverExitedDuringBootstrap = false
+        serverProcess.onUnexpectedExit = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.serverDidExit()
+            }
+        }
         let bootstrapTask = Task { @MainActor [serverProcess] in
             try await serverProcess.start()
         }
@@ -482,9 +561,16 @@ public final class WorkbenchStore: ObservableObject {
     private func finishBootstrap(_ task: Task<URL, Error>) async {
         do {
             let url = try await task.value
-            client = DamselAPIClient(baseURL: url)
-            serverState = .ready(url)
-            statusText = loadedImage == nil ? "Awaiting local binary" : "Ready"
+            if serverExitedDuringBootstrap {
+                // The server died between its ready line and this point.
+                serverState = .failed(Self.serverStoppedMessage)
+                bannerMessage = Self.serverStoppedMessage
+                statusText = "Server stopped"
+            } else {
+                client = DamselAPIClient(baseURL: url)
+                serverState = .ready(url)
+                statusText = loadedImage == nil ? "Awaiting local binary" : "Ready"
+            }
         } catch {
             serverState = .failed(error.localizedDescription)
             bannerMessage = error.localizedDescription
@@ -512,10 +598,19 @@ public final class WorkbenchStore: ObservableObject {
         let busyID = beginBusy()
         bannerMessage = nil
         statusText = "Loading \(url.lastPathComponent)"
+        beginProgress("Uploading \(url.lastPathComponent)", operationID: busyID)
         defer { endBusy(busyID) }
 
         do {
-            let upload = try await client.uploadImage(fileURL: url)
+            // The URL session reports progress off the main actor.
+            let onProgress: UploadProgressHandler = { [weak self] sent, total in
+                Task { @MainActor [weak self] in
+                    self?.noteUploadProgress(operationID: busyID, sent: sent, total: total)
+                }
+            }
+            let upload = try await cancellableRequest(busyID) {
+                try await client.uploadImage(fileURL: url, onProgress: onProgress)
+            }
             guard requestID == loadRequestID else {
                 return
             }
@@ -572,9 +667,9 @@ public final class WorkbenchStore: ObservableObject {
         } into: { self.cfg = $0 }
     }
 
-    private func loadFunctionSurface<T>(
+    private func loadFunctionSurface<T: Sendable>(
         _ surface: SurfaceMode,
-        fetch: (any WorkbenchAPIClient, String, DisasmAPIRequest) async throws -> T,
+        fetch: @escaping @MainActor (any WorkbenchAPIClient, String, DisasmAPIRequest) async throws -> T,
         into assign: (T) -> Void
     ) async {
         guard loadedImage != nil else {
@@ -624,9 +719,9 @@ public final class WorkbenchStore: ObservableObject {
 
     /// Runs one surface request and applies its result only while it is the
     /// newest request for that surface and the same image is loaded.
-    private func loadSurface<T>(
+    private func loadSurface<T: Sendable>(
         _ surface: SurfaceMode,
-        fetch: (any WorkbenchAPIClient, String) async throws -> T,
+        fetch: @escaping @MainActor (any WorkbenchAPIClient, String) async throws -> T,
         apply: (T) -> Void
     ) async {
         await bootstrap()
@@ -635,7 +730,9 @@ public final class WorkbenchStore: ObservableObject {
         latestSurfaceRequests[surface] = requestID
         defer { endBusy(requestID) }
         do {
-            let payload = try await fetch(client, imageId)
+            let payload = try await cancellableRequest(requestID) {
+                try await fetch(client, imageId)
+            }
             guard latestSurfaceRequests[surface] == requestID, loadedImage?.imageId == imageId else {
                 return
             }
@@ -678,10 +775,13 @@ public final class WorkbenchStore: ObservableObject {
         let busyID = beginBusy()
         bannerMessage = nil
         statusText = "Decoding \(request.target.value)"
+        beginProgress("Decoding \(request.target.value)", operationID: busyID)
         defer { endBusy(busyID) }
 
         do {
-            let payload = try await client.disassemble(imageId: imageId, request: request)
+            let payload = try await cancellableRequest(busyID) {
+                try await client.disassemble(imageId: imageId, request: request)
+            }
             guard requestID == disassemblyRequestID, loadedImage?.imageId == imageId else {
                 return false
             }
@@ -828,10 +928,49 @@ public final class WorkbenchStore: ObservableObject {
         }
     }
 
+    /// MAC-D05: the server died after it was ready. Drop its client so the
+    /// next action starts a new server. Image ids belonged to the old
+    /// server, so the user has to open the binary again.
+    private func serverDidExit() {
+        guard bootstrapTask == nil else {
+            // A start is still being finished; it reports the failure.
+            serverExitedDuringBootstrap = true
+            return
+        }
+        guard client != nil else {
+            return
+        }
+        client = nil
+        serverState = .failed(Self.serverStoppedMessage)
+        bannerMessage = Self.serverStoppedMessage
+        statusText = "Server stopped"
+    }
+
+    private static let serverStoppedMessage =
+        "The Damsel server stopped unexpectedly. Open the binary again to start a new server."
+
+    private typealias JumpControls = (
+        targetKind: TargetKind,
+        addressText: String,
+        fromText: String,
+        toText: String,
+        bytesText: String
+    )
+
+    private func restoreJumpControls(_ controls: JumpControls) {
+        (targetKind, addressText, fromText, toText, bytesText) = controls
+    }
+
     private func decodeAddressRoute(_ address: UInt64) async -> Bool {
-        let controls = (targetKind, addressText, fromText, toText, bytesText)
+        let controls: JumpControls = (targetKind, addressText, fromText, toText, bytesText)
         // runDisassembly claims this ID before its first suspension.
         let requestID = disassemblyRequestID + 1
+        pendingJump = (requestID, controls)
+        defer {
+            if pendingJump?.requestID == requestID {
+                pendingJump = nil
+            }
+        }
         targetKind = .address
         addressText = AddressValue(address).requestString
         fromText = ""
@@ -847,7 +986,7 @@ public final class WorkbenchStore: ObservableObject {
         // A failed jump keeps the controls that match the listing. A jump that
         // a newer request superseded leaves that request's controls alone.
         if !decoded, requestID == disassemblyRequestID {
-            (targetKind, addressText, fromText, toText, bytesText) = controls
+            restoreJumpControls(controls)
         }
         return decoded
     }

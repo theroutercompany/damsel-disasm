@@ -1,7 +1,11 @@
 import Foundation
 
+/// Reports an upload's progress: bytes sent so far, then the total.
+typealias UploadProgressHandler = @Sendable (Int64, Int64) -> Void
+
 protocol WorkbenchAPIClient: AnyObject {
     func uploadImage(fileURL: URL) async throws -> ImageUploadResponse
+    func uploadImage(fileURL: URL, onProgress: @escaping UploadProgressHandler) async throws -> ImageUploadResponse
     func symbolSuggestions(imageId: String, query: String, limit: Int) async throws -> [String]
     func disassemble(imageId: String, request payload: DisasmAPIRequest) async throws -> DisassemblyResponse
     func decompile(imageId: String, request payload: DisasmAPIRequest) async throws -> PseudocodeResponse
@@ -10,6 +14,11 @@ protocol WorkbenchAPIClient: AnyObject {
 }
 
 extension WorkbenchAPIClient {
+    /// A client that cannot report progress uploads without it.
+    func uploadImage(fileURL: URL, onProgress: @escaping UploadProgressHandler) async throws -> ImageUploadResponse {
+        try await uploadImage(fileURL: fileURL)
+    }
+
     /// Surface routes (plan feature 20b/c): test doubles and minimal
     /// clients get honest refusals; the real client implements them.
     public func decompile(imageId: String, request payload: DisasmAPIRequest) async throws -> PseudocodeResponse {
@@ -51,6 +60,18 @@ public enum DamselClientError: LocalizedError, Equatable, Sendable {
 public final class DamselAPIClient {
     static let sessionTokenHeader = "X-Damsel-Token"
 
+    /// How long a request may wait for the server without receiving data.
+    /// A decode with analysis of a large section answers only when it is
+    /// done, which takes far longer than the 60 s default (MAC-D04).
+    static let requestTimeout: TimeInterval = 15 * 60
+
+    /// The session for requests to the local server.
+    public static let defaultSession: URLSession = {
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = requestTimeout
+        return URLSession(configuration: configuration)
+    }()
+
     private let baseURL: URL
     private let sessionToken: String?
     private let session: URLSession
@@ -60,7 +81,7 @@ public final class DamselAPIClient {
     /// `baseURL` is the URL that `damsel-cli ui` prints. Its fragment
     /// carries the per-launch session token (`#token=...`), which every
     /// request sends back in a header.
-    public init(baseURL: URL, session: URLSession = .shared) {
+    public init(baseURL: URL, session: URLSession = DamselAPIClient.defaultSession) {
         self.baseURL = baseURL
         self.sessionToken = Self.sessionToken(in: baseURL)
         self.session = session
@@ -75,6 +96,13 @@ public final class DamselAPIClient {
     }
 
     public func uploadImage(fileURL: URL) async throws -> ImageUploadResponse {
+        try await uploadImage(fileURL: fileURL, onProgress: { _, _ in })
+    }
+
+    func uploadImage(
+        fileURL: URL,
+        onProgress: @escaping UploadProgressHandler
+    ) async throws -> ImageUploadResponse {
         let bytes = try await Task.detached(priority: .userInitiated) {
             try Data(contentsOf: fileURL)
         }.value
@@ -94,9 +122,16 @@ public final class DamselAPIClient {
         var request = URLRequest(url: try apiURL("api/images"))
         request.httpMethod = "POST"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        request.httpBody = body
+        if let sessionToken {
+            request.setValue(sessionToken, forHTTPHeaderField: Self.sessionTokenHeader)
+        }
 
-        return try await send(request, as: ImageUploadResponse.self)
+        let (data, response) = try await session.upload(
+            for: request,
+            from: body,
+            delegate: UploadProgressDelegate(onProgress: onProgress)
+        )
+        return try decodeResponse(data, response, as: ImageUploadResponse.self)
     }
 
     public func decompile(
@@ -205,6 +240,14 @@ public final class DamselAPIClient {
             request.setValue(sessionToken, forHTTPHeaderField: Self.sessionTokenHeader)
         }
         let (data, response) = try await session.data(for: request)
+        return try decodeResponse(data, response, as: responseType)
+    }
+
+    private func decodeResponse<Response: Decodable>(
+        _ data: Data,
+        _ response: URLResponse,
+        as responseType: Response.Type
+    ) throws -> Response {
         guard let response = response as? HTTPURLResponse else {
             throw DamselClientError.invalidResponse
         }
@@ -228,6 +271,25 @@ public final class DamselAPIClient {
 }
 
 extension DamselAPIClient: WorkbenchAPIClient {}
+
+/// Forwards the body bytes a single upload has sent.
+private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate {
+    private let onProgress: UploadProgressHandler
+
+    init(onProgress: @escaping UploadProgressHandler) {
+        self.onProgress = onProgress
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didSendBodyData bytesSent: Int64,
+        totalBytesSent: Int64,
+        totalBytesExpectedToSend: Int64
+    ) {
+        onProgress(totalBytesSent, totalBytesExpectedToSend)
+    }
+}
 
 private extension Data {
     mutating func appendUTF8(_ value: String) {
