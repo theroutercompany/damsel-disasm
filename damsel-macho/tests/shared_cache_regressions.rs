@@ -13,8 +13,32 @@ use object::LittleEndian;
 use object::macho::{
     DyldCacheHeader, DyldCacheImageInfo, DyldCacheMappingAndSlideInfo, DyldSubCacheEntryV1,
 };
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::mem::offset_of;
 use std::path::{Path, PathBuf};
+
+/// Records the largest single allocation request made on the current
+/// thread, so a test can prove an allocation was not sized by a cap.
+struct PeakRequestAllocator;
+
+thread_local! {
+    static PEAK_REQUEST: Cell<usize> = const { Cell::new(0) };
+}
+
+unsafe impl GlobalAlloc for PeakRequestAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = PEAK_REQUEST.try_with(|peak| peak.set(peak.get().max(layout.size())));
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: PeakRequestAllocator = PeakRequestAllocator;
 
 const REAL_CACHE_ROOT_ENV: &str = "DAMSEL_REAL_DYLD_SHARED_CACHE_ROOT";
 const CACHE_MAGIC_ARM64E: [u8; 16] = *b"dyld_v1  arm64e\0";
@@ -475,6 +499,22 @@ fn projection_digest_per_file() {
     assert_eq!(
         read_projection_cache_for_test(&store, new_cache, 5).as_deref(),
         Some(&b"image five of the new cache"[..])
+    );
+}
+
+#[test]
+fn projection_read_allocates_by_content() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = dir.path().join("store");
+    let bytes = vec![0x5au8; 4096];
+    write_projection(&store, 0x0d3, 1, &bytes);
+    PEAK_REQUEST.with(|peak| peak.set(0));
+    let read = read_projection_cache_for_test(&store, 0x0d3, 1);
+    let peak = PEAK_REQUEST.with(Cell::get);
+    assert_eq!(read, Some(bytes));
+    assert!(
+        peak <= 1 << 20,
+        "reading a 4 KiB projection made a single allocation of {peak} bytes"
     );
 }
 
