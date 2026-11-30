@@ -306,8 +306,8 @@ fn refresh_refuses_special_entries() {
     damsel().arg("analyze").arg(&template).assert().success();
     let real_db = dir.join("template.damsel/project.db");
 
-    let cases: [(&str, fn(&Path)); 9] = [
-        ("project.db", make_fifo),
+    let cases = [
+        ("project.db", make_fifo as fn(&Path)),
         ("project.db-wal", make_fifo),
         ("project.db-shm", make_fifo),
         ("project.db-journal", make_fifo),

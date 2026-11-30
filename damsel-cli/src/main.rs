@@ -1792,10 +1792,11 @@ fn project_dir_for(target: &Path) -> PathBuf {
 /// it. Only a directory this tool provably wrote is deleted: its `project.db`
 /// must be a damsel store (`damsel_project::is_project_store`: damsel's
 /// schema, or an empty one left by a crash), and every entry must be a file
-/// that `analyze` writes or Finder's `.DS_Store`.
+/// that `analyze` writes or Finder's `.DS_Store`, as a regular file or a
+/// symlink to one (deleting a symlink removes the link only).
 /// Anything else, such as a user directory that shares the `<binary>.damsel`
-/// name or notes saved inside a project, fails with `not_a_project` before
-/// anything is deleted.
+/// name, notes saved inside a project, or a FIFO, fails with `not_a_project`
+/// before anything is opened or deleted.
 fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> {
     const REMOVABLE: [&str; 6] = [
         "project.db",
@@ -1825,33 +1826,46 @@ fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> {
     if !is_real_dir {
         return Err(refuse("it is not a directory".to_string()));
     }
-    let db_path = project_dir.join("project.db");
-    if !damsel_project::is_project_store(&db_path) {
-        return Err(refuse("it holds no damsel project.db".to_string()));
-    }
-    // A crash before the store writes its header leaves a zero-byte file.
-    let empty_store =
-        std::fs::metadata(&db_path).is_ok_and(|meta| meta.is_file() && meta.len() == 0);
+    // Every entry is checked before any is opened: opening a FIFO blocks.
     let mut files = Vec::new();
     for entry in std::fs::read_dir(project_dir).map_err(io_error)? {
         let entry = entry.map_err(io_error)?;
         let name = entry.file_name();
-        let is_dir = entry.file_type().map_err(io_error)?.is_dir();
-        // `analyze` writes target.json only after the analysis commits, so it
-        // never sits beside an empty store, and it is always a descriptor.
-        let foreign_target = name == damsel_project::TARGET_FILE
-            && (empty_store
-                || !matches!(
-                    damsel_project::read_project_target(project_dir),
-                    Ok(Some(_))
-                ));
-        if is_dir || foreign_target || !REMOVABLE.iter().any(|known| name == *known) {
+        if !REMOVABLE.iter().any(|known| name == *known) {
             return Err(refuse(format!(
                 "`{}` was not written by damsel analyze",
                 name.to_string_lossy()
             )));
         }
+        // `metadata` follows a symlink and opens nothing.
+        if !std::fs::metadata(entry.path()).is_ok_and(|meta| meta.is_file()) {
+            return Err(refuse(format!(
+                "`{}` is not a regular file",
+                name.to_string_lossy()
+            )));
+        }
         files.push(entry.path());
+    }
+    let db_path = project_dir.join("project.db");
+    if !damsel_project::is_project_store(&db_path) {
+        return Err(refuse("it holds no damsel project.db".to_string()));
+    }
+    // A crash before the store writes its header leaves a zero-byte file.
+    // `analyze` writes target.json only after the analysis commits, so it
+    // never sits beside an empty store, and it is always a descriptor.
+    let empty_store = std::fs::metadata(&db_path).is_ok_and(|meta| meta.len() == 0);
+    let has_target = project_dir.join(damsel_project::TARGET_FILE).exists();
+    if has_target
+        && (empty_store
+            || !matches!(
+                damsel_project::read_project_target(project_dir),
+                Ok(Some(_))
+            ))
+    {
+        return Err(refuse(format!(
+            "`{}` was not written by damsel analyze",
+            damsel_project::TARGET_FILE
+        )));
     }
     for file in files {
         std::fs::remove_file(file).map_err(io_error)?;

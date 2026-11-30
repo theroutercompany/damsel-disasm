@@ -83,38 +83,94 @@ pub fn open(
 
 /// See [`super::is_project_store`].
 pub fn is_project_store(path: &Path) -> bool {
-    // A plain read-only open of a WAL database creates `-wal` and `-shm`.
-    // `immutable=1` reads the main file with no locks and no side files, but
-    // it ignores frames still in a `-wal`, so an empty schema only counts
-    // when no such frames exist.
-    let Some(path_text) = path.to_str() else {
+    // Opening a FIFO would block, so only a regular file (or a symlink to
+    // one) is opened.
+    let Ok(db) = std::fs::metadata(path) else {
         return false;
     };
+    if !db.is_file() {
+        return false;
+    }
+    // `immutable=1` reads the main file alone: no locks, no side files. It
+    // ignores frames still in a `-wal`.
+    match read_schema(path, "immutable=1", OpenFlags::empty()) {
+        Some(Schema::Damsel) => return true,
+        Some(Schema::Empty) => {}
+        Some(Schema::Other) | None => return false,
+    }
+    // `symlink_metadata` of `path` plus `suffix`; "" is `path` itself.
+    let entry = |suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        std::fs::symlink_metadata(name)
+    };
+    match entry("-wal") {
+        Ok(wal) if wal.len() > 0 => {}
+        Ok(wal) => return wal.is_file(),
+        Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
+    }
+    // A killed `analyze` leaves its schema in the `-wal` only: `analyze`
+    // commits the schema there and writes every fact in one transaction.
+    // A plain read-only open reads the `-wal`. It never writes `project.db`
+    // or the `-wal`, but it may create or rewrite `-shm`, SQLite's rebuildable
+    // index, so only regular files, not symlinks, are let near it. SQLite
+    // also deletes a `-wal` beside a zero-byte database, and looks for the
+    // `-wal` of a symlinked database beside the link's target.
+    let plain = |suffix: &str| entry(suffix).is_ok_and(|meta| meta.is_file());
+    let plain_or_absent = |suffix: &str| match entry(suffix) {
+        Ok(meta) => meta.is_file(),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    let readable_wal = db.len() > 0
+        && plain("")
+        && plain("-wal")
+        && plain_or_absent("-shm")
+        && plain_or_absent("-journal");
+    readable_wal
+        && matches!(
+            read_schema(path, "mode=ro", OpenFlags::empty()),
+            Some(Schema::Damsel | Schema::Empty)
+        )
+}
+
+/// What a read-only look at a database's schema found.
+enum Schema {
+    /// No tables: a crash after the header, before the migration.
+    Empty,
+    /// The tables of migration v1 that only damsel creates together.
+    Damsel,
+    Other,
+}
+
+/// Opens `path` read-only with the URI query `query` and classifies its
+/// schema. `None` when it cannot be opened or read.
+fn read_schema(path: &Path, query: &str, flags: OpenFlags) -> Option<Schema> {
+    let path_text = path.to_str()?;
     let uri = format!(
-        "file:{}?immutable=1",
+        "file:{}?{query}",
         path_text
             .replace('%', "%25")
             .replace('?', "%3f")
             .replace('#', "%23")
     );
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
-    let Ok(conn) = Connection::open_with_flags(uri, flags) else {
-        return false;
-    };
-    let schema: Result<(i64, bool), _> = conn.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(type = 'table' AND name = 'project_meta'), 0) > 0
-         FROM sqlite_master",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    );
-    let mut wal = path.as_os_str().to_owned();
-    wal.push("-wal");
-    let wal_has_frames = std::fs::metadata(wal).is_ok_and(|meta| meta.len() > 0);
-    match schema {
-        Ok((_, true)) => true,
-        Ok((0, false)) => !wal_has_frames,
-        _ => false,
-    }
+    let flags = flags | OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+    let conn = Connection::open_with_flags(uri, flags).ok()?;
+    let (tables, damsel): (i64, bool) = conn
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM sqlite_master),
+                    (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+                        AND name IN ('project_meta', 'sources', 'facts')) = 3
+                    AND (SELECT COUNT(*) FROM pragma_table_info('project_meta')
+                        WHERE name IN ('key', 'value')) = 2",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok()?;
+    Some(match (tables, damsel) {
+        (0, _) => Schema::Empty,
+        (_, true) => Schema::Damsel,
+        _ => Schema::Other,
+    })
 }
 
 impl SqliteStore {
@@ -764,12 +820,15 @@ mod tests {
         copy_files(&interrupted_dir, &zero_byte_dir, &["project.db-wal"]);
         assert!(!check(&zero_byte_dir.join("project.db")));
 
-        // SQLite would look for the `-wal` beside the link's target, outside
-        // this directory.
+        // A symlinked database with a `-wal` beside the link: SQLite would
+        // read the `-wal` beside the link's target instead, outside this
+        // directory, so the WAL is not read.
         #[cfg(unix)]
         {
-            let linked = new_dir(root.path(), "linked").join("project.db");
+            let linked_dir = new_dir(root.path(), "linked");
+            let linked = linked_dir.join("project.db");
             std::os::unix::fs::symlink(&interrupted, &linked).unwrap();
+            copy_files(&interrupted_dir, &linked_dir, &["project.db-wal"]);
             let target_before = contents(&interrupted_dir);
             assert!(!check(&linked));
             assert!(contents(&interrupted_dir) == target_before);
