@@ -195,3 +195,44 @@ fn existing_open_does_not_mutate_foreign_file() {
     assert_eq!(std::fs::read(&foreign).unwrap(), before, "foreign database untouched");
     assert!(!dir.path().join("foreign.db-wal").exists());
 }
+
+#[test]
+fn remove_annotation_deletes_one() {
+    use damsel_project::remove_annotation;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("p.damsel").join("project.db");
+    let object = ObjectId::parse("function:0x1000").unwrap();
+    let mut store = open_store(&db, Create::New, &meta()).unwrap();
+    let source_id = store.add_source(source("bin")).unwrap();
+    store
+        .put_fact(fact(source_id, Some(&object), "seed", "symbol_table"))
+        .unwrap();
+    put_annotation(&mut store, &object, AnnotationKind::Tag, "crypto", "alice").unwrap();
+    put_annotation(&mut store, &object, AnnotationKind::Tag, "crypto", "bob").unwrap();
+    put_annotation(&mut store, &object, AnnotationKind::Tag, "network", "alice").unwrap();
+
+    assert!(remove_annotation(&mut store, &object, AnnotationKind::Tag, "crypto", "alice").unwrap());
+    assert!(
+        !remove_annotation(&mut store, &object, AnnotationKind::Tag, "crypto", "alice").unwrap(),
+        "a second remove finds nothing"
+    );
+
+    let mut tags: Vec<_> = list_annotations(&store)
+        .unwrap()
+        .into_iter()
+        .map(|a| (a.value, a.actor))
+        .collect();
+    tags.sort();
+    assert_eq!(
+        tags,
+        vec![
+            ("crypto".to_string(), "bob".to_string()),
+            ("network".to_string(), "alice".to_string()),
+        ]
+    );
+    // Undo skips the removed annotation and returns alice's newest live one.
+    let undone = undo_last_annotation(&mut store, "alice").unwrap().unwrap();
+    assert_eq!(undone.value, "network");
+    assert!(undo_last_annotation(&mut store, "alice").unwrap().is_none());
+}

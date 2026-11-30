@@ -24,7 +24,66 @@ pub fn migrate(conn: &Connection, path: &Path) -> Result<i32, StoreError> {
     if found < 1 {
         v1(conn)?;
     }
+    if found < 2 {
+        v2(conn)?;
+    }
     Ok(crate::SCHEMA_VERSION)
+}
+
+/// v2: fact identity and lookup indexes.
+///
+/// - From 1. Touches user annotations only to keep them: every row is
+///   copied. Drops duplicate object-less facts (v1's UNIQUE constraint
+///   never matched a NULL `object_id`, so each run stored them again);
+///   the lowest `fact_id` of each duplicate group is kept. Reanalysis not
+///   required. Not reversible in place (a v1 damsel refuses the file).
+/// - The `facts` table is rebuilt without its inline UNIQUE constraint,
+///   because SQLite cannot drop the automatic index behind it. The
+///   `facts_identity` expression index replaces it: NULL-safe on
+///   `object_id`, and per actor for user annotations (the actor is the
+///   provenance version of a `user_asserted` fact), so two actors can hold
+///   the same tag or comment and undo one without the other.
+/// - `objects(kind, key)` serves lookups by object id without a source;
+///   `events(kind, actor)` serves the annotation event scans.
+fn v2(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(
+        r#"
+        BEGIN IMMEDIATE;
+        CREATE TABLE facts_v2 (
+            fact_id           INTEGER PRIMARY KEY,
+            source_id         INTEGER NOT NULL REFERENCES sources(source_id),
+            object_id         INTEGER REFERENCES objects(object_id),
+            kind              TEXT    NOT NULL,
+            payload           TEXT    NOT NULL,
+            confidence        TEXT    NOT NULL,
+            provenance_pass   TEXT    NOT NULL,
+            analyzer_version  TEXT    NOT NULL
+        );
+        INSERT INTO facts_v2
+            SELECT fact_id, source_id, object_id, kind, payload, confidence,
+                   provenance_pass, analyzer_version
+            FROM facts
+            WHERE object_id IS NOT NULL
+               OR fact_id IN (SELECT min(fact_id) FROM facts
+                              WHERE object_id IS NULL
+                              GROUP BY source_id, kind, payload)
+            ORDER BY fact_id;
+        DROP TABLE facts;
+        ALTER TABLE facts_v2 RENAME TO facts;
+        CREATE UNIQUE INDEX facts_identity ON facts (
+            source_id,
+            ifnull(object_id, 0),
+            kind,
+            payload,
+            (CASE WHEN confidence = 'user_asserted' THEN analyzer_version ELSE '' END)
+        );
+        CREATE INDEX objects_kind_key ON objects (kind, key);
+        CREATE INDEX events_kind_actor ON events (kind, actor);
+        PRAGMA user_version = 2;
+        COMMIT;
+        "#,
+    )?;
+    Ok(())
 }
 
 fn v1(conn: &Connection) -> Result<(), StoreError> {

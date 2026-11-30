@@ -29,7 +29,7 @@ pub use address::AddressSpaceId;
 pub use address::names;
 pub use annotations::{
     ANNOTATION_FACT_KIND, ANNOTATION_PASS, AnnotationKind, AnnotationRecord, StoredAnnotation,
-    list_annotations, put_annotation, undo_last_annotation,
+    list_annotations, put_annotation, remove_annotation, undo_last_annotation,
 };
 pub use callgraph::CallGraph;
 pub use facts::{AnalysisFact, Confidence, FactKind, FactProvenance};

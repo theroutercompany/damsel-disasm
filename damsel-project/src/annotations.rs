@@ -102,7 +102,8 @@ pub(crate) fn is_user_annotation(fact: &AnalysisFact) -> bool {
 }
 
 /// Store one annotation. Renames are replace-semantics: an existing rename
-/// on the same object is retired first.
+/// on the same object is retired first. The fact, the retirement and the
+/// audit event commit together or not at all.
 pub fn put_annotation(
     store: &mut SqliteStore,
     object_id: &ObjectId,
@@ -110,15 +111,25 @@ pub fn put_annotation(
     value: &str,
     actor: &str,
 ) -> Result<StoredAnnotation, StoreError> {
-    let source_id = store
-        .source_for_object(object_id)?
-        .or_else(|| {
-            store
-                .sources()
-                .ok()
-                .and_then(|s| s.first().map(|r| r.source_id))
-        })
-        .ok_or_else(|| StoreError::ProjectNotFound("project has no sources".to_string()))?;
+    store.atomically(|store| put_annotation_rows(store, object_id, kind, value, actor))
+}
+
+fn put_annotation_rows(
+    store: &mut SqliteStore,
+    object_id: &ObjectId,
+    kind: AnnotationKind,
+    value: &str,
+    actor: &str,
+) -> Result<StoredAnnotation, StoreError> {
+    // The lowest source that owns the object; else the lowest source.
+    let source_id = match store.source_for_object(object_id)? {
+        Some(id) => id,
+        None => store
+            .sources()?
+            .first()
+            .map(|r| r.source_id)
+            .ok_or_else(|| StoreError::ProjectNotFound("project has no sources".to_string()))?,
+    };
     if matches!(kind, AnnotationKind::Rename) {
         store.delete_annotation_facts(source_id, object_id, AnnotationKind::Rename)?;
     }
@@ -200,14 +211,24 @@ pub fn undo_last_annotation(
     store: &mut SqliteStore,
     actor: &str,
 ) -> Result<Option<AnnotationRecord>, StoreError> {
+    store.atomically(|store| undo_last_annotation_rows(store, actor))
+}
+
+fn undo_last_annotation_rows(
+    store: &mut SqliteStore,
+    actor: &str,
+) -> Result<Option<AnnotationRecord>, StoreError> {
     let Some((seq, record)) = last_annotation_for(store, actor)? else {
         return Ok(None);
     };
+    // Only this actor's fact: another actor's identical tag or comment is
+    // a fact of its own and stays.
     store.delete_annotation_fact_exact(
         record.source_id,
         &record.object_id,
         record.kind,
         &record.value,
+        actor,
     )?;
     store.log_annotation_event(
         actor,
@@ -221,6 +242,30 @@ pub fn undo_last_annotation(
         .to_string(),
     )?;
     Ok(Some(record))
+}
+
+/// Remove one annotation: the fact `actor` wrote for `(object, kind,
+/// value)`. Its audit events are retired so a later undo does not return
+/// it. Returns false when `actor` holds no such annotation; nothing is
+/// written then. Other actors' annotations are never touched.
+pub fn remove_annotation(
+    store: &mut SqliteStore,
+    object_id: &ObjectId,
+    kind: AnnotationKind,
+    value: &str,
+    actor: &str,
+) -> Result<bool, StoreError> {
+    store.atomically(|store| {
+        let Some(source_id) = store.source_for_object(object_id)? else {
+            return Ok(false);
+        };
+        let removed = store.delete_annotation_fact_exact(source_id, object_id, kind, value, actor)?;
+        if removed == 0 {
+            return Ok(false);
+        }
+        store.retire_annotation_events_for(actor, object_id, kind, value)?;
+        Ok(true)
+    })
 }
 
 /// All annotations in canonical order (by object, kind, value).
