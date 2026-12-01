@@ -278,9 +278,8 @@ fn hostile_names_end_in_a_stop_on_a_small_stack() {
             let started = std::time::Instant::now();
             for name in &names {
                 for style in [Style::NameOnly, Style::Complete] {
-                    match read(name, style, DEFAULT_LIMITS) {
-                        Ok(text) => assert!(!text.is_empty() && text.len() < 4096),
-                        Err(_) => {}
+                    if let Ok(text) = read(name, style, DEFAULT_LIMITS) {
+                        assert!(!text.is_empty() && text.len() < 4096);
                     }
                 }
             }
