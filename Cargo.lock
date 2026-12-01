@@ -526,6 +526,8 @@ dependencies = [
  "damsel-macho",
  "damsel-project",
  "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

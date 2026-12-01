@@ -1,6 +1,6 @@
 use super::{
     IrBinOp, IrBlock, IrCallTarget, IrCondition, IrExpr, IrFunction, IrStatement, IrTerminator,
-    IrValue, memory_expr_from, operand_expr, register_of,
+    IrValue, MemAccess, memory_expr_from, operand_expr, register_of,
 };
 use damsel_core::semantics_x86_64 as sem;
 use damsel_core::{DecodedInstruction, Operand};
@@ -230,15 +230,22 @@ fn lift_instruction(
                 // Read-modify-write: add [rax], 5 → load, then store the sum.
                 let address = memory_address(instruction, first?)?;
                 let temp = "_mem";
+                // The register operand gives the width; an immediate
+                // operand does not, so that form stays unknown.
+                let access = second
+                    .and_then(register_of)
+                    .map_or(MemAccess::UNKNOWN, |src| register_access(&src));
                 (
                     vec![
                         IrStatement::Load {
                             destination: temp.to_string(),
                             address: address.clone(),
+                            access,
                         },
                         IrStatement::Store {
                             address,
                             value: bin(bin_op, reg(temp), value),
+                            access,
                         },
                     ],
                     Flags::Written {
@@ -349,6 +356,7 @@ fn lift_instruction(
             let statement = if let Some(dst) = register_of(first) {
                 if matches!(second, Operand::Memory { .. }) {
                     IrStatement::Load {
+                        access: register_access(&dst),
                         destination: dst,
                         address: memory_address(instruction, second)?,
                     }
@@ -356,9 +364,12 @@ fn lift_instruction(
                     assign(&dst, operand_expr(Some(second)))
                 }
             } else {
+                // An immediate store has no register to take a width from.
                 IrStatement::Store {
                     address: memory_address(instruction, first)?,
                     value: operand_expr(Some(second)),
+                    access: register_of(second)
+                        .map_or(MemAccess::UNKNOWN, |src| register_access(&src)),
                 }
             };
             (vec![statement], Flags::Unchanged)
@@ -418,6 +429,7 @@ fn lift_instruction(
                 IrStatement::Load {
                     destination: "rbp".to_string(),
                     address: stack_slot(0),
+                    access: MemAccess::unsigned(8),
                 },
                 adjust_stack(IrBinOp::Add, 8),
             ],
@@ -442,6 +454,7 @@ fn lift_instruction(
                     IrStatement::Store {
                         address: stack_slot(-i64::from(size)),
                         value,
+                        access: MemAccess::unsigned(size as u8),
                     },
                     adjust_stack(IrBinOp::Sub, u64::from(size)),
                 ],
@@ -454,6 +467,7 @@ fn lift_instruction(
             let mut statements = vec![IrStatement::Load {
                 destination: dst.clone(),
                 address: stack_slot(0),
+                access: MemAccess::unsigned(size as u8),
             }];
             // pop rsp leaves the loaded value in rsp.
             if dst != STACK_POINTER {
@@ -478,11 +492,13 @@ fn lift_instruction(
             let statement = match (register_of(first), register_of(second)) {
                 (Some(dst), Some(src)) => assign(&dst, reg(&src)),
                 (Some(dst), None) => IrStatement::Load {
+                    access: vector_access(&dst),
                     destination: dst,
                     address: memory_address(instruction, second)?,
                 },
                 (None, Some(src)) => IrStatement::Store {
                     address: memory_address(instruction, first)?,
+                    access: vector_access(&src),
                     value: reg(&src),
                 },
                 (None, None) => return None,
@@ -690,6 +706,21 @@ fn memory_address(instruction: &DecodedInstruction, operand: &Operand) -> Option
         return Some(konst(*displacement as u64));
     }
     memory_expr_from(operand)
+}
+
+/// Access width of a `mov` between memory and the general register `name`.
+fn register_access(name: &str) -> MemAccess {
+    register_width(name).map_or(MemAccess::UNKNOWN, |bits| MemAccess::unsigned((bits / 8) as u8))
+}
+
+/// Access width of a full-width move of the vector register `name`: 16
+/// bytes for an xmm register, unknown for the wider ones.
+fn vector_access(name: &str) -> MemAccess {
+    if name.starts_with("xmm") {
+        MemAccess::unsigned(16)
+    } else {
+        MemAccess::UNKNOWN
+    }
 }
 
 /// Bit width of a general-purpose register name; `None` for any other

@@ -205,7 +205,7 @@ fn functions_match_the_fact_summaries() {
             break;
         }
         assert!(page.len() <= 7);
-        after = page.last().map(|f| f.address);
+        after = page.last().map(|f| f.cursor());
         listed.extend(page);
     }
     assert_eq!(listed.len(), expected.len());
@@ -259,7 +259,7 @@ fn functions_match_the_fact_summaries() {
         .collect();
     assert_eq!(got, names[..3]);
     let next = index
-        .functions_by_name(Some((names[2].0.as_str(), names[2].1)), 2)
+        .functions_by_name(Some((names[2].0.as_str(), by_name[2].cursor())), 2)
         .unwrap();
     assert_eq!(next[0].name.as_deref(), Some(names[3].0.as_str()));
 }
@@ -661,6 +661,37 @@ fn index_stays_out_of_the_project_store() {
     assert_eq!(nav_tables, 0);
 }
 
+/// A new index file is switched to WAL by whoever opens it first. SQLite
+/// answers "busy" to that switch at once while another connection has the
+/// file open, so the open has to wait for it itself.
+#[test]
+fn concurrent_first_opens_wait_for_a_busy_file() {
+    const THREADS: usize = 8;
+    for round in 0..80 {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, store) = project(dir.path());
+        drop(store);
+        let start = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let workers: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let db = db.clone();
+                let start = std::sync::Arc::clone(&start);
+                std::thread::spawn(move || {
+                    let store = open_store(&db, Create::Existing, &meta()).unwrap();
+                    start.wait();
+                    nav::open(&store).map(|(index, _)| index.function_count(None).unwrap())
+                })
+            })
+            .collect();
+        for worker in workers {
+            match worker.join().unwrap() {
+                Ok(count) => assert_eq!(count, 41),
+                Err(error) => panic!("round {round}: an open failed: {error:?}"),
+            }
+        }
+    }
+}
+
 #[test]
 fn concurrent_opens_build_once_each_gets_an_index() {
     let dir = tempfile::tempdir().unwrap();
@@ -823,31 +854,69 @@ fn second_source(store: &mut StoreHandle, label: &str) -> i64 {
 }
 
 #[test]
-fn a_function_row_shows_the_widest_bound_whatever_the_order() {
+fn a_function_row_shows_its_sources_widest_bound_whatever_the_order() {
     let dir = tempfile::tempdir().unwrap();
     let (_, mut store) = project(dir.path());
-    // 0x1000 has 0x1000-0x1080 already; a wider one, then a narrower one.
-    let wide = second_source(&mut store, "wide");
+    // Source 1 has 0x1000-0x1080 already; a wider bound, then a narrower
+    // one, in the same source.
     put(
         &mut store,
-        wide,
+        1,
         "function:0x1000",
         "function_bound",
         "0x1000-0x10c0|stop=return",
     );
-    let narrow = second_source(&mut store, "narrow");
     put(
         &mut store,
-        narrow,
+        1,
         "function:0x1000",
         "function_bound",
         "0x1000-0x1040|stop=return",
     );
+    // Another source recovers the same start wider still: containment
+    // follows it, the row of source 1 keeps its own bound.
+    let other = second_source(&mut store, "other");
+    put(
+        &mut store,
+        other,
+        "function:0x1000",
+        "function_bound",
+        "0x1000-0x10f0|stop=return",
+    );
     let (index, _) = nav::open(&store).unwrap();
     let row = index.function_at(0x1000).unwrap().unwrap();
+    assert_eq!(row.source_id, 1);
     assert_eq!(row.size, Some(0xc0));
     assert_eq!(row.bound.as_deref(), Some("0x1000-0x10c0|stop=return"));
     assert_eq!(index.function_containing(0x10a0).unwrap(), Some(0x1000));
+    assert_eq!(index.function_containing(0x10e0).unwrap(), Some(0x1000));
+}
+
+#[test]
+fn competing_renames_give_the_name_the_summaries_give() {
+    // Two actors rename one function, in both orders; the index, patched
+    // and rebuilt, names it as `function_summaries` does.
+    for order in [["zeta", "alpha"], ["alpha", "zeta"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut store) = project(dir.path());
+        drop(nav::open(&store).unwrap());
+        let object = ObjectId::parse("function:0x1000").unwrap();
+        for (actor, name) in ["alice", "bob"].into_iter().zip(order) {
+            put_annotation(&mut store, &object, AnnotationKind::Rename, name, actor).unwrap();
+        }
+        let want = function_summaries(&store)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.address == 0x1000)
+            .unwrap()
+            .name;
+        let (index, status) = nav::open(&store).unwrap();
+        assert_eq!(status, NavStatus::Fresh);
+        assert_eq!(name_at(&index, 0x1000), want, "patched, order {order:?}");
+        drop(index);
+        let rebuilt = nav::rebuild(&store).unwrap();
+        assert_eq!(name_at(&rebuilt, 0x1000), want, "rebuilt, order {order:?}");
+    }
 }
 
 #[test]
@@ -985,4 +1054,20 @@ fn a_nul_in_a_name_query_matches_nothing_without_an_error() {
             .is_empty()
     );
     assert_eq!(index.function_count(Some("al\0loc")).unwrap(), 0);
+}
+
+#[test]
+fn renames_on_two_spellings_give_the_name_the_summaries_give() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, mut store) = project(dir.path());
+    rename(&mut store, "function:0x1000", "usual");
+    rename(&mut store, "function:0x01000", "padded");
+    let want = function_summaries(&store)
+        .unwrap()
+        .into_iter()
+        .find(|f| f.address == 0x1000)
+        .unwrap()
+        .name;
+    let (index, _) = nav::open(&store).unwrap();
+    assert_eq!(name_at(&index, 0x1000), want);
 }

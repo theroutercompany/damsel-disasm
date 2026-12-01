@@ -34,6 +34,8 @@ impl UiServer {
     fn spawn() -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
             .args(["ui", "--no-open", "--port", "0"])
+            // Annotation writes are attributed to this variable's value.
+            .env_remove("DAMSEL_ACTOR")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -109,6 +111,17 @@ fn upload_fixture(client: &Client, server: &UiServer, name: &str) -> Value {
     response.json().expect("upload json")
 }
 
+/// A 64-bit value of a GUI route: an exact `"0x..."` string.
+fn wire_u64(value: &Value) -> u64 {
+    let text = value
+        .as_str()
+        .unwrap_or_else(|| panic!("expected a hex string, got {value}"));
+    let digits = text
+        .strip_prefix("0x")
+        .unwrap_or_else(|| panic!("expected a 0x prefix, got {text}"));
+    u64::from_str_radix(digits, 16).unwrap_or_else(|_| panic!("not hex: {text}"))
+}
+
 fn parse_json(response: Response) -> Value {
     response.json().expect("json body")
 }
@@ -124,7 +137,12 @@ fn ui_upload_returns_metadata_and_default_section() {
     assert_eq!(payload["architecture"], "arm64");
     assert_eq!(payload["defaultSection"], "__TEXT:__text");
     assert!(payload["imageId"].as_str().is_some());
-    assert!(payload["entryPoint"].is_number());
+    // 64-bit values travel as exact strings on the GUI routes.
+    assert!(
+        payload["entryPoint"]
+            .as_str()
+            .is_some_and(|entry| entry.starts_with("0x"))
+    );
     assert!(
         payload["sections"]
             .as_array()
@@ -150,9 +168,7 @@ fn ui_disasm_supports_section_symbol_and_address_targets() {
         .expect("section request");
     assert!(section_response.status().is_success());
     let section_json = parse_json(section_response);
-    let first_address = section_json["instructions"][0]["address"]
-        .as_u64()
-        .expect("section address");
+    let first_address = wire_u64(&section_json["instructions"][0]["address"]);
     assert!(
         section_json["analysis"]["summary"]["basic_block_count"]
             .as_u64()
@@ -193,10 +209,10 @@ fn ui_disasm_supports_section_symbol_and_address_targets() {
         .expect("address request");
     assert!(address_response.status().is_success());
     let address_json = parse_json(address_response);
-    assert_eq!(address_json["start_address"].as_u64(), Some(first_address));
+    assert_eq!(wire_u64(&address_json["start_address"]), first_address);
     assert_eq!(
-        address_json["instructions"][0]["address"].as_u64(),
-        Some(first_address)
+        wire_u64(&address_json["instructions"][0]["address"]),
+        first_address
     );
 
     let bounded_to = first_address + 0x10;
@@ -214,8 +230,8 @@ fn ui_disasm_supports_section_symbol_and_address_targets() {
         .expect("string window request");
     assert!(bounded_response.status().is_success());
     let bounded_json = parse_json(bounded_response);
-    assert_eq!(bounded_json["start_address"].as_u64(), Some(first_address));
-    assert_eq!(bounded_json["window_end"].as_u64(), Some(bounded_to));
+    assert_eq!(wire_u64(&bounded_json["start_address"]), first_address);
+    assert_eq!(wire_u64(&bounded_json["window_end"]), bounded_to);
 }
 
 #[test]
@@ -579,7 +595,7 @@ fn ui_cfg_route_returns_blocks_and_edges() {
 /// Workbench completion (plan feature 20b): the hex route returns
 /// section-resolved rows with hex + ascii, and typed errors off-map.
 #[test]
-fn ui_hex_route_returns_rows() {
+fn ui_hex_route_returns_bytes() {
     let server = UiServer::spawn();
     let client = server.client();
     let payload = upload_fixture(&client, &server, "arm64-symbolized");
@@ -596,13 +612,41 @@ fn ui_hex_route_returns_rows() {
     assert!(response.status().is_success(), "{response:?}");
     let hex = parse_json(response);
     assert_eq!(hex["section"], "__TEXT:__text");
-    let rows = hex["rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 2, "32 bytes = 2 rows of 16");
-    assert_eq!(rows[0]["hex"].as_array().unwrap().len(), 16);
-    assert!(rows[0]["address"].as_str().unwrap().starts_with("0x"));
+    assert_eq!(hex["length"], 32);
+    assert!(hex.get("rows").is_none(), "the row form is gone");
+    let start = hex["address"].as_str().unwrap();
+    assert!(start.starts_with("0x"));
+    let bytes = base64_decode(hex["data"].as_str().expect("data is a string"));
+    assert_eq!(bytes.len(), 32);
+
+    // The bytes are the section's: the first eight instructions, little endian.
+    let listing: Value = client
+        .post(format!(
+            "{}/api/images/{}/disasm",
+            server.base_url, image_id
+        ))
+        .json(&serde_json::json!({
+            "target": { "kind": "section", "value": "__TEXT:__text" },
+            "window": { "limit": 8 },
+            "options": {},
+        }))
+        .send()
+        .expect("disasm request")
+        .json()
+        .expect("disasm json");
+    let expected: Vec<u8> = listing["instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| (row["opcode"].as_u64().unwrap() as u32).to_le_bytes())
+        .collect();
+    assert_eq!(bytes, expected);
 
     // Explicit address inside the section.
-    let at = rows[1]["address"].as_str().unwrap();
+    let at = format!(
+        "{:#x}",
+        u64::from_str_radix(start.trim_start_matches("0x"), 16).unwrap() + 16
+    );
     let response = client
         .get(format!(
             "{}/api/images/{}/hex?address={}&length=16",
@@ -612,7 +656,46 @@ fn ui_hex_route_returns_rows() {
         .expect("hex at address");
     assert!(response.status().is_success());
     let hex = parse_json(response);
-    assert_eq!(hex["address"], *at);
+    assert_eq!(hex["address"], at);
+    assert_eq!(
+        base64_decode(hex["data"].as_str().unwrap()),
+        expected[16..32]
+    );
+
+    // A full window is at least five times smaller than a JSON string per
+    // byte in rows of 16 with an address and an ASCII column.
+    let response = client
+        .get(format!(
+            "{}/api/images/{}/hex?address={}&length=4096",
+            server.base_url, image_id, start
+        ))
+        .send()
+        .expect("large hex request");
+    assert!(response.status().is_success());
+    let body = response.text().expect("hex body");
+    let hex: Value = serde_json::from_str(&body).expect("hex json");
+    let bytes = base64_decode(hex["data"].as_str().unwrap());
+    assert_eq!(hex["length"], bytes.len());
+    assert!(bytes.len() >= 64, "the fixture has a real text section");
+    let row_form: usize = bytes
+        .chunks(16)
+        .map(|chunk| {
+            serde_json::json!({
+                "address": start,
+                "hex": chunk.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>(),
+                "ascii": ".".repeat(chunk.len()),
+            })
+            .to_string()
+            .len()
+                + 1
+        })
+        .sum();
+    assert!(
+        body.len() * 5 <= row_form + 128,
+        "compact body {} bytes, row form {} bytes",
+        body.len(),
+        row_form
+    );
 
     // Off-map addresses are typed 404s.
     let unmapped = client
@@ -763,4 +846,266 @@ fn second_host_header_is_refused() {
         );
         assert!(!two.contains("<html"), "the page was served: {status}");
     }
+}
+
+/// Standard base64 with padding, as the hex route sends it.
+fn base64_decode(text: &str) -> Vec<u8> {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    assert_eq!(text.len() % 4, 0, "padded base64: {text}");
+    let mut out = Vec::new();
+    for group in text.as_bytes().chunks(4) {
+        let mut value = 0u32;
+        let mut filled = 0;
+        for &symbol in group {
+            value <<= 6;
+            if symbol != b'=' {
+                let digit = ALPHABET
+                    .iter()
+                    .position(|&c| c == symbol)
+                    .unwrap_or_else(|| panic!("not base64: {text}"));
+                value |= digit as u32;
+                filled += 1;
+            }
+        }
+        let bytes = value.to_be_bytes();
+        out.extend_from_slice(&bytes[1..filled]);
+    }
+    out
+}
+
+/// Annotations written through the server: add, list, remove, undo. The
+/// CLI reads the same store and sees the same annotations.
+#[test]
+fn annotation_round_trip_and_undo() {
+    let server = UiServer::spawn();
+    let client = server.client();
+    let dir = std::env::temp_dir().join(format!("damsel-ui-annotate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+    let project = analyze_fixture(&dir, "arm64-symbolized");
+    let project_id = encode_segment(&project.display().to_string());
+    let url = format!("{}/api/projects/{project_id}/annotations", server.base_url);
+    let list = || parse_json(client.get(&url).send().expect("list"));
+    let send = |request: reqwest::blocking::RequestBuilder, body: Value| {
+        let response = request.json(&body).send().expect("annotation request");
+        (response.status(), parse_json(response))
+    };
+    let add = |function: &str, kind: &str, value: &str| {
+        send(
+            client.post(&url),
+            serde_json::json!({ "function": function, "kind": kind, "value": value }),
+        )
+    };
+    let entry = |kind: &str, value: &str| {
+        serde_json::json!({
+            "object": "function:0x1000004b8",
+            "address": "0x1000004b8",
+            "kind": kind,
+            "value": value,
+            "actor": "ui",
+        })
+    };
+
+    assert_eq!(
+        list(),
+        serde_json::json!({ "count": 0, "annotations": [] })
+    );
+
+    // A rename by current name, then a comment and a tag by address.
+    let (status, added) = add("_main", "rename", "entry");
+    assert_eq!(status, reqwest::StatusCode::OK, "{added}");
+    assert_eq!(added["annotation"], entry("rename", "entry"));
+    assert!(added["eventSeq"].is_i64());
+    assert!(add("0x1000004b8", "comment", "parses the arguments | first").0.is_success());
+    assert!(add("entry", "tag", "reviewed").0.is_success());
+    let listed = list();
+    assert_eq!(listed["count"], 3);
+    let annotations = listed["annotations"].as_array().expect("annotations");
+    for expected in [
+        entry("rename", "entry"),
+        entry("comment", "parses the arguments | first"),
+        entry("tag", "reviewed"),
+    ] {
+        assert!(annotations.contains(&expected), "{expected} in {listed}");
+    }
+
+    // The rename is the function's name on the other routes.
+    let functions = parse_json(
+        client
+            .get(format!(
+                "{}/api/projects/{project_id}/functions?name=entry",
+                server.base_url
+            ))
+            .send()
+            .expect("functions"),
+    );
+    assert_eq!(functions["functions"][0]["address"], "0x1000004b8");
+
+    // A second rename replaces the first.
+    assert!(add("entry", "rename", "start").0.is_success());
+    let listed = list();
+    assert_eq!(listed["count"], 3);
+    assert!(listed["annotations"].as_array().unwrap().contains(&entry("rename", "start")));
+
+    // Remove one annotation; removing it again finds nothing.
+    let remove = |kind: &str, value: &str| {
+        send(
+            client.delete(&url),
+            serde_json::json!({ "function": "0x1000004b8", "kind": kind, "value": value }),
+        )
+    };
+    let (status, removed) = remove("tag", "reviewed");
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(removed, serde_json::json!({ "removed": true }));
+    let (status, missing) = remove("tag", "reviewed");
+    assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(missing["code"], "annotation_not_found");
+
+    // Undo pops the newest annotation, the second rename, then the comment.
+    let undo = || {
+        let response = client.post(format!("{url}/undo")).send().expect("undo");
+        assert!(response.status().is_success());
+        parse_json(response)
+    };
+    assert_eq!(undo()["annotation"], entry("rename", "start"));
+    assert_eq!(
+        undo()["annotation"],
+        entry("comment", "parses the arguments | first")
+    );
+    assert_eq!(undo(), serde_json::json!({ "annotation": null }));
+    assert_eq!(list()["count"], 0);
+
+    // What the server wrote is what the CLI reads.
+    assert!(add("_main", "comment", "kept").0.is_success());
+    let cli = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+        .env_remove("DAMSEL_ACTOR")
+        .args(["--format", "json", "annotate"])
+        .arg(&project)
+        .arg("--list")
+        .output()
+        .expect("run annotate --list");
+    let cli: Value = serde_json::from_slice(&cli.stdout).expect("cli json");
+    assert_eq!(cli["count"], 1);
+    assert_eq!(cli["annotations"][0]["value"], "kept");
+    assert_eq!(cli["annotations"][0]["actor"], "ui");
+
+    // Requests the server refuses, each with its own code and no write.
+    for (function, kind, value, status, code) in [
+        ("_main", "note", "x", 400, "invalid_args"),
+        ("_main", "comment", "", 400, "invalid_args"),
+        ("_main", "rename", "two\nlines", 400, "invalid_args"),
+        ("_nope", "comment", "x", 404, "function_not_found"),
+        ("0xzz", "comment", "x", 400, "invalid_args"),
+        ("0x+1000004b8", "comment", "x", 400, "invalid_args"),
+        // No function starts here.
+        ("0x1000004bc", "comment", "x", 404, "function_not_found"),
+        ("_main", "tag", " padded ", 400, "invalid_args"),
+        ("_main", "tag", "a\u{202e}b", 400, "invalid_args"),
+        ("_main", "tag", "\u{200b}", 400, "invalid_args"),
+        ("_main", "rename", "0x100000460", 400, "invalid_args"),
+    ] {
+        let (got, body) = add(function, kind, value);
+        assert_eq!(got.as_u16(), status, "{function} {kind}: {body}");
+        assert_eq!(body["code"], code, "{function} {kind}: {body}");
+    }
+    let (status, body) = add("_main", "comment", &"c".repeat(4097));
+    assert_eq!(status.as_u16(), 400, "{body}");
+    assert_eq!(list()["count"], 1);
+
+    // An annotation the CLI wrote in a form the server would not write can
+    // still be removed through the server.
+    let wrote = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+        .env("DAMSEL_ACTOR", "ui")
+        .arg("annotate")
+        .arg(&project)
+        .args(["--function", "_main", "--tag", "two\nlines "])
+        .output()
+        .expect("run annotate --tag");
+    assert!(wrote.status.success());
+    assert_eq!(list()["count"], 2);
+    let (status, removed) = send(
+        client.delete(&url),
+        serde_json::json!({ "function": "_main", "kind": "tag", "value": "two\nlines " }),
+    );
+    assert_eq!(status, reqwest::StatusCode::OK, "{removed}");
+    assert_eq!(list()["count"], 1);
+
+    // Not a project: the one answer every project route gives.
+    let nowhere = format!(
+        "{}/api/projects/{}/annotations",
+        server.base_url,
+        encode_segment(&dir.join("nothing.damsel").display().to_string())
+    );
+    let response = client.get(&nowhere).send().expect("unknown project");
+    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(parse_json(response)["code"], "project_not_found");
+    // No token, no write.
+    let anonymous = http_client()
+        .post(&url)
+        .json(&serde_json::json!({ "function": "_main", "kind": "tag", "value": "x" }))
+        .send()
+        .expect("anonymous");
+    assert!(!anonymous.status().is_success());
+    assert_eq!(list()["count"], 1);
+}
+
+/// The functions of an address window: those that start in it and the one
+/// the window's first address is in.
+#[test]
+fn ui_project_functions_of_a_window() {
+    let server = UiServer::spawn();
+    let client = server.client();
+    let dir = std::env::temp_dir().join(format!("damsel-ui-window-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let project = analyze_fixture(&dir, "arm64-symbolized");
+    let project_id = encode_segment(&project.display().to_string());
+    let starts = |query: &str| -> Vec<String> {
+        let response = client
+            .get(format!(
+                "{}/api/projects/{project_id}/functions?{query}",
+                server.base_url
+            ))
+            .send()
+            .expect("functions request");
+        assert!(response.status().is_success(), "{query}: {response:?}");
+        parse_json(response)["functions"]
+            .as_array()
+            .expect("functions")
+            .iter()
+            .map(|f| f["address"].as_str().expect("address").to_string())
+            .collect()
+    };
+    let all = starts("limit=1000");
+    assert_eq!(
+        all,
+        ["0x100000000", "0x100000460", "0x1000004a0", "0x1000004b8"]
+    );
+    // A window inside the second function up to the start of the third.
+    assert_eq!(
+        starts("from=0x1000004a8&to=0x1000004b8"),
+        ["0x1000004a0", "0x1000004b8"]
+    );
+    // Inside one function only.
+    assert_eq!(starts("from=0x1000004bc&to=0x1000004c0"), ["0x1000004b8"]);
+    // Before the first function: only what starts in the window.
+    assert_eq!(starts("from=0xfff&to=0x100000000"), ["0x100000000"]);
+    assert_eq!(starts("from=0x1000004a0"), ["0x1000004a0", "0x1000004b8"]);
+    let bad = client
+        .get(format!(
+            "{}/api/projects/{project_id}/functions?from=nope",
+            server.base_url
+        ))
+        .send()
+        .expect("bad window");
+    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,7 +1,8 @@
 //! D1 low-level IR (Wave 6; decompiler-ir-strategy §Low-Level IR).
 //!
-//! v1 lift covers the strategy's floor instruction set for arm64
-//! (data movement, arithmetic, loads/stores, direct control flow);
+//! The module holds two lifts, arm64 and x86_64. Each covers a floor
+//! instruction set (data movement, arithmetic, loads/stores, direct
+//! control flow);
 //! anything else lifts as `Unknown` — visible, never guessed. Values
 //! carry widths where the operand names encode them (`x0`/`w0`).
 
@@ -33,12 +34,43 @@ pub enum IrBinOp {
     Shr,
     /// Arithmetic (sign-preserving) shift right — arm64 `asr`.
     Asr,
-    /// Integer/FP division — arm64 `sdiv`/`udiv`/`fdiv`.
+    /// Unsigned division — arm64 `udiv`. Division by zero gives zero.
     Div,
+    /// Signed division — arm64 `sdiv`. Division by zero gives zero.
+    Sdiv,
     /// Element-wise equality mask (SSE pcmpeqb family).
     CmpEq,
     /// Element-wise greater-than mask (SSE pcmpgtb family).
     CmpGt,
+}
+
+impl IrBinOp {
+    /// Value of a signed operator (`Asr`, `Sdiv`) at the width of its
+    /// left operand: 32 bits for a 32-bit register, else 64.
+    pub(crate) fn eval_signed(self, lhs: &IrExpr, left: u64, right: u64) -> u64 {
+        let narrow = matches!(
+            lhs,
+            IrExpr::Value(IrValue::Register(register))
+                if crate::structure::register_width(register) == Some(32)
+        );
+        if narrow {
+            let (left, right) = (left as u32 as i32, right as u32);
+            let value = match self {
+                Self::Asr => left.wrapping_shr(right),
+                _ if right == 0 => 0,
+                _ => left.wrapping_div(right as i32),
+            };
+            u64::from(value as u32)
+        } else {
+            let left = left as i64;
+            let value = match self {
+                Self::Asr => left.wrapping_shr(right as u32),
+                _ if right == 0 => 0,
+                _ => left.wrapping_div(right as i64),
+            };
+            value as u64
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +197,80 @@ fn printable_callee_name(name: &str) -> bool {
             .any(|reserved| name.starts_with(reserved))
 }
 
+/// Width of a load or store in bytes, and whether a load sign-extends.
+/// `bytes == 0` means the lift does not know the width.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemAccess {
+    pub bytes: u8,
+    pub signed: bool,
+}
+
+impl MemAccess {
+    /// An access whose width the lift does not know.
+    pub const UNKNOWN: Self = Self {
+        bytes: 0,
+        signed: false,
+    };
+
+    pub const fn unsigned(bytes: u8) -> Self {
+        Self {
+            bytes,
+            signed: false,
+        }
+    }
+
+    pub const fn signed(bytes: u8) -> Self {
+        Self {
+            bytes,
+            signed: true,
+        }
+    }
+
+    /// The C integer type of the accessed value, when the width has one.
+    pub fn c_type(self) -> Option<&'static str> {
+        Some(match (self.bytes, self.signed) {
+            (1, false) => "uint8_t",
+            (2, false) => "uint16_t",
+            (4, false) => "uint32_t",
+            (8, false) => "uint64_t",
+            (16, false) => "uint128_t",
+            (1, true) => "int8_t",
+            (2, true) => "int16_t",
+            (4, true) => "int32_t",
+            (8, true) => "int64_t",
+            _ => return None,
+        })
+    }
+
+    /// Bytes the emulator reads or writes: the width, or 8 when unknown
+    /// or wider than a register value.
+    pub(crate) fn emulated_bytes(self) -> usize {
+        match self.bytes {
+            1 | 2 | 4 => usize::from(self.bytes),
+            _ => 8,
+        }
+    }
+
+    /// The value a load of `raw` (little-endian bytes of this width,
+    /// zero-padded) leaves in `destination`.
+    pub(crate) fn extend(self, raw: u64, destination: &str) -> u64 {
+        let bits = self.emulated_bytes() as u32 * 8;
+        if !self.signed || bits >= 64 {
+            return raw;
+        }
+        let extended = (((raw << (64 - bits)) as i64) >> (64 - bits)) as u64;
+        // A 32-bit arm64 destination keeps 32 bits.
+        let narrow = destination
+            .strip_prefix('w')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if narrow {
+            extended & 0xffff_ffff
+        } else {
+            extended
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IrStatement {
     Assign {
@@ -174,10 +280,14 @@ pub enum IrStatement {
     Load {
         destination: String,
         address: IrExpr,
+        #[serde(default)]
+        access: MemAccess,
     },
     Store {
         address: IrExpr,
         value: IrExpr,
+        #[serde(default)]
+        access: MemAccess,
     },
     Call {
         target: IrCallTarget,

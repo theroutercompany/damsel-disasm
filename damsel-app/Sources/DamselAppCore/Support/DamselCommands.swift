@@ -12,12 +12,15 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case navigateForward = "navigation.forward"
     case focusInstructionFilter = "navigation.focus_instruction_filter"
     case clearInstructionFilter = "navigation.clear_instruction_filter"
+    case findNext = "navigation.find_next"
+    case findPrevious = "navigation.find_previous"
     case followTarget = "navigation.follow_target"
     case showInHex = "navigation.show_in_hex"
     case showDisassembly = "view.show_disassembly"
     case showPseudocode = "view.show_pseudocode"
     case showGraph = "view.show_graph"
     case showHex = "view.show_hex"
+    case togglePseudocodeSplit = "view.toggle_pseudocode_split"
     case copySelectedAddress = "edit.copy_selected_address"
     case copySelectedInstruction = "edit.copy_selected_instruction"
     case copySelectedRow = "edit.copy_selected_row"
@@ -39,6 +42,74 @@ public struct DamselCommandShortcut: Equatable, Sendable {
     public init(_ keyEquivalent: String, modifiers: Set<Modifier> = [.command]) {
         self.keyEquivalent = keyEquivalent
         self.modifiers = modifiers
+    }
+
+    /// The shortcut as the palette shows it, for example "Shift-Cmd-P"
+    /// or "Cmd-Return". Modifiers come in the macOS order: Control,
+    /// Option, Shift, Command.
+    public var displayText: String {
+        orderedModifiers.map { $0.shortName + "-" }.joined() + keyName
+    }
+
+    /// The shortcut for VoiceOver, for example "Shift Command P".
+    public var spokenText: String {
+        (orderedModifiers.map { $0.spokenName } + [keyName]).joined(separator: " ")
+    }
+
+    private var orderedModifiers: [Modifier] {
+        Modifier.systemOrder.filter { modifiers.contains($0) }
+    }
+
+    /// A name for keys that have no visible character.
+    private var keyName: String {
+        switch keyEquivalent {
+        case "\r":
+            return "Return"
+        case "\t":
+            return "Tab"
+        case " ":
+            return "Space"
+        case ".":
+            return "Period"
+        case ",":
+            return "Comma"
+        case "\u{1b}":
+            return "Escape"
+        case "\u{8}", "\u{7f}":
+            return "Delete"
+        default:
+            return keyEquivalent.uppercased()
+        }
+    }
+}
+
+extension DamselCommandShortcut.Modifier {
+    static let systemOrder: [DamselCommandShortcut.Modifier] = [.control, .option, .shift, .command]
+
+    var shortName: String {
+        switch self {
+        case .command:
+            return "Cmd"
+        case .option:
+            return "Opt"
+        case .shift:
+            return "Shift"
+        case .control:
+            return "Ctrl"
+        }
+    }
+
+    var spokenName: String {
+        switch self {
+        case .command:
+            return "Command"
+        case .option:
+            return "Option"
+        case .shift:
+            return "Shift"
+        case .control:
+            return "Control"
+        }
     }
 }
 
@@ -155,6 +226,19 @@ public enum DamselCommandRegistry {
             shortcut: DamselCommandShortcut("f", modifiers: [.command, .shift]),
             notificationName: .damselClearInstructionFilterCommand
         ),
+        // Find mode marks the matching rows; these step through them.
+        DamselCommandDescriptor(
+            id: .findNext,
+            title: "Find Next",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("g")
+        ),
+        DamselCommandDescriptor(
+            id: .findPrevious,
+            title: "Find Previous",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("g", modifiers: [.command, .shift])
+        ),
         // Return follows a target in the listing itself. A menu item with
         // a plain Return shortcut would take the key from every text field.
         DamselCommandDescriptor(
@@ -192,6 +276,13 @@ public enum DamselCommandRegistry {
             menuPath: ["View"],
             shortcut: DamselCommandShortcut("4")
         ),
+        // Shows the pseudocode beside the listing, or hides it (MAC-F07).
+        DamselCommandDescriptor(
+            id: .togglePseudocodeSplit,
+            title: "Split Listing and Pseudocode",
+            menuPath: ["View"],
+            shortcut: DamselCommandShortcut("2", modifiers: [.command, .option])
+        ),
         DamselCommandDescriptor(
             id: .copySelectedAddress,
             title: "Copy Selected Address",
@@ -216,7 +307,8 @@ public enum DamselCommandRegistry {
             id: .copyDiagnostics,
             title: "Copy Diagnostics",
             menuPath: ["Help"],
-            shortcut: DamselCommandShortcut("d", modifiers: [.command, .option])
+            // Option-Command-D shows and hides the Dock (MAC-D20).
+            shortcut: DamselCommandShortcut("d", modifiers: [.command, .option, .control])
         ),
     ]
 

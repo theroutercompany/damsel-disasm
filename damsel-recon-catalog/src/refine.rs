@@ -13,7 +13,7 @@
 use damsel_project::{
     AnalysisSourceKind, AnnotationKind, ProjectStore, StoreHandle, list_annotations, put_annotation,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// The v1 model identity — appears in provenance and undo scoping.
 pub const MODEL_ACTOR: &str = "model:heuristic-v1";
@@ -121,64 +121,44 @@ impl Refiner for HeuristicRefiner {
 
 /// Collect per-function contexts from a project's facts. Deterministic:
 /// imports sorted by (count desc, name) per function.
+///
+/// An import counts for a function once per instruction that reaches it:
+/// a call through a stub (`stub|to=import:NAME`) or a reference through
+/// its pointer (`import|to=import:NAME`).
 pub fn collect_contexts(store: &StoreHandle) -> Result<Vec<FunctionContext>, String> {
-    let facts = store.facts().map_err(|e| e.to_string())?;
+    let facts = store
+        .facts_of_kinds(&["function_bound", "xref"])
+        .map_err(|e| e.to_string())?;
 
-    // String addresses → values come from string facts; the values live
-    // in the image, so hints come from the xref targets joined against
-    // string addresses with their lengths — the string *content* is not
-    // in the store (privacy by design). Context therefore uses:
-    // (a) imports the function calls, (b) how many strings it references.
-    // Import calls are the strong signal available store-side.
-    let mut import_names: BTreeMap<String, String> = BTreeMap::new();
-    for fact in &facts {
-        if fact.kind.as_str() == "import" {
-            if let Some(object) = &fact.object_id {
-                import_names.insert(object.as_str().to_string(), object.key().to_string());
-            }
-        }
-    }
+    // The string *content* is not in the store (privacy by design), so
+    // the context is (a) the imports the function uses and (b) how many
+    // data references it makes.
 
-    // Bounds for instruction containment.
-    let mut bounds: Vec<(u64, u64)> = Vec::new();
-    for fact in &facts {
-        if fact.kind.as_str() != "function_bound" {
-            continue;
-        }
-        let (Some(start), Some(end)) = (
-            fact.payload
-                .split('-')
-                .next()
-                .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()),
-            fact.payload
-                .split('-')
-                .nth(1)
-                .map(|r| r.split('|').next().unwrap_or(""))
-                .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()),
-        ) else {
-            continue;
-        };
-        if end > start {
-            bounds.push((start, end));
-        }
-    }
-    bounds.sort_unstable();
-    let containing = |address: u64| -> Option<u64> {
-        let index = bounds.partition_point(|(start, _)| *start <= address);
-        if index == 0 {
-            return None;
-        }
-        let (start, end) = bounds[index - 1];
-        (address < end).then_some(start)
-    };
+    // Bounds for instruction containment (nested bounds resolve to the
+    // innermost one that covers the instruction).
+    let bounds = damsel_project::FunctionBounds::from_facts(&facts);
 
     // Per-function context: called imports (named) + string-reference count.
-    let mut called_imports: BTreeMap<u64, BTreeMap<String, usize>> = BTreeMap::new();
+    let mut called_imports: BTreeMap<u64, BTreeMap<&str, usize>> = BTreeMap::new();
     let mut string_refs: BTreeMap<u64, usize> = BTreeMap::new();
+    // An instruction that carries both a `stub` and an `import` xref to
+    // one import uses it once.
+    let mut counted: HashSet<(u64, &str)> = HashSet::new();
     for fact in &facts {
         if fact.kind.as_str() != "xref" {
             continue;
         }
+        let Some((kind, target)) = fact.payload.split_once("|to=") else {
+            continue;
+        };
+        let import = match kind {
+            "stub" | "import" => match target.strip_prefix("import:") {
+                Some(name) if !name.is_empty() => Some(name),
+                _ => continue,
+            },
+            "data" => None,
+            _ => continue,
+        };
         let Some(object) = &fact.object_id else {
             continue;
         };
@@ -186,23 +166,20 @@ pub fn collect_contexts(store: &StoreHandle) -> Result<Vec<FunctionContext>, Str
         else {
             continue;
         };
-        let Some(function) = containing(instruction) else {
+        let Some(function) = bounds.containing(instruction) else {
             continue;
         };
-        if fact.payload.starts_with("call|to=") || fact.payload.starts_with("import|to=") {
-            let target = fact.payload.split("to=").nth(1).unwrap_or("");
-            if let Some(name) = import_names
-                .keys()
-                .find(|key| key.ends_with(&format!(":{target}")))
-            {
-                *called_imports
-                    .entry(function)
-                    .or_default()
-                    .entry(import_names[name].clone())
-                    .or_insert(0) += 1;
+        match import {
+            Some(name) => {
+                if counted.insert((instruction, name)) {
+                    *called_imports
+                        .entry(function)
+                        .or_default()
+                        .entry(name)
+                        .or_insert(0) += 1;
+                }
             }
-        } else if fact.payload.starts_with("data|to=") {
-            *string_refs.entry(function).or_insert(0) += 1;
+            None => *string_refs.entry(function).or_insert(0) += 1,
         }
     }
 
@@ -212,7 +189,7 @@ pub fn collect_contexts(store: &StoreHandle) -> Result<Vec<FunctionContext>, Str
     for summary in summaries {
         let mut imports: Vec<(String, usize)> = called_imports
             .get(&summary.address)
-            .map(|map| map.iter().map(|(k, v)| (k.clone(), *v)).collect())
+            .map(|map| map.iter().map(|(k, v)| (k.to_string(), *v)).collect())
             .unwrap_or_default();
         imports.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         contexts.push(FunctionContext {

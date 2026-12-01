@@ -21,6 +21,9 @@ public enum InstructionFilter {
 
         fields.append(contentsOf: instruction.operands ?? [])
         fields.append(contentsOf: instruction.structuredOperands?.map(\.compactDescription) ?? [])
+        // The same operands with an exact hex `value` in decimal, as the
+        // Inspector shows them.
+        fields.append(contentsOf: instruction.structuredOperands?.map(OperandText.description(of:)) ?? [])
         fields.append(contentsOf: instruction.annotations.map(\.compactDescription))
         fields.append(contentsOf: instruction.recoveredValues.map(\.compactDescription))
 

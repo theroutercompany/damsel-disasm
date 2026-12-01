@@ -108,21 +108,78 @@ pub fn sequence_similarity(left: &FuzzySignature, right: &FuzzySignature) -> f64
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }
-    let mut previous = vec![0usize; b.len() + 1];
-    let mut current = vec![0usize; b.len() + 1];
-    for i in 1..=a.len() {
-        for j in 1..=b.len() {
-            current[j] = if a[i - 1] == b[j - 1] {
-                previous[j - 1] + 1
+    dice(lcs_len(a, b, &mut LcsRows::default()), a.len(), b.len())
+}
+
+/// 2·common/(len_a + len_b). It grows with `common`, so a count that is
+/// at least the LCS gives a value that is at least the similarity.
+fn dice(common: usize, left_len: usize, right_len: usize) -> f64 {
+    (2.0 * common as f64) / (left_len + right_len) as f64
+}
+
+/// The two table rows of [`lcs_len`], kept between calls.
+#[derive(Default)]
+struct LcsRows {
+    previous: Vec<usize>,
+    current: Vec<usize>,
+}
+
+/// Length of the longest common subsequence of `a` and `b`.
+fn lcs_len(a: &[u64], b: &[u64], rows: &mut LcsRows) -> usize {
+    rows.previous.clear();
+    rows.previous.resize(b.len() + 1, 0);
+    rows.current.clear();
+    rows.current.resize(b.len() + 1, 0);
+    for left in a {
+        for (j, right) in b.iter().enumerate() {
+            rows.current[j + 1] = if left == right {
+                rows.previous[j] + 1
             } else {
-                previous[j].max(current[j - 1])
+                rows.previous[j + 1].max(rows.current[j])
             };
         }
-        std::mem::swap(&mut previous, &mut current);
-        current.iter_mut().for_each(|v| *v = 0);
+        std::mem::swap(&mut rows.previous, &mut rows.current);
     }
-    let lcs = previous[b.len()];
-    (2.0 * lcs as f64) / (a.len() + b.len()) as f64
+    rows.previous[b.len()]
+}
+
+/// How many tokens two sorted sequences share, counting repeats. A common
+/// subsequence uses each token of either side once, so no common
+/// subsequence is longer than this.
+fn shared_tokens(left_sorted: &[u64], right_sorted: &[u64]) -> usize {
+    let (mut i, mut j, mut shared) = (0, 0, 0);
+    while i < left_sorted.len() && j < right_sorted.len() {
+        match left_sorted[i].cmp(&right_sorted[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                shared += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    shared
+}
+
+fn sorted_tokens(signature: &FuzzySignature) -> Vec<u64> {
+    let mut tokens = signature.tokens.clone();
+    tokens.sort_unstable();
+    tokens
+}
+
+/// A value that [`sequence_similarity`] never exceeds, from the tokens
+/// the two sides share regardless of order. It costs a merge of two
+/// sorted lists where the similarity costs a table of len_a × len_b.
+pub fn similarity_upper_bound(left: &FuzzySignature, right: &FuzzySignature) -> f64 {
+    if left.tokens.is_empty() || right.tokens.is_empty() {
+        return 0.0;
+    }
+    dice(
+        shared_tokens(&sorted_tokens(left), &sorted_tokens(right)),
+        left.tokens.len(),
+        right.tokens.len(),
+    )
 }
 
 /// One fuzzy-matched pair with its score.
@@ -136,7 +193,8 @@ pub struct FuzzyMatch {
 }
 
 /// Best-mutual-pairs fuzzy matching over the unmatched leftovers of
-/// the exact tier: every cross pair scores, pairs accept greedily by
+/// the exact tier: every cross pair that can reach the threshold scores
+/// (see [`similarity_upper_bound`]), pairs accept greedily by
 /// descending score (each function used at most once), and only pairs
 /// at or above `threshold` survive. Never guesses below the threshold.
 ///
@@ -152,10 +210,31 @@ pub fn match_fuzzy(
     if threshold > 1.0 || threshold.is_nan() {
         return Vec::new();
     }
+    let left_sorted: Vec<Vec<u64>> = left.iter().map(|entry| sorted_tokens(&entry.2)).collect();
+    let right_sorted: Vec<Vec<u64>> = right.iter().map(|entry| sorted_tokens(&entry.2)).collect();
+    let mut rows = LcsRows::default();
     let mut scored: Vec<(f64, usize, usize)> = Vec::new();
     for (i, (_, _, left_sig, _)) in left.iter().enumerate() {
+        let a = &left_sig.tokens;
         for (j, (_, _, right_sig, _)) in right.iter().enumerate() {
-            let score = sequence_similarity(left_sig, right_sig);
+            let b = &right_sig.tokens;
+            let score = if a.is_empty() || b.is_empty() {
+                0.0
+            } else {
+                // Two bounds on the score, cheapest first: the shorter
+                // side's length, then the tokens the sides share. A pair
+                // whose bound is under the threshold cannot reach it.
+                if dice(a.len().min(b.len()), a.len(), b.len()) < threshold
+                    || dice(
+                        shared_tokens(&left_sorted[i], &right_sorted[j]),
+                        a.len(),
+                        b.len(),
+                    ) < threshold
+                {
+                    continue;
+                }
+                dice(lcs_len(a, b, &mut rows), a.len(), b.len())
+            };
             if score >= threshold {
                 scored.push((score, i, j));
             }

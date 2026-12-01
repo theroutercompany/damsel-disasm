@@ -234,6 +234,7 @@ disasm path --symbol symbol extra
 # ui
 ui
 ui --port 65535 --no-open
+ui --project path
 # rejected
 ui --port nope
 ui --port 65536
