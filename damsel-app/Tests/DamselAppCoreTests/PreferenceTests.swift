@@ -132,7 +132,9 @@ final class PreferenceTests: XCTestCase {
         XCTAssertEqual(preferences.defaultDecodeLimit, 1000)
         XCTAssertEqual(preferences.listingFontSize, 13)
 
-        // The number 1 is a limit.
+        // The number 1 is a limit. The flag is removed first: the number 1
+        // equals a true flag, so the store of the system can keep the flag.
+        defaults.removeObject(forKey: PreferenceKey.decodeLimit)
         defaults.set(1, forKey: PreferenceKey.decodeLimit)
         preferences = PreferenceStore(defaults: defaults)
         XCTAssertEqual(preferences.defaultDecodeLimit, 1)
