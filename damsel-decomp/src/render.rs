@@ -25,6 +25,41 @@ pub struct Pseudocode {
     pub function: String,
     pub name: Option<String>,
     pub lines: Vec<PseudocodeLine>,
+    /// Instructions left out of the body because they have no effect on
+    /// it, in address order.
+    #[serde(default)]
+    pub elided: Vec<ElidedInstruction>,
+}
+
+/// An instruction that has no line in the pseudocode body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElidedInstruction {
+    pub address: u64,
+    pub mnemonic: String,
+    /// Why it has no line: `pointer authentication`, `branch target
+    /// marker` or `no operation`.
+    pub reason: String,
+}
+
+fn elided_instructions(function: &IrFunction) -> Vec<ElidedInstruction> {
+    let mut elided: Vec<ElidedInstruction> = function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.statements)
+        .filter_map(crate::ir::elided_instruction)
+        .map(|(mnemonic, address)| ElidedInstruction {
+            address,
+            mnemonic: mnemonic.to_string(),
+            reason: match mnemonic {
+                "bti" | "endbr64" => "branch target marker",
+                "nop" => "no operation",
+                _ => "pointer authentication",
+            }
+            .to_string(),
+        })
+        .collect();
+    elided.sort_by_key(|entry| entry.address);
+    elided
 }
 
 thread_local! {
@@ -234,6 +269,9 @@ fn render_pseudocode_impl(
                 }
                 if let Some(arm) = function.blocks.iter().find(|b| b.id == arm_id) {
                     for statement in &arm.statements {
+                        if crate::ir::elided_instruction(statement).is_some() {
+                            continue;
+                        }
                         let (text, warnings) = render_statement(statement);
                         let mut source = vec![arm.start_address];
                         match statement {
@@ -260,6 +298,9 @@ fn render_pseudocode_impl(
             // The cond block's own statements rendered below continue
             // through the normal path; skip re-rendering its goto line.
             for statement in &block.statements {
+                if crate::ir::elided_instruction(statement).is_some() {
+                    continue;
+                }
                 let (text, warnings) = render_statement(statement);
                 lines.push(PseudocodeLine {
                     indent: 1,
@@ -274,6 +315,9 @@ fn render_pseudocode_impl(
             continue;
         }
         for statement in &block.statements {
+            if crate::ir::elided_instruction(statement).is_some() {
+                continue;
+            }
             let (text, warnings) = render_statement(statement);
             let mut source = vec![block.start_address];
             match statement {
@@ -311,6 +355,7 @@ fn render_pseudocode_impl(
         function: format!("{:#x}", function.entry_address),
         name: name.map(str::to_string),
         lines,
+        elided: elided_instructions(function),
     }
 }
 

@@ -462,8 +462,12 @@ fn lift_instruction(
             (statements, Flags::Unchanged)
         }
         "nop" | "nopl" | "endbr64" => (
-            // Explicit no-ops: consume a statement slot, no effect.
-            vec![assign("_nop", konst(0))],
+            // Explicit no-ops and the CET branch-target marker: no
+            // effect on the modelled body.
+            vec![super::elided_marker(
+                if op == "endbr64" { "endbr64" } else { "nop" },
+                instruction.address,
+            )],
             Flags::Unchanged,
         ),
         // SSE: full-width moves and bitwise operations only. Lane-wise
