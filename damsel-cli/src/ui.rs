@@ -3718,6 +3718,11 @@ async fn disassemble_image(
         },
         false,
         stored.labels(),
+        |row| {
+            image
+                .bytes_for_virtual_range(row.address, usize::from(row.size))
+                .map(|(_, bytes)| bytes)
+        },
     );
     Ok(json_body(StatusCode::OK, body))
 }

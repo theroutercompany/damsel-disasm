@@ -41,8 +41,9 @@ final class MacListingToolsTests: XCTestCase {
         )
     }
 
-    /// An x86_64 row does not carry its bytes, so only the listing form
-    /// is offered there.
+    /// An x86_64 row without `bytes` (from a server that sends none) has
+    /// no instruction word to take them from, so only the listing form is
+    /// offered there.
     func testCopyAsBytesIsRefusedWhereBytesAreUnknown() throws {
         let rows = try sampleRows()
 
