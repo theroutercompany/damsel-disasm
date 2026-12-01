@@ -32,7 +32,7 @@ pub(crate) struct ObserveArgs {
 pub(crate) enum ObserveCommand {
     /// One snapshot of a running process: modules, threads, memory
     #[command(
-        long_about = "One snapshot of a running process: its modules, its threads, and a summary of its memory.\n\nEvery mapped file is listed as a module with its extent, its load bias, and whether the file now at that path is the file that is mapped. A file that was deleted or replaced on disk is listed with that reason, and nothing is placed in it.\n\nEvery thread is listed with its state and CPU time. For a thread that waits in a system call the output gives the call number and the place it was called from: module, static address, and function. The function name comes from the project beside the module (`<file>.damsel`) or from a project given with `--project`, and otherwise from the symbol table of the file. The output says which.\n\nThe memory summary lists the mappings that can be written and executed, and the executable mappings with no file on disk behind them.\n\nReads `/proc/<PID>` only: the process is not stopped and no tracer is attached. Where the kernel hides thread positions from this user, `observe check` says why.\n\nExit codes:\n  0 => success\n  1 => typed command error (`process_not_found`, `permission_denied`, `unsupported_platform`, `project_not_found`)\n  2 => argument parsing failure"
+        long_about = "One snapshot of a running process: its modules, its threads, and a summary of its memory.\n\nEvery mapped file is listed as a module with its extent, its load bias, and whether the file now at that path is the file that is mapped. A file that was deleted or replaced on disk is listed with that reason, and nothing is placed in it. A module file over 1 GiB is listed as over the limit and not read, and so is a file that would take the files read for one snapshot past 4 GiB.\n\nEvery thread is listed with its state and CPU time. For a thread that waits in a system call the output gives the call number and the place it was called from: module, static address, and function. The function name comes from the project beside the module (`<file>.damsel`) or from a project given with `--project`, and otherwise from the symbol table of the file. The output says which.\n\nThe memory summary lists the mappings that can be written and executed, and the executable mappings with no file on disk behind them.\n\nReads `/proc/<PID>` only: the process is not stopped and no tracer is attached. Where the kernel hides thread positions from this user, `observe check` says why.\n\nExit codes:\n  0 => success\n  1 => typed command error (`process_not_found`, `permission_denied`, `unsupported_platform`, `project_not_found`)\n  2 => argument parsing failure"
     )]
     Snapshot {
         /// Process id
@@ -44,7 +44,7 @@ pub(crate) enum ObserveCommand {
     },
     /// Report the tracing tools installed and what the kernel allows
     #[command(
-        long_about = "Report what this machine allows for observation.\n\nLists the tracing tools found on `PATH` with their versions (strace, perf, bpftrace, gdb, lldb, frida, valgrind, rr, uftrace), the kernel settings `kernel.perf_event_paranoid` and `kernel.yama.ptrace_scope`, the rights of this user, and from those what may be observed and the command that allows what is refused.\n\nRuns nothing but each tool with its version flag. Changes no setting. Exits with 0 whatever it finds."
+        long_about = "Report what this machine allows for observation.\n\nLists the tracing tools found on `PATH` with their versions (strace, perf, bpftrace, gdb, lldb, frida, valgrind, rr, uftrace), the kernel settings `kernel.perf_event_paranoid` and `kernel.yama.ptrace_scope`, the rights of this user, and from those what may be observed and the command that allows what is refused. Inside a user namespace other than the initial one (a rootless container, `unshare -r`) the capabilities of this process count for the processes of that namespace only.\n\nRuns nothing but each tool with its version flag. Changes no setting. Exits with 0 whatever it finds."
     )]
     Check,
 }
@@ -584,6 +584,14 @@ fn check_text(tools: &[ToolReport], settings: &KernelSettings, access: Option<&A
         "  effective user id = {}  capabilities = {}\n",
         setting(settings.effective_uid.map(|value| value.to_string())),
         setting(settings.capabilities.map(|value| format!("{value:#x}")))
+    ));
+    out.push_str(&format!(
+        "  user namespace = {}\n",
+        match settings.initial_user_namespace {
+            Some(true) => "the initial one",
+            Some(false) => "not the initial one: capabilities hold inside it only",
+            None => "not known",
+        }
     ));
 
     out.push_str(&format!(

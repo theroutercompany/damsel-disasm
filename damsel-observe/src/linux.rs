@@ -132,17 +132,14 @@ fn thread_snapshot(root: &str, pid: u32, tid: u32) -> Result<ThreadSnapshot, Obs
 /// path.
 pub(crate) struct ProcessFiles {
     views: Vec<String>,
-    #[allow(dead_code)] // applied by the change that follows these tests
     limits: ReadLimits,
     /// Bytes read from module files so far.
-    #[allow(dead_code)] // counted by the change that follows these tests
     read: u64,
 }
 
 /// How much of the module files one snapshot reads. The files are the
 /// choice of the observed process, which can map a file of any size.
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)] // applied by the change that follows these tests
 struct ReadLimits {
     /// The largest file read as an image, in bytes.
     file: u64,
@@ -186,28 +183,80 @@ const NO_WAIT: i32 = 0o4000;
 /// First bytes of an ELF file.
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 
-/// Read `file` as an image when it starts like one. A mapped file can
-/// be data of any size: only an image is read whole.
-fn read_image(mut file: std::fs::File, path: &str) -> Result<ModuleImage, String> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    let read = file
-        .by_ref()
-        .take(ELF_MAGIC.len() as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read the file: {error}"))?;
-    if read < ELF_MAGIC.len() || bytes != ELF_MAGIC {
-        return Err("not an ELF file".to_string());
+/// Why a mapped file gave no image.
+enum NoImage {
+    /// It is not an image this crate reads, or it could not be read.
+    Not(String),
+    /// It starts like an image and was left unread for its size.
+    OverLimit(String),
+}
+
+fn mebibytes(bytes: u64) -> String {
+    format!("{} MiB", bytes.div_ceil(1 << 20))
+}
+
+impl ProcessFiles {
+    /// Read `file`, of `size` bytes, as an image when it starts like
+    /// one. A mapped file can be data of any size: only its first bytes
+    /// are read to tell. An image is read whole, so its size is held
+    /// against the limits first, and the read itself stops at the limit
+    /// for a file that grows meanwhile.
+    fn read_image(
+        &mut self,
+        mut file: std::fs::File,
+        size: u64,
+        path: &str,
+    ) -> Result<ModuleImage, NoImage> {
+        use std::io::Read;
+        let cannot_read = |error| NoImage::Not(format!("cannot read the file: {error}"));
+        let mut bytes = Vec::new();
+        let read = file
+            .by_ref()
+            .take(ELF_MAGIC.len() as u64)
+            .read_to_end(&mut bytes)
+            .map_err(cannot_read)?;
+        self.read = self.read.saturating_add(read as u64);
+        if read < ELF_MAGIC.len() || bytes != ELF_MAGIC {
+            return Err(NoImage::Not("not an ELF file".to_string()));
+        }
+
+        let over_file = |size: u64| {
+            NoImage::OverLimit(format!(
+                "the file is {}: an image over {} is not read",
+                mebibytes(size),
+                mebibytes(self.limits.file)
+            ))
+        };
+        if size > self.limits.file {
+            return Err(over_file(size));
+        }
+        let left = self.limits.snapshot.saturating_sub(self.read - read as u64);
+        if size > left {
+            return Err(NoImage::OverLimit(format!(
+                "the file is {}: with the module files read before it that is more than the {} one snapshot reads",
+                mebibytes(size),
+                mebibytes(self.limits.snapshot)
+            )));
+        }
+        // One byte past the limit tells a file that grew from one that
+        // fits.
+        let most = self.limits.file.min(left);
+        let rest = file
+            .take((most - read as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(cannot_read)?;
+        self.read = self.read.saturating_add(rest as u64);
+        if bytes.len() as u64 > most {
+            return Err(over_file(bytes.len() as u64));
+        }
+        let image = damsel_elf::load_bytes(Some(path.to_string()), bytes)
+            .map_err(|error| NoImage::Not(format!("not an ELF file this build reads: {error}")))?;
+        Ok(ModuleImage {
+            layout: module_layout(&image),
+            symbols: SymbolIndex::from_elf(&image),
+            build_id: image.build_id.clone(),
+        })
     }
-    file.read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read the file: {error}"))?;
-    let image = damsel_elf::load_bytes(Some(path.to_string()), bytes)
-        .map_err(|error| format!("not an ELF file this build reads: {error}"))?;
-    Ok(ModuleImage {
-        layout: module_layout(&image),
-        symbols: SymbolIndex::from_elf(&image),
-        build_id: image.build_id.clone(),
-    })
 }
 
 impl ModuleLoader for ProcessFiles {
@@ -222,7 +271,7 @@ impl ModuleLoader for ProcessFiles {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let mut other_inode = None;
         let mut failure = None;
-        for view in &self.views {
+        for view in self.views.clone() {
             let candidate = format!("{view}{path}");
             // Look before opening: the path can name a device or a
             // pipe, and opening one of those can block or have effects.
@@ -263,12 +312,13 @@ impl ModuleLoader for ProcessFiles {
                 other_inode.get_or_insert(metadata.ino());
                 continue;
             }
-            let (image, detail) = match read_image(file, path) {
-                Ok(image) => (Some(image), None),
-                Err(detail) => (None, Some(detail)),
+            let (state, image, detail) = match self.read_image(file, metadata.len(), path) {
+                Ok(image) => (FileState::Same, Some(image), None),
+                Err(NoImage::Not(detail)) => (FileState::Same, None, Some(detail)),
+                Err(NoImage::OverLimit(detail)) => (FileState::OverLimit, None, Some(detail)),
             };
             return ModuleFile {
-                state: FileState::Same,
+                state,
                 opened_at: Some(candidate),
                 detail,
                 image,

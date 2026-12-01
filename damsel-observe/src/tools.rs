@@ -469,7 +469,13 @@ const CAP_SYS_ADMIN: u64 = 1 << 21;
 const CAP_PERFMON: u64 = 1 << 38;
 
 const AS_ROOT: &str = "run the command as root (`sudo damsel observe ...`)";
+const OUTSIDE_NAMESPACE: &str =
+    "run the command as root outside this user namespace (on the host: `sudo damsel observe ...`)";
 const LOWER_YAMA: &str = "`sudo sysctl kernel.yama.ptrace_scope=0`, or run the command as root";
+const LOWER_PERF: &str = "`sudo sysctl kernel.perf_event_paranoid=2`, or run the command as root";
+// A setting of the machine is changed from the initial user namespace.
+const LOWER_YAMA_OUTSIDE: &str = "outside this user namespace (on the host): `sudo sysctl kernel.yama.ptrace_scope=0`, or run the command as root there";
+const LOWER_PERF_OUTSIDE: &str = "outside this user namespace (on the host): `sudo sysctl kernel.perf_event_paranoid=2`, or run the command as root there";
 
 fn ability(
     id: &'static str,
@@ -510,21 +516,43 @@ fn ability(
 ///   space while `perf_event_paranoid` is at most 2; Debian and Ubuntu
 ///   add higher values that refuse every use.
 ///
+/// - A capability set holds in the user namespace of the process. In
+///   the namespace the system booted with, that is the whole machine.
+///   In any other (`unshare -r`, a rootless container) `CAP_SYS_PTRACE`
+///   holds for the processes of that namespace only, and the kernel
+///   does not take `CAP_PERFMON` or `CAP_SYS_ADMIN` from it for
+///   performance events at all.
+///
 /// The privileged tier is `CAP_SYS_PTRACE` together with `CAP_PERFMON`
-/// or `CAP_SYS_ADMIN`. Where the capability set could not be read,
-/// user id 0 stands for both.
+/// or `CAP_SYS_ADMIN`, in the initial user namespace. Where the
+/// capability set could not be read, user id 0 stands for both there.
+/// Where the namespace could not be told, it is taken for the initial
+/// one.
 pub fn access(settings: &KernelSettings) -> Access {
-    let (may_trace, may_sample) = match settings.capabilities {
+    let in_namespace = settings.initial_user_namespace == Some(false);
+    let (may_trace, has_perf) = match settings.capabilities {
         Some(set) => (
             set & CAP_SYS_PTRACE != 0,
             set & (CAP_PERFMON | CAP_SYS_ADMIN) != 0,
         ),
         None => {
-            let root = settings.effective_uid == Some(0);
+            // User id 0 of a namespace is any user of the machine.
+            let root = settings.effective_uid == Some(0) && !in_namespace;
             (root, root)
         }
     };
+    let may_sample = has_perf && !in_namespace;
     let privileged = may_trace && may_sample;
+    let (lower_yama, lower_perf, way_up) = if in_namespace {
+        (LOWER_YAMA_OUTSIDE, LOWER_PERF_OUTSIDE, OUTSIDE_NAMESPACE)
+    } else {
+        (LOWER_YAMA, LOWER_PERF, AS_ROOT)
+    };
+    let has_ptrace = if in_namespace {
+        "this process has CAP_SYS_PTRACE in this user namespace: it holds for the processes of this user namespace, not for the rest of the machine"
+    } else {
+        "this process has CAP_SYS_PTRACE"
+    };
     let scope = settings.ptrace_scope;
     let scope_text = match scope {
         Some(scope) => format!("kernel.yama.ptrace_scope is {scope}"),
@@ -538,18 +566,18 @@ pub fn access(settings: &KernelSettings) -> Access {
             format!("{scope_text}: a user may inspect their own processes"),
             None,
         ),
-        Some(1 | 2) if may_trace => (true, "this process has CAP_SYS_PTRACE".to_string(), None),
+        Some(1 | 2) if may_trace => (true, has_ptrace.to_string(), None),
         Some(1) => (
             false,
             format!(
                 "{scope_text}: only an ancestor of a process, or a process it names, may inspect it"
             ),
-            Some(LOWER_YAMA),
+            Some(lower_yama),
         ),
         Some(2) => (
             false,
             format!("{scope_text}: only a process with CAP_SYS_PTRACE may inspect another"),
-            Some(LOWER_YAMA),
+            Some(lower_yama),
         ),
         Some(_) => (
             false,
@@ -563,13 +591,13 @@ pub fn access(settings: &KernelSettings) -> Access {
             format!("{scope_text}: a program may be traced by the process that starts it"),
             None,
         ),
-        Some(2) if may_trace => (true, "this process has CAP_SYS_PTRACE".to_string(), None),
+        Some(2) if may_trace => (true, has_ptrace.to_string(), None),
         Some(2) => (
             false,
             format!(
                 "{scope_text}: only a process with CAP_SYS_PTRACE may trace, its own children included"
             ),
-            Some(LOWER_YAMA),
+            Some(lower_yama),
         ),
         Some(_) => (
             false,
@@ -595,7 +623,7 @@ pub fn access(settings: &KernelSettings) -> Access {
             format!(
                 "kernel.perf_event_paranoid is {level}: performance events are refused to users"
             ),
-            Some("`sudo sysctl kernel.perf_event_paranoid=2`, or run the command as root"),
+            Some(lower_perf),
         ),
         None => (
             false,
@@ -616,10 +644,12 @@ pub fn access(settings: &KernelSettings) -> Access {
                 "process_state",
                 "memory map and thread list of a running process",
                 true,
-                if may_trace {
-                    "any process: this process has CAP_SYS_PTRACE"
-                } else {
-                    "processes of the same user"
+                match (may_trace, in_namespace) {
+                    (true, false) => "any process: this process has CAP_SYS_PTRACE",
+                    (true, true) => {
+                        "processes of this user namespace: the capabilities of this process hold inside it, not for the rest of the machine"
+                    }
+                    (false, _) => "processes of the same user",
                 },
                 None,
             ),
@@ -657,13 +687,15 @@ pub fn access(settings: &KernelSettings) -> Access {
                 privileged,
                 if privileged {
                     "this process has CAP_SYS_PTRACE and one of CAP_PERFMON, CAP_SYS_ADMIN"
+                } else if in_namespace {
+                    "needs root, or the CAP_SYS_PTRACE and CAP_PERFMON capabilities, in the initial user namespace: the kernel does not take them from this user namespace"
                 } else {
                     "needs root, or the CAP_SYS_PTRACE and CAP_PERFMON capabilities"
                 },
-                Some(AS_ROOT),
+                Some(way_up),
             ),
         ],
-        next_tier: (!privileged).then(|| AS_ROOT.to_string()),
+        next_tier: (!privileged).then(|| way_up.to_string()),
     }
 }
 

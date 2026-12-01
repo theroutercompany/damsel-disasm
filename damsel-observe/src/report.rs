@@ -97,7 +97,7 @@ pub struct FunctionName {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Unresolved {
     /// Stable code: `not_mapped`, `no_file`, `file_deleted`,
-    /// `file_replaced`, `file_unreadable`, `not_an_image`,
+    /// `file_replaced`, `file_unreadable`, `file_over_limit`, `not_an_image`,
     /// `layout_mismatch`, `outside_segments`, `ambiguous_layout`,
     /// `no_load_segments`, `too_many_segments`.
     pub reason: &'static str,
@@ -322,11 +322,18 @@ fn place(regions: &[MemoryRegion], modules: &[Module<'_>], address: u64) -> Plac
                 detail("the path names another file"),
             );
         }
-        (FileState::Unreadable | FileState::OverLimit, _) => {
+        (FileState::Unreadable, _) => {
             return unresolved(
                 Some(path),
                 "file_unreadable",
                 detail("the file could not be read"),
+            );
+        }
+        (FileState::OverLimit, _) => {
+            return unresolved(
+                Some(path),
+                "file_over_limit",
+                detail("the file is larger than one snapshot reads"),
             );
         }
         (FileState::Same, None) => {
