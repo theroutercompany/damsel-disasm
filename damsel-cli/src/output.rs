@@ -1802,52 +1802,48 @@ fn disassembly_header_text(view: &DisassemblyView<'_>) -> String {
     )
 }
 
-/// One line of the text output per instruction.
+/// One line of the text output per instruction: the address, the opcode,
+/// the instruction as `DecodedInstruction::render` prints it, and the
+/// comments after ` ; `, joined by ` | `. The parts are written straight to
+/// `out`, without a string for the operand list or for the comments.
 fn write_disassembly_lines_text(
     out: &mut impl io::Write,
     instructions: &[DecodedInstruction],
     render_options: DisassemblyRenderOptions,
 ) -> io::Result<()> {
     for instruction in instructions {
-        let rendered = instruction.render();
-        let mut comments = Vec::new();
+        write!(
+            out,
+            "{:>#18x}  {:08x}  {}",
+            instruction.address, instruction.opcode, instruction.mnemonic
+        )?;
+        for (index, operand) in instruction.operands.iter().enumerate() {
+            out.write_all(if index == 0 { b" " } else { b", " })?;
+            write!(out, "{operand}")?;
+        }
+        let mut separator: &[u8] = b" ; ";
         if render_options.include_annotations {
-            comments.extend(instruction.annotations.iter().map(ToString::to_string));
+            for annotation in &instruction.annotations {
+                out.write_all(separator)?;
+                separator = b" | ";
+                write!(out, "{annotation}")?;
+            }
         }
         if render_options.include_references {
-            comments.extend(
-                instruction
-                    .references
-                    .iter()
-                    .map(reference_to_text)
-                    .map(|value| format!("ref {value}")),
-            );
+            for reference in &instruction.references {
+                out.write_all(separator)?;
+                separator = b" | ";
+                write!(out, "ref {}", reference_to_text(reference))?;
+            }
         }
         if render_options.include_values {
-            comments.extend(
-                instruction
-                    .recovered_values
-                    .iter()
-                    .map(recovered_value_to_text)
-                    .map(|value| format!("value {value}")),
-            );
+            for value in &instruction.recovered_values {
+                out.write_all(separator)?;
+                separator = b" | ";
+                write!(out, "value {}", recovered_value_to_text(value))?;
+            }
         }
-        if comments.is_empty() {
-            writeln!(
-                out,
-                "{:>#18x}  {:08x}  {}",
-                instruction.address, instruction.opcode, rendered
-            )?;
-        } else {
-            writeln!(
-                out,
-                "{:>#18x}  {:08x}  {} ; {}",
-                instruction.address,
-                instruction.opcode,
-                rendered,
-                comments.join(" | ")
-            )?;
-        }
+        out.write_all(b"\n")?;
     }
     Ok(())
 }

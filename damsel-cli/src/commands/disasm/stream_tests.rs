@@ -346,6 +346,67 @@ fn streamed_disassembly_matches_the_whole_window_on_every_fixture() {
     assert!(total.whole_window >= images * 15, "{total:?}");
 }
 
+/// A text line is written part by part. It must be the address, the opcode
+/// and the instruction as `DecodedInstruction::render` prints it, followed
+/// by the annotations after ` ; `, joined by ` | `. (The words of a
+/// reference and of a recovered value are pinned by the snapshots and by
+/// `tests/cli_text_stdout.rs`.)
+#[test]
+fn streamed_disassembly_text_lines_are_the_rendered_instructions() {
+    let (mut lines, mut with_operands, mut with_comments) = (0, 0, 0);
+    for path in fixture_files() {
+        let Ok(image) = load_image(path) else {
+            continue;
+        };
+        for flags in [RENDER_VARIANTS[0], RENDER_VARIANTS[1]] {
+            let Ok(execution) = execute_disassembly(
+                &image,
+                section_target(SECTION),
+                !flags.no_annotations,
+                false,
+            ) else {
+                continue;
+            };
+            let mut expected = String::new();
+            for instruction in &execution.instructions {
+                let comments: Vec<String> = instruction
+                    .annotations
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                assert!(flags.no_annotations <= comments.is_empty());
+                expected.push_str(&format!(
+                    "{:>#18x}  {:08x}  {}",
+                    instruction.address,
+                    instruction.opcode,
+                    instruction.render()
+                ));
+                if !comments.is_empty() {
+                    expected.push_str(" ; ");
+                    expected.push_str(&comments.join(" | "));
+                    with_comments += 1;
+                }
+                expected.push('\n');
+                lines += 1;
+                if instruction.operands.len() > 1 {
+                    with_operands += 1;
+                }
+            }
+            for tuning in [StreamTuning::for_host(), SMALL_ROUNDS] {
+                let listed = listing(&image, section_target(SECTION), flags, &text(), tuning)
+                    .expect("listing");
+                let listed = String::from_utf8(listed.bytes).expect("utf8 listing");
+                let (_header, rows) = listed.split_once('\n').expect("header line");
+                assert!(rows == expected, "{flags:?} {tuning:?}: lines differ");
+            }
+        }
+    }
+    // The comparison is empty if the fixtures stop loading.
+    assert!(lines > 5_000, "{lines} lines");
+    assert!(with_operands > 2_000, "{with_operands} lines with operands");
+    assert!(with_comments > 500, "{with_comments} lines with comments");
+}
+
 const TEXT_ADDRESS: u64 = 0x1_0000_4000;
 
 const NOP: u32 = 0xd503_201f;

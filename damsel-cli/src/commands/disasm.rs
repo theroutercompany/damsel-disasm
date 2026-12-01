@@ -244,8 +244,7 @@ fn write_disasm(
 
 /// Instructions per chunk of a streamed listing: 4 KiB of code. The decoder
 /// keeps about 2 KiB of working memory per instruction of the window it is
-/// given, so this bounds a worker at a few MiB, and a rendered chunk of text
-/// fits the stdout buffer.
+/// given, so this bounds a worker at a few MiB.
 const STREAM_CHUNK_INSTRUCTIONS: usize = 1024;
 
 /// The most threads a streamed listing uses.
