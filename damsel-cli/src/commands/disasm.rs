@@ -9,6 +9,7 @@ use damsel_core::{
 };
 use damsel_macho::{analyze_disassembly_with_image, disassemble_v2};
 use std::collections::BTreeMap;
+use std::io;
 use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
 
@@ -91,9 +92,8 @@ pub(crate) fn handle_disasm(
         analysis,
     } = args;
     let image = load_image(path)?;
-    let execution = execute_disassembly(
-        &image,
-        DisasmFlagArgs {
+    let request = DisasmRequest {
+        target: DisasmFlagArgs {
             symbol,
             swift_symbol,
             addr,
@@ -107,33 +107,95 @@ pub(crate) fn handle_disasm(
             from,
             to,
         },
-        !no_annotations,
-        show_values || analysis,
-    )?;
+        no_annotations,
+        show_references,
+        show_values,
+        analysis,
+    };
+    let text_analysis = output::with_buffered_stdout(|out| {
+        match write_disasm(out, &image, request, output_settings) {
+            Ok(text_analysis) => Ok(Ok(text_analysis)),
+            Err(DisasmWriteError::Command(error)) => Ok(Err(error)),
+            Err(DisasmWriteError::Write(error)) => Err(error),
+        }
+    })?;
+    // The analysis block of the text output prints with `println!`; the
+    // lines before it have been flushed by then.
+    if let Some(analysis) = &text_analysis {
+        output::print_disassembly_analysis_text(analysis);
+    }
+    Ok(())
+}
 
+/// One `disasm` request for a loaded image.
+struct DisasmRequest {
+    target: DisasmFlagArgs,
+    no_annotations: bool,
+    show_references: bool,
+    show_values: bool,
+    analysis: bool,
+}
+
+/// Why a listing was not written to its end.
+#[derive(Debug)]
+enum DisasmWriteError {
+    /// The request failed.
+    Command(CliRunError),
+    /// The writer failed.
+    Write(io::Error),
+}
+
+impl From<CliRunError> for DisasmWriteError {
+    fn from(error: CliRunError) -> Self {
+        Self::Command(error)
+    }
+}
+
+impl From<io::Error> for DisasmWriteError {
+    fn from(error: io::Error) -> Self {
+        Self::Write(error)
+    }
+}
+
+/// Writes the answer to `request`, except the analysis block of the text
+/// output. That block is returned: the text output prints it after the
+/// lines, the JSON output holds it already.
+fn write_disasm(
+    out: &mut impl io::Write,
+    image: &BinaryImage,
+    request: DisasmRequest,
+    output_settings: &output::OutputSettings,
+) -> Result<Option<DisassemblyAnalysis>, DisasmWriteError> {
+    let DisasmRequest {
+        target,
+        no_annotations,
+        show_references,
+        show_values,
+        analysis,
+    } = request;
+    let include_annotations = !no_annotations;
+    let include_value_flow = show_values || analysis;
+    let render_options = output::DisassemblyRenderOptions {
+        include_annotations,
+        include_references: show_references,
+        include_values: show_values,
+    };
+    let execution = execute_disassembly(image, target, include_annotations, include_value_flow)?;
     let analysis = analysis.then(|| {
         analyze_disassembly_with_image(
-            &image,
+            image,
             execution.target.clone(),
             execution.start_address,
             execution.end_address,
             &execution.instructions,
         )
     });
-
-    output::print_disassembly(
-        analysis
-            .as_ref()
-            .map(|analysis| execution.view_with_analysis(analysis))
-            .unwrap_or_else(|| execution.view()),
-        output::DisassemblyRenderOptions {
-            include_annotations: !no_annotations,
-            include_references: show_references,
-            include_values: show_values,
-        },
-        output_settings,
-    );
-    Ok(())
+    let view = match &analysis {
+        Some(analysis) => execution.view_with_analysis(analysis),
+        None => execution.view(),
+    };
+    output::write_disassembly(out, &view, render_options, output_settings)?;
+    Ok(analysis.filter(|_| output_settings.format == output::OutputFormat::Text))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -811,11 +873,15 @@ pub(crate) fn execute_disassembly(
     )
     .map_err(map_disasm_error)?;
 
-    let instructions = filter_instructions(
-        &result.instructions,
-        disasm_plan.window_start,
-        disasm_plan.window_end,
-    );
+    // Rows outside the requested window are dropped where they are; the
+    // rows that stay are not copied.
+    let mut instructions = result.instructions;
+    instructions.retain(|instruction| {
+        instruction.address >= disasm_plan.window_start
+            && disasm_plan
+                .window_end
+                .is_none_or(|end| instruction.address < end)
+    });
     let bytes_len = match disasm_plan.window_end {
         Some(end) => end.saturating_sub(disasm_plan.window_start) as usize,
         None => infer_bytes_len(disasm_plan.window_start, None, &instructions),
@@ -840,20 +906,6 @@ pub(crate) fn execute_disassembly(
         window_end: disasm_plan.window_end,
         instructions,
     })
-}
-
-pub(crate) fn filter_instructions(
-    instructions: &[DecodedInstruction],
-    from: u64,
-    to: Option<u64>,
-) -> Vec<DecodedInstruction> {
-    instructions
-        .iter()
-        .filter(|instruction| {
-            instruction.address >= from && to.is_none_or(|end| instruction.address < end)
-        })
-        .cloned()
-        .collect()
 }
 
 pub(crate) fn infer_bytes_len(

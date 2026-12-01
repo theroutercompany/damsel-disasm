@@ -1585,11 +1585,12 @@ pub(crate) fn print_slices(image: &BinaryImage, output: &OutputSettings) {
 
 /// Stdout behind one lock and one buffer, for a printer that writes a line
 /// per item.
-type BufferedStdout = BufWriter<StdoutLock<'static>>;
+pub(crate) type BufferedStdout = BufWriter<StdoutLock<'static>>;
 
 const STDOUT_BUFFER_BYTES: usize = 64 * 1024;
 
-/// Runs `print` on a locked, buffered stdout and flushes it before returning.
+/// Runs `print` on a locked, buffered stdout, flushes it and returns what
+/// `print` returned.
 ///
 /// `println!` locks stdout and makes one `write` call for every line, which is
 /// the main cost of a long listing. Here the lines leave in blocks of
@@ -1601,13 +1602,18 @@ const STDOUT_BUFFER_BYTES: usize = 64 * 1024;
 /// status 101). A closed pipe needs no handling here: the commands that print
 /// listings run with the default SIGPIPE action, which ends the process at
 /// the failing write.
-fn with_buffered_stdout(print: impl FnOnce(&mut BufferedStdout) -> io::Result<()>) {
+pub(crate) fn with_buffered_stdout<T>(
+    print: impl FnOnce(&mut BufferedStdout) -> io::Result<T>,
+) -> T {
     let mut out = BufWriter::with_capacity(STDOUT_BUFFER_BYTES, io::stdout().lock());
-    if let Err(error) = print(&mut out).and_then(|()| out.flush()) {
-        // Give up what is still buffered, so that dropping the writer during
-        // the unwind does not write a second time after the error.
-        drop(out.into_parts());
-        panic!("failed printing to stdout: {error}");
+    match print(&mut out).and_then(|value| out.flush().map(|()| value)) {
+        Ok(value) => value,
+        Err(error) => {
+            // Give up what is still buffered, so that dropping the writer
+            // during the unwind does not write a second time after the error.
+            drop(out.into_parts());
+            panic!("failed printing to stdout: {error}");
+        }
     }
 }
 
@@ -1616,58 +1622,66 @@ pub(crate) fn print_disassembly(
     render_options: DisassemblyRenderOptions,
     output: &OutputSettings,
 ) {
-    match output.format {
-        OutputFormat::Text => {
-            with_buffered_stdout(|out| print_disassembly_lines_text(out, &view, render_options));
-            // The analysis block prints with `println!`; the lines above have
-            // been flushed by then.
-            if let Some(analysis) = view.analysis {
-                print_disassembly_analysis_text(analysis);
-            }
-        }
-        OutputFormat::Json => emit_json_response(
-            "disasm",
-            &DisasmJsonDto {
-                view,
-                render_options,
-            },
-            output,
-        ),
+    with_buffered_stdout(|out| write_disassembly(out, &view, render_options, output));
+    // The analysis block of the text output prints with `println!`; the
+    // lines above have been flushed by then.
+    if output.format == OutputFormat::Text
+        && let Some(analysis) = view.analysis
+    {
+        print_disassembly_analysis_text(analysis);
     }
 }
 
-/// The header line and one line per instruction.
-fn print_disassembly_lines_text(
-    out: &mut BufferedStdout,
+/// Writes what `print_disassembly` prints, except the analysis block of the
+/// text output. Text: the header line and one line per instruction. JSON:
+/// the whole answer and the line feed that ends it.
+pub(crate) fn write_disassembly(
+    out: &mut impl io::Write,
     view: &DisassemblyView<'_>,
     render_options: DisassemblyRenderOptions,
+    output: &OutputSettings,
 ) -> io::Result<()> {
-    if let Some(window_end) = view.window_end {
-        writeln!(
-            out,
-            "target: {} start={:#x} end={:#x} bytes={:#x} decoded={:#x} instructions={} stop={}",
-            view.target,
-            view.start_address,
-            window_end,
-            view.bytes_len,
-            view.decoded_bytes,
-            view.instruction_count,
-            view.stop_reason
-        )?;
-    } else {
-        writeln!(
-            out,
-            "target: {} start={:#x} end={:#x} bytes={:#x} decoded={:#x} instructions={} stop={}",
-            view.target,
-            view.start_address,
-            view.end_address,
-            view.bytes_len,
-            view.decoded_bytes,
-            view.instruction_count,
-            view.stop_reason
-        )?;
+    match output.format {
+        OutputFormat::Text => {
+            out.write_all(disassembly_header_text(view).as_bytes())?;
+            write_disassembly_lines_text(out, view.instructions, render_options)
+        }
+        OutputFormat::Json => {
+            let dto = DisasmJsonDto {
+                view: view.clone(),
+                render_options,
+            };
+            let envelope = JsonEnvelope {
+                command: "disasm",
+                data: &dto,
+            };
+            out.write_all(envelope.to_json_value().render(output.pretty).as_bytes())?;
+            out.write_all(b"\n")
+        }
     }
-    for instruction in view.instructions {
+}
+
+/// The header line of the text output, with its line feed.
+fn disassembly_header_text(view: &DisassemblyView<'_>) -> String {
+    format!(
+        "target: {} start={:#x} end={:#x} bytes={:#x} decoded={:#x} instructions={} stop={}\n",
+        view.target,
+        view.start_address,
+        view.window_end.unwrap_or(view.end_address),
+        view.bytes_len,
+        view.decoded_bytes,
+        view.instruction_count,
+        view.stop_reason
+    )
+}
+
+/// One line of the text output per instruction.
+fn write_disassembly_lines_text(
+    out: &mut impl io::Write,
+    instructions: &[DecodedInstruction],
+    render_options: DisassemblyRenderOptions,
+) -> io::Result<()> {
+    for instruction in instructions {
         let rendered = instruction.render();
         let mut comments = Vec::new();
         if render_options.include_annotations {
@@ -1711,7 +1725,7 @@ fn print_disassembly_lines_text(
     Ok(())
 }
 
-fn print_disassembly_analysis_text(analysis: &DisassemblyAnalysis) {
+pub(crate) fn print_disassembly_analysis_text(analysis: &DisassemblyAnalysis) {
     println!("analysis:");
     println!(
         "  summary: blocks={} symbolicated_blocks={} function_start_blocks={} entries={} exits={} primary_reachable={} disconnected={} edges={} structural_edges={} call_edges={} back_edges={} loop_headers={} calls={} indirect_calls={} branches={} returns={} data_refs={} imports={} objc_selectors={} objc_classes={} objc_method_lists={} objc_message_sends={} cache_links={} recovered_values={} jump_tables={} unresolved_indirect={}",
