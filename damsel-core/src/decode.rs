@@ -109,21 +109,14 @@ thread_local! {
 /// address ([`is_pc_relative`] is false), so a later copy of the same
 /// word takes the remembered instruction with its own address instead
 /// of going through Capstone. `None` remembers a word that does not
-/// decode. Entries hold the notes of one `include_annotations` setting.
+/// decode. Entries carry their notes; a decode without notes drops them
+/// from its copy, so one memo serves both settings.
 #[derive(Default)]
 struct WordMemo {
-    include_annotations: bool,
     entries: std::collections::HashMap<u32, Option<DecodedInstruction>, WordHash>,
 }
 
 impl WordMemo {
-    fn prepare(&mut self, options: DisassemblyOptions) {
-        if self.include_annotations != options.include_annotations {
-            self.entries.clear();
-            self.include_annotations = options.include_annotations;
-        }
-    }
-
     fn remember(&mut self, word: u32, instruction: Option<&DecodedInstruction>) {
         if self.entries.len() < WORD_MEMO_ENTRIES {
             self.entries.insert(word, instruction.cloned());
@@ -189,9 +182,12 @@ fn decode_arm64_words(
     options: DisassemblyOptions,
     mut memo: Option<&mut WordMemo>,
 ) -> Result<Vec<DecodedInstruction>, DecodeError> {
-    if let Some(memo) = memo.as_deref_mut() {
-        memo.prepare(options);
-    }
+    // With a memo, instructions are built with their notes, which is
+    // the form the memo keeps.
+    let build_options = DisassemblyOptions {
+        include_annotations: options.include_annotations || memo.is_some(),
+        ..options
+    };
     let word_at = |offset: usize| -> Option<u32> {
         bytes
             .get(offset..offset + 4)
@@ -208,6 +204,11 @@ fn decode_arm64_words(
         }
         memo.entries.get(&word).cloned()
     };
+    let is_remembered = |memo: &WordMemo, offset: usize| -> bool {
+        offset != 0
+            && word_at(offset)
+                .is_some_and(|word| !is_pc_relative(word) && memo.entries.contains_key(&word))
+    };
     let mut instructions = Vec::new();
     let mut offset = 0;
 
@@ -220,6 +221,9 @@ fn decode_arm64_words(
             instructions.push(match entry {
                 Some(mut instruction) => {
                     instruction.address = address;
+                    if !options.include_annotations {
+                        instruction.annotations.clear();
+                    }
                     instruction
                 }
                 None => {
@@ -236,10 +240,7 @@ fn decode_arm64_words(
         let mut count = 0;
         while count < wanted
             && end + 4 <= bytes.len()
-            && (count == 0
-                || memo
-                    .as_deref()
-                    .is_none_or(|memo| remembered(memo, end).is_none()))
+            && (count == 0 || memo.as_deref().is_none_or(|memo| !is_remembered(memo, end)))
         {
             end += 4;
             count += 1;
@@ -252,13 +253,16 @@ fn decode_arm64_words(
             .disasm_count(&bytes[offset..end], address, count)
             .map_err(|err| DecodeError::InvalidInstruction(err.to_string()))?;
         for insn in insns.iter() {
-            let instruction = decode_arm64_instruction(cs, insn, start_address, options)?;
+            let mut instruction = decode_arm64_instruction(cs, insn, start_address, build_options)?;
             if let Some(memo) = memo.as_deref_mut()
                 && offset != 0
                 && let Some(word) = word_at(offset)
                 && !is_pc_relative(word)
             {
                 memo.remember(word, Some(&instruction));
+            }
+            if !options.include_annotations {
+                instruction.annotations.clear();
             }
             instructions.push(instruction);
             offset += insn.bytes().len();
@@ -932,14 +936,10 @@ fn decode_x86_instruction(
                     direct_target = Some(value as u64);
                 }
             }
-            X86OperandType::Reg(register)
-                if (is_call || is_jump) && direct_target.is_none() =>
-            {
+            X86OperandType::Reg(register) if (is_call || is_jump) && direct_target.is_none() => {
                 indirect_via = Some(reg_name(register));
             }
-            X86OperandType::Mem(ref mem)
-                if (is_call || is_jump) && direct_target.is_none() =>
-            {
+            X86OperandType::Mem(ref mem) if (is_call || is_jump) && direct_target.is_none() => {
                 indirect_via = Some(format_memory_operand(&reg_name, mem));
             }
             _ => {}
@@ -1205,6 +1205,8 @@ mod word_memo_tests {
             0x0000_0000,     // udf #0
             0xffff_ffff,     // does not decode
             0xd503_201f,     // nop
+            0xd63f_0100,     // blr x8, carries a note
+            0xd61f_0200,     // br x16, carries a note
         ];
         sample(0x0123_4567_89ab_cdef, 40_000)
             .into_iter()
@@ -1223,9 +1225,11 @@ mod word_memo_tests {
         let words = repeating_code();
         let bytes = bytes_of(&words);
         let cs = arm64_capstone().expect("capstone");
+        // One memo across both note settings, as on a thread that
+        // serves both.
+        let mut memo = WordMemo::default();
         for include_annotations in [false, true, false] {
             let options = options(include_annotations);
-            let mut memo = WordMemo::default();
             for (start, base, cap) in [
                 (0, BASE, usize::MAX),
                 (4, BASE + 4, usize::MAX),
@@ -1240,8 +1244,8 @@ mod word_memo_tests {
                 assert_eq!(plain.len(), memoized.len());
                 assert!(plain == memoized, "memoized decode differs at {base:#x}");
             }
-            assert!(!memo.entries.is_empty());
         }
+        assert!(!memo.entries.is_empty());
     }
 
     #[test]
