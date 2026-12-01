@@ -127,6 +127,10 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
+- Mach-O loader: a section whose segment holds no file bytes has no
+  file data. A dSYM keeps the program's `__TEXT` and `__DATA` section
+  headers with offset 0, so those sections read the dSYM's own header
+  and load commands as their contents, and `__text` counted as code.
 - Mach-O string pass: a string it does not keep (an empty string, one
   with a newline or tab, one that is not ASCII) no longer ends the
   section; the strings after it are harvested. Before, everything after
