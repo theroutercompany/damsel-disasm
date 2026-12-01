@@ -15,6 +15,7 @@ use damsel_observe::{
     Access, FunctionName, KernelSettings, ModuleReport, NameSource, ObserveError, ProcessReport,
     ProjectUse, RegionNote, ThreadReport, ThreadState, ToolReport, ToolState,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Args)]
@@ -201,27 +202,31 @@ fn project_of(
 /// Replace the names of the threads in `module` by the project's:
 /// the recovered function that contains the address, under the name
 /// the analyst gave it.
-fn apply_project_names(
-    project_dir: &Path,
-    module_path: &str,
-    threads: &mut [ThreadReport],
-) -> Result<(), String> {
+/// Open the navigation index of the project at `project_dir`. This
+/// builds the index when it is missing or stale.
+fn open_project(project_dir: &Path) -> Result<damsel_project::nav::Nav, String> {
     use damsel_project::{Create, open_store};
 
     let meta = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
     let store = open_store(&project_dir.join("project.db"), Create::Existing, &meta)
         .map_err(|error| error.to_string())?;
     let (nav, _) = damsel_project::nav::open(&store).map_err(|error| error.to_string())?;
-    for thread in threads {
-        let Some(place) = thread.place.as_mut() else {
+    Ok(nav)
+}
+
+/// Name the threads at `placed` with the functions of a project.
+fn apply_project_names(
+    nav: &damsel_project::nav::Nav,
+    placed: &[usize],
+    threads: &mut [ThreadReport],
+) -> Result<(), String> {
+    for index in placed {
+        let Some(place) = threads[*index].place.as_mut() else {
             continue;
         };
-        let (Some(module), Some(address)) = (place.module.as_deref(), place.static_address) else {
+        let Some(address) = place.static_address else {
             continue;
         };
-        if module != module_path {
-            continue;
-        }
         let Some(start) = nav
             .function_containing(address)
             .map_err(|error| error.to_string())?
@@ -264,15 +269,38 @@ fn add_project_names(report: &mut ProcessReport, projects: &[PathBuf]) -> Result
     let ProcessReport {
         modules, threads, ..
     } = report;
+    // The observed process chooses how many modules and threads there
+    // are: the threads are sorted by module once, and a project is
+    // opened once however many modules it is used for.
+    let mut placed: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, thread) in threads.iter().enumerate() {
+        if let Some(place) = &thread.place
+            && let (Some(module), Some(_)) = (&place.module, place.static_address)
+        {
+            placed.entry(module.clone()).or_default().push(index);
+        }
+    }
+    let mut opened: HashMap<String, Result<damsel_project::nav::Nav, String>> = HashMap::new();
     for module in modules.iter_mut() {
         let Some(mut project) = project_of(module, &mut given, own_uid) else {
             continue;
         };
-        if project.used
-            && let Err(error) = apply_project_names(Path::new(&project.path), &module.path, threads)
-        {
-            project.used = false;
-            project.detail = Some(format!("the project could not be read: {error}"));
+        if project.used {
+            let named = match opened
+                .entry(project.path.clone())
+                .or_insert_with(|| open_project(Path::new(&project.path)))
+            {
+                Ok(nav) => apply_project_names(
+                    nav,
+                    placed.get(&module.path).map_or(&[], Vec::as_slice),
+                    threads,
+                ),
+                Err(error) => Err(error.clone()),
+            };
+            if let Err(error) = named {
+                project.used = false;
+                project.detail = Some(format!("the project could not be read: {error}"));
+            }
         }
         module.project = Some(project);
     }
