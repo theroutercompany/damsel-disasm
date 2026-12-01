@@ -120,6 +120,115 @@ impl TypeHints {
     }
 }
 
+thread_local! {
+    /// Argument registers that no longer hold their argument at the
+    /// statement being rendered (bits as in `argument_register_bit`).
+    static STALE_ARGUMENTS: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+}
+
+/// The bit of the argument register that `register` is, or is a part
+/// of: arm64 `x0`-`x7` with their `w` halves, and the six x86_64
+/// System V registers with their narrower names.
+fn argument_register_bit(register: &str) -> Option<u16> {
+    let index = match register {
+        "x0" | "w0" => 0,
+        "x1" | "w1" => 1,
+        "x2" | "w2" => 2,
+        "x3" | "w3" => 3,
+        "x4" | "w4" => 4,
+        "x5" | "w5" => 5,
+        "x6" | "w6" => 6,
+        "x7" | "w7" => 7,
+        "rdi" | "edi" | "di" | "dil" => 8,
+        "rsi" | "esi" | "si" | "sil" => 9,
+        "rdx" | "edx" | "dx" | "dl" | "dh" => 10,
+        "rcx" | "ecx" | "cx" | "cl" | "ch" => 11,
+        "r8" | "r8d" | "r8w" | "r8b" => 12,
+        "r9" | "r9d" | "r9w" | "r9b" => 13,
+        _ => return None,
+    };
+    Some(1 << index)
+}
+
+/// Argument registers that `statement` writes. A call may change every
+/// one of them: they are not kept across calls.
+fn argument_registers_written(statement: &IrStatement) -> u16 {
+    match statement {
+        IrStatement::Assign { destination, .. } | IrStatement::Load { destination, .. } => {
+            argument_register_bit(destination).unwrap_or(0)
+        }
+        IrStatement::Call { .. } => u16::MAX,
+        IrStatement::Store { .. } | IrStatement::Unknown { .. } => 0,
+    }
+}
+
+/// For each block, the argument registers that may have been written
+/// on some path from the function entry to the start of the block. In
+/// such a block the register is not known to hold the argument.
+fn stale_arguments_at_entry(function: &IrFunction) -> std::collections::BTreeMap<usize, u16> {
+    let index_at: std::collections::BTreeMap<u64, usize> = function
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| (block.start_address, index))
+        .collect();
+    let written: Vec<u16> = function
+        .blocks
+        .iter()
+        .map(|block| {
+            block.statements.iter().fold(0, |bits, statement| {
+                bits | argument_registers_written(statement)
+            })
+        })
+        .collect();
+    let mut at_entry = vec![0u16; function.blocks.len()];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (index, block) in function.blocks.iter().enumerate() {
+            let at_exit = at_entry[index] | written[index];
+            let mut successors: Vec<usize> = Vec::new();
+            match &block.terminator {
+                IrTerminator::Return | IrTerminator::Trap => {}
+                IrTerminator::Branch(target) => successors.extend(index_at.get(target)),
+                IrTerminator::CondBranch {
+                    taken, fallthrough, ..
+                } => {
+                    successors.extend(index_at.get(taken));
+                    successors.extend(index_at.get(fallthrough));
+                }
+                // No hard end: the code runs on into the next block.
+                IrTerminator::WindowEnd | IrTerminator::Unknown { .. } => {
+                    if index + 1 < function.blocks.len() {
+                        successors.push(index + 1);
+                    }
+                }
+            }
+            for successor in successors {
+                if at_entry[successor] | at_exit != at_entry[successor] {
+                    at_entry[successor] |= at_exit;
+                    changed = true;
+                }
+            }
+        }
+    }
+    function
+        .blocks
+        .iter()
+        .zip(at_entry)
+        .map(|(block, bits)| (block.id, bits))
+        .collect()
+}
+
+/// `render_statement` with the argument registers in `stale` printed
+/// under their machine names.
+fn render_statement_at(statement: &IrStatement, stale: u16) -> (String, Vec<String>) {
+    STALE_ARGUMENTS.with(|cell| cell.set(stale));
+    let rendered = render_statement(statement);
+    STALE_ARGUMENTS.with(|cell| cell.set(0));
+    rendered
+}
+
 fn is_objc_context() -> bool {
     OBJC_CONTEXT.with(|c| c.get())
 }
@@ -349,6 +458,7 @@ fn render_pseudocode_impl(
 ) -> (Pseudocode, Vec<(u64, usize)>) {
     // (block address, index of the first line the block renders).
     let mut block_starts: Vec<(u64, usize)> = Vec::new();
+    let stale_at_entry = stale_arguments_at_entry(function);
     let mut lines = vec![PseudocodeLine {
         indent: 0,
         text: format!(
@@ -372,11 +482,14 @@ fn render_pseudocode_impl(
             block_starts.push((block.start_address, lines.len()));
             // The block's own statements run before its branch, so
             // they come before the `if`.
+            let mut stale = stale_at_entry.get(&block.id).copied().unwrap_or(0);
             for statement in &block.statements {
+                let stale_before = stale;
+                stale |= argument_registers_written(statement);
                 if crate::ir::elided_instruction(statement).is_some() {
                     continue;
                 }
-                let (text, warnings) = render_statement(statement);
+                let (text, warnings) = render_statement_at(statement, stale_before);
                 lines.push(PseudocodeLine {
                     indent: 1,
                     text,
@@ -410,11 +523,14 @@ fn render_pseudocode_impl(
                 }
                 if let Some(arm) = function.blocks.iter().find(|b| b.id == arm_id) {
                     block_starts.push((arm.start_address, lines.len()));
+                    let mut stale = stale_at_entry.get(&arm.id).copied().unwrap_or(0);
                     for statement in &arm.statements {
+                        let stale_before = stale;
+                        stale |= argument_registers_written(statement);
                         if crate::ir::elided_instruction(statement).is_some() {
                             continue;
                         }
-                        let (text, warnings) = render_statement(statement);
+                        let (text, warnings) = render_statement_at(statement, stale_before);
                         let mut source = vec![arm.start_address];
                         match statement {
                             IrStatement::Call { site, .. } | IrStatement::Unknown { site, .. } => {
@@ -458,11 +574,14 @@ fn render_pseudocode_impl(
             continue;
         }
         block_starts.push((block.start_address, lines.len()));
+        let mut stale = stale_at_entry.get(&block.id).copied().unwrap_or(0);
         for statement in &block.statements {
+            let stale_before = stale;
+            stale |= argument_registers_written(statement);
             if crate::ir::elided_instruction(statement).is_some() {
                 continue;
             }
-            let (text, warnings) = render_statement(statement);
+            let (text, warnings) = render_statement_at(statement, stale_before);
             let mut source = vec![block.start_address];
             match statement {
                 IrStatement::Call { site, .. } | IrStatement::Unknown { site, .. } => {
@@ -662,7 +781,14 @@ fn render_expr(expression: &IrExpr) -> String {
     match expression {
         IrExpr::Value(IrValue::Const(value)) => format!("{value:#x}"),
         IrExpr::Value(IrValue::Register(register)) => {
-            abi_register_name(register, is_objc_context())
+            // An argument register that was written, or that a call may
+            // have changed, no longer holds the argument.
+            let stale = STALE_ARGUMENTS.with(|cell| cell.get());
+            if argument_register_bit(register).is_some_and(|bit| stale & bit != 0) {
+                register.clone()
+            } else {
+                abi_register_name(register, is_objc_context())
+            }
         }
         IrExpr::Value(IrValue::Unknown(what)) => format!("unknown({what})"),
         IrExpr::BinOp { op, lhs, rhs } => {
