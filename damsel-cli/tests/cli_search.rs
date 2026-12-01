@@ -580,6 +580,64 @@ fn f09_json_rows_carry_display_name_unless_raw_names() {
         "{text}"
     );
     assert!(!text.contains("DamselSwiftSample.publicAdd"), "{text}");
+
+    // `symbols` JSON rows carry display_name too; `--raw-names` drops it.
+    let binary = repo_root().join("fixtures/bin/swift-sample");
+    let binary = binary.to_str().unwrap();
+    let body = json_with_path(&no_tool, &["--format", "json", "symbols", binary]);
+    let rows = body["data"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    for row in rows {
+        if row["name"] == "_$s17DamselSwiftSample9publicAddyS2iF" {
+            assert_eq!(row["display_name"], "DamselSwiftSample.publicAdd");
+        } else if row["name"] == "_main" {
+            assert_eq!(row["display_name"], "_main");
+        } else {
+            assert!(row["display_name"].is_string(), "{row}");
+        }
+    }
+    let body = json_with_path(
+        &no_tool,
+        &["--format", "json", "symbols", binary, "--raw-names"],
+    );
+    for row in body["data"].as_array().unwrap() {
+        assert!(row.get("display_name").is_none(), "{row}");
+    }
+    // The filter still sees raw names, and display_name follows the rows.
+    let body = json_with_path(
+        &no_tool,
+        &["--format", "json", "symbols", binary, "--name", "publicAdd"],
+    );
+    assert_eq!(
+        names(&body["data"], "display_name"),
+        ["DamselSwiftSample.publicAdd"]
+    );
+    // `symbols` text output keeps raw names, with or without --raw-names.
+    let text = run_with_path(&no_tool, &["symbols", binary]);
+    let raw_text = run_with_path(&no_tool, &["symbols", binary, "--raw-names"]);
+    assert!(text.status.success());
+    assert_eq!(text.stdout, raw_text.stdout);
+    assert!(
+        String::from_utf8_lossy(&text.stdout).contains("_$s17DamselSwiftSample9publicAddyS2iF")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn f09_symbols_json_demangles_cxx_names_through_the_tool() {
+    // No checked-in binary has an Itanium symbol, and symbol names cannot be
+    // renamed, so this pins the other side: with a tool on PATH and no C++
+    // name, the tool is not run and display_name is the raw name.
+    let tools = FakeTools::new("f09-symbols-tools");
+    tools.demangler("llvm-cxxfilt", "");
+    let body = json_with_path(
+        &tools.path,
+        &["--format", "json", "symbols", &fixture_binary()],
+    );
+    for row in body["data"].as_array().unwrap() {
+        assert_eq!(row["display_name"], row["name"], "{row}");
+    }
+    assert_eq!(tools.runs(), 0, "no C++ name, no tool run");
 }
 
 // ---------------------------------------------------------------------------
@@ -752,4 +810,145 @@ fn f18_search_matches_raw_and_display_names() {
     let no_tool = scratch_dir("f18-empty-path");
     let rows = search(&no_tool, "foo(int)", &[]);
     assert_eq!(names(&rows, "name"), ["_Afoo(int)"], "{rows}");
+}
+
+/// CLI-F18 is a default change: `search` also matches readable Swift names.
+/// `--raw-names` gives exactly the rows `main` (ba9845c) gave; the ids below
+/// come from that binary on this fixture.
+#[test]
+fn f18_raw_names_search_on_swift_gives_the_old_rows() {
+    let no_tool = scratch_dir("f18-swift-empty-path");
+    let target = analyzed_copy("swift-sample", "f18-swift");
+    let project = target.to_str().unwrap();
+    let ids = |query: &str, extra: &[&str]| {
+        let mut args = vec!["--format", "json", "search", project, query];
+        args.extend_from_slice(extra);
+        let body = json_with_path(&no_tool, &args);
+        let ids = names(&body["results"], "id");
+        assert_eq!(body["count"], ids.len(), "{body}");
+        ids
+    };
+
+    let old_swift = [
+        "function:0x100000908",
+        "function:0x1000009ec",
+        "function:0x100000840",
+        "symbol:_$s17DamselSwiftSample4seedSivp",
+    ];
+    assert_eq!(ids("Swift", &["--raw-names"]), old_swift);
+    assert_eq!(
+        ids("init", &["--raw-names"]),
+        [
+            "function:0x100000870",
+            "import:_$ss27_allocateUninitializedArrayySayxG_BptBwlF",
+        ]
+    );
+    assert_eq!(ids("e", &["--kind", "import", "--raw-names"]).len(), 11);
+
+    // By default the readable names match too: more rows, the old ones kept.
+    let default_rows = ids("Swift", &[]);
+    assert!(default_rows.len() > old_swift.len(), "{default_rows:?}");
+    for id in old_swift {
+        assert!(default_rows.iter().any(|row| row == id), "{id}");
+    }
+}
+
+/// `symbols --name` ignores ASCII case by default (as before #172); `-i`
+/// ignores case (Unicode); `-S` matches exactly when the pattern has an
+/// upper-case letter, so it is stricter than the default there.
+#[test]
+fn f05_symbols_case_modes_are_deliberate() {
+    let binary = fixture_binary();
+    assert_eq!(symbol_names(&binary, &["--name", "MAIN"]), ["_main"]);
+    assert_eq!(symbol_names(&binary, &["--name", "main"]), ["_main"]);
+    assert_eq!(symbol_names(&binary, &["--name", "MAIN", "-i"]), ["_main"]);
+    assert!(symbol_names(&binary, &["--name", "MAIN", "-S"]).is_empty());
+    assert!(symbol_names(&binary, &["--name", "_Main", "-S"]).is_empty());
+    assert_eq!(symbol_names(&binary, &["--name", "main", "-S"]), ["_main"]);
+    assert_eq!(symbol_names(&binary, &["--name", "_main", "-S"]), ["_main"]);
+}
+
+/// A zero or non-numeric `DAMSEL_DEMANGLE_TIMEOUT_MS` falls back to the
+/// default limit: the tool still runs and its names are used.
+#[cfg(unix)]
+#[test]
+fn f10_bad_timeout_values_fall_back_to_the_default() {
+    let target = analyzed_fixture("f10-timeout-env");
+    let project = target.to_str().unwrap();
+    rename(project, "_helper", "__Z3fooi");
+    for value in ["0", "abc", "", "-5"] {
+        let tools = FakeTools::new("f10-timeout-env-tools");
+        tools.demangler("llvm-cxxfilt", "");
+        let out = damsel()
+            .env("PATH", &tools.path)
+            .env("DAMSEL_DEMANGLE_TIMEOUT_MS", value)
+            .args(["functions", project])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{value:?}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("foo(int)"), "{value:?}: {text}");
+        assert_eq!(tools.runs(), 1, "{value:?}");
+    }
+}
+
+/// SIGPIPE is ignored only while the tool runs. Whatever way the run ends
+/// (success, failure, timeout, spawn failure), a closed stdout afterwards
+/// still ends the process by SIGPIPE, as `damsel functions x | head -1`
+/// always did, with nothing on stderr.
+#[cfg(unix)]
+#[test]
+fn f10_closed_stdout_still_ends_by_sigpipe_after_the_tool_runs() {
+    use std::os::unix::process::ExitStatusExt;
+
+    const SIGPIPE: i32 = 13;
+    let target = analyzed_fixture("f10-sigpipe");
+    let project = target.to_str().unwrap();
+    rename(project, "_helper", "__Z3fooi");
+
+    let cases = [
+        ("ok", Some("")),
+        ("fails", Some("exit 1")),
+        ("slow", Some("exec /bin/sleep 30")),
+        ("no-tool", None),
+    ];
+    for (name, after) in cases {
+        let tools = FakeTools::new(&format!("f10-sigpipe-{name}"));
+        if let Some(after) = after {
+            tools.demangler("llvm-cxxfilt", after);
+        }
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        drop(reader);
+        let out = std::process::Command::new(assert_cmd::cargo::cargo_bin("damsel-cli"))
+            .env("PATH", &tools.path)
+            .env("DAMSEL_DEMANGLE_TIMEOUT_MS", "300")
+            .args(["functions", project])
+            .stdout(writer)
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.signal(),
+            Some(SIGPIPE),
+            "{name}: {:?} stderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty(), "{name}");
+    }
+
+    // Spawn failure: an executable whose interpreter does not exist.
+    let tools = FakeTools::new("f10-sigpipe-spawn");
+    tools.install("llvm-cxxfilt", "#!/nonexistent/interpreter\n");
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let out = std::process::Command::new(assert_cmd::cargo::cargo_bin("damsel-cli"))
+        .env("PATH", &tools.path)
+        .args(["functions", project])
+        .stdout(writer)
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.signal(), Some(SIGPIPE), "spawn failure");
+    assert!(out.stderr.is_empty());
 }
