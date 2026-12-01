@@ -91,3 +91,36 @@ fn register_written_twice_and_never_read_does_not_panic() {
     let report = build_ssa(&lift(&[NOP, NOP, NOP, RET]));
     assert!(report.phi_candidates.is_empty());
 }
+
+/// Run `work` on its own thread; panic if it does not finish in time.
+fn within_seconds<T: Send + 'static>(seconds: u64, work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(seconds))
+        .expect("the step budget ends the run")
+}
+
+#[test]
+fn loop_without_a_counted_statement_ends_at_the_budget() {
+    const B_SELF: [u8; 4] = [0x00, 0x00, 0x00, 0x14]; // b .
+    const B_BACK_4: [u8; 4] = [0xff, 0xff, 0xff, 0x17]; // b .-4
+    for words in [vec![B_SELF], vec![NOP, B_BACK_4]] {
+        let function = lift(&words);
+        let run = function.clone();
+        let outcome = within_seconds(20, move || Emulator::new(50).run(&run));
+        assert!(
+            matches!(outcome, EmulationOutcome::BudgetExhausted { .. }),
+            "{outcome:?}"
+        );
+        let (trace, outcome) =
+            within_seconds(20, move || record_trace(&function, &BTreeMap::new(), 50));
+        assert!(
+            matches!(outcome, EmulationOutcome::BudgetExhausted { .. }),
+            "{outcome:?}"
+        );
+        assert!(trace.steps.is_empty(), "{:?}", trace.steps);
+    }
+}
