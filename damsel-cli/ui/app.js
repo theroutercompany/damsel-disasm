@@ -12,8 +12,11 @@ if (inPage) {
     const sameLaunch = launchTag(token) === launchTag(sessionToken);
     sessionToken = token;
     if (!sameLaunch) {
-      // The image ids of the old launch name other files in the new one.
+      // The image ids of the old launch name other files in the new one,
+      // and the new server may be bound to another project or to none.
+      state.project = null;
       forgetImage();
+      restorePlace().catch(() => forgetImage());
     }
   });
 }
@@ -66,6 +69,8 @@ function apiFetch(url, options = {}) {
 }
 
 const state = {
+  // The project the server was started with (`damsel ui --project`), or null.
+  project: null,
   imageId: null,
   fileName: null,
   architecture: null,
@@ -284,11 +289,22 @@ function updateFileSummary() {
   if (!state.imageId) {
     label.textContent = "Idle";
     value.textContent = "Awaiting local binary";
+    elements.fileSummary.title = "";
     return;
   }
 
   label.textContent = state.fileName;
   value.textContent = `${state.architecture} · entry ${formatAddress(state.entryPoint)} · ${state.sections.length} sections`;
+  // The bound project is named while its own image is the one shown.
+  const project =
+    state.project !== null && state.project.image.imageId === state.imageId ? state.project : null;
+  if (project !== null) {
+    value.textContent += ` · ${projectSummary(project)}`;
+  }
+  elements.fileSummary.title =
+    project === null
+      ? ""
+      : project.sources.map((source) => `${source.label || "(unnamed)"} (${source.kind})`).join("\n");
 }
 
 function updateTargetControls() {
@@ -3906,11 +3922,96 @@ async function copySelected(kind) {
   }
 }
 
-// After a reload in the same tab: the image the server still holds and the
-// place the tab was at. A place in the URL wins over the stored one.
+// The project the server was started with, from the answer to
+// `GET /api/session`, or null when there is none or the answer is not usable.
+function boundProject(answer) {
+  const project = answer !== null && typeof answer === "object" ? answer.project : null;
+  if (
+    project === null ||
+    typeof project !== "object" ||
+    typeof project.id !== "string" ||
+    typeof project.name !== "string" ||
+    !Array.isArray(project.sources) ||
+    !usableImage(project.image)
+  ) {
+    return null;
+  }
+  return {
+    id: project.id,
+    name: project.name,
+    image: project.image,
+    sources: project.sources
+      .filter((source) => source !== null && typeof source === "object")
+      .map((source) => ({
+        id: source.id,
+        kind: typeof source.kind === "string" ? source.kind : "",
+        label: typeof source.label === "string" ? source.label : "",
+      })),
+  };
+}
+
+function projectSummary(project) {
+  if (project === null) {
+    return "";
+  }
+  const count = project.sources.length;
+  return `project ${project.name} · ${count} ${count === 1 ? "source" : "sources"}`;
+}
+
+// Where the page opens a bound project: a place in the URL first, then the
+// place a reload of this same image left, else null for the default section.
+function placeAfterStart(project, stored, fromUrl) {
+  if (fromUrl !== null) {
+    return fromUrl;
+  }
+  return stored !== null && stored.image.imageId === project.image.imageId
+    ? stored.location
+    : null;
+}
+
+async function fetchBoundProject() {
+  try {
+    const response = await apiFetch("/api/session");
+    return response.ok ? boundProject(await response.json()) : null;
+  } catch (error) {
+    // A server without the route, or no server: the page starts idle.
+    return null;
+  }
+}
+
+// When the page starts: the bound project if the server has one, else, after
+// a reload in the same tab, the image the server still holds and the place
+// the tab was at. A place in the URL wins over the stored one.
 async function restorePlace() {
   const fromUrl = places.current();
   const session = loadSession(pageStorage("sessionStorage"), sessionToken);
+  const launch = sessionToken;
+  const project = await fetchBoundProject();
+  if (launch !== sessionToken || state.imageId) {
+    // While the answer was on its way the tab moved to another launch, or
+    // a file was loaded: that newer state stays.
+    if (launch === sessionToken) {
+      state.project = project;
+      updateFileSummary();
+    }
+    return;
+  }
+  state.project = project;
+  // A tab that had another file loaded keeps that file over a reload.
+  if (project !== null && (session === null || session.image.imageId === project.image.imageId)) {
+    adoptImage(project.image);
+    if (project.image.defaultSection) {
+      elements.sectionSelect.value = project.image.defaultSection;
+    }
+    persistSession();
+    const place = placeAfterStart(project, session, fromUrl);
+    if (place === null || !(await jumpToAddress(place))) {
+      document.querySelector('input[name="target-kind"][value="section"]').checked = true;
+      updateTargetControls();
+      await runDisasm();
+    }
+    return;
+  }
   if (session === null) {
     state.pendingLocation = fromUrl === null ? null : { address: fromUrl, fileName: null };
     return;
@@ -4067,6 +4168,9 @@ export {
   launchTag,
   loadRecent,
   loadSession,
+  boundProject,
+  projectSummary,
+  placeAfterStart,
   loadSettings,
   parseLocationHash,
   pendingPlaceFor,

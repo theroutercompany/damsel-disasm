@@ -10,13 +10,24 @@ pub(crate) struct UiArgs {
     port: u16,
     #[arg(long)]
     no_open: bool,
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Open this analysed project (a .damsel directory) in the page, with no upload"
+    )]
+    project: Option<PathBuf>,
 }
 
 pub(crate) fn handle_ui(args: UiArgs) -> Result<(), CliRunError> {
-    let UiArgs { port, no_open } = args;
+    let UiArgs {
+        port,
+        no_open,
+        project,
+    } = args;
     ui::run(ui::UiConfig {
         port,
         open_browser: !no_open,
+        project,
     })?;
     Ok(())
 }
