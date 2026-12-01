@@ -213,17 +213,20 @@ fn function_starts_are_seeds_and_bounds_with_the_widest_bound() {
     let store = project(dir.path());
     let (index, _) = nav::open(&store).unwrap();
 
+    let below = vec![
+        (0x1000, Some(0x1040)),
+        (0x1100, None),
+        (0x1200, Some(0x1210)),
+        (0x1300, Some(0x1330)),
+        (0x1400, None),
+    ];
+    assert_eq!(index.function_starts_in(0, 0x2000).unwrap(), below);
     assert_eq!(
-        index.function_starts_in(0, u64::MAX).unwrap(),
-        vec![
-            (0x1000, Some(0x1040)),
-            (0x1100, None),
-            (0x1200, Some(0x1210)),
-            (0x1300, Some(0x1330)),
-            (0x1400, None),
-            (HIGH, Some(HIGH + 0x20)),
-        ]
+        index.function_starts_in(HIGH, HIGH + 0x40).unwrap(),
+        vec![(HIGH, Some(HIGH + 0x20))]
     );
+    // A range wider than 2^63 - 1 bytes is cut to that width.
+    assert_eq!(index.function_starts_in(0, u64::MAX).unwrap(), below);
     // The start is in the range, the end is not.
     let starts = |start, end| -> Vec<u64> {
         index

@@ -339,6 +339,58 @@ impl ServedImage {
     }
 }
 
+impl ServedImage {
+    /// The sections of the image as the image routes list them, with
+    /// their address ranges: the names the `image` of a project and the
+    /// resolve route give (`__TEXT:__text`, `.text`). An ELF image lists
+    /// the sections that are part of the loaded image and have a size.
+    pub(super) fn section_ranges(&self) -> Vec<(String, std::ops::Range<u64>)> {
+        match self {
+            Self::MachO(image) => image
+                .sections()
+                .iter()
+                .map(|section| {
+                    (
+                        section.full_name(),
+                        section.address..section.address.saturating_add(section.size),
+                    )
+                })
+                .collect(),
+            Self::Elf(image) => elf_regions(image)
+                .iter()
+                .map(|region| (region.name.to_string(), region.address..region.end()))
+                .collect(),
+        }
+    }
+
+    /// The sizes the image has for its defined symbols, by address: the
+    /// largest where several symbols share one, and none for a symbol
+    /// without a size (Mach-O symbols have none). The same sizes
+    /// [`ServedImage::symbol_size`] answers one by one.
+    pub(super) fn symbol_sizes(&self) -> std::collections::HashMap<u64, u64> {
+        let mut sizes = std::collections::HashMap::new();
+        let mut note = |address: u64, size: u64| {
+            if size > 0 {
+                let slot = sizes.entry(address).or_insert(0);
+                *slot = (*slot).max(size);
+            }
+        };
+        match self {
+            Self::MachO(image) => image
+                .symbols()
+                .iter()
+                .filter(|symbol| symbol.defined)
+                .for_each(|symbol| note(symbol.address, symbol.size)),
+            Self::Elf(image) => image
+                .symbols
+                .iter()
+                .filter(|symbol| symbol.defined)
+                .for_each(|symbol| note(symbol.address, symbol.size)),
+        }
+        sizes
+    }
+}
+
 fn is_elf(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x7fELF")
 }

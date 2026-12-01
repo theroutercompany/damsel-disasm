@@ -751,46 +751,92 @@ fn resize(bytes: &mut [u8], at: u64, from: u64, to: u64) {
     bytes[found + 8..found + 16].copy_from_slice(&to.to_le_bytes());
 }
 
-/// An ELF whose symbols have no size, as in a stripped-down build: the
-/// functions end at their stored bound or at the next function, and the
-/// bytes between are an estimate the answer marks.
+/// Store a `function_bound` fact on a project, as the analysis of an older
+/// version wrote them: the bound ends at the first return. The index is
+/// not told, so the caller removes it first and builds it again after.
+fn add_bound(project: &Project, function: u64, end: u64) {
+    use damsel_project::{ProjectStore as _, TypedStore as _};
+    let meta = damsel_project::AnalysisProjectMeta {
+        project_id: damsel_project::ProjectId::new("ui"),
+        name: String::new(),
+        analyzer_version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    let mut store = damsel_project::open_store(
+        &project.dir.join("project.db"),
+        damsel_project::Create::Existing,
+        &meta,
+    )
+    .expect("open the project");
+    let source_id = store.sources().expect("sources")[0].source_id;
+    store
+        .put_fact(damsel_project::AnalysisFact {
+            source_id,
+            object_id: damsel_project::ObjectId::parse(&format!("function:{function:#x}")),
+            kind: damsel_project::FactKind::new("function_bound"),
+            payload: format!("{function:#x}-{end:#x}|stop=return"),
+            confidence: damsel_project::Confidence::Strong,
+            provenance: damsel_project::FactProvenance::analyzer("recovery_v1", "0.1.0"),
+        })
+        .expect("store the bound");
+}
+
+/// An ELF whose symbols have no size, as in a stripped build: a function
+/// ends at its stored bound or at the next function, and the bytes that
+/// no bound and no size says are an estimate the answer marks.
 #[test]
 fn ui_project_coverage_estimates_the_extent_of_a_function_without_a_size() {
     let server = UiServer::spawn();
     let mut bytes = damsel_elf::synth::static_exec();
     // `main_func` at 0x40, 15 bytes (a `ret` at 0x4a, then padding), and
-    // `helper_func` at 0x4f, 1 byte.
+    // `helper_func` at 0x4f, 1 byte, in `.text`, which ends at 0x50.
 
     // With their sizes: 16 bytes, all exact.
     let sized = Project::new("extent-sized", "static", &bytes);
     let list = sized.coverage(&server, &[]);
     assert_eq!(
         section_entry(&list, ".text"),
-        entry(".text", "0x40", "0x50", [2, 16, 0, 1, 0])
+        entry(".text", "0x40", "0x50", [2, 16, 0, 0, 0])
     );
 
-    // Without: `main_func` ends at its bound, 0x4b, and runs on to the
-    // next function at 0x4f; the four bytes in between are an estimate.
+    // Without sizes and with no bound stored, each function runs to the
+    // next one or the end of the section, and all of it is an estimate.
     resize(&mut bytes, 0x40, 15, 0);
     resize(&mut bytes, 0x4f, 1, 0);
-    let unsized_ = Project::new("extent-unsized", "static", &bytes);
-    let list = unsized_.coverage(&server, &[]);
+    let stripped = Project::new("extent-unsized", "static", &bytes);
+    let list = stripped.coverage(&server, &[]);
     assert_eq!(
         section_entry(&list, ".text"),
-        entry(".text", "0x40", "0x50", [2, 16, 4, 1, 0])
+        entry(".text", "0x40", "0x50", [2, 16, 16, 0, 0])
     );
-    let answer = unsized_.coverage(&server, &[("section", ".text"), ("buckets", "4")]);
-    check_section_answer(&section_entry(&list, ".text"), &answer, 4);
+
+    // With the bounds that end at the first return, as an older analysis
+    // stored them: the bounds are certain, and `main_func` runs on from
+    // 0x4b to the next function at 0x4f, the four bytes of an estimate.
+    // The facts and the index give the same numbers.
+    stripped.remove_index();
+    add_bound(&stripped, 0x40, 0x4b);
+    add_bound(&stripped, 0x4f, 0x50);
+    let from_facts = stripped.coverage(&server, &[]);
+    assert!(!stripped.index_file().exists());
+    let report = stripped.cli(&["--format", "json", "index"]);
+    assert!(report.contains("\"rebuilt\""), "{report}");
+    assert_eq!(stripped.coverage(&server, &[]), from_facts);
+    assert_eq!(
+        section_entry(&from_facts, ".text"),
+        entry(".text", "0x40", "0x50", [2, 16, 4, 0, 0])
+    );
+    let answer = stripped.coverage(&server, &[("section", ".text"), ("buckets", "4")]);
+    check_section_answer(&section_entry(&from_facts, ".text"), &answer, 4);
     // Four buckets of four bytes. The estimate is the bytes 0x4b..0x4f:
     // one in the third bucket, three in the last, where the function at
-    // 0x4f starts and is called from `main_func`.
+    // 0x4f starts.
     assert_eq!(
         bucket_numbers(&answer),
         vec![
             [1, 4, 0, 0, 0],
             [0, 4, 0, 0, 0],
             [0, 4, 1, 0, 0],
-            [1, 4, 3, 1, 0],
+            [1, 4, 3, 0, 0],
         ]
     );
 }
@@ -809,12 +855,12 @@ fn ui_project_coverage_counts_overlapping_functions_once() {
     let list = project.coverage(&server, &[]);
     assert_eq!(
         section_entry(&list, ".text"),
-        entry(".text", "0x40", "0x50", [2, 16, 0, 1, 0])
+        entry(".text", "0x40", "0x50", [2, 16, 0, 0, 0])
     );
     let answer = project.coverage(&server, &[("section", ".text"), ("buckets", "2")]);
     check_section_answer(&section_entry(&list, ".text"), &answer, 2);
     assert_eq!(
         bucket_numbers(&answer),
-        vec![[1, 8, 0, 0, 0], [1, 8, 0, 1, 0]]
+        vec![[1, 8, 0, 0, 0], [1, 8, 0, 0, 0]]
     );
 }
