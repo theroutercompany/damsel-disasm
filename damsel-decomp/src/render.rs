@@ -508,6 +508,29 @@ fn render_expr(expression: &IrExpr) -> String {
         }
         IrExpr::Value(IrValue::Unknown(what)) => format!("unknown({what})"),
         IrExpr::BinOp { op, lhs, rhs } => {
+            // Operators read as signed, so the unsigned shift and divide
+            // show a cast on each register operand whose width is known.
+            let unsigned = |operand: &IrExpr| {
+                let text = render_expr(operand);
+                match operand {
+                    IrExpr::Value(IrValue::Register(register)) => {
+                        match crate::structure::register_width(register) {
+                            Some(bits) => format!("(uint{bits}_t){text}"),
+                            None => text,
+                        }
+                    }
+                    _ => text,
+                }
+            };
+            match op {
+                crate::ir::IrBinOp::Shr => {
+                    return format!("({} >> {})", unsigned(lhs), render_expr(rhs));
+                }
+                crate::ir::IrBinOp::Div => {
+                    return format!("({} / {})", unsigned(lhs), unsigned(rhs));
+                }
+                _ => {}
+            }
             let op = match op {
                 crate::ir::IrBinOp::Add => "+",
                 crate::ir::IrBinOp::Sub => "-",
@@ -518,7 +541,7 @@ fn render_expr(expression: &IrExpr) -> String {
                 crate::ir::IrBinOp::Shl => "<<",
                 crate::ir::IrBinOp::Shr => ">>",
                 crate::ir::IrBinOp::Asr => ">>",
-                crate::ir::IrBinOp::Div => "/",
+                crate::ir::IrBinOp::Div | crate::ir::IrBinOp::Sdiv => "/",
                 crate::ir::IrBinOp::CmpEq => "==",
                 crate::ir::IrBinOp::CmpGt => ">",
             };
