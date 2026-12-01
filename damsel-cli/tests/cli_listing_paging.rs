@@ -1219,10 +1219,25 @@ fn a_damaged_index_table_falls_back_to_the_facts() {
     let dir = scratch_dir("damaged");
     let target = analyzed_fixture(&dir, "arm64-symbolized");
     let project_dir = project_dir_of(&target);
+    // A function with callers, so the JSON rows name their functions.
+    let functions = json_of(&target, Mode::Off, &args(&["functions"]));
+    let called = functions["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| string_field(row, "address"))
+        .find(|address| {
+            count_of(&json_of(
+                &target,
+                Mode::Off,
+                &args(&["xrefs", "--to", address]),
+            )) > 0
+        })
+        .expect("a function with callers");
     let listings = [
         (false, args(&["functions"])),
         (true, args(&["functions", "--name", "main"])),
-        (true, args(&["xrefs", "--to", "0x100003f60"])),
+        (true, args(&["xrefs", "--to", &called])),
     ];
     let expected: Vec<Output> = listings
         .iter()
