@@ -131,6 +131,31 @@ fn arm64_block_that_no_branch_reaches_assumes_nothing() {
 }
 
 #[test]
+fn arm64_branch_out_of_the_function_reaches_no_block() {
+    #[rustfmt::skip]
+    let lines = arm64(&[
+        0x14000400, // 1000: b    0x2000
+        0xaa0003e5, // 1004: mov  x5, x0
+        0xd65f03c0, // 1008: ret
+    ]);
+    let listing = lines.join("\n");
+    assert!(has(&lines, "x5 = x0;"), "{listing}");
+}
+
+#[test]
+fn arm64_loop_the_entry_cannot_reach_assumes_nothing() {
+    #[rustfmt::skip]
+    let lines = arm64(&[
+        0xd65f03c0, // 1000: ret
+        0xaa0003e5, // 1004: mov  x5, x0
+        0xb5ffffe2, // 1008: cbnz x2, 0x1004
+        0xd65f03c0, // 100c: ret
+    ]);
+    let listing = lines.join("\n");
+    assert!(has(&lines, "x5 = x0;"), "{listing}");
+}
+
+#[test]
 fn x86_64_register_read_after_a_write_is_not_the_argument() {
     #[rustfmt::skip]
     let lines = x86_64(&[
