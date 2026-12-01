@@ -1,13 +1,23 @@
 //! Adapter for `damsel-elf`: segment table and code symbols of an image.
 
-use crate::resolve::ModuleLayout;
+use crate::resolve::{LoadSegment, ModuleLayout};
 use damsel_elf::ElfImage;
 use serde::Serialize;
 
 /// The `PT_LOAD` segments of an ELF image.
 pub fn module_layout(image: &ElfImage) -> ModuleLayout {
-    let _ = image;
-    unimplemented!("module_layout")
+    ModuleLayout {
+        segments: image
+            .segments
+            .iter()
+            .filter(|segment| segment.kind == "load")
+            .map(|segment| LoadSegment {
+                address: segment.address,
+                file_offset: segment.file_offset,
+                file_size: segment.size,
+            })
+            .collect(),
+    }
 }
 
 /// The code symbol a static address falls in.
@@ -30,8 +40,16 @@ pub struct SymbolIndex {
 impl SymbolIndex {
     /// Index the defined code symbols of `image`.
     pub fn from_elf(image: &ElfImage) -> Self {
-        let _ = image;
-        unimplemented!("SymbolIndex::from_elf")
+        let mut symbols: Vec<(u64, u64, String)> = image
+            .text_symbols()
+            .into_iter()
+            .filter(|symbol| !symbol.name.is_empty())
+            .map(|symbol| (symbol.address, symbol.size, symbol.name.clone()))
+            .collect();
+        // One entry per address: the widest symbol, then the first name.
+        symbols.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+        symbols.dedup_by_key(|symbol| symbol.0);
+        Self { symbols }
     }
 
     pub fn len(&self) -> usize {
@@ -46,7 +64,19 @@ impl SymbolIndex {
     /// below it, unless that symbol has a size and the address lies
     /// past its end.
     pub fn lookup(&self, static_address: u64) -> Option<SymbolHit> {
-        let _ = static_address;
-        unimplemented!("SymbolIndex::lookup")
+        let index = self
+            .symbols
+            .partition_point(|symbol| symbol.0 <= static_address)
+            .checked_sub(1)?;
+        let (address, size, name) = &self.symbols[index];
+        let offset = static_address - address;
+        if *size > 0 && offset >= *size {
+            return None;
+        }
+        Some(SymbolHit {
+            name: name.clone(),
+            address: *address,
+            offset,
+        })
     }
 }
