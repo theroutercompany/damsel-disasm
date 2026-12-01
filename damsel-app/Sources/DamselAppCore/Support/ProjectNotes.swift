@@ -66,4 +66,73 @@ enum ProjectNotes {
     static func displayName(of function: ProjectFunction) -> String {
         function.name ?? "sub_" + String(function.address, radix: 16)
     }
+
+    /// What the Edit Comment dialog says under its title. The dialog
+    /// edits the comments of the actor of the server only. When the
+    /// function has comments of other actors too, the text says that
+    /// those stay.
+    static func commentPromptText(for function: ProjectFunction, othersWrote: Bool) -> String {
+        let text = "Type the comment of \(displayName(of: function)) at "
+            + "\(DamselFormat.address(function.address)). An empty text removes the comment."
+        guard othersWrote else {
+            return text
+        }
+        return text + " This function also has comments that others wrote. Those stay as they are: "
+            + "only your own comments are edited here."
+    }
+
+    // MARK: - The status line after Undo and Redo
+
+    /// How many characters of a value the status line shows.
+    static let statusValueLimit = 48
+
+    /// A value in quotes on one line for the status line: each run of
+    /// white space as one space, and only the start of a long value.
+    static func statusValue(_ value: String) -> String {
+        let line = cleanName(value)
+        guard line.count > statusValueLimit else {
+            return "\"\(line)\""
+        }
+        return "\"\(line.prefix(statusValueLimit))...\""
+    }
+
+    /// Where an annotation is, for the status line: `at` and its
+    /// address, or `on` and its object when the object is no address.
+    static func statusPlace(address: UInt64?, object: String) -> String {
+        guard let address else {
+            return "on \(object)"
+        }
+        return "at \(DamselFormat.address(address))"
+    }
+
+    /// One annotation for the status line: its kind, its value and
+    /// where it is, for example `rename "parse_args" at 0x100000460`.
+    /// This is also the text for a tag, which the app does not show
+    /// anywhere else.
+    static func statusText(of annotation: ProjectAnnotation) -> String {
+        "\(annotation.kind) \(statusValue(annotation.value)) "
+            + statusPlace(address: annotation.address, object: annotation.object)
+    }
+
+    /// The status line after Undo took back a comment edit. `text` is
+    /// the text the edit added, nil for an edit that only removed, and
+    /// `restored` are the texts that are back.
+    static func commentUndoStatus(address: UInt64, tookBack text: String?, restored: [String]) -> String {
+        let place = statusPlace(address: address, object: "")
+        let back = statusValue(restored.joined(separator: " "))
+        guard let text else {
+            return "Undid the removal of comment \(back) \(place)"
+        }
+        return "Undid comment \(statusValue(text)) \(place) and put back \(back)"
+    }
+
+    /// The status line after Redo made `text` the comment again. An
+    /// empty text removed the comment.
+    static func commentRedoStatus(address: UInt64, text: String) -> String {
+        let place = statusPlace(address: address, object: "")
+        guard !text.isEmpty else {
+            return "Redid the removal of the comment \(place)"
+        }
+        return "Redid comment \(statusValue(text)) \(place)"
+    }
 }

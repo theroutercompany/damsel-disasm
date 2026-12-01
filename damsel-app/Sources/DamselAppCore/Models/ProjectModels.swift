@@ -153,3 +153,14 @@ public struct ProjectFunctionNotes: Equatable, Sendable {
         comments.filter { $0.actor == writer }.map(\.value)
     }
 }
+
+/// One entry of the Redo stack of the annotations: what Redo does again
+/// after Undo took it back.
+public enum ProjectAnnotationRedo: Equatable, Sendable {
+    /// Adds the annotation again that the undo of the server took back.
+    case add(ProjectAnnotation)
+    /// Makes `text` the comment of the function that starts at `address`
+    /// again, after Undo took back a comment edit that replaced or
+    /// removed comments. An empty text removes the comment.
+    case setComment(address: UInt64, text: String)
+}

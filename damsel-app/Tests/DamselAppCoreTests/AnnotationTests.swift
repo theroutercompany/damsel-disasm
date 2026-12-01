@@ -180,6 +180,51 @@ final class AnnotationTests: XCTestCase {
         XCTAssertEqual(ProjectNotes.serverActor(in: ["DAMSEL_ACTOR": "alice"]), "alice")
     }
 
+    func testCommentPromptSaysWhoseCommentsItEdits() {
+        let helper = ProjectFunction(address: Self.helper, name: "_helper")
+        let plain = "Type the comment of _helper at 0x100000460. An empty text removes the comment."
+
+        XCTAssertEqual(ProjectNotes.commentPromptText(for: helper, othersWrote: false), plain)
+        XCTAssertEqual(
+            ProjectNotes.commentPromptText(for: helper, othersWrote: true),
+            plain + " This function also has comments that others wrote. Those stay as they are: "
+                + "only your own comments are edited here."
+        )
+    }
+
+    func testStatusLineTextOfAnAnnotation() {
+        XCTAssertEqual(
+            ProjectNotes.statusText(of: note(Self.helper, .rename, "parse_args")),
+            "rename \"parse_args\" at 0x100000460"
+        )
+        // A tag has a text too, though the app shows tags nowhere else.
+        XCTAssertEqual(
+            ProjectNotes.statusText(of: note(Self.main, .tag, "reviewed")),
+            "tag \"reviewed\" at 0x1000004b8"
+        )
+        // An object that is no address is named as it is.
+        let onSymbol = ProjectAnnotation(
+            object: "symbol:_main",
+            address: nil,
+            kind: "comment",
+            value: "x",
+            actor: "ui"
+        )
+        XCTAssertEqual(ProjectNotes.statusText(of: onSymbol), "comment \"x\" on symbol:_main")
+
+        // A value is one line, and a long value is cut.
+        XCTAssertEqual(ProjectNotes.statusValue("line one\n  line two"), "\"line one line two\"")
+        XCTAssertEqual(ProjectNotes.statusValueLimit, 48)
+        XCTAssertEqual(
+            ProjectNotes.statusValue(String(repeating: "x", count: 48)),
+            "\"" + String(repeating: "x", count: 48) + "\""
+        )
+        XCTAssertEqual(
+            ProjectNotes.statusValue(String(repeating: "x", count: 60)),
+            "\"" + String(repeating: "x", count: 48) + "...\""
+        )
+    }
+
     // MARK: - Requests of the client
 
     func testAnnotationsPathKeepsTheProjectIdInOneSegment() throws {
@@ -534,6 +579,9 @@ final class AnnotationTests: XCTestCase {
         let (store, client) = try await openedStore(servers)
         XCTAssertEqual(store.projectAnnotations[Self.helper]?.commentText, "from the command line")
         XCTAssertEqual(store.editableComment(of: Self.helper), "", "Edit Comment starts without it")
+        // The dialog says that such a comment stays.
+        XCTAssertTrue(store.hasCommentOfAnotherActor(on: Self.helper))
+        XCTAssertFalse(store.hasCommentOfAnotherActor(on: Self.main))
 
         let added = await store.setComment("mine", on: Self.helper)
         XCTAssertTrue(added)
@@ -541,6 +589,7 @@ final class AnnotationTests: XCTestCase {
         XCTAssertEqual(removes, [])
         XCTAssertEqual(store.projectAnnotations[Self.helper]?.commentText, "from the command line\nmine")
         XCTAssertEqual(store.editableComment(of: Self.helper), "mine")
+        XCTAssertTrue(store.hasCommentOfAnotherActor(on: Self.helper))
 
         let removed = await store.setComment("", on: Self.helper)
         XCTAssertTrue(removed)
@@ -571,7 +620,7 @@ final class AnnotationTests: XCTestCase {
         // Undo takes back the newest edit, the comment.
         let firstUndo = await store.undoAnnotation()
         XCTAssertTrue(firstUndo)
-        XCTAssertEqual(store.annotationRedoStack, [note(Self.main, .comment, "first")])
+        XCTAssertEqual(store.annotationRedoStack, [.add(note(Self.main, .comment, "first"))])
         XCTAssertNil(store.projectAnnotations[Self.main])
         XCTAssertEqual(store.projectFunctions[1].name, "parse_args")
         XCTAssertEqual(store.commandAvailability(for: .redoAnnotation), .enabled)
@@ -581,7 +630,7 @@ final class AnnotationTests: XCTestCase {
         XCTAssertTrue(secondUndo)
         XCTAssertEqual(
             store.annotationRedoStack,
-            [note(Self.main, .comment, "first"), note(Self.helper, .rename, "parse_args")]
+            [.add(note(Self.main, .comment, "first")), .add(note(Self.helper, .rename, "parse_args"))]
         )
         XCTAssertEqual(store.projectFunctions.map(\.name), ["__mh_execute_header", "_helper", nil, "_main"])
         XCTAssertEqual(store.projectAnnotations, [:])
@@ -605,7 +654,7 @@ final class AnnotationTests: XCTestCase {
         )
         XCTAssertEqual(store.projectFunctions[1].name, "parse_args")
         XCTAssertEqual(store.projectAnnotations[Self.helper]?.rename, "parse_args")
-        XCTAssertEqual(store.annotationRedoStack, [note(Self.main, .comment, "first")])
+        XCTAssertEqual(store.annotationRedoStack, [.add(note(Self.main, .comment, "first"))])
         XCTAssertNil(store.bannerMessage)
 
         // Then the comment.
@@ -631,7 +680,7 @@ final class AnnotationTests: XCTestCase {
         XCTAssertTrue(undoAgain)
         undoRequests = await client.undoRequests
         XCTAssertEqual(undoRequests, 4)
-        XCTAssertEqual(store.annotationRedoStack, [note(Self.main, .comment, "first")])
+        XCTAssertEqual(store.annotationRedoStack, [.add(note(Self.main, .comment, "first"))])
         XCTAssertNil(store.projectAnnotations[Self.main])
     }
 
@@ -642,7 +691,7 @@ final class AnnotationTests: XCTestCase {
 
         _ = await store.renameFunction(Self.helper, to: "first_name")
         _ = await store.undoAnnotation()
-        XCTAssertEqual(store.annotationRedoStack, [note(Self.helper, .rename, "first_name")])
+        XCTAssertEqual(store.annotationRedoStack, [.add(note(Self.helper, .rename, "first_name"))])
         XCTAssertEqual(store.commandAvailability(for: .redoAnnotation), .enabled)
 
         // A rename is a new edit.
@@ -673,7 +722,259 @@ final class AnnotationTests: XCTestCase {
         XCTAssertEqual(adds.map(\.value), ["first_name", "entry", "note", "entry"])
     }
 
+    // MARK: - Undo of a comment edit
+
+    /// The undo of the server takes back the new text of a comment
+    /// change. It does not put back the text that the change replaced,
+    /// so the store adds that text again.
+    @MainActor
+    func testUndoAfterACommentChangePutsTheOldCommentBack() async throws {
+        let servers = NoteServers()
+        let (store, client) = try await openedStore(servers)
+        _ = await store.setComment("first", on: Self.helper)
+        let changed = await store.setComment("second", on: Self.helper)
+        XCTAssertTrue(changed)
+        XCTAssertEqual(store.projectAnnotations[Self.helper]?.commentText, "second")
+
+        let undone = await store.undoAnnotation()
+
+        XCTAssertTrue(undone)
+        XCTAssertEqual(store.projectAnnotations[Self.helper]?.commentText, "first")
+        var writes = await client.writes
+        XCTAssertEqual(
+            writes,
+            [
+                "add comment first",
+                "add comment second",
+                "remove comment first",
+                "undo",
+                "add comment first",
+            ]
+        )
+        XCTAssertEqual(store.annotationRedoStack, [.setComment(address: Self.helper, text: "second")])
+        XCTAssertEqual(store.statusText, "Undid comment \"second\" at 0x100000460 and put back \"first\"")
+        XCTAssertNil(store.bannerMessage)
+
+        // Redo makes the change again: the new text is added and the old
+        // one is removed.
+        let redone = await store.redoAnnotation()
+        XCTAssertTrue(redone)
+        XCTAssertEqual(store.projectAnnotations[Self.helper]?.comments.map(\.value), ["second"])
+        writes = await client.writes
+        XCTAssertEqual(Array(writes.suffix(2)), ["add comment second", "remove comment first"])
+        XCTAssertEqual(store.annotationRedoStack, [])
+        XCTAssertEqual(store.statusText, "Redid comment \"second\" at 0x100000460")
+
+        // Undo after that Redo puts the old text back again.
+        let undoneAgain = await store.undoAnnotation()
+        XCTAssertTrue(undoneAgain)
+        XCTAssertEqual(store.projectAnnotations[Self.helper]?.commentText, "first")
+        XCTAssertEqual(store.annotationRedoStack, [.setComment(address: Self.helper, text: "second")])
+        var undoRequests = await client.undoRequests
+        XCTAssertEqual(undoRequests, 2)
+
+        // The next Undo is a plain one: the server takes back the
+        // comment that was put back.
+        let plain = await store.undoAnnotation()
+        XCTAssertTrue(plain)
+        XCTAssertNil(store.projectAnnotations[Self.helper])
+        XCTAssertEqual(
+            store.annotationRedoStack,
+            [.setComment(address: Self.helper, text: "second"), .add(note(Self.helper, .comment, "first"))]
+        )
+        XCTAssertEqual(store.statusText, "Undid comment \"first\" at 0x100000460")
+        undoRequests = await client.undoRequests
+        XCTAssertEqual(undoRequests, 3)
+    }
+
+    /// The server keeps no undo of a removal: its undo would take back
+    /// an older edit. So Undo adds the removed comment again and does
+    /// not ask the server to undo.
+    @MainActor
+    func testUndoAfterACommentRemovalPutsTheCommentBack() async throws {
+        let servers = NoteServers()
+        let (store, client) = try await openedStore(servers)
+        _ = await store.renameFunction(Self.main, to: "entry")
+        _ = await store.setComment("first", on: Self.helper)
+        let removed = await store.setComment("", on: Self.helper)
+        XCTAssertTrue(removed)
+        XCTAssertNil(store.projectAnnotations[Self.helper])
+
+        let undone = await store.undoAnnotation()
+
+        XCTAssertTrue(undone)
+        XCTAssertEqual(store.projectAnnotations[Self.helper]?.commentText, "first")
+        var undoRequests = await client.undoRequests
+        XCTAssertEqual(undoRequests, 0, "the server is not asked to undo")
+        var writes = await client.writes
+        XCTAssertEqual(writes.last, "add comment first")
+        // The older edit is as it was.
+        XCTAssertEqual(store.projectAnnotations[Self.main]?.rename, "entry")
+        XCTAssertEqual(store.projectFunctions.map(\.name), ["__mh_execute_header", "_helper", nil, "entry"])
+        XCTAssertEqual(store.annotationRedoStack, [.setComment(address: Self.helper, text: "")])
+        XCTAssertEqual(store.statusText, "Undid the removal of comment \"first\" at 0x100000460")
+        XCTAssertNil(store.bannerMessage)
+
+        // Redo removes the comment again.
+        let redone = await store.redoAnnotation()
+        XCTAssertTrue(redone)
+        XCTAssertNil(store.projectAnnotations[Self.helper])
+        writes = await client.writes
+        XCTAssertEqual(writes.last, "remove comment first")
+        XCTAssertEqual(store.annotationRedoStack, [])
+        XCTAssertEqual(store.statusText, "Redid the removal of the comment at 0x100000460")
+
+        // Undo after that Redo puts it back again, still without the
+        // undo of the server.
+        let undoneAgain = await store.undoAnnotation()
+        XCTAssertTrue(undoneAgain)
+        XCTAssertEqual(store.projectAnnotations[Self.helper]?.commentText, "first")
+        undoRequests = await client.undoRequests
+        XCTAssertEqual(undoRequests, 0)
+    }
+
+    @MainActor
+    func testAnEditInBetweenEndsTheUndoOfACommentEdit() async throws {
+        let servers = NoteServers()
+        let (store, client) = try await openedStore(servers)
+        _ = await store.setComment("first", on: Self.helper)
+        _ = await store.setComment("", on: Self.helper)
+
+        // An edit that the server refuses changes nothing, so Undo
+        // still puts the comment back.
+        let refused = await store.renameFunction(Self.main, to: "0x1000004b8")
+        XCTAssertFalse(refused)
+        let restored = await store.undoAnnotation()
+        XCTAssertTrue(restored)
+        XCTAssertEqual(store.projectAnnotations[Self.helper]?.commentText, "first")
+        var undoRequests = await client.undoRequests
+        XCTAssertEqual(undoRequests, 0)
+
+        // A rename after the removal is the last edit. Undo takes the
+        // rename back through the server, and the comment stays removed.
+        _ = await store.setComment("", on: Self.helper)
+        let renamed = await store.renameFunction(Self.main, to: "entry")
+        XCTAssertTrue(renamed)
+        let undone = await store.undoAnnotation()
+        XCTAssertTrue(undone)
+        undoRequests = await client.undoRequests
+        XCTAssertEqual(undoRequests, 1)
+        XCTAssertNil(store.projectAnnotations[Self.helper], "the comment is not put back")
+        XCTAssertEqual(store.projectAnnotations, [:])
+        XCTAssertEqual(store.projectFunctions.map(\.name), ["__mh_execute_header", "_helper", nil, "_main"])
+        XCTAssertEqual(store.annotationRedoStack, [.add(note(Self.main, .rename, "entry"))])
+        XCTAssertEqual(store.statusText, "Undid rename \"entry\" at 0x1000004b8")
+        let writes = await client.writes
+        XCTAssertEqual(writes.last, "undo")
+    }
+
+    // MARK: - What Undo and Redo say
+
+    @MainActor
+    func testUndoAndRedoSayWhatTheyDid() async throws {
+        let servers = NoteServers()
+        let (store, client) = try await openedStore(servers)
+
+        // A tag that the same actor wrote somewhere else, for example
+        // on the web page. The app shows no tags, and Undo takes it back
+        // all the same.
+        _ = try await client.addProjectAnnotation(
+            projectId: noteProjectPath,
+            request: ProjectAnnotationRequest(address: Self.main, kind: .tag, value: "reviewed")
+        )
+        let undoneTag = await store.undoAnnotation()
+        XCTAssertTrue(undoneTag)
+        XCTAssertEqual(store.statusText, "Undid tag \"reviewed\" at 0x1000004b8")
+        XCTAssertEqual(store.annotationRedoStack, [.add(note(Self.main, .tag, "reviewed"))])
+        XCTAssertEqual(store.projectAnnotations, [:])
+        let redoneTag = await store.redoAnnotation()
+        XCTAssertTrue(redoneTag)
+        XCTAssertEqual(store.statusText, "Redid tag \"reviewed\" at 0x1000004b8")
+
+        _ = await store.renameFunction(Self.helper, to: "parse_args")
+        let undoneRename = await store.undoAnnotation()
+        XCTAssertTrue(undoneRename)
+        XCTAssertEqual(store.statusText, "Undid rename \"parse_args\" at 0x100000460")
+        let redoneRename = await store.redoAnnotation()
+        XCTAssertTrue(redoneRename)
+        XCTAssertEqual(store.statusText, "Redid rename \"parse_args\" at 0x100000460")
+
+        // A comment of two lines is one line in the status line.
+        _ = await store.setComment("line one\nline two", on: Self.main)
+        let undoneComment = await store.undoAnnotation()
+        XCTAssertTrue(undoneComment)
+        XCTAssertEqual(store.statusText, "Undid comment \"line one line two\" at 0x1000004b8")
+        XCTAssertNil(store.bannerMessage)
+    }
+
     // MARK: - Refusals
+
+    /// The server would refuse the same request every time, so Redo
+    /// drops an entry that it refused. A request that got no answer
+    /// stays for the next Redo.
+    @MainActor
+    func testRefusedRedoIsDropped() async throws {
+        let servers = NoteServers()
+        let (store, client) = try await openedStore(servers)
+        _ = await store.renameFunction(Self.helper, to: "parse_args")
+        _ = await store.setComment("first", on: Self.main)
+        _ = await store.undoAnnotation()
+        _ = await store.undoAnnotation()
+        XCTAssertEqual(
+            store.annotationRedoStack,
+            [.add(note(Self.main, .comment, "first")), .add(note(Self.helper, .rename, "parse_args"))]
+        )
+
+        await client.failAdds(with: noteRefusal(404, "function_not_found", "no function at `0x100000460`"))
+        let refused = await store.redoAnnotation()
+        XCTAssertFalse(refused)
+        XCTAssertEqual(store.bannerMessage, "function_not_found: no function at `0x100000460`")
+        XCTAssertEqual(store.annotationRedoStack, [.add(note(Self.main, .comment, "first"))])
+        XCTAssertEqual(store.projectFunctions[1].name, "_helper")
+
+        await client.failAdds(with: .invalidResponse)
+        let unanswered = await store.redoAnnotation()
+        XCTAssertFalse(unanswered)
+        XCTAssertEqual(store.bannerMessage, "The Damsel server returned a non-HTTP response.")
+        XCTAssertEqual(store.annotationRedoStack, [.add(note(Self.main, .comment, "first"))])
+
+        await client.failAdds(with: nil)
+        let redone = await store.redoAnnotation()
+        XCTAssertTrue(redone)
+        XCTAssertNil(store.bannerMessage)
+        XCTAssertEqual(store.projectAnnotations[Self.main]?.commentText, "first")
+        XCTAssertEqual(store.annotationRedoStack, [])
+        XCTAssertEqual(store.statusText, "Redid comment \"first\" at 0x1000004b8")
+    }
+
+    /// A comment change adds the new text and then removes the old one.
+    /// When the removal fails, the server has both texts. The list
+    /// shows both, and the banner says why.
+    @MainActor
+    func testCommentChangeThatFailsHalfWayShowsWhatTheServerHas() async throws {
+        let servers = NoteServers()
+        let (store, client) = try await openedStore(servers)
+        _ = await store.setComment("first", on: Self.helper)
+
+        await client.failRemoves(with: .invalidResponse)
+        let changed = await store.setComment("second", on: Self.helper)
+
+        XCTAssertFalse(changed)
+        XCTAssertEqual(store.bannerMessage, "The Damsel server returned a non-HTTP response.")
+        XCTAssertEqual(store.projectAnnotations[Self.helper]?.comments.map(\.value), ["first", "second"])
+        XCTAssertEqual(store.editableComment(of: Self.helper), "first\nsecond")
+        let writes = await client.writes
+        XCTAssertEqual(writes, ["add comment first", "add comment second", "remove comment first"])
+
+        // Nothing was removed, so Undo is the plain undo of the server:
+        // it takes back the text that was added.
+        await client.failRemoves(with: nil)
+        let undone = await store.undoAnnotation()
+        XCTAssertTrue(undone)
+        XCTAssertEqual(store.projectAnnotations[Self.helper]?.comments.map(\.value), ["first"])
+        XCTAssertEqual(store.annotationRedoStack, [.add(note(Self.helper, .comment, "second"))])
+        XCTAssertNil(store.bannerMessage)
+    }
 
     @MainActor
     func testRefusedEditShowsTheBannerAndChangesNothing() async throws {
@@ -686,7 +987,7 @@ final class AnnotationTests: XCTestCase {
         let annotations = store.projectAnnotations
         let redo = store.annotationRedoStack
         XCTAssertEqual(names, ["__mh_execute_header", "_helper", nil, "_main"])
-        XCTAssertEqual(redo, [note(Self.main, .rename, "entry")])
+        XCTAssertEqual(redo, [.add(note(Self.main, .rename, "entry"))])
         XCTAssertNil(store.bannerMessage)
 
         // A name may not look like an address.
@@ -721,6 +1022,54 @@ final class AnnotationTests: XCTestCase {
         XCTAssertEqual(store.projectFunctions[1].name, "parse_args")
     }
 
+    // MARK: - A server that stopped
+
+    /// The project stays open when its server stops. An edit starts the
+    /// server again, as the Functions list does. When the server does
+    /// not start, the banner says why.
+    @MainActor
+    func testEditStartsAStoppedServerAgain() async throws {
+        let servers = NoteServers()
+        let (store, first) = try await openedStore(servers)
+        let server = servers.servers[1]
+        XCTAssertEqual(server.startedProjects, [noteProjectPath])
+
+        store.shutdown()
+        XCTAssertEqual(store.project?.id, noteProjectPath)
+        let renamed = await store.renameFunction(Self.helper, to: "parse_args")
+
+        XCTAssertTrue(renamed)
+        XCTAssertEqual(server.startedProjects, [noteProjectPath, noteProjectPath])
+        let second = try XCTUnwrap(servers.client(ofProject: noteProjectPath))
+        XCTAssertFalse(second === first, "the server that started again has its own client")
+        let secondAdds = await second.adds
+        XCTAssertEqual(secondAdds.map(\.value), ["parse_args"])
+        let firstAdds = await first.adds
+        XCTAssertEqual(firstAdds, [])
+        XCTAssertEqual(store.projectFunctions[1].name, "parse_args")
+        XCTAssertNil(store.bannerMessage)
+
+        // A server that does not start.
+        store.shutdown()
+        server.failStarts()
+        let launchFailure = "Could not launch the Damsel server: no server in this test"
+        let renamedAgain = await store.renameFunction(Self.main, to: "entry")
+        XCTAssertFalse(renamedAgain)
+        XCTAssertEqual(store.bannerMessage, launchFailure)
+        let commented = await store.setComment("text", on: Self.main)
+        XCTAssertFalse(commented)
+        XCTAssertEqual(store.bannerMessage, launchFailure)
+        let undone = await store.undoAnnotation()
+        XCTAssertFalse(undone)
+        XCTAssertEqual(store.bannerMessage, launchFailure)
+        let held = await store.projectFunction(holding: Self.main)
+        XCTAssertNil(held)
+        XCTAssertEqual(store.bannerMessage, launchFailure)
+        let writes = await second.writes
+        XCTAssertEqual(writes, ["add rename parse_args"])
+        XCTAssertEqual(store.project?.id, noteProjectPath)
+    }
+
     // MARK: - One edit at a time, and a project switch
 
     @MainActor
@@ -748,7 +1097,7 @@ final class AnnotationTests: XCTestCase {
         XCTAssertEqual(undoRequests, 1)
         let writes = await client.writes
         XCTAssertEqual(writes, ["add rename held_name", "undo"])
-        XCTAssertEqual(store.annotationRedoStack, [note(Self.helper, .rename, "held_name")])
+        XCTAssertEqual(store.annotationRedoStack, [.add(note(Self.helper, .rename, "held_name"))])
         XCTAssertEqual(store.projectFunctions[1].name, "_helper")
         XCTAssertEqual(store.projectAnnotations, [:])
     }
@@ -1206,6 +1555,7 @@ private final class NoteServer: DamselServerStarting, @unchecked Sendable {
     let url: URL
     private let lock = NSLock()
     private var projects: [String?] = []
+    private var failsStarts = false
 
     init(url: URL) {
         self.url = url
@@ -1220,8 +1570,17 @@ private final class NoteServer: DamselServerStarting, @unchecked Sendable {
         try await start(project: nil)
     }
 
+    /// The starts from now on fail.
+    func failStarts() {
+        lock.withLock { failsStarts = true }
+    }
+
     func start(project: URL?) async throws -> URL {
         let path = project?.path
+        let fails = lock.withLock { failsStarts }
+        if fails {
+            throw DamselServerError.launchFailed("no server in this test")
+        }
         lock.withLock { projects.append(path) }
         return url
     }
@@ -1255,6 +1614,8 @@ private actor NoteClient: WorkbenchAPIClient {
     private var undoable: [ProjectAnnotation] = []
     private var holdsAdds = false
     private var waitingAdds = 0
+    private var addFailure: DamselClientError?
+    private var removeFailure: DamselClientError?
     private(set) var listRequests = 0
     private(set) var adds: [ProjectAnnotationRequest] = []
     private(set) var removes: [ProjectAnnotationRequest] = []
@@ -1275,6 +1636,17 @@ private actor NoteClient: WorkbenchAPIClient {
 
     func releaseAdds() {
         holdsAdds = false
+    }
+
+    /// The adds from now on fail with `error` and store nothing, until
+    /// this is called with nil.
+    func failAdds(with error: DamselClientError?) {
+        addFailure = error
+    }
+
+    /// The same for the removes.
+    func failRemoves(with error: DamselClientError?) {
+        removeFailure = error
     }
 
     var isWaiting: Bool {
@@ -1387,6 +1759,9 @@ private actor NoteClient: WorkbenchAPIClient {
                 try await Task.sleep(nanoseconds: 1_000_000)
             }
         }
+        if let addFailure {
+            throw addFailure
+        }
         try checkProject(projectId)
         guard let kind = ProjectAnnotationKind(rawValue: payload.kind) else {
             throw noteRefusal(400, "invalid_args", "`kind` must be rename, comment or tag")
@@ -1420,6 +1795,9 @@ private actor NoteClient: WorkbenchAPIClient {
     func removeProjectAnnotation(projectId: String, request payload: ProjectAnnotationRequest) async throws {
         removes.append(payload)
         writes.append("remove \(payload.kind) \(payload.value)")
+        if let removeFailure {
+            throw removeFailure
+        }
         try checkProject(projectId)
         guard let kind = ProjectAnnotationKind(rawValue: payload.kind) else {
             throw noteRefusal(400, "invalid_args", "`kind` must be rename, comment or tag")

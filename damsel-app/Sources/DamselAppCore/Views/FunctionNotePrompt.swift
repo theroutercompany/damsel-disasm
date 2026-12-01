@@ -37,7 +37,8 @@ public enum FunctionNotePrompt {
 
     public static func editComment(of function: ProjectFunction, in store: WorkbenchStore) {
         let current = store.editableComment(of: function.address)
-        guard let text = newComment(for: function, current: current) else {
+        let othersWrote = store.hasCommentOfAnotherActor(on: function.address)
+        guard let text = newComment(for: function, current: current, othersWrote: othersWrote) else {
             return
         }
         Task { await store.setComment(text, on: function.address) }
@@ -71,12 +72,17 @@ public enum FunctionNotePrompt {
 
     /// The comment the user typed, nil when the user cancelled. A
     /// comment can have several lines, so it is typed into a text view:
-    /// Return starts a new line there and does not press Save.
-    private static func newComment(for function: ProjectFunction, current: String) -> String? {
+    /// Return starts a new line there and does not press Save. When the
+    /// function has comments of others too, the dialog says that it
+    /// does not edit those.
+    private static func newComment(
+        for function: ProjectFunction,
+        current: String,
+        othersWrote: Bool
+    ) -> String? {
         let alert = NSAlert()
         alert.messageText = "Edit Comment"
-        alert.informativeText = "Type the comment of \(ProjectNotes.displayName(of: function)) at "
-            + "\(DamselFormat.address(function.address)). An empty text removes the comment."
+        alert.informativeText = ProjectNotes.commentPromptText(for: function, othersWrote: othersWrote)
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
 

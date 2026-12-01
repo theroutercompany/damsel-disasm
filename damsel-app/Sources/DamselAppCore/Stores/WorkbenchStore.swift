@@ -161,9 +161,9 @@ public final class WorkbenchStore: ObservableObject {
     /// address of their function (MAC-F14). They are read with the
     /// project and again after each edit.
     @Published public private(set) var projectAnnotations: [UInt64: ProjectFunctionNotes] = [:]
-    /// The annotations Undo took back since the last new edit, the
-    /// newest last. Redo adds the last one again.
-    @Published public private(set) var annotationRedoStack: [ProjectAnnotation] = []
+    /// What Undo took back since the last new edit, the newest last.
+    /// Redo does the last one again.
+    @Published public private(set) var annotationRedoStack: [ProjectAnnotationRedo] = []
 
     /// The server the client talks to. Another binding needs another
     /// server process, so this changes when a project is opened and
@@ -195,6 +195,12 @@ public final class WorkbenchStore: ObservableObject {
     /// for it, so the edits reach the server one at a time, in the order
     /// they were asked for.
     private var annotationEditTail: Task<Bool, Never>?
+    /// The last edit, when it was a comment edit that replaced or
+    /// removed comments. An Undo right after it puts those comments
+    /// back, which the undo of the server does not do. Any other edit
+    /// that changes the annotations, that Undo, and another image or
+    /// project end it.
+    private var lastCommentEdit: CommentEdit?
     private var client: (any WorkbenchAPIClient)?
     private var bootstrapTask: Task<URL, Error>?
     /// The server exited while `bootstrap` was still finishing its start.
@@ -1419,12 +1425,37 @@ public final class WorkbenchStore: ObservableObject {
         let client: any WorkbenchAPIClient
     }
 
+    /// A comment edit that replaced or removed comments, as Undo needs
+    /// it.
+    private struct CommentEdit {
+        let address: UInt64
+        /// What the edit made the comment, empty for an edit that
+        /// removed it. Redo makes it the comment again.
+        let text: String
+        /// The texts the edit removed. Undo adds them again.
+        var removed: [String]
+        /// True when the edit added `text` and the server still has to
+        /// take it back.
+        var addedText: Bool
+    }
+
     /// Nil without an open project or without a server.
     private func annotationContext() -> AnnotationContext? {
         guard let project, let client else {
             return nil
         }
         return AnnotationContext(projectId: project.id, epoch: annotationEpoch, client: client)
+    }
+
+    /// The context of an edit. When a project is open and its server
+    /// stopped, the server is started again first, as for the Functions
+    /// list. A server that does not start says why in the banner, so
+    /// the edit does not end without a word.
+    private func annotationContextStartingServer() async -> AnnotationContext? {
+        if project != nil, client == nil {
+            await bootstrap()
+        }
+        return annotationContext()
     }
 
     /// False when another image or project took the place of the
@@ -1508,12 +1539,32 @@ public final class WorkbenchStore: ObservableObject {
         return false
     }
 
+    /// True when the server answered the request and refused it (a
+    /// status from 400 to 499). The same request would be refused
+    /// again. A request that did not reach the server is none.
+    private static func isRefusal(_ error: Error) -> Bool {
+        guard let clientError = error as? DamselClientError,
+              case let .httpStatus(status, _) = clientError
+        else {
+            return false
+        }
+        return (400..<500).contains(status)
+    }
+
+    /// Takes the newest entry off the Redo stack: Redo did it again, or
+    /// the server refused it.
+    private func dropNewestRedo() {
+        if !annotationRedoStack.isEmpty {
+            annotationRedoStack.removeLast()
+        }
+    }
+
     /// The function of the open project that holds `address`: the one
     /// with the greatest start at or before it. The server is asked,
     /// because the Functions list holds only the pages and the filter it
     /// shows. Without such a function the banner says so.
     public func projectFunction(holding address: UInt64) async -> ProjectFunction? {
-        guard let context = annotationContext() else {
+        guard let context = await annotationContextStartingServer() else {
             return nil
         }
         do {
@@ -1554,6 +1605,13 @@ public final class WorkbenchStore: ObservableObject {
         (projectAnnotations[address]?.comments(by: annotationActor) ?? []).joined(separator: "\n")
     }
 
+    /// True when the function has a comment that another actor than the
+    /// actor of the server wrote. Edit Comment leaves such a comment as
+    /// it is.
+    public func hasCommentOfAnotherActor(on address: UInt64) -> Bool {
+        projectAnnotations[address]?.comments.contains { $0.actor != annotationActor } ?? false
+    }
+
     /// Gives the function that starts at `address` the name `name`. The
     /// name takes the place of a rename the function had. A name the
     /// server refuses shows its message in the banner and changes
@@ -1561,23 +1619,25 @@ public final class WorkbenchStore: ObservableObject {
     @discardableResult
     public func renameFunction(_ address: UInt64, to name: String) async -> Bool {
         let value = ProjectNotes.cleanName(name)
-        guard !value.isEmpty, let context = annotationContext() else {
+        guard !value.isEmpty, let context = await annotationContextStartingServer() else {
             return false
         }
         return await enqueueAnnotationEdit {
             await self.applyAnnotation(
                 ProjectAnnotationRequest(address: address, kind: .rename, value: value),
-                clearsRedo: true,
+                asRedo: false,
                 in: context
             )
         }
     }
 
     /// Adds one annotation and shows it. A new edit ends the edits that
-    /// Redo could add again. Redo itself keeps the others.
+    /// Redo could do again. Redo itself keeps the others, and takes off
+    /// the entry it did. An entry the server refuses is taken off too:
+    /// the server would refuse it every time.
     private func applyAnnotation(
         _ request: ProjectAnnotationRequest,
-        clearsRedo: Bool,
+        asRedo: Bool,
         in context: AnnotationContext
     ) async -> Bool {
         guard isCurrent(context) else {
@@ -1588,18 +1648,25 @@ public final class WorkbenchStore: ObservableObject {
         do {
             added = try await context.client.addProjectAnnotation(projectId: context.projectId, request: request)
         } catch {
+            if asRedo, Self.isRefusal(error), isCurrent(context) {
+                dropNewestRedo()
+            }
             return annotationRequestFailed(error, in: context)
         }
         guard isCurrent(context) else {
             return false
         }
         annotationActor = added.actor
-        if clearsRedo {
+        lastCommentEdit = nil
+        if asRedo {
+            dropNewestRedo()
+        } else {
             annotationRedoStack = []
-        } else if !annotationRedoStack.isEmpty {
-            annotationRedoStack.removeLast()
         }
         await refreshAfterAnnotationEdit(of: added, in: context)
+        if asRedo, isCurrent(context) {
+            statusText = "Redid " + ProjectNotes.statusText(of: added)
+        }
         return true
     }
 
@@ -1611,24 +1678,32 @@ public final class WorkbenchStore: ObservableObject {
     /// of are removed after it. Then a text the server refuses changes
     /// nothing. Only the comments of the actor of the server are
     /// replaced or removed: the server removes no comment of another
-    /// actor. Returns true when the comments of the function changed.
+    /// actor. Returns true when the edit is done. When a request fails
+    /// after another one changed the comments, the banner says why and
+    /// the list shows what the server has.
     @discardableResult
     public func setComment(_ text: String, on address: UInt64) async -> Bool {
         let value = ProjectNotes.cleanComment(text)
-        guard let context = annotationContext() else {
+        guard let context = await annotationContextStartingServer() else {
             return false
         }
         return await enqueueAnnotationEdit {
-            await self.applyComment(value, on: address, in: context)
+            await self.applyComment(value, on: address, asRedo: false, in: context)
         }
     }
 
-    private func applyComment(_ value: String, on address: UInt64, in context: AnnotationContext) async -> Bool {
+    private func applyComment(
+        _ value: String,
+        on address: UInt64,
+        asRedo: Bool,
+        in context: AnnotationContext
+    ) async -> Bool {
         guard isCurrent(context) else {
             return false
         }
         bannerMessage = nil
-        var changed = false
+        var addedText = false
+        var removed: [String] = []
         var failure: Error?
         do {
             // The comments as the server has them now, which may be
@@ -1641,7 +1716,10 @@ public final class WorkbenchStore: ObservableObject {
             let own = projectAnnotations[address]?.comments(by: annotationActor) ?? []
             guard value != own.joined(separator: "\n") else {
                 // The text Edit Comment started with, or no text for a
-                // function without a comment.
+                // function without a comment. Redo has nothing to do.
+                if asRedo {
+                    dropNewestRedo()
+                }
                 return false
             }
             if !value.isEmpty, !own.contains(value) {
@@ -1653,7 +1731,7 @@ public final class WorkbenchStore: ObservableObject {
                     return false
                 }
                 annotationActor = added.actor
-                changed = true
+                addedText = true
             }
             for old in own where old != value {
                 try await context.client.removeProjectAnnotation(
@@ -1663,28 +1741,59 @@ public final class WorkbenchStore: ObservableObject {
                 guard isCurrent(context) else {
                     return false
                 }
-                changed = true
+                removed.append(old)
             }
         } catch {
             failure = error
         }
-        if changed, isCurrent(context) {
-            annotationRedoStack = []
+        guard isCurrent(context) else {
+            return false
+        }
+        let changed = addedText || !removed.isEmpty
+        if changed {
+            if asRedo {
+                dropNewestRedo()
+            } else {
+                annotationRedoStack = []
+            }
+            // The undo of the server takes back a text that was added.
+            // It does not put back a text that was removed, so Undo
+            // needs those.
+            lastCommentEdit = removed.isEmpty
+                ? nil
+                : CommentEdit(address: address, text: value, removed: removed, addedText: addedText)
+        } else if asRedo, let failure, Self.isRefusal(failure) {
+            dropNewestRedo()
+        }
+        if changed || failure != nil {
+            // Also after a request that failed: the list shows what the
+            // server has, whatever part of the edit was done.
             await reloadProjectAnnotations(in: context)
         }
         if let failure {
             return annotationRequestFailed(failure, in: context)
         }
+        if changed, asRedo, isCurrent(context) {
+            statusText = ProjectNotes.commentRedoStatus(address: address, text: value)
+        }
         return changed
     }
 
-    /// Takes back the newest rename, comment or tag that the actor of
-    /// the server wrote in the open project, and keeps it for Redo. The
-    /// server decides which one that is. When it has none, the banner
-    /// says so. Returns true when an annotation was taken back.
+    /// Takes back the last edit and keeps it for Redo. The status line
+    /// says what was taken back.
+    ///
+    /// The server takes back the newest rename, comment or tag that its
+    /// actor wrote in the open project, and it decides which one that
+    /// is. When it has none, the banner says so.
+    ///
+    /// The server does not put back a comment that an edit replaced or
+    /// removed. So when the last edit was such a comment edit, Undo
+    /// adds those comments again: after the server took back the new
+    /// text, or without the server for an edit that only removed.
+    /// Returns true when something was taken back.
     @discardableResult
     public func undoAnnotation() async -> Bool {
-        guard let context = annotationContext() else {
+        guard let context = await annotationContextStartingServer() else {
             return false
         }
         return await enqueueAnnotationEdit {
@@ -1697,6 +1806,11 @@ public final class WorkbenchStore: ObservableObject {
             return false
         }
         bannerMessage = nil
+        if let edit = lastCommentEdit, !edit.addedText {
+            // The edit only removed comments. The server keeps no undo
+            // of a removal, and its undo would take back an older edit.
+            return await restoreComments(of: edit, tookBack: nil, in: context)
+        }
         let answer: ProjectAnnotation?
         do {
             answer = try await context.client.undoProjectAnnotation(projectId: context.projectId)
@@ -1706,22 +1820,90 @@ public final class WorkbenchStore: ObservableObject {
         guard isCurrent(context) else {
             return false
         }
+        let edit = lastCommentEdit
+        lastCommentEdit = nil
         guard let undone = answer else {
             bannerMessage = ProjectNotes.nothingToUndoMessage
             return false
         }
         annotationActor = undone.actor
-        annotationRedoStack.append(undone)
+        if let edit,
+           undone.address == edit.address,
+           undone.kind == ProjectAnnotationKind.comment.rawValue,
+           undone.value == edit.text {
+            // The server took back the new text of the comment edit.
+            // The comments that text replaced come back.
+            return await restoreComments(of: edit, tookBack: undone.value, in: context)
+        }
+        annotationRedoStack.append(.add(undone))
         await refreshAfterAnnotationEdit(of: undone, in: context)
+        if isCurrent(context) {
+            statusText = "Undid " + ProjectNotes.statusText(of: undone)
+        }
         return true
     }
 
-    /// Adds the annotation again that Undo took back last. The server
-    /// has no redo, so the store keeps what Undo took back until the
-    /// next new edit. Returns true when the annotation is there again.
+    /// Adds the comments again that the comment edit `edit` removed,
+    /// and keeps the edit for Redo. `text` is the new text of the edit
+    /// when the server took it back just before, for the status line.
+    ///
+    /// When an add fails, the comments that are still missing stay for
+    /// the next Undo, unless the server refused: it would refuse again.
+    private func restoreComments(
+        of edit: CommentEdit,
+        tookBack text: String?,
+        in context: AnnotationContext
+    ) async -> Bool {
+        var missing = edit.removed
+        var failure: Error?
+        while let old = missing.first {
+            do {
+                let added = try await context.client.addProjectAnnotation(
+                    projectId: context.projectId,
+                    request: ProjectAnnotationRequest(address: edit.address, kind: .comment, value: old)
+                )
+                guard isCurrent(context) else {
+                    return false
+                }
+                annotationActor = added.actor
+                missing.removeFirst()
+            } catch {
+                failure = error
+                break
+            }
+        }
+        guard isCurrent(context) else {
+            return false
+        }
+        if let failure {
+            // The new text of the edit is gone by now, so the server has
+            // nothing more to take back for it.
+            lastCommentEdit = Self.isRefusal(failure)
+                ? nil
+                : CommentEdit(address: edit.address, text: edit.text, removed: missing, addedText: false)
+            await reloadProjectAnnotations(in: context)
+            return annotationRequestFailed(failure, in: context)
+        }
+        lastCommentEdit = nil
+        annotationRedoStack.append(.setComment(address: edit.address, text: edit.text))
+        await reloadProjectAnnotations(in: context)
+        if isCurrent(context) {
+            statusText = ProjectNotes.commentUndoStatus(
+                address: edit.address,
+                tookBack: text,
+                restored: edit.removed
+            )
+        }
+        return true
+    }
+
+    /// Does again what Undo took back last, and says so in the status
+    /// line. The server has no redo, so the store keeps what Undo took
+    /// back until the next new edit. An entry the server refuses is
+    /// dropped. Returns true when it was done again.
     @discardableResult
     public func redoAnnotation() async -> Bool {
-        guard let context = annotationContext() else {
+        guard let context = await annotationContextStartingServer() else {
             return false
         }
         return await enqueueAnnotationEdit {
@@ -1730,24 +1912,29 @@ public final class WorkbenchStore: ObservableObject {
     }
 
     private func applyRedo(in context: AnnotationContext) async -> Bool {
-        guard isCurrent(context), let undone = annotationRedoStack.last else {
+        guard isCurrent(context), let entry = annotationRedoStack.last else {
             return false
         }
-        guard let address = undone.address else {
-            // Not on an address, so there is no function to name in a
-            // request.
-            annotationRedoStack.removeLast()
-            return false
+        switch entry {
+        case let .add(undone):
+            guard let address = undone.address else {
+                // Not on an address, so there is no function to name in
+                // a request.
+                dropNewestRedo()
+                return false
+            }
+            return await applyAnnotation(
+                ProjectAnnotationRequest(
+                    function: AddressValue(address).requestString,
+                    kind: undone.kind,
+                    value: undone.value
+                ),
+                asRedo: true,
+                in: context
+            )
+        case let .setComment(address, text):
+            return await applyComment(text, on: address, asRedo: true, in: context)
         }
-        return await applyAnnotation(
-            ProjectAnnotationRequest(
-                function: AddressValue(address).requestString,
-                kind: undone.kind,
-                value: undone.value
-            ),
-            clearsRedo: false,
-            in: context
-        )
     }
 
     public func loadFile(_ url: URL) async {
@@ -2535,6 +2722,7 @@ public final class WorkbenchStore: ObservableObject {
         // The annotations of a project are asked for after its functions.
         projectAnnotations = [:]
         annotationRedoStack = []
+        lastCommentEdit = nil
         annotationEpoch += 1
         targetKind = .section
         selectedSection = upload.defaultSection ?? upload.sections.first?.name ?? ""
