@@ -778,6 +778,16 @@ pub fn disassemble_v2_with_index(
     Ok(disassemble_impl_with_index(image, index, request)?.into_v2())
 }
 
+/// The bytes a disassembly of `request` decodes, and the address of the
+/// first, without decoding them.
+pub(crate) fn request_bytes<'a>(
+    image: &'a BinaryImage,
+    request: &DisassemblyRequestV2,
+) -> Result<(u64, &'a [u8])> {
+    let window = resolve_disassembly_target_v2(image, request)?;
+    Ok((window.start_address, window.bytes))
+}
+
 fn disassemble_impl_with_index(
     image: &BinaryImage,
     index: &AnnotationIndex<'_>,

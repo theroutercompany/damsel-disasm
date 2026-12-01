@@ -3607,10 +3607,11 @@ Cli {
         all: false,
         out: None,
         assert: [],
+        addresses: false,
     },
 }
 
-$ damsel-cli decompile project --function function --all --out out --assert reg=value --assert reg=value1
+$ damsel-cli decompile project --function function --all --out out --assert reg=value --assert reg=value1 --addresses
 Cli {
     format: Text,
     pretty: false,
@@ -3627,6 +3628,7 @@ Cli {
             "reg=value",
             "reg=value1",
         ],
+        addresses: true,
     },
 }
 

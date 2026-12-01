@@ -111,8 +111,17 @@ impl TypeTable {
     /// Load the table from a project's type annotations (actor-agnostic:
     /// user and model types apply equally).
     pub fn from_store(store: &StoreHandle) -> Result<Self, String> {
+        let annotations = damsel_project::list_annotations(store).map_err(|e| e.to_string())?;
+        Ok(Self::from_annotations(annotations))
+    }
+
+    /// Build the table from annotations already listed (for a caller that
+    /// has read the project's facts once and lists them itself).
+    pub fn from_annotations(
+        annotations: impl IntoIterator<Item = damsel_project::AnnotationRecord>,
+    ) -> Self {
         let mut table = TypeTable::default();
-        for annotation in damsel_project::list_annotations(store).map_err(|e| e.to_string())? {
+        for annotation in annotations {
             if annotation.kind != AnnotationKind::Tag {
                 continue;
             }
@@ -126,7 +135,7 @@ impl TypeTable {
                     .insert(register.to_ascii_lowercase(), struct_name);
             }
         }
-        Ok(table)
+        table
     }
 
     /// Declare (or replace) a struct through the annotation layer.
@@ -232,6 +241,54 @@ fn parse_bind_payload(payload: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_annotations_matches_from_store() {
+        use damsel_project::{
+            AddressSpaceId, AnalysisProjectMeta, AnalysisSourceKind, Create, ProjectId,
+            SourceRecord, TypedStore, open_store,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let meta = AnalysisProjectMeta {
+            project_id: ProjectId::new("01a183ce-ed53-743d-bec2-6451f8ed4bca"),
+            name: "types".to_string(),
+            analyzer_version: "0.1.0".to_string(),
+        };
+        let mut store = open_store(&dir.path().join("project.db"), Create::New, &meta).unwrap();
+        store
+            .add_source(SourceRecord {
+                source_id: 0,
+                kind: AnalysisSourceKind::MachOImage,
+                label: Some("image".to_string()),
+                content_hash: None,
+                parent_source_id: None,
+                address_spaces: vec![AddressSpaceId::new(damsel_project::names::IMAGE_VMADDR)],
+            })
+            .unwrap();
+        let decl = StructDecl {
+            name: "Frame".to_string(),
+            fields: vec![StructField {
+                offset: 0x10,
+                type_name: "u64".to_string(),
+                field_name: "count".to_string(),
+            }],
+        };
+        TypeTable::declare(&mut store, &decl, "user").unwrap();
+        TypeTable::bind(&mut store, "FP", "Frame", "user").unwrap();
+
+        // The table the two annotations describe, built by hand.
+        let expected = TypeTable {
+            structs: BTreeMap::from([("Frame".to_string(), decl)]),
+            bindings: BTreeMap::from([("fp".to_string(), "Frame".to_string())]),
+        };
+        let annotations = damsel_project::list_annotations(&store).unwrap();
+        let from_annotations = TypeTable::from_annotations(annotations);
+        assert_eq!(from_annotations.structs, expected.structs);
+        assert_eq!(from_annotations.bindings, expected.bindings);
+        let from_store = TypeTable::from_store(&store).unwrap();
+        assert_eq!(from_store.structs, expected.structs);
+        assert_eq!(from_store.bindings, expected.bindings);
+    }
 
     #[test]
     fn struct_payload_round_trips() {
