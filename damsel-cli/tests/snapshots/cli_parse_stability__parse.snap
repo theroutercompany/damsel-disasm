@@ -2391,6 +2391,7 @@ Cli {
         regex: false,
         ignore_case: false,
         smart_case: false,
+        raw_names: false,
     },
 }
 
@@ -2409,6 +2410,7 @@ Cli {
         regex: false,
         ignore_case: false,
         smart_case: false,
+        raw_names: false,
     },
 }
 
@@ -2425,6 +2427,7 @@ Cli {
         regex: true,
         ignore_case: true,
         smart_case: false,
+        raw_names: false,
     },
 }
 
@@ -2441,6 +2444,22 @@ Cli {
         regex: false,
         ignore_case: true,
         smart_case: false,
+        raw_names: false,
+    },
+}
+
+$ damsel-cli functions project --raw-names
+Cli {
+    format: Text,
+    pretty: false,
+    command: Functions {
+        project: "project",
+        name: None,
+        limit: None,
+        regex: false,
+        ignore_case: false,
+        smart_case: false,
+        raw_names: true,
     },
 }
 
@@ -2457,6 +2476,7 @@ Cli {
         regex: false,
         ignore_case: false,
         smart_case: true,
+        raw_names: false,
     },
 }
 
@@ -2473,6 +2493,7 @@ Cli {
         regex: true,
         ignore_case: false,
         smart_case: true,
+        raw_names: false,
     },
 }
 
@@ -3617,6 +3638,7 @@ Cli {
         regex: false,
         ignore_case: false,
         smart_case: false,
+        raw_names: false,
     },
 }
 
@@ -3636,6 +3658,7 @@ Cli {
         regex: false,
         ignore_case: false,
         smart_case: false,
+        raw_names: false,
     },
 }
 
@@ -3653,6 +3676,7 @@ Cli {
         regex: false,
         ignore_case: false,
         smart_case: false,
+        raw_names: false,
     },
 }
 
@@ -3668,6 +3692,7 @@ Cli {
         regex: true,
         ignore_case: true,
         smart_case: false,
+        raw_names: false,
     },
 }
 
@@ -3683,6 +3708,23 @@ Cli {
         regex: false,
         ignore_case: true,
         smart_case: false,
+        raw_names: false,
+    },
+}
+
+$ damsel-cli search project query --raw-names
+Cli {
+    format: Text,
+    pretty: false,
+    command: Search {
+        project: "project",
+        query: "query",
+        kind: None,
+        limit: None,
+        regex: false,
+        ignore_case: false,
+        smart_case: false,
+        raw_names: true,
     },
 }
 
@@ -3698,6 +3740,7 @@ Cli {
         regex: false,
         ignore_case: false,
         smart_case: true,
+        raw_names: false,
     },
 }
 
@@ -3713,6 +3756,7 @@ Cli {
         regex: true,
         ignore_case: false,
         smart_case: true,
+        raw_names: false,
     },
 }
 

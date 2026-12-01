@@ -433,6 +433,7 @@ Options:
       --regex            Treat the name filter as a regular expression (unanchored)
   -i, --ignore-case      Match the name filter without regard to case
   -S, --smart-case       Match without regard to case unless the filter has an upper-case letter
+      --raw-names        Do not demangle names (no display_name in JSON, raw names in text and matching)
   -h, --help             Print help
 ===== damsel-cli recon --help
 First-touch triage: stripped-ness, entropy, packers, anti-analysis (Wave 7)
@@ -848,6 +849,7 @@ Options:
       --regex            Treat the query as a regular expression (unanchored)
   -i, --ignore-case      Match the name filter without regard to case
   -S, --smart-case       Match without regard to case unless the filter has an upper-case letter
+      --raw-names        Do not demangle names (no display_name in JSON, raw names in text and matching)
   -h, --help             Print help
 ===== damsel-cli annotate --help
 Add, list, or undo user annotations.

@@ -147,11 +147,7 @@ fn f04_regex_search_ranks_whole_then_start_then_other() {
 
     // `_main` is a whole match (0), `_exported_sum` matches at the start (1),
     // `__mh_execute_header` and `_helper` match inside the name (2).
-    let rows = search_rows(
-        project,
-        "_main|elp|_e",
-        &["--regex", "--kind", "function"],
-    );
+    let rows = search_rows(project, "_main|elp|_e", &["--regex", "--kind", "function"]);
     assert_eq!(
         names(&rows, "name"),
         ["_main", "_exported_sum", "__mh_execute_header", "_helper"]
@@ -169,10 +165,22 @@ fn f04_invalid_regex_is_a_typed_invalid_args_error() {
     assert_eq!(precedent.status.code(), Some(1));
 
     for args in [
-        vec!["--format", "json", "functions", project, "--name", "(", "--regex"],
-        vec!["--format", "json", "strings", project, "--name", "(", "--regex"],
+        vec![
+            "--format",
+            "json",
+            "functions",
+            project,
+            "--name",
+            "(",
+            "--regex",
+        ],
+        vec![
+            "--format", "json", "strings", project, "--name", "(", "--regex",
+        ],
         vec!["--format", "json", "search", project, "(", "--regex"],
-        vec!["--format", "json", "symbols", &binary, "--name", "(", "--regex"],
+        vec![
+            "--format", "json", "symbols", &binary, "--name", "(", "--regex",
+        ],
     ] {
         let out = run(&args);
         assert_eq!(out.status.code(), precedent.status.code(), "{args:?}");
@@ -206,7 +214,10 @@ fn f05_ignore_case_and_smart_case_on_functions() {
     assert!(function_names(project, &["--name", "MAIN"]).is_empty());
     assert!(function_names(project, &["--name", "helperfn"]).is_empty());
 
-    assert_eq!(function_names(project, &["--name", "MAIN", "-i"]), ["_main"]);
+    assert_eq!(
+        function_names(project, &["--name", "MAIN", "-i"]),
+        ["_main"]
+    );
     assert_eq!(
         function_names(project, &["--name", "MAIN", "--ignore-case"]),
         ["_main"]
@@ -263,7 +274,11 @@ fn f05_case_flags_on_strings_search_and_symbols() {
     assert_eq!(names(&rows, "name"), ["_main"]);
     // Ranks compare without case under -i: the exact (0) `_main` row comes
     // before the substring (2) rows.
-    let rows = search_rows(project, "_MAIN|_E", &["--kind", "function", "-i", "--regex"]);
+    let rows = search_rows(
+        project,
+        "_MAIN|_E",
+        &["--kind", "function", "-i", "--regex"],
+    );
     assert_eq!(
         names(&rows, "name"),
         ["_main", "_exported_sum", "__mh_execute_header"]
@@ -519,7 +534,14 @@ fn f09_json_rows_carry_display_name_unless_raw_names() {
     assert_eq!(body["results"][0]["display_name"], "_main");
     let body = json_with_path(
         &no_tool,
-        &["--format", "json", "search", project, "_main", "--raw-names"],
+        &[
+            "--format",
+            "json",
+            "search",
+            project,
+            "_main",
+            "--raw-names",
+        ],
     );
     assert!(body["results"][0].get("display_name").is_none());
     assert_eq!(body["results"][0]["name"], "_main");
@@ -553,7 +575,10 @@ fn f09_json_rows_carry_display_name_unless_raw_names() {
     // --raw-names turns the Swift text form off too.
     let out = run_with_path(&no_tool, &["functions", project, "--raw-names"]);
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("_$s17DamselSwiftSample9publicAddyS2iF"), "{text}");
+    assert!(
+        text.contains("_$s17DamselSwiftSample9publicAddyS2iF"),
+        "{text}"
+    );
     assert!(!text.contains("DamselSwiftSample.publicAdd"), "{text}");
 }
 
@@ -575,7 +600,10 @@ fn f10_cxx_names_demangle_through_one_tool_run() {
     let tools = FakeTools::new("f10-tools");
     tools.demangler("llvm-cxxfilt", "");
     // llvm-cxxfilt comes first; this one must not be used.
-    tools.install("c++filt", "#!/bin/sh\nwhile IFS= read -r line; do echo WRONG; done\n");
+    tools.install(
+        "c++filt",
+        "#!/bin/sh\nwhile IFS= read -r line; do echo WRONG; done\n",
+    );
 
     let out = run_with_path(&tools.path, &["functions", project]);
     assert!(out.status.success());
@@ -589,9 +617,15 @@ fn f10_cxx_names_demangle_through_one_tool_run() {
     assert_eq!(tools.stdin_lines(), ["_Z3barv", "_Z3fooi"]);
 
     let body = json_with_path(&tools.path, &["--format", "json", "functions", project]);
-    assert_eq!(row_at(&body["functions"], &helper)["display_name"], "foo(int)");
+    assert_eq!(
+        row_at(&body["functions"], &helper)["display_name"],
+        "foo(int)"
+    );
     assert_eq!(row_at(&body["functions"], &helper)["name"], "__Z3fooi");
-    assert_eq!(row_at(&body["functions"], &exported)["display_name"], "bar()");
+    assert_eq!(
+        row_at(&body["functions"], &exported)["display_name"],
+        "bar()"
+    );
     assert_eq!(tools.runs(), 2);
 
     // --raw-names: raw names, and the tool is not run.
@@ -638,7 +672,10 @@ fn f10_falls_back_to_raw_names_when_the_tool_is_missing_or_fails() {
             .args(["functions", project])
             .output()
             .unwrap();
-        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{name}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "{name}"
+        );
         assert_eq!(out.status.code(), baseline.status.code(), "{name}");
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),
@@ -687,7 +724,9 @@ fn f18_search_matches_raw_and_display_names() {
     let tools = FakeTools::new("f18-tools");
     tools.demangler("llvm-cxxfilt", "");
     let search = |path: &Path, query: &str, extra: &[&str]| {
-        let mut args = vec!["--format", "json", "search", project, query, "--kind", "function"];
+        let mut args = vec![
+            "--format", "json", "search", project, query, "--kind", "function",
+        ];
         args.extend_from_slice(extra);
         json_with_path(path, &args)["results"].clone()
     };
@@ -699,8 +738,10 @@ fn f18_search_matches_raw_and_display_names() {
     assert_eq!(rows[0]["display_name"], "foo(int)");
     assert_eq!(tools.runs(), 1, "one tool run per search");
 
+    // Case is ignored on the display name too: `foo(int)` starts with the
+    // query (rank 1), `_Afoo(int)` contains it (rank 2).
     let rows = search(&tools.path, "FOO(", &["-i"]);
-    assert_eq!(names(&rows, "name"), ["_Afoo(int)", "__Z3fooi"], "{rows}");
+    assert_eq!(names(&rows, "name"), ["__Z3fooi", "_Afoo(int)"], "{rows}");
 
     // --raw-names matches raw names only, and does not run the tool.
     let rows = search(&tools.path, "foo(int)", &["--raw-names"]);

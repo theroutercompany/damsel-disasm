@@ -66,12 +66,7 @@ impl NameMatcher {
         Self::build(pattern, regex, case, true)
     }
 
-    fn build(
-        pattern: &str,
-        regex: bool,
-        case: CaseMode,
-        ranks: bool,
-    ) -> Result<Self, CliRunError> {
+    fn build(pattern: &str, regex: bool, case: CaseMode, ranks: bool) -> Result<Self, CliRunError> {
         let insensitive = match case {
             CaseMode::Sensitive => false,
             CaseMode::Insensitive => true,
@@ -174,7 +169,10 @@ impl NameMatcher {
 /// Splits a comma list (`--kind a,b`). Pieces are trimmed; empty pieces are
 /// kept so that `--kind ""` still matches nothing, as before lists.
 pub(crate) fn split_kind_list(value: &str) -> Vec<String> {
-    value.split(',').map(|kind| kind.trim().to_string()).collect()
+    value
+        .split(',')
+        .map(|kind| kind.trim().to_string())
+        .collect()
 }
 
 #[cfg(test)]

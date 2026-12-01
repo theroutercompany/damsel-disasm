@@ -273,6 +273,7 @@ functions project
 functions project --name name --limit 7
 functions project --name name --regex --ignore-case
 functions project --name name -i
+functions project --raw-names
 functions project --name name --smart-case
 functions project --name name -S --regex
 # rejected
@@ -445,6 +446,7 @@ search project query --kind kind --limit 7
 search project query --kind function,comment,tag
 search project query --regex --ignore-case
 search project query -i
+search project query --raw-names
 search project query --smart-case
 search project query -S --regex
 # rejected

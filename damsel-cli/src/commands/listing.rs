@@ -2,6 +2,7 @@ use super::common::{
     AnalysisProjectMetaShim, CliRunError, ProjectImageSource, analyzer_version, load_project_image,
     map_store_error, parse_address, project_image_source, project_json, resolve_project_dir,
 };
+use super::demangle::display_names;
 use super::name_filter::{CaseMode, NameMatcher, split_kind_list};
 use crate::output;
 use clap::Args;
@@ -26,6 +27,8 @@ pub(crate) struct SearchArgs {
     pub(crate) ignore_case: bool,
     #[arg(short = 'S', long, help = SMART_CASE_HELP)]
     pub(crate) smart_case: bool,
+    #[arg(long, help = RAW_NAMES_HELP)]
+    pub(crate) raw_names: bool,
 }
 
 /// Help text shared by the name filters of the listing commands.
@@ -33,6 +36,8 @@ pub(crate) const REGEX_HELP: &str = "Treat the name filter as a regular expressi
 pub(crate) const IGNORE_CASE_HELP: &str = "Match the name filter without regard to case";
 pub(crate) const SMART_CASE_HELP: &str =
     "Match without regard to case unless the filter has an upper-case letter";
+pub(crate) const RAW_NAMES_HELP: &str =
+    "Do not demangle names (no display_name in JSON, raw names in text and matching)";
 
 /// Kinds `search --kind` knows.
 const SEARCH_KINDS: [&str; 7] = [
@@ -53,6 +58,7 @@ pub(crate) fn handle_search(
         regex,
         ignore_case,
         smart_case,
+        raw_names,
     } = args;
     let query = query.as_str();
     let matcher = NameMatcher::ranking(
@@ -109,8 +115,13 @@ pub(crate) fn handle_search(
         kind: &'static str,
         object: String,
         address: Option<u64>,
+        /// The readable name; `None` with `--raw-names`.
+        display_name: Option<String>,
     }
     let mut rows: Vec<Row> = Vec::new();
+    // Rows of kinds whose names can demangle wait here until all their names
+    // are known, so the C++ tool runs once.
+    let mut pending: Vec<Row> = Vec::new();
     let mut push = |kind_priority: u8,
                     kind: &'static str,
                     name: &str,
@@ -119,16 +130,26 @@ pub(crate) fn handle_search(
         if !wants(kind) {
             return;
         }
-        let Some(rank) = matcher.rank(name) else {
-            return;
-        };
-        rows.push(Row {
-            rank,
+        let row = Row {
+            rank: u8::MAX,
             kind_priority,
             name: name.to_string(),
             kind,
             object,
             address,
+            display_name: None,
+        };
+        if !raw_names && matches!(kind, "function" | "symbol" | "import") {
+            pending.push(row);
+            return;
+        }
+        let Some(rank) = matcher.rank(name) else {
+            return;
+        };
+        rows.push(Row {
+            rank,
+            display_name: (!raw_names).then(|| row.name.clone()),
+            ..row
         });
     };
 
@@ -151,22 +172,10 @@ pub(crate) fn handle_search(
         };
         match object.kind() {
             "symbol" if fact.kind.as_str() == "symbol" => {
-                push(
-                    1,
-                    "symbol",
-                    object.key(),
-                    object.as_str().to_string(),
-                    None,
-                );
+                push(1, "symbol", object.key(), object.as_str().to_string(), None);
             }
             "import" if fact.kind.as_str() == "import" => {
-                push(
-                    2,
-                    "import",
-                    object.key(),
-                    object.as_str().to_string(),
-                    None,
-                );
+                push(2, "import", object.key(), object.as_str().to_string(), None);
             }
             "section" if fact.kind.as_str() == "byte_class" => {
                 push(
@@ -234,6 +243,30 @@ pub(crate) fn handle_search(
         }
     }
 
+    // Match the raw and the readable name; the better rank wins.
+    let names: Vec<Option<&str>> = pending.iter().map(|row| Some(row.name.as_str())).collect();
+    let displays = display_names(&names);
+    for (row, display) in pending.into_iter().zip(displays) {
+        let display = display.unwrap_or_else(|| row.name.clone());
+        let display_rank = if display == row.name {
+            None
+        } else {
+            matcher.rank(&display)
+        };
+        let Some(rank) = [matcher.rank(&row.name), display_rank]
+            .into_iter()
+            .flatten()
+            .min()
+        else {
+            continue;
+        };
+        rows.push(Row {
+            rank,
+            display_name: Some(display),
+            ..row
+        });
+    }
+
     rows.sort();
     // Rows of the built-in kinds with the same object always share kind and
     // name, so the extra keys only keep distinct comments and tags apart.
@@ -253,12 +286,18 @@ pub(crate) fn handle_search(
             "count": total,
             "truncated": truncated,
             "strings_searchable": strings_searchable,
-            "results": rows.iter().map(|r| serde_json::json!({
-                "kind": r.kind,
-                "name": r.name,
-                "id": r.object,
-                "address": r.address.map(|a| format!("{a:#x}")),
-            })).collect::<Vec<_>>(),
+            "results": rows.iter().map(|r| {
+                let mut row = serde_json::json!({
+                    "kind": r.kind,
+                    "name": r.name,
+                    "id": r.object,
+                    "address": r.address.map(|a| format!("{a:#x}")),
+                });
+                if let Some(display) = &r.display_name {
+                    row["display_name"] = serde_json::json!(display);
+                }
+                row
+            }).collect::<Vec<_>>(),
         });
         println!("{}", project_json(value));
     } else {
@@ -539,10 +578,11 @@ pub(crate) fn handle_xrefs(
                 continue;
             }
         }
-        if let Some(keep) = &keep_kinds {
-            if !keep.iter().any(|want| want == kind) {
-                continue;
-            }
+        if keep_kinds
+            .as_ref()
+            .is_some_and(|keep| !keep.iter().any(|want| want == kind))
+        {
+            continue;
         }
         if drop_kinds.iter().any(|drop| drop == kind) {
             continue;
@@ -602,6 +642,8 @@ pub(crate) struct FunctionsArgs {
     pub(crate) ignore_case: bool,
     #[arg(short = 'S', long, help = SMART_CASE_HELP)]
     pub(crate) smart_case: bool,
+    #[arg(long, help = RAW_NAMES_HELP)]
+    pub(crate) raw_names: bool,
 }
 
 pub(crate) fn handle_functions(
@@ -617,6 +659,7 @@ pub(crate) fn handle_functions(
         regex,
         ignore_case,
         smart_case,
+        raw_names,
     } = args;
     let name_filter = name_filter
         .map(|pattern| {
@@ -661,31 +704,40 @@ pub(crate) fn handle_functions(
         })
         .collect();
 
+    // Readable names (Swift, C++) for the listed rows only.
+    let displays: Option<Vec<Option<String>>> = (!raw_names).then(|| {
+        let names: Vec<Option<&str>> = summaries.iter().map(|f| f.name.as_deref()).collect();
+        display_names(&names)
+    });
+
     if output_settings.format == output::OutputFormat::Json {
         let value = serde_json::json!({
             "command": "functions",
             "count": total,
             "truncated": truncated,
-            "functions": summaries.iter().map(|f| serde_json::json!({
-                "address": format!("{:#x}", f.address),
-                "name": f.name,
-                "seeds": f.seeds,
-                "bound": bound_by_address.get(&f.address),
-            })).collect::<Vec<_>>(),
+            "functions": summaries.iter().enumerate().map(|(index, f)| {
+                let mut row = serde_json::json!({
+                    "address": format!("{:#x}", f.address),
+                    "name": f.name,
+                    "seeds": f.seeds,
+                    "bound": bound_by_address.get(&f.address),
+                });
+                if let Some(displays) = &displays {
+                    row["display_name"] = serde_json::json!(displays[index]);
+                }
+                row
+            }).collect::<Vec<_>>(),
         });
         println!("{}", project_json(value));
     } else {
         println!("functions: {total}");
-        for f in &summaries {
-            let name = f.name.as_deref().unwrap_or("");
-            // Swift demangling: `_$s...` names show the readable form.
-            let display_name = if name.starts_with("_$s") || name.starts_with("$s") {
-                damsel_recon_catalog::swift::demangle(name)
-                    .map(|d| d.display)
-                    .unwrap_or_else(|| name.to_string())
-            } else {
-                name.to_string()
-            };
+        for (index, f) in summaries.iter().enumerate() {
+            // Swift and C++ names show the readable form unless --raw-names.
+            let display_name = displays
+                .as_ref()
+                .and_then(|displays| displays[index].as_deref())
+                .or(f.name.as_deref())
+                .unwrap_or("");
             let bound = bound_by_address
                 .get(&f.address)
                 .map(|b| b.as_str())

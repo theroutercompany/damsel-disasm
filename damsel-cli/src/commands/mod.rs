@@ -6,6 +6,7 @@ pub(crate) mod common;
 pub(crate) mod compare;
 pub(crate) mod decompile;
 pub(crate) mod decompile_all;
+pub(crate) mod demangle;
 pub(crate) mod disasm;
 pub(crate) mod doctor;
 pub(crate) mod dynamic;
