@@ -63,9 +63,36 @@ test("filter_matches", async () => {
   assert.deepEqual(filterInstructions(instructions, "bl svc"), []);
   assert.deepEqual(filterInstructions(instructions, "#0x"), [0, 2]);
   assert.deepEqual(filterInstructions(instructions, "nothing-here"), []);
+  // The address matches in each form the listing can show it in.
+  const sections = [{ name: "__TEXT:__text", shortName: "__text", address: "0x100000460", size: 256 }];
+  assert.deepEqual(filterInstructions(instructions, "0x00000001000004a8", sections), [2]);
+  assert.deepEqual(filterInstructions(instructions, "__text+0x48", sections), [2]);
+  assert.deepEqual(filterInstructions(instructions, "__TEXT+0x4", sections), [0, 1, 2, 3]);
+  assert.deepEqual(filterInstructions(instructions, "__text+0x48"), []);
+  // A number under an address key of a reference matches as hex.
+  assert.deepEqual(
+    filterInstructions([{ address: 4, rendered: "b", references: [{ target: 4096, size: 77 }] }], "0x1000"),
+    [0],
+  );
+  assert.deepEqual(
+    filterInstructions([{ address: 4, rendered: "b", references: [{ target: 4096, size: 77 }] }], "77"),
+    [],
+  );
   // Rows that are not instructions never match and never throw.
   assert.deepEqual(filterInstructions([null, {}, instructions[3]], "ret"), [2]);
   assert.deepEqual(filterInstructions(undefined, "ret"), []);
+});
+
+test("selection_follows_filter", async () => {
+  const { selectionAfterFilter } = await loadApp();
+
+  // The selected row stays if it shows; else the first shown row is taken.
+  assert.equal(selectionAfterFilter([0, 1, 2, 3], 2), 2);
+  assert.equal(selectionAfterFilter([1, 3], 3), 3);
+  assert.equal(selectionAfterFilter([1, 3], 0), 1);
+  assert.equal(selectionAfterFilter([1, 3], -1), 1);
+  // No row shows: nothing is selected, so a copy has no hidden row to act on.
+  assert.equal(selectionAfterFilter([], 2), -1);
 });
 
 test("saved_filter", async () => {
@@ -133,6 +160,11 @@ test("saved_filter", async () => {
     [{ name: "ok", query: "bl" }],
   );
   assert.deepEqual(loadFilters(fakeStorage({ "damsel-filters": '{"a":1}' })), []);
+  // More than the limit in storage: the newest are kept, without extra fields.
+  const stored = Array.from({ length: 30 }, (_, n) => ({ name: `f${n}`, query: "q", extra: n }));
+  const loaded = loadFilters(fakeStorage({ "damsel-filters": JSON.stringify(stored) }));
+  assert.equal(loaded.length, 20);
+  assert.deepEqual(loaded[0], { name: "f10", query: "q" });
 });
 
 test("settings_apply_tokens", async () => {

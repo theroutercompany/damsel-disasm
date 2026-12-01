@@ -480,6 +480,15 @@ test("restore_state_try_catch", async () => {
   assert.doesNotThrow(() => saveRecent(throwingStorage, "kernel", []));
 });
 
+test("slash_goes_to_the_filter", async () => {
+  const { shortcutAction } = await loadApp();
+
+  assert.deepEqual(shortcutAction("/"), { action: "filter", prefix: null });
+  // In a text field it is a character.
+  assert.deepEqual(shortcutAction("/", { typing: true }), { action: null, prefix: null });
+  assert.deepEqual(shortcutAction("/", { modal: true }), { action: null, prefix: null });
+});
+
 test("address_forms", async () => {
   const { ADDRESS_MODES, displayAddress } = await loadApp();
 

@@ -615,6 +615,9 @@ async function runDisasm() {
 
   state.disasm = payload;
   state.selectedInstructionIndex = 0;
+  // A new listing starts unfiltered, so that the place asked for shows.
+  state.filter = "";
+  elements.filterInput.value = "";
   renderDisasm();
   renderInspector();
   syncWorkbenchState();
@@ -804,7 +807,10 @@ function renderDisasm() {
   elements.resultMeta.textContent = `${data.instruction_count} rows · ${data.stop_reason}${analysisMeta}`;
   elements.instructionRows.innerHTML = "";
 
-  const shown = new Set(filterInstructions(data.instructions, state.filter));
+  const kept = filterInstructions(data.instructions, state.filter, state.sections);
+  const shown = new Set(kept);
+  // The selection, the inspector and the copies stay on a row that shows.
+  state.selectedInstructionIndex = selectionAfterFilter(kept, state.selectedInstructionIndex);
   const filtering = state.filter.trim() !== "";
   elements.filterCount.textContent = filtering
     ? `${shown.size} of ${data.instructions.length} rows`
@@ -1926,12 +1932,23 @@ function displayAddress(value, mode, sections) {
 
 // --- The listing filter.
 
-// Every text of a row that the filter looks at, in lower case.
-function instructionSearchText(instruction) {
+// The row to select when only the rows `kept` (indexes, in order) show:
+// the selected one if it shows, else the first that does, else none (-1).
+function selectionAfterFilter(kept, selected) {
+  if (kept.includes(selected)) {
+    return selected;
+  }
+  return kept.length ? kept[0] : -1;
+}
+
+// Every text of a row that the filter looks at, in lower case. The address
+// is there in each form the listing can show it in.
+function instructionSearchText(instruction, sections) {
   const parts = [];
-  const address = formatAddress(instruction.address);
-  if (address !== "n/a") {
-    parts.push(address);
+  if (formatAddress(instruction.address) !== "n/a") {
+    for (const mode of ADDRESS_MODES) {
+      parts.push(displayAddress(instruction.address, mode, sections));
+    }
   }
   const collect = (value, key, depth) => {
     if (typeof value === "string") {
@@ -1952,7 +1969,7 @@ function instructionSearchText(instruction) {
 
 // The indexes of the rows that hold every word of `query`, in any field and
 // in any order, without regard to case. An empty query keeps every row.
-function filterInstructions(instructions, query) {
+function filterInstructions(instructions, query, sections) {
   if (!Array.isArray(instructions)) {
     return [];
   }
@@ -1966,7 +1983,7 @@ function filterInstructions(instructions, query) {
     if (instruction === null || typeof instruction !== "object") {
       return;
     }
-    const text = instructionSearchText(instruction);
+    const text = instructionSearchText(instruction, sections);
     if (words.every((word) => text.includes(word))) {
       kept.push(index);
     }
@@ -2036,7 +2053,7 @@ function operandKey(token) {
   if (register) {
     return `x${register[1]}`;
   }
-  return REGISTER_NAMES[lower] ?? token;
+  return Object.hasOwn(REGISTER_NAMES, lower) ? REGISTER_NAMES[lower] : token;
 }
 
 // The rendered text of an instruction in pieces. A piece with a `key` is a
@@ -2716,7 +2733,7 @@ function installSettingsHandlers() {
 function renderSavedFilters(selected = "") {
   const first = document.createElement("option");
   first.value = "";
-  first.textContent = state.savedFilters.length ? "Saved filters" : "No saved filters";
+  first.textContent = state.savedFilters.length ? "Saved filters" : "None saved";
   elements.filterSaved.replaceChildren(
     first,
     ...state.savedFilters.map((saved) => {
@@ -2739,12 +2756,19 @@ function setFilter(query) {
     elements.filterInput.value = query;
   }
   renderDisasm();
+  renderInspector();
+  syncWorkbenchState();
 }
 
 function installFilterHandlers() {
   state.savedFilters = loadFilters(pageStorage("localStorage"));
   renderSavedFilters();
   elements.filterInput.addEventListener("input", () => {
+    if (elements.filterSaved.value !== "") {
+      // The text is no longer the recalled filter: a save must not replace it.
+      elements.filterName.value = "";
+      renderSavedFilters();
+    }
     setFilter(elements.filterInput.value);
   });
   elements.filterSaved.addEventListener("change", () => {
@@ -2792,6 +2816,11 @@ async function fetchPreview(address) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(previewRequest(address)),
   });
+  if (response.status >= 400 && response.status < 500 && response.status !== 401) {
+    // Nothing decodes there. That answer is kept like any other, so that
+    // the address is not asked for again on every hover.
+    return { instructions: [] };
+  }
   if (!response.ok) {
     throw new Error(`preview: ${response.status}`);
   }
@@ -3234,6 +3263,7 @@ export {
   removeFilter,
   renderRenderedText,
   saveFilter,
+  selectionAfterFilter,
   storeFilters,
   tokenizeRendered,
   bytesFromHexRows,

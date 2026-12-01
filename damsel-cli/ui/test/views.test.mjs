@@ -110,10 +110,49 @@ test("hover_preview_cached", async () => {
   await cache.get("0x20");
   assert.equal(calls.length, 6);
 
-  // Another image starts from nothing.
+  // Another image starts from nothing: an answer that was held is asked for
+  // again.
   cache.clear();
-  await cache.get("0x10");
+  await cache.get("0x40");
   assert.equal(calls.length, 7);
+
+  // An answer that arrives after `clear` is not kept for the next image.
+  let release;
+  const slow = createPreviewCache(
+    (address) =>
+      new Promise((resolve) => {
+        calls.push(`slow ${address}`);
+        release = () => resolve({ address });
+      }),
+  );
+  const early = slow.get("0x50");
+  await Promise.resolve();
+  slow.clear();
+  const late = slow.get("0x50");
+  await Promise.resolve();
+  release();
+  assert.notEqual(late, early);
+  assert.equal(calls.filter((call) => call === "slow 0x50").length, 2);
+
+  // A failure that arrives late does not drop a newer answer for the address.
+  let reject;
+  let attempt = 0;
+  const flaky = createPreviewCache((address) => {
+    attempt += 1;
+    return attempt === 1
+      ? new Promise((_, no) => {
+          reject = () => no(new Error("late"));
+        })
+      : Promise.resolve({ address, attempt });
+  });
+  const failing = flaky.get("0x60");
+  await Promise.resolve();
+  flaky.clear();
+  const fresh = await flaky.get("0x60");
+  reject();
+  assert.equal(await failing, null);
+  assert.equal(await flaky.get("0x60"), fresh);
+  assert.equal(attempt, 2);
 
   // What the popover shows: at most 8 rows of address and text.
   const payload = {
@@ -149,6 +188,11 @@ test("operand_highlight", async () => {
   assert.equal(operandKey("wzr"), "xzr");
   // Not registers: other names are themselves, by exact case.
   assert.equal(operandKey("x31"), "x31");
+  assert.equal(operandKey("w31"), "w31");
+  // Names that every object has are plain names too.
+  assert.equal(operandKey("constructor"), "constructor");
+  assert.equal(operandKey("__proto__"), "__proto__");
+  assert.equal(operandKey("toString"), "toString");
   assert.equal(operandKey("w8x"), "w8x");
   assert.equal(operandKey("_objc_msgSend"), "_objc_msgSend");
   assert.equal(operandKey("rax"), "rax");

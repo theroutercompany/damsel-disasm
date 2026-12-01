@@ -1059,19 +1059,6 @@ code,
   margin-left: auto;
 }
 
-/* The listing takes the height that the header and the tools leave. */
-@media (min-width: 80.01rem) {
-  .canvas-pane {
-    display: flex;
-    flex-direction: column;
-  }
-
-  .canvas-pane .table-shell {
-    flex: 1 1 0;
-    height: auto;
-  }
-}
-
 .filter-count {
   color: var(--text-muted);
   font-size: 0.79rem;
