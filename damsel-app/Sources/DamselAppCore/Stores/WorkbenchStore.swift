@@ -3081,6 +3081,104 @@ public final class WorkbenchStore: ObservableObject {
         symbolSuggestions = []
     }
 
+    // MARK: - Symbols in the command palette (MAC-F02)
+
+    /// Waits for the typing in the palette to pause before the symbols
+    /// are asked for. A test puts a wait in its place that it ends
+    /// itself.
+    var paletteSymbolDelay: @MainActor @Sendable () async -> Void = {
+        _ = try? await Task.sleep(nanoseconds: DamselCommandPalette.symbolSearchDelayNanoseconds)
+    }
+    /// The wait and the request for the newest palette text. A newer
+    /// text cancels it.
+    private(set) var paletteSymbolTask: Task<Void, Never>?
+    /// The newest answer that the palette lists, for its own text and
+    /// binary only.
+    @Published private var paletteSymbolAnswer: PaletteSymbolAnswer?
+    /// Counts the palette texts, so an answer for an older text is
+    /// dropped.
+    private var paletteSymbolGeneration = 0
+
+    /// The symbols the server answered for the palette text `query` of
+    /// the binary on screen, empty before the answer and for any other
+    /// text or binary.
+    public func paletteSymbols(for query: String) -> [String] {
+        guard let answer = paletteSymbolAnswer,
+              let text = DamselCommandPalette.symbolSearchText(query),
+              answer.text == text,
+              answer.imageId == loadedImage?.imageId
+        else {
+            return []
+        }
+        return answer.names
+    }
+
+    /// Asks the symbols route for the palette text once the typing
+    /// pauses. A newer text cancels the wait and the request of the
+    /// older one. Nothing is asked without a binary and for a text that
+    /// `DamselCommandPalette.symbolSearchText` refuses.
+    public func searchPaletteSymbols(_ query: String) {
+        paletteSymbolTask?.cancel()
+        paletteSymbolTask = nil
+        paletteSymbolGeneration += 1
+        let generation = paletteSymbolGeneration
+        guard let text = DamselCommandPalette.symbolSearchText(query),
+              let imageId = loadedImage?.imageId,
+              client != nil
+        else {
+            return
+        }
+        if let answer = paletteSymbolAnswer, answer.text == text, answer.imageId == imageId {
+            // The palette lists this answer already.
+            return
+        }
+        let delay = paletteSymbolDelay
+        paletteSymbolTask = Task { [weak self] in
+            guard !Task.isCancelled else {
+                return
+            }
+            await delay()
+            guard !Task.isCancelled, let self else {
+                return
+            }
+            await self.fetchPaletteSymbols(text, imageId: imageId, generation: generation)
+        }
+    }
+
+    /// Ends the wait and the request of the palette and forgets its
+    /// symbols, when the palette closes or another binary is loaded.
+    public func endPaletteSymbolSearch() {
+        paletteSymbolTask?.cancel()
+        paletteSymbolTask = nil
+        paletteSymbolGeneration += 1
+        paletteSymbolAnswer = nil
+    }
+
+    /// A refused or failed request lists no symbols and shows no
+    /// banner.
+    private func fetchPaletteSymbols(_ text: String, imageId: String, generation: Int) async {
+        guard let client, loadedImage?.imageId == imageId else {
+            return
+        }
+        let names: [String]
+        do {
+            names = try await client.symbolSuggestions(
+                imageId: imageId,
+                query: text,
+                limit: DamselCommandPalette.symbolLimit
+            )
+        } catch {
+            names = []
+        }
+        guard !Task.isCancelled,
+              generation == paletteSymbolGeneration,
+              loadedImage?.imageId == imageId
+        else {
+            return
+        }
+        paletteSymbolAnswer = PaletteSymbolAnswer(imageId: imageId, text: text, names: names)
+    }
+
     @discardableResult
     public func selectInstruction(_ instruction: InstructionRow, recordsNavigation: Bool = false) -> Bool {
         guard disassembly?.instructions.contains(where: { $0.address == instruction.address }) == true else {
@@ -3126,6 +3224,21 @@ public final class WorkbenchStore: ObservableObject {
 
     public func jump(to address: UInt64) async {
         await jumpReportingResult(to: address)
+    }
+
+    /// Decodes a symbol on the jump path (MAC-F02): the controls show
+    /// the symbol, and the place the jump left becomes a Back entry.
+    /// Returns false when the decode failed or a newer one replaced it.
+    @discardableResult
+    public func jumpToSymbol(_ name: String) async -> Bool {
+        let source = activeAddressRoute
+        guard await decodeRoute(DisasmTarget(kind: .symbol, value: name)) else {
+            return false
+        }
+        if let destination = activeAddressRoute {
+            pushAddressRouteForNavigation(from: source, to: destination, clearsForward: true)
+        }
+        return true
     }
 
     @discardableResult
@@ -3996,6 +4109,7 @@ public final class WorkbenchStore: ObservableObject {
         limitFollowsDefault = true
         applyDefaultLimit(preferences.defaultDecodeLimit)
         symbolSuggestions = []
+        endPaletteSymbolSearch()
         instructionFilterText = ""
         endFollowSelection()
         disassembly = nil
