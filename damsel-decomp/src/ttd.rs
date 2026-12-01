@@ -188,13 +188,20 @@ pub fn record_trace(
 
             // Capture the store target/value before executing (direct
             // observation, no diff ambiguity on repeated writes).
-            if let IrStatement::Store { address, value } = statement {
+            if let IrStatement::Store {
+                address,
+                value,
+                access,
+            } = statement
+            {
                 if let (Ok(address_value), Ok(stored_value)) = (
                     eval_simple(&replay_emulator, address),
                     eval_simple(&replay_emulator, value),
                 ) {
-                    step.memory_writes
-                        .insert(address_value, stored_value.to_le_bytes().to_vec());
+                    step.memory_writes.insert(
+                        address_value,
+                        stored_value.to_le_bytes()[..access.emulated_bytes()].to_vec(),
+                    );
                 }
             }
 
@@ -258,23 +265,33 @@ fn exec_one_step(emulator: &mut Emulator, statement: &IrStatement) -> Result<(),
         IrStatement::Load {
             destination,
             address,
+            access,
         } => {
             let address_value = eval_simple(emulator, address)?;
+            let width = access.emulated_bytes();
             let bytes = emulator
                 .memory
-                .read_bytes(address_value, 8)
+                .read_bytes(address_value, width)
                 .ok_or_else(|| format!("unmapped load at {address_value:#x}"))?;
             let mut buffer = [0u8; 8];
-            buffer.copy_from_slice(&bytes);
-            emulator.set_register(destination, u64::from_le_bytes(buffer));
+            buffer[..width].copy_from_slice(&bytes);
+            emulator.set_register(
+                destination,
+                access.extend(u64::from_le_bytes(buffer), destination),
+            );
             Ok(())
         }
-        IrStatement::Store { address, value } => {
+        IrStatement::Store {
+            address,
+            value,
+            access,
+        } => {
             let address_value = eval_simple(emulator, address)?;
             let value = eval_simple(emulator, value)?;
-            emulator
-                .memory
-                .write_bytes(address_value, &value.to_le_bytes());
+            emulator.memory.write_bytes(
+                address_value,
+                &value.to_le_bytes()[..access.emulated_bytes()],
+            );
             Ok(())
         }
         IrStatement::Call { .. } => Err("call not modeled".to_string()),
@@ -354,6 +371,7 @@ mod tests {
                     IrStatement::Store {
                         address: IrExpr::Value(IrValue::Const(0x2000)),
                         value: IrExpr::Value(IrValue::Register("x0".into())),
+                        access: Default::default(),
                     },
                     IrStatement::Assign {
                         destination: "x1".into(),
@@ -366,6 +384,7 @@ mod tests {
                     IrStatement::Store {
                         address: IrExpr::Value(IrValue::Const(0x2000)),
                         value: IrExpr::Value(IrValue::Register("x1".into())),
+                        access: Default::default(),
                     },
                 ],
                 terminator: IrTerminator::Return,

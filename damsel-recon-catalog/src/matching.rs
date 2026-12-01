@@ -139,11 +139,19 @@ pub struct FuzzyMatch {
 /// the exact tier: every cross pair scores, pairs accept greedily by
 /// descending score (each function used at most once), and only pairs
 /// at or above `threshold` survive. Never guesses below the threshold.
+///
+/// A score is at most 1.0 and never NaN, so a threshold above 1.0 and a
+/// NaN threshold keep no pair: the result is empty and nothing is scored.
 pub fn match_fuzzy(
     left: &[(u64, usize, FuzzySignature, Option<String>)],
     right: &[(u64, usize, FuzzySignature, Option<String>)],
     threshold: f64,
 ) -> Vec<FuzzyMatch> {
+    // `score >= threshold` is false for every score that
+    // `sequence_similarity` can return.
+    if threshold > 1.0 || threshold.is_nan() {
+        return Vec::new();
+    }
     let mut scored: Vec<(f64, usize, usize)> = Vec::new();
     for (i, (_, _, left_sig, _)) in left.iter().enumerate() {
         for (j, (_, _, right_sig, _)) in right.iter().enumerate() {
@@ -224,6 +232,8 @@ pub fn match_projects(
                 bounds.insert(address, (start, end));
             }
         }
+        // One annotation index serves every function of the image.
+        let index = damsel_macho::AnnotationIndex::build(image);
         let mut out: Vec<(u64, usize, ShapeSignature, Option<String>)> = Vec::new();
         for summary in function_summaries(store).map_err(|e| e.to_string())? {
             let Some((start, end)) = bounds.get(&summary.address) else {
@@ -241,7 +251,8 @@ pub fn match_projects(
                     include_value_flow: false,
                 },
             };
-            let Ok(result) = damsel_macho::disassemble_v2(image, &request) else {
+            let Ok(result) = damsel_macho::disassemble_v2_with_index(image, &index, &request)
+            else {
                 continue;
             };
             if result.instructions.is_empty() {
@@ -407,6 +418,8 @@ pub fn match_projects_tiered(
                 bounds.insert(address, (start, end));
             }
         }
+        // One annotation index serves every function of the image.
+        let index = damsel_macho::AnnotationIndex::build(image);
         let mut rows: Vec<(u64, usize, ShapeSignature, FuzzySignature, Option<String>)> =
             Vec::new();
         for summary in function_summaries(store).map_err(|e| e.to_string())? {
@@ -422,7 +435,8 @@ pub fn match_projects_tiered(
                     include_value_flow: false,
                 },
             };
-            let Ok(result) = damsel_macho::disassemble_v2(image, &request) else {
+            let Ok(result) = damsel_macho::disassemble_v2_with_index(image, &index, &request)
+            else {
                 continue;
             };
             if result.instructions.is_empty() {

@@ -65,11 +65,72 @@ public struct HexRow: Decodable, Equatable, Sendable, Identifiable {
     }
 }
 
+/// The hex route's answer. The server sends the bytes once, in base64
+/// (`data`), starting at `address`; the 16-byte rows are built here. An
+/// answer that carries `rows` itself (the earlier form) decodes too.
 public struct HexResponse: Decodable, Equatable, Sendable {
     public var address: String
     public var section: String
     public var length: Int
     public var rows: [HexRow]
+}
+
+extension HexResponse {
+    private enum CodingKeys: String, CodingKey {
+        case address, section, length, rows, data
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let address = try container.decode(String.self, forKey: .address)
+        let section = try container.decode(String.self, forKey: .section)
+        let length = try container.decode(Int.self, forKey: .length)
+        let rows: [HexRow]
+        if let encoded = try container.decodeIfPresent(String.self, forKey: .data) {
+            guard let bytes = Data(base64Encoded: encoded) else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .data,
+                    in: container,
+                    debugDescription: "hex data is not base64"
+                )
+            }
+            rows = HexRow.rows(from: [UInt8](bytes), at: address)
+        } else {
+            rows = try container.decode([HexRow].self, forKey: .rows)
+        }
+        self.init(address: address, section: section, length: length, rows: rows)
+    }
+}
+
+extension HexRow {
+    /// Rows of 16 bytes for `bytes` starting at the hex address `start`.
+    /// No rows when `start` is not a hex address.
+    static func rows(from bytes: [UInt8], at start: String) -> [HexRow] {
+        guard let base = UInt64(start.stripHexPrefix, radix: 16) else {
+            return []
+        }
+        var rows: [HexRow] = []
+        var offset = 0
+        while offset < bytes.count {
+            let chunk = bytes[offset..<min(offset + 16, bytes.count)]
+            let hex = chunk.map { byte -> String in
+                let digits = String(byte, radix: 16)
+                return byte < 0x10 ? "0" + digits : digits
+            }
+            let ascii = chunk.map { byte -> Character in
+                (0x20...0x7e).contains(byte) ? Character(UnicodeScalar(byte)) : "."
+            }
+            rows.append(
+                HexRow(
+                    address: "0x" + String(base &+ UInt64(offset), radix: 16),
+                    hex: hex,
+                    ascii: String(ascii)
+                )
+            )
+            offset += 16
+        }
+        return rows
+    }
 }
 
 extension String {

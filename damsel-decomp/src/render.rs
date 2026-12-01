@@ -6,7 +6,7 @@
 //! structuring lands; `Unknown` statements render as visible comments
 //! — never fabricated arithmetic.
 
-use crate::ir::{IrCallTarget, IrExpr, IrFunction, IrStatement, IrTerminator, IrValue};
+use crate::ir::{IrCallTarget, IrExpr, IrFunction, IrStatement, IrTerminator, IrValue, MemAccess};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -365,6 +365,30 @@ impl IrFunction {
     }
 }
 
+/// The memory operand of a load or store. A known access width shows as
+/// a cast to the accessed type, `*(uint8_t *)(x0 + 0x4)`; an unknown one
+/// keeps the untyped `*(&x0[0x4])` form, as does a typed struct field.
+fn render_dereference(address: &IrExpr, access: MemAccess) -> String {
+    let Some(c_type) = access.c_type() else {
+        return format!("*({})", render_expr(address));
+    };
+    match address {
+        IrExpr::AddrOf { base, displacement } => {
+            if typed_field(base, *displacement).is_some() {
+                return format!("*({})", render_expr(address));
+            }
+            if *displacement == 0 {
+                format!("*({c_type} *)({base})")
+            } else if *displacement < 0 {
+                format!("*({c_type} *)({base} - {:#x})", displacement.unsigned_abs())
+            } else {
+                format!("*({c_type} *)({base} + {displacement:#x})")
+            }
+        }
+        _ => format!("*({c_type} *)({})", render_expr(address)),
+    }
+}
+
 fn render_statement(statement: &IrStatement) -> (String, Vec<String>) {
     match statement {
         IrStatement::Assign {
@@ -377,16 +401,26 @@ fn render_statement(statement: &IrStatement) -> (String, Vec<String>) {
         IrStatement::Load {
             destination,
             address,
+            access,
         } => (
-            format!("{destination} = *({});", render_expr(address)),
+            format!("{destination} = {};", render_dereference(address, *access)),
             Vec::new(),
         ),
-        IrStatement::Store { address, value } => (
-            format!("*({}) = {};", render_expr(address), render_expr(value)),
+        IrStatement::Store {
+            address,
+            value,
+            access,
+        } => (
+            format!(
+                "{} = {};",
+                render_dereference(address, *access),
+                render_expr(value)
+            ),
             Vec::new(),
         ),
         IrStatement::Call { target, .. } => match target {
             IrCallTarget::Function(address) => (format!("sub_{address:x}();"), Vec::new()),
+            IrCallTarget::Named { name, .. } => (format!("{name}();"), Vec::new()),
             IrCallTarget::Register(register) => (format!("call_via_{register}();"), Vec::new()),
             IrCallTarget::Unknown(via) if via.starts_with("objc:") => {
                 (format!("{via}(x0, x1);"), Vec::new())
