@@ -1217,6 +1217,80 @@ body[data-density="compact"] .instruction-target {
   box-shadow: 0 8px 24px var(--shadow);
 }
 
+/* The symbols that match what is typed, best first: under the symbol field
+   as a layer over the pane, in the go-to box as part of the box. */
+.suggest-anchor {
+  position: relative;
+}
+
+.suggest-box {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.suggest-box[hidden],
+.suggest-list[hidden] {
+  display: none;
+}
+
+.suggest-box.is-floating {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 30;
+  width: max(100%, min(28rem, calc(100vw - 32px)));
+  padding: 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--background-weak);
+  box-shadow: 0 8px 24px var(--shadow);
+}
+
+.suggest-list {
+  max-height: min(40vh, 22rem);
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+  border: 1px solid var(--border-weak);
+  border-radius: var(--radius-sm);
+}
+
+.suggest-row {
+  padding: 3px 8px;
+  border-left: 2px solid transparent;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.suggest-row:hover {
+  background: var(--interactive-softer);
+}
+
+.suggest-row[aria-selected="true"] {
+  border-left-color: var(--highlight-edge);
+  background: var(--highlight);
+  color: var(--text-strong);
+}
+
+/* A character the query matched. */
+.suggest-match {
+  background: none;
+  color: var(--interactive);
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.suggest-count {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
 .goto-message {
   min-height: 1.3em;
   margin: 0;
