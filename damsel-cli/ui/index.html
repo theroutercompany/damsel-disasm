@@ -135,6 +135,7 @@
               <button class="tool-button" id="filter-save" type="button">Save</button>
               <select id="filter-saved" aria-label="Saved filters"></select>
               <button class="tool-button" id="filter-remove" type="button" hidden>Delete</button>
+              <button class="tool-button" id="hex-button" type="button" aria-pressed="false" aria-controls="hex-pane">Hex</button>
               <button
                 class="tool-button"
                 id="settings-button"
@@ -173,6 +174,11 @@
                 </div>
               </div>
             </div>
+
+            <section class="hex-pane" id="hex-pane" aria-label="Bytes around the selected row" hidden>
+              <p class="hex-message" id="hex-message" hidden></p>
+              <table><tbody id="hex-rows"></tbody></table>
+            </section>
 
             <div class="table-shell">
               <table>
@@ -229,6 +235,21 @@
     </div>
 
     <div class="preview-popover" id="preview-popover" role="tooltip" hidden></div>
+    <div class="goto-overlay" id="goto-overlay" hidden>
+      <form class="goto-panel" id="goto-form" role="dialog" aria-label="Go to a place">
+        <label for="goto-input">Go to</label>
+        <input
+          id="goto-input"
+          type="text"
+          autocomplete="off"
+          spellcheck="false"
+          list="goto-suggestions"
+          placeholder="0x100000460, _main, _main+0x24, __text:0x40"
+        >
+        <datalist id="goto-suggestions"></datalist>
+        <p class="goto-message" id="goto-message" role="alert"></p>
+      </form>
+    </div>
     <div class="copy-menu" id="copy-menu" role="menu" aria-label="Copy from the selected row" hidden></div>
     <div
       class="shortcut-overlay"

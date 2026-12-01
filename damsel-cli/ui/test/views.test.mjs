@@ -249,3 +249,84 @@ test("operand_highlight", async () => {
     'bl &lt;<span class="operand" data-operand="b">b</span>&gt;&amp;<span class="operand" data-operand="x">x</span>',
   );
 });
+
+test("hex_highlights_selection", async () => {
+  const { hexRequest, hexView, HEX_ROWS, shortcutAction } = await loadApp();
+
+  assert.equal(HEX_ROWS, 8);
+  const sections = [
+    { name: "__TEXT:__text", shortName: "__text", address: 0x100000460, size: 0x200 },
+    { name: "__TEXT:__const", shortName: "__const", address: "0x100000668", size: 20 },
+  ];
+
+  // Rows of 16 bytes on 16-byte borders, two rows before the selection.
+  assert.deepEqual(hexRequest("0x1000004a4", sections), { address: "0x100000480", length: 128 });
+  assert.deepEqual(hexRequest(0x1000004af, sections), { address: "0x100000480", length: 128 });
+  assert.deepEqual(hexRequest("0x1000004b0", sections), { address: "0x100000490", length: 128 });
+  // Not before the start of the section, not past its end.
+  assert.deepEqual(hexRequest("0x100000464", sections), { address: "0x100000460", length: 128 });
+  assert.deepEqual(hexRequest("0x10000065c", sections), { address: "0x100000630", length: 48 });
+  assert.deepEqual(hexRequest("0x100000670", sections), { address: "0x100000668", length: 20 });
+  // No section holds the address: nothing to ask for.
+  assert.equal(hexRequest("0x10", sections), null);
+  assert.equal(hexRequest("0x100000460", []), null);
+  assert.equal(hexRequest("main", sections), null);
+  assert.equal(hexRequest("0x100000460", undefined), null);
+
+  const payload = {
+    address: "0x100000480",
+    rows: [
+      {
+        address: "0x100000480",
+        hex: "ff 83 00 d1 fd 7b 01 a9 fd 43 00 91 48 65 6c 6c".split(" "),
+        ascii: ".....{...C..Hell",
+      },
+      { address: "0x100000490", hex: ["6f", "00", "c0", "03"], ascii: "o..." },
+    ],
+  };
+  // The held rows are enough while they hold every byte of the selected
+  // instruction; then the server is not asked again.
+  const { hexCovers } = await loadApp();
+  assert.equal(hexCovers(payload, "0x100000480", 4), true);
+  assert.equal(hexCovers(payload, 0x10000048e, 4), true);
+  assert.equal(hexCovers(payload, "0x100000490", 4), true);
+  assert.equal(hexCovers(payload, "0x100000492", 4), false);
+  assert.equal(hexCovers(payload, "0x100000494", 4), false);
+  assert.equal(hexCovers(payload, "0x10000047c", 4), false);
+  assert.equal(hexCovers(payload, "0x100000493", undefined), true);
+  assert.equal(hexCovers(payload, "main", 4), false);
+  assert.equal(hexCovers(null, "0x100000480", 4), false);
+  // Rows that do not follow one another do not hold an instruction between them.
+  const gap = { rows: [payload.rows[0], { address: "0x1000004a0", hex: ["00", "00", "00", "00"] }] };
+  assert.equal(hexCovers(gap, "0x10000048e", 4), false);
+  assert.equal(hexCovers(gap, "0x1000004a0", 4), true);
+
+  // The bytes of the selected instruction are marked, across a row border.
+  const rows = hexView(payload, { address: "0x10000048e", size: 4 });
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].address, "0x100000480");
+  assert.equal(rows[0].bytes.length, 16);
+  assert.deepEqual(rows[0].bytes[0], { hex: "ff", char: ".", selected: false });
+  assert.deepEqual(rows[0].bytes[12], { hex: "48", char: "H", selected: false });
+  assert.deepEqual(rows[0].bytes[14], { hex: "6c", char: "l", selected: true });
+  assert.deepEqual(rows[0].bytes[15], { hex: "6c", char: "l", selected: true });
+  assert.deepEqual(
+    rows[1].bytes.map((byte) => byte.selected),
+    [true, true, false, false],
+  );
+  assert.equal(rows[1].address, "0x100000490");
+  // Without a selection, or with one elsewhere, nothing is marked.
+  for (const selection of [null, { address: "0x100000400", size: 4 }, { address: "main", size: 4 }]) {
+    assert.ok(hexView(payload, selection).every((row) => row.bytes.every((byte) => !byte.selected)));
+  }
+  // An answer of another form gives no rows; a damaged row is left out.
+  assert.deepEqual(hexView(null, null), []);
+  assert.deepEqual(hexView({ rows: "x" }, null), []);
+  assert.equal(hexView({ rows: [null, { address: "zz", hex: ["00"] }, payload.rows[1]] }, null).length, 1);
+  // A byte that is not two hex digits is shown as it is not: "??".
+  assert.deepEqual(hexView({ rows: [{ address: "0x10", hex: ["<b>"], ascii: "" }] }, null)[0].bytes, [
+    { hex: "??", char: ".", selected: false },
+  ]);
+
+  assert.deepEqual(shortcutAction("h"), { action: "hex", prefix: null });
+});
