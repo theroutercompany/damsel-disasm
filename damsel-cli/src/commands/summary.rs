@@ -40,7 +40,7 @@ pub(crate) fn handle_summary(
             "project has no sources",
         ));
     };
-    let report = damsel_decomp::summarize_named(&store, source.source_id, selector)
+    let report = damsel_decomp::summarize_named_indexed(&store, source.source_id, selector)
         .map_err(|e| CliRunError::command("function_not_found", e.to_string()))?;
 
     if markdown {

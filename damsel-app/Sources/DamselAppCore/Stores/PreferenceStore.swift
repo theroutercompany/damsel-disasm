@@ -182,6 +182,11 @@ public final class PreferenceStore: ObservableObject {
             in: defaults,
             fallback: PreferenceDefaults.reopenLastSession
         )
+        followsSelection = Self.storedFlag(
+            PreferenceKey.followsSelection,
+            in: defaults,
+            fallback: PreferenceDefaults.followsSelection
+        )
     }
 
     /// A stored flag. Any other stored value, a number or a text too,
@@ -299,5 +304,32 @@ public final class PreferenceStore: ObservableObject {
         for key in PreferenceKey.all {
             defaults?.removeObject(forKey: key)
         }
+        setFollowsSelection(PreferenceDefaults.followsSelection)
+        defaults?.removeObject(forKey: PreferenceKey.followsSelection)
     }
+
+    // MARK: - Follow the selection (MAC-F08)
+
+    /// True while the pseudocode and the graph on screen load the
+    /// function of the selected instruction.
+    @Published public private(set) var followsSelection = PreferenceDefaults.followsSelection
+
+    public func setFollowsSelection(_ value: Bool) {
+        guard value != followsSelection else {
+            return
+        }
+        followsSelection = value
+        defaults?.set(value, forKey: PreferenceKey.followsSelection)
+    }
+}
+
+extension PreferenceKey {
+    /// Whether the pseudocode and the graph follow the selection (MAC-F08).
+    public static let followsSelection = "DamselFollowsSelection"
+}
+
+extension PreferenceDefaults {
+    /// The pseudocode and the graph follow the selection until the user
+    /// turns it off.
+    public static let followsSelection = true
 }

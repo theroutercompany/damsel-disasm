@@ -777,6 +777,30 @@ cache disasm cache image --symbol symbol --from nope
 cache disasm cache image --symbol symbol --to nope
 cache disasm cache image --symbol symbol --no-such-flag
 cache disasm cache image --symbol symbol extra
+
+# observe (needs a subcommand)
+# rejected
+observe
+observe no-such-command
+observe --no-such-flag
+
+# observe snapshot
+observe snapshot 4242
+observe snapshot 4242 --project project --project other
+# rejected
+observe snapshot
+observe snapshot nope
+observe snapshot -1
+observe snapshot 4294967296
+observe snapshot 4242 --project
+observe snapshot 4242 --no-such-flag
+observe snapshot 4242 extra
+
+# observe check
+observe check
+# rejected
+observe check --no-such-flag
+observe check extra
 "#;
 
 struct Case {

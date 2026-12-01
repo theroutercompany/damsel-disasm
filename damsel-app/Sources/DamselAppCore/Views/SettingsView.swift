@@ -67,6 +67,8 @@ public struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+
+                followSection
             }
             .formStyle(.grouped)
 
@@ -122,6 +124,26 @@ public struct SettingsView: View {
         Binding(
             get: { preferences.defaultDecodeLimit },
             set: { preferences.setDefaultDecodeLimit($0) }
+        )
+    }
+}
+
+// MARK: - Follow the selection (MAC-F08)
+
+extension SettingsView {
+    private var followSection: some View {
+        Section("Pseudocode and graph") {
+            Toggle("Follow the selection", isOn: followsSelectionBinding)
+            Text("The pseudocode and the graph on screen load the function of the selected instruction.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var followsSelectionBinding: Binding<Bool> {
+        Binding(
+            get: { preferences.followsSelection },
+            set: { preferences.setFollowsSelection($0) }
         )
     }
 }

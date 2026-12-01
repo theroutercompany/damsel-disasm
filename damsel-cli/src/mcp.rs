@@ -1108,7 +1108,7 @@ fn in_process_summary(state: &mut McpState, arguments: &Value) -> Result<String,
             .first()
             .ok_or_else(|| "project has no sources".to_string())?
             .source_id;
-        damsel_decomp::summarize_named(store, source, get_str(arguments, "function"))
+        damsel_decomp::summarize_named_indexed(store, source, get_str(arguments, "function"))
             .map_err(|e| e.to_string())
     })?;
     Ok(json!({ "command": "summary", "summary": report }).to_string())
