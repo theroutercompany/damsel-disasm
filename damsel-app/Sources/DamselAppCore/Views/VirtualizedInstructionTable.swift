@@ -17,6 +17,9 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
     /// Shows a label line above each instruction at the address of a
     /// symbol (MAC-F13).
     var showsLabels: Bool
+    /// The font size, the row height and the case of the addresses, from
+    /// the preferences (MAC-F21).
+    var style: ListingStyle
     var onSelect: (InstructionRow) -> Void
     var routeForInstruction: (InstructionRow) -> WorkbenchRoute
     var onFollow: (InstructionRow) -> Void
@@ -24,9 +27,12 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
     var onShowTargetInHex: (InstructionRow) -> Void
     var onToggleBookmark: (InstructionRow) -> Void
     var onRenameBookmark: (InstructionRow) -> Void
+    /// Lists the references to an instruction when its second argument
+    /// is true (MAC-F10). Returns false when they cannot be listed.
+    var onShowReferences: (InstructionRow, Bool) -> Bool
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(
+        let coordinator = Coordinator(
             onSelect: onSelect,
             routeForInstruction: routeForInstruction,
             onFollow: onFollow,
@@ -35,6 +41,8 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             onToggleBookmark: onToggleBookmark,
             onRenameBookmark: onRenameBookmark
         )
+        coordinator.onShowReferences = onShowReferences
+        return coordinator
     }
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -42,7 +50,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         tableView.delegate = context.coordinator
         tableView.dataSource = context.coordinator
         tableView.headerView = NSTableHeaderView()
-        tableView.rowHeight = 31
+        tableView.rowHeight = CGFloat(style.rowHeight)
         tableView.intercellSpacing = NSSize(width: 0, height: 0)
         tableView.usesAlternatingRowBackgroundColors = false
         tableView.allowsColumnResizing = true
@@ -60,6 +68,10 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         // Return and a double-click follow the row's target (MAC-F04).
         tableView.followSelection = {
             context.coordinator.followSelectedRow()
+        }
+        // X lists the references to the selected row (MAC-F10).
+        tableView.showReferencesOfSelection = { asks in
+            context.coordinator.showReferencesOfSelectedRow(asks: asks)
         }
         // The arrow keys step over the label lines, and a label line has
         // no menu (MAC-F13).
@@ -183,6 +195,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         scrollView.backgroundColor = .textBackgroundColor
 
         context.coordinator.tableView = tableView
+        context.coordinator.setStyle(style)
         context.coordinator.setListing(instructions, showsLabels: showsLabels)
         context.coordinator.selectedAddress = selectedAddress
         context.coordinator.revealRequest = revealRequest
@@ -203,6 +216,9 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         // The rows of the table change with the instructions and when
         // label lines come or go (MAC-F13).
         let rowsChanged = context.coordinator.setListing(instructions, showsLabels: showsLabels)
+        // The fonts, the row height and the case of the addresses follow
+        // the preferences (MAC-F21).
+        let styleChanged = context.coordinator.setStyle(style)
         // A table that was just created shows its selection once: the
         // surface is rebuilt each time the user returns to it.
         let scrollsToSelection = context.coordinator.needsInitialScroll
@@ -227,11 +243,17 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         context.coordinator.onShowTargetInHex = onShowTargetInHex
         context.coordinator.onToggleBookmark = onToggleBookmark
         context.coordinator.onRenameBookmark = onRenameBookmark
+        context.coordinator.onShowReferences = onShowReferences
 
         if rowsChanged {
+            // Every row has the height of the style (MAC-F21).
+            tableView.rowHeight = CGFloat(style.rowHeight)
             tableView.reloadData()
             // The old row numbers mean other instructions now.
             tableView.deselectAll(nil)
+        } else if styleChanged {
+            // The same rows in another style. The selection stays.
+            context.coordinator.restyleRows()
         } else if findMatchesChanged || bookmarksChanged {
             // The rows on screen take or lose their Find mark and their
             // bookmark bar.
@@ -274,6 +296,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         var onShowTargetInHex: (InstructionRow) -> Void
         var onToggleBookmark: (InstructionRow) -> Void
         var onRenameBookmark: (InstructionRow) -> Void
+        var onShowReferences: (InstructionRow, Bool) -> Bool = { _, _ in false }
         weak var tableView: NSTableView?
         /// True until the first update after the table was created.
         var needsInitialScroll = true
@@ -287,8 +310,12 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         private var operandKeysAddress: UInt64?
 
         private var suppressSelectionCallback = false
-        private let rowFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
-        private let headerFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
+        /// The style of the rows (MAC-F21). `setStyle` changes it
+        /// together with the fonts.
+        private(set) var style = ListingStyle.standard
+        private var rowFont = Coordinator.rowFont(for: .standard)
+        private var headerFont = Coordinator.headerFont(for: .standard)
+        private var labelFont = Coordinator.labelFont(for: .standard)
         private let labelRowIdentifier = NSUserInterfaceItemIdentifier("label-line")
 
         init(
@@ -307,6 +334,49 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             self.onShowTargetInHex = onShowTargetInHex
             self.onToggleBookmark = onToggleBookmark
             self.onRenameBookmark = onRenameBookmark
+        }
+
+        private static func rowFont(for style: ListingStyle) -> NSFont {
+            NSFont.monospacedSystemFont(ofSize: CGFloat(style.fontSize), weight: .regular)
+        }
+
+        /// The font of the Address and the Opcode columns.
+        private static func headerFont(for style: ListingStyle) -> NSFont {
+            NSFont.monospacedSystemFont(ofSize: CGFloat(style.secondaryFontSize), weight: .semibold)
+        }
+
+        private static func labelFont(for style: ListingStyle) -> NSFont {
+            NSFont.monospacedSystemFont(ofSize: CGFloat(style.fontSize), weight: .semibold)
+        }
+
+        /// Takes the style of the rows. Returns true when it changed.
+        @discardableResult
+        func setStyle(_ style: ListingStyle) -> Bool {
+            guard self.style != style else {
+                return false
+            }
+            self.style = style
+            rowFont = Self.rowFont(for: style)
+            headerFont = Self.headerFont(for: style)
+            labelFont = Self.labelFont(for: style)
+            return true
+        }
+
+        /// Shows the rows of the table in the current style. The rows
+        /// and the selection stay as they are.
+        func restyleRows() {
+            guard let tableView else {
+                return
+            }
+            let height = CGFloat(style.rowHeight)
+            if tableView.rowHeight != height {
+                setRowHeight(height, of: tableView)
+            }
+            // A label line has no cells, so it takes its font here.
+            tableView.enumerateAvailableRowViews { rowView, _ in
+                (rowView as? ListingLabelRowView)?.setFont(self.labelFont)
+            }
+            reloadVisibleRows()
         }
 
         /// Takes the instructions to show and builds their layout.
@@ -348,9 +418,33 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             layout.rowCount
         }
 
-        /// A label line is as high as an instruction row.
-        func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-            31
+        /// Gives every row of the table a new height and keeps the row
+        /// at the top of the view in its place, so the same rows show
+        /// (MAC-F21). A label line is as high as an instruction row:
+        /// the table has one height for all its rows.
+        private func setRowHeight(_ height: CGFloat, of tableView: NSTableView) {
+            guard let scrollView = tableView.enclosingScrollView else {
+                tableView.rowHeight = height
+                return
+            }
+            let clipView = scrollView.contentView
+            // The first point of the table under the header.
+            let inset = clipView.contentInsets.top
+            let top = clipView.bounds.minY + inset
+            let topRow = tableView.row(at: NSPoint(x: tableView.bounds.minX, y: top))
+            guard topRow >= 0, tableView.rowHeight > 0 else {
+                tableView.rowHeight = height
+                return
+            }
+            // How far the top row is scrolled out, as a part of a row.
+            let hiddenPart = (top - tableView.rect(ofRow: topRow).minY) / tableView.rowHeight
+
+            tableView.rowHeight = height
+            // The table takes its new size before the view scrolls in it.
+            tableView.tile()
+            let newTop = tableView.rect(ofRow: topRow).minY + hiddenPart * height
+            clipView.scroll(to: NSPoint(x: clipView.bounds.minX, y: newTop - inset))
+            scrollView.reflectScrolledClipView(clipView)
         }
 
         func tableView(
@@ -396,7 +490,8 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             // has a line of its own.
             view.configure(
                 text: ListingLayout.labelText(for: instructions[index].labels),
-                showsSeparator: row > 0
+                showsSeparator: row > 0,
+                font: labelFont
             )
             return view
         }
@@ -554,6 +649,18 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
                 return
             }
             onFollow(instruction)
+        }
+
+        /// False when the selected row is no instruction or its
+        /// references cannot be listed. They are asked for when `asks`
+        /// is true.
+        func showReferencesOfSelectedRow(asks: Bool) -> Bool {
+            guard let tableView,
+                  let instruction = instructionShown(atRow: tableView.selectedRow)
+            else {
+                return false
+            }
+            return onShowReferences(instruction, asks)
         }
 
         @objc func followTarget(_ sender: Any?) {
@@ -739,7 +846,9 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
 
             switch columnIdentifier.rawValue {
             case "address":
-                textField.stringValue = DamselFormat.address(instruction.address)
+                // The shown address has the chosen case. Copy Address
+                // and Copy As keep small digits (MAC-F21).
+                textField.stringValue = style.addressCase.address(instruction.address)
                 textField.textColor = .secondaryLabelColor
                 textField.lineBreakMode = .byTruncatingMiddle
             case "opcode":
@@ -806,15 +915,22 @@ final class InstructionCellView: NSTableCellView {
 /// thin line that marks where the symbol starts. The row draws its text
 /// and has no cells.
 final class ListingLabelRowView: NSTableRowView {
-    private let labelFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)
+    private var labelFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)
     private var text = ""
     private var showsSeparator = true
 
-    func configure(text: String, showsSeparator: Bool) {
+    func configure(text: String, showsSeparator: Bool, font: NSFont) {
         self.text = text
         self.showsSeparator = showsSeparator
+        labelFont = font
         toolTip = text
         setAccessibilityLabel(text)
+        needsDisplay = true
+    }
+
+    /// The font follows the font size of the preferences (MAC-F21).
+    func setFont(_ font: NSFont) {
+        labelFont = font
         needsDisplay = true
     }
 
@@ -865,6 +981,9 @@ final class ListingLabelRowView: NSTableRowView {
 private final class InstructionNSTableView: NSTableView {
     var copySelection: (() -> Void)?
     var followSelection: (() -> Void)?
+    /// Lists the references to the selected row when its argument is
+    /// true. False leaves the key to the table.
+    var showReferencesOfSelection: ((Bool) -> Bool)?
     /// Moves the selection for an arrow key. False leaves the key to the
     /// table.
     var moveSelection: ((ListingLayout.Step) -> Bool)?
@@ -877,6 +996,14 @@ private final class InstructionNSTableView: NSTableView {
         let isReturn = event.keyCode == 36 || event.keyCode == 76
         if isReturn, modifiers.isEmpty {
             followSelection?()
+            return
+        }
+        // X without a modifier lists the references to the selected row.
+        // A key that is held down asks once. When nothing can be listed
+        // the key goes on to the table.
+        if modifiers.isEmpty,
+           ProjectReferenceList.isListingKey(event.charactersIgnoringModifiers),
+           showReferencesOfSelection?(!event.isARepeat) == true {
             return
         }
         // Up and Down without a modifier step over the label lines.

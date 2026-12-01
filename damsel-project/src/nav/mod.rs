@@ -14,7 +14,10 @@
 //! without an event and must not cost a rebuild. Every annotation write
 //! logs an event in the same transaction as its fact, so the key changes
 //! with it. Code that replaces facts without an event (an analysis run)
-//! must call [`rebuild`] when it is done.
+//! must call [`rebuild`] when it is done, or [`rebuild_with`] where the
+//! index holds readable names ([`NameDisplay`]): a plain build stores
+//! none, and the next `_with` reader then builds again. One project
+//! should be read through one of the two families.
 //!
 //! An annotation write reads the key twice inside its own transaction,
 //! before and after its rows, and its patch moves the index from exactly
@@ -48,9 +51,34 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Layout version of `nav.db`. A change here rebuilds every index.
-const NAV_SCHEMA: u32 = 2;
+const NAV_SCHEMA: u32 = 3;
 /// File name of the index, beside `project.db`.
 pub const NAV_FILE: &str = "nav.db";
+
+/// The longest name, in bytes, that a build gives to a display function.
+/// A longer name is stored without a readable form and is found by its
+/// raw text only.
+pub const MAX_RENDER_NAME_BYTES: usize = 4096;
+
+/// A function that gives a name its readable form (a demangler), for a
+/// build to store beside each name so that searches match either text.
+///
+/// `render` is called at build time only, and only for names a compiler
+/// may have mangled; `None`, or the name itself, stores nothing. `id`
+/// names the function and its version: an index built with another `id`
+/// (or none) is stale to the `_with` forms, so change it whenever
+/// `render` would answer differently. With an empty `id` every `_with`
+/// form is its plain form.
+///
+/// `render` must bound its own work for every input: a build calls it
+/// once per name it asks about and cannot interrupt it, so one name it never finishes
+/// stalls the build and every reader that waits for the index. The build
+/// only keeps names longer than [`MAX_RENDER_NAME_BYTES`] away from it.
+#[derive(Clone, Copy)]
+pub struct NameDisplay<'a> {
+    pub id: &'a str,
+    pub render: &'a (dyn Fn(&str) -> Option<String> + Sync),
+}
 
 /// An open, fresh navigation index.
 pub struct Nav {
@@ -135,11 +163,24 @@ pub(crate) fn store_key(store: &SqliteStore) -> Result<String, StoreError> {
 
 /// Open the index of `store`'s project, building it first when it is
 /// missing, stale or unreadable.
+///
+/// An index that holds readable names (see [`open_with`]) is taken as it
+/// is; one built here holds none.
 pub fn open(store: &SqliteStore) -> Result<(Nav, NavStatus), StoreError> {
-    ensure(store, false)
+    ensure(store, false, BUSY_WAIT, None)
 }
 
-/// Why [`open_fresh`] has no index to give.
+/// Like [`open`], for an index that holds the readable names of
+/// `display`: an index built without them, or with another
+/// [`NameDisplay::id`], is built again.
+pub fn open_with(
+    store: &SqliteStore,
+    display: &NameDisplay<'_>,
+) -> Result<(Nav, NavStatus), StoreError> {
+    ensure(store, false, BUSY_WAIT, Some(display))
+}
+
+/// Why [`open_fresh`] or [`open_within`] has no index to give.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotReady {
     /// There is no index file (or the store has no file).
@@ -148,10 +189,12 @@ pub enum NotReady {
     /// from an older state, of another layout, or not a database.
     /// [`open`] would build it again.
     Stale,
-    /// Another connection holds the file to itself, as while a new file
-    /// is switched to its journal mode. Rare: during an ordinary build
-    /// the old index stays readable, and the answer is the index or
-    /// [`NotReady::Stale`].
+    /// Another connection holds the file. From [`open_fresh`] this is
+    /// rare: only a file held exclusively, as while a new file is
+    /// switched to its journal mode; during an ordinary build the old
+    /// index stays readable and the answer is the index or
+    /// [`NotReady::Stale`]. From [`open_within`] it is the answer whenever
+    /// another build outlasts the budget.
     Busy,
 }
 
@@ -167,6 +210,19 @@ impl std::fmt::Debug for Nav {
 /// another way to answer. While its connection is open SQLite keeps its
 /// two side files next to the index, as for every index connection.
 pub fn open_fresh(store: &SqliteStore) -> Result<Result<Nav, NotReady>, StoreError> {
+    probe(store, None)
+}
+
+/// Like [`open_fresh`], for an index that holds the readable names of
+/// `display`: any other index is [`NotReady::Stale`].
+pub fn open_fresh_with(
+    store: &SqliteStore,
+    display: &NameDisplay<'_>,
+) -> Result<Result<Nav, NotReady>, StoreError> {
+    probe(store, Some(display.id).filter(|id| !id.is_empty()))
+}
+
+fn probe(store: &SqliteStore, display: Option<&str>) -> Result<Result<Nav, NotReady>, StoreError> {
     let Some(path) = nav_path(store).filter(|path| path.exists()) else {
         return Ok(Err(NotReady::Missing));
     };
@@ -195,12 +251,7 @@ pub fn open_fresh(store: &SqliteStore) -> Result<Result<Nav, NotReady>, StoreErr
         if !has_meta {
             return Ok(None);
         }
-        let key: Option<String> = conn
-            .query_row("SELECT value FROM nav_meta WHERE key = 'key'", [], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        Ok((key.as_deref() == Some(wanted.as_str())).then_some(conn))
+        Ok(is_fresh(&conn, &wanted, display)?.then_some(conn))
     })();
     match fresh {
         Ok(Some(conn)) => {
@@ -221,16 +272,76 @@ pub fn open_fresh(store: &SqliteStore) -> Result<Result<Nav, NotReady>, StoreErr
     }
 }
 
-/// Build the index again whatever its state. For writers that add facts
-/// without logging an event (an analysis run).
-pub fn rebuild(store: &SqliteStore) -> Result<Nav, StoreError> {
-    ensure(store, true).map(|(nav, _)| nav)
+/// Like [`open`], with a budget for waiting: when another connection
+/// holds the index file for longer than `budget`, the answer is
+/// [`NotReady::Busy`]. A build that another connection finishes within
+/// the budget is used, not repeated. The budget bounds waiting only:
+/// when nothing holds the file and the index is missing or stale, this
+/// call builds it, however long that takes. A budget above the wait of
+/// [`open`] (600 s) counts as that wait. A project store that stays
+/// locked past its own timeout is also answered with
+/// [`NotReady::Busy`].
+pub fn open_within(
+    store: &SqliteStore,
+    budget: Duration,
+) -> Result<Result<Nav, NotReady>, StoreError> {
+    within(store, budget, None)
 }
 
-fn ensure(store: &SqliteStore, force: bool) -> Result<(Nav, NavStatus), StoreError> {
+/// Like [`open_within`], for an index that holds the readable names of
+/// `display`, as [`open_with`] is to [`open`].
+pub fn open_within_with(
+    store: &SqliteStore,
+    budget: Duration,
+    display: &NameDisplay<'_>,
+) -> Result<Result<Nav, NotReady>, StoreError> {
+    within(store, budget, Some(display))
+}
+
+fn within(
+    store: &SqliteStore,
+    budget: Duration,
+    display: Option<&NameDisplay<'_>>,
+) -> Result<Result<Nav, NotReady>, StoreError> {
+    // No budget is longer than the wait of `open`.
+    match ensure(store, false, budget.min(BUSY_WAIT), display) {
+        Ok((nav, _)) => Ok(Ok(nav)),
+        Err(StoreError::Sqlite(error))
+            if matches!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            ) =>
+        {
+            Ok(Err(NotReady::Busy))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Build the index again whatever its state. For writers that add facts
+/// without logging an event (an analysis run). The index holds no
+/// readable names afterwards; see [`rebuild_with`].
+pub fn rebuild(store: &SqliteStore) -> Result<Nav, StoreError> {
+    ensure(store, true, BUSY_WAIT, None).map(|(nav, _)| nav)
+}
+
+/// Like [`rebuild`], storing the readable names of `display`.
+pub fn rebuild_with(store: &SqliteStore, display: &NameDisplay<'_>) -> Result<Nav, StoreError> {
+    ensure(store, true, BUSY_WAIT, Some(display)).map(|(nav, _)| nav)
+}
+
+fn ensure(
+    store: &SqliteStore,
+    force: bool,
+    wait: Duration,
+    display: Option<&NameDisplay<'_>>,
+) -> Result<(Nav, NavStatus), StoreError> {
+    // An empty id is how the index says it holds no readable names.
+    let display = display.filter(|display| !display.id.is_empty());
     let path = nav_path(store)
         .ok_or_else(|| StoreError::ProjectNotFound("the project store has no file".to_string()))?;
-    match ensure_at(store, &path, force) {
+    let deadline = Instant::now() + wait;
+    match ensure_at(store, &path, force, deadline, display) {
         Err(StoreError::Sqlite(error)) if is_damaged(&error) => {
             // Not a database, or a damaged one. It is derived data: start
             // from an empty file.
@@ -239,7 +350,7 @@ fn ensure(store: &SqliteStore, force: bool) -> Result<(Nav, NavStatus), StoreErr
                 name.push(suffix);
                 let _ = std::fs::remove_file(name);
             }
-            ensure_at(store, &path, true)
+            ensure_at(store, &path, true, deadline, display)
         }
         other => other,
     }
@@ -255,19 +366,22 @@ fn is_damaged(error: &rusqlite::Error) -> bool {
 /// How long a connection to the index waits for a busy file.
 const BUSY_WAIT: Duration = Duration::from_secs(600);
 
-fn connect(path: &Path) -> Result<Connection, StoreError> {
+/// Time left until `deadline`.
+fn left(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
+fn connect(path: &Path, deadline: Instant) -> Result<Connection, StoreError> {
     let conn = Connection::open(path)?;
     // A second process waits for a running build instead of failing.
-    conn.busy_timeout(BUSY_WAIT)?;
+    conn.busy_timeout(left(deadline))?;
     // Switching a new file to WAL needs the file to itself. While another
     // connection has it open SQLite answers "busy" at once, without the
     // busy timeout, so the wait is done here.
-    let deadline = Instant::now() + BUSY_WAIT;
     loop {
         match conn.pragma_update(None, "journal_mode", "WAL") {
             Err(rusqlite::Error::SqliteFailure(error, _))
-                if error.code == rusqlite::ErrorCode::DatabaseBusy
-                    && Instant::now() < deadline =>
+                if error.code == rusqlite::ErrorCode::DatabaseBusy && Instant::now() < deadline =>
             {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -275,6 +389,7 @@ fn connect(path: &Path) -> Result<Connection, StoreError> {
         }
     }
     conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.busy_timeout(left(deadline))?;
     Ok(conn)
 }
 
@@ -307,11 +422,41 @@ fn nav_key(conn: &Connection) -> Result<Option<String>, StoreError> {
         .optional()?)
 }
 
+/// True when the index holds `key` and, where `display` names a display
+/// function, the readable names of that function. False for a new file
+/// and for tables from another layout.
+fn is_fresh(conn: &Connection, key: &str, display: Option<&str>) -> Result<bool, rusqlite::Error> {
+    let has_meta: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nav_meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_meta {
+        return Ok(false);
+    }
+    let meta = |name: &str| -> Result<Option<String>, rusqlite::Error> {
+        conn.query_row("SELECT value FROM nav_meta WHERE key = ?1", [name], |r| {
+            r.get(0)
+        })
+        .optional()
+    };
+    if meta("key")?.as_deref() != Some(key) {
+        return Ok(false);
+    }
+    match display {
+        None => Ok(true),
+        Some(id) => Ok(meta("display")?.as_deref() == Some(id)),
+    }
+}
+
 fn ensure_at(
     store: &SqliteStore,
     path: &Path,
     force: bool,
+    deadline: Instant,
+    display: Option<&NameDisplay<'_>>,
 ) -> Result<(Nav, NavStatus), StoreError> {
+    let shows = display.map(|display| display.id);
     // The caller's open batch holds rows that are not committed and may
     // be rolled back, and the index file is shared with every reader: no
     // build there. An index that is still fresh opens as usual.
@@ -321,8 +466,9 @@ fn ensure_at(
             "the navigation index cannot be built inside an open batch",
         )));
     }
-    let conn = connect(path)?;
-    if !force && nav_key(&conn)?.as_deref() == Some(store_key(store)?.as_str()) {
+    let conn = connect(path, deadline)?;
+    if !force && is_fresh(&conn, &store_key(store)?, shows)? {
+        conn.busy_timeout(BUSY_WAIT)?;
         return Ok((Nav { conn }, NavStatus::Fresh));
     }
     if in_batch {
@@ -333,14 +479,18 @@ fn ensure_at(
     // One read snapshot of the project for the key and every fact.
     store.connection().execute_batch("BEGIN")?;
     let result = (|| -> Result<NavStatus, StoreError> {
+        // The wait for another writer, such as a running build.
+        conn.busy_timeout(left(deadline))?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
+        // What follows is this connection's own work and reads.
+        conn.busy_timeout(BUSY_WAIT)?;
         let key = store_key(store)?;
         // Another process may have built it while this one waited.
-        if !force && nav_key(&conn)?.as_deref() == Some(key.as_str()) {
+        if !force && is_fresh(&conn, &key, shows)? {
             conn.execute_batch("COMMIT")?;
             return Ok(NavStatus::Fresh);
         }
-        build::build(store.connection(), &conn, &key)?;
+        build::build(store.connection(), &conn, &key, display)?;
         conn.execute_batch("COMMIT")?;
         Ok(NavStatus::Rebuilt)
     })();
@@ -348,9 +498,12 @@ fn ensure_at(
     match result {
         Ok(status) => {
             if status == NavStatus::Rebuilt {
-                // Fold the build into the main file; a busy reader only
-                // delays this.
+                // Fold the build into the main file. This is housekeeping:
+                // with a reader on an older snapshot it is skipped, not
+                // waited for, and a later close or build does it.
+                conn.busy_timeout(Duration::ZERO)?;
                 let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+                conn.busy_timeout(BUSY_WAIT)?;
             }
             Ok((Nav { conn }, status))
         }
@@ -410,7 +563,7 @@ pub(crate) fn patch_annotation(
         let Some(path) = nav_path(store).filter(|path| path.exists()) else {
             return Ok(());
         };
-        let conn = connect(&path)?;
+        let conn = connect(&path, Instant::now() + BUSY_WAIT)?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let done = (|| -> Result<(), StoreError> {
             if nav_key(&conn)?.as_deref() != Some(before.as_str()) || !patches(&conn)? {

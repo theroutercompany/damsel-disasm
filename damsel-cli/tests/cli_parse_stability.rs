@@ -77,8 +77,15 @@ symbols path
 symbols path --defined --global --section section --name name --sort address
 symbols path --sort name
 symbols path --sort size
+symbols path --name name --regex --ignore-case
+symbols path --name name -i
+symbols path --name name --smart-case
+symbols path --name name -S --regex
+symbols path --name name --raw-names
 # rejected
 symbols
+symbols path -i -S
+symbols path --ignore-case --smart-case
 symbols path --sort nope
 symbols path --no-such-flag
 symbols path extra
@@ -263,11 +270,27 @@ project export
 project export project --no-such-flag
 project export project extra
 
+# index
+index project
+index project --force
+# rejected
+index
+index project --force=yes
+index project --no-such-flag
+index project extra
+
 # functions
 functions project
 functions project --name name --limit 7
+functions project --name name --regex --ignore-case
+functions project --name name -i
+functions project --raw-names
+functions project --name name --smart-case
+functions project --name name -S --regex
 # rejected
 functions
+functions project -i -S
+functions project --ignore-case --smart-case
 functions project --limit nope
 functions project --limit -1
 functions project --no-such-flag
@@ -431,8 +454,16 @@ summary project --function function extra
 # search
 search project query
 search project query --kind kind --limit 7
+search project query --kind function,comment,tag
+search project query --regex --ignore-case
+search project query -i
+search project query --raw-names
+search project query --smart-case
+search project query -S --regex
 # rejected
 search
+search project query -i -S
+search project query --ignore-case --smart-case
 search project
 search project query --limit nope
 search project query --no-such-flag
@@ -449,8 +480,14 @@ annotate project extra
 # strings
 strings project
 strings project --name name --class class --min-len 7 --limit 8
+strings project --name name --regex --ignore-case
+strings project --name name -i
+strings project --name name --smart-case
+strings project --name name -S --regex
 # rejected
 strings
+strings project -i -S
+strings project --ignore-case --smart-case
 strings project --min-len nope
 strings project --limit nope
 strings project --no-such-flag
@@ -460,6 +497,7 @@ strings project extra
 xrefs project
 xrefs project --to 4096 --from 4097 --kind kind --limit 9
 xrefs project --to 0x1000 --from 0X2000
+xrefs project --from 0x1000 --kind call,data --exclude-kind branch,import
 # rejected
 xrefs
 xrefs project --to nope

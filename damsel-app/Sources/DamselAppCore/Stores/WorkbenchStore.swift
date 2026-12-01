@@ -72,7 +72,16 @@ public final class WorkbenchStore: ObservableObject {
     @Published public var fromText: String = ""
     @Published public var toText: String = ""
     @Published public var bytesText: String = ""
-    @Published public var limitText: String = "1000"
+    /// The limit of the next decode. It shows the default limit of the
+    /// preferences until the user changes it (MAC-F21).
+    @Published public var limitText: String = String(PreferenceDefaults.decodeLimit) {
+        didSet {
+            // The same text again is not an edit.
+            if !isApplyingDefaultLimit, limitText != oldValue {
+                limitFollowsDefault = false
+            }
+        }
+    }
     @Published public var includeAnnotations = true
     @Published public var includeValueFlow = false
     @Published public var includeAnalysis = false
@@ -134,8 +143,81 @@ public final class WorkbenchStore: ObservableObject {
     @Published public private(set) var recentAddressRoutes: [UInt64] = []
     @Published public private(set) var backAddressRoutes: [UInt64] = []
     @Published public private(set) var forwardAddressRoutes: [UInt64] = []
+    /// The analysed project that is open. Nil when a binary was opened
+    /// on its own.
+    @Published public private(set) var project: ProjectSession?
+    /// The rows of the Functions list of the open project: the pages
+    /// the server was asked for so far, in address order.
+    @Published public private(set) var projectFunctions: [ProjectFunction] = []
+    /// True when the server may have more functions than the list shows.
+    @Published public private(set) var projectFunctionsHaveMore = false
+    /// The text of the filter field of the Functions list. The server
+    /// applies it, see `ProjectFunctionList.query`.
+    @Published public var functionFilterText = ""
+    /// How far the first page of the Functions list is. The list says
+    /// so while it has no rows.
+    @Published public private(set) var projectFunctionsLoad: ProjectFunctionsLoad = .loaded
+    /// The renames and the comments of the open project, by the start
+    /// address of their function (MAC-F14). They are read with the
+    /// project and again after each edit.
+    @Published public private(set) var projectAnnotations: [UInt64: ProjectFunctionNotes] = [:]
+    /// What Undo took back since the last new edit, the newest last.
+    /// Redo does the last one again.
+    @Published public private(set) var annotationRedoStack: [ProjectAnnotationRedo] = []
+    /// What the References panel shows: the references to one address
+    /// of the open project (MAC-F10). Nil while the panel is closed.
+    @Published public private(set) var references: ProjectReferences?
 
-    private let serverProcess: any DamselServerStarting
+    /// The server the client talks to. Another binding needs another
+    /// server process, so this changes when a project is opened and
+    /// when a binary is opened after a project.
+    private var serverProcess: any DamselServerStarting
+    /// The project directory the server was started with, nil for a
+    /// server without a project.
+    private var serverProjectDirectory: URL?
+    private let makeServerProcess: () -> any DamselServerStarting
+    private let makeClient: (URL) -> any WorkbenchAPIClient
+    /// Counts the requests for the first page of the Functions list. An
+    /// answer for an older request is dropped.
+    private var projectFunctionsGeneration = 0
+    /// Counts the project opens. A newer open ends an older one that
+    /// still waits for its server.
+    private var projectOpenID = 0
+    /// The folder of the last project open, also of one that failed. Its
+    /// path stays out of the diagnostics report.
+    private var lastProjectDirectory: URL?
+    /// Who the server writes annotations as. Edit Comment takes the
+    /// place of the comments of this actor only, because the server
+    /// removes no annotation of another actor. Each answer of the server
+    /// to an edit says who it wrote as.
+    private var annotationActor: String
+    /// Counts the images and projects that were shown. The answer to an
+    /// annotation request of an earlier one is dropped.
+    private var annotationEpoch = 0
+    /// Counts the renames that reached the rows of the Functions list. A
+    /// list request that ran across a rename is asked again, because its
+    /// answer can hold the name from before.
+    private var functionNameEditCount = 0
+    /// Counts the reads of the annotations, so an older answer is dropped.
+    private var annotationReadID = 0
+    /// The annotation edit that was asked for last. The next edit waits
+    /// for it, so the edits reach the server one at a time, in the order
+    /// they were asked for.
+    private var annotationEditTail: Task<Bool, Never>?
+    /// The last edit, when it was a comment edit that replaced or
+    /// removed comments. An Undo right after it puts those comments
+    /// back, which the undo of the server does not do. Any other edit
+    /// that changes the annotations, that Undo, and another image or
+    /// project end it.
+    private var lastCommentEdit: CommentEdit?
+    /// Counts the requests for the References panel, and the images and
+    /// projects that were shown. An answer for an older count is dropped.
+    private var referencesRequestID = 0
+    /// The name filter of the request that the rows of the Functions
+    /// list came from, nil without one. With a name filter the list
+    /// leaves functions out between its rows, and then it does not tell
+    /// which function holds an address.
+    private var listedFunctionsNameFilter: String?
     private var client: (any WorkbenchAPIClient)?
     private var bootstrapTask: Task<URL, Error>?
     /// The server exited while `bootstrap` was still finishing its start.
@@ -172,6 +254,15 @@ public final class WorkbenchStore: ObservableObject {
     /// Where the search mode, the saved queries and the view choices
     /// are kept. Nil keeps them in memory only.
     private let defaults: UserDefaults?
+    /// The preferences of the Settings window (MAC-F21). A change of a
+    /// preference is announced as a change of this store, so a view that
+    /// observes the store follows it.
+    public let preferences: PreferenceStore
+    private var preferenceObservations: Set<AnyCancellable> = []
+    /// True while the limit field shows the default limit. An edit of
+    /// the field ends it. A new binary starts it again.
+    private var limitFollowsDefault = true
+    private var isApplyingDefaultLimit = false
     /// The previews of jump targets for the Inspector (MAC-F17), and the
     /// client that fetches them. `TargetPreview.swift` holds the logic.
     let targetPreviews = TargetPreviewCache()
@@ -190,14 +281,19 @@ public final class WorkbenchStore: ObservableObject {
         bookmarkStore: BookmarkStore? = BookmarkStore.standard
     ) {
         self.serverProcess = serverProcess
+        makeServerProcess = { DamselServerProcess() }
+        makeClient = { DamselAPIClient(baseURL: $0) }
         validatesLocalFiles = true
         self.recordRecentDocument = recordRecentDocument
         self.defaults = defaults
+        preferences = PreferenceStore(defaults: defaults)
         self.bookmarkStore = bookmarkStore
+        annotationActor = ProjectNotes.serverActor(in: ProcessInfo.processInfo.environment)
         instructionSearchMode = Self.storedSearchMode(in: defaults)
         savedQueries = SavedQueries(defaults: defaults)
         showsPseudocodeBesideListing = defaults.bool(forKey: PseudocodeLink.splitDefaultsKey)
         showsSymbolLabels = Self.storedShowsSymbolLabels(in: defaults)
+        observePreferences()
     }
 
     init(
@@ -207,15 +303,22 @@ public final class WorkbenchStore: ObservableObject {
         validatesLocalFiles: Bool = false,
         recordRecentDocument: @escaping (URL) -> Void = { _ in },
         defaults: UserDefaults? = nil,
-        bookmarkStore: BookmarkStore? = nil
+        bookmarkStore: BookmarkStore? = nil,
+        makeServerProcess: @escaping () -> any DamselServerStarting = { DamselServerProcess() },
+        makeClient: @escaping (URL) -> any WorkbenchAPIClient = { DamselAPIClient(baseURL: $0) },
+        annotationActor: String = ProjectNotes.defaultActor
     ) {
         self.serverProcess = serverProcess
+        self.makeServerProcess = makeServerProcess
+        self.makeClient = makeClient
         self.client = client
         self.loadedImage = loadedImage
         self.validatesLocalFiles = validatesLocalFiles
         self.recordRecentDocument = recordRecentDocument
         self.defaults = defaults
+        preferences = PreferenceStore(defaults: defaults)
         self.bookmarkStore = bookmarkStore
+        self.annotationActor = annotationActor
         selectedSection = loadedImage?.defaultSection ?? loadedImage?.sections.first?.name ?? ""
         if let defaults {
             instructionSearchMode = Self.storedSearchMode(in: defaults)
@@ -223,6 +326,44 @@ public final class WorkbenchStore: ObservableObject {
             showsPseudocodeBesideListing = defaults.bool(forKey: PseudocodeLink.splitDefaultsKey)
             showsSymbolLabels = Self.storedShowsSymbolLabels(in: defaults)
         }
+        observePreferences()
+    }
+
+    /// Follows the preferences (MAC-F21): announces each change, and
+    /// puts the default limit in a limit field the user has not edited.
+    private func observePreferences() {
+        preferences.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &preferenceObservations)
+        // The publisher sends the stored limit at once, then each new one.
+        preferences.$defaultDecodeLimit
+            .sink { [weak self] limit in
+                guard let self else {
+                    return
+                }
+                // A preference changes on the main actor.
+                MainActor.assumeIsolated {
+                    self.applyDefaultLimit(limit)
+                }
+            }
+            .store(in: &preferenceObservations)
+    }
+
+    /// Shows the default limit in the limit field. Text the user typed
+    /// stays, and so does a limit that Bytes removed.
+    private func applyDefaultLimit(_ limit: Int) {
+        guard limitFollowsDefault else {
+            return
+        }
+        let text = String(limit)
+        guard limitText != text else {
+            return
+        }
+        isApplyingDefaultLimit = true
+        limitText = text
+        isApplyingDefaultLimit = false
     }
 
     private static func storedSearchMode(in defaults: UserDefaults) -> InstructionSearchMode {
@@ -559,7 +700,7 @@ public final class WorkbenchStore: ObservableObject {
 
     public func commandAvailability(for commandID: DamselCommandID) -> DamselCommandAvailability {
         switch commandID {
-        case .openBinary, .showCommandPalette, .copyDiagnostics:
+        case .openBinary, .openProject, .showCommandPalette, .copyDiagnostics:
             return .enabled
         case .revealBinary, .copyBinaryPath:
             guard selectedFileURL != nil else {
@@ -662,8 +803,77 @@ public final class WorkbenchStore: ObservableObject {
                 return .disabled("Add a bookmark first.")
             }
             return .enabled
+        case .renameFunction, .editFunctionComment:
+            guard project != nil else {
+                return .disabled(Self.annotationsNeedProjectReason)
+            }
+            guard selectedInstruction != nil else {
+                return .disabled("Select an instruction first.")
+            }
+            return .enabled
+        case .undoAnnotation:
+            // The server knows what there is to undo, also from before
+            // this project was opened here.
+            guard project != nil else {
+                return .disabled(Self.annotationsNeedProjectReason)
+            }
+            return .enabled
+        case .redoAnnotation:
+            guard project != nil else {
+                return .disabled(Self.annotationsNeedProjectReason)
+            }
+            guard !annotationRedoStack.isEmpty else {
+                return .disabled("Nothing to redo.")
+            }
+            return .enabled
+        case .showReferences:
+            guard project != nil else {
+                return .disabled(ProjectReferenceList.needsProjectReason)
+            }
+            guard selectedInstruction != nil else {
+                return .disabled("Select an instruction first.")
+            }
+            return .enabled
+        case .nextReference:
+            return referenceStepAvailability(.next)
+        case .previousReference:
+            return referenceStepAvailability(.previous)
         }
     }
+
+    /// Whether Next Reference or Previous Reference can step, and why
+    /// not.
+    private func referenceStepAvailability(_ direction: FindDirection) -> DamselCommandAvailability {
+        guard project != nil else {
+            return .disabled(ProjectReferenceList.needsProjectReason)
+        }
+        guard let listed = references else {
+            return .disabled(ProjectReferenceList.notListedReason)
+        }
+        switch listed.load {
+        case .loading:
+            return .disabled(ProjectReferenceList.loadingReason)
+        case .failed:
+            return .disabled(ProjectReferenceList.failedReason)
+        case .loaded:
+            break
+        }
+        guard !listed.xrefs.isEmpty else {
+            return .disabled(ProjectReferenceList.emptyReason)
+        }
+        guard ProjectReferenceList.step(from: listed.position, direction, count: listed.xrefs.count) != nil else {
+            switch direction {
+            case .next:
+                return .disabled(ProjectReferenceList.lastReason)
+            case .previous:
+                return .disabled(ProjectReferenceList.firstReason)
+            }
+        }
+        return .enabled
+    }
+
+    private static let annotationsNeedProjectReason =
+        "Open an analysed project first. Renames and comments are kept in a project."
 
     /// The surface a View command shows, nil for any other command (MAC-F06).
     nonisolated public static func surfaceMode(for commandID: DamselCommandID) -> SurfaceMode? {
@@ -958,37 +1168,1037 @@ public final class WorkbenchStore: ObservableObject {
         // The handler is in place before the server starts, so an exit
         // right after the ready line is not missed.
         serverExitedDuringBootstrap = false
-        serverProcess.onUnexpectedExit = { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.serverDidExit()
-            }
-        }
-        let bootstrapTask = Task { @MainActor [serverProcess] in
-            try await serverProcess.start()
+        observeUnexpectedExit(of: serverProcess)
+        // A server that died is started again with the binding it had.
+        let bootstrapTask = Task { @MainActor [serverProcess, serverProjectDirectory] in
+            try await serverProcess.start(project: serverProjectDirectory)
         }
         self.bootstrapTask = bootstrapTask
         await finishBootstrap(bootstrapTask)
     }
 
     private func finishBootstrap(_ task: Task<URL, Error>) async {
-        do {
-            let url = try await task.value
+        let result = await task.result
+        guard bootstrapTask == task else {
+            // Another caller finished this start already, or another
+            // server took the place of the one that was starting.
+            return
+        }
+        switch result {
+        case let .success(url):
             if serverExitedDuringBootstrap {
                 // The server died between its ready line and this point.
                 serverState = .failed(Self.serverStoppedMessage)
                 bannerMessage = Self.serverStoppedMessage
                 statusText = "Server stopped"
             } else {
-                client = DamselAPIClient(baseURL: url)
+                client = makeClient(url)
                 serverState = .ready(url)
                 statusText = loadedImage == nil ? "Awaiting local binary" : "Ready"
             }
-        } catch {
+        case let .failure(error):
             serverState = .failed(error.localizedDescription)
             bannerMessage = error.localizedDescription
             statusText = "Server unavailable"
         }
         bootstrapTask = nil
+    }
+
+    /// Reports an exit of `process` after its ready line. The exit of
+    /// the server in use drops its client. The exit of a server that
+    /// was started beside it is noted in `flag`, so that server never
+    /// takes the place of the one in use.
+    private func observeUnexpectedExit(of process: any DamselServerStarting, noting flag: ServerExitFlag? = nil) {
+        process.onUnexpectedExit = { [weak self, weak process, weak flag] _ in
+            Task { @MainActor [weak self, weak process, weak flag] in
+                guard let self, let process else {
+                    return
+                }
+                if process === self.serverProcess {
+                    self.serverDidExit()
+                } else {
+                    flag?.exited = true
+                }
+            }
+        }
+    }
+
+    /// Starts a server with the wanted binding beside the server in
+    /// use, which keeps serving until `adoptPendingServer` replaces it.
+    /// So a start that fails, for example for a directory that is not an
+    /// analysed project, leaves the loaded binary and its server as
+    /// they were.
+    ///
+    /// The start belongs to the running operation `operationID`: Cancel
+    /// stops the server that is starting, which ends its start with an
+    /// error.
+    private func startPendingServer(
+        project directory: URL?,
+        operationID: Int
+    ) async throws -> PendingServer {
+        let process = makeServerProcess()
+        let exitFlag = ServerExitFlag()
+        // In place before the start, so an exit right after the ready
+        // line is not missed.
+        observeUnexpectedExit(of: process, noting: exitFlag)
+        requestCancellers[operationID] = { process.stop() }
+        defer { requestCancellers[operationID] = nil }
+        do {
+            let url = try await process.start(project: directory)
+            return PendingServer(process: process, url: url, client: makeClient(url), exitFlag: exitFlag)
+        } catch {
+            process.onUnexpectedExit = nil
+            process.stop()
+            throw error
+        }
+    }
+
+    /// Makes a server that was started beside the server in use the one
+    /// in use, and stops the other one.
+    private func adoptPendingServer(_ pending: PendingServer, project directory: URL?) throws {
+        guard !pending.exitFlag.exited else {
+            throw WorkbenchValidationError(Self.serverStoppedMessage)
+        }
+        let previous = serverProcess
+        // A start of the previous server that still runs reports nothing.
+        bootstrapTask?.cancel()
+        bootstrapTask = nil
+        serverExitedDuringBootstrap = false
+        serverProcess = pending.process
+        serverProjectDirectory = directory
+        client = pending.client
+        serverState = .ready(pending.url)
+        previous.onUnexpectedExit = nil
+        previous.stop()
+    }
+
+    private func discardPendingServer(_ pending: PendingServer) {
+        pending.process.onUnexpectedExit = nil
+        pending.process.stop()
+    }
+
+    // MARK: - Projects
+
+    /// Opens the analysed project in `directory`, the `.damsel` folder
+    /// that `damsel analyze` writes. A server is started bound to the
+    /// project, and the image of the project is loaded from the session
+    /// of that server, without an upload.
+    ///
+    /// The server refuses a directory that is not an analysed project.
+    /// Then the banner says so, and the loaded binary and its server
+    /// stay as they were.
+    public func openProject(_ directory: URL) async {
+        // An open that fails leaves the loaded binary as it was, with a
+        // load or a decode of it that still runs. So this open takes the
+        // place of those requests only when its server is in use.
+        projectOpenID += 1
+        let openID = projectOpenID
+        let loadsAtStart = loadRequestID
+        lastProjectDirectory = directory
+        let name = directory.lastPathComponent
+
+        let busyID = beginBusy()
+        bannerMessage = nil
+        statusText = "Opening \(name)"
+        beginProgress("Opening \(name)", operationID: busyID)
+        defer { endBusy(busyID) }
+        var pendingServer: PendingServer?
+        defer {
+            if let pendingServer {
+                discardPendingServer(pendingServer)
+            }
+        }
+
+        let opened: ProjectSession
+        do {
+            let pending = try await startPendingServer(project: directory, operationID: busyID)
+            pendingServer = pending
+            guard isCurrentProjectOpen(openID, startedAtLoad: loadsAtStart) else {
+                return
+            }
+            let session = try await cancellableRequest(busyID) {
+                try await pending.client.serverSession()
+            }
+            guard isCurrentProjectOpen(openID, startedAtLoad: loadsAtStart) else {
+                return
+            }
+            guard let bound = session.project else {
+                throw WorkbenchValidationError("The Damsel server did not bind the project.")
+            }
+            try adoptPendingServer(pending, project: directory)
+            pendingServer = nil
+            opened = bound
+        } catch {
+            // Cancel and a newer request end this open without a word.
+            guard isCurrentProjectOpen(openID, startedAtLoad: loadsAtStart) else {
+                return
+            }
+            bannerMessage = Self.projectOpenFailureMessage(error, directory: directory)
+            statusText = "Open failed"
+            return
+        }
+
+        // The project is in use and replaces what was loaded. A load
+        // that still runs is dropped, and the decode below takes the
+        // place of a decode that still runs.
+        loadRequestID += 1
+        let requestID = loadRequestID
+        resetForLoadedImage(opened.image, url: nil, project: opened)
+        statusText = "\(opened.image.fileName) · \(opened.image.architecture) · \(opened.image.sections.count) sections"
+        do {
+            try await runDisassembly()
+        } catch {
+            if requestID == loadRequestID {
+                bannerMessage = error.localizedDescription
+                statusText = "Decode failed"
+            }
+        }
+        // The functions belong to the project, however its first decode
+        // ended. A cancelled decode leaves the project open.
+        if project?.id == opened.id {
+            await loadProjectFunctions()
+            await loadProjectAnnotations()
+        }
+    }
+
+    /// False when a newer project open, a newer load or Cancel took the
+    /// place of the project open `openID`, which started when
+    /// `loadRequestID` was `loads`.
+    private func isCurrentProjectOpen(_ openID: Int, startedAtLoad loads: Int) -> Bool {
+        openID == projectOpenID && loads == loadRequestID
+    }
+
+    /// The banner text for a project that could not be opened. The
+    /// server ends a start with `--project` before its ready line and
+    /// writes `error [project_not_found]: ...` to stderr when the
+    /// directory is not an analysed project. The text names the folder
+    /// and leaves its path out.
+    static func projectOpenFailureMessage(_ error: Error, directory: URL) -> String {
+        let name = directory.lastPathComponent
+        if let serverError = error as? DamselServerError,
+           case let .terminatedBeforeReady(output) = serverError,
+           output.contains("[project_not_found]") {
+            return "\(name) is not an analysed project. Run `damsel analyze` on the binary, "
+                + "then open the .damsel folder that it writes."
+        }
+        var text = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        for path in [directory.path, directory.resolvingSymlinksInPath().path] where path.count > 1 {
+            text = text.replacingOccurrences(of: path, with: name)
+        }
+        return "Could not open \(name) as a project. \(text)"
+    }
+
+    /// Asks the server for the first page of the Functions list, for
+    /// the text of the filter field. Without an open project the list
+    /// is empty.
+    public func loadProjectFunctions() async {
+        projectFunctionsGeneration += 1
+        let generation = projectFunctionsGeneration
+        guard let opened = project else {
+            projectFunctions = []
+            projectFunctionsHaveMore = false
+            projectFunctionsLoad = .loaded
+            return
+        }
+        projectFunctionsLoad = .loading
+        await bootstrap()
+        guard let client else {
+            // The server did not start, and `bootstrap` said why.
+            if generation == projectFunctionsGeneration, project?.id == opened.id {
+                projectFunctions = []
+                projectFunctionsHaveMore = false
+                projectFunctionsLoad = .failed
+            }
+            return
+        }
+        let query = ProjectFunctionList.query(filter: functionFilterText)
+        let nameEdits = functionNameEditCount
+        do {
+            let answer = try await client.projectFunctions(projectId: opened.id, query: query)
+            // A newer request owns the list and its state.
+            guard generation == projectFunctionsGeneration, project?.id == opened.id else {
+                return
+            }
+            let page = ProjectFunctionList.page(from: answer, for: query)
+            listedFunctionsNameFilter = query.name
+            projectFunctions = page.functions
+            projectFunctionsHaveMore = page.hasMore
+            projectFunctionsLoad = .loaded
+            if nameEdits != functionNameEditCount {
+                // A function was renamed while the request ran.
+                await loadProjectFunctions()
+            }
+        } catch {
+            guard generation == projectFunctionsGeneration, project?.id == opened.id else {
+                return
+            }
+            projectFunctions = []
+            projectFunctionsHaveMore = false
+            projectFunctionsLoad = .failed
+            bannerMessage = error.localizedDescription
+        }
+    }
+
+    /// Adds the next page of the Functions list: the functions after
+    /// the last one listed that match the filter.
+    public func loadMoreProjectFunctions() async {
+        guard projectFunctionsHaveMore,
+              let opened = project,
+              let client,
+              let last = projectFunctions.last?.address
+        else {
+            return
+        }
+        let generation = projectFunctionsGeneration
+        let query = ProjectFunctionList.query(filter: functionFilterText, after: last)
+        let nameEdits = functionNameEditCount
+        // The filter field can have a text the list was not asked for
+        // yet. A page for another name filter does not belong to the
+        // rows of the list. The list is asked again for the new text.
+        guard query.name == listedFunctionsNameFilter else {
+            return
+        }
+        do {
+            let answer = try await client.projectFunctions(projectId: opened.id, query: query)
+            // Dropped when the filter, the project or the list changed
+            // while the request ran.
+            guard generation == projectFunctionsGeneration,
+                  project?.id == opened.id,
+                  projectFunctions.last?.address == last
+            else {
+                return
+            }
+            guard nameEdits == functionNameEditCount else {
+                // A function was renamed while the request ran, so the
+                // page is asked again.
+                await loadMoreProjectFunctions()
+                return
+            }
+            let page = ProjectFunctionList.page(from: answer, for: query, after: last)
+            projectFunctions += page.functions
+            projectFunctionsHaveMore = page.hasMore
+        } catch {
+            guard generation == projectFunctionsGeneration, project?.id == opened.id else {
+                return
+            }
+            bannerMessage = error.localizedDescription
+        }
+    }
+
+    /// Goes to the start of a function of the Functions list on the
+    /// jump path: a row of the listing is selected in place, any other
+    /// address is decoded, and the place it left becomes a Back entry.
+    /// Returns false when the jump did not happen.
+    @discardableResult
+    public func openProjectFunction(_ function: ProjectFunction) async -> Bool {
+        await jumpReportingResult(to: function.address)
+    }
+
+    // MARK: - Renames and comments (MAC-F14)
+
+    /// The open project, its client and the count of shown images at the
+    /// time an annotation request was asked for.
+    private struct AnnotationContext {
+        let projectId: String
+        let epoch: Int
+        let client: any WorkbenchAPIClient
+    }
+
+    /// A comment edit that replaced or removed comments, as Undo needs
+    /// it.
+    private struct CommentEdit {
+        let address: UInt64
+        /// What the edit made the comment, empty for an edit that
+        /// removed it. Redo makes it the comment again.
+        let text: String
+        /// The texts the edit removed. Undo adds them again.
+        var removed: [String]
+        /// True when the edit added `text` and the server still has to
+        /// take it back.
+        var addedText: Bool
+    }
+
+    /// Nil without an open project or without a server.
+    private func annotationContext() -> AnnotationContext? {
+        guard let project, let client else {
+            return nil
+        }
+        return AnnotationContext(projectId: project.id, epoch: annotationEpoch, client: client)
+    }
+
+    /// The context of an edit. When a project is open and its server
+    /// stopped, the server is started again first, as for the Functions
+    /// list. A server that does not start says why in the banner, so
+    /// the edit does not end without a word.
+    private func annotationContextStartingServer() async -> AnnotationContext? {
+        if let opened = project, client == nil {
+            // Another project can take the place of this one while its
+            // server starts. The edit was meant for this one, so it ends.
+            let epoch = annotationEpoch
+            await bootstrap()
+            guard project?.id == opened.id, epoch == annotationEpoch else {
+                return nil
+            }
+        }
+        return annotationContext()
+    }
+
+    /// False when another image or project took the place of the
+    /// project of `context`. Its answers are dropped then.
+    private func isCurrent(_ context: AnnotationContext) -> Bool {
+        context.epoch == annotationEpoch && project?.id == context.projectId
+    }
+
+    /// Runs `edit` after the edits that were asked for before it.
+    private func enqueueAnnotationEdit(_ edit: @escaping @MainActor () async -> Bool) async -> Bool {
+        let previous = annotationEditTail
+        let task = Task<Bool, Never> { @MainActor in
+            _ = await previous?.value
+            return await edit()
+        }
+        annotationEditTail = task
+        return await task.value
+    }
+
+    /// Reads the renames and the comments of the open project. A read
+    /// that fails keeps what was read before and shows no message.
+    public func loadProjectAnnotations() async {
+        guard let context = annotationContext() else {
+            projectAnnotations = [:]
+            return
+        }
+        await reloadProjectAnnotations(in: context)
+    }
+
+    private func reloadProjectAnnotations(in context: AnnotationContext) async {
+        guard isCurrent(context) else {
+            return
+        }
+        // Only the newest read is shown. An older read, such as the one of
+        // the project open, can answer after the read that follows an edit.
+        annotationReadID += 1
+        let readID = annotationReadID
+        guard let annotations = try? await context.client.projectAnnotations(projectId: context.projectId),
+              isCurrent(context),
+              readID == annotationReadID
+        else {
+            return
+        }
+        projectAnnotations = ProjectNotes.index(annotations)
+    }
+
+    /// Asks the server for the function that starts at `address` and
+    /// shows its answer in the row of that function. The other rows, the
+    /// filter and the pages of the Functions list stay as they are. A
+    /// function that the list does not show needs no request.
+    private func refreshProjectFunctionRow(at address: UInt64, in context: AnnotationContext) async {
+        functionNameEditCount += 1
+        guard isCurrent(context), projectFunctions.contains(where: { $0.address == address }) else {
+            return
+        }
+        // The server starts a window at the function that holds its
+        // first address, which is this function.
+        let query = ProjectFunctionsQuery(from: address, limit: 1)
+        guard let answer = try? await context.client.projectFunctions(projectId: context.projectId, query: query),
+              isCurrent(context),
+              let current = answer.first(where: { $0.address == address }),
+              let index = projectFunctions.firstIndex(where: { $0.address == address })
+        else {
+            return
+        }
+        projectFunctions[index] = current
+    }
+
+    /// Reads what an edit changed: the annotations, and for a rename
+    /// the row of its function, because a rename is the name of the
+    /// function on the functions route.
+    private func refreshAfterAnnotationEdit(
+        of annotation: ProjectAnnotation,
+        in context: AnnotationContext
+    ) async {
+        await reloadProjectAnnotations(in: context)
+        if annotation.kind == ProjectAnnotationKind.rename.rawValue, let address = annotation.address {
+            await refreshProjectFunctionRow(at: address, in: context)
+        }
+    }
+
+    /// Shows why an annotation request failed, with the text of the
+    /// server for a request that it refused. Returns false, the result
+    /// of the edit.
+    private func annotationRequestFailed(_ error: Error, in context: AnnotationContext) -> Bool {
+        if isCurrent(context) {
+            bannerMessage = error.localizedDescription
+        }
+        return false
+    }
+
+    /// True when the server answered the request and refused it (a
+    /// status from 400 to 499). The same request would be refused
+    /// again. A request that did not reach the server is none.
+    private static func isRefusal(_ error: Error) -> Bool {
+        guard let clientError = error as? DamselClientError,
+              case let .httpStatus(status, _) = clientError
+        else {
+            return false
+        }
+        return (400..<500).contains(status)
+    }
+
+    /// Takes the newest entry off the Redo stack: Redo did it again, or
+    /// the server refused it.
+    private func dropNewestRedo() {
+        if !annotationRedoStack.isEmpty {
+            annotationRedoStack.removeLast()
+        }
+    }
+
+    /// The function of the open project that holds `address`: the one
+    /// with the greatest start at or before it. The server is asked,
+    /// because the Functions list holds only the pages and the filter it
+    /// shows. Without such a function the banner says so.
+    public func projectFunction(holding address: UInt64) async -> ProjectFunction? {
+        guard let context = await annotationContextStartingServer() else {
+            return nil
+        }
+        do {
+            // The server starts a window at the function that holds its
+            // first address. Without one, the first function of the
+            // answer starts after the address.
+            let answer = try await context.client.projectFunctions(
+                projectId: context.projectId,
+                query: ProjectFunctionsQuery(from: address, limit: 1)
+            )
+            guard isCurrent(context) else {
+                return nil
+            }
+            guard let function = answer.first, function.address <= address else {
+                bannerMessage = ProjectNotes.noFunctionMessage
+                return nil
+            }
+            return function
+        } catch {
+            _ = annotationRequestFailed(error, in: context)
+            return nil
+        }
+    }
+
+    /// The function that holds the selected instruction, for Rename
+    /// Function and Edit Comment.
+    public func functionOfSelection() async -> ProjectFunction? {
+        guard let instruction = selectedInstruction else {
+            return nil
+        }
+        return await projectFunction(holding: instruction.address)
+    }
+
+    /// The text Edit Comment starts with: the comments of the function
+    /// that the actor of the server wrote, one after the other. Empty
+    /// when it wrote none.
+    public func editableComment(of address: UInt64) -> String {
+        (projectAnnotations[address]?.comments(by: annotationActor) ?? []).joined(separator: "\n")
+    }
+
+    /// Names the open project and its image for a dialog. A dialog takes
+    /// it before it shows and drops its result when it changed, so text
+    /// typed for one project is never written into another. Nil without
+    /// an open project.
+    public var annotationSessionKey: String? {
+        guard let project else {
+            return nil
+        }
+        return "\(annotationEpoch) \(project.id)"
+    }
+
+    /// The comment to start an edit with, read from the server first.
+    /// The cache can be empty or old while the read of the project open
+    /// still runs or after it failed, and saving an editor that started
+    /// empty would remove a comment the user never saw. Nil when the
+    /// read fails: the banner says why and nothing is edited.
+    public func commentForEditing(of address: UInt64) async -> (text: String, othersWrote: Bool)? {
+        guard let context = await annotationContextStartingServer() else {
+            return nil
+        }
+        annotationReadID += 1
+        let readID = annotationReadID
+        do {
+            let annotations = try await context.client.projectAnnotations(projectId: context.projectId)
+            guard isCurrent(context) else {
+                return nil
+            }
+            if readID == annotationReadID {
+                projectAnnotations = ProjectNotes.index(annotations)
+            }
+        } catch {
+            _ = annotationRequestFailed(error, in: context)
+            return nil
+        }
+        return (editableComment(of: address), hasCommentOfAnotherActor(on: address))
+    }
+
+    /// True when the function has a comment that another actor than the
+    /// actor of the server wrote. Edit Comment leaves such a comment as
+    /// it is.
+    public func hasCommentOfAnotherActor(on address: UInt64) -> Bool {
+        projectAnnotations[address]?.comments.contains { $0.actor != annotationActor } ?? false
+    }
+
+    /// Gives the function that starts at `address` the name `name`. The
+    /// name takes the place of a rename the function had. A name the
+    /// server refuses shows its message in the banner and changes
+    /// nothing. Returns true when the function has the name afterwards.
+    @discardableResult
+    public func renameFunction(_ address: UInt64, to name: String) async -> Bool {
+        let value = ProjectNotes.cleanName(name)
+        guard !value.isEmpty, let context = await annotationContextStartingServer() else {
+            return false
+        }
+        return await enqueueAnnotationEdit {
+            await self.applyAnnotation(
+                ProjectAnnotationRequest(address: address, kind: .rename, value: value),
+                asRedo: false,
+                in: context
+            )
+        }
+    }
+
+    /// Adds one annotation and shows it. A new edit ends the edits that
+    /// Redo could do again. Redo itself keeps the others, and takes off
+    /// the entry it did. An entry the server refuses is taken off too:
+    /// the server would refuse it every time.
+    private func applyAnnotation(
+        _ request: ProjectAnnotationRequest,
+        asRedo: Bool,
+        in context: AnnotationContext
+    ) async -> Bool {
+        guard isCurrent(context) else {
+            return false
+        }
+        bannerMessage = nil
+        let added: ProjectAnnotation
+        do {
+            added = try await context.client.addProjectAnnotation(projectId: context.projectId, request: request)
+        } catch {
+            if asRedo, Self.isRefusal(error), isCurrent(context) {
+                dropNewestRedo()
+            }
+            return annotationRequestFailed(error, in: context)
+        }
+        guard isCurrent(context) else {
+            return false
+        }
+        annotationActor = added.actor
+        lastCommentEdit = nil
+        if asRedo {
+            dropNewestRedo()
+        } else {
+            annotationRedoStack = []
+        }
+        await refreshAfterAnnotationEdit(of: added, in: context)
+        if asRedo, isCurrent(context) {
+            statusText = "Redid " + ProjectNotes.statusText(of: added)
+        }
+        return true
+    }
+
+    /// Makes `text` the comment of the function that starts at
+    /// `address`. An empty text removes the comment.
+    ///
+    /// The server keeps every comment that is added to a function, so
+    /// the new text is added first and the comments it takes the place
+    /// of are removed after it. Then a text the server refuses changes
+    /// nothing. Only the comments of the actor of the server are
+    /// replaced or removed: the server removes no comment of another
+    /// actor. Returns true when the edit is done. When a request fails
+    /// after another one changed the comments, the banner says why and
+    /// the list shows what the server has.
+    @discardableResult
+    public func setComment(_ text: String, on address: UInt64) async -> Bool {
+        let value = ProjectNotes.cleanComment(text)
+        guard let context = await annotationContextStartingServer() else {
+            return false
+        }
+        return await enqueueAnnotationEdit {
+            await self.applyComment(value, on: address, asRedo: false, in: context)
+        }
+    }
+
+    private func applyComment(
+        _ value: String,
+        on address: UInt64,
+        asRedo: Bool,
+        in context: AnnotationContext
+    ) async -> Bool {
+        guard isCurrent(context) else {
+            return false
+        }
+        bannerMessage = nil
+        var addedText = false
+        var removed: [String] = []
+        var failure: Error?
+        do {
+            // The comments as the server has them now, which may be
+            // more than the ones read with the project.
+            let listed = try await context.client.projectAnnotations(projectId: context.projectId)
+            guard isCurrent(context) else {
+                return false
+            }
+            projectAnnotations = ProjectNotes.index(listed)
+            let own = projectAnnotations[address]?.comments(by: annotationActor) ?? []
+            guard value != own.joined(separator: "\n") else {
+                // The text Edit Comment started with, or no text for a
+                // function without a comment. Redo has nothing to do.
+                if asRedo {
+                    dropNewestRedo()
+                }
+                return false
+            }
+            if !value.isEmpty, !own.contains(value) {
+                let added = try await context.client.addProjectAnnotation(
+                    projectId: context.projectId,
+                    request: ProjectAnnotationRequest(address: address, kind: .comment, value: value)
+                )
+                guard isCurrent(context) else {
+                    return false
+                }
+                annotationActor = added.actor
+                addedText = true
+            }
+            for old in own where old != value {
+                try await context.client.removeProjectAnnotation(
+                    projectId: context.projectId,
+                    request: ProjectAnnotationRequest(address: address, kind: .comment, value: old)
+                )
+                guard isCurrent(context) else {
+                    return false
+                }
+                removed.append(old)
+            }
+        } catch {
+            failure = error
+        }
+        guard isCurrent(context) else {
+            return false
+        }
+        let changed = addedText || !removed.isEmpty
+        if changed {
+            if asRedo {
+                dropNewestRedo()
+            } else {
+                annotationRedoStack = []
+            }
+            // The undo of the server takes back a text that was added.
+            // It does not put back a text that was removed, so Undo
+            // needs those.
+            lastCommentEdit = removed.isEmpty
+                ? nil
+                : CommentEdit(address: address, text: value, removed: removed, addedText: addedText)
+        } else if asRedo, let failure, Self.isRefusal(failure) {
+            dropNewestRedo()
+        }
+        if changed || failure != nil {
+            // Also after a request that failed: the list shows what the
+            // server has, whatever part of the edit was done.
+            await reloadProjectAnnotations(in: context)
+        }
+        if let failure {
+            return annotationRequestFailed(failure, in: context)
+        }
+        if changed, asRedo, isCurrent(context) {
+            statusText = ProjectNotes.commentRedoStatus(address: address, text: value)
+        }
+        return changed
+    }
+
+    /// Takes back the last edit and keeps it for Redo. The status line
+    /// says what was taken back.
+    ///
+    /// The server takes back the newest rename, comment or tag that its
+    /// actor wrote in the open project, and it decides which one that
+    /// is. When it has none, the banner says so.
+    ///
+    /// The server does not put back a comment that an edit replaced or
+    /// removed. So when the last edit was such a comment edit, Undo
+    /// adds those comments again: after the server took back the new
+    /// text, or without the server for an edit that only removed.
+    /// Returns true when something was taken back.
+    @discardableResult
+    public func undoAnnotation() async -> Bool {
+        guard let context = await annotationContextStartingServer() else {
+            return false
+        }
+        return await enqueueAnnotationEdit {
+            await self.applyUndo(in: context)
+        }
+    }
+
+    private func applyUndo(in context: AnnotationContext) async -> Bool {
+        guard isCurrent(context) else {
+            return false
+        }
+        bannerMessage = nil
+        if let edit = lastCommentEdit, !edit.addedText {
+            // The edit only removed comments. The server keeps no undo
+            // of a removal, and its undo would take back an older edit.
+            return await restoreComments(of: edit, tookBack: nil, in: context)
+        }
+        let answer: ProjectAnnotation?
+        do {
+            answer = try await context.client.undoProjectAnnotation(projectId: context.projectId)
+        } catch {
+            return annotationRequestFailed(error, in: context)
+        }
+        guard isCurrent(context) else {
+            return false
+        }
+        let edit = lastCommentEdit
+        lastCommentEdit = nil
+        guard let undone = answer else {
+            bannerMessage = ProjectNotes.nothingToUndoMessage
+            return false
+        }
+        annotationActor = undone.actor
+        if let edit,
+           undone.address == edit.address,
+           undone.kind == ProjectAnnotationKind.comment.rawValue,
+           undone.value == edit.text {
+            // The server took back the new text of the comment edit.
+            // The comments that text replaced come back.
+            return await restoreComments(of: edit, tookBack: undone.value, in: context)
+        }
+        annotationRedoStack.append(.add(undone))
+        await refreshAfterAnnotationEdit(of: undone, in: context)
+        if isCurrent(context) {
+            statusText = "Undid " + ProjectNotes.statusText(of: undone)
+        }
+        return true
+    }
+
+    /// Adds the comments again that the comment edit `edit` removed,
+    /// and keeps the edit for Redo. `text` is the new text of the edit
+    /// when the server took it back just before, for the status line.
+    ///
+    /// When an add fails, the comments that are still missing stay for
+    /// the next Undo, unless the server refused: it would refuse again.
+    private func restoreComments(
+        of edit: CommentEdit,
+        tookBack text: String?,
+        in context: AnnotationContext
+    ) async -> Bool {
+        var missing = edit.removed
+        var failure: Error?
+        while let old = missing.first {
+            do {
+                let added = try await context.client.addProjectAnnotation(
+                    projectId: context.projectId,
+                    request: ProjectAnnotationRequest(address: edit.address, kind: .comment, value: old)
+                )
+                guard isCurrent(context) else {
+                    return false
+                }
+                annotationActor = added.actor
+                missing.removeFirst()
+            } catch {
+                failure = error
+                break
+            }
+        }
+        guard isCurrent(context) else {
+            return false
+        }
+        if let failure {
+            // The new text of the edit is gone by now, so the server has
+            // nothing more to take back for it.
+            lastCommentEdit = Self.isRefusal(failure)
+                ? nil
+                : CommentEdit(address: edit.address, text: edit.text, removed: missing, addedText: false)
+            await reloadProjectAnnotations(in: context)
+            return annotationRequestFailed(failure, in: context)
+        }
+        lastCommentEdit = nil
+        annotationRedoStack.append(.setComment(address: edit.address, text: edit.text))
+        await reloadProjectAnnotations(in: context)
+        if isCurrent(context) {
+            statusText = ProjectNotes.commentUndoStatus(
+                address: edit.address,
+                tookBack: text,
+                restored: edit.removed
+            )
+        }
+        return true
+    }
+
+    /// Does again what Undo took back last, and says so in the status
+    /// line. The server has no redo, so the store keeps what Undo took
+    /// back until the next new edit. An entry the server refuses is
+    /// dropped. Returns true when it was done again.
+    @discardableResult
+    public func redoAnnotation() async -> Bool {
+        guard let context = await annotationContextStartingServer() else {
+            return false
+        }
+        return await enqueueAnnotationEdit {
+            await self.applyRedo(in: context)
+        }
+    }
+
+    private func applyRedo(in context: AnnotationContext) async -> Bool {
+        guard isCurrent(context), let entry = annotationRedoStack.last else {
+            return false
+        }
+        switch entry {
+        case let .add(undone):
+            guard let address = undone.address else {
+                // Not on an address, so there is no function to name in
+                // a request.
+                dropNewestRedo()
+                return false
+            }
+            return await applyAnnotation(
+                ProjectAnnotationRequest(
+                    function: AddressValue(address).requestString,
+                    kind: undone.kind,
+                    value: undone.value
+                ),
+                asRedo: true,
+                in: context
+            )
+        case let .setComment(address, text):
+            return await applyComment(text, on: address, asRedo: true, in: context)
+        }
+    }
+
+    // MARK: - References to an address (MAC-F10)
+
+    /// The places in the list of references that the References panel
+    /// shows. A list of very many references shows a part of them, see
+    /// `ProjectReferenceList.shownRows`.
+    public var referenceRowRange: Range<Int> {
+        guard let references else {
+            return 0..<0
+        }
+        return ProjectReferenceList.shownRows(count: references.xrefs.count, position: references.position)
+    }
+
+    /// The rows of the References panel. The function of a row comes
+    /// from the rows of the Functions list, so no row needs a request.
+    /// It is nil when the list does not tell: with a name filter, or for
+    /// an address outside the pages the list shows. The rows are made
+    /// for the shown part of the list only, so a long list costs no
+    /// more than a short one.
+    public var referenceRows: [ProjectReferenceRow] {
+        guard let references else {
+            return []
+        }
+        let listTells = listedFunctionsNameFilter == nil
+        return referenceRowRange.map { index in
+            let xref = references.xrefs[index]
+            return ProjectReferenceRow(
+                index: index,
+                kind: xref.kind,
+                address: xref.from,
+                function: listTells
+                    ? ProjectReferenceList.holder(
+                        of: xref.from,
+                        in: projectFunctions,
+                        hasMore: projectFunctionsHaveMore
+                    )
+                    : nil
+            )
+        }
+    }
+
+    /// Lists the references to the selected instruction in the
+    /// References panel. Returns false without a selection or an open
+    /// project, and when the server did not answer with a list.
+    @discardableResult
+    public func showReferencesToSelection() async -> Bool {
+        guard let instruction = selectedInstruction else {
+            return false
+        }
+        return await showReferences(to: instruction.address)
+    }
+
+    /// Asks the server for the references to `address` in the open
+    /// project and shows them in the References panel, by the address
+    /// that refers. A request the server refuses shows its message in
+    /// the panel. An answer that arrives after a newer request, or after
+    /// another project or binary was opened, is dropped. Returns true
+    /// when the panel shows the answer of the server.
+    @discardableResult
+    public func showReferences(to address: UInt64) async -> Bool {
+        guard let opened = project else {
+            return false
+        }
+        referencesRequestID += 1
+        let requestID = referencesRequestID
+        guard let client else {
+            references = ProjectReferences(
+                target: address,
+                load: .failed(ProjectReferenceList.noServerMessage)
+            )
+            return false
+        }
+        references = ProjectReferences(target: address, load: .loading)
+        do {
+            let answer = try await client.projectXrefs(projectId: opened.id, to: address)
+            guard requestID == referencesRequestID, project?.id == opened.id else {
+                return false
+            }
+            references = ProjectReferences(
+                target: address,
+                load: .loaded,
+                xrefs: ProjectReferenceList.ordered(answer)
+            )
+            return true
+        } catch {
+            guard requestID == referencesRequestID, project?.id == opened.id else {
+                return false
+            }
+            references = ProjectReferences(target: address, load: .failed(error.localizedDescription))
+            return false
+        }
+    }
+
+    /// Closes the References panel. An answer that is still on its way
+    /// is dropped.
+    public func closeReferences() {
+        referencesRequestID += 1
+        references = nil
+    }
+
+    /// Goes to the address of the row `index` of the References panel on
+    /// the jump path: a row of the listing is selected in place, any
+    /// other address is decoded, and the place it left becomes a Back
+    /// entry. The row becomes the place Next Reference and Previous
+    /// Reference step from, also when the jump did not happen, so the
+    /// steps can pass a row that cannot be shown. The row is marked
+    /// before the jump starts: a row opened while an older jump still
+    /// decodes stays marked when that older jump ends last, as the
+    /// listing shows the newer row too. Returns false when the jump did
+    /// not happen.
+    @discardableResult
+    public func openReference(at index: Int) async -> Bool {
+        guard let listed = references, listed.xrefs.indices.contains(index) else {
+            return false
+        }
+        references?.position = index
+        return await jumpReportingResult(to: listed.xrefs[index].from)
+    }
+
+    /// Goes to the reference after or before the one that was gone to
+    /// last, in the order of the panel. Without one, Next goes to the
+    /// first reference and Previous to the last. A step stops at the
+    /// ends of the list. Returns false when there is no such reference
+    /// or the jump did not happen. A reference whose jump did not happen
+    /// is still the one the next step starts from.
+    @discardableResult
+    public func selectReference(_ direction: FindDirection) async -> Bool {
+        guard let listed = references,
+              let index = ProjectReferenceList.step(from: listed.position, direction, count: listed.xrefs.count)
+        else {
+            return false
+        }
+        return await openReference(at: index)
     }
 
     public func loadFile(_ url: URL) async {
@@ -1023,8 +2233,19 @@ public final class WorkbenchStore: ObservableObject {
             }
         }
 
-        await bootstrap()
-        guard let client else {
+        // A server that is bound to a project serves that project. A
+        // binary gets a server without a project, started beside the
+        // bound one, which serves the project until the upload is done.
+        let replacesProjectServer = serverProjectDirectory != nil
+        if !replacesProjectServer {
+            await bootstrap()
+            guard requestID == loadRequestID else {
+                // A newer load, or a project with its own server, took
+                // the place of this one while the server started.
+                return
+            }
+        }
+        guard replacesProjectServer || client != nil else {
             return
         }
 
@@ -1033,8 +2254,27 @@ public final class WorkbenchStore: ObservableObject {
         statusText = "Loading \(url.lastPathComponent)"
         beginProgress("Uploading \(url.lastPathComponent)", operationID: busyID)
         defer { endBusy(busyID) }
+        var pendingServer: PendingServer?
+        defer {
+            if let pendingServer {
+                discardPendingServer(pendingServer)
+            }
+        }
 
         do {
+            let uploadClient: any WorkbenchAPIClient
+            if replacesProjectServer {
+                let pending = try await startPendingServer(project: nil, operationID: busyID)
+                pendingServer = pending
+                guard requestID == loadRequestID else {
+                    return
+                }
+                uploadClient = pending.client
+            } else if let client {
+                uploadClient = client
+            } else {
+                return
+            }
             // The URL session reports progress off the main actor.
             let onProgress: UploadProgressHandler = { [weak self] sent, total in
                 Task { @MainActor [weak self] in
@@ -1042,10 +2282,14 @@ public final class WorkbenchStore: ObservableObject {
                 }
             }
             let upload = try await cancellableRequest(busyID) {
-                try await client.uploadImage(fileURL: url, onProgress: onProgress)
+                try await uploadClient.uploadImage(fileURL: url, onProgress: onProgress)
             }
             guard requestID == loadRequestID else {
                 return
+            }
+            if let pending = pendingServer {
+                try adoptPendingServer(pending, project: nil)
+                pendingServer = nil
             }
             resetForLoadedImage(upload, url: url)
             recordRecentDocument(url)
@@ -1726,9 +2970,28 @@ public final class WorkbenchStore: ObservableObject {
         statusText = "Server stopped"
     }
 
-    private func resetForLoadedImage(_ upload: ImageUploadResponse, url: URL) {
+    /// Shows a newly loaded image: an uploaded binary with the file it
+    /// was read from, or the image of `project`, which has no file of
+    /// its own here.
+    private func resetForLoadedImage(_ upload: ImageUploadResponse, url: URL?, project: ProjectSession? = nil) {
         selectedFileURL = url
         loadedImage = upload
+        self.project = project
+        functionFilterText = ""
+        projectFunctions = []
+        projectFunctionsHaveMore = false
+        // The list of a project is asked for right after this.
+        projectFunctionsLoad = project == nil ? .loaded : .loading
+        projectFunctionsGeneration += 1
+        // The annotations of a project are asked for after its functions.
+        projectAnnotations = [:]
+        annotationRedoStack = []
+        lastCommentEdit = nil
+        annotationEpoch += 1
+        // The references belong to the project that was shown.
+        references = nil
+        referencesRequestID += 1
+        listedFunctionsNameFilter = nil
         targetKind = .section
         selectedSection = upload.defaultSection ?? upload.sections.first?.name ?? ""
         symbolText = ""
@@ -1736,7 +2999,8 @@ public final class WorkbenchStore: ObservableObject {
         fromText = ""
         toText = ""
         bytesText = ""
-        limitText = "1000"
+        limitFollowsDefault = true
+        applyDefaultLimit(preferences.defaultDecodeLimit)
         symbolSuggestions = []
         instructionFilterText = ""
         disassembly = nil
@@ -1859,17 +3123,35 @@ public final class WorkbenchStore: ObservableObject {
         return redacted.isEmpty ? "none" : redacted
     }
 
+    /// The paths that the report leaves out, the longest first: the
+    /// loaded binary, the folder of the project the server is bound to,
+    /// the folder of the last project open, also of one that the server
+    /// refused, and the id of the open project, which is the full path
+    /// of its folder as the server resolved it. Each with the folder
+    /// that holds it.
     private var diagnosticsPathRedactions: [String] {
-        guard let selectedFileURL else {
-            return []
+        var locations: [URL] = []
+        if let selectedFileURL {
+            locations.append(selectedFileURL)
         }
-
-        return [
-            selectedFileURL.path,
-            selectedFileURL.deletingLastPathComponent().path,
-        ]
-        .filter { !$0.isEmpty && $0 != "/" }
-        .sorted { $0.count > $1.count }
+        for directory in [serverProjectDirectory, lastProjectDirectory] {
+            if let directory {
+                locations.append(directory)
+                locations.append(directory.resolvingSymlinksInPath())
+            }
+        }
+        var paths: [String] = []
+        if let id = project?.id {
+            paths.append(id)
+            locations.append(URL(fileURLWithPath: id))
+        }
+        for location in locations {
+            paths.append(location.path)
+            paths.append(location.deletingLastPathComponent().path)
+        }
+        return paths
+            .filter { !$0.isEmpty && $0 != "/" }
+            .sorted { $0.count > $1.count }
     }
 
     private func diagnosticFlag(_ value: Bool) -> String {
@@ -2041,6 +3323,22 @@ public final class WorkbenchStore: ObservableObject {
             return startAddress <= address && address < endAddress
         }
     }
+}
+
+/// A server that was started beside the server in use, with its client,
+/// until it takes the place of that server or is stopped.
+private struct PendingServer {
+    let process: any DamselServerStarting
+    let url: URL
+    let client: any WorkbenchAPIClient
+    let exitFlag: ServerExitFlag
+}
+
+/// Set when a server exits after its ready line while it is not yet the
+/// server in use.
+@MainActor
+private final class ServerExitFlag {
+    var exited = false
 }
 
 /// The checks on a file the user chose, before it is uploaded. They read

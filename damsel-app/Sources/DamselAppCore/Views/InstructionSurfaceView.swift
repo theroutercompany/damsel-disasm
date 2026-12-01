@@ -285,6 +285,7 @@ struct InstructionSurfaceView: View {
                 findMatches: store.findMatches,
                 bookmarkNames: store.bookmarks.namesByAddress,
                 showsLabels: store.showsSymbolLabels,
+                style: store.preferences.listingStyle,
                 onSelect: { instruction in
                     store.selectInstruction(instruction)
                 },
@@ -305,6 +306,16 @@ struct InstructionSurfaceView: View {
                 },
                 onRenameBookmark: { instruction in
                     BookmarkRenamePrompt.renameBookmark(at: instruction.address, in: store)
+                },
+                onShowReferences: { instruction, asks in
+                    // Without an open project the key is not taken.
+                    guard store.project != nil else {
+                        return false
+                    }
+                    if asks {
+                        Task { await store.showReferences(to: instruction.address) }
+                    }
+                    return true
                 }
             )
         } else if store.disassembly?.instructions.isEmpty == false {

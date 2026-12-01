@@ -30,8 +30,18 @@ pub enum ResolvedCondition {
     Unresolved(String),
 }
 
+/// The block with this id. The lifters number blocks by position, so
+/// the block is looked up there first; the scan is for a function that
+/// was built another way. Ids are taken to be unique.
+pub(crate) fn block_by_id(function: &IrFunction, id: usize) -> Option<&crate::ir::IrBlock> {
+    match function.blocks.get(id) {
+        Some(block) if block.id == id => Some(block),
+        _ => function.blocks.iter().find(|block| block.id == id),
+    }
+}
+
 pub fn resolve_condition(function: &IrFunction, block_id: usize) -> ResolvedCondition {
-    let Some(block) = function.blocks.iter().find(|b| b.id == block_id) else {
+    let Some(block) = block_by_id(function, block_id) else {
         return ResolvedCondition::Unresolved("block".to_string());
     };
     let IrTerminator::CondBranch { condition, .. } = &block.terminator else {
@@ -306,7 +316,7 @@ pub fn find_diamonds(function: &IrFunction) -> Vec<Diamond> {
         .iter()
         .map(|b| (b.start_address, b.id))
         .collect();
-    let block = |id: usize| function.blocks.iter().find(|b| b.id == id);
+    let block = |id: usize| block_by_id(function, id);
 
     let mut out = Vec::new();
     for cond in &function.blocks {
@@ -320,6 +330,10 @@ pub fn find_diamonds(function: &IrFunction) -> Vec<Diamond> {
         else {
             continue;
         };
+        // One block for both ways is not an if/else.
+        if then_id == else_id {
+            continue;
+        }
         let (Some(then_block), Some(else_block)) = (block(*then_id), block(*else_id)) else {
             continue;
         };

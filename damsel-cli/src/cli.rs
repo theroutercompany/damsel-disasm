@@ -28,6 +28,7 @@ use crate::commands::image::{
     handle_dyld, handle_imports, handle_info, handle_objc, handle_relocs, handle_sections,
     handle_slices, handle_symbols,
 };
+use crate::commands::index::{IndexArgs, handle_index};
 use crate::commands::listing::{
     FunctionsArgs, SearchArgs, StringsArgs, XrefsArgs, handle_functions, handle_search,
     handle_strings, handle_xrefs,
@@ -84,6 +85,7 @@ enum Command {
     Ui(UiArgs),
     Analyze(AnalyzeArgs),
     Project(ProjectArgs),
+    Index(IndexArgs),
     Functions(FunctionsArgs),
     Recon(ReconArgs),
     Identify(IdentifyArgs),
@@ -206,31 +208,10 @@ fn run(cli: Cli, output_settings: output::OutputSettings) -> Result<CliRunOutcom
         Command::Project(ProjectArgs { command }) => {
             handle_project_command(command, &output_settings)?
         }
-        Command::Functions(FunctionsArgs {
-            project,
-            name,
-            limit,
-        }) => {
-            handle_functions(project, name, limit, &output_settings)?;
-        }
-        Command::Xrefs(XrefsArgs {
-            project,
-            to,
-            from,
-            kind,
-            limit,
-        }) => {
-            handle_xrefs(project, to, from, kind, limit, &output_settings)?;
-        }
-        Command::Strings(StringsArgs {
-            project,
-            name,
-            class,
-            min_len,
-            limit,
-        }) => {
-            handle_strings(project, name, class, min_len, limit, &output_settings)?;
-        }
+        Command::Index(args) => handle_index(args, &output_settings)?,
+        Command::Functions(args) => handle_functions(args, &output_settings)?,
+        Command::Xrefs(args) => handle_xrefs(args, &output_settings)?,
+        Command::Strings(args) => handle_strings(args, &output_settings)?,
         Command::Annotate(AnnotateArgs {
             project,
             function,
@@ -251,14 +232,7 @@ fn run(cli: Cli, output_settings: output::OutputSettings) -> Result<CliRunOutcom
                 &output_settings,
             )?;
         }
-        Command::Search(SearchArgs {
-            project,
-            query,
-            kind,
-            limit,
-        }) => {
-            handle_search(project, &query, kind, limit, &output_settings)?;
-        }
+        Command::Search(args) => handle_search(args, &output_settings)?,
         Command::Summary(SummaryArgs {
             project,
             function,

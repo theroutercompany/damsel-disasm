@@ -470,3 +470,54 @@ pub fn code_image(
     put_shdr(&mut file, n[4], 3, 0, 0, shstrtab_off, shstrtab.len(), 0, 0, 0); // .shstrtab
     file
 }
+
+/// A static program with no symbol table and no `.eh_frame`: a header,
+/// two load segments (the second holds `text` and is executable) and
+/// the entry point. `with_sections` adds a section header table with
+/// `.text`; without it the file has program headers only.
+pub fn stripped_program(
+    machine: u16,
+    text_vaddr: u64,
+    text: &[u8],
+    entry: u64,
+    with_sections: bool,
+) -> Vec<u8> {
+    let (shstrtab, n) = strtab_of(&[".text", ".shstrtab"]);
+    let phoff = 0x40;
+    let phnum = 2;
+    let text_off = align8(phoff + phnum * 56);
+    let shstrtab_off = text_off + text.len();
+    let shoff = align8(shstrtab_off + shstrtab.len());
+    let shnum = if with_sections { 3u16 } else { 0 };
+
+    let mut file = Vec::new();
+    file.extend(b"\x7fELF");
+    file.extend([2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    file.extend(2u16.to_le_bytes()); // ET_EXEC
+    file.extend(machine.to_le_bytes());
+    file.extend(1u32.to_le_bytes());
+    file.extend(entry.to_le_bytes());
+    file.extend((phoff as u64).to_le_bytes());
+    file.extend((if with_sections { shoff as u64 } else { 0 }).to_le_bytes());
+    file.extend(0u32.to_le_bytes());
+    file.extend(64u16.to_le_bytes());
+    file.extend(56u16.to_le_bytes());
+    file.extend((phnum as u16).to_le_bytes());
+    file.extend(64u16.to_le_bytes());
+    file.extend(shnum.to_le_bytes());
+    file.extend(shnum.saturating_sub(1).to_le_bytes());
+
+    put_phdr(&mut file, 1, 4, 0, 0, text_off as u64);
+    put_phdr(&mut file, 1, 5, text_off as u64, text_vaddr, text.len() as u64);
+
+    pad_to(&mut file, text_off);
+    file.extend_from_slice(text);
+    if with_sections {
+        file.extend_from_slice(&shstrtab);
+        pad_to(&mut file, shoff);
+        file.extend([0u8; 64]);
+        put_shdr(&mut file, n[0], 1, 0x6, text_vaddr, text_off, text.len(), 0, 0, 0); // .text
+        put_shdr(&mut file, n[1], 3, 0, 0, shstrtab_off, shstrtab.len(), 0, 0, 0); // .shstrtab
+    }
+    file
+}

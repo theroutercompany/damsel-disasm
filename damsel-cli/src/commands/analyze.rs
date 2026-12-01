@@ -1,7 +1,7 @@
 use super::common::{
-    AnalysisProjectMetaShim, CliRunError, analyzer_version, load_image, looks_like_shared_cache,
-    map_cache_error, map_store_error, project_dir_for, project_json, remove_project_dir,
-    resolve_project_dir,
+    AnalysisProjectMetaShim, CliRunError, OrphanIndexCleanup, analyzer_version, load_image,
+    looks_like_shared_cache, map_cache_error, map_store_error, project_dir_for, project_json,
+    rebuild_nav_index, remove_project_dir, resolve_project_dir,
 };
 use crate::output;
 use clap::{Args, Subcommand};
@@ -40,13 +40,26 @@ pub(crate) struct AnalyzeArgs {
     pub(crate) refresh: bool,
 }
 
+/// The error of the combined code passes, under the code of the pass
+/// that failed.
+fn code_pass_error(error: damsel_macho::CodePassError) -> CliRunError {
+    match error {
+        damsel_macho::CodePassError::Xref(error) => {
+            CliRunError::command("xref_error", error.to_string())
+        }
+        damsel_macho::CodePassError::Recovery(error) => {
+            CliRunError::command("recovery_error", error.to_string())
+        }
+    }
+}
+
 pub(crate) fn handle_analyze(
     path: PathBuf,
     refresh: bool,
     image_selector: Option<&str>,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
-    use damsel_macho::{harvest_strings, harvest_xrefs, recover_functions};
+    use damsel_macho::{harvest_strings, harvest_xrefs_and_recover};
     use damsel_project::{AnalysisProjectMeta, ProjectId, ProjectStore, open_store};
 
     if let Some(selector) = image_selector {
@@ -93,6 +106,7 @@ pub(crate) fn handle_analyze(
         analyzer_version: analyzer_version().to_string(),
     };
     let db_path = project_dir.join("project.db");
+    let mut cleanup = OrphanIndexCleanup::new(&project_dir);
     let mut store =
         open_store(&db_path, damsel_project::Create::New, &meta).map_err(map_store_error)?;
     // One transaction per analysis (see the cache handler for rationale).
@@ -106,22 +120,14 @@ pub(crate) fn handle_analyze(
             .iter()
             .map(|f| f.address)
             .collect();
-        let xref_outcome = harvest_xrefs(
+        let (xref_outcome, recovery_outcome) = harvest_xrefs_and_recover(
             &mut store,
             &image,
             outcome.source_id,
             &function_addresses,
             analyzer_version(),
         )
-        .map_err(|e| CliRunError::command("xref_error", e.to_string()))?;
-        let recovery_outcome = recover_functions(
-            &mut store,
-            &image,
-            outcome.source_id,
-            &function_addresses,
-            analyzer_version(),
-        )
-        .map_err(|e| CliRunError::command("recovery_error", e.to_string()))?;
+        .map_err(code_pass_error)?;
         let strings_outcome =
             harvest_strings(&mut store, &image, outcome.source_id, analyzer_version())
                 .map_err(|e| CliRunError::command("strings_error", e.to_string()))?;
@@ -130,6 +136,8 @@ pub(crate) fn handle_analyze(
     let (outcome, xref_outcome, recovery_outcome, strings_outcome) = match analysis {
         Ok(values) => {
             store.commit_batch().map_err(map_store_error)?;
+            cleanup.committed();
+            rebuild_nav_index(&store, &project_dir);
             values
         }
         Err(error) => {
@@ -185,7 +193,7 @@ fn handle_analyze_cache_image(
     refresh: bool,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
-    use damsel_macho::{harvest_strings, harvest_xrefs, inspect_shared_cache, recover_functions};
+    use damsel_macho::{harvest_strings, harvest_xrefs_and_recover, inspect_shared_cache};
     use damsel_project::{
         AnalysisProjectMeta, Create, ProjectId, ProjectStore, ProjectTarget, open_store,
         write_project_target,
@@ -228,6 +236,7 @@ fn handle_analyze_cache_image(
         analyzer_version: analyzer_version().to_string(),
     };
     let db_path = project_dir.join("project.db");
+    let mut cleanup = OrphanIndexCleanup::new(&project_dir);
     let mut store = open_store(&db_path, Create::New, &meta).map_err(map_store_error)?;
     // One transaction for the whole analysis: WAL commits once instead of
     // once per fact. Large cache images emit >10^5 facts, and autocommit
@@ -241,22 +250,14 @@ fn handle_analyze_cache_image(
             .iter()
             .map(|f| f.address)
             .collect();
-        let xref_outcome = harvest_xrefs(
+        let (xref_outcome, recovery_outcome) = harvest_xrefs_and_recover(
             &mut store,
             &projected.image,
             outcome.source_id,
             &function_addresses,
             analyzer_version(),
         )
-        .map_err(|e| CliRunError::command("xref_error", e.to_string()))?;
-        let recovery_outcome = recover_functions(
-            &mut store,
-            &projected.image,
-            outcome.source_id,
-            &function_addresses,
-            analyzer_version(),
-        )
-        .map_err(|e| CliRunError::command("recovery_error", e.to_string()))?;
+        .map_err(code_pass_error)?;
         let strings_outcome = harvest_strings(
             &mut store,
             &projected.image,
@@ -269,6 +270,7 @@ fn handle_analyze_cache_image(
     let (outcome, xref_outcome, recovery_outcome, strings_outcome) = match analysis {
         Ok(values) => {
             store.commit_batch().map_err(map_store_error)?;
+            cleanup.committed();
             values
         }
         Err(error) => {
@@ -279,9 +281,10 @@ fn handle_analyze_cache_image(
 
     let source_count = store.sources().map_err(map_store_error)?.len();
     let store_meta = store.meta().map_err(map_store_error)?;
-    drop(store);
 
-    // Descriptor last: a failed analysis leaves no promise of a usable target.
+    // Descriptor after the commit: a failed analysis leaves no promise of a
+    // usable target. Before the index: an index build that fails or is
+    // stopped must not leave committed facts without their target.
     let descriptor_cache_path =
         std::fs::canonicalize(&cache_path).unwrap_or_else(|_| cache_path.clone());
     write_project_target(
@@ -295,6 +298,8 @@ fn handle_analyze_cache_image(
         ),
     )
     .map_err(|e| CliRunError::command("target_write_error", e.to_string()))?;
+    rebuild_nav_index(&store, &project_dir);
+    drop(store);
 
     let image_json = serde_json::json!({
         "install_name": provenance.install_name,
@@ -535,6 +540,7 @@ fn run_batch_target(
         analyzer_version: env!("CARGO_PKG_VERSION").to_string(),
     };
     let db_path = project_dir.join("project.db");
+    let mut cleanup = OrphanIndexCleanup::new(&project_dir);
     let Ok(mut store) = damsel_project::open_store(&db_path, damsel_project::Create::New, &meta)
     else {
         return Err(
@@ -570,7 +576,11 @@ fn run_batch_target(
     let outcome = match outcome {
         Ok(counts) => store
             .commit_batch()
-            .map(|()| counts)
+            .map(|()| {
+                cleanup.committed();
+                rebuild_nav_index(&store, &project_dir);
+                counts
+            })
             .map_err(|e| e.to_string()),
         Err(error) => {
             let _ = store.rollback_batch();
@@ -630,6 +640,7 @@ fn handle_analyze_elf(
         name,
         analyzer_version: analyzer_version().to_string(),
     };
+    let mut cleanup = OrphanIndexCleanup::new(&project_dir);
     let mut store = open_store(
         &project_dir.join("project.db"),
         damsel_project::Create::New,
@@ -667,6 +678,8 @@ fn handle_analyze_elf(
     let (outcome, engine, strings_outcome) = match analysis {
         Ok(values) => {
             store.commit_batch().map_err(map_store_error)?;
+            cleanup.committed();
+            rebuild_nav_index(&store, &project_dir);
             values
         }
         Err(error) => {

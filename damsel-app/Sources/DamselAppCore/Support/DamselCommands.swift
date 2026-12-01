@@ -2,6 +2,7 @@ import Foundation
 
 public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case openBinary = "app.open_binary"
+    case openProject = "app.open_project"
     case showCommandPalette = "app.show_command_palette"
     case revealBinary = "app.reveal_binary"
     case copyBinaryPath = "app.copy_binary_path"
@@ -20,6 +21,9 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case renameBookmark = "navigation.rename_bookmark"
     case nextBookmark = "navigation.next_bookmark"
     case previousBookmark = "navigation.previous_bookmark"
+    case showReferences = "navigation.references_to"
+    case nextReference = "navigation.next_reference"
+    case previousReference = "navigation.previous_reference"
     case showDisassembly = "view.show_disassembly"
     case showPseudocode = "view.show_pseudocode"
     case showGraph = "view.show_graph"
@@ -30,6 +34,10 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case copySelectedInstruction = "edit.copy_selected_instruction"
     case copySelectedRow = "edit.copy_selected_row"
     case copySelectedRoute = "edit.copy_selected_route"
+    case undoAnnotation = "edit.undo"
+    case redoAnnotation = "edit.redo"
+    case renameFunction = "edit.rename_function"
+    case editFunctionComment = "edit.edit_comment"
     case copyDiagnostics = "help.copy_diagnostics"
 }
 
@@ -169,6 +177,15 @@ public enum DamselCommandRegistry {
             shortcut: DamselCommandShortcut("o"),
             notificationName: .damselOpenBinaryCommand
         ),
+        // Opens the folder of an analysed project, which `damsel analyze`
+        // writes. The image and the functions come from the project.
+        DamselCommandDescriptor(
+            id: .openProject,
+            title: "Open Project...",
+            menuPath: ["File"],
+            shortcut: DamselCommandShortcut("o", modifiers: [.command, .shift]),
+            notificationName: .damselOpenProjectCommand
+        ),
         DamselCommandDescriptor(
             id: .showCommandPalette,
             title: "Show Command Palette",
@@ -283,6 +300,29 @@ public enum DamselCommandRegistry {
             menuPath: ["Navigate"],
             shortcut: DamselCommandShortcut("g", modifiers: [.command, .option, .shift])
         ),
+        // Lists the references to the selected instruction in the open
+        // project (MAC-F10). X does the same in the listing itself. A
+        // menu item with a plain X shortcut would take the key from
+        // every text field.
+        DamselCommandDescriptor(
+            id: .showReferences,
+            title: "References to Selected Address",
+            menuPath: ["Navigate"]
+        ),
+        // Control makes the Find Next and Find Previous keys step through
+        // the listed references.
+        DamselCommandDescriptor(
+            id: .nextReference,
+            title: "Next Reference",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("g", modifiers: [.command, .control])
+        ),
+        DamselCommandDescriptor(
+            id: .previousReference,
+            title: "Previous Reference",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("g", modifiers: [.command, .control, .shift])
+        ),
         DamselCommandDescriptor(
             id: .showDisassembly,
             title: "Show Disassembly",
@@ -340,6 +380,33 @@ public enum DamselCommandRegistry {
             title: "Copy Selected Route",
             menuPath: ["Edit"]
         ),
+        // Undo and Redo of the renames and comments of the open project
+        // (MAC-F14). While a text field is edited, the same keys undo
+        // and redo the typing.
+        DamselCommandDescriptor(
+            id: .undoAnnotation,
+            title: "Undo",
+            menuPath: ["Edit"],
+            shortcut: DamselCommandShortcut("z")
+        ),
+        DamselCommandDescriptor(
+            id: .redoAnnotation,
+            title: "Redo",
+            menuPath: ["Edit"],
+            shortcut: DamselCommandShortcut("z", modifiers: [.command, .shift])
+        ),
+        // Both act on the function that holds the selected instruction.
+        // They have no shortcut: a plain key would go to the text fields.
+        DamselCommandDescriptor(
+            id: .renameFunction,
+            title: "Rename Function...",
+            menuPath: ["Edit"]
+        ),
+        DamselCommandDescriptor(
+            id: .editFunctionComment,
+            title: "Edit Comment...",
+            menuPath: ["Edit"]
+        ),
         DamselCommandDescriptor(
             id: .copyDiagnostics,
             title: "Copy Diagnostics",
@@ -391,6 +458,7 @@ public enum NavigationGesture {
 
 public extension Notification.Name {
     static let damselOpenBinaryCommand = Notification.Name("DamselOpenBinaryCommand")
+    static let damselOpenProjectCommand = Notification.Name("DamselOpenProjectCommand")
     static let damselShowCommandPaletteCommand = Notification.Name("DamselShowCommandPaletteCommand")
     static let damselRunDisassemblyCommand = Notification.Name("DamselRunDisassemblyCommand")
     static let damselFocusInstructionFilterCommand = Notification.Name("DamselFocusInstructionFilterCommand")

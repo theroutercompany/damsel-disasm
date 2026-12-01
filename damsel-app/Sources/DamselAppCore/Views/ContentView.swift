@@ -126,6 +126,9 @@ public struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .damselOpenBinaryCommand)) { _ in
             openFile()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .damselOpenProjectCommand)) { _ in
+            openProject()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .damselRunDisassemblyCommand)) { _ in
             Task { try? await store.runDisassembly() }
         }
@@ -184,6 +187,8 @@ public struct ContentView: View {
         switch commandID {
         case .openBinary:
             openFile()
+        case .openProject:
+            openProject()
         case .showCommandPalette:
             isCommandPalettePresented = true
         case .revealBinary:
@@ -247,6 +252,25 @@ public struct ContentView: View {
             Task { await store.selectBookmark(.next) }
         case .previousBookmark:
             Task { await store.selectBookmark(.previous) }
+        case .showReferences:
+            Task { await store.showReferencesToSelection() }
+        case .nextReference:
+            Task { await store.selectReference(.next) }
+        case .previousReference:
+            Task { await store.selectReference(.previous) }
+        case .undoAnnotation:
+            Task { await store.undoAnnotation() }
+        case .redoAnnotation:
+            Task { await store.redoAnnotation() }
+        case .renameFunction:
+            // The palette sheet closes first, then the prompt opens.
+            DispatchQueue.main.async {
+                FunctionNotePrompt.renameFunctionOfSelection(in: store)
+            }
+        case .editFunctionComment:
+            DispatchQueue.main.async {
+                FunctionNotePrompt.editCommentOfSelection(in: store)
+            }
         }
     }
 
@@ -292,6 +316,22 @@ public struct ContentView: View {
             return
         }
         Task { await store.loadFile(url) }
+    }
+
+    /// Asks for the folder of an analysed project and opens it.
+    private func openProject() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.title = "Open Damsel Project"
+        panel.message = "Choose the .damsel folder that `damsel analyze` wrote for a binary."
+        panel.prompt = "Open Project"
+
+        guard panel.runModal() == .OK, let url = panel.url else {
+            return
+        }
+        Task { await store.openProject(url) }
     }
 
     private func openDroppedFile(_ providers: [NSItemProvider]) -> Bool {

@@ -18,6 +18,8 @@ pub struct ElfImage {
     pub architecture: Architecture,
     /// `ET_EXEC` (static-position) or `ET_DYN` (PIE / shared object).
     pub is_position_independent: bool,
+    /// Entry point (`e_entry`); 0 when the file has none.
+    pub entry_address: u64,
     /// `.note.gnu.build-id` hex string when present (diffing identity).
     pub build_id: Option<String>,
     /// SONAME (`DT_SONAME`) when present.
@@ -111,6 +113,25 @@ impl ElfImage {
                 damsel_core::semantics_x86_64::Transfer::Direct,
             ),
         }
+    }
+
+    /// Address ranges that hold code: the executable sections, or the
+    /// file bytes of the executable load segments when the file has no
+    /// section header table.
+    pub fn executable_ranges(&self) -> Vec<(u64, u64)> {
+        if !self.sections.is_empty() {
+            return self
+                .sections
+                .iter()
+                .filter(|s| s.executable && s.size > 0)
+                .map(|s| (s.address, s.address.saturating_add(s.size)))
+                .collect();
+        }
+        self.segments
+            .iter()
+            .filter(|s| s.kind == "load" && s.executable && s.file_size > 0)
+            .map(|s| (s.address, s.address.saturating_add(s.file_size)))
+            .collect()
     }
 
     pub fn executable_sections(&self) -> Vec<&ElfSection> {
@@ -220,6 +241,7 @@ impl PartialEq for ElfImage {
         self.label == other.label
             && self.architecture == other.architecture
             && self.is_position_independent == other.is_position_independent
+            && self.entry_address == other.entry_address
             && self.build_id == other.build_id
             && self.soname == other.soname
             && self.segments == other.segments
