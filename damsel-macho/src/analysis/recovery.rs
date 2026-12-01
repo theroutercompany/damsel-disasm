@@ -54,7 +54,7 @@ pub struct RecoveryOutcome {
 const PASS: &str = "recovery_v1";
 /// Merge consecutive recovery windows into decode chunks of at most this
 /// many bytes (same batching rationale as the xref pass).
-const MAX_CHUNK_BYTES: u64 = 256 * 1024;
+pub(crate) const MAX_CHUNK_BYTES: u64 = 256 * 1024;
 
 pub(crate) fn recovery_request(start: u64, end: u64) -> DisassemblyRequestV2 {
     DisassemblyRequestV2 {
@@ -135,16 +135,8 @@ pub fn recover_functions(
         source_id,
         seed_addresses,
         analyzer_version,
-        recovery_tuning(),
+        Tuning::default(),
     )
-}
-
-/// The xref pass and this pass keep their own chunk caps.
-fn recovery_tuning() -> Tuning {
-    Tuning {
-        chunk_bytes: MAX_CHUNK_BYTES,
-        ..Tuning::default()
-    }
 }
 
 pub(crate) fn recover_functions_tuned(
@@ -157,7 +149,12 @@ pub(crate) fn recover_functions_tuned(
 ) -> Result<RecoveryOutcome, RecoveryError> {
     let call_targets = stored_call_targets(store, source_id)?;
     let annotation_index = AnnotationIndex::build(image);
-    let plan = RecoveryPlan::new(image, seed_addresses, call_targets, tuning.chunk_bytes);
+    let plan = RecoveryPlan::new(
+        image,
+        seed_addresses,
+        call_targets,
+        tuning.recovery_chunk_bytes,
+    );
     let bounds = plan.decode_bounds(image, &annotation_index);
     persist_bounds(store, source_id, analyzer_version, &bounds)
 }
@@ -187,7 +184,8 @@ pub fn harvest_xrefs_and_recover(
     )
 }
 
-/// `tuning.chunk_bytes` caps the chunks of both passes.
+/// Each pass plans its chunks with its own cap from `tuning`, as the
+/// two separate passes do.
 pub(crate) fn harvest_xrefs_and_recover_tuned(
     store: &mut impl TypedStore,
     image: &damsel_core::BinaryImage,
@@ -228,8 +226,12 @@ pub(crate) fn harvest_xrefs_and_recover_tuned(
                 },
             );
             if complete {
-                let plan =
-                    RecoveryPlan::new(image, seed_addresses, call_targets, tuning.chunk_bytes);
+                let plan = RecoveryPlan::new(
+                    image,
+                    seed_addresses,
+                    call_targets,
+                    tuning.recovery_chunk_bytes,
+                );
                 deliver(Step::Bounds(plan.decode_bounds(image, &annotation_index)));
             }
         },

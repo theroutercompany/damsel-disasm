@@ -72,12 +72,14 @@ pub fn harvest_xrefs(
 }
 
 /// Sizes of the decode work. The stored facts do not depend on
-/// `group_size`; they depend on `chunk_bytes` only through where a chunk
-/// decode starts.
+/// `group_size`; they depend on the chunk caps only through where a chunk
+/// decode starts. Each pass has its own cap.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Tuning {
-    /// Cap on the bytes of one decode chunk.
+    /// Cap on the bytes of one decode chunk of the xref pass.
     pub(crate) chunk_bytes: u64,
+    /// Cap on the bytes of one decode chunk of the recovery pass.
+    pub(crate) recovery_chunk_bytes: u64,
     /// Chunks decoded in parallel and handed over together.
     pub(crate) group_size: usize,
 }
@@ -86,6 +88,7 @@ impl Default for Tuning {
     fn default() -> Self {
         Self {
             chunk_bytes: MAX_CHUNK_BYTES,
+            recovery_chunk_bytes: super::recovery::MAX_CHUNK_BYTES,
             group_size: rayon::current_num_threads().max(1),
         }
     }
