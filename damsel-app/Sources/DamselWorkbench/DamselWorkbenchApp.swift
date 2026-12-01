@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import DamselAppCore
 import SwiftUI
 
@@ -12,6 +13,9 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     })
     private let openRecentMenu = NSMenu(title: "Open Recent")
     private var mainWindowController: NSWindowController?
+    /// The one Settings window (MAC-F21). It is made when first shown.
+    private var settingsWindowController: NSWindowController?
+    private var appearanceObservation: AnyCancellable?
     private var openedLaunchFile = false
     private var navigationGestureMonitor: Any?
 
@@ -28,6 +32,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
         installNavigationGestureMonitor()
+        followAppearancePreference()
         DispatchQueue.main.async { [weak self] in
             guard let self else {
                 return
@@ -328,6 +333,50 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         NSApp.orderFrontStandardAboutPanel(sender)
     }
 
+    /// Shows the Settings window (MAC-F21). A second call brings the
+    /// same window to the front.
+    @objc private func showSettings(_ sender: Any?) {
+        let controller: NSWindowController
+        if let existingController = settingsWindowController {
+            controller = existingController
+        } else {
+            controller = makeSettingsWindowController()
+            settingsWindowController = controller
+        }
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func makeSettingsWindowController() -> NSWindowController {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 470),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Settings"
+        window.isReleasedWhenClosed = false
+        // The window takes the size of its content.
+        window.contentViewController = NSHostingController(
+            rootView: SettingsView(preferences: store.preferences)
+        )
+        window.center()
+        return NSWindowController(window: window)
+    }
+
+    /// The app has the appearance of the preferences, now and after
+    /// each change (MAC-F21). Nil follows the system.
+    private func followAppearancePreference() {
+        // The publisher sends the stored choice at once, then each new one.
+        appearanceObservation = store.preferences.$appearance.sink { appearance in
+            // A preference changes on the main thread.
+            MainActor.assumeIsolated {
+                NSApp.appearance = appearance.nsAppearance
+            }
+        }
+    }
+
     @objc private func copyDiagnostics(_ sender: Any?) {
         copyToPasteboard(store.diagnosticsReport)
     }
@@ -359,6 +408,10 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         let menu = NSMenu(title: "Damsel Workbench")
         menu.addItem(withTitle: "About Damsel Workbench", action: #selector(showAboutPanel(_:)), keyEquivalent: "")
             .target = self
+        menu.addItem(.separator())
+        let settings = menu.addItem(withTitle: "Settings...", action: #selector(showSettings(_:)), keyEquivalent: ",")
+        settings.keyEquivalentModifierMask = [.command]
+        settings.target = self
         menu.addItem(.separator())
         let services = NSMenu(title: "Services")
         let servicesItem = menu.addItem(withTitle: "Services", action: nil, keyEquivalent: "")
@@ -547,9 +600,9 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     private func makeMainWindowController() -> NSWindowController {
+        // The appearance comes from the preferences (MAC-F21).
         let rootView = ContentView(store: store)
             .frame(minWidth: 1_100, minHeight: 680)
-            .preferredColorScheme(.dark)
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1_100, height: 732),
