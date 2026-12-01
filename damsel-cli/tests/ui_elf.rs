@@ -886,6 +886,43 @@ fn elf_object_file_project_is_served() {
     assert_eq!(body["imageId"], image_id, "{body}");
 }
 
+/// An absolute symbol of an object file whose value equals an address of
+/// the layout labels no row and names no call target.
+#[test]
+fn elf_object_file_absolute_symbol_is_no_label() {
+    let mut object_file = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/bin/elf-object-x86_64.o"),
+    )
+    .expect("object file fixture");
+    // `.symtab` is at 0x120. Symbol 1 (`elf-object.c`, STT_FILE, SHN_ABS)
+    // becomes an untyped absolute symbol with the value 0x1000, where `f`
+    // is laid out.
+    let symbol = 0x120 + 24;
+    assert_eq!(object_file[symbol + 6..symbol + 8], 0xfff1u16.to_le_bytes());
+    object_file[symbol + 4] = 0;
+    object_file[symbol + 8..symbol + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+    let scratch = Scratch::new("object-absolute");
+    let project = scratch.analyze("absolute.o", &object_file);
+    let server = UiServer::spawn(&["--project".as_ref(), project.as_os_str()]);
+    let (status, session) = server.get("/api/session");
+    assert_eq!(status, 200, "{session}");
+    let image_id = session["project"]["image"]["imageId"]
+        .as_str()
+        .expect("image id");
+    let (status, section) = server.listing(image_id, "section", ".text", json!({}));
+    assert_eq!(status, 200, "{section}");
+    let rows = section["instructions"].as_array().expect("rows");
+    assert_eq!(rows[0]["labels"], json!(["f"]), "{}", rows[0]);
+    let names: Vec<&str> = rows[9]["annotations"]
+        .as_array()
+        .expect("annotations of the call to f")
+        .iter()
+        .filter(|annotation| annotation["type"] == "target_symbol")
+        .filter_map(|annotation| annotation["name"].as_str())
+        .collect();
+    assert_eq!(names, ["f"], "{}", rows[9]);
+}
+
 /// Where `elf_with_code` maps its code.
 const CODE_BASE: u64 = 0x10000;
 const EM_X86_64: u16 = 62;

@@ -631,6 +631,37 @@ fn decompile_arm64_elf_object_file_does_not_read_an_unrelocated_operand() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// An absolute symbol of an object file is a number, not a place: its
+/// name selects no function, even when its value is a function's address.
+#[test]
+fn decompile_elf_object_file_absolute_symbol_is_no_function() {
+    let dir = smoke_dir("decompile-elf-object-absolute");
+    let target = dir.join("absolute.o");
+    let mut bytes = std::fs::read(repo_root().join("fixtures/bin/elf-object-x86_64.o")).unwrap();
+    // `.symtab` is at 0x120. Symbol 1 (`elf-object.c`, STT_FILE, SHN_ABS)
+    // becomes an untyped absolute symbol with the value 0x1000, where `f`
+    // is laid out.
+    let symbol = 0x120 + 24;
+    assert_eq!(bytes[symbol + 6..symbol + 8], 0xfff1u16.to_le_bytes());
+    bytes[symbol + 4] = 0;
+    bytes[symbol + 8..symbol + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+    std::fs::write(&target, bytes).unwrap();
+    damsel().arg("analyze").arg(&target).assert().success();
+    let out = damsel()
+        .arg("decompile")
+        .arg(&target)
+        .args(["--function", "elf-object.c"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("function_not_found"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn decompile_elf_object_file_names_callees() {
     // h calls at 0x1019 and 0x1022 (x86_64), whose zero fields point at
