@@ -271,6 +271,14 @@ public struct ContentView: View {
             DispatchQueue.main.async {
                 FunctionNotePrompt.editCommentOfSelection(in: store)
             }
+        case .followSelection:
+            store.toggleFollowSelection()
+        case .graphSuccessorBlock, .graphPredecessorBlock, .graphNextBlockInLayer, .graphPreviousBlockInLayer:
+            if let move = WorkbenchStore.graphMove(for: commandID) {
+                store.moveGraphSelection(move)
+            }
+        case .goToGraphBlock:
+            Task { _ = await store.openSelectedGraphBlock() }
         }
     }
 

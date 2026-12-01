@@ -112,6 +112,9 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         if commandID == .toggleSymbolLabels {
             menuItem.state = store.showsSymbolLabels ? .on : .off
         }
+        if commandID == .followSelection {
+            menuItem.state = store.preferences.followsSelection ? .on : .off
+        }
         if let editor = activeTextEditor, commandID == .undoAnnotation || commandID == .redoAnnotation {
             // The item acts on the text that is being typed.
             menuItem.toolTip = nil
@@ -673,6 +676,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(.separator())
         menu.addItem(commandMenuItem(.togglePseudocodeSplit, action: #selector(togglePseudocodeSplit(_:))))
         menu.addItem(commandMenuItem(.toggleSymbolLabels, action: #selector(toggleSymbolLabels(_:))))
+        menu.addItem(commandMenuItem(.followSelection, action: #selector(toggleFollowSelection(_:))))
         return menu
     }
 
@@ -707,6 +711,16 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(commandMenuItem(.showReferences, action: #selector(showReferences(_:))))
         menu.addItem(commandMenuItem(.nextReference, action: #selector(nextReference(_:))))
         menu.addItem(commandMenuItem(.previousReference, action: #selector(previousReference(_:))))
+        menu.addItem(.separator())
+        for commandID in [
+            DamselCommandID.graphSuccessorBlock,
+            .graphPredecessorBlock,
+            .graphNextBlockInLayer,
+            .graphPreviousBlockInLayer,
+        ] {
+            menu.addItem(commandMenuItem(commandID, action: #selector(moveGraphBlockSelection(_:))))
+        }
+        menu.addItem(commandMenuItem(.goToGraphBlock, action: #selector(goToGraphBlock(_:))))
         return menu
     }
 
@@ -835,6 +849,34 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
             y: visibleFrame.midY - frame.height / 2
         )
         window.setFrameOrigin(origin)
+    }
+}
+
+// MARK: - Follow the selection and graph blocks (MAC-F08, MAC-F09)
+
+extension DamselWorkbenchApplication {
+    @objc private func toggleFollowSelection(_ sender: Any?) {
+        store.toggleFollowSelection()
+    }
+
+    @objc private func moveGraphBlockSelection(_ sender: NSMenuItem) {
+        guard let rawCommandID = sender.representedObject as? String,
+              let commandID = DamselCommandID(rawValue: rawCommandID),
+              let move = WorkbenchStore.graphMove(for: commandID),
+              store.commandAvailability(for: commandID).isEnabled
+        else {
+            NSSound.beep()
+            return
+        }
+        store.moveGraphSelection(move)
+    }
+
+    @objc private func goToGraphBlock(_ sender: Any?) {
+        guard store.commandAvailability(for: .goToGraphBlock).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { _ = await store.openSelectedGraphBlock() }
     }
 }
 

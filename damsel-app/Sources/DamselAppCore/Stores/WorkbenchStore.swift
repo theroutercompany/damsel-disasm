@@ -36,6 +36,7 @@ public final class WorkbenchStore: ObservableObject {
     @Published public private(set) var disassembly: DisassemblyResponse? = nil {
         didSet {
             refreshFindMatches()
+            scheduleFollowSelection()
         }
     }
     @Published public private(set) var pseudocode: PseudocodeResponse?
@@ -135,7 +136,13 @@ public final class WorkbenchStore: ObservableObject {
     @Published public private(set) var savedQueries = SavedQueries()
     /// The bookmarks of the loaded binary, in address order (MAC-F11).
     @Published public private(set) var bookmarks = BookmarkList()
-    @Published public private(set) var selectedInstructionAddress: UInt64?
+    @Published public private(set) var selectedInstructionAddress: UInt64? {
+        didSet {
+            if selectedInstructionAddress != oldValue {
+                scheduleFollowSelection()
+            }
+        }
+    }
     /// Counts the jumps that selected a row of the current listing. The
     /// table brings the selected row into view when this changes, also
     /// when the row was selected already (MAC-D11, MAC-D22).
@@ -866,6 +873,11 @@ public final class WorkbenchStore: ObservableObject {
             return referenceStepAvailability(.next)
         case .previousReference:
             return referenceStepAvailability(.previous)
+        case .followSelection:
+            return .enabled
+        case .graphSuccessorBlock, .graphPredecessorBlock, .graphNextBlockInLayer, .graphPreviousBlockInLayer,
+             .goToGraphBlock:
+            return graphCommandAvailability(commandID)
         }
     }
 
@@ -957,10 +969,11 @@ public final class WorkbenchStore: ObservableObject {
     }
 
     /// The pseudocode the split shows: only the one that was decompiled
-    /// for the listing on screen. The Pseudocode surface shows
+    /// for the listing on screen, or for the function that holds the
+    /// selected instruction (MAC-F08). The Pseudocode surface shows
     /// `pseudocode`, whatever it was decompiled for.
     public var pseudocodeForSplit: PseudocodeResponse? {
-        pseudocodeBelongsToListing ? pseudocode : nil
+        pseudocodeBelongsToListing || pseudocodeBelongsToSelection ? pseudocode : nil
     }
 
     /// The target the split decompiles without being asked: the symbol
@@ -1043,6 +1056,307 @@ public final class WorkbenchStore: ObservableObject {
             return selectInstruction(instructions[row])
         }
         return await jumpReportingResult(to: address)
+    }
+
+    // MARK: - Follow the selection (MAC-F08)
+
+    /// Waits for the selection to rest before a follow reload. A test
+    /// puts a wait in its place that it ends itself.
+    var followSelectionDelay: @MainActor @Sendable () async -> Void = {
+        _ = try? await Task.sleep(nanoseconds: FollowSelection.delayNanoseconds)
+    }
+    /// The wait after the newest change of the selection, and the reload
+    /// after it. A newer change ends the wait.
+    private(set) var followSelectionTask: Task<Void, Never>?
+    /// The symbol of the follow reload that runs, per surface.
+    private var followLoadsInFlight: [SurfaceMode: String] = [:]
+
+    /// The function that holds the selected instruction, nil when the
+    /// listing, its analysis and the Functions list do not tell.
+    public var selectionFunction: SelectionFunction? {
+        guard let instruction = selectedInstruction, let listing = disassembly else {
+            return nil
+        }
+        let request = lastDisassemblyRequest?.target
+        let listingSymbol: String? = request?.kind == .symbol ? request?.value : nil
+        return FollowSelection.function(
+            holding: instruction.address,
+            instructions: listing.instructions,
+            analysis: listing.analysis,
+            listingSymbol: listingSymbol,
+            // With a name filter the list leaves functions out between
+            // its rows, and then it does not tell.
+            projectFunctions: listedFunctionsNameFilter == nil ? projectFunctions : [],
+            projectFunctionsHaveMore: projectFunctionsHaveMore
+        )
+    }
+
+    /// True when the pseudocode is the pseudocode of the function that
+    /// holds the selected instruction.
+    private var pseudocodeBelongsToSelection: Bool {
+        guard let function = pseudocode?.function, let symbol = selectionFunction?.symbol else {
+            return false
+        }
+        return function == symbol
+    }
+
+    /// True while the pseudocode shows: on its surface or beside the
+    /// listing.
+    private var isPseudocodeOnScreen: Bool {
+        surfaceMode == .pseudocode || isPseudocodeSplitVisible
+    }
+
+    /// Turns Follow the Selection on or off. Turned on, it loads what the
+    /// selection needs at once.
+    public func toggleFollowSelection() {
+        preferences.setFollowsSelection(!preferences.followsSelection)
+        scheduleFollowSelection()
+    }
+
+    /// Starts the wait for the selection to rest, after a change of the
+    /// selection or of the listing and when the pseudocode or the graph
+    /// comes on screen. A newer call ends the older wait, so a burst of
+    /// changes loads once. Nothing waits while the setting is off or
+    /// neither surface is on screen.
+    public func scheduleFollowSelection() {
+        followSelectionTask?.cancel()
+        followSelectionTask = nil
+        guard preferences.followsSelection,
+              loadedImage != nil,
+              isPseudocodeOnScreen || surfaceMode == .graph
+        else {
+            return
+        }
+        let delay = followSelectionDelay
+        followSelectionTask = Task { [weak self] in
+            guard !Task.isCancelled else {
+                return
+            }
+            await delay()
+            guard !Task.isCancelled, let self else {
+                return
+            }
+            // The reload runs in a task of its own: a newer change ends
+            // the wait, not a reload that runs. A newer reload of the
+            // same surface cancels it, and an answer for a function the
+            // selection has left is dropped.
+            let reload = Task { @MainActor in
+                await self.followSelectionNow()
+            }
+            await reload.value
+        }
+    }
+
+    /// Loads the pseudocode and the graph that are on screen for the
+    /// function that holds the selected instruction, when they show
+    /// another function. Nothing is loaded while the setting is off, for
+    /// a surface that is not on screen, and when the function or its
+    /// symbol cannot be told.
+    func followSelectionNow() async {
+        guard preferences.followsSelection, loadedImage != nil else {
+            return
+        }
+        guard let symbol = selectionFunction?.symbol else {
+            return
+        }
+        if isPseudocodeOnScreen,
+           pseudocode?.function != symbol,
+           followLoadsInFlight[.pseudocode] != symbol,
+           !splitDecompilesItself(symbol) {
+            await followPseudocode(symbol)
+        }
+        if surfaceMode == .graph,
+           cfg?.function != symbol,
+           followLoadsInFlight[.graph] != symbol {
+            await followGraph(symbol)
+        }
+    }
+
+    /// True when the split decompiles `symbol` itself: it is the symbol
+    /// of the listing beside it (MAC-F07).
+    private func splitDecompilesItself(_ symbol: String) -> Bool {
+        isPseudocodeSplitVisible && splitAutomaticTarget?.value == symbol
+    }
+
+    private func followPseudocode(_ symbol: String) async {
+        followLoadsInFlight[.pseudocode] = symbol
+        defer {
+            if followLoadsInFlight[.pseudocode] == symbol {
+                followLoadsInFlight[.pseudocode] = nil
+            }
+        }
+        await loadFunctionSurface(.pseudocode, target: (kind: .symbol, value: symbol)) { client, imageId, request in
+            try await client.decompile(imageId: imageId, request: request)
+        } into: { (payload: PseudocodeResponse) in
+            // An answer for a function the selection has left is dropped.
+            guard self.selectionFunction?.symbol == symbol else {
+                return
+            }
+            self.pseudocode = payload
+            // It is the pseudocode of the listing when the listing is the
+            // listing of that symbol.
+            let listing = self.lastDisassemblyRequest?.target
+            self.pseudocodeListingTarget = listing?.kind == .symbol && listing?.value == symbol
+                ? self.disassembly?.target
+                : nil
+        }
+    }
+
+    private func followGraph(_ symbol: String) async {
+        followLoadsInFlight[.graph] = symbol
+        defer {
+            if followLoadsInFlight[.graph] == symbol {
+                followLoadsInFlight[.graph] = nil
+            }
+        }
+        await loadFunctionSurface(.graph, target: (kind: .symbol, value: symbol)) { client, imageId, request in
+            try await client.cfg(imageId: imageId, request: request)
+        } into: { (payload: CfgResponse) in
+            guard self.selectionFunction?.symbol == symbol else {
+                return
+            }
+            self.cfg = payload
+            self.selectedGraphBlockAddress = nil
+        }
+    }
+
+    // MARK: - Graph blocks (MAC-F09)
+
+    /// The block of the graph that the arrow keys move and Return goes
+    /// to. A block of an earlier graph counts as none.
+    @Published public private(set) var selectedGraphBlockAddress: String?
+
+    /// The selected block of the graph on screen.
+    public var selectedGraphBlock: CfgBlock? {
+        guard let address = selectedGraphBlockAddress else {
+            return nil
+        }
+        return cfg?.blocks.first(where: { $0.address == address })
+    }
+
+    /// The block that holds the selected instruction, which the graph
+    /// marks. Nil when the graph does not tell.
+    public var markedGraphBlockAddress: String? {
+        guard let graph = cfg, let address = selectedInstruction?.address else {
+            return nil
+        }
+        return CfgNavigation.blockAddress(holding: address, in: graph, inFunction: graphBelongsToSelection(graph))
+    }
+
+    /// True when `graph` is the graph of the function that holds the
+    /// selected instruction: by its symbol, or by its start address.
+    private func graphBelongsToSelection(_ graph: CfgResponse) -> Bool {
+        guard let function = selectionFunction else {
+            return false
+        }
+        if let symbol = function.symbol, graph.function == symbol {
+            return true
+        }
+        guard graph.function.hasPrefix("0x"), let start = UInt64(graph.function.stripHexPrefix, radix: 16) else {
+            return false
+        }
+        return start == function.start
+    }
+
+    /// The move of a graph command, nil for any other command.
+    nonisolated public static func graphMove(for commandID: DamselCommandID) -> CfgMove? {
+        switch commandID {
+        case .graphSuccessorBlock:
+            return .successor
+        case .graphPredecessorBlock:
+            return .predecessor
+        case .graphNextBlockInLayer:
+            return .nextInLayer
+        case .graphPreviousBlockInLayer:
+            return .previousInLayer
+        default:
+            return nil
+        }
+    }
+
+    /// Selects a block of the graph, and its first instruction when the
+    /// listing shows that row. The click is no Back entry and leaves the
+    /// place Back returns to: Return or a double click goes to the block
+    /// on the jump path.
+    public func selectGraphBlock(_ block: CfgBlock) {
+        selectedGraphBlockAddress = block.address
+        guard let address = block.numericAddress,
+              visibleInstructions.contains(where: { $0.address == address })
+        else {
+            return
+        }
+        selectedInstructionAddress = address
+        selectionRevealRequest += 1
+    }
+
+    /// Moves the selected block (MAC-F09). Without a selected block the
+    /// move starts at the marked block, and without that the entry block
+    /// is selected. Returns false when there is no block to go to.
+    @discardableResult
+    public func moveGraphSelection(_ move: CfgMove) -> Bool {
+        guard let graph = cfg, let entry = graph.blocks.first else {
+            return false
+        }
+        guard let current = selectedGraphBlock?.address ?? markedGraphBlockAddress else {
+            selectGraphBlock(entry)
+            return true
+        }
+        guard let next = CfgNavigation.neighbour(of: current, move, in: graph),
+              let block = graph.blocks.first(where: { $0.address == next })
+        else {
+            return false
+        }
+        selectGraphBlock(block)
+        return true
+    }
+
+    /// The block Return goes to: the selected one, else the marked one.
+    private var graphBlockToOpen: CfgBlock? {
+        if let selected = selectedGraphBlock {
+            return selected
+        }
+        guard let marked = markedGraphBlockAddress else {
+            return nil
+        }
+        return cfg?.blocks.first(where: { $0.address == marked })
+    }
+
+    /// Shows the disassembly and goes to the first instruction of the
+    /// selected block on the jump path, so Back returns. Returns false
+    /// when there is no block or the jump did not happen.
+    @discardableResult
+    public func openSelectedGraphBlock() async -> Bool {
+        guard let address = graphBlockToOpen?.numericAddress else {
+            return false
+        }
+        showSurface(.disassembly)
+        return await jumpReportingResult(to: address)
+    }
+
+    /// Selects a block and goes to it: a double click.
+    @discardableResult
+    public func openGraphBlock(_ block: CfgBlock) async -> Bool {
+        selectedGraphBlockAddress = block.address
+        return await openSelectedGraphBlock()
+    }
+
+    /// Whether a graph command can run, and why not.
+    private func graphCommandAvailability(_ commandID: DamselCommandID) -> DamselCommandAvailability {
+        guard surfaceMode == .graph, let graph = cfg, !graph.blocks.isEmpty else {
+            return .disabled(CfgNavigation.noGraphReason)
+        }
+        guard let move = Self.graphMove(for: commandID) else {
+            return graphBlockToOpen?.numericAddress == nil
+                ? .disabled(CfgNavigation.noBlockReason)
+                : .enabled
+        }
+        guard let current = selectedGraphBlock?.address ?? markedGraphBlockAddress else {
+            // The first move selects the entry block.
+            return .enabled
+        }
+        return CfgNavigation.neighbour(of: current, move, in: graph) == nil
+            ? .disabled(CfgNavigation.unavailableReason(move))
+            : .enabled
     }
 
     // MARK: - Bookmarks (MAC-F11)

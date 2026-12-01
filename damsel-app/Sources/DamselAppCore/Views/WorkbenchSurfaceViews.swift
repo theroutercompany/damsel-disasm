@@ -30,6 +30,8 @@ struct PseudocodePane: View {
             if linksSelection {
                 Task { await store.loadPseudocodeForSplitIfNeeded() }
             }
+            // The pseudocode follows the selection while it shows (MAC-F08).
+            store.scheduleFollowSelection()
         }
         .onChange(of: store.disassembly?.target) { _, _ in
             // Another listing is on screen: its pseudocode goes beside it.
@@ -213,9 +215,14 @@ struct PseudocodePane: View {
 /// blocks laid out by longest-path layering, edges drawn as arrows
 /// (taken solid, fallthrough dashed, loop-closing orange). The outline
 /// lists the same blocks as text, for VoiceOver and the keyboard.
+/// A click selects a block, the arrow keys move the selection and Return
+/// or a double click goes to it (MAC-F09).
 struct CFGCanvasView: View {
     @ObservedObject var store: WorkbenchStore
     @State private var showsOutline = false
+    /// True while the canvas has the keyboard: the arrow keys and Return
+    /// go to the blocks.
+    @FocusState private var canvasHasFocus: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -224,6 +231,10 @@ struct CFGCanvasView: View {
             content
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .onAppear {
+            // The graph follows the selection while it shows (MAC-F08).
+            store.scheduleFollowSelection()
+        }
     }
 
     private var surfaceHeader: some View {
@@ -272,47 +283,69 @@ struct CFGCanvasView: View {
                 placements.map { ($0.blockAddress, $0) },
                 uniquingKeysWith: { first, _ in first }
             )
-            ScrollView([.horizontal, .vertical]) {
-                ZStack {
-                    Canvas { context, _ in
-                        // Edges under blocks.
-                        for edge in cfg.edges {
-                            guard
-                                let from = placementByAddress[edge.from],
-                                let to = placementByAddress[edge.to]
-                            else { continue }
-                            drawEdge(
-                                &context,
-                                from: from,
-                                to: to,
-                                kind: backEdgeIDs.contains(edge.id) ? "loop" : edge.kind
-                            )
+            let selectedAddress = store.selectedGraphBlock?.address
+            let markedAddress = store.markedGraphBlockAddress
+            ScrollViewReader { proxy in
+                ScrollView([.horizontal, .vertical]) {
+                    ZStack {
+                        Canvas { context, _ in
+                            // Edges under blocks.
+                            for edge in cfg.edges {
+                                guard
+                                    let from = placementByAddress[edge.from],
+                                    let to = placementByAddress[edge.to]
+                                else { continue }
+                                drawEdge(
+                                    &context,
+                                    from: from,
+                                    to: to,
+                                    kind: backEdgeIDs.contains(edge.id) ? "loop" : edge.kind
+                                )
+                            }
+                        }
+                        .frame(width: size.width, height: size.height)
+                        // The blocks carry the spoken summaries.
+                        .accessibilityHidden(true)
+
+                        ForEach(placements, id: \.blockAddress) { placement in
+                            if let block = cfg.blocks.first(where: { $0.address == placement.blockAddress }) {
+                                blockView(
+                                    block,
+                                    isSelected: block.address == selectedAddress,
+                                    isMarked: block.address == markedAddress
+                                )
+                                    .id(block.address)
+                                    .onTapGesture(count: 2) { open(block) }
+                                    .onTapGesture { select(block) }
+                                    .accessibilityElement(children: .ignore)
+                                    .accessibilityLabel(
+                                        CfgAccessibility.label(for: block, edges: cfg.edges, backEdgeIDs: backEdgeIDs)
+                                    )
+                                    .accessibilityAddTraits(blockTraits(isSelected: block.address == selectedAddress))
+                                    .accessibilityAction { open(block) }
+                                    .help("Click to select this block, double-click to open it in the disassembly")
+                                    .position(
+                                        x: CfgLayout.origin(for: placement).x + CfgLayout.blockWidth / 2,
+                                        y: CfgLayout.origin(for: placement).y + CfgLayout.blockHeight / 2
+                                    )
+                            }
                         }
                     }
                     .frame(width: size.width, height: size.height)
-                    // The blocks carry the spoken summaries.
-                    .accessibilityHidden(true)
-
-                    ForEach(placements, id: \.blockAddress) { placement in
-                        if let block = cfg.blocks.first(where: { $0.address == placement.blockAddress }) {
-                            blockView(block)
-                                .onTapGesture(count: 2) { open(block) }
-                                .accessibilityElement(children: .ignore)
-                                .accessibilityLabel(
-                                    CfgAccessibility.label(for: block, edges: cfg.edges, backEdgeIDs: backEdgeIDs)
-                                )
-                                .accessibilityAddTraits(.isButton)
-                                .accessibilityAction { open(block) }
-                                .help("Double-click to open this block in the disassembly")
-                                .position(
-                                    x: CfgLayout.origin(for: placement).x + CfgLayout.blockWidth / 2,
-                                    y: CfgLayout.origin(for: placement).y + CfgLayout.blockHeight / 2
-                                )
-                        }
+                    .padding(8)
+                }
+                .focusable()
+                .focused($canvasHasFocus)
+                .onKeyPress(.downArrow) { step(.successor) }
+                .onKeyPress(.upArrow) { step(.predecessor) }
+                .onKeyPress(.rightArrow) { step(.nextInLayer) }
+                .onKeyPress(.leftArrow) { step(.previousInLayer) }
+                .onKeyPress(.return) { goToSelectedBlock() }
+                .onChange(of: store.selectedGraphBlockAddress) { _, address in
+                    if let address {
+                        proxy.scrollTo(address)
                     }
                 }
-                .frame(width: size.width, height: size.height)
-                .padding(8)
             }
         } else {
             SurfaceEmptyState(
@@ -341,16 +374,43 @@ struct CFGCanvasView: View {
         }
     }
 
-    /// Shows the block's first instruction in the disassembly.
+    /// Shows the block's first instruction in the disassembly, on the
+    /// jump path, so Back returns.
     private func open(_ block: CfgBlock) {
-        guard let address = block.numericAddress else {
-            return
-        }
-        store.showSurface(.disassembly)
-        Task { await store.jump(to: address) }
+        Task { _ = await store.openGraphBlock(block) }
     }
 
-    private func blockView(_ block: CfgBlock) -> some View {
+    /// Selects the block, and its first instruction in the listing, and
+    /// gives the canvas the keyboard.
+    private func select(_ block: CfgBlock) {
+        canvasHasFocus = true
+        store.selectGraphBlock(block)
+    }
+
+    /// An arrow key: moves the selected block, or beeps at the end.
+    private func step(_ move: CfgMove) -> KeyPress.Result {
+        if !store.moveGraphSelection(move) {
+            NSSound.beep()
+        }
+        return .handled
+    }
+
+    /// Return: goes to the selected block.
+    private func goToSelectedBlock() -> KeyPress.Result {
+        guard store.commandAvailability(for: .goToGraphBlock).isEnabled else {
+            return .ignored
+        }
+        Task { _ = await store.openSelectedGraphBlock() }
+        return .handled
+    }
+
+    private func blockTraits(isSelected: Bool) -> AccessibilityTraits {
+        isSelected ? [.isButton, .isSelected] : [.isButton]
+    }
+
+    /// A block. The selected block has a thick accent border, and the
+    /// block of the selected instruction an accent background.
+    private func blockView(_ block: CfgBlock, isSelected: Bool, isMarked: Bool) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(block.address)
                 .font(.system(size: 10, design: .monospaced).weight(.semibold))
@@ -365,10 +425,13 @@ struct CFGCanvasView: View {
         }
         .frame(width: CfgLayout.blockWidth, height: CfgLayout.blockHeight, alignment: .topLeading)
         .padding(8)
-        .background(Color(nsColor: .controlBackgroundColor))
+        .background(isMarked ? Color.accentColor.opacity(0.22) : Color(nsColor: .controlBackgroundColor))
         .overlay(
             RoundedRectangle(cornerRadius: 6)
-                .strokeBorder(terminatorColor(block.terminator), lineWidth: 1.2)
+                .strokeBorder(
+                    isSelected ? Color.accentColor : terminatorColor(block.terminator),
+                    lineWidth: isSelected ? 3 : 1.2
+                )
         )
         .clipShape(RoundedRectangle(cornerRadius: 6))
     }
