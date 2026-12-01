@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 #[group(id = "Observe")]
 #[command(
     about = "Observe a running process (Linux)",
-    long_about = "Observe a running process in the terms of the static analysis.\n\n`observe snapshot <PID>` reads the memory map and the threads of a process once and places every waiting thread in a module and a function. `observe check` reports which tracing tools are installed and what the kernel settings allow this user to observe.\n\nLinux only. Nothing is changed in the observed process, and no kernel setting is changed."
+    long_about = "Observe a running process in the terms of the static analysis.\n\n`observe snapshot <PID>` reads the memory map and the threads of a process once and places every waiting thread in a module and a function. `observe trace -- PROGRAM` runs a program under strace and shows its system calls, memory changes and their callers in the terms of the static analysis. `observe check` reports which tracing tools are installed and what the kernel settings allow this user to observe.\n\nLinux only. Nothing is changed in the observed process, and no kernel setting is changed."
 )]
 pub(crate) struct ObserveArgs {
     #[command(subcommand)]
@@ -48,6 +48,30 @@ pub(crate) enum ObserveCommand {
         long_about = "Report what this machine allows for observation.\n\nLists the tracing tools found on `PATH` with their versions (strace, perf, bpftrace, gdb, lldb, frida, valgrind, rr, uftrace), the kernel settings `kernel.perf_event_paranoid` and `kernel.yama.ptrace_scope`, the rights of this user, and from those what may be observed and the command that allows what is refused. Inside a user namespace other than the initial one (a rootless container, `unshare -r`) the capabilities of this process count for the processes of that namespace only.\n\nRuns nothing but each tool with its version flag. Changes no setting. Exits with 0 whatever it finds."
     )]
     Check,
+    /// Run a program under strace and show what it did, in the terms of the static analysis
+    #[command(
+        long_about = "Run a program under `strace`, or read saved strace logs, and show what the program did in the terms of the static analysis.\n\nThe program runs as `strace -ff -ttt -T -yy -k --seccomp-bpf -e trace=SET`: the kernel stops it only at the traced calls (about 0.4 ms each with stacks), and every other call runs at full speed. Its standard input, output and error are its own; with `--json` its output goes to standard error so that standard output stays JSON.\n\nEvery stack frame strace printed is placed at a static address of its file and named from the project beside the file (`<file>.damsel`), a project given with `--project`, or the file's symbol table; the output says which. A frame is not placed in a file that changed after the call was made, or whose symbols disagree with the names strace printed (then it is not the traced file). A frame in memory with no file behind it is tied to the traced call that mapped that memory.\n\nThe memory changes are replayed per address space (threads share one, a fork copies it, `execve` starts a new one). Alarms: `writable_to_executable` (pages that were writable since they were mapped are made executable: code the program wrote is about to run), `writable_and_executable` (both at once), `executable_without_file` (anonymous memory, the heap or a memfd made executable). Pages mapped before the first traced call (the program, the loader, the stack) start with an unknown protection and raise no alarm on that.\n\nThe text output lists the alarms, the files opened, the network endpoints, and the timeline with the calling function of each call (the first frame outside the system call wrapper). `--json` gives every event and frame.\n\n`--import PATH` reads logs of an earlier run instead: the prefix given to `strace -ff -o PREFIX` (files `PREFIX.<thread id>`), or a single log of one process. Record with `-ttt -T -yy -k` for times, descriptors and stacks.\n\nLimits: 200,000 events per trace and 64 frames per call, kept from the first 256 MiB of the logs; 65,536 thread logs; lines up to 64 KiB. The function names shown stay within the size of the logs, and within 64 MiB for smaller logs. Module files are read within the limits of `observe snapshot`. What is left out is counted in the notes. Linux only; needs `strace` on PATH.\n\nExit codes:\n  0 => success (the program's own exit status is in the output)\n  1 => typed command error (`invalid_args` for an unknown class of calls, `tool_missing`, `tool_failed`, `trace_not_found`, `trace_unreadable`, `trace_unwritable`, `unsupported_platform`, `project_not_found`)\n  2 => argument parsing failure"
+    )]
+    Trace {
+        /// Classes of calls to trace: memory, process, files, network, all, or names of single calls; default memory,process,files,network
+        #[arg(long = "syscalls", value_name = "CLASSES", value_delimiter = ',')]
+        syscalls: Vec<String>,
+        /// Project to take function names from, for the module with the project's file name; may be given more than once
+        #[arg(long = "project", value_name = "PROJECT")]
+        projects: Vec<PathBuf>,
+        /// Keep the strace logs in this directory (created when missing; must not hold logs already)
+        #[arg(long = "keep", value_name = "DIR", conflicts_with = "import")]
+        keep: Option<PathBuf>,
+        /// Read saved strace logs: the prefix of `strace -ff -o PREFIX`, or one log file
+        #[arg(long = "import", value_name = "PATH", conflicts_with_all = ["program", "syscalls"])]
+        import: Option<PathBuf>,
+        /// Events of the timeline shown in text output; 0 shows all
+        #[arg(long = "timeline", value_name = "N", default_value_t = super::observe_trace::DEFAULT_TIMELINE)]
+        timeline: usize,
+        /// The program to run and its arguments, after `--`
+        #[arg(last = true, value_name = "PROGRAM", required_unless_present = "import")]
+        program: Vec<std::ffi::OsString>,
+    },
 }
 
 pub(crate) fn handle_observe(
@@ -62,6 +86,24 @@ pub(crate) fn handle_observe(
             handle_check(output_settings);
             Ok(())
         }
+        ObserveCommand::Trace {
+            syscalls,
+            projects,
+            keep,
+            import,
+            timeline,
+            program,
+        } => super::observe_trace::handle_trace(
+            super::observe_trace::TraceRequest {
+                program: &program,
+                import: import.as_deref(),
+                syscalls: &syscalls,
+                projects: &projects,
+                keep: keep.as_deref(),
+                timeline,
+            },
+            output_settings,
+        ),
     }
 }
 
@@ -93,7 +135,7 @@ struct GivenProject {
 /// How far a project is known to describe the mapped file. A project
 /// does not record the identity of the file it was made from yet, so
 /// the match is by path or by file name.
-const IDENTITY_UNVERIFIED: &str = "unverified";
+pub(crate) const IDENTITY_UNVERIFIED: &str = "unverified";
 
 fn same_file_on_disk(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
@@ -112,7 +154,7 @@ fn same_file_on_disk(a: &Path, b: &Path) -> bool {
 }
 
 /// Whether `path` itself (a link is not followed) belongs to user `uid`.
-fn owned_by(path: &Path, uid: Option<u32>) -> bool {
+pub(crate) fn owned_by(path: &Path, uid: Option<u32>) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -454,7 +496,7 @@ pub(crate) struct OpenedProject<S> {
 
 /// Open the navigation index of the project at `project_dir`. This
 /// builds the index when it is missing or stale.
-fn open_project(project_dir: &Path) -> Result<OpenedProject<damsel_project::nav::Nav>, String> {
+pub(crate) fn open_project(project_dir: &Path) -> Result<OpenedProject<damsel_project::nav::Nav>, String> {
     use damsel_project::{Create, open_store};
 
     let meta = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
@@ -483,6 +525,15 @@ impl NameBudget {
         }
     }
 
+    /// A budget of `budget` bytes of which `held` are held already,
+    /// in a report that came with `left_out` names left out.
+    pub(crate) fn holding(budget: u64, held: u64, left_out: usize) -> Self {
+        Self {
+            left: budget.saturating_sub(held),
+            before: left_out,
+        }
+    }
+
     /// `name`, when it fits in what is left.
     fn take(&mut self, name: &str) -> Option<String> {
         let bytes = name.len() as u64;
@@ -498,16 +549,30 @@ impl NameBudget {
     /// a project can name a thread whose name was left out, and can
     /// leave a name out itself.
     pub(crate) fn finish(self, notes: &mut Vec<String>, threads: &[ThreadReport]) {
-        let now = names_left_out(threads);
+        self.finish_with(
+            notes,
+            names_left_out(threads),
+            damsel_observe::names_left_out_note,
+        );
+    }
+
+    /// As `finish`, for a report that counts `now` names left out and
+    /// tells a count with `note`.
+    pub(crate) fn finish_with(
+        self,
+        notes: &mut Vec<String>,
+        now: usize,
+        note: impl Fn(usize) -> String,
+    ) {
         if now == self.before {
             return;
         }
         if self.before > 0 {
-            let told = damsel_observe::names_left_out_note(self.before);
-            notes.retain(|note| *note != told);
+            let told = note(self.before);
+            notes.retain(|kept| *kept != told);
         }
         if now > 0 {
-            notes.push(damsel_observe::names_left_out_note(now));
+            notes.push(note(now));
         }
     }
 }
@@ -551,6 +616,68 @@ impl<S: FunctionSource> OpenedProject<S> {
             .sum()
     }
 
+    /// The function of this project that holds `address`, with a copy
+    /// of its name while the budget lasts. `held` is the bytes of name
+    /// the asker holds for that address now: they go back to the budget
+    /// when the project has the function, because its answer takes
+    /// their place.
+    pub(crate) fn function_of(
+        &mut self,
+        address: u64,
+        held: u64,
+        names: &mut NameBudget,
+    ) -> Result<Option<FunctionName>, String> {
+        let start = match self.starts.get(&address) {
+            Some(start) => *start,
+            None => {
+                let start = self.source.start_of(address)?;
+                self.starts.insert(address, start);
+                start
+            }
+        };
+        let Some(start) = start else {
+            return Ok(None);
+        };
+        let read = if self.known.contains_key(&start) {
+            None
+        } else {
+            Some(self.source.name_of(start)?)
+        };
+        names.left = names.left.saturating_add(held);
+        let (name, name_left_out) = match read {
+            Some(None) => {
+                self.known.insert(start, KnownName::Unnamed);
+                (None, false)
+            }
+            Some(Some(name)) => match names.take(&name) {
+                Some(copy) => {
+                    self.known.insert(start, KnownName::Named(name));
+                    (Some(copy), false)
+                }
+                None => {
+                    self.known.insert(start, KnownName::LeftOut);
+                    (None, true)
+                }
+            },
+            None => match self.known.get(&start) {
+                Some(KnownName::Named(name)) => {
+                    let copy = names.take(name);
+                    let left_out = copy.is_none();
+                    (copy, left_out)
+                }
+                Some(KnownName::LeftOut) => (None, true),
+                Some(KnownName::Unnamed) | None => (None, false),
+            },
+        };
+        Ok(Some(FunctionName {
+            name,
+            address: start,
+            offset: address - start,
+            source: NameSource::Project,
+            name_left_out,
+        }))
+    }
+
     /// Name the threads at `placed` with the function of this project
     /// that their static address is in: the recovered function, under
     /// the name the analyst gave it. Each thread gets a copy of the
@@ -579,56 +706,9 @@ impl<S: FunctionSource> OpenedProject<S> {
             {
                 continue;
             }
-            let start = match self.starts.get(&address) {
-                Some(start) => *start,
-                None => {
-                    let start = self.source.start_of(address)?;
-                    self.starts.insert(address, start);
-                    start
-                }
-            };
-            let Some(start) = start else {
-                continue;
-            };
-            let read = if self.known.contains_key(&start) {
-                None
-            } else {
-                Some(self.source.name_of(start)?)
-            };
-            // The name this thread held goes back to the budget.
-            names.left = names.left.saturating_add(held);
-            let (name, name_left_out) = match read {
-                Some(None) => {
-                    self.known.insert(start, KnownName::Unnamed);
-                    (None, false)
-                }
-                Some(Some(name)) => match names.take(&name) {
-                    Some(copy) => {
-                        self.known.insert(start, KnownName::Named(name));
-                        (Some(copy), false)
-                    }
-                    None => {
-                        self.known.insert(start, KnownName::LeftOut);
-                        (None, true)
-                    }
-                },
-                None => match self.known.get(&start) {
-                    Some(KnownName::Named(name)) => {
-                        let copy = names.take(name);
-                        let left_out = copy.is_none();
-                        (copy, left_out)
-                    }
-                    Some(KnownName::LeftOut) => (None, true),
-                    Some(KnownName::Unnamed) | None => (None, false),
-                },
-            };
-            place.function = Some(FunctionName {
-                name,
-                address: start,
-                offset: address - start,
-                source: NameSource::Project,
-                name_left_out,
-            });
+            if let Some(function) = self.function_of(address, held, names)? {
+                place.function = Some(function);
+            }
         }
         Ok(())
     }
@@ -759,7 +839,7 @@ fn state_text(state: ThreadState) -> String {
     }
 }
 
-fn function_text(function: &FunctionName) -> String {
+pub(crate) fn function_text(function: &FunctionName) -> String {
     let name = function
         .name
         .clone()

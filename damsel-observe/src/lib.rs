@@ -91,7 +91,13 @@ pub fn report(pid: u32) -> Result<ProcessReport, ObserveError> {
 /// are opened by their plain path, and a frame is not placed in a file
 /// that changed after the call was made.
 pub fn trace_report(log: strace::StraceLog) -> Result<TraceReport, strace_run::TraceError> {
-    // Not written yet.
-    let _ = log;
-    Err(strace_run::TraceError::UnsupportedPlatform)
+    #[cfg(target_os = "linux")]
+    {
+        Ok(build_trace_report(log, &mut linux::TraceFiles::new()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = log;
+        Err(strace_run::TraceError::UnsupportedPlatform)
+    }
 }

@@ -252,6 +252,17 @@ pub struct SymbolIndex {
     symbols: Vec<(u64, u64, String)>,
     /// (start, end) of the ranges that hold code, sorted by start.
     code_ranges: Vec<(u64, u64)>,
+    /// The symbols by name, made when a name is first asked for.
+    by_name: std::sync::OnceLock<ByName>,
+}
+
+/// The symbols of an index in order of a hash of their names: 16 bytes
+/// for each symbol and no copy of a name, however long the names are.
+#[derive(Debug, Clone, Default)]
+struct ByName {
+    hasher: std::collections::hash_map::RandomState,
+    /// (hash of the name, position in `symbols`), sorted.
+    order: Vec<(u64, u32)>,
 }
 
 /// How many symbols below an address are searched for one that is wide
@@ -297,15 +308,42 @@ impl SymbolIndex {
         Self {
             symbols,
             code_ranges,
+            by_name: std::sync::OnceLock::new(),
         }
     }
 
     /// The address of the symbol called `name`, when exactly one
     /// symbol of this index has that name.
     pub fn address_of_unique_name(&self, name: &str) -> Option<u64> {
-        // Not written yet.
-        let _ = name;
-        None
+        use std::hash::BuildHasher;
+        let by_name = self.by_name.get_or_init(|| {
+            let hasher = std::collections::hash_map::RandomState::new();
+            let mut order: Vec<(u64, u32)> = self
+                .symbols
+                .iter()
+                .take(u32::MAX as usize)
+                .enumerate()
+                .map(|(position, (_, _, name))| (hasher.hash_one(name.as_str()), position as u32))
+                .collect();
+            order.sort_unstable();
+            ByName { hasher, order }
+        });
+        let hash = by_name.hasher.hash_one(name);
+        let first = by_name.order.partition_point(|(other, _)| *other < hash);
+        let mut found = None;
+        for (_, position) in by_name.order[first..]
+            .iter()
+            .take_while(|(other, _)| *other == hash)
+        {
+            let (address, _, other) = &self.symbols[*position as usize];
+            if other == name {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(*address);
+            }
+        }
+        found
     }
 
     pub fn len(&self) -> usize {
@@ -314,6 +352,13 @@ impl SymbolIndex {
 
     pub fn is_empty(&self) -> bool {
         self.symbols.is_empty()
+    }
+
+    /// (address, name) of every symbol, by address.
+    pub fn entries(&self) -> impl Iterator<Item = (u64, &str)> + '_ {
+        self.symbols
+            .iter()
+            .map(|(address, _, name)| (*address, name.as_str()))
     }
 
     /// The symbol that holds `static_address`.

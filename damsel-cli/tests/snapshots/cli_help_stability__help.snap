@@ -1291,7 +1291,7 @@ Options:
 ===== damsel-cli observe --help
 Observe a running process in the terms of the static analysis.
 
-`observe snapshot <PID>` reads the memory map and the threads of a process once and places every waiting thread in a module and a function. `observe check` reports which tracing tools are installed and what the kernel settings allow this user to observe.
+`observe snapshot <PID>` reads the memory map and the threads of a process once and places every waiting thread in a module and a function. `observe trace -- PROGRAM` runs a program under strace and shows its system calls, memory changes and their callers in the terms of the static analysis. `observe check` reports which tracing tools are installed and what the kernel settings allow this user to observe.
 
 Linux only. Nothing is changed in the observed process, and no kernel setting is changed.
 
@@ -1300,6 +1300,7 @@ Usage: damsel-cli observe [OPTIONS] <COMMAND>
 Commands:
   snapshot  One snapshot of a running process: modules, threads, memory
   check     Report the tracing tools installed and what the kernel allows
+  trace     Run a program under strace and show what it did, in the terms of the static analysis
   help      Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1363,6 +1364,59 @@ Options:
 
       --pretty
           
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli observe trace --help
+Run a program under `strace`, or read saved strace logs, and show what the program did in the terms of the static analysis.
+
+The program runs as `strace -ff -ttt -T -yy -k --seccomp-bpf -e trace=SET`: the kernel stops it only at the traced calls (about 0.4 ms each with stacks), and every other call runs at full speed. Its standard input, output and error are its own; with `--json` its output goes to standard error so that standard output stays JSON.
+
+Every stack frame strace printed is placed at a static address of its file and named from the project beside the file (`<file>.damsel`), a project given with `--project`, or the file's symbol table; the output says which. A frame is not placed in a file that changed after the call was made, or whose symbols disagree with the names strace printed (then it is not the traced file). A frame in memory with no file behind it is tied to the traced call that mapped that memory.
+
+The memory changes are replayed per address space (threads share one, a fork copies it, `execve` starts a new one). Alarms: `writable_to_executable` (pages that were writable since they were mapped are made executable: code the program wrote is about to run), `writable_and_executable` (both at once), `executable_without_file` (anonymous memory, the heap or a memfd made executable). Pages mapped before the first traced call (the program, the loader, the stack) start with an unknown protection and raise no alarm on that.
+
+The text output lists the alarms, the files opened, the network endpoints, and the timeline with the calling function of each call (the first frame outside the system call wrapper). `--json` gives every event and frame.
+
+`--import PATH` reads logs of an earlier run instead: the prefix given to `strace -ff -o PREFIX` (files `PREFIX.<thread id>`), or a single log of one process. Record with `-ttt -T -yy -k` for times, descriptors and stacks.
+
+Limits: 200,000 events per trace and 64 frames per call, kept from the first 256 MiB of the logs; 65,536 thread logs; lines up to 64 KiB. The function names shown stay within the size of the logs, and within 64 MiB for smaller logs. Module files are read within the limits of `observe snapshot`. What is left out is counted in the notes. Linux only; needs `strace` on PATH.
+
+Exit codes:
+  0 => success (the program's own exit status is in the output)
+  1 => typed command error (`invalid_args` for an unknown class of calls, `tool_missing`, `tool_failed`, `trace_not_found`, `trace_unreadable`, `trace_unwritable`, `unsupported_platform`, `project_not_found`)
+  2 => argument parsing failure
+
+Usage: damsel-cli observe trace [OPTIONS] [-- <PROGRAM>...]
+
+Arguments:
+  [PROGRAM]...
+          The program to run and its arguments, after `--`
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --syscalls <CLASSES>
+          Classes of calls to trace: memory, process, files, network, all, or names of single calls; default memory,process,files,network
+
+      --pretty
+          
+
+      --project <PROJECT>
+          Project to take function names from, for the module with the project's file name; may be given more than once
+
+      --keep <DIR>
+          Keep the strace logs in this directory (created when missing; must not hold logs already)
+
+      --import <PATH>
+          Read saved strace logs: the prefix of `strace -ff -o PREFIX`, or one log file
+
+      --timeline <N>
+          Events of the timeline shown in text output; 0 shows all
+          
+          [default: 200]
 
   -h, --help
           Print help (see a summary with '-h')

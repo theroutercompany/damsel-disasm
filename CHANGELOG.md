@@ -49,6 +49,14 @@ GitHub prerelease conventions:
   `damsel observe check` reports the tracing tools on `PATH`, the kernel
   settings that limit an unprivileged user, and what they allow; inside a
   user namespace it counts capabilities for that namespace only.
+- Live observation over time (Linux): `damsel observe trace -- PROGRAM`
+  runs a program under `strace` (`--import PATH` reads saved logs) and
+  shows what it did in the terms of the static analysis: every stack
+  frame placed at a static address and named by the project or the
+  file's ELF symbols, the files opened and network endpoints, and the
+  memory changes replayed, with an alarm when memory the program wrote
+  is made executable (`writable_to_executable`), naming the function
+  that made the call.
 - MCP server-side caches (stores, project images, shared-cache sessions)
   and in-process `damsel_decompile` that resolves project names — renames
   included — to addresses; repeated agent decompiles on a cache project
