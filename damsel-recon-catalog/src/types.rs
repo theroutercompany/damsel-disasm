@@ -9,7 +9,9 @@
 //! typed pointer becomes `x0 = &typed_ptr->field`. DWARF/dSYM import and
 //! inference arrive on this contract.
 
-use damsel_project::{AnnotationKind, StoreHandle, put_annotation, remove_annotation};
+use damsel_project::{
+    AnnotationKind, ProjectStore, StoreHandle, put_annotation, remove_annotation,
+};
 use std::collections::BTreeMap;
 
 /// The user-type annotation kind (annotation facts with structured
@@ -163,9 +165,11 @@ impl TypeTable {
     }
 }
 
-/// Write `payload` as the one tag `actor` has on `object`. The new tag
-/// goes in first and the actor's other tags on the object go after, so a
-/// failure part-way leaves a tag in place.
+/// Write `payload` as the one type tag `actor` has on `object`. The new
+/// tag goes in first and the actor's earlier type tags on the object go
+/// after, so a failure part-way leaves a tag in place. Tags that are not
+/// type payloads stay. Only annotation facts are read, not the project's
+/// other facts.
 fn replace_tag(
     store: &mut StoreHandle,
     object: &damsel_project::ObjectId,
@@ -174,16 +178,21 @@ fn replace_tag(
 ) -> Result<(), String> {
     put_annotation(store, object, AnnotationKind::Tag, payload, actor)
         .map_err(|e| e.to_string())?;
-    let earlier: Vec<String> = damsel_project::list_annotations(store)
+    let earlier: Vec<String> = store
+        .facts_of_kinds(&[damsel_project::ANNOTATION_FACT_KIND])
         .map_err(|e| e.to_string())?
         .into_iter()
-        .filter(|annotation| {
-            annotation.kind == AnnotationKind::Tag
-                && annotation.actor == actor
-                && annotation.object_id == *object
-                && annotation.value != payload
+        .filter(|fact| {
+            fact.object_id.as_ref() == Some(object)
+                && fact.provenance.pass == damsel_project::ANNOTATION_PASS
+                && fact.provenance.analyzer_version == actor
         })
-        .map(|annotation| annotation.value)
+        .filter_map(|fact| fact.payload.strip_prefix("tag|name=").map(str::to_string))
+        .filter(|value| {
+            value != payload
+                && (StructDecl::parse_payload(value).is_some()
+                    || parse_bind_payload(value).is_some())
+        })
         .collect();
     for value in earlier {
         remove_annotation(store, object, AnnotationKind::Tag, &value, actor)
