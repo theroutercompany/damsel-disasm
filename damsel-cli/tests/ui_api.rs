@@ -919,13 +919,25 @@ fn ui_project_xrefs_and_strings_answers_are_pinned() {
 
     let one_string = serde_json::json!({
         "count": 1,
-        "strings": [{ "address": "0x100000500", "kind": "utf8", "object": "string:0x100000500" }],
+        "next": null,
+        "strings": [{
+            "address": "0x100000500",
+            "class": null,
+            "encoding": "utf8",
+            "kind": "utf8",
+            "length": 17,
+            "object": "string:0x100000500",
+            "section": "__TEXT:__cstring",
+            "text": "hello from damsel",
+            "truncated": false,
+        }],
+        "total": 1,
     });
     assert_eq!(get("strings").1, one_string);
     assert_eq!(get("strings?limit=5").1, one_string);
     assert_eq!(
         get("strings?limit=0").1,
-        serde_json::json!({ "count": 0, "strings": [] })
+        serde_json::json!({ "count": 0, "next": null, "strings": [], "total": 1 })
     );
 
     let _ = std::fs::remove_dir_all(&dir);
