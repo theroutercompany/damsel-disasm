@@ -597,3 +597,20 @@ test("goto_parses_forms", async () => {
   assert.deepEqual(shortcutAction("g"), { action: "goto", prefix: null });
   assert.deepEqual(shortcutAction("g", { typing: true }), { action: null, prefix: null });
 });
+
+test("new_file_opens_its_default_section", async () => {
+  const { targetKindAfterLoad } = await import("../app.js");
+
+  // Another image replaced the loaded one: an address or a symbol typed for
+  // the old image says nothing about the new one.
+  assert.equal(targetKindAfterLoad("address", "1", "2"), "section");
+  assert.equal(targetKindAfterLoad("symbol", "1", "2"), "section");
+  assert.equal(targetKindAfterLoad("section", "1", "2"), "section");
+  // The same image again keeps the target.
+  assert.equal(targetKindAfterLoad("address", "1", "1"), "address");
+  assert.equal(targetKindAfterLoad("symbol", "1", "1"), "symbol");
+  // The first image of the page: a target typed before the file is kept.
+  assert.equal(targetKindAfterLoad("address", null, "1"), "address");
+  assert.equal(targetKindAfterLoad("symbol", undefined, "1"), "symbol");
+  assert.equal(targetKindAfterLoad("section", null, "1"), "section");
+});
