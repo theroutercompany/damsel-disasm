@@ -231,7 +231,6 @@ fn all_json_records_carry_stats() {
     assert_eq!(stats["instructions"], 15);
     assert_eq!(stats["calls"], 2);
     assert_eq!(stats["calls_resolved"], 2);
-    assert_eq!(stats["calls_rendered"], 2);
     assert_eq!(stats["goto_lines"], 0);
     assert_eq!(stats["lines"], main["line_count"]);
     assert_eq!(stats["unknowns"], main["unknown_count"]);

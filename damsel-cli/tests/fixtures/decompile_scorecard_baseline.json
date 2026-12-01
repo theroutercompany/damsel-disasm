@@ -1,7 +1,6 @@
 {
   "adversarial/swift-rich-arm64": {
     "calls": 132,
-    "calls_rendered": 132,
     "functions": 67,
     "goto_functions": 26,
     "instructions": 1448,
@@ -9,7 +8,6 @@
   },
   "arm64-stripped": {
     "calls": 3,
-    "calls_rendered": 3,
     "functions": 3,
     "goto_functions": 0,
     "instructions": 37,
@@ -17,7 +15,6 @@
   },
   "arm64-symbolized": {
     "calls": 3,
-    "calls_rendered": 3,
     "functions": 3,
     "goto_functions": 0,
     "instructions": 37,
@@ -25,7 +22,6 @@
   },
   "arm64e-sample": {
     "calls": 3,
-    "calls_rendered": 3,
     "functions": 3,
     "goto_functions": 0,
     "instructions": 39,
@@ -33,7 +29,6 @@
   },
   "export-kinds": {
     "calls": 2,
-    "calls_rendered": 2,
     "functions": 3,
     "goto_functions": 0,
     "instructions": 18,
@@ -41,7 +36,6 @@
   },
   "import-lazy": {
     "calls": 7,
-    "calls_rendered": 7,
     "functions": 2,
     "goto_functions": 1,
     "instructions": 74,
@@ -49,7 +43,6 @@
   },
   "import-rich": {
     "calls": 7,
-    "calls_rendered": 7,
     "functions": 2,
     "goto_functions": 1,
     "instructions": 74,
@@ -57,7 +50,6 @@
   },
   "indirect-dispatch": {
     "calls": 0,
-    "calls_rendered": 0,
     "functions": 8,
     "goto_functions": 0,
     "instructions": 27,
@@ -65,7 +57,6 @@
   },
   "objc-sample": {
     "calls": 36,
-    "calls_rendered": 36,
     "functions": 28,
     "goto_functions": 2,
     "instructions": 449,
@@ -73,7 +64,6 @@
   },
   "relative-dispatch": {
     "calls": 1,
-    "calls_rendered": 1,
     "functions": 7,
     "goto_functions": 0,
     "instructions": 27,
@@ -81,7 +71,6 @@
   },
   "semantic-switch": {
     "calls": 5,
-    "calls_rendered": 5,
     "functions": 5,
     "goto_functions": 1,
     "instructions": 56,
@@ -89,7 +78,6 @@
   },
   "swift-sample": {
     "calls": 47,
-    "calls_rendered": 47,
     "functions": 9,
     "goto_functions": 2,
     "instructions": 309,

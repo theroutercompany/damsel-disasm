@@ -5,7 +5,7 @@ use super::common::{
 };
 use crate::output;
 use damsel_core::{Architecture, BinaryImage};
-use damsel_macho::disassemble_v2;
+use damsel_macho::{AnnotationIndex, disassemble_v2, disassemble_v2_with_index};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -125,52 +125,54 @@ fn lift(
 /// Decompile one function.
 ///
 /// With a stored bound the window starts at the function and runs to the
-/// end of the bound. On Mach-O it is extended to the next function start
-/// or the section end: recovery ends a bound at the first return, and
-/// blocks that the function branches to can follow it. A Mach-O function
-/// with a name and no bound keeps the engine's symbol window. `Ok(None)`
-/// is a listed entry that is not code (a symbol outside every section,
-/// or an entry without a bound and without a name).
+/// end of the bound, extended to the next function start or the end of
+/// the section: recovery ends a bound at the first return, and blocks
+/// that the function branches to can follow it. A Mach-O function with a
+/// name and no bound keeps the engine's symbol window. `Ok(None)` is a
+/// listed entry outside every section (a header symbol): not code.
 fn decompile_target(
     image: &Image,
+    index: Option<&AnnotationIndex<'_>>,
     target: &Target,
     next_start: Option<u64>,
 ) -> Result<Option<Decompiled>, CliRunError> {
+    let no_bound = || {
+        CliRunError::command(
+            "function_not_found",
+            format!(
+                "function {:#x} has no stored bound; analysis recovered none",
+                target.address
+            ),
+        )
+    };
+    let window_end = |bound_end: u64, section_end: u64| {
+        bound_end.max(next_start.map_or(section_end, |next| next.min(section_end)))
+    };
     let function = match image {
         Image::MachO(image) => {
+            let Some(section) = image.containing_section(target.address) else {
+                return Ok(None);
+            };
             let request = match target.bound {
                 Some((start, bound_end)) => {
-                    let Some(section) = image.containing_section(start) else {
-                        return Err(map_macho_error(damsel_macho::MachoError::AddressNotMapped(
-                            start,
-                        )));
-                    };
                     let section_end = section.address.saturating_add(section.size);
-                    let upper = next_start.map_or(section_end, |next| next.min(section_end));
                     disassembly_request(
                         damsel_core::DisassemblyTarget::Address(start),
-                        Some(start..bound_end.max(upper)),
+                        Some(start..window_end(bound_end, section_end)),
                     )
                 }
-                None if target.named && image.containing_section(target.address).is_some() => {
-                    disassembly_request(
-                        damsel_core::DisassemblyTarget::Symbol(target.name.clone()),
-                        None,
-                    )
-                }
-                None => return Ok(None),
+                None if target.named => disassembly_request(
+                    damsel_core::DisassemblyTarget::Symbol(target.name.clone()),
+                    None,
+                ),
+                None => return Err(no_bound()),
             };
-            let result = match disassemble_v2(image, &request) {
-                Ok(result) => result,
-                // A name without a bound that the engine cannot resolve
-                // (a rename, a data symbol): not a function to report.
-                Err(_) if target.bound.is_none() => return Ok(None),
-                Err(error) => return Err(map_macho_error(error)),
-            };
+            let result = match index {
+                Some(index) => disassemble_v2_with_index(image, index, &request),
+                None => disassemble_v2(image, &request),
+            }
+            .map_err(map_macho_error)?;
             if result.instructions.is_empty() {
-                if target.bound.is_none() {
-                    return Ok(None);
-                }
                 return Err(CliRunError::command(
                     "function_not_found",
                     format!("no instructions decoded at {:#x}", target.address),
@@ -179,9 +181,18 @@ fn decompile_target(
             lift(image.architecture(), &result.instructions)
         }
         Image::Elf(image) => {
-            let Some((start, end)) = target.bound else {
-                return Ok(None);
+            let Some((start, bound_end)) = target.bound else {
+                return Err(no_bound());
             };
+            let section_end = image
+                .sections
+                .iter()
+                .filter(|section| section.allocated && section.executable)
+                .find(|section| section.address <= start && start - section.address < section.size)
+                .map_or(bound_end, |section| {
+                    section.address.saturating_add(section.size)
+                });
+            let end = window_end(bound_end, section_end);
             let length = usize::try_from(end - start).map_err(|_| {
                 CliRunError::command("function_not_found", "function bound is too large")
             })?;
@@ -277,6 +288,12 @@ pub(crate) fn handle_decompile_all(
     let targets = targets(&store)?;
     // Materialize the analyzed image once (cache projections are not free).
     let image = load_image(&project_dir)?;
+    // One annotation index for the whole batch: building it per function
+    // costs time in proportion to the symbol count each time.
+    let index = match &image {
+        Image::MachO(image) => Some(AnnotationIndex::build(image)),
+        Image::Elf(_) => None,
+    };
     let starts: BTreeSet<u64> = targets
         .iter()
         .filter(|target| target.bound.is_some() || target.named)
@@ -296,8 +313,8 @@ pub(crate) fn handle_decompile_all(
     let mut records = Vec::new();
     let mut failures = Vec::new();
     for target in &targets {
-        let outcome =
-            decompile_target(&image, target, next_start(target.address)).and_then(|decompiled| {
+        let outcome = decompile_target(&image, index.as_ref(), target, next_start(target.address))
+            .and_then(|decompiled| {
                 let Some(decompiled) = decompiled else {
                     return Ok(None);
                 };
@@ -310,7 +327,10 @@ pub(crate) fn handle_decompile_all(
                         .map(|l| l.text.as_str())
                         .collect();
                     std::fs::write(&path, text.join("\n")).map_err(|e| {
-                        CliRunError::command("store_error", format!("{}: {e}", path.display()))
+                        CliRunError::command(
+                            "store_error",
+                            format!("could not write {}: {e}", path.display()),
+                        )
                     })?;
                 }
                 Ok(Some(decompiled))
@@ -340,7 +360,7 @@ pub(crate) fn handle_decompile_all(
                     println!("{}", project_json(failure(target, &error)));
                 } else if !json {
                     eprintln!(
-                        "warning: {} at {:#x} was not decompiled [{}]: {}",
+                        "warning: no output for {} at {:#x} [{}]: {}",
                         target.name, target.address, error.code, error.message
                     );
                 }
