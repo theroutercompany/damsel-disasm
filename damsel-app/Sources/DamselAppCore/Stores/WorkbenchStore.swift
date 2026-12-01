@@ -2888,7 +2888,14 @@ public final class WorkbenchStore: ObservableObject {
     /// and they go back when the decode fails or is cancelled. A limit
     /// text, empty for no limit, replaces the limit of the controls for
     /// this decode and after it. Nil keeps the limit of the controls.
-    private func decodeRoute(_ target: DisasmTarget, limitText newLimit: String? = nil) async -> Bool {
+    /// From, To and Bytes take the given texts, empty for a jump.
+    private func decodeRoute(
+        _ target: DisasmTarget,
+        limitText newLimit: String? = nil,
+        fromText newFrom: String = "",
+        toText newTo: String = "",
+        bytesText newBytes: String = ""
+    ) async -> Bool {
         if let pendingJump, pendingJump.requestID == runningDecodeID {
             // An older jump still decodes, so the listing on screen is
             // still the one of the controls that jump replaced. They come
@@ -2923,9 +2930,9 @@ public final class WorkbenchStore: ObservableObject {
             controls.limitFollowsDefault = limitFollowsDefault
             limitText = newLimit
         }
-        fromText = ""
-        toText = ""
-        bytesText = ""
+        fromText = newFrom
+        toText = newTo
+        bytesText = newBytes
         // runDisassembly claims this ID before its first suspension.
         let requestID = disassemblyRequestID + 1
         pendingJump = (requestID, controls)
@@ -3091,7 +3098,27 @@ public final class WorkbenchStore: ObservableObject {
             let limit = request.window.limit
                 .flatMap { AddressValue(text: $0) }
                 .map { Int(clamping: $0.rawValue) }
-            route = StoredSession.Route(kind: request.target.kind, value: request.target.value, limit: limit)
+            route = StoredSession.Route(
+                kind: request.target.kind,
+                value: request.target.value,
+                limit: limit,
+                from: request.window.from,
+                to: request.window.to,
+                bytes: request.window.bytes
+            )
+        }
+        // The place of the Hex surface is kept while it is shown.
+        var hexAddress: String?
+        var hexLength: String?
+        if surfaceMode == .hex {
+            let address = hexAddressText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let length = hexLengthText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !address.isEmpty {
+                hexAddress = address
+            }
+            if !length.isEmpty {
+                hexLength = length
+            }
         }
         return StoredSession(
             kind: kind,
@@ -3101,7 +3128,9 @@ public final class WorkbenchStore: ObservableObject {
             surface: surfaceMode.rawValue,
             filter: instructionFilterText,
             back: backAddressRoutes,
-            forward: forwardAddressRoutes
+            forward: forwardAddressRoutes,
+            hexAddress: hexAddress,
+            hexLength: hexLength
         )
     }
 
@@ -3200,12 +3229,54 @@ public final class WorkbenchStore: ObservableObject {
             let target = DisasmTarget(kind: route.kind, value: route.value)
             // A listing without a limit comes back without one.
             let limit = route.limit.map { String($0) } ?? ""
-            guard await decodeRoute(target, limitText: limit) else {
+            let decoded = await decodeRoute(
+                target,
+                limitText: limit,
+                fromText: route.from ?? "",
+                toText: route.to ?? "",
+                bytesText: route.bytes ?? ""
+            )
+            guard decoded else {
                 return .interrupted
             }
         }
         applyStoredView(of: session, surfaceAtStart: surfaceAtStart)
+        await loadRestoredSurface(of: session)
         return .restored
+    }
+
+    /// Loads the content of the restored Pseudocode, Graph or Hex
+    /// surface, as its own button does: opening the image emptied it.
+    /// It starts right after the stored view was put back, with nothing
+    /// in between, and Cancel drops its answer as it drops the answer of
+    /// the button. A surface the user chose while the session reopened
+    /// is left to the user.
+    private func loadRestoredSurface(of session: StoredSession) async {
+        guard let stored = SurfaceMode(rawValue: session.surface), stored == surfaceMode else {
+            return
+        }
+        switch stored {
+        case .disassembly:
+            return
+        case .pseudocode:
+            guard functionTarget != nil else {
+                return
+            }
+            await loadPseudocode()
+        case .graph:
+            guard functionTarget != nil else {
+                return
+            }
+            await loadCfg()
+        case .hex:
+            if let address = session.hexAddress {
+                hexAddressText = address
+            }
+            if let length = session.hexLength {
+                hexLengthText = length
+            }
+            await loadHex()
+        }
     }
 
     /// True when the binary or the project of `session` is shown with
@@ -3256,6 +3327,9 @@ public final class WorkbenchStore: ObservableObject {
         return request.target.kind == route.kind
             && request.target.value == route.value
             && request.window.limit == limit
+            && request.window.from == route.from
+            && request.window.to == route.to
+            && request.window.bytes == route.bytes
     }
 
     /// Puts the filter, the selected row, the Back and Forward stacks and

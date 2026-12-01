@@ -10,17 +10,32 @@ public struct StoredSession: Equatable, Sendable {
         case project
     }
 
-    /// The listing: its target and its limit. The limit is nil for a
-    /// listing that had none, for example one decoded by bytes.
+    /// The listing: its target and its window. The limit is nil for a
+    /// listing that had none, for example one decoded by bytes. From, To
+    /// and Bytes are hex text as the request had them, nil for a listing
+    /// without them.
     public struct Route: Equatable, Sendable {
         public var kind: TargetKind
         public var value: String
         public var limit: Int?
+        public var from: String?
+        public var to: String?
+        public var bytes: String?
 
-        public init(kind: TargetKind, value: String, limit: Int? = nil) {
+        public init(
+            kind: TargetKind,
+            value: String,
+            limit: Int? = nil,
+            from: String? = nil,
+            to: String? = nil,
+            bytes: String? = nil
+        ) {
             self.kind = kind
             self.value = value
             self.limit = limit
+            self.from = from
+            self.to = to
+            self.bytes = bytes
         }
     }
 
@@ -41,6 +56,10 @@ public struct StoredSession: Equatable, Sendable {
     public var filter: String
     public var back: [UInt64]
     public var forward: [UInt64]
+    /// The address and the length of the Hex surface, kept while the
+    /// Hex surface is shown. Nil for an empty field.
+    public var hexAddress: String?
+    public var hexLength: String?
 
     public init(
         kind: Kind,
@@ -50,7 +69,9 @@ public struct StoredSession: Equatable, Sendable {
         surface: String = "disassembly",
         filter: String = "",
         back: [UInt64] = [],
-        forward: [UInt64] = []
+        forward: [UInt64] = [],
+        hexAddress: String? = nil,
+        hexLength: String? = nil
     ) {
         self.kind = kind
         self.path = Self.normalizedPath(path)
@@ -60,6 +81,8 @@ public struct StoredSession: Equatable, Sendable {
         self.filter = filter
         self.back = back
         self.forward = forward
+        self.hexAddress = hexAddress
+        self.hexLength = hexLength
     }
 
     /// The path without the slashes at its end, so a path that was
@@ -109,12 +132,23 @@ public struct StoredSession: Equatable, Sendable {
             version: Self.version,
             kind: kind.rawValue,
             path: path,
-            route: route.map { WireRoute(kind: $0.kind.rawValue, value: $0.value, limit: $0.limit) },
+            route: route.map { stored in
+                WireRoute(
+                    kind: stored.kind.rawValue,
+                    value: stored.value,
+                    limit: stored.limit,
+                    from: stored.from,
+                    to: stored.to,
+                    bytes: stored.bytes
+                )
+            },
             selected: selectedAddress.map { Self.addressText($0) },
             surface: surface,
             filter: filter,
             back: back.map { Self.addressText($0) },
-            forward: forward.map { Self.addressText($0) }
+            forward: forward.map { Self.addressText($0) },
+            hexAddress: hexAddress,
+            hexLength: hexLength
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -124,7 +158,9 @@ public struct StoredSession: Equatable, Sendable {
     /// The session in `data`, nil when it cannot be read: data that is
     /// not a session of this version, a kind or a target kind this app
     /// does not know, or a path that is not absolute. An address that
-    /// is not a number is left out.
+    /// is not a number is left out, and so is a From, To or Bytes that
+    /// is not one. Data from before From, To, Bytes and the Hex fields
+    /// were kept reads as a session without them.
     public static func decode(_ data: Data) -> StoredSession? {
         guard let wire = try? JSONDecoder().decode(Wire.self, from: data),
               wire.version == version,
@@ -139,7 +175,14 @@ public struct StoredSession: Equatable, Sendable {
                 return nil
             }
             let limit = stored.limit.flatMap { value -> Int? in value > 0 ? value : nil }
-            route = Route(kind: targetKind, value: stored.value, limit: limit)
+            route = Route(
+                kind: targetKind,
+                value: stored.value,
+                limit: limit,
+                from: stored.from.flatMap { Self.windowText($0) },
+                to: stored.to.flatMap { Self.windowText($0) },
+                bytes: stored.bytes.flatMap { Self.windowText($0) }
+            )
         }
         return StoredSession(
             kind: kind,
@@ -149,7 +192,9 @@ public struct StoredSession: Equatable, Sendable {
             surface: wire.surface,
             filter: wire.filter,
             back: wire.back.compactMap { Self.address($0) },
-            forward: wire.forward.compactMap { Self.address($0) }
+            forward: wire.forward.compactMap { Self.address($0) },
+            hexAddress: wire.hexAddress,
+            hexLength: wire.hexLength
         )
     }
 
@@ -181,6 +226,12 @@ public struct StoredSession: Equatable, Sendable {
         AddressValue(text: text)?.rawValue
     }
 
+    /// A number of the window as the request has it, nil when the text
+    /// is not a number.
+    private static func windowText(_ text: String) -> String? {
+        AddressValue(text: text)?.requestString
+    }
+
     /// The JSON form. A field that is missing makes the whole session
     /// unreadable, except the optional ones.
     private struct Wire: Codable {
@@ -193,11 +244,16 @@ public struct StoredSession: Equatable, Sendable {
         var filter: String
         var back: [String]
         var forward: [String]
+        var hexAddress: String?
+        var hexLength: String?
     }
 
     private struct WireRoute: Codable {
         var kind: String
         var value: String
         var limit: Int?
+        var from: String?
+        var to: String?
+        var bytes: String?
     }
 }
