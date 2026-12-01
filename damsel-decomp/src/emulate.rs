@@ -70,19 +70,31 @@ impl Memory {
         self.written.insert(address, value);
     }
 
-    /// Multi-byte accesses wrap at 2^64 as the machine's address
-    /// arithmetic does (as `AddrOf` and `IndexedAddr` already do): a
-    /// read or write near the top continues at address 0.
+    /// A multi-byte access does not wrap at 2^64: one that would run
+    /// past the top of the address space is refused, not continued at
+    /// address 0. A load returns `None` (an unreadable load); a store
+    /// writes no byte and returns an error, and the run ends as
+    /// unsupported.
     pub fn read_bytes(&self, address: u64, len: usize) -> Option<Vec<u8>> {
-        (0..len)
-            .map(|i| self.read_u8(address.wrapping_add(i as u64)))
-            .collect()
+        if let Some(last) = (len as u64).checked_sub(1) {
+            address.checked_add(last)?;
+        }
+        (0..len).map(|i| self.read_u8(address + i as u64)).collect()
     }
 
-    pub fn write_bytes(&mut self, address: u64, bytes: &[u8]) {
-        for (i, byte) in bytes.iter().enumerate() {
-            self.write_u8(address.wrapping_add(i as u64), *byte);
+    pub fn write_bytes(&mut self, address: u64, bytes: &[u8]) -> Result<(), String> {
+        let crosses_the_top = (bytes.len() as u64)
+            .checked_sub(1)
+            .is_some_and(|last| address.checked_add(last).is_none());
+        if crosses_the_top {
+            return Err(format!(
+                "store past the top of the address space at {address:#x}"
+            ));
         }
+        for (i, byte) in bytes.iter().enumerate() {
+            self.write_u8(address + i as u64, *byte);
+        }
+        Ok(())
     }
 
     /// Written bytes (sorted) — the observable side effects.
@@ -271,8 +283,7 @@ impl Emulator {
                 self.memory.write_bytes(
                     address_value,
                     &value.to_le_bytes()[..access.emulated_bytes()],
-                );
-                Ok(())
+                )
             }
             IrStatement::Call { target, .. } => Err(format!("call not modeled: {target:?}")),
             IrStatement::Unknown { mnemonic, .. } => {
@@ -439,8 +450,8 @@ mod tests {
     }
 
     #[test]
-    fn memory_access_at_the_top_of_the_address_space() {
-        let top = 0xffff_ffff_ffff_fffc_u64;
+    fn memory_access_ending_at_the_top_of_the_address_space_works() {
+        let top = 0xffff_ffff_ffff_fff8_u64;
         let function = function_with(
             vec![
                 IrStatement::Assign {
@@ -466,10 +477,9 @@ mod tests {
             panic!("expected return, got {outcome:?}");
         };
         assert_eq!(registers.get("x1"), Some(&0x0807_0605_0403_0201));
-        // The access wraps: the upper four bytes land at 0..4.
-        assert_eq!(emulator.memory.read_u8(top + 3), Some(4));
-        assert_eq!(emulator.memory.read_u8(0), Some(5));
-        assert_eq!(emulator.memory.read_u8(3), Some(8));
+        // The access ends exactly at the last address: it does not cross.
+        assert_eq!(emulator.memory.read_u8(u64::MAX), Some(8));
+        assert_eq!(emulator.memory.read_u8(0), None);
         assert_eq!(emulator.memory.writes().len(), 8);
     }
 
@@ -549,5 +559,12 @@ mod tests {
     fn unmapped_read_at_the_top_of_the_address_space_is_none() {
         let memory = Memory::empty();
         assert_eq!(memory.read_bytes(0xffff_ffff_ffff_fffc, 8), None);
+        assert_eq!(memory.read_bytes(u64::MAX, 0), Some(vec![]));
+        let mut memory = Memory::empty();
+        assert_eq!(memory.write_bytes(u64::MAX, &[]), Ok(()));
+        assert_eq!(memory.write_bytes(u64::MAX, &[7]), Ok(()));
+        assert_eq!(memory.read_bytes(u64::MAX, 1), Some(vec![7]));
+        assert!(memory.write_bytes(u64::MAX, &[1, 2]).is_err());
+        assert_eq!(memory.writes().len(), 1);
     }
 }

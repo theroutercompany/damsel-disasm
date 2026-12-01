@@ -187,7 +187,10 @@ pub fn record_trace(
             };
 
             // Capture the store target/value before executing (direct
-            // observation, no diff ambiguity on repeated writes).
+            // observation, no diff ambiguity on repeated writes). It is
+            // recorded only once the store succeeded: a refused store
+            // writes nothing.
+            let mut pending_write = None;
             if let IrStatement::Store {
                 address,
                 value,
@@ -198,10 +201,10 @@ pub fn record_trace(
                     eval_simple(&replay_emulator, address),
                     eval_simple(&replay_emulator, value),
                 ) {
-                    step.memory_writes.insert(
+                    pending_write = Some((
                         address_value,
                         stored_value.to_le_bytes()[..access.emulated_bytes()].to_vec(),
-                    );
+                    ));
                 }
             }
 
@@ -209,6 +212,9 @@ pub fn record_trace(
             match exec_one_step(&mut replay_emulator, statement) {
                 Ok(()) => {}
                 Err(_) => break 'outer,
+            }
+            if let Some((address_value, bytes)) = pending_write {
+                step.memory_writes.insert(address_value, bytes);
             }
 
             // Record registers written (diff against before state).
@@ -291,8 +297,7 @@ fn exec_one_step(emulator: &mut Emulator, statement: &IrStatement) -> Result<(),
             emulator.memory.write_bytes(
                 address_value,
                 &value.to_le_bytes()[..access.emulated_bytes()],
-            );
-            Ok(())
+            )
         }
         IrStatement::Call { .. } => Err("call not modeled".to_string()),
         IrStatement::Unknown { mnemonic, .. } => Err(format!("unsupported: {mnemonic}")),
