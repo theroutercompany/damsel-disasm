@@ -258,23 +258,25 @@ fn text_disassembly_matches_the_json_view_on_every_fixture() {
         let section = strings(&["disasm", &fixture, "--section", SECTION]);
         let whole = json_payload(&section, &["data"]);
         let instructions = whole["instructions"].as_array().expect("instructions");
-        assert!(instructions.len() >= 8, "{fixture}: section is too small");
+        let mut targets = vec![strings(&["--limit", "5"]), strings(&["--bytes", "22"])];
         // Windows that end inside an instruction: the header then shows the
-        // end of the window, which is not where the last line ends.
-        let from = format!("{:#x}", u64_field(&instructions[2], "address"));
-        let to = format!("{:#x}", u64_field(&instructions[7], "address") + 2);
+        // end of the window, which is not where the last line ends. A fixture
+        // with a shorter section has no such window and keeps the other
+        // targets; the coverage counts below still have to hold.
+        if instructions.len() >= 8 {
+            let from = format!("{:#x}", u64_field(&instructions[2], "address"));
+            let to = format!("{:#x}", u64_field(&instructions[7], "address") + 2);
+            targets.push(strings(&["--from", &from, "--to", &to]));
+        }
 
         let mut commands = Vec::new();
         for flags in RENDER_VARIANTS {
             commands.push(with_flags(&section, flags));
         }
-        for target in [
-            &["--limit", "5"][..],
-            &["--bytes", "22"][..],
-            &["--from", &from, "--to", &to][..],
-        ] {
+        for target in &targets {
+            let target: Vec<&str> = target.iter().map(String::as_str).collect();
             for flags in HEADER_VARIANTS {
-                commands.push(with_flags(&with_flags(&section, target), flags));
+                commands.push(with_flags(&with_flags(&section, &target), flags));
             }
         }
         for command in commands {
@@ -582,15 +584,35 @@ mod stdout_packets {
 
     /// False where the kernel (or a sandbox in front of it) does not keep
     /// packet boundaries; the caller then has nothing to measure.
-    pub(super) fn supported() -> bool {
+    fn supported() -> bool {
         let Some((reader, mut writer)) = packet_pipe() else {
             return false;
         };
-        for line in ["one\n", "two\n", "three\n"] {
-            writer.write_all(line.as_bytes()).expect("write pipe");
+        // The writes run beside the read: a pipe that holds fewer than three
+        // packets would otherwise block the third write for ever.
+        let writes = std::thread::spawn(move || {
+            for line in ["one\n", "two\n", "three\n"] {
+                writer.write_all(line.as_bytes()).expect("write pipe");
+            }
+        });
+        let packets = read_packets(reader);
+        writes.join().expect("probe writer");
+        packets.count == 3
+    }
+
+    /// True where the write count can be measured. Where it cannot, a
+    /// developer machine skips with a note; a CI host fails, so that the
+    /// tests never pass there without having measured anything.
+    pub(super) fn measurable() -> bool {
+        if supported() {
+            return true;
         }
-        drop(writer);
-        read_packets(reader).count == 3
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "pipes do not keep packet boundaries on this CI host: the write count cannot be measured"
+        );
+        eprintln!("skipped: pipes do not keep packet boundaries here");
+        false
     }
 
     pub(super) fn of_stdout(command: &mut Command) -> Packets {
@@ -614,15 +636,15 @@ mod stdout_packets {
 /// its own `write` call made that call the largest single cost of
 /// `damsel disasm --section` on a large binary. The lines must reach stdout in
 /// blocks: on average at least eight lines per write (a line without comments
-/// is about 45 bytes, and a packet holds at most a page).
+/// is about 45 bytes, and a packet holds at most a page). Measured on Linux
+/// only: the count comes from a packet-mode pipe.
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]
 fn text_disassembly_does_not_write_each_line_separately() {
-    if !stdout_packets::supported() {
-        eprintln!("skipped: pipes do not keep packet boundaries here");
+    if !stdout_packets::measurable() {
         return;
     }
     let fixture = repo_root().join(LARGE_FIXTURE);
@@ -790,15 +812,15 @@ fn stdout_write_error_ends_text_symbols_with_status_101() {
 }
 
 /// `symbols` prints one line per symbol; a large binary has tens of
-/// thousands. They must leave in blocks, like the disassembly lines.
+/// thousands. They must leave in blocks, like the disassembly lines. Measured
+/// on Linux only, as above.
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]
 fn text_symbols_do_not_write_each_line_separately() {
-    if !stdout_packets::supported() {
-        eprintln!("skipped: pipes do not keep packet boundaries here");
+    if !stdout_packets::measurable() {
         return;
     }
     let fixture = repo_root().join(LARGE_FIXTURE);
