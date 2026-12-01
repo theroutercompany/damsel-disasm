@@ -124,3 +124,30 @@ fn unnamed_keyword_after_the_first_is_kept() {
     let lines = lines(&LOAD_THEN_SEND, 0x1004, "_objc_msgSend$at::");
     assert!(has(&lines, "[x0 at:arg2 :arg3];"), "{}", lines.join("\n"));
 }
+
+#[rustfmt::skip]
+const FLOAT_THEN_SEND: [u32; 4] = [
+    0xf9400260, // 1000: ldr  x0, [x19]
+    0x1e6e1000, // 1004: fmov d0, #1.0
+    0x94000003, // 1008: bl   0x1014
+    0xd65f03c0, // 100c: ret
+];
+
+/// A selector's arguments may be floating-point or structs, which are
+/// not passed in x2 on. Which registers hold them is not known, so a
+/// send with arguments says that it reads them as integer registers.
+#[test]
+fn arguments_read_as_integer_registers_are_marked() {
+    let float = lines(&FLOAT_THEN_SEND, 0x1008, "_objc_msgSend$setAlpha:");
+    assert!(
+        has(
+            &float,
+            "[x0 setAlpha:arg2]; /* arguments as integer registers */"
+        ),
+        "{}",
+        float.join("\n")
+    );
+    // No arguments, nothing to mark.
+    let plain = lines(&LOAD_THEN_SEND, 0x1004, "_objc_msgSend$title");
+    assert!(has(&plain, "[x0 title];"), "{}", plain.join("\n"));
+}
