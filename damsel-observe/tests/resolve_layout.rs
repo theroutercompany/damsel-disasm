@@ -539,6 +539,138 @@ fn one_instance_resolves_whatever_its_permissions_are() {
 }
 
 // ---------------------------------------------------------------------
+// The same library loaded once (`dlopen`), after which the program maps
+// the first page of the library's file read-only, as data. The kernel
+// placed that page directly below the library: the first line.
+//
+//   the program printed: anchor=0x7f086c1ba5b0 copy=0x7f086c1b8000
+// ---------------------------------------------------------------------
+
+const BELOW_MAPS: &str = "\
+7f086c1b8000-7f086c1b9000 r--p 00000000 fe:00 843852                     /work/libtwice.so
+7f086c1b9000-7f086c1ba000 r--p 00000000 fe:00 843852                     /work/libtwice.so
+7f086c1ba000-7f086c1bb000 r-xp 00000000 fe:00 843852                     /work/libtwice.so
+7f086c1bb000-7f086c1bc000 r--p 00000000 fe:00 843852                     /work/libtwice.so
+7f086c1bc000-7f086c1bd000 rw-p 00000000 fe:00 843852                     /work/libtwice.so
+";
+
+#[test]
+fn a_page_of_the_file_mapped_right_below_its_image_is_not_a_loaded_image() {
+    let regions = regions_of(BELOW_MAPS);
+    let layout = twice_layout();
+    let anchor = resolve(&regions, 0x7f08_6c1b_a5b0, &layout).expect("resolves");
+    assert_eq!((anchor.static_address, anchor.load_bias), (0x15b0, 0x7f08_6c1b_9000));
+    // One page lower, the copy would hold the first segment and the
+    // image's own mappings the other three, each one mapping too low:
+    // the code segment would lie on a mapping that cannot be executed.
+    let copy = 0x7f08_6c1b_8000_u64;
+    for file_offset in [0x0_u64, 0x100, 0x4e0] {
+        let address = copy + file_offset;
+        assert_eq!(
+            resolve(&regions, address, &layout),
+            mismatch(address, TWICE),
+            "file offset {file_offset:#x}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------
+// lld with every segment on its own file pages
+// (`clang -O1 -fuse-ld=lld -pie -Wl,-z,separate-loadable-segments`):
+// each segment lies at the same distance from its file offset, as in
+// the executables of some other toolchains. The program maps its own
+// file twice more, whole: once readable and executable, once readable.
+//
+//   LOAD 0x000000 0x0000 0x000808 R
+//   LOAD 0x001000 0x1000 0x000280 R E
+//   LOAD 0x002000 0x2000 0x0001e0 RW
+//   LOAD 0x003000 0x3000 0x000070 RW
+//   nm: anchor 0x10f0, data_word 0x3010
+//   the program printed: anchor=0x5634679ab0f0 data=0x5634679ad010
+//                        plain=0x7ff55ccec000 exec=0x7ff55cce8000
+// ---------------------------------------------------------------------
+
+const EVEN: &str = "/work/even";
+
+const EVEN_MAPS: &str = "\
+5634679aa000-5634679ab000 r--p 00000000 fe:00 843877                     /work/even
+5634679ab000-5634679ac000 r-xp 00001000 fe:00 843877                     /work/even
+5634679ac000-5634679ad000 r--p 00002000 fe:00 843877                     /work/even
+5634679ad000-5634679ae000 rw-p 00003000 fe:00 843877                     /work/even
+5634960e5000-563496106000 rw-p 00000000 00:00 0                          [heap]
+7ff55cce8000-7ff55ccec000 r-xp 00000000 fe:00 843877                     /work/even
+7ff55ccec000-7ff55ccf0000 r--p 00000000 fe:00 843877                     /work/even
+";
+
+fn even_layout() -> ModuleLayout {
+    ModuleLayout {
+        segments: vec![
+            segment(0x0000, 0x0000, 0x808, false),
+            segment(0x1000, 0x1000, 0x280, true),
+            segment(0x2000, 0x2000, 0x1e0, false),
+            segment(0x3000, 0x3000, 0x070, false),
+        ],
+    }
+}
+
+#[test]
+fn a_readable_copy_of_a_file_with_evenly_placed_segments_is_refused() {
+    let regions = regions_of(EVEN_MAPS);
+    let layout = even_layout();
+    let anchor = resolve(&regions, 0x5634_679a_b0f0, &layout).expect("resolves");
+    assert_eq!((anchor.static_address, anchor.load_bias), (0x10f0, 0x5634_679a_a000));
+    let data = resolve(&regions, 0x5634_679a_d010, &layout).expect("resolves");
+    assert_eq!(data.static_address, 0x3010);
+
+    // Every segment's bytes are in the readable copy at the right
+    // spacing. Its code segment cannot be executed there.
+    let plain = 0x7ff5_5cce_c000_u64;
+    for file_offset in [0x10f0_u64, 0x3010, 0x0] {
+        let address = plain + file_offset;
+        assert_eq!(
+            resolve(&regions, address, &layout),
+            mismatch(address, EVEN),
+            "file offset {file_offset:#x}"
+        );
+    }
+}
+
+#[test]
+fn an_executable_copy_of_such_a_file_reads_like_a_loaded_image() {
+    // The known limit of the rule, pinned: nothing in the map tells
+    // this copy from an image the loader mapped. The static address is
+    // the one the file's bytes at that place have.
+    let regions = regions_of(EVEN_MAPS);
+    let exec = 0x7ff5_5cce_8000_u64;
+    let location = resolve(&regions, exec + 0x10f0, &even_layout()).expect("resolves");
+    assert_eq!(location.static_address, 0x10f0);
+    assert_eq!(location.load_bias, exec);
+    assert_eq!(location.file_offset, 0x10f0);
+}
+
+#[test]
+fn a_table_with_more_segments_than_any_real_file_is_refused() {
+    // Hand-built: 1,025 one-byte segments. Placing them all for every
+    // candidate would take time that grows with the square of the count.
+    let regions = regions_of(PROBE_MAPS);
+    let layout = ModuleLayout {
+        segments: (0..1025_u64)
+            .map(|index| segment(index, index * 0x1000, 1, false))
+            .collect(),
+    };
+    assert_eq!(
+        resolve(&regions, 0x560f_5d6c_a820, &layout),
+        Err(ResolveError::TooManySegments { count: 1025 })
+    );
+    // Segments with no bytes in the file do not count.
+    let mut segments = probe_layout().segments;
+    segments.extend((0..2000_u64).map(|index| segment(0, index, 0, false)));
+    let location = resolve(&regions, 0x560f_5d6c_a820, &ModuleLayout { segments })
+        .expect("resolves");
+    assert_eq!(location.static_address, 0x1820);
+}
+
+// ---------------------------------------------------------------------
 // The lld program again, with its file deleted while it ran.
 // ---------------------------------------------------------------------
 

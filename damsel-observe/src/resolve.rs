@@ -52,6 +52,8 @@ pub enum ResolveError {
     OutsideSegments { address: u64, path: String },
     #[error("the mappings of {path} around {address:#x} fit its segments in more than one way")]
     AmbiguousLayout { address: u64, path: String },
+    #[error("the file has {count} loadable segments, more than the resolver places")]
+    TooManySegments { count: usize },
 }
 
 /// The region that holds `address`. `regions` must be sorted by start.
