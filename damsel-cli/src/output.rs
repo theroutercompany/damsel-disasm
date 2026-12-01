@@ -7705,6 +7705,23 @@ fn evaluate_doctor_check(report: &DoctorReport, request: DoctorCheckRequest) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_labels_are_sorted_and_unique_per_address() {
+        let labels = RowLabels::new([
+            (0x20, "_b".to_string()),
+            (0x10, "_main".to_string()),
+            (0x20, "_a".to_string()),
+            (0x20, "_b".to_string()),
+            (u64::MAX, "_last".to_string()),
+        ]);
+        assert_eq!(labels.at(0x10).collect::<Vec<_>>(), ["_main"]);
+        assert_eq!(labels.at(0x20).collect::<Vec<_>>(), ["_a", "_b"]);
+        assert_eq!(labels.at(u64::MAX).collect::<Vec<_>>(), ["_last"]);
+        assert_eq!(labels.at(0x18).count(), 0);
+        assert_eq!(labels.at(0).count(), 0);
+        assert_eq!(RowLabels::default().at(0x10).count(), 0);
+    }
     use damsel_core::{BasicBlockTerminatorKind, ControlFlowEdgeKind};
 
     fn missing_tool() -> ToolStatus {
