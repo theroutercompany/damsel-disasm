@@ -3235,6 +3235,13 @@ public final class WorkbenchStore: ObservableObject {
         guard await decodeRoute(DisasmTarget(kind: .symbol, value: name)) else {
             return false
         }
+        // The listing starts at the symbol. A row selected before stays
+        // selected when the listing holds it, so the jump selects the
+        // symbol itself.
+        if let first = disassembly?.instructions.first, selectedInstructionAddress != first.address {
+            selectionRevealRequest += 1
+            selectInstruction(first)
+        }
         if let destination = activeAddressRoute {
             pushAddressRouteForNavigation(from: source, to: destination, clearsForward: true)
         }

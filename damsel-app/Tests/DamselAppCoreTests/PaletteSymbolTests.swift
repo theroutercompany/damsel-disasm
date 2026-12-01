@@ -48,10 +48,10 @@ final class PaletteSymbolTests: XCTestCase {
     /// The symbols have their own group, and a symbol query runs the
     /// best symbol on Return.
     func testSymbolGroupIsListedAndRunsOnReturn() throws {
-        let entries = paletteEntries(matching: "_ope", symbols: ["_fopen", "_open"])
+        let entries = paletteEntries(matching: "_ope", symbols: ["_open_file", "_open"])
         let symbolIDs = entries.filter { $0.id.hasPrefix("symbol:") }.map(\.id)
 
-        XCTAssertEqual(symbolIDs, ["symbol:_open", "symbol:_fopen"])
+        XCTAssertEqual(symbolIDs, ["symbol:_open", "symbol:_open_file"])
         let defaultEntry = try XCTUnwrap(DamselCommandPalette.defaultEntry(matching: "_ope", in: entries))
         XCTAssertEqual(defaultEntry.id, "symbol:_open")
         XCTAssertEqual(defaultEntry.symbolName, "_open")
@@ -61,7 +61,7 @@ final class PaletteSymbolTests: XCTestCase {
         // A click or a move of the highlight runs the other symbol.
         var selection = PaletteSelection()
         selection.move(by: 1, in: entries, default: defaultEntry)
-        XCTAssertEqual(selection.entry(in: entries, default: defaultEntry)?.symbolName, "_fopen")
+        XCTAssertEqual(selection.entry(in: entries, default: defaultEntry)?.symbolName, "_open_file")
     }
 
     /// The symbol group comes after the bookmarks and the recent routes
@@ -243,6 +243,25 @@ final class PaletteSymbolTests: XCTestCase {
         XCTAssertEqual(store.backStackEntries.map(\.address), [])
         XCTAssertEqual(store.forwardStackEntries.map(\.address), [0x2000])
         XCTAssertNil(store.bannerMessage)
+    }
+
+    /// A symbol jump lands on the symbol, also when the listing of the
+    /// symbol holds the row that was selected before.
+    @MainActor
+    func testSymbolJumpSelectsTheSymbol() async throws {
+        let client = SymbolPaletteClient(answers: [:])
+        let store = symbolStore(client, gate: SymbolDelayGate())
+        try await store.runDisassembly()
+        let row = try XCTUnwrap(store.disassembly?.instructions.last)
+        store.selectInstruction(row)
+        XCTAssertEqual(store.selectedInstructionAddress, 0x1008)
+
+        // The stand-in lists 0x1000 to 0x1008 for this symbol too.
+        let jumped = await store.jumpToSymbol("_start")
+
+        XCTAssertTrue(jumped)
+        XCTAssertEqual(store.disassembly?.instructions.first?.address, 0x1000)
+        XCTAssertEqual(store.selectedInstructionAddress, 0x1000)
     }
 
     /// A symbol that does not decode leaves the listing, the controls
