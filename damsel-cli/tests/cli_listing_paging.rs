@@ -507,6 +507,7 @@ fn synthetic_case(name: &str) -> Case {
 /// A project of two sources written through the library. Both sources
 /// have a function at 0x1000 under different names, one at 0x3000 under
 /// the same name, and one at 0x4000 that only the first source names.
+/// The reference at 0x1100 lies outside every function bound.
 fn two_source_case(name: &str) -> Case {
     let root = scratch_dir(name);
     let dir = root.join("two.damsel");
@@ -542,6 +543,7 @@ fn two_source_case(name: &str) -> Case {
             ("instruction:0x3004", "call|to=function:0x1000"),
             ("instruction:0x4004", "call|to=function:0x1000"),
             ("instruction:0x4008", "data|to=data:0x3000"),
+            ("instruction:0x1100", "call|to=function:0x3000"),
         ] {
             put(&mut store, source, site, "xref", payload);
         }
@@ -1179,6 +1181,11 @@ fn index_and_fact_paths_print_the_same_bytes() {
             assert_eq!(body["xrefs"][0]["from_function"], "beta_two", "{body}");
             let body = case.json(INDEX, &["xrefs", "--from", "0x4004"]);
             assert_eq!(body["xrefs"][0]["from_function"], "only_first", "{body}");
+            // The same rule for a call site that no function bound holds.
+            for mode in [FACTS, INDEX] {
+                let body = case.json(mode, &["xrefs", "--from", "0x1100"]);
+                assert_eq!(body["xrefs"][0]["from_function"], "beta_two", "{body}");
+            }
         }));
         for run in runs {
             if let Err(panic) = run.join() {
@@ -1267,6 +1274,35 @@ fn synthetic_project_pages_and_filters_agree() {
                 &no_tool.run(FACTS, json, &args),
                 &no_tool.run(INDEX, json, &args),
             );
+        }
+    }
+}
+
+/// A limit equal to the number of rows leaves no row out: `truncated` is
+/// false there and above, and true one below, from both sources.
+#[test]
+fn a_limit_equal_to_the_row_count_is_not_truncated() {
+    let case = fixture_case("arm64-symbolized", "limit-edge");
+    let probe = probe(&case.dir);
+    let to = format!("{:#x}", probe.targets[0]);
+    for mode in [FACTS, INDEX] {
+        for arguments in [
+            &["functions"][..],
+            &["functions", "--name", "main"],
+            &["xrefs", "--to", &to],
+            &["strings"],
+            &["search", "main"],
+        ] {
+            let rows = case.json(mode, arguments)["count"].as_u64().unwrap();
+            assert!(rows >= 1, "{arguments:?} lists nothing");
+            for (limit, truncated) in [(rows - 1, true), (rows, false), (rows + 1, false)] {
+                let limit = limit.to_string();
+                let mut limited = arguments.to_vec();
+                limited.extend(["--limit", &limit]);
+                let body = case.json(mode, &limited);
+                assert_eq!(body["truncated"], truncated, "{mode:?} {limited:?}: {body}");
+                assert_eq!(body["count"], rows, "{mode:?} {limited:?}: {body}");
+            }
         }
     }
 }
