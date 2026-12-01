@@ -2171,20 +2171,18 @@ public final class WorkbenchStore: ObservableObject {
     /// other address is decoded, and the place it left becomes a Back
     /// entry. The row becomes the place Next Reference and Previous
     /// Reference step from, also when the jump did not happen, so the
-    /// steps can pass a row that cannot be shown. Returns false when the
-    /// jump did not happen.
+    /// steps can pass a row that cannot be shown. The row is marked
+    /// before the jump starts: a row opened while an older jump still
+    /// decodes stays marked when that older jump ends last, as the
+    /// listing shows the newer row too. Returns false when the jump did
+    /// not happen.
     @discardableResult
     public func openReference(at index: Int) async -> Bool {
         guard let listed = references, listed.xrefs.indices.contains(index) else {
             return false
         }
-        let requestID = referencesRequestID
-        let jumped = await jumpReportingResult(to: listed.xrefs[index].from)
-        // The panel can have another list after a jump that decoded.
-        if requestID == referencesRequestID, references != nil {
-            references?.position = index
-        }
-        return jumped
+        references?.position = index
+        return await jumpReportingResult(to: listed.xrefs[index].from)
     }
 
     /// Goes to the reference after or before the one that was gone to
