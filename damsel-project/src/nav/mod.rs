@@ -129,13 +129,32 @@ pub fn open(store: &SqliteStore) -> Result<(Nav, NavStatus), StoreError> {
     ensure(store, false)
 }
 
+/// Why [`open_fresh`] has no index to give.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotReady {
+    /// There is no index file (or the store has no file).
+    Missing,
+    /// The file is not an index of the project's current state: built
+    /// from an older state, of another layout, or not a database.
+    /// [`open`] would build it again.
+    Stale,
+    /// Another connection holds the file, as during a build.
+    Busy,
+}
+
+impl std::fmt::Debug for Nav {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Nav").finish_non_exhaustive()
+    }
+}
+
 /// The index of `store`'s project if it exists and matches the project,
-/// `None` otherwise. Never builds or repairs an index, never creates a
-/// file, and never waits for a busy one: for a reader that has another
+/// the reason otherwise. Never builds or repairs an index, never creates
+/// a file, and never waits for a busy one: for a reader that has another
 /// way to answer.
-pub fn open_fresh(store: &SqliteStore) -> Result<Option<Nav>, StoreError> {
-    let Some(path) = nav_path(store) else {
-        return Ok(None);
+pub fn open_fresh(store: &SqliteStore) -> Result<Result<Nav, NotReady>, StoreError> {
+    let Some(path) = nav_path(store).filter(|path| path.exists()) else {
+        return Ok(Err(NotReady::Missing));
     };
     let wanted = store_key(store)?;
     // Without the create flag a missing file stays missing.
@@ -165,11 +184,17 @@ pub fn open_fresh(store: &SqliteStore) -> Result<Option<Nav>, StoreError> {
         Ok(Some(conn)) => {
             // Later reads wait like those of any other index connection.
             conn.busy_timeout(BUSY_WAIT)?;
-            Ok(Some(Nav { conn }))
+            Ok(Ok(Nav { conn }))
         }
-        // Missing, locked, not a database, or of another layout: not
-        // ready, whatever the reason.
-        Ok(None) | Err(_) => Ok(None),
+        Ok(None) => Ok(Err(NotReady::Stale)),
+        Err(error) => Ok(Err(match error.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+                NotReady::Busy
+            }
+            // Removed between the check and the open.
+            Some(rusqlite::ErrorCode::CannotOpen) => NotReady::Missing,
+            _ => NotReady::Stale,
+        })),
     }
 }
 
