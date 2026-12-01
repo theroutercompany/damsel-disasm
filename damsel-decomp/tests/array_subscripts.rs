@@ -90,4 +90,9 @@ fn other_indexed_forms_keep_pointer_arithmetic() {
         x86(&[0x8b, 0x44, 0x8f, 0x08]),
         "eax = *(uint32_t *)(&rdi[rcx * 0x4 + 0x8]);"
     );
+    // mov rax, [rcx*8]: no base register, so there is no array to name.
+    assert_eq!(
+        x86(&[0x48, 0x8b, 0x04, 0xcd, 0x00, 0x00, 0x00, 0x00]),
+        "rax = *(uint64_t *)(&[rcx * 0x8]);"
+    );
 }

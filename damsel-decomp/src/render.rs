@@ -392,7 +392,9 @@ fn render_dereference(address: &IrExpr, access: MemAccess) -> String {
             index,
             scale,
             displacement: 0,
-        } if *scale == u64::from(access.bytes) => format!("(({c_type} *){base})[{index}]"),
+        } if *scale == u64::from(access.bytes) && !base.is_empty() => {
+            format!("(({c_type} *){base})[{index}]")
+        }
         _ => format!("*({c_type} *)({})", render_expr(address)),
     }
 }
