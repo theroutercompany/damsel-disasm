@@ -273,7 +273,7 @@ final class PseudocodeLinkTests: XCTestCase {
         XCTAssertEqual(decompiles.count, 1)
         XCTAssertEqual(decompiles.last?.target.kind, .symbol)
         XCTAssertEqual(decompiles.last?.target.value, "_main")
-        XCTAssertEqual(store.pseudocode?.lines.count, 7)
+        XCTAssertEqual(store.pseudocodeForSplit?.lines.count, 7)
 
         store.selectInstruction(rows[3])
         await store.loadPseudocodeForSplitIfNeeded()
@@ -283,7 +283,8 @@ final class PseudocodeLinkTests: XCTestCase {
 
     /// Beside a section listing the split does not decompile by itself:
     /// the pseudocode would run to the end of the section. Decompile
-    /// still loads it, and that pseudocode stays.
+    /// still loads it at the selected instruction, which is a row of the
+    /// listing, so the split shows it.
     @MainActor
     func testSplitDoesNotDecompileASectionListingByItself() async throws {
         let client = LinkClient()
@@ -296,7 +297,7 @@ final class PseudocodeLinkTests: XCTestCase {
         await store.reloadPseudocodeForSplit()
         var decompiles = await client.decompileRequests
         XCTAssertEqual(decompiles.count, 0)
-        XCTAssertNil(store.pseudocode)
+        XCTAssertNil(store.pseudocodeForSplit)
         XCTAssertNil(store.bannerMessage)
 
         await store.loadPseudocode()
@@ -307,13 +308,14 @@ final class PseudocodeLinkTests: XCTestCase {
         await store.loadPseudocodeForSplitIfNeeded()
         decompiles = await client.decompileRequests
         XCTAssertEqual(decompiles.count, 1)
-        XCTAssertEqual(store.pseudocode?.lines.count, 7, "pseudocode asked for beside this listing stays")
+        XCTAssertEqual(store.pseudocodeForSplit?.lines.count, 7, "pseudocode of this listing stays")
     }
 
-    /// An address listing brings its own pseudocode. A hidden split
-    /// sends no request.
+    /// An address is decompiled to the end of its section too, so the
+    /// split does not decompile an address listing by itself either.
+    /// Decompile loads it and the split shows it.
     @MainActor
-    func testSplitReloadsPseudocodeForAnotherListing() async throws {
+    func testSplitDoesNotDecompileAnAddressListingByItself() async throws {
         let client = LinkClient()
         let store = WorkbenchStore(client: client, loadedImage: linkSampleImage())
         try await store.runDisassembly()
@@ -322,11 +324,19 @@ final class PseudocodeLinkTests: XCTestCase {
 
         await store.jump(to: 0x100000600)
         XCTAssertEqual(store.disassembly?.target, "0x100000600")
+        XCTAssertEqual(store.targetKind, .address)
         await store.reloadPseudocodeForSplit()
+        await store.loadPseudocodeForSplitIfNeeded()
         var decompiles = await client.decompileRequests
+        XCTAssertEqual(decompiles.count, 0)
+        XCTAssertNil(store.pseudocodeForSplit)
+
+        await store.loadPseudocode()
+        decompiles = await client.decompileRequests
         XCTAssertEqual(decompiles.count, 1)
         XCTAssertEqual(decompiles.last?.target.kind, .address)
         XCTAssertEqual(decompiles.last?.target.value, "0x100000600")
+        XCTAssertEqual(store.pseudocodeForSplit?.function, "0x100000600")
 
         store.togglePseudocodeSplit()
         await store.reloadPseudocodeForSplit()
@@ -335,10 +345,10 @@ final class PseudocodeLinkTests: XCTestCase {
     }
 
     /// The listing changes while another surface shows. Back on the
-    /// split, the pseudocode of the earlier listing marks nothing and is
-    /// replaced.
+    /// split, the pseudocode of the earlier listing is not shown and
+    /// marks nothing. The Pseudocode surface keeps it.
     @MainActor
-    func testSplitReplacesPseudocodeOfAnEarlierListing() async throws {
+    func testSplitHidesPseudocodeOfAnEarlierListing() async throws {
         let client = LinkClient()
         let store = try await symbolListingStore(client)
         let rows = try XCTUnwrap(store.disassembly).instructions
@@ -354,54 +364,64 @@ final class PseudocodeLinkTests: XCTestCase {
         var decompiles = await client.decompileRequests
         XCTAssertEqual(decompiles.count, 1, "the split is hidden")
         XCTAssertEqual(store.selectedInstructionAddress, 0x1000004b4)
-        XCTAssertEqual(store.highlightedPseudocodeLines, [], "pseudocode of another listing marks nothing")
-        XCTAssertNil(store.pseudocodeForSplit, "and the split does not show it")
-        XCTAssertNotNil(store.pseudocode)
 
         store.showSurface(.disassembly)
         await store.loadPseudocodeForSplitIfNeeded()
         decompiles = await client.decompileRequests
+        XCTAssertEqual(decompiles.count, 1, "an address listing is not decompiled by itself")
+        XCTAssertEqual(store.highlightedPseudocodeLines, [], "pseudocode of another listing marks nothing")
+        XCTAssertNil(store.pseudocodeForSplit, "and the split does not show it")
+        XCTAssertEqual(store.pseudocode?.function, "_main", "the Pseudocode surface keeps it")
+
+        await store.loadPseudocode()
+        decompiles = await client.decompileRequests
         XCTAssertEqual(decompiles.count, 2)
         XCTAssertEqual(decompiles.last?.target.value, "0x100000600")
+        XCTAssertEqual(store.pseudocodeForSplit?.function, "0x100000600")
         XCTAssertEqual(store.highlightedPseudocodeLines, [1])
     }
 
-    /// A section listing that follows a symbol listing removes the
-    /// pseudocode of the symbol and asks for none.
+    /// Another listing with the split on leaves the loaded pseudocode
+    /// to the Pseudocode surface. The split does not show it.
     @MainActor
-    func testSectionListingRemovesEarlierPseudocode() async throws {
+    func testListingChangeKeepsThePseudocodeOfTheSurface() async throws {
         let client = LinkClient()
         let store = try await symbolListingStore(client)
         store.togglePseudocodeSplit()
         await store.loadPseudocodeForSplitIfNeeded()
-        XCTAssertNotNil(store.pseudocode)
+        XCTAssertEqual(store.pseudocodeForSplit?.function, "_main")
 
         store.targetKind = .section
         try await store.runDisassembly()
         XCTAssertEqual(store.disassembly?.target, "__TEXT:__text")
         await store.reloadPseudocodeForSplit()
 
-        XCTAssertNil(store.pseudocode)
+        XCTAssertNil(store.pseudocodeForSplit)
+        XCTAssertEqual(store.pseudocode?.function, "_main")
         let decompiles = await client.decompileRequests
         XCTAssertEqual(decompiles.count, 1)
     }
 
-    /// A reload that fails leaves no pseudocode of the earlier listing,
+    /// A reload that fails shows no pseudocode of the earlier listing,
     /// and the next time the split shows it asks again.
     @MainActor
-    func testFailedReloadLeavesNoEarlierPseudocode() async throws {
+    func testFailedReloadShowsNoEarlierPseudocode() async throws {
         let client = LinkClient()
         let store = try await symbolListingStore(client)
         store.togglePseudocodeSplit()
         await store.loadPseudocodeForSplitIfNeeded()
-        XCTAssertNotNil(store.pseudocode)
+        XCTAssertEqual(store.pseudocodeForSplit?.function, "_main")
 
         await client.setFailsDecompile(true)
-        await store.jump(to: 0x100000600)
+        store.symbolText = "_other"
+        try await store.runDisassembly()
+        XCTAssertEqual(store.disassembly?.target, "_other")
         await store.reloadPseudocodeForSplit()
         var decompiles = await client.decompileRequests
         XCTAssertEqual(decompiles.count, 2)
-        XCTAssertNil(store.pseudocode)
+        XCTAssertEqual(decompiles.last?.target.value, "_other")
+        XCTAssertNil(store.pseudocodeForSplit)
+        XCTAssertEqual(store.pseudocode?.function, "_main")
         XCTAssertNotNil(store.bannerMessage)
         XCTAssertEqual(store.highlightedPseudocodeLines, [])
 
@@ -409,7 +429,65 @@ final class PseudocodeLinkTests: XCTestCase {
         await store.loadPseudocodeForSplitIfNeeded()
         decompiles = await client.decompileRequests
         XCTAssertEqual(decompiles.count, 3)
-        XCTAssertEqual(store.pseudocode?.function, "0x100000600")
+        XCTAssertEqual(store.pseudocodeForSplit?.function, "_other")
+    }
+
+    /// Decompile with another symbol in the controls loads pseudocode
+    /// that is not the code of the listing. The Pseudocode surface has
+    /// it, the split does not show it and no line is marked.
+    @MainActor
+    func testDecompileOfAnotherSymbolIsNotShownInTheSplit() async throws {
+        let client = LinkClient()
+        let store = try await symbolListingStore(client)
+        let rows = try XCTUnwrap(store.disassembly).instructions
+        store.togglePseudocodeSplit()
+        await store.loadPseudocodeForSplitIfNeeded()
+        store.selectInstruction(rows[1])
+        XCTAssertEqual(store.highlightedPseudocodeLines, [1])
+
+        store.symbolText = "_other"
+        await store.loadPseudocode()
+        var decompiles = await client.decompileRequests
+        XCTAssertEqual(decompiles.count, 2)
+        XCTAssertEqual(decompiles.last?.target.value, "_other")
+        XCTAssertEqual(store.pseudocode?.function, "_other")
+        XCTAssertNil(store.pseudocodeForSplit)
+        XCTAssertEqual(store.highlightedPseudocodeLines, [])
+
+        // The split asks for the symbol of the listing, not of the controls.
+        await store.loadPseudocodeForSplitIfNeeded()
+        decompiles = await client.decompileRequests
+        XCTAssertEqual(decompiles.count, 3)
+        XCTAssertEqual(decompiles.last?.target.kind, .symbol)
+        XCTAssertEqual(decompiles.last?.target.value, "_main")
+        XCTAssertEqual(store.pseudocodeForSplit?.function, "_main")
+        XCTAssertEqual(store.highlightedPseudocodeLines, [1])
+    }
+
+    /// A decompile that was asked for beside one listing and ends beside
+    /// another is not shown in the split.
+    @MainActor
+    func testLateDecompileOfAnEarlierListingIsNotShown() async throws {
+        let client = LinkClient(holding: ["_main"])
+        let store = try await symbolListingStore(client)
+        store.togglePseudocodeSplit()
+        let load = Task { await store.loadPseudocodeForSplitIfNeeded() }
+        while await !client.isHolding("_main") {
+            await Task.yield()
+        }
+
+        store.targetKind = .section
+        try await store.runDisassembly()
+        XCTAssertEqual(store.disassembly?.target, "__TEXT:__text")
+        await store.reloadPseudocodeForSplit()
+        await client.release("_main")
+        await load.value
+
+        XCTAssertEqual(store.pseudocode?.function, "_main", "the result arrived")
+        XCTAssertNil(store.pseudocodeForSplit)
+        XCTAssertEqual(store.highlightedPseudocodeLines, [])
+        let decompiles = await client.decompileRequests
+        XCTAssertEqual(decompiles.count, 1)
     }
 
     /// A newer decompile cancels the one that still runs.
@@ -459,7 +537,7 @@ final class PseudocodeLinkTests: XCTestCase {
         let decompiles = await client.decompileRequests
         XCTAssertEqual(decompiles.count, 0)
         XCTAssertNil(store.bannerMessage)
-        XCTAssertNil(store.pseudocode)
+        XCTAssertNil(store.pseudocodeForSplit)
     }
 
     // MARK: - The command

@@ -11,7 +11,13 @@ struct PseudocodePane: View {
     /// The address a click on a line asked the listing to select. The
     /// selection change that follows must not scroll this pane: the
     /// clicked line would move away from the pointer.
-    @State private var clickedAddress: UInt64?
+    @State private var clickedAddress: UInt64? = nil
+
+    /// Beside the listing the pane shows only the pseudocode of that
+    /// listing, in the header and in the lines alike.
+    private var shownPseudocode: PseudocodeResponse? {
+        linksSelection ? store.pseudocodeForSplit : store.pseudocode
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -50,7 +56,7 @@ struct PseudocodePane: View {
             .help("Decompile")
             .accessibilityLabel("Decompile")
 
-            if let pseudocode = store.pseudocode {
+            if let pseudocode = shownPseudocode {
                 Text(pseudocode.function)
                     .font(.system(.headline, design: .monospaced))
                     .lineLimit(1)
@@ -86,9 +92,15 @@ struct PseudocodePane: View {
 
     @ViewBuilder
     private var content: some View {
-        if linksSelection, let pseudocode = store.pseudocodeForSplit {
+        if linksSelection, let pseudocode = shownPseudocode {
             linkedLines(pseudocode)
-        } else if !linksSelection, let pseudocode = store.pseudocode {
+        } else if linksSelection {
+            SurfaceEmptyState(
+                systemImage: "curlybraces.square",
+                title: "No pseudocode for this listing",
+                message: "Press Decompile to show pseudocode for this listing."
+            )
+        } else if let pseudocode = shownPseudocode {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(Array(pseudocode.lines.enumerated()), id: \.offset) { _, line in
