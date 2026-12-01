@@ -130,7 +130,8 @@ Current strengths:
 
 - AppKit entry point creates a real macOS app shell.
 - Main menu already includes File, Edit, Analyze, Navigate, Window, and Help.
-- File menu supports Open Binary and Open Recent.
+- File menu supports Open Binary, Open Project, and Open Recent. Open
+  Project opens the folder of an analysed project and lists its functions.
 - Analyze menu supports Disassemble, Refresh Disassembly, and Cancel Analysis.
 - Navigate menu supports Find in Instructions, Clear Instruction Filter,
   Find Next, and Find Previous.
@@ -851,6 +852,7 @@ Damsel needs keyboard behavior that is predictable across:
 The current app has only a few shortcuts:
 
 - Command-O for Open Binary
+- Shift-Command-O for Open Project
 - Command-Return for Disassemble
 - Command-R for Refresh Disassembly
 - Command-period for Cancel Analysis
