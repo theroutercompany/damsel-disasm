@@ -122,6 +122,58 @@
               <div class="result-meta" id="result-meta">Load a local binary to decode a target.</div>
             </header>
 
+            <div class="listing-tools" data-component="listing-tools">
+              <input
+                id="filter-input"
+                type="search"
+                placeholder="Filter rows"
+                title="Rows that hold every word: address, mnemonic, operand, symbol or annotation text"
+                aria-label="Filter the rows of the listing"
+              >
+              <span class="filter-count" id="filter-count" aria-live="polite"></span>
+              <input id="filter-name" type="text" placeholder="Filter name" aria-label="Name for the saved filter">
+              <button class="tool-button" id="filter-save" type="button">Save</button>
+              <select id="filter-saved" aria-label="Saved filters"></select>
+              <button class="tool-button" id="filter-remove" type="button" hidden>Delete</button>
+              <button
+                class="tool-button"
+                id="settings-button"
+                type="button"
+                aria-haspopup="dialog"
+                aria-expanded="false"
+                aria-controls="settings-popover"
+              >Display</button>
+              <div class="settings-popover" id="settings-popover" role="dialog" aria-label="Display settings" hidden>
+                <div class="field-group">
+                  <label for="theme-select">Theme</label>
+                  <select id="theme-select">
+                    <option value="dark">Dark</option>
+                    <option value="light">Light</option>
+                    <option value="system">System</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="font-size-select">Font size</label>
+                  <select id="font-size-select"></select>
+                </div>
+                <div class="field-group">
+                  <label for="density-select">Row density</label>
+                  <select id="density-select">
+                    <option value="comfortable">Comfortable</option>
+                    <option value="compact">Compact</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="address-mode-select">Addresses</label>
+                  <select id="address-mode-select">
+                    <option value="compact">Compact (0x1000)</option>
+                    <option value="fixed">Fixed, 16 digits</option>
+                    <option value="relative">Section + offset</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
             <div class="table-shell">
               <table>
                 <thead>
@@ -176,6 +228,7 @@
       </div>
     </div>
 
+    <div class="preview-popover" id="preview-popover" role="tooltip" hidden></div>
     <div class="copy-menu" id="copy-menu" role="menu" aria-label="Copy from the selected row" hidden></div>
     <div
       class="shortcut-overlay"

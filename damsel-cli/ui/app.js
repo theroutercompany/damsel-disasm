@@ -87,6 +87,13 @@ const state = {
   pendingLocation: null,
   // The first key of a two-key shortcut, while the second is awaited.
   keyPrefix: null,
+  // How the page looks: address form, theme, font size, row density.
+  view: null,
+  // The text of the listing filter, and the filters saved under a name.
+  filter: "",
+  savedFilters: [],
+  // The operand whose uses are marked in the listing, as an `operandKey`.
+  highlight: null,
 };
 
 const elements = !inPage ? {} : {
@@ -122,6 +129,19 @@ const elements = !inPage ? {} : {
   recentList: document.getElementById("recent-list"),
   shortcutOverlay: document.getElementById("shortcut-overlay"),
   copyMenu: document.getElementById("copy-menu"),
+  filterInput: document.getElementById("filter-input"),
+  filterCount: document.getElementById("filter-count"),
+  filterName: document.getElementById("filter-name"),
+  filterSaved: document.getElementById("filter-saved"),
+  filterSave: document.getElementById("filter-save"),
+  filterRemove: document.getElementById("filter-remove"),
+  settingsButton: document.getElementById("settings-button"),
+  settingsPopover: document.getElementById("settings-popover"),
+  themeSelect: document.getElementById("theme-select"),
+  fontSizeSelect: document.getElementById("font-size-select"),
+  densitySelect: document.getElementById("density-select"),
+  addressModeSelect: document.getElementById("address-mode-select"),
+  previewPopover: document.getElementById("preview-popover"),
 };
 
 function currentTargetKind() {
@@ -268,6 +288,11 @@ function formatAddress(value) {
   }
 
   return `0x${bigint.toString(16)}`;
+}
+
+// An address in the form the user chose for display.
+function shownAddress(value) {
+  return displayAddress(value, state.view?.addressMode, state.sections);
 }
 
 function addressBigInt(value) {
@@ -499,6 +524,9 @@ function forgetImage() {
   state.disasm = null;
   state.selectedInstructionIndex = 0;
   state.recent = [];
+  state.highlight = null;
+  previews.clear();
+  hidePreview();
   forgetSession(pageStorage("sessionStorage"));
   populateSections();
   updateFileSummary();
@@ -518,6 +546,8 @@ function adoptImage(image) {
   state.sections = image.sections || [];
   state.defaultSection = image.defaultSection;
   state.recent = loadRecent(pageStorage("localStorage"), state.fileName);
+  state.highlight = null;
+  previews.clear();
   populateSections();
   updateFileSummary();
   renderRecent();
@@ -765,6 +795,7 @@ function renderDisasm() {
         <td colspan="3">This target did not produce any decoded instructions.</td>
       </tr>
     `;
+    elements.filterCount.textContent = "";
     return;
   }
 
@@ -773,10 +804,33 @@ function renderDisasm() {
   elements.resultMeta.textContent = `${data.instruction_count} rows · ${data.stop_reason}${analysisMeta}`;
   elements.instructionRows.innerHTML = "";
 
+  const shown = new Set(filterInstructions(data.instructions, state.filter));
+  const filtering = state.filter.trim() !== "";
+  elements.filterCount.textContent = filtering
+    ? `${shown.size} of ${data.instructions.length} rows`
+    : "";
+  if (shown.size === 0) {
+    elements.instructionRows.innerHTML = `
+      <tr class="empty-row">
+        <td colspan="3">No row of this listing matches the filter.</td>
+      </tr>
+    `;
+    return;
+  }
+
   data.instructions.forEach((instruction, index) => {
+    if (!shown.has(index)) {
+      return;
+    }
     const row = document.createElement("tr");
     row.classList.toggle("is-selected", index === state.selectedInstructionIndex);
-    row.addEventListener("click", () => {
+    row.addEventListener("click", (event) => {
+      const operand = event.target instanceof Element ? event.target.closest(".operand") : null;
+      if (operand) {
+        // A second click on the marked operand takes the marks away.
+        const key = operand.dataset.operand;
+        state.highlight = state.highlight === key ? null : key;
+      }
       selectInstruction(index);
     });
     row.addEventListener("contextmenu", (event) => {
@@ -797,11 +851,11 @@ function renderDisasm() {
     const jumpChip = targetRef ? renderInstructionJumpChip(targetRef.target) : "";
 
     row.innerHTML = `
-      <td class="instruction-address mono">${formatAddress(instruction.address)}</td>
+      <td class="instruction-address mono" title="${escapeHtml(formatAddress(instruction.address))}">${escapeHtml(shownAddress(instruction.address))}</td>
       <td class="instruction-opcode mono">${formatAddress(instruction.opcode)}</td>
       <td>
         <div class="instruction-main">
-          <div class="instruction-rendered mono">${escapeHtml(instruction.rendered)}</div>
+          <div class="instruction-rendered mono">${renderRenderedText(instruction.rendered, state.highlight)}</div>
           ${jumpChip}
         </div>
       </td>
@@ -849,7 +903,7 @@ function renderInspector() {
     return;
   }
 
-  elements.inspectorTitle.textContent = `${instruction.mnemonic} · ${formatAddress(
+  elements.inspectorTitle.textContent = `${instruction.mnemonic} · ${shownAddress(
     instruction.address,
   )}`;
 
@@ -896,7 +950,7 @@ function renderInstructionJumpChip(value) {
     return "";
   }
 
-  return `<button class="instruction-target" type="button" data-target="${escapeHtml(label)}">jump ${escapeHtml(label)}</button>`;
+  return `<button class="instruction-target" type="button" data-target="${escapeHtml(label)}">jump ${escapeHtml(shownAddress(value))}</button>`;
 }
 
 function renderAnalysisBlock(analysis) {
@@ -1509,7 +1563,7 @@ function renderJumpButton(value) {
 
   return `
     <button class="jump-button mono" type="button" data-jump-target="${escapeHtml(label)}">
-      ${escapeHtml(label)}
+      ${escapeHtml(shownAddress(value))}
     </button>
   `;
 }
@@ -1756,12 +1810,29 @@ function saveRecent(storage, fileName, list) {
   writeStored(storage, recentKey(fileName), list);
 }
 
+const ADDRESS_MODES = ["compact", "fixed", "relative"];
+const THEMES = ["dark", "light", "system"];
+const DENSITIES = ["comfortable", "compact"];
+const FONT_SIZES = [12, 13, 14, 15, 16, 17, 18];
+
 const DEFAULT_SETTINGS = Object.freeze({
   annotations: true,
   valueFlow: false,
   analysis: false,
   limit: "200",
+  addressMode: "compact",
+  theme: "dark",
+  fontSize: 15,
+  density: "comfortable",
 });
+
+// The stored fields that take one value of a list.
+const SETTING_CHOICES = {
+  addressMode: ADDRESS_MODES,
+  theme: THEMES,
+  fontSize: FONT_SIZES,
+  density: DENSITIES,
+};
 
 // Each stored field is used only if it has the right form.
 function loadSettings(storage) {
@@ -1778,12 +1849,314 @@ function loadSettings(storage) {
   if (typeof stored.limit === "string" && /^[1-9][0-9]{0,8}$/.test(stored.limit)) {
     settings.limit = stored.limit;
   }
+  for (const [key, choices] of Object.entries(SETTING_CHOICES)) {
+    if (choices.includes(stored[key])) {
+      settings[key] = stored[key];
+    }
+  }
   return settings;
 }
 
 function saveSettings(storage, settings) {
-  const { annotations, valueFlow, analysis, limit } = settings;
-  writeStored(storage, "damsel-settings", { annotations, valueFlow, analysis, limit });
+  const { annotations, valueFlow, analysis, limit, addressMode, theme, fontSize, density } =
+    settings;
+  writeStored(storage, "damsel-settings", {
+    annotations,
+    valueFlow,
+    analysis,
+    limit,
+    addressMode,
+    theme,
+    fontSize,
+    density,
+  });
+}
+
+// --- How the page looks.
+
+// The theme, font size and row density to show. `prefersLight` is what the
+// browser asks for; the theme "system" follows it. A value out of range
+// gives the default.
+function appearanceTokens(settings, prefersLight) {
+  const pick = (key) =>
+    SETTING_CHOICES[key].includes(settings?.[key]) ? settings[key] : DEFAULT_SETTINGS[key];
+  const theme = pick("theme");
+  return {
+    theme: theme === "system" ? (prefersLight ? "light" : "dark") : theme,
+    fontSize: `${pick("fontSize")}px`,
+    density: pick("density"),
+  };
+}
+
+// Puts the tokens on the page; styles.css reads them.
+function applyAppearance(settings, { root, body, prefersLight }) {
+  const tokens = appearanceTokens(settings, prefersLight);
+  root.dataset.theme = tokens.theme;
+  body.dataset.theme = tokens.theme;
+  body.dataset.density = tokens.density;
+  root.style.setProperty("--base-font-size", tokens.fontSize);
+}
+
+// An address as the listing shows it: "compact" (0x1000), "fixed" (16 hex
+// digits) or "relative" (section+offset, for an address inside a section).
+// Only the display changes: jumps, links and copies use the full address.
+function displayAddress(value, mode, sections) {
+  const address = addressBigInt(value);
+  if (address === null) {
+    return "n/a";
+  }
+  if (mode === "fixed") {
+    return `0x${address.toString(16).padStart(16, "0")}`;
+  }
+  if (mode === "relative" && Array.isArray(sections)) {
+    for (const section of sections) {
+      const start = addressBigInt(section?.address);
+      const size = addressBigInt(section?.size);
+      const name = section?.shortName || section?.name;
+      if (start === null || size === null || typeof name !== "string" || name === "") {
+        continue;
+      }
+      if (address >= start && address - start < size) {
+        return `${name}+0x${(address - start).toString(16)}`;
+      }
+    }
+  }
+  return `0x${address.toString(16)}`;
+}
+
+// --- The listing filter.
+
+// Every text of a row that the filter looks at, in lower case.
+function instructionSearchText(instruction) {
+  const parts = [];
+  const address = formatAddress(instruction.address);
+  if (address !== "n/a") {
+    parts.push(address);
+  }
+  const collect = (value, key, depth) => {
+    if (typeof value === "string") {
+      parts.push(value);
+    } else if (typeof value === "number" && isAddressKey(key)) {
+      parts.push(formatValue(value, key));
+    } else if (Array.isArray(value) && depth < 4) {
+      value.forEach((item) => collect(item, key, depth + 1));
+    } else if (value !== null && typeof value === "object" && depth < 4) {
+      Object.entries(value).forEach(([name, item]) => collect(item, name, depth + 1));
+    }
+  };
+  for (const key of ["mnemonic", "rendered", "operands", "references", "annotations"]) {
+    collect(instruction[key], key, 0);
+  }
+  return parts.join("\n").toLowerCase();
+}
+
+// The indexes of the rows that hold every word of `query`, in any field and
+// in any order, without regard to case. An empty query keeps every row.
+function filterInstructions(instructions, query) {
+  if (!Array.isArray(instructions)) {
+    return [];
+  }
+  const words = typeof query === "string" ? query.toLowerCase().split(/\s+/).filter(Boolean) : [];
+  const kept = [];
+  instructions.forEach((instruction, index) => {
+    if (words.length === 0) {
+      kept.push(index);
+      return;
+    }
+    if (instruction === null || typeof instruction !== "object") {
+      return;
+    }
+    const text = instructionSearchText(instruction);
+    if (words.every((word) => text.includes(word))) {
+      kept.push(index);
+    }
+  });
+  return kept;
+}
+
+const FILTER_LIMIT = 20;
+
+function usableFilter(entry) {
+  return (
+    entry !== null &&
+    typeof entry === "object" &&
+    typeof entry.name === "string" &&
+    entry.name !== "" &&
+    typeof entry.query === "string" &&
+    entry.query !== ""
+  );
+}
+
+// The list with `query` saved under `name`. A name that is in the list keeps
+// its position; a new one goes to the end, and the oldest makes room. With
+// no name or no text the list is returned as it is.
+function saveFilter(list, name, query, cap = FILTER_LIMIT) {
+  const entry = {
+    name: typeof name === "string" ? name.trim() : "",
+    query: typeof query === "string" ? query.trim() : "",
+  };
+  if (!usableFilter(entry)) {
+    return list;
+  }
+  if (list.some((saved) => saved.name === entry.name)) {
+    return list.map((saved) => (saved.name === entry.name ? entry : saved));
+  }
+  return [...list, entry].slice(-cap);
+}
+
+function removeFilter(list, name) {
+  return list.filter((saved) => saved.name !== name);
+}
+
+function loadFilters(storage) {
+  const stored = readStored(storage, "damsel-filters");
+  if (!Array.isArray(stored)) {
+    return [];
+  }
+  return stored
+    .filter(usableFilter)
+    .map(({ name, query }) => ({ name, query }))
+    .slice(-FILTER_LIMIT);
+}
+
+function storeFilters(storage, list) {
+  writeStored(storage, "damsel-filters", list);
+}
+
+// --- Operand highlight.
+
+const REGISTER_NAMES = { fp: "x29", lr: "x30", wsp: "sp", sp: "sp", wzr: "xzr", xzr: "xzr" };
+
+// The name under which the uses of an operand are matched. The 32-bit and
+// 64-bit forms of an arm64 register are one register; any other name is
+// itself.
+function operandKey(token) {
+  const lower = token.toLowerCase();
+  const register = /^[wx]([0-9]|[12][0-9]|30)$/.exec(lower);
+  if (register) {
+    return `x${register[1]}`;
+  }
+  return REGISTER_NAMES[lower] ?? token;
+}
+
+// The rendered text of an instruction in pieces. A piece with a `key` is a
+// register or a symbol name; the mnemonic, numbers and punctuation have none.
+// The pieces joined give the text again.
+function tokenizeRendered(text) {
+  if (typeof text !== "string" || text === "") {
+    return [];
+  }
+  const mnemonic = /^\s*\S+/.exec(text)?.[0] ?? "";
+  const tokens = mnemonic ? [{ text: mnemonic, key: null }] : [];
+  let plain = "";
+  const flush = () => {
+    if (plain) {
+      tokens.push({ text: plain, key: null });
+      plain = "";
+    }
+  };
+  // A number first, so that the letters of 0x1f are not taken for a name.
+  const piece = /[0-9][0-9A-Za-z_.]*|[A-Za-z_$][A-Za-z0-9_$.@]*/g;
+  const rest = text.slice(mnemonic.length);
+  let end = 0;
+  for (const match of rest.matchAll(piece)) {
+    plain += rest.slice(end, match.index);
+    end = match.index + match[0].length;
+    if (/^[0-9]/.test(match[0])) {
+      plain += match[0];
+    } else {
+      flush();
+      tokens.push({ text: match[0], key: operandKey(match[0]) });
+    }
+  }
+  plain += rest.slice(end);
+  flush();
+  return tokens;
+}
+
+// The rendered text as HTML, each operand in a span that can be clicked.
+// The uses of `highlighted` (an `operandKey`, or null) are marked.
+function renderRenderedText(text, highlighted) {
+  return tokenizeRendered(text)
+    .map((token) => {
+      if (token.key === null) {
+        return escapeHtml(token.text);
+      }
+      const marked = highlighted !== null && token.key === highlighted ? " is-highlighted" : "";
+      return `<span class="operand${marked}" data-operand="${escapeHtml(token.key)}">${escapeHtml(token.text)}</span>`;
+    })
+    .join("");
+}
+
+// --- Hover preview of a jump target.
+
+const PREVIEW_ROWS = 8;
+const PREVIEW_DELAY_MS = 300;
+
+// The decode request for the first rows at `address`.
+function previewRequest(address) {
+  return {
+    target: { kind: "address", value: address },
+    window: { limit: String(PREVIEW_ROWS) },
+    options: { includeAnnotations: false, includeValueFlow: false, includeAnalysis: false },
+  };
+}
+
+// Keeps the last answers of `fetchPreview`, one request per address: a
+// second `get` while the first is under way waits for the same answer. A
+// failure gives null and is not kept. The answer unused the longest is
+// dropped when more than `capacity` are held.
+function createPreviewCache(fetchPreview, capacity = 32) {
+  const held = new Map();
+  return {
+    get(value) {
+      const address = normalAddress(value);
+      if (address === null) {
+        return Promise.resolve(null);
+      }
+      let answer = held.get(address);
+      if (answer) {
+        held.delete(address);
+      } else {
+        answer = Promise.resolve()
+          .then(() => fetchPreview(address))
+          .catch(() => {
+            if (held.get(address) === answer) {
+              held.delete(address);
+            }
+            return null;
+          });
+      }
+      held.set(address, answer);
+      while (held.size > capacity) {
+        held.delete(held.keys().next().value);
+      }
+      return answer;
+    },
+    clear() {
+      held.clear();
+    },
+  };
+}
+
+// The rows of a preview: address and text of the first decoded rows.
+function previewLines(payload) {
+  const instructions = Array.isArray(payload?.instructions) ? payload.instructions : [];
+  const lines = [];
+  for (const instruction of instructions) {
+    const address = formatAddress(instruction?.address);
+    if (address === "n/a") {
+      continue;
+    }
+    lines.push({
+      address,
+      text: typeof instruction.rendered === "string" ? instruction.rendered : "",
+    });
+    if (lines.length === PREVIEW_ROWS) {
+      break;
+    }
+  }
+  return lines;
 }
 
 // Names one server launch without storing its token again. Image ids are
@@ -1880,7 +2253,12 @@ const SHORTCUTS = [
     action: "cancel",
     match: [{ key: "Escape" }],
     always: true,
-    description: "Cancel the running request and close this list or a menu",
+    description: "Cancel the running request, close this list or a menu, clear the marked operand",
+  },
+  {
+    action: "filter",
+    match: [{ key: "/" }],
+    description: "Go to the filter of the listing",
   },
   {
     action: "copy-address",
@@ -2210,6 +2588,9 @@ function installEventHandlers() {
     clearTimeout(state.symbolLookupTimer);
     state.symbolLookupTimer = window.setTimeout(fetchSymbolSuggestions, 180);
   });
+  installSettingsHandlers();
+  installFilterHandlers();
+  installPreviewHandlers();
 }
 
 // `window.localStorage` and `window.sessionStorage` can throw on access.
@@ -2247,6 +2628,7 @@ function currentSettings() {
     valueFlow: elements.valueFlowToggle.checked,
     analysis: elements.analysisToggle.checked,
     limit: elements.limitInput.value.trim(),
+    ...state.view,
   };
 }
 
@@ -2255,6 +2637,242 @@ function applySettings(settings) {
   elements.valueFlowToggle.checked = settings.valueFlow;
   elements.analysisToggle.checked = settings.analysis;
   elements.limitInput.value = settings.limit;
+  state.view = {
+    addressMode: settings.addressMode,
+    theme: settings.theme,
+    fontSize: settings.fontSize,
+    density: settings.density,
+  };
+  elements.themeSelect.value = settings.theme;
+  elements.fontSizeSelect.value = String(settings.fontSize);
+  elements.densitySelect.value = settings.density;
+  elements.addressModeSelect.value = settings.addressMode;
+  showAppearance();
+}
+
+function prefersLight() {
+  return window.matchMedia?.("(prefers-color-scheme: light)").matches ?? false;
+}
+
+function showAppearance() {
+  applyAppearance(state.view, {
+    root: document.documentElement,
+    body: document.body,
+    prefersLight: prefersLight(),
+  });
+}
+
+function closeSettings() {
+  elements.settingsPopover.hidden = true;
+  elements.settingsButton.setAttribute("aria-expanded", "false");
+}
+
+function toggleSettings() {
+  const open = elements.settingsPopover.hidden;
+  elements.settingsPopover.hidden = !open;
+  elements.settingsButton.setAttribute("aria-expanded", String(open));
+  if (open) {
+    elements.themeSelect.focus();
+  }
+}
+
+function installSettingsHandlers() {
+  for (const size of FONT_SIZES) {
+    const option = document.createElement("option");
+    option.value = String(size);
+    option.textContent = `${size} px`;
+    elements.fontSizeSelect.append(option);
+  }
+  elements.settingsButton.addEventListener("click", toggleSettings);
+  const choices = [
+    [elements.themeSelect, "theme", String],
+    [elements.fontSizeSelect, "fontSize", Number],
+    [elements.densitySelect, "density", String],
+    [elements.addressModeSelect, "addressMode", String],
+  ];
+  for (const [select, key, read] of choices) {
+    select.addEventListener("change", () => {
+      state.view = { ...state.view, [key]: read(select.value) };
+      showAppearance();
+      saveSettings(pageStorage("localStorage"), currentSettings());
+      renderDisasm();
+      renderInspector();
+    });
+  }
+  window.matchMedia?.("(prefers-color-scheme: light)").addEventListener?.("change", showAppearance);
+  document.addEventListener("click", (event) => {
+    if (
+      !elements.settingsPopover.hidden &&
+      !elements.settingsPopover.contains(event.target) &&
+      !elements.settingsButton.contains(event.target)
+    ) {
+      closeSettings();
+    }
+  });
+}
+
+// --- The filter of the listing and its saved filters.
+
+function renderSavedFilters(selected = "") {
+  const first = document.createElement("option");
+  first.value = "";
+  first.textContent = state.savedFilters.length ? "Saved filters" : "No saved filters";
+  elements.filterSaved.replaceChildren(
+    first,
+    ...state.savedFilters.map((saved) => {
+      const option = document.createElement("option");
+      option.value = saved.name;
+      option.textContent = saved.name;
+      return option;
+    }),
+  );
+  elements.filterSaved.value = state.savedFilters.some((saved) => saved.name === selected)
+    ? selected
+    : "";
+  elements.filterSaved.disabled = state.savedFilters.length === 0;
+  elements.filterRemove.hidden = elements.filterSaved.value === "";
+}
+
+function setFilter(query) {
+  state.filter = query;
+  if (elements.filterInput.value !== query) {
+    elements.filterInput.value = query;
+  }
+  renderDisasm();
+}
+
+function installFilterHandlers() {
+  state.savedFilters = loadFilters(pageStorage("localStorage"));
+  renderSavedFilters();
+  elements.filterInput.addEventListener("input", () => {
+    setFilter(elements.filterInput.value);
+  });
+  elements.filterSaved.addEventListener("change", () => {
+    const saved = state.savedFilters.find((entry) => entry.name === elements.filterSaved.value);
+    elements.filterRemove.hidden = !saved;
+    if (saved) {
+      elements.filterName.value = saved.name;
+      setFilter(saved.query);
+    }
+  });
+  const save = () => {
+    // Without a name the filter is saved under its own text.
+    const name = elements.filterName.value.trim() || state.filter.trim();
+    const next = saveFilter(state.savedFilters, name, state.filter);
+    if (next === state.savedFilters) {
+      elements.filterInput.focus();
+      return;
+    }
+    state.savedFilters = next;
+    storeFilters(pageStorage("localStorage"), next);
+    renderSavedFilters(name);
+  };
+  elements.filterSave.addEventListener("click", save);
+  elements.filterName.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      save();
+    }
+  });
+  elements.filterRemove.addEventListener("click", () => {
+    state.savedFilters = removeFilter(state.savedFilters, elements.filterSaved.value);
+    storeFilters(pageStorage("localStorage"), state.savedFilters);
+    elements.filterName.value = "";
+    renderSavedFilters();
+  });
+}
+
+// --- Hover preview.
+
+async function fetchPreview(address) {
+  if (!state.imageId) {
+    throw new Error("no image");
+  }
+  const response = await apiFetch(`/api/images/${state.imageId}/disasm`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(previewRequest(address)),
+  });
+  if (!response.ok) {
+    throw new Error(`preview: ${response.status}`);
+  }
+  return response.json();
+}
+
+const previews = createPreviewCache(fetchPreview);
+// The button the pointer or the focus rests on, and the timer of its preview.
+const preview = { anchor: null, timer: null };
+
+function hidePreview() {
+  clearTimeout(preview.timer);
+  preview.anchor = null;
+  preview.timer = null;
+  if (inPage) {
+    elements.previewPopover.hidden = true;
+  }
+}
+
+function previewAnchorOf(node) {
+  return node instanceof Element ? node.closest("[data-target], [data-jump-target]") : null;
+}
+
+function watchPreview(node) {
+  const anchor = previewAnchorOf(node);
+  if (anchor === preview.anchor) {
+    return;
+  }
+  hidePreview();
+  if (!anchor) {
+    return;
+  }
+  preview.anchor = anchor;
+  preview.timer = window.setTimeout(async () => {
+    const address = anchor.dataset.target ?? anchor.dataset.jumpTarget;
+    const payload = await previews.get(address);
+    if (preview.anchor === anchor && anchor.isConnected) {
+      showPreview(anchor, address, payload);
+    }
+  }, PREVIEW_DELAY_MS);
+}
+
+// Names and text of the binary go in as text, never as HTML.
+function showPreview(anchor, address, payload) {
+  const popover = elements.previewPopover;
+  const title = document.createElement("p");
+  title.className = "preview-title";
+  // The full address, and the section form when the target is in a section.
+  const relative = displayAddress(address, "relative", state.sections);
+  title.textContent = relative === address ? address : `${address} · ${relative}`;
+  const lines = previewLines(payload);
+  const body = document.createElement(lines.length ? "table" : "p");
+  if (lines.length) {
+    for (const line of lines) {
+      const row = body.insertRow();
+      const where = row.insertCell();
+      where.className = "preview-address";
+      where.textContent = shownAddress(line.address);
+      row.insertCell().textContent = line.text;
+    }
+  } else {
+    body.className = "preview-empty";
+    body.textContent = "No instructions could be decoded at this address.";
+  }
+  popover.replaceChildren(title, body);
+  popover.hidden = false;
+  const rect = anchor.getBoundingClientRect();
+  const { width, height } = popover.getBoundingClientRect();
+  const below = rect.bottom + 6;
+  const top = below + height + 4 <= window.innerHeight ? below : rect.top - height - 6;
+  popover.style.left = `${Math.max(4, Math.min(rect.left, window.innerWidth - width - 4))}px`;
+  popover.style.top = `${Math.max(4, top)}px`;
+}
+
+function installPreviewHandlers() {
+  document.addEventListener("mouseover", (event) => watchPreview(event.target));
+  document.addEventListener("focusin", (event) => watchPreview(event.target));
+  document.addEventListener("focusout", hidePreview);
+  document.addEventListener("mousedown", hidePreview);
+  document.addEventListener("scroll", hidePreview, true);
+  document.documentElement.addEventListener("mouseleave", hidePreview);
 }
 
 function persistSession() {
@@ -2358,9 +2976,18 @@ function runShortcut(action) {
     places.back();
   } else if (action === "forward") {
     places.forward();
+  } else if (action === "filter") {
+    elements.filterInput.focus();
+    elements.filterInput.select();
   } else if (action === "cancel") {
     elements.shortcutOverlay.hidden = true;
     elements.copyMenu.hidden = true;
+    closeSettings();
+    hidePreview();
+    if (state.highlight !== null) {
+      state.highlight = null;
+      renderDisasm();
+    }
     // With nothing in flight this does nothing.
     requests.cancel();
   } else if (action.startsWith("copy-")) {
@@ -2442,13 +3069,13 @@ async function restorePlace() {
 const places = inPage ? createNavigator(window, openLocation) : null;
 
 if (inPage) {
+  installEventHandlers();
   applySettings(loadSettings(pageStorage("localStorage")));
   updateTargetControls();
   updateFileSummary();
   renderDisasm();
   renderInspector();
   syncWorkbenchState();
-  installEventHandlers();
   restorePlace().catch(() => {
     // Stored state that cannot be used must not stop the page.
     forgetImage();
@@ -2586,11 +3213,29 @@ if (inPage) {
 
 // Pure helpers, for the tests in ui/test/. The page imports nothing from here.
 export {
+  ADDRESS_MODES,
   COPY_KINDS,
   DEFAULT_SETTINGS,
+  FILTER_LIMIT,
+  FONT_SIZES,
+  PREVIEW_ROWS,
   RECENT_LIMIT,
   SHORTCUTS,
   addressBigInt,
+  appearanceTokens,
+  applyAppearance,
+  createPreviewCache,
+  displayAddress,
+  filterInstructions,
+  loadFilters,
+  operandKey,
+  previewLines,
+  previewRequest,
+  removeFilter,
+  renderRenderedText,
+  saveFilter,
+  storeFilters,
+  tokenizeRendered,
   bytesFromHexRows,
   copyText,
   createNavigator,
