@@ -306,6 +306,10 @@ struct InstructionSurfaceView: View {
                 },
                 onRenameBookmark: { instruction in
                     BookmarkRenamePrompt.renameBookmark(at: instruction.address, in: store)
+                },
+                onShowReferences: { instruction in
+                    // Without an open project the key does nothing.
+                    Task { await store.showReferences(to: instruction.address) }
                 }
             )
         } else if store.disassembly?.instructions.isEmpty == false {

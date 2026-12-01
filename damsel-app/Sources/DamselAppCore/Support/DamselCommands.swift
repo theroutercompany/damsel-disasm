@@ -21,6 +21,9 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case renameBookmark = "navigation.rename_bookmark"
     case nextBookmark = "navigation.next_bookmark"
     case previousBookmark = "navigation.previous_bookmark"
+    case showReferences = "navigation.references_to"
+    case nextReference = "navigation.next_reference"
+    case previousReference = "navigation.previous_reference"
     case showDisassembly = "view.show_disassembly"
     case showPseudocode = "view.show_pseudocode"
     case showGraph = "view.show_graph"
@@ -296,6 +299,29 @@ public enum DamselCommandRegistry {
             title: "Previous Bookmark",
             menuPath: ["Navigate"],
             shortcut: DamselCommandShortcut("g", modifiers: [.command, .option, .shift])
+        ),
+        // Lists the references to the selected instruction in the open
+        // project (MAC-F10). X does the same in the listing itself. A
+        // menu item with a plain X shortcut would take the key from
+        // every text field.
+        DamselCommandDescriptor(
+            id: .showReferences,
+            title: "References to Selected Address",
+            menuPath: ["Navigate"]
+        ),
+        // Control makes the Find Next and Find Previous keys step through
+        // the listed references.
+        DamselCommandDescriptor(
+            id: .nextReference,
+            title: "Next Reference",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("g", modifiers: [.command, .control])
+        ),
+        DamselCommandDescriptor(
+            id: .previousReference,
+            title: "Previous Reference",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("g", modifiers: [.command, .control, .shift])
         ),
         DamselCommandDescriptor(
             id: .showDisassembly,

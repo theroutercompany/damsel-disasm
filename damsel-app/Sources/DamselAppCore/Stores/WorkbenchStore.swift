@@ -164,6 +164,9 @@ public final class WorkbenchStore: ObservableObject {
     /// What Undo took back since the last new edit, the newest last.
     /// Redo does the last one again.
     @Published public private(set) var annotationRedoStack: [ProjectAnnotationRedo] = []
+    /// What the References panel shows: the references to one address
+    /// of the open project (MAC-F10). Nil while the panel is closed.
+    @Published public private(set) var references: ProjectReferences?
 
     /// The server the client talks to. Another binding needs another
     /// server process, so this changes when a project is opened and
@@ -207,6 +210,14 @@ public final class WorkbenchStore: ObservableObject {
     /// that changes the annotations, that Undo, and another image or
     /// project end it.
     private var lastCommentEdit: CommentEdit?
+    /// Counts the requests for the References panel, and the images and
+    /// projects that were shown. An answer for an older count is dropped.
+    private var referencesRequestID = 0
+    /// The name filter of the request that the rows of the Functions
+    /// list came from, nil without one. With a name filter the list
+    /// leaves functions out between its rows, and then it does not tell
+    /// which function holds an address.
+    private var listedFunctionsNameFilter: String?
     private var client: (any WorkbenchAPIClient)?
     private var bootstrapTask: Task<URL, Error>?
     /// The server exited while `bootstrap` was still finishing its start.
@@ -815,7 +826,50 @@ public final class WorkbenchStore: ObservableObject {
                 return .disabled("Nothing to redo.")
             }
             return .enabled
+        case .showReferences:
+            guard project != nil else {
+                return .disabled(ProjectReferenceList.needsProjectReason)
+            }
+            guard selectedInstruction != nil else {
+                return .disabled("Select an instruction first.")
+            }
+            return .enabled
+        case .nextReference:
+            return referenceStepAvailability(.next)
+        case .previousReference:
+            return referenceStepAvailability(.previous)
         }
+    }
+
+    /// Whether Next Reference or Previous Reference can step, and why
+    /// not.
+    private func referenceStepAvailability(_ direction: FindDirection) -> DamselCommandAvailability {
+        guard project != nil else {
+            return .disabled(ProjectReferenceList.needsProjectReason)
+        }
+        guard let listed = references else {
+            return .disabled(ProjectReferenceList.notListedReason)
+        }
+        switch listed.load {
+        case .loading:
+            return .disabled(ProjectReferenceList.loadingReason)
+        case .failed:
+            return .disabled(ProjectReferenceList.failedReason)
+        case .loaded:
+            break
+        }
+        guard !listed.xrefs.isEmpty else {
+            return .disabled(ProjectReferenceList.emptyReason)
+        }
+        guard ProjectReferenceList.step(from: listed.position, direction, count: listed.xrefs.count) != nil else {
+            switch direction {
+            case .next:
+                return .disabled(ProjectReferenceList.lastReason)
+            case .previous:
+                return .disabled(ProjectReferenceList.firstReason)
+            }
+        }
+        return .enabled
     }
 
     private static let annotationsNeedProjectReason =
@@ -1366,6 +1420,7 @@ public final class WorkbenchStore: ObservableObject {
                 return
             }
             let page = ProjectFunctionList.page(from: answer, for: query)
+            listedFunctionsNameFilter = query.name
             projectFunctions = page.functions
             projectFunctionsHaveMore = page.hasMore
             projectFunctionsLoad = .loaded
@@ -2004,6 +2059,128 @@ public final class WorkbenchStore: ObservableObject {
         case let .setComment(address, text):
             return await applyComment(text, on: address, asRedo: true, in: context)
         }
+    }
+
+    // MARK: - References to an address (MAC-F10)
+
+    /// The rows of the References panel. The function of a row comes
+    /// from the rows of the Functions list, so no row needs a request.
+    /// It is nil when the list does not tell: with a name filter, or for
+    /// an address outside the pages the list shows.
+    public var referenceRows: [ProjectReferenceRow] {
+        guard let references else {
+            return []
+        }
+        let listTells = listedFunctionsNameFilter == nil
+        return references.xrefs.enumerated().map { index, xref in
+            ProjectReferenceRow(
+                index: index,
+                kind: xref.kind,
+                address: xref.from,
+                function: listTells
+                    ? ProjectReferenceList.holder(
+                        of: xref.from,
+                        in: projectFunctions,
+                        hasMore: projectFunctionsHaveMore
+                    )
+                    : nil
+            )
+        }
+    }
+
+    /// Lists the references to the selected instruction in the
+    /// References panel. Returns false without a selection or an open
+    /// project, and when the server did not answer with a list.
+    @discardableResult
+    public func showReferencesToSelection() async -> Bool {
+        guard let instruction = selectedInstruction else {
+            return false
+        }
+        return await showReferences(to: instruction.address)
+    }
+
+    /// Asks the server for the references to `address` in the open
+    /// project and shows them in the References panel, by the address
+    /// that refers. A request the server refuses shows its message in
+    /// the panel. An answer that arrives after a newer request, or after
+    /// another project or binary was opened, is dropped. Returns true
+    /// when the panel shows the answer of the server.
+    @discardableResult
+    public func showReferences(to address: UInt64) async -> Bool {
+        guard let opened = project else {
+            return false
+        }
+        referencesRequestID += 1
+        let requestID = referencesRequestID
+        guard let client else {
+            references = ProjectReferences(
+                target: address,
+                load: .failed(ProjectReferenceList.noServerMessage)
+            )
+            return false
+        }
+        references = ProjectReferences(target: address, load: .loading)
+        do {
+            let answer = try await client.projectXrefs(projectId: opened.id, to: address)
+            guard requestID == referencesRequestID, project?.id == opened.id else {
+                return false
+            }
+            references = ProjectReferences(
+                target: address,
+                load: .loaded,
+                xrefs: ProjectReferenceList.ordered(answer)
+            )
+            return true
+        } catch {
+            guard requestID == referencesRequestID, project?.id == opened.id else {
+                return false
+            }
+            references = ProjectReferences(target: address, load: .failed(error.localizedDescription))
+            return false
+        }
+    }
+
+    /// Closes the References panel. An answer that is still on its way
+    /// is dropped.
+    public func closeReferences() {
+        referencesRequestID += 1
+        references = nil
+    }
+
+    /// Goes to the address of the row `index` of the References panel on
+    /// the jump path: a row of the listing is selected in place, any
+    /// other address is decoded, and the place it left becomes a Back
+    /// entry. The row becomes the place Next Reference and Previous
+    /// Reference step from. Returns false when the jump did not happen.
+    @discardableResult
+    public func openReference(at index: Int) async -> Bool {
+        guard let listed = references, listed.xrefs.indices.contains(index) else {
+            return false
+        }
+        let requestID = referencesRequestID
+        guard await jumpReportingResult(to: listed.xrefs[index].from) else {
+            return false
+        }
+        // The panel can have another list after a jump that decoded.
+        if requestID == referencesRequestID, references != nil {
+            references?.position = index
+        }
+        return true
+    }
+
+    /// Goes to the reference after or before the one that was gone to
+    /// last, in the order of the panel. Without one, Next goes to the
+    /// first reference and Previous to the last. A step stops at the
+    /// ends of the list. Returns false when there is no such reference
+    /// or the jump did not happen.
+    @discardableResult
+    public func selectReference(_ direction: FindDirection) async -> Bool {
+        guard let listed = references,
+              let index = ProjectReferenceList.step(from: listed.position, direction, count: listed.xrefs.count)
+        else {
+            return false
+        }
+        return await openReference(at: index)
     }
 
     public func loadFile(_ url: URL) async {
@@ -2793,6 +2970,10 @@ public final class WorkbenchStore: ObservableObject {
         annotationRedoStack = []
         lastCommentEdit = nil
         annotationEpoch += 1
+        // The references belong to the project that was shown.
+        references = nil
+        referencesRequestID += 1
+        listedFunctionsNameFilter = nil
         targetKind = .section
         selectedSection = upload.defaultSection ?? upload.sections.first?.name ?? ""
         symbolText = ""

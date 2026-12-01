@@ -27,9 +27,11 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
     var onShowTargetInHex: (InstructionRow) -> Void
     var onToggleBookmark: (InstructionRow) -> Void
     var onRenameBookmark: (InstructionRow) -> Void
+    /// Lists the references to an instruction (MAC-F10).
+    var onShowReferences: (InstructionRow) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(
+        let coordinator = Coordinator(
             onSelect: onSelect,
             routeForInstruction: routeForInstruction,
             onFollow: onFollow,
@@ -38,6 +40,8 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             onToggleBookmark: onToggleBookmark,
             onRenameBookmark: onRenameBookmark
         )
+        coordinator.onShowReferences = onShowReferences
+        return coordinator
     }
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -63,6 +67,10 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         // Return and a double-click follow the row's target (MAC-F04).
         tableView.followSelection = {
             context.coordinator.followSelectedRow()
+        }
+        // X lists the references to the selected row (MAC-F10).
+        tableView.showReferencesOfSelection = {
+            context.coordinator.showReferencesOfSelectedRow()
         }
         // The arrow keys step over the label lines, and a label line has
         // no menu (MAC-F13).
@@ -234,6 +242,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         context.coordinator.onShowTargetInHex = onShowTargetInHex
         context.coordinator.onToggleBookmark = onToggleBookmark
         context.coordinator.onRenameBookmark = onRenameBookmark
+        context.coordinator.onShowReferences = onShowReferences
 
         if rowsChanged {
             // Every row has the height of the style (MAC-F21).
@@ -286,6 +295,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         var onShowTargetInHex: (InstructionRow) -> Void
         var onToggleBookmark: (InstructionRow) -> Void
         var onRenameBookmark: (InstructionRow) -> Void
+        var onShowReferences: (InstructionRow) -> Void = { _ in }
         weak var tableView: NSTableView?
         /// True until the first update after the table was created.
         var needsInitialScroll = true
@@ -640,6 +650,15 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             onFollow(instruction)
         }
 
+        func showReferencesOfSelectedRow() {
+            guard let tableView,
+                  let instruction = instructionShown(atRow: tableView.selectedRow)
+            else {
+                return
+            }
+            onShowReferences(instruction)
+        }
+
         @objc func followTarget(_ sender: Any?) {
             guard let instruction = clickedInstruction else {
                 return
@@ -958,6 +977,8 @@ final class ListingLabelRowView: NSTableRowView {
 private final class InstructionNSTableView: NSTableView {
     var copySelection: (() -> Void)?
     var followSelection: (() -> Void)?
+    /// Lists the references to the selected row.
+    var showReferencesOfSelection: (() -> Void)?
     /// Moves the selection for an arrow key. False leaves the key to the
     /// table.
     var moveSelection: ((ListingLayout.Step) -> Bool)?
@@ -970,6 +991,11 @@ private final class InstructionNSTableView: NSTableView {
         let isReturn = event.keyCode == 36 || event.keyCode == 76
         if isReturn, modifiers.isEmpty {
             followSelection?()
+            return
+        }
+        // X without a modifier lists the references to the selected row.
+        if modifiers.isEmpty, ProjectReferenceList.isListingKey(event.charactersIgnoringModifiers) {
+            showReferencesOfSelection?()
             return
         }
         // Up and Down without a modifier step over the label lines.

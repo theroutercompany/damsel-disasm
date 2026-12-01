@@ -40,6 +40,13 @@ struct InspectorPane: View {
                         .padding(18)
                 }
             }
+            if store.references != nil {
+                // The references to an address of the open project
+                // (MAC-F10). They stay while the selection moves.
+                Divider()
+                ProjectReferencesPane(store: store)
+                    .frame(height: 240)
+            }
         }
         .background(Color(nsColor: .underPageBackgroundColor))
         // The jump buttons read the store for their target previews.

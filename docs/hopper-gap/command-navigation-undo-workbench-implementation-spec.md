@@ -137,6 +137,9 @@ Current strengths:
   Find Next, and Find Previous.
 - Navigate menu supports Toggle Bookmark, Rename Bookmark, Next Bookmark,
   and Previous Bookmark.
+- Navigate menu supports References to Selected Address, Next Reference,
+  and Previous Reference. They need an open project. The X key lists the
+  references to the selected row of the listing.
 - View menu supports Split Listing and Pseudocode and Show Symbol Labels.
   Show Symbol Labels shows or hides the label lines of the listing and has
   no shortcut.
