@@ -181,4 +181,20 @@ fn prefix_is_literal() {
         store.fact_payloads(source, "tag", "call").unwrap(),
         vec!["call|x"]
     );
+
+    // A NUL in the payload or the prefix is a character like any other.
+    put(&mut store, source, Some("function:0x2"), "raw", "a\0b");
+    put(&mut store, source, Some("function:0x2"), "raw", "a\0c");
+    put(&mut store, source, Some("function:0x2"), "raw", "ab");
+    for prefix in ["a", "a\0", "a\0b", "\0"] {
+        assert_eq!(
+            sorted(store.fact_payloads(source, "raw", prefix).unwrap()),
+            by_filter(&store, source, "raw", prefix),
+            "prefix {prefix:?}"
+        );
+    }
+    assert_eq!(
+        sorted(store.fact_payloads(source, "raw", "a\0").unwrap()),
+        vec!["a\0b", "a\0c"]
+    );
 }

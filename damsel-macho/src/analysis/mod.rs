@@ -6,6 +6,9 @@ pub mod recovery;
 pub mod strings;
 pub mod xrefs;
 
+#[cfg(test)]
+mod pipeline_tests;
+
 pub use ingest::{
     IngestError, IngestOptions, IngestOutcome, ingest_binary_image,
     ingest_binary_image_with_options, ingest_projected_cache_image,
