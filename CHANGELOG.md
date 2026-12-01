@@ -127,6 +127,10 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
+- `damsel identify` and `damsel corpus-export` fingerprint the functions
+  of an arm64 ELF from arm64 instructions. They decoded every ELF
+  function as x86_64, so the instruction count, call count and
+  constants of an arm64 function were noise.
 - Readable Swift names (the `swift` command, the `functions` listing)
   are now read by the Swift project's own demangler (vendored by the
   `symbolic-demangle` crate) and no longer name a different entity. The
