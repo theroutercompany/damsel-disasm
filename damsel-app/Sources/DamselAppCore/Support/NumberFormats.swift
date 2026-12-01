@@ -127,8 +127,9 @@ public enum NumberFormats {
         return subjects
     }
 
-    /// A 64-bit unsigned value arrives as a number or as an exact string.
-    /// A signed value stays a number, and its bits are two's complement.
+    /// A 64-bit unsigned value arrives as a number or as an exact hex
+    /// string. A signed number gives its two's complement bits. A signed
+    /// value sent as decimal text is not read here; its `value_hex` is.
     private static func bits(of field: JSONValue) -> UInt64? {
         switch field {
         case let .unsigned(value):

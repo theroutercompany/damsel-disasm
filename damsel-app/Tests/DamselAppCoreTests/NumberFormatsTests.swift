@@ -131,7 +131,12 @@ final class NumberFormatsTests: XCTestCase {
             NumberFormats.bits(ofOperand: .object(["value": .string("0xffffffffffffffff")])),
             UInt64.max
         )
-        // A signed value stays a JSON number. Its bits are two's complement.
+        // A signed value sent as decimal text is read from its hex form.
+        XCTAssertEqual(
+            NumberFormats.bits(ofOperand: .object(["value": .string("-5"), "value_hex": .string("0xfffffffffffffffb")])),
+            0xffff_ffff_ffff_fffb
+        )
+        // A signed JSON number gives its two's complement bits.
         XCTAssertEqual(
             NumberFormats.bits(ofOperand: .object(["value": .signed(-5)])),
             0xffff_ffff_ffff_fffb

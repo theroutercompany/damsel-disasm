@@ -1055,7 +1055,9 @@ private extension View {
     /// Shows the preview of `address` while the pointer rests on the view
     /// (MAC-F17).
     func targetPreview(_ address: UInt64) -> some View {
-        modifier(TargetPreviewHover(address: address))
+        // The identity follows the address, so a row reused for another
+        // target starts without the old target's pending preview.
+        modifier(TargetPreviewHover(address: address)).id(address)
     }
 }
 
@@ -1099,8 +1101,8 @@ private struct TargetPreviewHover: ViewModifier {
         guard !Task.isCancelled else {
             return
         }
-        let loaded = await store.targetPreview(for: address)
-        guard !Task.isCancelled else {
+        // Nothing is shown when the preview could not be loaded.
+        guard let loaded = await store.targetPreview(for: address), !Task.isCancelled else {
             return
         }
         preview = loaded
