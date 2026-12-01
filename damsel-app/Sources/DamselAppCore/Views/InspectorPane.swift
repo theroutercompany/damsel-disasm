@@ -18,7 +18,11 @@ struct InspectorPane: View {
                         analysisTargetUseSection(instruction, analysis: store.disassembly?.analysis)
                         incomingXrefSection(instruction, analysis: store.disassembly?.analysis)
                         jumpTableSection(instruction, analysis: store.disassembly?.analysis)
-                        payloadSection("Operands", values: instruction.structuredOperands ?? [])
+                        payloadSection(
+                            "Operands",
+                            values: instruction.structuredOperands ?? [],
+                            describe: OperandText.description(of:)
+                        )
                         payloadSection("Annotations", values: instruction.annotations)
                         recoveredValueSection(
                             instruction,
@@ -261,13 +265,17 @@ struct InspectorPane: View {
         analysis?.recoveredValues.filter { $0.instructionAddress == instruction.address } ?? []
     }
 
-    private func payloadSection(_ title: String, values: [JSONValue]) -> some View {
+    private func payloadSection(
+        _ title: String,
+        values: [JSONValue],
+        describe: @escaping (JSONValue) -> String = { $0.compactDescription }
+    ) -> some View {
         InspectorSection(title: title) {
             if values.isEmpty {
                 EmptyDetail("None")
             } else {
                 ForEach(Array(values.enumerated()), id: \.offset) { _, value in
-                    Text(value.compactDescription)
+                    Text(describe(value))
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.primary)
                         .textSelection(.enabled)
