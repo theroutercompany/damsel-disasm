@@ -1948,7 +1948,7 @@ function displayAddress(value, mode, sections) {
 
 // --- The go-to box.
 
-const INTEGER_TEXT = "(0x[0-9a-f_]+|[0-9][0-9_]*)";
+const INTEGER_TEXT = "(0x[0-9a-f][0-9a-f_]*|[0-9][0-9_]*)";
 const GOTO_SECTION = new RegExp(`^(.*\\S)\\s*:\\s*${INTEGER_TEXT}$`, "i");
 const GOTO_OFFSET = new RegExp(`^(.*\\S)\\s*\\+\\s*${INTEGER_TEXT}$`, "i");
 
@@ -1974,9 +1974,17 @@ function parseGoto(text, sections) {
   }
   const inSection = GOTO_SECTION.exec(typed);
   if (inSection && Array.isArray(sections)) {
-    const section = sections.find(
-      (candidate) => candidate?.name === inSection[1] || candidate?.shortName === inSection[1],
-    );
+    // The full name is exact. A short name can belong to several segments.
+    const named = sections.filter((candidate) => candidate?.name === inSection[1]);
+    const short = sections.filter((candidate) => candidate?.shortName === inSection[1]);
+    if (named.length === 0 && short.length > 1) {
+      return error(
+        `${inSection[1]} is in more than one segment: use ${short
+          .map((candidate) => candidate.name)
+          .join(" or ")}.`,
+      );
+    }
+    const section = named[0] ?? short[0];
     const start = addressBigInt(section?.address);
     const size = addressBigInt(section?.size);
     const offset = addressBigInt(inSection[2]);
@@ -1990,8 +1998,11 @@ function parseGoto(text, sections) {
     }
   }
   const withOffset = GOTO_OFFSET.exec(typed);
-  const offset = withOffset ? addressBigInt(withOffset[2]) : null;
-  if (offset !== null) {
+  if (withOffset) {
+    const offset = addressBigInt(withOffset[2]);
+    if (offset === null) {
+      return error(`The offset ${withOffset[2]} does not fit in 64 bits.`);
+    }
     return { kind: "symbol", name: withOffset[1], offset: `0x${offset.toString(16)}` };
   }
   return { kind: "symbol", name: typed, offset: "0x0" };
@@ -2037,6 +2048,37 @@ function hexRequest(address, sections, rows = HEX_ROWS) {
     return { address: `0x${first.toString(16)}`, length: Number(left < wanted ? left : wanted) };
   }
   return null;
+}
+
+// True if the rows of `payload` hold every byte of the instruction at
+// `address`. Then the pane can mark it without asking the server again.
+function hexCovers(payload, address, size) {
+  const from = addressBigInt(address);
+  if (from === null || !Array.isArray(payload?.rows)) {
+    return false;
+  }
+  const length = Number.isInteger(Number(size)) && Number(size) > 0 ? BigInt(Number(size)) : 1n;
+  let next = null;
+  let reached = false;
+  for (const row of payload.rows) {
+    const start = addressBigInt(row?.address);
+    if (start === null || !Array.isArray(row.hex)) {
+      continue;
+    }
+    if (next !== null && start !== next) {
+      // A gap: only rows that follow one another count.
+      reached = false;
+    }
+    const end = start + BigInt(row.hex.length);
+    if (from >= start && from < end) {
+      reached = true;
+    }
+    if (reached && from + length <= end) {
+      return true;
+    }
+    next = end;
+  }
+  return false;
 }
 
 // The rows of the hex pane from an answer of the hex route. A byte is
@@ -2707,7 +2749,7 @@ function installEventHandlers() {
       meta: event.metaKey,
       typing: isTextEntry(event.target),
       repeat: event.repeat,
-      modal: !elements.shortcutOverlay.hidden,
+      modal: !elements.shortcutOverlay.hidden || !elements.gotoOverlay.hidden,
       prefix: state.keyPrefix,
     });
     state.keyPrefix = prefix;
@@ -2960,7 +3002,15 @@ function installFilterHandlers() {
 
 // --- The go-to box.
 
+// `ticket` names the newest thing the user did in the box. An answer that
+// comes back for an older ticket is dropped.
+const gotoBox = { ticket: 0, opener: null };
+
 function openGoto() {
+  gotoBox.ticket += 1;
+  if (elements.gotoOverlay.hidden) {
+    gotoBox.opener = document.activeElement;
+  }
   elements.gotoOverlay.hidden = false;
   elements.gotoMessage.textContent = "";
   elements.gotoInput.focus();
@@ -2968,7 +3018,18 @@ function openGoto() {
 }
 
 function closeGoto() {
+  gotoBox.ticket += 1;
+  if (elements.gotoOverlay.hidden) {
+    return;
+  }
   elements.gotoOverlay.hidden = true;
+  // The focus goes back to where it was, not to a field that no longer shows.
+  elements.gotoInput.blur();
+  const opener = gotoBox.opener;
+  gotoBox.opener = null;
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus();
+  }
 }
 
 // Where `name` starts, from a decode of its first row. Null if the file has
@@ -3013,14 +3074,17 @@ async function submitGoto() {
     return;
   }
   say("Looking up the symbol.");
+  gotoBox.ticket += 1;
+  const ticket = gotoBox.ticket;
   const imageId = state.imageId;
   const start = await symbolStart(place.name);
-  if (imageId !== state.imageId || elements.gotoOverlay.hidden) {
-    // Another file was loaded, or the box was closed, while the answer came.
+  if (ticket !== gotoBox.ticket || imageId !== state.imageId) {
+    // The user typed, asked again, closed the box or loaded another file
+    // while the answer came.
     return;
   }
   if (start === null) {
-    say(`This file has no symbol ${place.name}.`);
+    say(`No symbol ${place.name} could be decoded in this file.`);
     return;
   }
   const address = gotoSymbolAddress(start, place.offset);
@@ -3049,6 +3113,7 @@ function installGotoHandlers() {
   });
   let timer = null;
   elements.gotoInput.addEventListener("input", () => {
+    gotoBox.ticket += 1;
     elements.gotoMessage.textContent = "";
     clearTimeout(timer);
     // Names are suggested; a number or an offset needs none.
@@ -3068,8 +3133,9 @@ function installGotoHandlers() {
 
 // --- The hex pane.
 
-// The last answer of the hex route, and the request it answers.
-const hexHeld = { key: null, payload: null, wanted: null };
+// The rows the pane holds, the image they are of, the request under way and
+// its number. An answer to an older request is dropped.
+const hexHeld = { imageId: null, payload: null, pending: null, sequence: 0 };
 
 function toggleHex() {
   state.view = { ...state.view, hex: !state.view.hex };
@@ -3106,52 +3172,83 @@ function drawHex(rows, message) {
   );
 }
 
-// Shows the bytes around the selected row, if the pane is on. The bytes are
-// asked for again only when the selection leaves the rows that are held.
+// Draws the pane from the rows that are held, for the row that is selected
+// now. False if the held rows do not hold that row's bytes.
+function drawHeldHex({ whatever = false } = {}) {
+  const instruction = state.disasm?.instructions?.[state.selectedInstructionIndex];
+  if (!state.imageId || !instruction) {
+    drawHex([], "Select a row to see its bytes.");
+    return true;
+  }
+  if (hexRequest(instruction.address, state.sections) === null) {
+    drawHex([], "This address is not inside a section of the file.");
+    return true;
+  }
+  const held = hexHeld.imageId === state.imageId ? hexHeld.payload : null;
+  if (!whatever && !hexCovers(held, instruction.address, instruction.size)) {
+    return false;
+  }
+  const rows = hexView(held, instruction);
+  drawHex(rows, rows.length ? "" : "The file holds no bytes for this address.");
+  return true;
+}
+
+// Shows the bytes around the selected row, if the pane is on. The server is
+// asked only when the selection leaves the rows that are held, and once per
+// window of rows.
 async function renderHex() {
   const on = Boolean(state.view?.hex);
   elements.hexPane.hidden = !on;
   elements.hexButton.setAttribute("aria-pressed", String(on));
-  if (!on) {
+  elements.body.dataset.hex = on ? "on" : "off";
+  if (!on || drawHeldHex()) {
     return;
   }
-  const instruction = state.disasm?.instructions?.[state.selectedInstructionIndex];
-  if (!state.imageId || !instruction) {
-    hexHeld.wanted = null;
-    drawHex([], "Select a row to see its bytes.");
-    return;
-  }
+  const instruction = state.disasm.instructions[state.selectedInstructionIndex];
   const request = hexRequest(instruction.address, state.sections);
-  if (request === null) {
-    hexHeld.wanted = null;
-    drawHex([], "This address is not inside a section of the file.");
+  const imageId = state.imageId;
+  const key = `${imageId}:${request.address}:${request.length}`;
+  if (hexHeld.pending === key) {
+    // The answer under way is drawn for whatever row is selected by then.
     return;
   }
-  const key = `${state.imageId}:${request.address}:${request.length}`;
-  hexHeld.wanted = key;
-  if (hexHeld.key !== key) {
-    let payload = null;
-    try {
-      const response = await apiFetch(
-        `/api/images/${state.imageId}/hex?address=${request.address}&length=${request.length}`,
-      );
-      payload = response.ok ? await response.json() : null;
-    } catch (error) {
-      payload = null;
-    }
-    if (hexHeld.wanted !== key) {
-      // The selection moved on while the answer came.
-      return;
-    }
-    if (payload === null) {
-      hexHeld.key = null;
-      drawHex([], "The bytes could not be read.");
-      return;
-    }
-    hexHeld.key = key;
-    hexHeld.payload = payload;
+  hexHeld.pending = key;
+  hexHeld.sequence += 1;
+  const sequence = hexHeld.sequence;
+  let payload = null;
+  try {
+    const response = await apiFetch(
+      `/api/images/${imageId}/hex?address=${request.address}&length=${request.length}`,
+    );
+    payload = response.ok ? await response.json() : null;
+  } catch (error) {
+    payload = null;
   }
-  drawHex(hexView(hexHeld.payload, instruction), "");
+  if (sequence !== hexHeld.sequence) {
+    // A newer request replaced this one.
+    return;
+  }
+  hexHeld.pending = null;
+  if (imageId !== state.imageId || !state.view?.hex) {
+    return;
+  }
+  if (payload === null) {
+    drawHex([], "The bytes could not be read.");
+    return;
+  }
+  hexHeld.imageId = imageId;
+  hexHeld.payload = payload;
+  // The selection may have moved while the answer came: draw the row that
+  // is selected now. If it left these rows, ask once more.
+  if (!drawHeldHex()) {
+    const now = state.disasm?.instructions?.[state.selectedInstructionIndex];
+    const again = now ? hexRequest(now.address, state.sections) : null;
+    if (again && `${imageId}:${again.address}:${again.length}` !== key) {
+      renderHex();
+    } else {
+      drawHeldHex({ whatever: true });
+    }
+  }
 }
 
 // --- Hover preview.
@@ -3598,6 +3695,7 @@ if (inPage) {
 export {
   HEX_ROWS,
   gotoSymbolAddress,
+  hexCovers,
   hexRequest,
   hexView,
   parseGoto,

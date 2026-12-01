@@ -284,6 +284,23 @@ test("hex_highlights_selection", async () => {
       { address: "0x100000490", hex: ["6f", "00", "c0", "03"], ascii: "o..." },
     ],
   };
+  // The held rows are enough while they hold every byte of the selected
+  // instruction; then the server is not asked again.
+  const { hexCovers } = await loadApp();
+  assert.equal(hexCovers(payload, "0x100000480", 4), true);
+  assert.equal(hexCovers(payload, 0x10000048e, 4), true);
+  assert.equal(hexCovers(payload, "0x100000490", 4), true);
+  assert.equal(hexCovers(payload, "0x100000492", 4), false);
+  assert.equal(hexCovers(payload, "0x100000494", 4), false);
+  assert.equal(hexCovers(payload, "0x10000047c", 4), false);
+  assert.equal(hexCovers(payload, "0x100000493", undefined), true);
+  assert.equal(hexCovers(payload, "main", 4), false);
+  assert.equal(hexCovers(null, "0x100000480", 4), false);
+  // Rows that do not follow one another do not hold an instruction between them.
+  const gap = { rows: [payload.rows[0], { address: "0x1000004a0", hex: ["00", "00", "00", "00"] }] };
+  assert.equal(hexCovers(gap, "0x10000048e", 4), false);
+  assert.equal(hexCovers(gap, "0x1000004a0", 4), true);
+
   // The bytes of the selected instruction are marked, across a row border.
   const rows = hexView(payload, { address: "0x10000048e", size: 4 });
   assert.equal(rows.length, 2);

@@ -1228,7 +1228,7 @@ body[data-density="compact"] .instruction-target {
    the listing scrolls. */
 .hex-pane {
   position: fixed;
-  z-index: 15;
+  z-index: 11;
   bottom: 16px;
   left: 50%;
   transform: translateX(-50%);
@@ -1282,9 +1282,7 @@ body[data-density="compact"] .instruction-target {
   cursor: default;
 }
 
-@media (max-width: 80rem) {
-  /* Above the status and load widgets, which take the bottom here. */
-  .hex-pane {
-    bottom: 11rem;
-  }
+/* Room under the last rows, so that the pane never keeps them covered. */
+body[data-hex="on"] .table-shell {
+  padding-bottom: 24rem;
 }

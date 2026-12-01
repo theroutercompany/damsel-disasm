@@ -574,6 +574,20 @@ test("goto_parses_forms", async () => {
   assert.match(parseGoto("__text:0x100", sections).message, /__text/);
   assert.match(parseGoto("__text:0x100", sections).message, /0x100/);
 
+  assert.match(parseGoto("0x_", sections).message, /not a number/);
+  // An offset that is too large is said to be so; it is not a symbol name.
+  assert.match(parseGoto("_main+0x100000000000000000", sections).message, /offset/i);
+  // A short name that two segments share has to be written in full.
+  const twice = [
+    { name: "__TEXT:__const", shortName: "__const", address: 0x1000, size: 16 },
+    { name: "__DATA:__const", shortName: "__const", address: 0x2000, size: 16 },
+  ];
+  const ambiguous = parseGoto("__const:0x4", twice);
+  assert.equal(ambiguous.kind, "error");
+  assert.match(ambiguous.message, /__TEXT:__const/);
+  assert.match(ambiguous.message, /__DATA:__const/);
+  assert.deepEqual(parseGoto("__DATA:__const:0x4", twice), address("0x2004"));
+
   // The place of symbol+offset once the symbol is known; none past 64 bits.
   assert.equal(gotoSymbolAddress("0x1000004a0", "0x24"), "0x1000004c4");
   assert.equal(gotoSymbolAddress(0x1000, "0x0"), "0x1000");
