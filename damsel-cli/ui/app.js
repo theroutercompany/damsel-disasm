@@ -1950,6 +1950,13 @@ function createNavigator(win, onLocation) {
         win.history.pushState({ address: place }, "", url);
       }
     },
+    // A jump inside the listing, from the row `from` to the row `to`,
+    // with no decode: both are places, so that back returns to the row
+    // that was left and not to the decode before it.
+    hop(from, to) {
+      this.visit(from);
+      this.visit(to);
+    },
     back: () => win.history.back(),
     forward: () => win.history.forward(),
   };
@@ -5511,8 +5518,7 @@ function callAct(act, index) {
       callGraph.toggle(row.path);
     }
   } else if (act === "open") {
-    const name = row.name ?? (callName(row, null, state.sections).kind === "stub" ? null : null);
-    goToCall(row.address, { address: row.address, name });
+    goToCall(row.address, { address: row.address, name: row.name });
   } else if (act === "site") {
     if (row.sites?.[0]) {
       goToCall(row.sites[0]);
@@ -5535,7 +5541,20 @@ function goToCall(address, pin = null) {
     return;
   }
   callBox.pin = pin === null ? null : { ...pin, until: Date.now() + 5000, landed: false };
+  const rowAddress = () =>
+    normalAddress(
+      formatAddress(state.disasm?.instructions?.[state.selectedInstructionIndex]?.address),
+    );
+  const from = rowAddress();
   showAddress(address);
+  if (rowAddress() === address) {
+    // The listing had the row: no decode records the place, so the row
+    // left and the row reached go into the history here.
+    places.hop(from, address);
+  } else {
+    // A decode is on its way and records where it lands.
+    places.visit(from);
+  }
 }
 
 // The function of the cursor for the panel, `{ address, name }`, or null.
