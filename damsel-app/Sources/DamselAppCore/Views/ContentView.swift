@@ -113,6 +113,7 @@ public struct ContentView: View {
                 isPresented: $isCommandPalettePresented,
                 performCommand: performPaletteCommand,
                 jumpToAddress: jumpToAddress,
+                jumpToSymbol: jumpToSymbol,
                 openSection: openSection,
                 selectInstruction: selectInstruction
             )
@@ -284,6 +285,10 @@ public struct ContentView: View {
 
     private func jumpToAddress(_ address: UInt64) {
         Task { await store.jump(to: address) }
+    }
+
+    private func jumpToSymbol(_ name: String) {
+        Task { await store.jumpToSymbol(name) }
     }
 
     private func openSection(_ sectionName: String) {
