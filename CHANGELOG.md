@@ -126,6 +126,16 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
+- Readable Swift names (the `swift` command, the `functions` listing)
+  no longer name a different entity: an identifier spelled with a word
+  substitution (`appendInterpolation` read as `append`), a member of a
+  nested type or of an extension, a local function and an operator
+  have no readable name; metadata, witnesses and value operations of a
+  type say what they are (`swift_rich.Rect (type metadata)`) instead of
+  reading as the type; thunks say so (`Swift.print (default argument
+  1)`); a static getter keeps `.getter`; a private declaration is read
+  past its discriminator; an initializer names its type, not its first
+  argument label (`swift_rich.Rect(init)`, was `swift_rich.Rect.w(init)`).
 - ELF loader: the strings copied out of a file (symbol names with
   their versions, relocation names, dynamic strings, section names) are
   each bounded by twice the file size, and the reading to find their
