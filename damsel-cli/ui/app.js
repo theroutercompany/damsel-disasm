@@ -95,7 +95,6 @@ const state = {
   lastFileName: null,
   disasm: null,
   selectedInstructionIndex: 0,
-  symbolLookupTimer: null,
   // The `detail` of the last click on the run button that was acted on.
   lastRunClickCount: null,
   // The File behind `imageId`, kept so that it can be loaded again.
@@ -125,7 +124,9 @@ const elements = !inPage ? {} : {
   banner: document.getElementById("banner"),
   sectionSelect: document.getElementById("section-select"),
   symbolInput: document.getElementById("symbol-input"),
+  symbolSuggest: document.getElementById("symbol-suggest"),
   symbolSuggestions: document.getElementById("symbol-suggestions"),
+  symbolCount: document.getElementById("symbol-count"),
   addressInput: document.getElementById("address-input"),
   fromInput: document.getElementById("from-input"),
   toInput: document.getElementById("to-input"),
@@ -175,7 +176,9 @@ const elements = !inPage ? {} : {
   gotoOverlay: document.getElementById("goto-overlay"),
   gotoForm: document.getElementById("goto-form"),
   gotoInput: document.getElementById("goto-input"),
+  gotoSuggest: document.getElementById("goto-suggest"),
   gotoSuggestions: document.getElementById("goto-suggestions"),
+  gotoCount: document.getElementById("goto-count"),
   gotoMessage: document.getElementById("goto-message"),
   noteOverlay: document.getElementById("note-overlay"),
   noteForm: document.getElementById("note-form"),
@@ -633,6 +636,9 @@ function forgetImage() {
   state.recent = [];
   state.bookmarks = [];
   state.highlight = null;
+  // The names held are those of the file that goes.
+  suggest.symbol?.clear();
+  suggest.goto?.clear();
   closeXrefs();
   forgetCalls();
   previews.clear();
@@ -660,6 +666,9 @@ function adoptImage(image) {
   state.recent = loadRecent(pageStorage("localStorage"), state.fileName);
   state.bookmarks = loadBookmarks(pageStorage("localStorage"), state.fileName);
   state.highlight = null;
+  // The names held are those of the file that goes.
+  suggest.symbol?.clear();
+  suggest.goto?.clear();
   closeXrefs();
   forgetCalls();
   previews.clear();
@@ -680,32 +689,320 @@ function populateSections() {
   }
 }
 
-async function fetchSymbolSuggestions(
-  input = elements.symbolInput,
-  list = elements.symbolSuggestions,
-) {
-  if (!state.imageId || !input.value.trim()) {
-    list.innerHTML = "";
-    return;
-  }
+// --- The ranked symbol search.
 
-  const query = new URLSearchParams({
-    q: input.value.trim(),
-    limit: "20",
+// Rows of one answer, and the wait after a key before the server is asked.
+const SYMBOL_SEARCH_LIMIT = 50;
+const SYMBOL_SEARCH_DELAY = 180;
+
+// `name` cut into the parts a search matched and the parts between them:
+// `[{ text, marked }]`, in order, which join to `name`. `ranges` are the
+// server's `[start, end)` pairs, counted in characters (Unicode scalar
+// values), not in UTF-16 code units. A pair that is malformed, empty, past
+// the end of the name or that starts before the end of the pair before it
+// is ignored.
+function matchParts(name, ranges) {
+  if (typeof name !== "string" || name === "") {
+    return [];
+  }
+  const characters = Array.from(name);
+  const parts = [];
+  const add = (from, to, marked) => {
+    if (to <= from) {
+      return;
+    }
+    const text = characters.slice(from, to).join("");
+    const last = parts[parts.length - 1];
+    if (last !== undefined && last.marked === marked) {
+      last.text += text;
+    } else {
+      parts.push({ text, marked });
+    }
+  };
+  let done = 0;
+  for (const range of Array.isArray(ranges) ? ranges : []) {
+    if (!Array.isArray(range) || range.length !== 2) {
+      continue;
+    }
+    const [start, end] = range;
+    if (
+      !Number.isInteger(start) ||
+      !Number.isInteger(end) ||
+      start < done ||
+      end <= start ||
+      end > characters.length
+    ) {
+      continue;
+    }
+    add(done, start, false);
+    add(start, end, true);
+    done = end;
+  }
+  add(done, characters.length, false);
+  return parts;
+}
+
+// The request for the symbols of image `imageId` that `query` is a
+// subsequence of, best first.
+function symbolSearchRequest(imageId, query, limit = SYMBOL_SEARCH_LIMIT) {
+  const params = new URLSearchParams({
+    q: String(query).trim(),
+    mode: "fuzzy",
+    limit: String(limit),
   });
-  const response = await apiFetch(`/api/images/${state.imageId}/symbols?${query.toString()}`);
-  if (!response.ok) {
-    return;
-  }
+  return `/api/images/${encodeURIComponent(imageId)}/symbols?${params}`;
+}
 
-  const payload = await response.json();
-  list.innerHTML = "";
-  for (const symbol of payload.symbols || []) {
-    const option = document.createElement("option");
-    option.value = symbol;
-    list.append(option);
+// The answer to `symbolSearchRequest` as the page holds it: `{ rows: [{
+// name, ranges }], total, truncated }`, the rows in the server's order.
+// `total` is how many names match in all, `truncated` that the server did
+// not match every name of the file. Null for anything else.
+function symbolSearchAnswer(payload) {
+  if (payload === null || typeof payload !== "object" || !Array.isArray(payload.symbols)) {
+    return null;
+  }
+  const rows = [];
+  for (const symbol of payload.symbols) {
+    const name = symbol !== null && typeof symbol === "object" ? symbol.name : null;
+    if (typeof name === "string" && name !== "") {
+      rows.push({ name, ranges: Array.isArray(symbol.ranges) ? symbol.ranges : [] });
+    }
+  }
+  const total =
+    Number.isInteger(payload.total) && payload.total >= rows.length ? payload.total : rows.length;
+  return { rows, total, truncated: payload.truncated === true };
+}
+
+// The line under the list: how many names match, and what is left out.
+function symbolCountText(answer) {
+  if (answer === null || typeof answer !== "object" || !Array.isArray(answer.rows)) {
+    return "";
+  }
+  const shown = answer.rows.length;
+  const total = answer.total;
+  let text;
+  if (total === 0) {
+    text = "No name matches.";
+  } else if (shown < total) {
+    text = `The best ${shown} of ${total} names that match.`;
+  } else {
+    text = total === 1 ? "1 name matches." : `${total} names match.`;
+  }
+  return answer.truncated ? `${text} Not every name of the file was searched.` : text;
+}
+
+// The row a key moves to in a list of `count` suggestions from row `at`,
+// or null for a key that is the field's own (Home and End move the caret).
+function suggestStep(count, at, key) {
+  return ["ArrowDown", "ArrowUp", "PageDown", "PageUp"].includes(key)
+    ? stringsStep(count, at, key)
+    : null;
+}
+
+// The search behind one field. `type(text)` is called for each change of
+// the field: the server is asked through `ask(query, signal)` once no key
+// has come for `delay` ms, and `show(answer, query)` is told the answer
+// only if nothing was typed meanwhile; a request still in flight is given
+// up. An empty query, a failure and an `ask` with no answer show null.
+// `cancel()` gives up the wait and the request and shows nothing.
+function createSymbolSearch({
+  ask,
+  show,
+  delay = SYMBOL_SEARCH_DELAY,
+  timers = { set: (work, ms) => setTimeout(work, ms), clear: (id) => clearTimeout(id) },
+}) {
+  let sequence = 0;
+  let timer = null;
+  let request = null;
+  const drop = () => {
+    sequence += 1;
+    if (timer !== null) {
+      timers.clear(timer);
+      timer = null;
+    }
+    request?.abort();
+    request = null;
+  };
+  return {
+    type(text) {
+      drop();
+      const query = typeof text === "string" ? text.trim() : "";
+      if (query === "") {
+        show(null, "");
+        return;
+      }
+      const mine = sequence;
+      timer = timers.set(async () => {
+        timer = null;
+        const controller = new AbortController();
+        request = controller;
+        let answer = null;
+        try {
+          answer = (await ask(query, controller.signal)) ?? null;
+        } catch (error) {
+          answer = null;
+        }
+        if (mine !== sequence) {
+          return;
+        }
+        request = null;
+        show(answer, query);
+      }, delay);
+    },
+    cancel: drop,
+  };
+}
+
+// The ranked symbols of the loaded file for `query`, or null when the file
+// was replaced while the answer came or the server refused.
+async function askSymbols(query, signal) {
+  const imageId = state.imageId;
+  if (!imageId) {
+    return null;
+  }
+  const response = await apiFetch(symbolSearchRequest(imageId, query), { signal });
+  if (!response.ok) {
+    return null;
+  }
+  const answer = symbolSearchAnswer(await response.json());
+  return imageId === state.imageId ? answer : null;
+}
+
+// `name` into `node`, the matched characters in <mark>. The name is the
+// file's own text: it goes in as text nodes, never as markup.
+function appendMatchParts(node, name, ranges) {
+  for (const part of matchParts(name, ranges)) {
+    const text = document.createTextNode(part.text);
+    if (part.marked) {
+      const mark = document.createElement("mark");
+      mark.className = "suggest-match";
+      mark.append(text);
+      node.append(mark);
+    } else {
+      node.append(text);
+    }
   }
 }
+
+// The list of suggestions under the text field `input`: `box` holds the
+// `list` of rows and the `count` line. The keys are those of a native
+// suggestion list: the arrows and page keys choose a row, Enter puts the
+// chosen name into the field, Escape closes the list. `wanted(text)` says
+// whether the text is a name to search for; `onPick` is told of a choice.
+function createSuggestBox({ input, box, list, count, wanted = () => true, onPick = () => {} }) {
+  let rows = [];
+  let active = null;
+  const rowId = (index) => `${list.id}-${index}`;
+  const setActive = (index) => {
+    if (active !== null) {
+      list.children[active]?.setAttribute("aria-selected", "false");
+    }
+    active = index;
+    const row = index === null ? null : list.children[index];
+    if (row) {
+      row.setAttribute("aria-selected", "true");
+      row.scrollIntoView({ block: "nearest" });
+      input.setAttribute("aria-activedescendant", row.id);
+    } else {
+      input.removeAttribute("aria-activedescendant");
+    }
+  };
+  const setOpen = (open) => {
+    box.hidden = !open;
+    input.setAttribute("aria-expanded", String(open && rows.length > 0));
+    if (!open) {
+      setActive(null);
+    }
+  };
+  const show = (answer) => {
+    setActive(null);
+    rows = answer === null ? [] : answer.rows;
+    list.replaceChildren(
+      ...rows.map((row, index) => {
+        const item = document.createElement("li");
+        item.id = rowId(index);
+        item.className = "suggest-row mono";
+        item.setAttribute("role", "option");
+        item.setAttribute("aria-selected", "false");
+        appendMatchParts(item, row.name, row.ranges);
+        return item;
+      }),
+    );
+    list.hidden = rows.length === 0;
+    list.scrollTop = 0;
+    count.textContent = symbolCountText(answer);
+    // An answer for a field the user has left is held but not opened.
+    setOpen(answer !== null && document.activeElement === input);
+  };
+  const search = createSymbolSearch({ ask: askSymbols, show });
+  const clear = () => {
+    search.cancel();
+    show(null);
+  };
+  const pick = (index) => {
+    const row = rows[index];
+    if (row === undefined) {
+      return;
+    }
+    input.value = row.name;
+    clear();
+    onPick(row.name);
+  };
+  input.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+    if (event.key === "Escape") {
+      if (!box.hidden) {
+        // One press closes one layer: the list, not what is under it.
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(false);
+      }
+      return;
+    }
+    if (event.key === "Enter") {
+      if (!box.hidden && active !== null) {
+        event.preventDefault();
+        pick(active);
+      }
+      return;
+    }
+    if (box.hidden) {
+      // The arrows bring back a list that Escape closed.
+      if (rows.length > 0 && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+        event.preventDefault();
+        setOpen(true);
+      }
+      return;
+    }
+    const next = suggestStep(rows.length, active, event.key);
+    if (next !== null) {
+      event.preventDefault();
+      setActive(next);
+    }
+  });
+  input.addEventListener("blur", () => setOpen(false));
+  // A press in the list must not take the focus from the field.
+  box.addEventListener("mousedown", (event) => event.preventDefault());
+  list.addEventListener("click", (event) => {
+    const item = event.target instanceof Element ? event.target.closest(".suggest-row") : null;
+    const index = item === null ? -1 : Array.prototype.indexOf.call(list.children, item);
+    if (index >= 0) {
+      pick(index);
+    }
+  });
+  return {
+    // The field changed.
+    type() {
+      search.type(wanted(input.value) ? input.value : "");
+    },
+    clear,
+  };
+}
+
+// The suggestion lists of the symbol field and of the go-to box.
+const suggest = { symbol: null, goto: null };
 
 async function runDisasm() {
   const validation = validateInputs();
@@ -3310,10 +3607,13 @@ function installEventHandlers() {
       elements.copyMenu.hidden = true;
     }
   });
-  elements.symbolInput.addEventListener("input", () => {
-    clearTimeout(state.symbolLookupTimer);
-    state.symbolLookupTimer = window.setTimeout(() => fetchSymbolSuggestions(), 180);
+  suggest.symbol = createSuggestBox({
+    input: elements.symbolInput,
+    box: elements.symbolSuggest,
+    list: elements.symbolSuggestions,
+    count: elements.symbolCount,
   });
+  elements.symbolInput.addEventListener("input", () => suggest.symbol.type());
   installSettingsHandlers();
   installFilterHandlers();
   installPreviewHandlers();
@@ -3551,6 +3851,7 @@ function closeGoto() {
     return;
   }
   elements.gotoOverlay.hidden = true;
+  suggest.goto?.clear();
   // The focus goes back to where it was, not to a field that no longer shows.
   elements.gotoInput.blur();
   const opener = gotoBox.opener;
@@ -6137,18 +6438,22 @@ function installGotoHandlers() {
     event.preventDefault();
     submitGoto();
   });
-  let timer = null;
-  elements.gotoInput.addEventListener("input", () => {
+  const typed = () => {
     gotoBox.ticket += 1;
     elements.gotoMessage.textContent = "";
-    clearTimeout(timer);
+  };
+  suggest.goto = createSuggestBox({
+    input: elements.gotoInput,
+    box: elements.gotoSuggest,
+    list: elements.gotoSuggestions,
+    count: elements.gotoCount,
     // Names are suggested; a number or an offset needs none.
-    if (!/^[0-9]/.test(elements.gotoInput.value.trim())) {
-      timer = window.setTimeout(
-        () => fetchSymbolSuggestions(elements.gotoInput, elements.gotoSuggestions),
-        180,
-      );
-    }
+    wanted: (text) => !/^[0-9]/.test(text.trim()),
+    onPick: typed,
+  });
+  elements.gotoInput.addEventListener("input", () => {
+    typed();
+    suggest.goto.type();
   });
   elements.gotoOverlay.addEventListener("mousedown", (event) => {
     if (event.target === elements.gotoOverlay) {
@@ -7062,6 +7367,14 @@ if (inPage) {
 
 // Pure helpers, for the tests in ui/test/. The page imports nothing from here.
 export {
+  SYMBOL_SEARCH_DELAY,
+  SYMBOL_SEARCH_LIMIT,
+  createSymbolSearch,
+  matchParts,
+  suggestStep,
+  symbolCountText,
+  symbolSearchAnswer,
+  symbolSearchRequest,
   HEX_ROWS,
   gotoSymbolAddress,
   hexCovers,
