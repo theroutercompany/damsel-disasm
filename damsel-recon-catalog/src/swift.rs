@@ -1,7 +1,7 @@
-//! Swift symbol demangling (Wave 8.3): `_$s`-prefixed mangled names to
-//! readable `Module.function` form. Handles length-prefixed identifiers,
-//! common type abbreviations, and special suffixes (default arguments,
-//! partial applies, static/class methods).
+//! Swift symbol demangling: `_$s`-prefixed mangled names to readable
+//! `Module.function` form, read by the Swift project's own demangler (as
+//! vendored by `symbolic-demangle`), plus Swift reflection metadata
+//! parsing.
 
 use serde::Serialize;
 use std::collections::HashMap;
@@ -9,285 +9,109 @@ use std::collections::HashMap;
 /// A demangled Swift symbol.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Demangled {
-    /// The readable form: `Module.function` or `Module.function(labels:)`.
+    /// The readable form. A plain declaration reads
+    /// `Module.Type.member` (`DamselSwiftSample.publicAdd`,
+    /// `Swift.Array.count.getter`); anything else reads as Swift's own
+    /// demangler prints it (`closure #1 in foo`,
+    /// `type metadata for Rect`, `default argument 1 of print`).
     pub display: String,
-    /// Module name (e.g. `DamselSwiftSample` or `Swift`).
+    /// The module the name is declared in (`Swift` for the standard
+    /// library), when the mangling names one first.
     pub module: String,
-    /// Function/variable name without module.
+    /// The declaration's own name for a plain declaration (`publicAdd`,
+    /// `getter`), else the whole display.
     pub name: String,
-    /// True if this is a default-argument thunk or partial apply.
+    /// True when the name is not a plain declaration: a thunk, a
+    /// specialization, a closure, metadata or another entity the
+    /// compiler made.
     pub is_thunk: bool,
 }
 
-/// Demangle a Swift symbol. Returns None if not a Swift mangling
-/// (`_$s` or `$s` prefix) or if the structure can't be parsed.
+/// Demangle a Swift symbol with the Swift project's own demangler (as
+/// vendored by `symbolic-demangle`). Returns `None` for a name that is
+/// not a Swift mangling (`_$s` or `$s` prefix, ASCII letters, digits,
+/// `_` and `$` only) or that the demangler cannot read.
 pub fn demangle(mangled: &str) -> Option<Demangled> {
+    use symbolic_common::{Language, Name, NameMangling};
+    use symbolic_demangle::{Demangle, DemangleOptions};
+
     let rest = mangled
         .strip_prefix("_$s")
         .or_else(|| mangled.strip_prefix("$s"))?;
-
-    // Two module forms:
-    //   `_$s17DamselSwiftSample9foo...` — length-prefixed module name
-    //   `_$ss5print_...`               — `s` = Swift module shorthand
-    //   `_$sSa12_endMutation...`        — `Sa` = Array type context
-    let (module, after_module): (&str, &str) = if let Some(r) = rest.strip_prefix('s') {
-        if r.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-            ("Swift", r)
-        } else {
-            parse_identifier(rest)?
-        }
-    } else if let Some(r) = rest.strip_prefix("Sa") {
-        // Array type context
-        if r.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-            ("Swift.Array", r)
-        } else {
-            parse_identifier(rest)?
-        }
-    } else if let Some(r) = rest.strip_prefix("SH") {
-        // Hashable protocol
-        ("Swift.Hashable", r)
-    } else if let Some(r) = rest.strip_prefix("SQ") {
-        // Equatable protocol
-        ("Swift.Equatable", r)
-    } else if let Some(r) = rest.strip_prefix("SY") {
-        // RawRepresentable protocol
-        ("Swift.RawRepresentable", r)
-    } else if let Some(r) = rest.strip_prefix("SR") {
-        // UnsafeBufferPointer type
-        ("Swift.UnsafeBufferPointer", r)
-    } else if let Some(r) = rest.strip_prefix("SE") {
-        // Encodable protocol
-        ("Swift.Encodable", r)
-    } else if let Some(r) = rest.strip_prefix("Se") {
-        // Decodable protocol
-        ("Swift.Decodable", r)
-    } else if let Some(r) = rest.strip_prefix("SD") {
-        // Dictionary type
-        ("Swift.Dictionary", r)
-    } else if let Some(r) = rest.strip_prefix("Bo") {
-        // Builtin.NativeObject
-        ("Builtin.NativeObject", r)
-    } else {
-        parse_identifier(rest)?
-    };
-
-    // Parse the first identifier (type name or function name).
-    let (first, after_first) = parse_identifier(after_module)?;
-    let after_first = skip_private_discriminator(after_first);
-
-    // Check for a type marker (V=struct, C=class, O=enum) followed by
-    // a member name: `RectV8describe...` = Rect.describe()
-    let (name, member, display, after_name) = if let Some(stripped) = after_first
-        .strip_prefix('V')
-        .or_else(|| after_first.strip_prefix('C'))
-        .or_else(|| after_first.strip_prefix('O'))
-        .or_else(|| after_first.strip_prefix('P'))
-    {
-        if let Some((member, rest)) = parse_identifier(stripped) {
-            let rest = skip_private_discriminator(rest);
-            (
-                member,
-                Some(member),
-                format!("{module}.{first}.{member}"),
-                rest,
-            )
-        } else {
-            (first, None, format!("{module}.{first}"), after_first)
-        }
-    } else {
-        (first, None, format!("{module}.{first}"), after_first)
-    };
-
-    // Check for special suffixes in the type section.
-    let type_section = after_name;
-    let is_thunk =
-        type_section.contains("FfA") || type_section.contains("TW") || type_section.contains("TJ");
-
-    // The demangler reads the context and the entity's identifier only.
-    // Where what follows shows that the identifier read last is not the
-    // entity, there is no readable name rather than a wrong one:
-    let (entity, thunk) = thunk_kind(type_section);
-    let thunk = thunk.or_else(|| is_thunk.then(|| "thunk".to_string()));
-    // a static member ends in `Z` after its kind;
-    let entity = entity.strip_suffix('Z').unwrap_or(entity);
-    let initializer = entity.ends_with("fC") || entity.ends_with("fc");
-    // an operator's identifier is a code for its characters (`2eeoi` is
-    // `==`), not its name;
-    if ["oi", "op", "oP"]
-        .iter()
-        .any(|kind| type_section.starts_with(kind))
-    {
+    let well_formed = !rest.is_empty()
+        && mangled
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$');
+    if !well_formed {
         return None;
     }
-    let mut member_read = true;
-    let mut type_entity = None;
-    let mut display = display;
-    let mut bytes = type_section.bytes();
-    let starts_with_type_marker =
-        matches!(type_section.as_bytes().first(), Some(b'V' | b'C' | b'O'));
-    if initializer {
-        if member.is_some() && !starts_with_type_marker {
-            // The identifier after the type was the first argument
-            // label, not a member: the initializer is the type's.
-            display = format!("{module}.{first}");
-        }
-        if starts_with_type_marker && nested_through_substitution(&type_section[1..]) {
-            return None;
-        }
-    }
-    match (bytes.next(), bytes.next()) {
-        // a type marker followed by another identifier: a member of a
-        // nested type, which was not read;
-        (Some(b'V' | b'C' | b'O' | b'P'), Some(b'0'..=b'9')) => return None,
-        // a type marker with no member after it: the entity is the
-        // type's initializer, or something the compiler made for the
-        // type (metadata, witnesses, value operations), not the type;
-        (Some(b'V' | b'C' | b'O' | b'P'), _) => {
-            member_read = false;
-            if !initializer && thunk.is_none() {
-                type_entity = Some(type_entity_kind(entity));
-            }
-        }
-        // an extension (`E`) context, or a local entity (`L_`), names a
-        // member that was not read.
-        (Some(b'E' | b'L'), _) => return None,
-        _ => {}
-    }
-    if has_local_marker(type_section) {
+    let reading = Name::new(mangled, NameMangling::Mangled, Language::Swift)
+        .demangle(DemangleOptions::name_only())?;
+    // The demangler gives the input back when it cannot read it.
+    if reading.is_empty() || reading == mangled || reading.contains('$') {
         return None;
     }
-
-    // Extend display with common accessor suffixes. Without a member the
-    // accessor belongs to a member that was not read, so none is named.
-    let display = if let Some(kind) = type_entity {
-        format!("{display} ({kind})")
-    } else if initializer {
-        format!("{display}(init)")
-    } else if !member_read {
-        display
-    } else if entity.ends_with("vg") {
-        format!("{display}.getter")
-    } else if entity.ends_with("vs") {
-        format!("{display}.setter")
-    } else if entity.ends_with("vM") {
-        format!("{display}.modify")
-    } else {
-        display
+    let module = module_of(rest);
+    // A static member reads `static Type.member`: still a declaration.
+    let declaration = reading.strip_prefix("static ").unwrap_or(&reading);
+    let declaration = declaration
+        .strip_suffix(".__allocating_init")
+        .map(|context| format!("{context}.init"))
+        .unwrap_or_else(|| declaration.to_string());
+    if declaration.contains(' ') {
+        return Some(Demangled {
+            display: reading.clone(),
+            module: module.unwrap_or_default(),
+            name: reading,
+            is_thunk: true,
+        });
+    }
+    // `count.getter` names the property `count`; `foo<A>` is the
+    // generic function `foo`.
+    let mut components = declaration.rsplit('.');
+    let last = components.next().unwrap_or(&declaration);
+    let last = match components.next() {
+        Some(owner) if ACCESSORS.contains(&last) => owner,
+        _ => last,
     };
-    // A thunk is not the function it belongs to.
-    let display = match thunk {
-        Some(kind) => format!("{display} ({kind})"),
-        None => display,
+    let name = last.split('<').next().unwrap_or(last).to_string();
+    let display = match &module {
+        Some(module) => format!("{module}.{declaration}"),
+        None => declaration.clone(),
     };
-
     Some(Demangled {
         display,
-        module: module.to_string(),
-        name: name.to_string(),
-        is_thunk,
+        module: module.unwrap_or_default(),
+        name,
+        is_thunk: false,
     })
 }
 
-/// The entity part of a type section and what kind of thunk the
-/// section's suffix makes it, if any: `fA<n>_` default argument, `Tj`
-/// dispatch thunk, `TW` protocol witness.
-fn thunk_kind(type_section: &str) -> (&str, Option<String>) {
-    if let Some(at) = type_section.rfind("fA") {
-        let index = &type_section[at + 2..];
-        if let Some(digits) = index.strip_suffix('_')
-            && digits.bytes().all(|b| b.is_ascii_digit())
-        {
-            // `fA_` is argument 0 and `fA<n>_` argument n + 1.
-            let argument = if digits.is_empty() {
-                Some(0)
-            } else {
-                digits.parse::<u64>().ok().and_then(|n| n.checked_add(1))
-            };
-            if let Some(argument) = argument {
-                return (
-                    &type_section[..at],
-                    Some(format!("default argument {argument}")),
-                );
-            }
-        }
-    }
-    if let Some(entity) = type_section.strip_suffix("Tj") {
-        return (entity, Some("dispatch thunk".to_string()));
-    }
-    if let Some(entity) = type_section.strip_suffix("TW") {
-        return (entity, Some("protocol witness".to_string()));
-    }
-    if let Some(entity) = type_section.strip_suffix("Tq") {
-        return (entity, Some("method descriptor".to_string()));
-    }
-    if let Some(entity) = type_section.strip_suffix("Tn") {
-        return (entity, Some("conformance descriptor".to_string()));
-    }
-    (type_section, None)
-}
+/// Accessor names the demangler prints after a property or subscript.
+const ACCESSORS: [&str; 10] = [
+    "getter",
+    "setter",
+    "modify",
+    "read",
+    "didset",
+    "willset",
+    "unsafeAddressor",
+    "unsafeMutableAddressor",
+    "nativeOwningAddressor",
+    "nativeOwningMutableAddressor",
+];
 
-/// What the compiler made for a type, from the suffix of a name that
-/// names the type and no member.
-fn type_entity_kind(entity: &str) -> &'static str {
-    const KINDS: &[(&str, &str)] = &[
-        ("fD", "deallocating deinit"),
-        ("fd", "deinit"),
-        ("Ma", "metadata accessor"),
-        ("Mn", "type descriptor"),
-        ("McMK", "conformance descriptor"),
-        ("Mc", "conformance descriptor"),
-        ("WP", "witness table"),
-        ("WV", "value witness table"),
-        ("N", "type metadata"),
-    ];
-    if let Some((_, kind)) = KINDS.iter().find(|(suffix, _)| entity.ends_with(suffix)) {
-        return kind;
+/// The module a mangling names first: `s` or a standard substitution
+/// (`Sa`, `SS`, ...) for the standard library, else a length-prefixed
+/// identifier.
+fn module_of(rest: &str) -> Option<String> {
+    let mut bytes = rest.bytes();
+    match (bytes.next(), bytes.next()) {
+        (Some(b's'), Some(b'0'..=b'9')) => Some("Swift".to_string()),
+        (Some(b'S'), Some(b'A'..=b'Z' | b'a'..=b'z')) => Some("Swift".to_string()),
+        (Some(b'1'..=b'9'), _) => parse_identifier(rest).map(|(module, _)| module.to_string()),
+        _ => None,
     }
-    let operation = entity.len().checked_sub(3).and_then(|at| entity.get(at..));
-    if operation.is_some_and(|tail| tail.starts_with("WO")) {
-        return "outlined copy or destroy";
-    }
-    "compiler-generated"
-}
-
-/// Skip the discriminator a private declaration carries after its
-/// identifier (`33_<hash>LL`).
-fn skip_private_discriminator(rest: &str) -> &str {
-    match parse_identifier(rest) {
-        Some((discriminator, after)) if discriminator.starts_with('_') => {
-            after.strip_prefix("LL").unwrap_or(rest)
-        }
-        _ => rest,
-    }
-}
-
-/// A substitution (`A<letter>`, `A<n><letter>`) followed by another
-/// context marker after a type marker: the entity belongs to a type
-/// nested inside the one that was read (`OuterVAAVADycfC`).
-fn nested_through_substitution(after_marker: &str) -> bool {
-    let Some(rest) = after_marker.strip_prefix('A') else {
-        return false;
-    };
-    let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
-    let mut chars = rest.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        && chars
-            .next()
-            .is_some_and(|c| matches!(c, 'V' | 'C' | 'O' | 'E' | 'P'))
-}
-
-/// A local entity is spelled `L_` or `L<digits>_` after its identifier.
-fn has_local_marker(mangled: &str) -> bool {
-    let bytes = mangled.as_bytes();
-    bytes.iter().enumerate().any(|(index, &byte)| {
-        byte == b'L' && {
-            let digits = bytes[index + 1..]
-                .iter()
-                .take_while(|b| b.is_ascii_digit())
-                .count();
-            bytes.get(index + 1 + digits) == Some(&b'_')
-        }
-    })
 }
 
 /// Parse a length-prefixed identifier: `<len><name>`. A length that
@@ -352,16 +176,16 @@ mod tests {
     fn demangles_swift_module_print() {
         // `_$ss5print_...` — module Swift, function print
         let d = demangle("_$ss5print_9separator10terminatoryypd_S2StFfA0_").unwrap();
-        assert_eq!(d.display, "Swift.print (default argument 1)");
+        assert_eq!(d.display, "default argument 1 of print");
         assert_eq!(d.module, "Swift");
-        assert_eq!(d.name, "print");
         assert!(d.is_thunk); // default argument thunk
     }
 
     #[test]
     fn demangles_finalize_array() {
         let d = demangle("_$ss27_finalizeUninitializedArrayySayxGABnlF").unwrap();
-        assert_eq!(d.display, "Swift._finalizeUninitializedArray");
+        assert_eq!(d.display, "Swift._finalizeUninitializedArray<A>");
+        assert_eq!(d.name, "_finalizeUninitializedArray");
         assert!(!d.is_thunk); // generic function, not a thunk
     }
 

@@ -121,15 +121,16 @@ GitHub prerelease conventions:
 
 ### Fixed
 - Readable Swift names (the `swift` command, the `functions` listing)
-  no longer name a different entity: an identifier spelled with a word
-  substitution (`appendInterpolation` read as `append`), a member of a
-  nested type or of an extension, a local function and an operator
-  have no readable name; metadata, witnesses and value operations of a
-  type say what they are (`swift_rich.Rect (type metadata)`) instead of
-  reading as the type; thunks say so (`Swift.print (default argument
-  1)`); a static getter keeps `.getter`; a private declaration is read
-  past its discriminator; an initializer names its type, not its first
-  argument label (`swift_rich.Rect(init)`, was `swift_rich.Rect.w(init)`).
+  are now read by the Swift project's own demangler (vendored by the
+  `symbolic-demangle` crate) and no longer name a different entity. The
+  in-tree reader misread word substitutions (`appendInterpolation` as
+  `append`), nested types, extensions, local functions, operators,
+  metadata and value witnesses (read as the type itself) and private
+  declarations. A plain declaration still reads `Module.Type.member`
+  (`Swift.Array.count.getter`, `main.Foo.init`, generic functions end
+  in `<A>`); anything else reads as Swift prints it
+  (`type metadata for Rect`, `default argument 1 of print`,
+  `closure #1 in foo`). A name the demangler cannot read stays mangled.
 - ELF loader: the strings copied out of a file (symbol names with
   their versions, relocation names, dynamic strings, section names) are
   each bounded by twice the file size, and the reading to find their

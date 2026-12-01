@@ -38,27 +38,25 @@ fn conformance_overflow_no_panic() {
     assert_eq!(records[0].type_name, None);
 }
 
-/// `ss` is not a spelling of the Swift module and `SCT` is not a
-/// standard substitution: `docs/ABI/Mangling.rst` defines `s` for the
-/// module and no `SCT`. A name that uses either one is not a mangling
-/// this demangler can read, so it gives no answer and never one that
-/// names `Swift` or `Swift.CaseIterable`. `$ss5print...` (one `s`) and
-/// the defined substitutions keep working.
+/// `SCT` is not a standard substitution (`docs/ABI/Mangling.rst`
+/// defines none), so a name that uses it gives no answer, never one that
+/// names `Swift.CaseIterable`. `ss` is not a spelling of the Swift module:
+/// the Swift demangler reads `$sss5printyyF` as a function `print` in an
+/// odd context, and the reading names no module it cannot state.
 #[test]
 fn nonstandard_substitutions_not_invented() {
-    for mangled in [
-        "$sSCT8allCasesSayxGvg",
-        "_$sSCT8allCasesSayxGvg",
-        "$sSCTMn",
-        "$sss5printyyF",
-        "_$sss5printyyF",
-    ] {
+    for mangled in ["$sSCT8allCasesSayxGvg", "_$sSCT8allCasesSayxGvg", "$sSCTMn"] {
         assert_eq!(swift::demangle(mangled), None, "{mangled}");
+    }
+    for mangled in ["$sss5printyyF", "_$sss5printyyF"] {
+        let read = swift::demangle(mangled).unwrap();
+        assert_eq!(read.display, "print", "{mangled}");
+        assert_eq!(read.module, "", "{mangled}");
     }
 
     let print = swift::demangle("_$ss5print_9separator10terminatoryypd_S2StFfA0_").unwrap();
     assert_eq!(print.module, "Swift");
-    assert_eq!(print.name, "print");
+    assert_eq!(print.display, "default argument 1 of print");
 }
 
 /// A conformance record takes its names from the first protocol and the
@@ -118,8 +116,8 @@ fn conformance_names_come_from_first_descriptor_at_address() {
 /// Standard substitutions from the Swift mangling document
 /// (`docs/ABI/Mangling.rst`, KNOWN-TYPE-KIND). The symbols are exported
 /// by libswiftCore (SDK `usr/lib/swift/libswiftCore.tbd`). The expected
-/// module is the context that `xcrun swift-demangle --compact <symbol>`
-/// prints:
+/// readings are what `xcrun swift-demangle --compact <symbol>` prints,
+/// without the signature:
 ///
 /// ```text
 /// $sSD5countSivg                   -> Swift.Dictionary.count.getter : Swift.Int
@@ -132,30 +130,41 @@ fn conformance_names_come_from_first_descriptor_at_address() {
 #[test]
 fn standard_substitutions() {
     let cases = [
-        ("$sSD5countSivg", "Swift.Dictionary", "count"),
-        ("$sSR5countSivg", "Swift.UnsafeBufferPointer", "count"),
-        ("$sSe4fromxs7Decoder_p_tKcfCTj", "Swift.Decodable", "from"),
+        ("$sSD5countSivg", "Swift.Dictionary.count.getter", "count"),
+        (
+            "$sSR5countSivg",
+            "Swift.UnsafeBufferPointer.count.getter",
+            "count",
+        ),
+        (
+            "$sSe4fromxs7Decoder_p_tKcfCTj",
+            "dispatch thunk of Decodable.init",
+            "dispatch thunk of Decodable.init",
+        ),
         (
             "$sSY8rawValue03RawB0QzvgTj",
-            "Swift.RawRepresentable",
-            "rawValue",
+            "dispatch thunk of RawRepresentable.rawValue.getter",
+            "dispatch thunk of RawRepresentable.rawValue.getter",
         ),
         (
             "$sSE6encode2toys7Encoder_p_tKFTj",
-            "Swift.Encodable",
-            "encode",
+            "dispatch thunk of Encodable.encode",
+            "dispatch thunk of Encodable.encode",
         ),
-        ("$sSH4hash4intoys6HasherVz_tFTj", "Swift.Hashable", "hash"),
+        (
+            "$sSH4hash4intoys6HasherVz_tFTj",
+            "dispatch thunk of Hashable.hash",
+            "dispatch thunk of Hashable.hash",
+        ),
     ];
-    for (symbol, module, name) in cases {
+    for (symbol, display, name) in cases {
         let demangled =
             swift::demangle(symbol).unwrap_or_else(|| panic!("{symbol} did not demangle"));
-        assert_eq!(demangled.module, module, "{symbol}");
+        assert_eq!(demangled.module, "Swift", "{symbol}");
+        assert_eq!(demangled.display, display, "{symbol}");
         assert_eq!(demangled.name, name, "{symbol}");
+        assert_eq!(demangled.is_thunk, display.contains(' '), "{symbol}");
     }
-
-    let count = swift::demangle("$sSD5countSivg").unwrap();
-    assert_eq!(count.display, "Swift.Dictionary.count.getter");
 }
 
 // ---------------------------------------------------------------------------
