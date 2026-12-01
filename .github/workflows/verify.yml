@@ -236,8 +236,16 @@ jobs:
         uses: actions/checkout@v4
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+      # cli_bridges runs the generated agent under Node, and fails without
+      # it when CI is set.
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: |
+          node --version
+          cargo test --workspace
 
   # Lints every pull request without a macOS runner. The crates have no
   # macOS-only cfg code, so this covers the same code as the macOS step.
@@ -478,6 +486,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      # cli_bridges runs the generated agent under Node, and fails without
+      # it when CI is set.
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - name: Verify fixture hashes
         run: ./fixtures/build-fixtures.sh --check
       - name: Run fixture parity probes
@@ -485,7 +499,9 @@ jobs:
         run: ./fixtures/tests/build-fixtures-parity.sh
       - name: Run workspace tests
         if: ${{ !cancelled() }}
-        run: cargo test --workspace
+        run: |
+          node --version
+          cargo test --workspace
       # Deny-level lints fail the job. Warnings do not: the tree still has
       # warnings, and a later batch tightens this to -D warnings.
       - name: Run clippy
