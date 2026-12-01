@@ -468,6 +468,7 @@ final class SessionRestoreTests: XCTestCase {
         XCTAssertEqual(store.disassembly?.target, "0x100000600")
         XCTAssertEqual(store.targetKind, .address)
         XCTAssertEqual(store.addressText, "0x100000600")
+        XCTAssertEqual(store.limitText, "1000", "the jump decodes with the limit of the listing it left")
         XCTAssertFalse(store.disassemblyNeedsRefresh)
         XCTAssertEqual(store.selectedInstructionAddress, 0x100000600)
         XCTAssertEqual(store.backAddressRoutes, [0x100000460], "the Back entry of the jump, not the stored stack")
@@ -475,6 +476,120 @@ final class SessionRestoreTests: XCTestCase {
         XCTAssertEqual(store.instructionFilterText, "")
         XCTAssertEqual(store.surfaceMode, .disassembly)
         XCTAssertNil(store.bannerMessage)
+
+        // The limit field follows the default again.
+        store.preferences.setDefaultDecodeLimit(250)
+        XCTAssertEqual(store.limitText, "250")
+    }
+
+    /// Cancel while the restored project still reads its functions ends
+    /// the restore: the stored place is not decoded and nothing of the
+    /// stored view is applied.
+    @MainActor
+    func testCancelWhileTheProjectOpensEndsTheRestore() async throws {
+        let folder = try makeProjectFolder()
+        StoredSession(
+            kind: .project,
+            path: folder.path,
+            route: StoredSession.Route(kind: .address, value: "0x100000500", limit: 64),
+            selectedAddress: 0x100000504,
+            surface: "graph",
+            filter: "nop",
+            back: [0x100000700]
+        ).save(to: defaults)
+        let servers = SessionServers()
+        servers.heldTargets = ["functions"]
+        let store = makeStore(servers)
+
+        let restore = Task { await store.restoreSessionAtLaunch(openedFile: false) }
+        let functionsWait = await waitUntil {
+            await servers.firstClient?.isWaiting("functions") ?? false
+        }
+        XCTAssertTrue(functionsWait)
+        XCTAssertEqual(store.disassembly?.target, "__TEXT:__text", "the first listing is on screen")
+
+        store.cancelCurrentOperation()
+        await servers.firstClient?.release("functions")
+        let outcome = await restore.value
+
+        XCTAssertEqual(outcome, .interrupted)
+        let client = try XCTUnwrap(servers.firstClient)
+        let decodes = await client.disassemblyRequests
+        XCTAssertEqual(decodes.map(\.target.value), ["__TEXT:__text"], "the stored place is not decoded")
+        XCTAssertEqual(store.disassembly?.target, "__TEXT:__text")
+        XCTAssertEqual(store.limitText, "1000")
+        XCTAssertEqual(store.selectedInstructionAddress, 0x100000460)
+        XCTAssertEqual(store.instructionFilterText, "")
+        XCTAssertEqual(store.surfaceMode, .disassembly)
+        XCTAssertEqual(store.backAddressRoutes, [])
+        XCTAssertEqual(store.project?.id, folder.path, "Cancel leaves the project open")
+    }
+
+    /// A row the user selects while the restored project still opens
+    /// stays selected, and the restore ends there.
+    @MainActor
+    func testRowSelectedWhileTheProjectOpensWins() async throws {
+        let folder = try makeProjectFolder()
+        StoredSession(
+            kind: .project,
+            path: folder.path,
+            route: StoredSession.Route(kind: .address, value: "0x100000500", limit: 64),
+            selectedAddress: 0x100000504,
+            surface: "graph"
+        ).save(to: defaults)
+        let servers = SessionServers()
+        servers.heldTargets = ["functions"]
+        let store = makeStore(servers)
+
+        let restore = Task { await store.restoreSessionAtLaunch(openedFile: false) }
+        let functionsWait = await waitUntil {
+            await servers.firstClient?.isWaiting("functions") ?? false
+        }
+        XCTAssertTrue(functionsWait)
+        let row = try XCTUnwrap(store.disassembly?.instructions.first(where: { $0.address == 0x100000464 }))
+        XCTAssertTrue(store.selectInstruction(row))
+
+        await servers.firstClient?.release("functions")
+        let outcome = await restore.value
+
+        XCTAssertEqual(outcome, .interrupted)
+        XCTAssertEqual(store.selectedInstructionAddress, 0x100000464)
+        XCTAssertEqual(store.disassembly?.target, "__TEXT:__text")
+        XCTAssertEqual(store.surfaceMode, .disassembly)
+    }
+
+    /// A listing that had no limit comes back without one, not with the
+    /// default limit of a newly opened binary.
+    @MainActor
+    func testListingWithoutALimitComesBackWithoutOne() async throws {
+        let binary = try makeBinary()
+        let stored = StoredSession(
+            kind: .binary,
+            path: binary.path,
+            route: StoredSession.Route(kind: .address, value: "0x100000500", limit: nil),
+            selectedAddress: 0x100000504
+        )
+        stored.save(to: defaults)
+        let servers = SessionServers()
+        let store = makeStore(servers)
+
+        let outcome = await store.restoreSessionAtLaunch(openedFile: false)
+
+        XCTAssertEqual(outcome, .restored)
+        let client = try XCTUnwrap(servers.firstClient)
+        let decodes = await client.disassemblyRequests
+        XCTAssertEqual(decodes.map(\.target.value), ["__TEXT:__text", "0x100000500"])
+        XCTAssertEqual(decodes.first?.window.limit, "0x3e8")
+        XCTAssertNil(decodes.last?.window.limit)
+        XCTAssertEqual(store.limitText, "")
+        XCTAssertFalse(store.disassemblyNeedsRefresh)
+        XCTAssertEqual(store.selectedInstructionAddress, 0x100000504)
+        XCTAssertNil(StoredSession.read(from: defaults)?.route?.limit, "no limit is stored again")
+        XCTAssertEqual(StoredSession.read(from: defaults), stored)
+
+        // A new default limit does not reach a field the restore emptied.
+        store.preferences.setDefaultDecodeLimit(250)
+        XCTAssertEqual(store.limitText, "")
     }
 
     // MARK: - Storing the session
@@ -747,8 +862,8 @@ private final class SessionServer: DamselServerStarting, @unchecked Sendable {
 /// Answers as one server does: an upload with the sample image, the
 /// session it was started with, no functions and no annotations, and a
 /// decode of three rows from the section start, from the address, or
-/// from `_main` for a symbol. A held target waits until it is released
-/// or cancelled.
+/// from `_main` for a symbol. A held target, or the functions of a
+/// project, wait until released or cancelled.
 private actor SessionClient: WorkbenchAPIClient {
     private let session: SessionResponse
     private var held: Set<String>
@@ -778,16 +893,22 @@ private actor SessionClient: WorkbenchAPIClient {
         []
     }
 
+    /// Waits while `key` is held. A cancelled wait throws.
+    private func waitWhileHeld(_ key: String) async throws {
+        guard held.contains(key) else {
+            return
+        }
+        waiting.insert(key)
+        defer { waiting.remove(key) }
+        while held.contains(key) {
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+    }
+
     func disassemble(imageId: String, request payload: DisasmAPIRequest) async throws -> DisassemblyResponse {
         disassemblyRequests.append(payload)
         let target = payload.target.value
-        if held.contains(target) {
-            waiting.insert(target)
-            defer { waiting.remove(target) }
-            while held.contains(target) {
-                try await Task.sleep(nanoseconds: 1_000_000)
-            }
-        }
+        try await waitWhileHeld(target)
         let first: UInt64
         switch payload.target.kind {
         case .section:
@@ -821,8 +942,10 @@ private actor SessionClient: WorkbenchAPIClient {
         session
     }
 
+    /// Held under the key `functions`.
     func projectFunctions(projectId: String, query: ProjectFunctionsQuery) async throws -> [ProjectFunction] {
-        []
+        try await waitWhileHeld("functions")
+        return []
     }
 
     func projectAnnotations(projectId: String) async throws -> [ProjectAnnotation] {

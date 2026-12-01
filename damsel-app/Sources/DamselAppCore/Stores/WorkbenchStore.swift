@@ -285,6 +285,11 @@ public final class WorkbenchStore: ObservableObject {
     /// launch, also when it was gone. Its path stays out of the
     /// diagnostics report.
     private var storedSessionLocation: URL?
+    /// The load and decode counts and the selected row right after the
+    /// first listing of the newest open came on screen. The restore of
+    /// the last session goes on only while they are unchanged, so Cancel
+    /// or a click while the open still reads the project ends it.
+    private var firstListingMark: ListingMark?
 
     public init(
         serverProcess: DamselServerProcess = DamselServerProcess(),
@@ -1361,7 +1366,9 @@ public final class WorkbenchStore: ObservableObject {
         recordRecentItem(.project, url: directory)
         statusText = "\(opened.image.fileName) · \(opened.image.architecture) · \(opened.image.sections.count) sections"
         do {
-            try await runDisassembly()
+            if try await runDisassembly() {
+                firstListingMark = currentListingMark
+            }
         } catch {
             if requestID == loadRequestID {
                 bannerMessage = error.localizedDescription
@@ -2317,7 +2324,9 @@ public final class WorkbenchStore: ObservableObject {
                     return
                 }
             }
-            try await runDisassembly()
+            if try await runDisassembly() {
+                firstListingMark = currentListingMark
+            }
         } catch {
             guard requestID == loadRequestID else {
                 return
@@ -2877,22 +2886,23 @@ public final class WorkbenchStore: ObservableObject {
 
     /// Decodes `target` on the jump path: the controls show the target,
     /// and they go back when the decode fails or is cancelled. A limit
-    /// replaces the limit of the controls for this decode and after it.
-    private func decodeRoute(_ target: DisasmTarget, limit: Int? = nil) async -> Bool {
-        var controls: JumpControls
+    /// text, empty for no limit, replaces the limit of the controls for
+    /// this decode and after it. Nil keeps the limit of the controls.
+    private func decodeRoute(_ target: DisasmTarget, limitText newLimit: String? = nil) async -> Bool {
         if let pendingJump, pendingJump.requestID == runningDecodeID {
             // An older jump still decodes, so the listing on screen is
-            // still the one of the controls that jump replaced.
-            controls = pendingJump.controls
-        } else {
-            controls = JumpControls(
-                targetKind: targetKind,
-                addressText: addressText,
-                fromText: fromText,
-                toText: toText,
-                bytesText: bytesText
-            )
+            // still the one of the controls that jump replaced. They come
+            // back first, also a limit that only the older jump set, and
+            // this jump starts from them.
+            restoreJumpControls(pendingJump.controls)
         }
+        var controls = JumpControls(
+            targetKind: targetKind,
+            addressText: addressText,
+            fromText: fromText,
+            toText: toText,
+            bytesText: bytesText
+        )
         targetKind = target.kind
         switch target.kind {
         case .address:
@@ -2908,12 +2918,10 @@ public final class WorkbenchStore: ObservableObject {
             }
             selectedSection = target.value
         }
-        if let limit, limitText != String(limit) {
-            if controls.limitText == nil {
-                controls.limitText = limitText
-                controls.limitFollowsDefault = limitFollowsDefault
-            }
-            limitText = String(limit)
+        if let newLimit, limitText != newLimit {
+            controls.limitText = limitText
+            controls.limitFollowsDefault = limitFollowsDefault
+            limitText = newLimit
         }
         fromText = ""
         toText = ""
@@ -3178,18 +3186,21 @@ public final class WorkbenchStore: ObservableObject {
         guard untouched else {
             return .interrupted
         }
+        firstListingMark = nil
         switch session.kind {
         case .binary:
             await loadFile(session.location)
         case .project:
             await openProject(session.location)
         }
-        guard showsFirstListing(of: session) else {
+        guard showsFirstListing(of: session), firstListingMark == currentListingMark else {
             return .interrupted
         }
         if let route = session.route, !listingMatches(route) {
             let target = DisasmTarget(kind: route.kind, value: route.value)
-            guard await decodeRoute(target, limit: route.limit) else {
+            // A listing without a limit comes back without one.
+            let limit = route.limit.map { String($0) } ?? ""
+            guard await decodeRoute(target, limitText: limit) else {
                 return .interrupted
             }
         }
@@ -3223,6 +3234,17 @@ public final class WorkbenchStore: ObservableObject {
         }
         let firstSection = image.defaultSection ?? image.sections.first?.name ?? ""
         return target.kind == .section && target.value == firstSection
+    }
+
+    /// The counts and the selection that `firstListingMark` compares.
+    private struct ListingMark: Equatable {
+        let loads: Int
+        let decodes: Int
+        let selection: UInt64?
+    }
+
+    private var currentListingMark: ListingMark {
+        ListingMark(loads: loadRequestID, decodes: disassemblyRequestID, selection: selectedInstructionAddress)
     }
 
     /// True when the listing on screen is the listing of `route`.
