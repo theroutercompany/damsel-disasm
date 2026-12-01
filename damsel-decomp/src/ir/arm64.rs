@@ -32,10 +32,11 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
             "lsl" => Some(IrBinOp::Shl),
             "lsr" => Some(IrBinOp::Shr),
             "asr" => Some(IrBinOp::Asr),
-            "sdiv" | "udiv" | "fdiv" => Some(IrBinOp::Div),
-            "fmul" | "fnmul" | "mul" => Some(IrBinOp::Mul),
-            "fadd" | "fadds" => Some(IrBinOp::Add),
-            "fsub" | "fsubs" => Some(IrBinOp::Sub),
+            "sdiv" => Some(IrBinOp::Sdiv),
+            "udiv" => Some(IrBinOp::Div),
+            // Floating-point arithmetic is not integer arithmetic on the
+            // same registers; it has no operator here and stays unknown.
+            "mul" => Some(IrBinOp::Mul),
             _ => None,
         };
         // Flag-setting compares (arm64: cmp/cmn/tst) mirror the x86
@@ -117,7 +118,59 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
             return;
         }
         match lower.as_str() {
-            "mov" | "movz" | "movk" => {
+            "movk" => {
+                // Keep every bit of the destination except the 16 the
+                // instruction replaces.
+                let merged = destination.clone().and_then(|dst| {
+                    let immediate = match instruction.operands.get(1)? {
+                        Operand::ImmediateUnsigned(value) => *value,
+                        Operand::ImmediateSigned(value) => *value as u64,
+                        _ => return None,
+                    };
+                    let shift = match instruction.operands.get(2) {
+                        None => 0,
+                        Some(Operand::Other(text)) => {
+                            text.strip_prefix("lsl #")?.parse::<u32>().ok()?
+                        }
+                        Some(_) => return None,
+                    };
+                    let width_mask = match register_access(&dst).bytes {
+                        4 => 0xffff_ffff,
+                        8 => u64::MAX,
+                        _ => return None,
+                    };
+                    if immediate > 0xffff || shift % 16 != 0 || shift >= 64 {
+                        return None;
+                    }
+                    let field = 0xffffu64 << shift;
+                    if field & width_mask != field {
+                        return None;
+                    }
+                    Some(IrStatement::Assign {
+                        destination: dst.clone(),
+                        expression: IrExpr::BinOp {
+                            op: IrBinOp::Or,
+                            lhs: Box::new(IrExpr::BinOp {
+                                op: IrBinOp::And,
+                                lhs: Box::new(IrExpr::Value(IrValue::Register(dst))),
+                                rhs: Box::new(IrExpr::Value(IrValue::Const(!field & width_mask))),
+                            }),
+                            rhs: Box::new(IrExpr::Value(IrValue::Const(immediate << shift))),
+                        },
+                    })
+                });
+                match merged {
+                    Some(statement) => statements.push(statement),
+                    None => {
+                        *unknowns += 1;
+                        statements.push(IrStatement::Unknown {
+                            mnemonic: lower,
+                            site,
+                        });
+                    }
+                }
+            }
+            "mov" | "movz" => {
                 if let Some(dst) = destination.clone() {
                     statements.push(IrStatement::Assign {
                         destination: dst,
@@ -127,9 +180,13 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
             }
             "stp" | "stp.nu" => {
                 // Pair store: reg1 at [base+d], reg2 at [base+d+width].
-                // The pre-index writeback's sp adjustment is tracked by
-                // the stack-frame analyzer via the explicit sub/add sp.
-                if let Some(IrExpr::AddrOf { base, displacement }) = memory_expr(instruction) {
+                if let Some(MemoryOperand {
+                    address: IrExpr::AddrOf { base, displacement },
+                    before,
+                    after,
+                }) = memory_operand(instruction)
+                {
+                    statements.extend(before);
                     for (index, operand) in instruction.operands.iter().take(2).enumerate() {
                         if let Some(register) = register_of(operand) {
                             let access = register_access(&register);
@@ -143,6 +200,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                             });
                         }
                     }
+                    statements.extend(after);
                 } else {
                     *unknowns += 1;
                     statements.push(IrStatement::Unknown {
@@ -153,7 +211,13 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
             }
             "ldp" | "ldp.nu" => {
                 // Pair load: mirrors stp.
-                if let Some(IrExpr::AddrOf { base, displacement }) = memory_expr(instruction) {
+                if let Some(MemoryOperand {
+                    address: IrExpr::AddrOf { base, displacement },
+                    before,
+                    after,
+                }) = memory_operand(instruction)
+                {
+                    statements.extend(before);
                     for (index, operand) in instruction.operands.iter().take(2).enumerate() {
                         if let Some(register) = register_of(operand) {
                             let access = register_access(&register);
@@ -167,6 +231,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                             });
                         }
                     }
+                    statements.extend(after);
                 } else {
                     *unknowns += 1;
                     statements.push(IrStatement::Unknown {
@@ -175,7 +240,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                     });
                 }
             }
-            "cset" | "cinc" => {
+            "cset" => {
                 // Conditional set: dest = (flags condition) ? 1 : 0.
                 // v1 renders the condition from the mnemonic suffix —
                 // resolved precisely in the D4 pass.
@@ -184,7 +249,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                         destination: dst,
                         expression: IrExpr::Value(IrValue::Unknown(format!(
                             "cond:{}",
-                            lower.trim_start_matches("cset").trim_start_matches("cinc")
+                            lower.trim_start_matches("cset")
                         ))),
                     });
                 } else {
@@ -224,13 +289,20 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                 // their width and signedness. The acquire/exclusive
                 // flavors differ in ordering only.
                 if let Some(dst) = destination.clone() {
-                    if let Some(address) = memory_expr(instruction) {
+                    if let Some(MemoryOperand {
+                        address,
+                        before,
+                        after,
+                    }) = memory_operand(instruction)
+                    {
                         let access = mnemonic_access(&lower, &dst);
+                        statements.extend(before);
                         statements.push(IrStatement::Load {
                             destination: dst,
                             address,
                             access,
                         });
+                        statements.extend(after);
                     } else {
                         *unknowns += 1;
                         statements.push(IrStatement::Unknown {
@@ -240,9 +312,13 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                     }
                 }
             }
-            "str" | "stur" | "strb" | "sturb" | "strh" | "sturh" | "stlr" | "stlrb" | "stlrh"
-            | "stxr" | "stxrb" | "stxrh" => {
-                if let Some(address) = memory_expr(instruction) {
+            "str" | "stur" | "strb" | "sturb" | "strh" | "sturh" | "stlr" | "stlrb" | "stlrh" => {
+                if let Some(MemoryOperand {
+                    address,
+                    before,
+                    after,
+                }) = memory_operand(instruction)
+                {
                     let value = operand_expr(instruction.operands.first());
                     let access = instruction
                         .operands
@@ -251,10 +327,47 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                         .map_or(MemAccess::UNKNOWN, |register| {
                             mnemonic_access(&lower, &register)
                         });
+                    statements.extend(before);
                     statements.push(IrStatement::Store {
                         address,
                         value,
                         access,
+                    });
+                    statements.extend(after);
+                } else {
+                    *unknowns += 1;
+                    statements.push(IrStatement::Unknown {
+                        mnemonic: lower,
+                        site,
+                    });
+                }
+            }
+            "stxr" | "stxrb" | "stxrh" | "stlxr" | "stlxrb" | "stlxrh" => {
+                // Exclusive store: operand 0 receives the status, operand
+                // 1 is the value. Whether the store succeeds is not
+                // modelled, so the status is unknown.
+                let status = instruction.operands.first().and_then(register_of);
+                let value = instruction.operands.get(1).and_then(register_of);
+                let memory = memory_operand(instruction);
+                if let (
+                    Some(status),
+                    Some(value),
+                    Some(MemoryOperand {
+                        address,
+                        before: None,
+                        after: None,
+                    }),
+                ) = (status, value, memory)
+                {
+                    let access = mnemonic_access(&lower, &value);
+                    statements.push(IrStatement::Store {
+                        address,
+                        value: IrExpr::Value(IrValue::Register(value)),
+                        access,
+                    });
+                    statements.push(IrStatement::Assign {
+                        destination: status,
+                        expression: IrExpr::Value(IrValue::Unknown(format!("{lower} status"))),
                     });
                 } else {
                     *unknowns += 1;
@@ -264,18 +377,62 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                     });
                 }
             }
-            "csel" | "csinc" | "csinv" | "csneg" => {
-                // Conditional select: dst = cond ? a : b. The condition
-                // code is not decoded v1 — rendered as `cond` with the
-                // line's provenance pointing at the instruction; D4 flag
-                // resolution replaces it with the real expression.
-                if let Some(dst) = destination.clone() {
+            "csel" | "csinc" | "csinv" | "csneg" | "cinc" | "cinv" | "cneg" => {
+                // Conditional select: dst = cond ? a : f(b), where f adds
+                // one, inverts or negates for the csinc, csinv and csneg
+                // forms. `cinc`, `cinv` and `cneg` are those forms with one
+                // source: dst = cond ? f(a) : a. The condition renders as
+                // `cond`; resolving it against the flags is separate work.
+                let alias = matches!(lower.as_str(), "cinc" | "cinv" | "cneg");
+                let sources = if alias { 1 } else { 2 };
+                let registers: Vec<String> = instruction
+                    .operands
+                    .iter()
+                    .skip(1)
+                    .take(sources)
+                    .filter_map(register_of)
+                    .collect();
+                let all_ones = destination
+                    .as_deref()
+                    .map(|dst| register_access(dst).bytes)
+                    .and_then(|bytes| match bytes {
+                        4 => Some(0xffff_ffffu64),
+                        8 => Some(u64::MAX),
+                        _ => None,
+                    });
+                if let (Some(dst), Some(all_ones), true) =
+                    (destination.clone(), all_ones, registers.len() == sources)
+                {
+                    let register = |name: &String| IrExpr::Value(IrValue::Register(name.clone()));
+                    let adjust = |value: IrExpr| match lower.as_str() {
+                        "csinc" | "cinc" => IrExpr::BinOp {
+                            op: IrBinOp::Add,
+                            lhs: Box::new(value),
+                            rhs: Box::new(IrExpr::Value(IrValue::Const(1))),
+                        },
+                        "csinv" | "cinv" => IrExpr::BinOp {
+                            op: IrBinOp::Xor,
+                            lhs: Box::new(value),
+                            rhs: Box::new(IrExpr::Value(IrValue::Const(all_ones))),
+                        },
+                        "csneg" | "cneg" => IrExpr::BinOp {
+                            op: IrBinOp::Sub,
+                            lhs: Box::new(IrExpr::Value(IrValue::Const(0))),
+                            rhs: Box::new(value),
+                        },
+                        _ => value,
+                    };
+                    let (taken, not_taken) = if alias {
+                        (adjust(register(&registers[0])), register(&registers[0]))
+                    } else {
+                        (register(&registers[0]), adjust(register(&registers[1])))
+                    };
                     statements.push(IrStatement::Assign {
                         destination: dst,
                         expression: IrExpr::Select {
                             condition: "cond".to_string(),
-                            taken: Box::new(operand_expr(instruction.operands.get(1))),
-                            not_taken: Box::new(operand_expr(instruction.operands.get(2))),
+                            taken: Box::new(taken),
+                            not_taken: Box::new(not_taken),
                         },
                     });
                 } else {
@@ -711,19 +868,119 @@ fn register_name_of(operand: &Operand) -> String {
     }
 }
 
-fn memory_expr(instruction: &DecodedInstruction) -> Option<IrExpr> {
-    instruction
+/// The memory operand of a load or store: the address the access uses,
+/// and the base-register update of a pre-indexed (`before`) or
+/// post-indexed (`after`) form.
+struct MemoryOperand {
+    address: IrExpr,
+    before: Option<IrStatement>,
+    after: Option<IrStatement>,
+}
+
+/// `None` when the operand has a form the IR cannot state exactly: an
+/// extended (`uxtw`, `sxtw`, `sxtx`) index, or a writeback whose base is
+/// also a transferred register. The caller then emits `Unknown`.
+fn memory_operand(instruction: &DecodedInstruction) -> Option<MemoryOperand> {
+    let position = instruction
         .operands
         .iter()
-        .find_map(|operand| match operand {
-            Operand::Memory {
-                base, displacement, ..
-            } => Some(IrExpr::AddrOf {
+        .position(|operand| matches!(operand, Operand::Memory { .. }))?;
+    let Operand::Memory {
+        base,
+        index,
+        index_modifier,
+        displacement,
+        writeback,
+    } = &instruction.operands[position]
+    else {
+        return None;
+    };
+    if let Some(index) = index {
+        if writeback.is_some() || register_access(index).bytes != 8 {
+            return None;
+        }
+        let scale = match index_modifier.as_deref() {
+            None => 1,
+            Some(modifier) => {
+                let shift = modifier.strip_prefix("lsl #")?.parse::<u32>().ok()?;
+                if shift > 4 {
+                    return None;
+                }
+                1u64 << shift
+            }
+        };
+        return Some(MemoryOperand {
+            address: IrExpr::IndexedAddr {
+                base: base.clone(),
+                index: index.clone(),
+                scale,
+                displacement: *displacement,
+            },
+            before: None,
+            after: None,
+        });
+    }
+    if writeback.is_none() {
+        return Some(MemoryOperand {
+            address: IrExpr::AddrOf {
                 base: base.clone(),
                 displacement: *displacement,
-            }),
-            _ => None,
+            },
+            before: None,
+            after: None,
+        });
+    }
+    // Writeback. A transferred register that is also the base has no
+    // defined result.
+    if instruction.operands[..position]
+        .iter()
+        .filter_map(register_of)
+        .any(|register| same_general_register(&register, base))
+    {
+        return None;
+    }
+    let update = |amount: i64| {
+        (amount != 0).then(|| IrStatement::Assign {
+            destination: base.clone(),
+            expression: IrExpr::BinOp {
+                op: if amount < 0 {
+                    IrBinOp::Sub
+                } else {
+                    IrBinOp::Add
+                },
+                lhs: Box::new(IrExpr::Value(IrValue::Register(base.clone()))),
+                rhs: Box::new(IrExpr::Value(IrValue::Const(amount.unsigned_abs()))),
+            },
         })
+    };
+    let address = IrExpr::AddrOf {
+        base: base.clone(),
+        displacement: 0,
+    };
+    match instruction.operands.get(position + 1) {
+        // Post-indexed: access at the base, then add the immediate.
+        Some(post) => {
+            let amount = match post {
+                Operand::ImmediateUnsigned(value) => *value as i64,
+                Operand::ImmediateSigned(value) => *value,
+                _ => return None,
+            };
+            if *displacement != 0 {
+                return None;
+            }
+            Some(MemoryOperand {
+                address,
+                before: None,
+                after: update(amount),
+            })
+        }
+        // Pre-indexed: add the displacement, then access at the base.
+        None => Some(MemoryOperand {
+            address,
+            before: update(*displacement),
+            after: None,
+        }),
+    }
 }
 
 fn branch_target(instruction: &DecodedInstruction) -> Option<&u64> {
@@ -731,6 +988,23 @@ fn branch_target(instruction: &DecodedInstruction) -> Option<&u64> {
         damsel_core::Reference::Branch { target } => Some(target),
         _ => None,
     })
+}
+
+/// Whether two names are the same general register at any width
+/// (`w0` and `x0`, `wsp` and `sp`).
+fn same_general_register(a: &str, b: &str) -> bool {
+    fn number(name: &str) -> &str {
+        match name {
+            "wsp" => "sp",
+            "fp" => "29",
+            "lr" => "30",
+            _ => name
+                .strip_prefix(['w', 'x'])
+                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .unwrap_or(name),
+        }
+    }
+    number(a) == number(b)
 }
 
 /// Access width of a plain load or store of `register`: the register's
@@ -765,15 +1039,12 @@ fn mnemonic_access(mnemonic: &str, register: &str) -> MemAccess {
         "ldrsb" | "ldursb" => MemAccess::signed(1),
         "ldrsh" | "ldursh" => MemAccess::signed(2),
         "ldrsw" | "ldursw" => MemAccess::signed(4),
-        "ldrb" | "ldurb" | "ldarb" | "ldxrb" | "strb" | "sturb" | "stlrb" | "stxrb" => {
+        "ldrb" | "ldurb" | "ldarb" | "ldxrb" | "strb" | "sturb" | "stlrb" | "stxrb" | "stlxrb" => {
             MemAccess::unsigned(1)
         }
-        "ldrh" | "ldurh" | "ldarh" | "ldxrh" | "strh" | "sturh" | "stlrh" | "stxrh" => {
+        "ldrh" | "ldurh" | "ldarh" | "ldxrh" | "strh" | "sturh" | "stlrh" | "stxrh" | "stlxrh" => {
             MemAccess::unsigned(2)
         }
-        // `stxr` lists its status register first, so the first register
-        // does not give the width of the stored value.
-        "stxr" => MemAccess::UNKNOWN,
         _ => register_access(register),
     }
 }

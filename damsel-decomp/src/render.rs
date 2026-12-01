@@ -368,6 +368,7 @@ impl IrFunction {
 /// The memory operand of a load or store. A known access width shows as
 /// a cast to the accessed type, `*(uint8_t *)(x0 + 0x4)`; an unknown one
 /// keeps the untyped `*(&x0[0x4])` form, as does a typed struct field.
+/// An index scaled by the access width shows as `((uint64_t *)x0)[x1]`.
 fn render_dereference(address: &IrExpr, access: MemAccess) -> String {
     let Some(c_type) = access.c_type() else {
         return format!("*({})", render_expr(address));
@@ -384,6 +385,15 @@ fn render_dereference(address: &IrExpr, access: MemAccess) -> String {
             } else {
                 format!("*({c_type} *)({base} + {displacement:#x})")
             }
+        }
+        // One element per index step: an array subscript says the same.
+        IrExpr::IndexedAddr {
+            base,
+            index,
+            scale,
+            displacement: 0,
+        } if *scale == u64::from(access.bytes) && !base.is_empty() => {
+            format!("(({c_type} *){base})[{index}]")
         }
         _ => format!("*({c_type} *)({})", render_expr(address)),
     }
@@ -508,6 +518,29 @@ fn render_expr(expression: &IrExpr) -> String {
         }
         IrExpr::Value(IrValue::Unknown(what)) => format!("unknown({what})"),
         IrExpr::BinOp { op, lhs, rhs } => {
+            // Operators read as signed, so the unsigned shift and divide
+            // show a cast on each register operand whose width is known.
+            let unsigned = |operand: &IrExpr| {
+                let text = render_expr(operand);
+                match operand {
+                    IrExpr::Value(IrValue::Register(register)) => {
+                        match crate::structure::register_width(register) {
+                            Some(bits) => format!("(uint{bits}_t){text}"),
+                            None => text,
+                        }
+                    }
+                    _ => text,
+                }
+            };
+            match op {
+                crate::ir::IrBinOp::Shr => {
+                    return format!("({} >> {})", unsigned(lhs), render_expr(rhs));
+                }
+                crate::ir::IrBinOp::Div => {
+                    return format!("({} / {})", unsigned(lhs), unsigned(rhs));
+                }
+                _ => {}
+            }
             let op = match op {
                 crate::ir::IrBinOp::Add => "+",
                 crate::ir::IrBinOp::Sub => "-",
@@ -518,7 +551,7 @@ fn render_expr(expression: &IrExpr) -> String {
                 crate::ir::IrBinOp::Shl => "<<",
                 crate::ir::IrBinOp::Shr => ">>",
                 crate::ir::IrBinOp::Asr => ">>",
-                crate::ir::IrBinOp::Div => "/",
+                crate::ir::IrBinOp::Div | crate::ir::IrBinOp::Sdiv => "/",
                 crate::ir::IrBinOp::CmpEq => "==",
                 crate::ir::IrBinOp::CmpGt => ">",
             };
