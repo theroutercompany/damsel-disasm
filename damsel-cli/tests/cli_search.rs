@@ -807,10 +807,11 @@ fn cxx_names_keep_their_raw_name() {
         )["results"]
             .clone()
     };
+    // Both raw names contain `bar` (rank 2); equal ranks keep address order.
     let rows = search("bar");
     assert_eq!(
         names(&rows, "name"),
-        ["__ZN3foo3barEv", "_ZN3baz3barEi"],
+        ["_ZN3baz3barEi", "__ZN3foo3barEv"],
         "{rows}"
     );
     for row in rows.as_array().unwrap() {

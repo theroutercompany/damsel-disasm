@@ -45,7 +45,7 @@ pub(crate) const REGEX_HELP: &str = "Treat the name filter as a regular expressi
 pub(crate) const IGNORE_CASE_HELP: &str = "Match the name filter without regard to case";
 pub(crate) const SMART_CASE_HELP: &str = "Match without regard to case unless the filter has an upper-case letter (escapes such as \\S do not count)";
 /// `--raw-names` on `functions` and `search`.
-pub(crate) const RAW_NAMES_HELP: &str = "Show and match raw names only, with no display_name in JSON. By default C++ (Itanium) and Swift names are demangled in process; a readable name over 4096 bytes stays raw";
+pub(crate) const RAW_NAMES_HELP: &str = "Show and match raw names only, with no display_name in JSON. By default Swift names are demangled in process; a name over 4096 bytes stays raw";
 
 /// Kinds `search --kind` knows.
 const SEARCH_KINDS: [&str; 7] = [
@@ -129,7 +129,7 @@ pub(crate) fn handle_search(
     }
     let mut rows: Vec<Row> = Vec::new();
     // Rows of kinds whose names can demangle wait here until all their names
-    // are known, so the C++ tool runs once.
+    // are known, then get their readable names together.
     let mut pending: Vec<Row> = Vec::new();
     let mut push = |kind_priority: u8,
                     kind: &'static str,
@@ -713,7 +713,7 @@ pub(crate) fn handle_functions(
         })
         .collect();
 
-    // Readable names (Swift, C++) for the listed rows only.
+    // Readable (Swift) names for the listed rows only.
     let displays: Option<Vec<Option<String>>> = (!raw_names).then(|| {
         let names: Vec<Option<&str>> = summaries.iter().map(|f| f.name.as_deref()).collect();
         display_names(&names)
@@ -741,7 +741,7 @@ pub(crate) fn handle_functions(
     } else {
         println!("functions: {total}");
         for (index, f) in summaries.iter().enumerate() {
-            // Swift and C++ names show the readable form unless --raw-names.
+            // Swift names show the readable form unless --raw-names.
             let display_name = displays
                 .as_ref()
                 .and_then(|displays| displays[index].as_deref())
