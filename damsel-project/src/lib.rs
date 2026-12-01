@@ -18,6 +18,7 @@ mod annotations;
 mod callgraph;
 mod facts;
 mod functions;
+pub mod nav;
 mod object;
 mod project;
 mod snapshot;
