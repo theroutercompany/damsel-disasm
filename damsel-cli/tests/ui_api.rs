@@ -34,6 +34,8 @@ impl UiServer {
     fn spawn() -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
             .args(["ui", "--no-open", "--port", "0"])
+            // Annotation writes are attributed to this variable's value.
+            .env_remove("DAMSEL_ACTOR")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -881,6 +883,13 @@ fn annotation_round_trip_and_undo() {
     let dir = std::env::temp_dir().join(format!("damsel-ui-annotate-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
     let project = analyze_fixture(&dir, "arm64-symbolized");
     let project_id = encode_segment(&project.display().to_string());
     let url = format!("{}/api/projects/{project_id}/annotations", server.base_url);
@@ -977,6 +986,7 @@ fn annotation_round_trip_and_undo() {
     // What the server wrote is what the CLI reads.
     assert!(add("_main", "comment", "kept").0.is_success());
     let cli = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+        .env_remove("DAMSEL_ACTOR")
         .args(["--format", "json", "annotate"])
         .arg(&project)
         .arg("--list")
@@ -994,6 +1004,13 @@ fn annotation_round_trip_and_undo() {
         ("_main", "rename", "two\nlines", 400, "invalid_args"),
         ("_nope", "comment", "x", 404, "function_not_found"),
         ("0xzz", "comment", "x", 400, "invalid_args"),
+        ("0x+1000004b8", "comment", "x", 400, "invalid_args"),
+        // No function starts here.
+        ("0x1000004bc", "comment", "x", 404, "function_not_found"),
+        ("_main", "tag", " padded ", 400, "invalid_args"),
+        ("_main", "tag", "a\u{202e}b", 400, "invalid_args"),
+        ("_main", "tag", "\u{200b}", 400, "invalid_args"),
+        ("_main", "rename", "0x100000460", 400, "invalid_args"),
     ] {
         let (got, body) = add(function, kind, value);
         assert_eq!(got.as_u16(), status, "{function} {kind}: {body}");
@@ -1001,6 +1018,24 @@ fn annotation_round_trip_and_undo() {
     }
     let (status, body) = add("_main", "comment", &"c".repeat(4097));
     assert_eq!(status.as_u16(), 400, "{body}");
+    assert_eq!(list()["count"], 1);
+
+    // An annotation the CLI wrote in a form the server would not write can
+    // still be removed through the server.
+    let wrote = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+        .env("DAMSEL_ACTOR", "ui")
+        .arg("annotate")
+        .arg(&project)
+        .args(["--function", "_main", "--tag", "two\nlines "])
+        .output()
+        .expect("run annotate --tag");
+    assert!(wrote.status.success());
+    assert_eq!(list()["count"], 2);
+    let (status, removed) = send(
+        client.delete(&url),
+        serde_json::json!({ "function": "_main", "kind": "tag", "value": "two\nlines " }),
+    );
+    assert_eq!(status, reqwest::StatusCode::OK, "{removed}");
     assert_eq!(list()["count"], 1);
 
     // Not a project: the one answer every project route gives.
@@ -1020,6 +1055,4 @@ fn annotation_round_trip_and_undo() {
         .expect("anonymous");
     assert!(!anonymous.status().is_success());
     assert_eq!(list()["count"], 1);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
