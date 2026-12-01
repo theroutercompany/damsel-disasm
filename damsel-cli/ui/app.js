@@ -151,6 +151,12 @@ const elements = !inPage ? {} : {
   hexPane: document.getElementById("hex-pane"),
   hexRows: document.getElementById("hex-rows"),
   hexMessage: document.getElementById("hex-message"),
+  inspectorPane: document.querySelector('[data-component="inspector-pane"]'),
+  pseudoButton: document.getElementById("pseudo-button"),
+  pseudoPane: document.getElementById("pseudo-pane"),
+  pseudoTitle: document.getElementById("pseudo-title"),
+  pseudoMessage: document.getElementById("pseudo-message"),
+  pseudoLines: document.getElementById("pseudo-lines"),
 };
 
 function currentTargetKind() {
@@ -919,9 +925,11 @@ function renderInspector() {
     elements.inspectorContent.innerHTML =
       '<p class="inspector-empty">Select an instruction to inspect references and recovered values.</p>';
     renderHex();
+    renderPseudocode();
     return;
   }
   renderHex();
+  renderPseudocode();
 
   elements.inspectorTitle.textContent = `${instruction.mnemonic} · ${shownAddress(
     instruction.address,
@@ -1860,6 +1868,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   fontSize: 15,
   density: "comfortable",
   hex: false,
+  pseudocode: false,
 });
 
 // The stored fields that take one value of a list.
@@ -1877,7 +1886,7 @@ function loadSettings(storage) {
   if (stored === null || typeof stored !== "object" || Array.isArray(stored)) {
     return settings;
   }
-  for (const key of ["annotations", "valueFlow", "analysis", "hex"]) {
+  for (const key of ["annotations", "valueFlow", "analysis", "hex", "pseudocode"]) {
     if (typeof stored[key] === "boolean") {
       settings[key] = stored[key];
     }
@@ -1894,8 +1903,18 @@ function loadSettings(storage) {
 }
 
 function saveSettings(storage, settings) {
-  const { annotations, valueFlow, analysis, limit, addressMode, theme, fontSize, density, hex } =
-    settings;
+  const {
+    annotations,
+    valueFlow,
+    analysis,
+    limit,
+    addressMode,
+    theme,
+    fontSize,
+    density,
+    hex,
+    pseudocode,
+  } = settings;
   writeStored(storage, "damsel-settings", {
     annotations,
     valueFlow,
@@ -1906,6 +1925,7 @@ function saveSettings(storage, settings) {
     fontSize,
     density,
     hex,
+    pseudocode,
   });
 }
 
@@ -2125,6 +2145,91 @@ function hexView(payload, selection) {
     });
   }
   return rows;
+}
+
+// --- The pseudocode pane.
+
+// The function a row of the listing belongs to, as far as the listing
+// tells: the nearest row at or above `index` that starts a symbol (rows
+// carry the symbol `labels` at their address). None if no such row.
+function pseudocodeTarget(instructions, index) {
+  if (
+    !Array.isArray(instructions) ||
+    !Number.isInteger(index) ||
+    index < 0 ||
+    index >= instructions.length
+  ) {
+    return null;
+  }
+  for (let at = index; at >= 0; at -= 1) {
+    const labels = instructions[at]?.labels;
+    const name = Array.isArray(labels)
+      ? labels.find((label) => typeof label === "string" && label !== "")
+      : undefined;
+    if (name !== undefined) {
+      const address = formatAddress(instructions[at].address);
+      return address === "n/a" ? null : { name, address };
+    }
+  }
+  return null;
+}
+
+// The lines of the pane from an answer of the decompile route, marked for
+// the row at `address`. A line's first address is the start of its basic
+// block; a call line also has the address of the call. The lines of the
+// block that holds `address` get the mark "block"; a line that names
+// `address` itself (the call) gets "exact".
+function pseudocodeView(payload, address) {
+  if (!Array.isArray(payload?.lines)) {
+    return [];
+  }
+  const lines = [];
+  for (const line of payload.lines) {
+    if (typeof line?.text !== "string") {
+      continue;
+    }
+    const addresses = (Array.isArray(line.addresses) ? line.addresses : [])
+      .map((value) => addressBigInt(value))
+      .filter((value) => value !== null);
+    lines.push({ text: line.text, addresses });
+  }
+  const at = addressBigInt(address);
+  let block = null;
+  if (at !== null) {
+    for (const line of lines) {
+      const start = line.addresses[0];
+      if (start !== undefined && start <= at && (block === null || start > block)) {
+        block = start;
+      }
+    }
+  }
+  return lines.map((line) => {
+    let mark = "";
+    if (block !== null && line.addresses.slice(1).includes(at)) {
+      mark = "exact";
+    } else if (block !== null && line.addresses[0] === block) {
+      mark = "block";
+    }
+    return {
+      text: line.text,
+      mark,
+      addresses: line.addresses.map((value) => `0x${value.toString(16)}`),
+    };
+  });
+}
+
+// The index of the row of `instructions` that a line of the pane leads to:
+// its call, else the start of its block. -1 if the listing has no such
+// row, or if the filter hides it (`kept` are the indexes that show).
+function pseudocodeRow(line, instructions, kept = null) {
+  const target = addressBigInt(line?.addresses?.at(-1));
+  if (target === null || !Array.isArray(instructions)) {
+    return -1;
+  }
+  const index = instructions.findIndex(
+    (instruction) => addressBigInt(instruction?.address) === target,
+  );
+  return kept !== null && !kept.includes(index) ? -1 : index;
 }
 
 // --- The listing filter.
@@ -2478,6 +2583,11 @@ const SHORTCUTS = [
     action: "hex",
     match: [{ key: "h" }],
     description: "Show or hide the bytes around the selected row",
+  },
+  {
+    action: "pseudocode",
+    match: [{ key: "d" }],
+    description: "Show or hide the pseudocode of the function of the selected row",
   },
   {
     action: "filter",
@@ -2848,6 +2958,7 @@ function installEventHandlers() {
   installPreviewHandlers();
   installGotoHandlers();
   elements.hexButton.addEventListener("click", toggleHex);
+  installPseudocodeHandlers();
 }
 
 // `window.localStorage` and `window.sessionStorage` can throw on access.
@@ -2900,6 +3011,7 @@ function applySettings(settings) {
     fontSize: settings.fontSize,
     density: settings.density,
     hex: settings.hex,
+    pseudocode: settings.pseudocode,
   };
   elements.themeSelect.value = settings.theme;
   elements.fontSizeSelect.value = String(settings.fontSize);
@@ -3175,6 +3287,201 @@ function installGotoHandlers() {
       closeGoto();
     }
   });
+}
+
+// --- The pseudocode pane.
+
+// The answers the pane holds, by function (the key is image id and symbol
+// name), the request under way and its number. An answer to an older
+// request is dropped. A failed request is held as a message, so that it is
+// not sent again for every row of the same function. The oldest answer
+// goes when there are more than `PSEUDO_HELD`.
+const PSEUDO_HELD = 32;
+const pseudoHeld = { answers: new Map(), shown: null, pending: null, sequence: 0 };
+
+function togglePseudocode() {
+  state.view = { ...state.view, pseudocode: !state.view.pseudocode };
+  saveSettings(pageStorage("localStorage"), currentSettings());
+  renderPseudocode();
+}
+
+// On a wide window the pane takes the place of the inspector and stays in
+// view while the page scrolls: it is laid over the part of the inspector
+// column that shows. On a narrow window it is part of the page flow.
+function placePseudocode() {
+  const pane = elements.pseudoPane;
+  if (pane.hidden) {
+    return;
+  }
+  const column = elements.inspectorPane.getBoundingClientRect();
+  const stacked = window.matchMedia("(max-width: 80rem)").matches;
+  if (stacked || column.width === 0) {
+    pane.style.cssText = "";
+    return;
+  }
+  const top = Math.max(column.top, 0);
+  const bottom = Math.min(column.bottom, window.innerHeight);
+  pane.style.left = `${column.left}px`;
+  pane.style.width = `${column.width}px`;
+  pane.style.top = `${top}px`;
+  pane.style.height = `${Math.max(bottom - top, 0)}px`;
+}
+
+function drawPseudocode(title, lines, message) {
+  elements.pseudoTitle.textContent = title;
+  elements.pseudoMessage.textContent = message;
+  elements.pseudoMessage.hidden = message === "";
+  let shown = null;
+  elements.pseudoLines.replaceChildren(
+    ...lines.map((line, index) => {
+      const item = document.createElement("li");
+      item.textContent = line.text;
+      item.dataset.line = String(index);
+      if (line.mark) {
+        item.classList.add(`is-${line.mark}`);
+      }
+      if (line.mark === "exact" || (line.mark === "block" && shown === null)) {
+        shown = shown?.classList.contains("is-exact") ? shown : item;
+      }
+      if (line.addresses.length) {
+        item.title = line.addresses.at(-1);
+        item.classList.add("has-row");
+      }
+      return item;
+    }),
+  );
+  // Bring the marked line into view inside the pane. The page itself is
+  // not scrolled: on a narrow window the pane is below the listing.
+  const pane = elements.pseudoPane;
+  if (shown && pane.scrollHeight > pane.clientHeight) {
+    const top =
+      shown.getBoundingClientRect().top - pane.getBoundingClientRect().top + pane.scrollTop;
+    if (top < pane.scrollTop || top + shown.offsetHeight > pane.scrollTop + pane.clientHeight) {
+      pane.scrollTop = Math.max(top - pane.clientHeight / 3, 0);
+    }
+  }
+}
+
+// Shows the pseudocode of the function of the selected row, if the pane
+// is on, and marks the lines of that row. The server is asked once per
+// function.
+async function renderPseudocode() {
+  const on = Boolean(state.view?.pseudocode);
+  elements.pseudoPane.hidden = !on;
+  elements.pseudoButton.setAttribute("aria-pressed", String(on));
+  elements.inspectorPane.dataset.pseudo = on ? "on" : "off";
+  if (!on) {
+    return;
+  }
+  placePseudocode();
+  const instructions = state.disasm?.instructions;
+  const instruction = instructions?.[state.selectedInstructionIndex];
+  // Until an answer is drawn the pane shows no lines of any function.
+  pseudoHeld.shown = null;
+  if (!state.imageId || !instruction) {
+    drawPseudocode("Pseudocode", [], "Select a row to see the pseudocode of its function.");
+    return;
+  }
+  const target = pseudocodeTarget(instructions, state.selectedInstructionIndex);
+  if (target === null) {
+    drawPseudocode(
+      "Pseudocode",
+      [],
+      "No symbol starts at or above the selected row in this listing, so its function is not known.",
+    );
+    return;
+  }
+  const imageId = state.imageId;
+  const key = `${imageId}:${target.name}`;
+  const title = `Pseudocode · ${target.name}`;
+  const held = pseudoHeld.answers.get(key);
+  if (held) {
+    pseudoHeld.shown = held;
+    drawPseudocode(title, pseudocodeView(held.payload, instruction.address), held.message);
+    return;
+  }
+  // Whatever was shown belongs to another function.
+  drawPseudocode(title, [], "Decompiling…");
+  if (pseudoHeld.pending === key) {
+    return;
+  }
+  pseudoHeld.pending = key;
+  pseudoHeld.sequence += 1;
+  const sequence = pseudoHeld.sequence;
+  let payload = null;
+  let message = "";
+  // An answer that says the function cannot be decompiled is held. A
+  // request that did not get through is asked again on the next row.
+  let lasting = true;
+  try {
+    const response = await apiFetch(`/api/images/${imageId}/decompile`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        target: { kind: "symbol", value: target.name },
+        window: {},
+        options: {},
+      }),
+    });
+    const answer = await response.json().catch(() => null);
+    if (response.ok) {
+      payload = answer;
+    } else {
+      const reason = typeof answer?.message === "string" ? `: ${answer.message}` : "";
+      message = `This function could not be decompiled${reason}.`;
+      lasting = response.status >= 400 && response.status < 500;
+    }
+  } catch (error) {
+    message = "The pseudocode could not be read.";
+    lasting = false;
+  }
+  if (sequence !== pseudoHeld.sequence) {
+    // A newer request replaced this one.
+    return;
+  }
+  pseudoHeld.pending = null;
+  if (payload !== null && pseudocodeView(payload, null).length === 0) {
+    payload = null;
+    message = "The server sent no pseudocode for this function.";
+  }
+  if (!lasting) {
+    // Shown for the row that is selected now, if it is still in this
+    // function; not held.
+    const now = pseudocodeTarget(state.disasm?.instructions, state.selectedInstructionIndex);
+    if (now?.name === target.name) {
+      drawPseudocode(title, [], message);
+      return;
+    }
+  } else {
+    pseudoHeld.answers.set(key, { payload, message });
+    if (pseudoHeld.answers.size > PSEUDO_HELD) {
+      pseudoHeld.answers.delete(pseudoHeld.answers.keys().next().value);
+    }
+  }
+  // The selection may have moved while the answer came: draw for the row
+  // that is selected now, which asks again if it is in another function.
+  renderPseudocode();
+}
+
+function installPseudocodeHandlers() {
+  elements.pseudoButton.addEventListener("click", togglePseudocode);
+  elements.pseudoLines.addEventListener("click", (event) => {
+    const item = event.target.closest("li[data-line]");
+    const instructions = state.disasm?.instructions;
+    if (!item || !instructions) {
+      return;
+    }
+    const lines = pseudocodeView(pseudoHeld.shown?.payload, null);
+    // A row that the filter hides cannot be selected: the listing would
+    // select another row, maybe of another function.
+    const kept = filterInstructions(instructions, state.filter, state.sections);
+    const index = pseudocodeRow(lines[Number(item.dataset.line)], instructions, kept);
+    if (index >= 0 && index !== state.selectedInstructionIndex) {
+      selectInstruction(index);
+    }
+  });
+  window.addEventListener("resize", placePseudocode);
+  document.addEventListener("scroll", placePseudocode, { capture: true, passive: true });
 }
 
 // --- The hex pane.
@@ -3504,6 +3811,8 @@ function runShortcut(action) {
     openGoto();
   } else if (action === "hex") {
     toggleHex();
+  } else if (action === "pseudocode") {
+    togglePseudocode();
   } else if (action === "cancel") {
     elements.shortcutOverlay.hidden = true;
     closeGoto();
@@ -3678,65 +3987,6 @@ if (inPage) {
   window.loadProjectFunctions = loadProjectFunctions;
 })();
 
-// --- Pseudocode Viewer (RE Power Wave 7) ---
-(function() {
-  if (!inPage) return;
-  const viewer = document.createElement("div");
-  viewer.id = "pseudocode-viewer";
-  viewer.style.cssText = "margin-top:1rem;padding:0.75rem;background:#1e1e1e;color:#d4d4d4;border-radius:6px;font-family:monospace;font-size:0.8em;white-space:pre-wrap;display:none;max-height:400px;overflow-y:auto;";
-
-  // Insert after the inspector
-  const inspector = document.querySelector("[data-component='inspector']") || document.querySelector(".inspector");
-  if (inspector) {
-    inspector.appendChild(viewer);
-  }
-
-  let currentProject = null;
-
-  async function showPseudocode(projectPath, functionName) {
-    if (!projectPath || !functionName) return;
-    try {
-      const response = await apiFetch(
-        `/api/projects/${encodeURIComponent(projectPath)}/decompile/${encodeURIComponent(functionName)}`
-      );
-      if (!response.ok) {
-        viewer.textContent = `// ${functionName}: not found or decompile failed`;
-        viewer.style.display = "";
-        return;
-      }
-      const data = await response.json();
-      const lines = data.pseudocode?.lines || [];
-      const text = lines.map(l => {
-        const addr = (l.source_addresses || []).map(a => `/* ${a} */ `).join("");
-        return addr + l.text;
-      }).join("\n");
-      viewer.textContent = text || "// empty function";
-      viewer.style.display = "";
-    } catch (e) {
-      viewer.textContent = `// error: ${e.message}`;
-      viewer.style.display = "";
-    }
-  }
-
-  function hidePseudocode() {
-    viewer.style.display = "none";
-  }
-
-  // Hook into function-row clicks
-  document.addEventListener("click", (e) => {
-    const row = e.target.closest(".function-row");
-    if (row && currentProject) {
-      const name = row.textContent.trim().split(/\s+/).slice(1).join(" ");
-      showPseudocode(currentProject, name);
-    }
-  });
-
-  // Expose
-  window.showPseudocode = showPseudocode;
-  window.hidePseudocode = hidePseudocode;
-  window.setPseudocodeProject = (p) => { currentProject = p; };
-})();
-
 // Pure helpers, for the tests in ui/test/. The page imports nothing from here.
 export {
   HEX_ROWS,
@@ -3744,6 +3994,9 @@ export {
   hexCovers,
   hexRequest,
   hexView,
+  pseudocodeRow,
+  pseudocodeTarget,
+  pseudocodeView,
   parseGoto,
   ADDRESS_MODES,
   COPY_KINDS,

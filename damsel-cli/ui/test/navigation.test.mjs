@@ -398,6 +398,7 @@ test("restore_state_try_catch", async () => {
     fontSize: 13,
     density: "compact",
     hex: true,
+    pseudocode: true,
   };
   saveSettings(storage, settings);
   assert.deepEqual(loadSettings(storage), settings);
