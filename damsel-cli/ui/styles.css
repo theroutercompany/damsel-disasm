@@ -1716,3 +1716,112 @@ body[data-density="compact"] #instruction-rows .label-row td {
     max-height: 50vh;
   }
 }
+
+/* Callers and callees of the function at the cursor: a tree in the side
+   pane. Each level is indented; the depth is capped so a deep chain stays
+   readable in the narrow pane. */
+.calls-tabs {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.calls-tabs [role="tab"][aria-selected="true"] {
+  border-color: var(--highlight-edge);
+  background: var(--highlight);
+  color: var(--text-strong);
+}
+
+.calls-tree {
+  display: grid;
+  gap: 1px;
+  max-height: 360px;
+  margin: 8px 0 0;
+  padding: 2px;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.calls-tree:focus-visible {
+  outline: none;
+  box-shadow: var(--focus);
+}
+
+.calls-row {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  min-width: 0;
+  padding: 3px 6px 3px calc(6px + var(--depth, 0) * 0.9rem);
+  border-left: 2px solid transparent;
+  border-radius: var(--radius-sm);
+  font-size: 0.82rem;
+  cursor: default;
+}
+
+.calls-row.is-edge,
+.calls-row.is-more,
+.calls-row.is-error {
+  cursor: pointer;
+}
+
+.calls-row.is-edge:hover {
+  background: var(--interactive-softer);
+}
+
+.calls-row.is-active {
+  border-left-color: var(--highlight-edge);
+  background: var(--highlight);
+}
+
+.calls-toggle {
+  flex: none;
+  width: 1em;
+  color: var(--text-dim);
+  text-align: center;
+}
+
+.calls-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.calls-name.is-stub,
+.calls-name.is-sub {
+  color: var(--text-muted);
+}
+
+.calls-row.is-cycle .calls-name {
+  color: var(--text-dim);
+}
+
+.calls-count {
+  flex: none;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.calls-site {
+  flex: none;
+  color: var(--text-muted);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.calls-site:hover {
+  color: var(--text-strong);
+}
+
+.calls-note {
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.calls-more {
+  color: var(--text-muted);
+  text-decoration: underline;
+}
