@@ -11,3 +11,4 @@ serde = { workspace = true }
 
 [dev-dependencies]
 damsel-macho = { path = "../damsel-macho" }
+tempfile.workspace = true
