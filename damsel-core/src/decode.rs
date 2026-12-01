@@ -236,6 +236,9 @@ fn decode_arm64_words(
     };
     let mut instructions = Vec::new();
     let mut offset = 0;
+    // Words before this offset were found not remembered when a run was
+    // measured.
+    let mut looked_up_to = 0;
 
     // Capstone stops at the first word it cannot decode. Record that
     // word as an `.inst` entry and resume after it, so a data word
@@ -260,16 +263,23 @@ fn decode_arm64_words(
         }
 
         // The words up to the next remembered one go to Capstone together.
+        // Capstone can stop long before that, at a word it cannot decode,
+        // and the words behind it were already looked up: they are not
+        // looked up again, or data that does not decode would cost a
+        // lookup of the whole run per word.
         let wanted = (instruction_cap - instructions.len()).min(INSTRUCTIONS_PER_CALL);
         let mut end = offset;
         let mut count = 0;
         while count < wanted
             && end + 4 <= bytes.len()
-            && (count == 0 || memo.is_none_or(|memo| !is_remembered(memo, end)))
+            && (count == 0
+                || end < looked_up_to
+                || memo.is_none_or(|memo| !is_remembered(memo, end)))
         {
             end += 4;
             count += 1;
         }
+        looked_up_to = looked_up_to.max(end);
         if count == 0 {
             // Fewer than four bytes are left: no instruction.
             break;
