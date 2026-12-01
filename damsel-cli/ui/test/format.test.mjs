@@ -22,6 +22,8 @@ test("format_value_rules", async () => {
   assert.equal(formatValue(16, "class_pointer"), "0x10");
   assert.equal(formatValue(16, "pointer"), "0x10");
   assert.equal(formatValue(16, "table_base"), "0x10");
+  assert.equal(formatValue(16, "base"), "0x10");
+  assert.equal(formatValue(16, "target_stub"), "0x10");
   // Exact strings from the server pass through unchanged.
   assert.equal(formatValue("0xfffffff007004000", "address"), "0xfffffff007004000");
   assert.equal(formatValue("-9223372036854775808", "displacement"), "-9223372036854775808");
@@ -104,4 +106,20 @@ test("hashchange_updates_the_token_requests_send", async () => {
   win.location.hash = "#elsewhere";
   listeners.hashchange();
   assert.deepEqual(seen, ["aa11"]);
+});
+
+test("recovered_values_show_hex", async () => {
+  const { renderObjectBlock } = await loadApp();
+
+  // A recovered register value is most often an address.
+  const recovered = renderObjectBlock(
+    "Recovered Values",
+    [{ register: "x8", value: 0x100008000 }],
+    ["value"],
+  );
+  assert.match(recovered, /0x100008000/);
+  // An operand `value` stays decimal; `value_hex` sits beside it.
+  const operands = renderObjectBlock("Operands", [{ type: "immediate_unsigned", value: 16 }]);
+  assert.match(operands, />16</);
+  assert.doesNotMatch(operands, /0x10/);
 });
