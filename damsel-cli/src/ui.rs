@@ -673,6 +673,10 @@ async fn run_async(
             post(undo_annotation),
         )
         .route("/api/projects/{project_id}/strings", get(project_strings))
+        .route(
+            "/api/projects/{project_id}/callgraph",
+            get(project_callgraph),
+        )
         .route("/api/projects/{project_id}/resolve", get(project_resolve))
         .route(
             "/api/projects/{project_id}/summary/{function}",
@@ -1681,6 +1685,454 @@ fn string_text(image: &ServedImage, string: &ProjectString) -> Option<(String, b
     Some((text, truncated))
 }
 
+/// The most edges one page of the callgraph route holds; a larger `limit`
+/// is cut to it.
+const MAX_CALLGRAPH_PAGE: usize = 1000;
+/// The most call sites one edge of the callgraph route lists.
+const MAX_EDGE_SITES: usize = 8;
+
+/// Which end of its calls the callgraph route answers for a function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallDir {
+    /// The functions that call it.
+    Callers,
+    /// The functions it calls.
+    Callees,
+}
+
+impl CallDir {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Callers => "callers",
+            Self::Callees => "callees",
+        }
+    }
+}
+
+/// The call edges of one function in one direction.
+#[derive(Debug, Default)]
+struct CallEdges {
+    /// The function is a node of the call graph: a function of the
+    /// project, the start of a recovered bound, or the target of a call.
+    node: bool,
+    /// The function at the other end of each edge, and the instructions
+    /// of its calls.
+    edges: std::collections::BTreeMap<u64, std::collections::BTreeSet<u64>>,
+    /// Call sites with no function at the other end.
+    unresolved: std::collections::BTreeSet<u64>,
+}
+
+impl CallEdges {
+    /// Count a reference of `kind` to `target` from the instruction at
+    /// `site` inside the function, for its callees. A call to a function
+    /// address is an edge; a call with any other target, or an indirect
+    /// call, is unresolved unless the same instruction has an edge.
+    fn add_callee_site(&mut self, kind: &str, target: &str, site: u64) {
+        match (kind, call_target(target)) {
+            ("call", Some(callee)) => {
+                self.edges.entry(callee).or_default().insert(site);
+            }
+            ("call" | "indirect_call", _) => {
+                self.unresolved.insert(site);
+            }
+            _ => {}
+        }
+    }
+
+    /// Count a call to the function from the instruction at `site`, which
+    /// is in the function that starts at `caller`, or in none.
+    fn add_caller_site(&mut self, caller: Option<u64>, site: u64) {
+        self.node = true;
+        match caller {
+            Some(caller) => {
+                self.edges.entry(caller).or_default().insert(site);
+            }
+            None => {
+                self.unresolved.insert(site);
+            }
+        }
+    }
+
+    /// Drop the unresolved sites that are also the sites of an edge.
+    fn finish(mut self) -> Self {
+        for sites in self.edges.values() {
+            for site in sites {
+                self.unresolved.remove(site);
+            }
+        }
+        self
+    }
+}
+
+/// The function address of a reference target that is a function and
+/// spelled as an address (`function:0x...`), as the navigation index
+/// reads it.
+fn call_target(target: &str) -> Option<u64> {
+    let hex = target.strip_prefix("function:")?.strip_prefix("0x")?;
+    u64::from_str_radix(hex, 16).ok()
+}
+
+/// GET /api/projects/{id}/callgraph?fn=..&dir=callers|callees&after=0x..&limit=N
+/// — the functions that call a function, or that it calls, a page at a
+/// time.
+///
+/// `fn` is `0x` and the function's address, or its name: the current name
+/// of a function (a rename included), else the symbol name of a renamed
+/// function; a name of several functions is a 400 `ambiguous_function`.
+/// `after` starts the page after that address, and `limit` (default 100,
+/// at most 1000) ends it. The answer:
+///
+/// ```json
+/// { "function": { "address": "0x..", "name": ..|null },
+///   "dir": "callees",
+///   "edges": [{ "address": "0x..", "name": ..|null, "calls": 2,
+///               "sites": ["0x..", "0x.."] }],
+///   "count": 1, "total": 3, "next": "0x..", "unresolved": 1 }
+/// ```
+///
+/// A call is a `call` reference to a function address, from the function
+/// whose recovered bound holds the instruction: the edges of the call
+/// graph the `query` command walks. An edge is the function at the other
+/// end, in address order: `name` its current name, `calls` the number of
+/// instructions that make the call, `sites` the first eight of them in
+/// address order. A function that calls itself is one edge in each
+/// direction. A call into a stub names the stub's address, which has no
+/// name, and the stub answers its own callers. `total` counts the edges,
+/// every page; `next` is the address to pass as `after` for the next
+/// page, null on the last one. `unresolved` counts the call sites of the
+/// answer that have no function at the other end: for callees, the calls
+/// through a register or memory and the calls to a target that is not a
+/// function address; for callers, the calls from code outside every
+/// recovered function. Branches to another function (tail calls) are not
+/// calls.
+///
+/// A function is a function of the project, the start of a recovered
+/// bound, or the target of a call. Any other address, and an unknown
+/// name, is a 404 `function_not_found`. Missing or invalid parameters
+/// are a 400 `invalid_args`.
+///
+/// The navigation index answers when it matches the project, like the
+/// cross-reference route: this route never builds or rebuilds it, and the
+/// facts give the same answer without it. The index reads the callees in
+/// the function's bound as it lists the function; where that bound may
+/// not be the whole function (another bound starts at the same address,
+/// or reaches past it) the facts answer.
+async fn project_callgraph(
+    Path(project_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    // The parameters are checked before anything is read.
+    let invalid = |message: &str| ApiError::from(CliRunError::invalid_args(message));
+    let selector = query
+        .get("fn")
+        .map(|text| text.trim())
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| invalid("missing `fn`: a function name, or 0x and its address"))?;
+    let dir = match query.get("dir").map(String::as_str) {
+        Some("callers") => CallDir::Callers,
+        Some("callees") => CallDir::Callees,
+        _ => return Err(invalid("`dir` must be callers or callees")),
+    };
+    let after = match query.get("after") {
+        None => None,
+        Some(text) => Some(parse_address(text).map_err(|_| invalid("invalid `after` address"))?),
+    };
+    let limit = match query.get("limit") {
+        None => 100,
+        Some(text) => text
+            .parse::<usize>()
+            .map_err(|_| invalid("`limit` must be a number"))?
+            .clamp(1, MAX_CALLGRAPH_PAGE),
+    };
+    // A rename may not start with `0x`, so that form is never a name.
+    let typed = match selector
+        .strip_prefix("0x")
+        .or_else(|| selector.strip_prefix("0X"))
+    {
+        None => None,
+        Some(hex) => Some(
+            (!hex.is_empty() && hex.len() <= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| u64::from_str_radix(hex, 16).ok())
+                .flatten()
+                .ok_or_else(|| invalid("`fn` is 0x and hex digits, or a name"))?,
+        ),
+    };
+
+    let store = project_store(&project_id)?;
+    let nav = match damsel_project::nav::open_fresh(&store) {
+        Ok(Ok(nav)) => Some(nav),
+        Ok(Err(_)) | Err(_) => None,
+    };
+    // The functions of the project from the facts, read once and only
+    // when the index cannot answer.
+    let mut functions: Option<Vec<damsel_project::FunctionSummary>> = None;
+    let address = match typed {
+        Some(address) => address,
+        None => {
+            let indexed = nav
+                .as_ref()
+                .and_then(|nav| indexed_functions_named(nav, selector).ok())
+                .filter(|addresses| !addresses.is_empty());
+            let found = match indexed {
+                Some(addresses) => one_address(addresses)?,
+                None => function_named(project_functions_of(&store, &mut functions)?, selector)?,
+            };
+            found.ok_or_else(|| {
+                ApiError::not_found(
+                    "function_not_found",
+                    format!("no function is named `{selector}`"),
+                )
+            })?
+        }
+    };
+    let not_a_function = || {
+        ApiError::not_found(
+            "function_not_found",
+            format!("no function starts at {address:#x}"),
+        )
+    };
+
+    if let Some(nav) = &nav
+        && let Ok(Some(found)) = indexed_call_edges(nav, address, dir)
+    {
+        if !found.node {
+            return Err(not_a_function());
+        }
+        let name_of = |address: u64| -> Result<Option<String>, damsel_project::StoreError> {
+            Ok(nav.function_at(address)?.and_then(|function| function.name))
+        };
+        if let Ok(answer) = callgraph_answer(address, dir, &found, after, limit, &name_of) {
+            return Ok(Json(answer));
+        }
+    }
+    let functions = project_functions_of(&store, &mut functions)?;
+    let found = scanned_call_edges(&store, functions, address, dir).map_err(store_failure)?;
+    if !found.node {
+        return Err(not_a_function());
+    }
+    let name_of = |address: u64| -> Result<Option<String>, damsel_project::StoreError> {
+        Ok(functions
+            .binary_search_by_key(&address, |function| function.address)
+            .ok()
+            .and_then(|index| functions[index].name.clone()))
+    };
+    callgraph_answer(address, dir, &found, after, limit, &name_of)
+        .map(Json)
+        .map_err(store_failure)
+}
+
+/// The functions of a project from its facts, one per address (of the
+/// lowest source), in address order: read into `slot` on first use.
+fn project_functions_of<'a>(
+    store: &damsel_project::StoreHandle,
+    slot: &'a mut Option<Vec<damsel_project::FunctionSummary>>,
+) -> Result<&'a [damsel_project::FunctionSummary], ApiError> {
+    if slot.is_none() {
+        let mut functions = damsel_project::function_summaries(store).map_err(store_failure)?;
+        functions.dedup_by_key(|function| function.address);
+        *slot = Some(functions);
+    }
+    Ok(slot.as_deref().unwrap_or_default())
+}
+
+/// The addresses of the functions whose current name is `name`, from the
+/// navigation index: the first group of [`function_named`].
+fn indexed_functions_named(
+    nav: &damsel_project::nav::Nav,
+    name: &str,
+) -> Result<Vec<u64>, damsel_project::StoreError> {
+    const PAGE: usize = 64;
+    let mut cursor = damsel_project::nav::FunctionCursor {
+        address: 0,
+        source_id: i64::MIN,
+    };
+    let mut addresses = Vec::new();
+    loop {
+        let page = nav.functions_by_name(Some((name, cursor)), PAGE)?;
+        for function in &page {
+            if function.name.as_deref() != Some(name) {
+                return Ok(addresses);
+            }
+            addresses.push(function.address);
+            cursor = function.cursor();
+        }
+        if page.len() < PAGE {
+            return Ok(addresses);
+        }
+    }
+}
+
+/// The call edges of `function` in `dir`, from the navigation index.
+/// `None` when the index cannot give the answer the facts give: the
+/// function's bound in the index is not the whole of it.
+fn indexed_call_edges(
+    nav: &damsel_project::nav::Nav,
+    function: u64,
+    dir: CallDir,
+) -> Result<Option<CallEdges>, damsel_project::StoreError> {
+    const PAGE: usize = 4096;
+    let known = nav.function_at(function)?;
+    let bound_start = nav.function_containing(function)? == Some(function);
+    let mut found = CallEdges {
+        node: known.is_some() || bound_start,
+        ..CallEdges::default()
+    };
+    // The calls to the function: its callers, and whether it is a call
+    // target. For its callees that alone is asked, and one call is enough.
+    let target = damsel_project::nav::XrefTarget::Address(function);
+    let mut after = None;
+    while dir == CallDir::Callers || !found.node {
+        let page = nav.xrefs_to(&target, Some("call"), after, PAGE)?;
+        after = page.last().map(|xref| xref.cursor);
+        for xref in &page {
+            if call_target(&xref.target) != Some(function) {
+                continue;
+            }
+            match dir {
+                CallDir::Callers => found.add_caller_site(xref.function, xref.from),
+                CallDir::Callees => found.node = true,
+            }
+        }
+        if page.len() < PAGE {
+            break;
+        }
+    }
+    if dir == CallDir::Callers {
+        return Ok(Some(found.finish()));
+    }
+
+    let bound = known
+        .and_then(|known| known.bound)
+        .and_then(|bound| damsel_project::FunctionBounds::parse_payload(&bound))
+        .filter(|(start, end)| *start == function && *end > *start);
+    let Some((_, end)) = bound else {
+        // A function with no bound calls nothing; one whose bound the
+        // index does not list with it is left to the facts.
+        return Ok((!bound_start).then_some(found));
+    };
+    // The bound must be the one the index places calls in, and no bound
+    // that starts at the function may reach past it.
+    if !bound_start || nav.function_containing(end)? == Some(function) {
+        return Ok(None);
+    }
+    let mut after = None;
+    loop {
+        let page = nav.xrefs_from(function, end - 1, after, PAGE)?;
+        after = page.last().map(|xref| xref.cursor);
+        for xref in page.iter().filter(|xref| xref.function == Some(function)) {
+            found.add_callee_site(&xref.kind, &xref.target, xref.from);
+        }
+        if page.len() < PAGE {
+            break;
+        }
+    }
+    let found = found.finish();
+    // Every callee the index records for the function is in the bound.
+    let callees: Vec<u64> = found.edges.keys().copied().collect();
+    Ok((nav.callees(function)? == callees).then_some(found))
+}
+
+/// The same answer as [`indexed_call_edges`], from the `function_bound`
+/// and `xref` facts, read as the index reads them. `functions` are the
+/// project's functions in address order.
+fn scanned_call_edges(
+    store: &damsel_project::StoreHandle,
+    functions: &[damsel_project::FunctionSummary],
+    function: u64,
+    dir: CallDir,
+) -> Result<CallEdges, damsel_project::StoreError> {
+    let facts = damsel_project::ProjectStore::facts_of_kinds(store, &["function_bound", "xref"])?;
+    let bounds = damsel_project::FunctionBounds::from_facts(&facts);
+    let mut found = CallEdges {
+        node: functions
+            .binary_search_by_key(&function, |known| known.address)
+            .is_ok()
+            || bounds.containing(function) == Some(function),
+        ..CallEdges::default()
+    };
+    for fact in &facts {
+        if fact.kind.as_str() != "xref" {
+            continue;
+        }
+        let Some(object) = fact
+            .object_id
+            .as_ref()
+            .filter(|o| o.kind() == "instruction")
+        else {
+            continue;
+        };
+        let key = object.key();
+        let Ok(site) = u64::from_str_radix(key.strip_prefix("0x").unwrap_or(key), 16) else {
+            continue;
+        };
+        let Some((kind, target)) = fact.payload.split_once("|to=") else {
+            continue;
+        };
+        let caller = bounds.containing(site);
+        match dir {
+            CallDir::Callers => {
+                if kind == "call" && call_target(target) == Some(function) {
+                    found.add_caller_site(caller, site);
+                }
+            }
+            CallDir::Callees => {
+                if kind == "call" && call_target(target) == Some(function) {
+                    found.node = true;
+                }
+                if caller == Some(function) {
+                    found.add_callee_site(kind, target, site);
+                }
+            }
+        }
+    }
+    Ok(found.finish())
+}
+
+/// The answer of the callgraph route: the page of `found` after `after`,
+/// at most `limit` edges, named by `name_of`.
+fn callgraph_answer(
+    function: u64,
+    dir: CallDir,
+    found: &CallEdges,
+    after: Option<u64>,
+    limit: usize,
+    name_of: &dyn Fn(u64) -> Result<Option<String>, damsel_project::StoreError>,
+) -> Result<serde_json::Value, damsel_project::StoreError> {
+    use std::ops::Bound;
+    let start = after.map_or(Bound::Unbounded, Bound::Excluded);
+    let mut rest = found.edges.range((start, Bound::Unbounded));
+    let page: Vec<_> = rest.by_ref().take(limit).collect();
+    let next = rest
+        .next()
+        .and(page.last())
+        .map(|(address, _)| format!("{address:#x}"));
+    let mut edges = Vec::with_capacity(page.len());
+    for (address, sites) in &page {
+        edges.push(json!({
+            "address": format!("{address:#x}"),
+            "name": name_of(**address)?,
+            "calls": sites.len(),
+            "sites": sites
+                .iter()
+                .take(MAX_EDGE_SITES)
+                .map(|site| format!("{site:#x}"))
+                .collect::<Vec<_>>(),
+        }));
+    }
+    Ok(json!({
+        "function": {
+            "address": format!("{function:#x}"),
+            "name": name_of(function)?,
+        },
+        "dir": dir.as_str(),
+        "count": edges.len(),
+        "edges": edges,
+        "total": found.edges.len(),
+        "next": next,
+        "unresolved": found.unresolved.len(),
+    }))
+}
+
 async fn project_summary(
     State(_state): State<AppState>,
     Path((project_id, function)): Path<(String, String)>,
@@ -1885,33 +2337,19 @@ fn resolve_name(
     image: &ServedImage,
     name: &str,
 ) -> Result<Option<u64>, ApiError> {
-    // The one address of a group of candidates; none; or the refusal.
-    let one = |mut addresses: Vec<u64>| -> Result<Option<u64>, ApiError> {
-        addresses.sort_unstable();
-        addresses.dedup();
-        match addresses.as_slice() {
-            [] => Ok(None),
-            [address] => Ok(Some(*address)),
-            many => {
-                let shown: Vec<String> = many
-                    .iter()
-                    .take(8)
-                    .map(|address| format!("{address:#x}"))
-                    .collect();
-                Err(ApiError {
-                    status: StatusCode::BAD_REQUEST,
-                    error: output::ErrorResponse {
-                        code: "ambiguous_function",
-                        message: format!(
-                            "the name is at {} addresses; pass one of them",
-                            many.len()
-                        ),
-                        details: Some(shown.join(", ")),
-                    },
-                })
-            }
-        }
-    };
+    if let Some(address) = function_named(functions, name)? {
+        return Ok(Some(address));
+    }
+    one_address(image.symbol_addresses(name))
+}
+
+/// The function a name stands for: the first two groups of
+/// [`resolve_name`], the current names of the functions, then the symbol
+/// names of renamed functions.
+fn function_named(
+    functions: &[damsel_project::FunctionSummary],
+    name: &str,
+) -> Result<Option<u64>, ApiError> {
     let functions_named = |name_of: fn(&damsel_project::FunctionSummary) -> Option<&str>| {
         functions
             .iter()
@@ -1919,13 +2357,36 @@ fn resolve_name(
             .map(|function| function.address)
             .collect::<Vec<_>>()
     };
-    if let Some(address) = one(functions_named(|function| function.name.as_deref()))? {
+    if let Some(address) = one_address(functions_named(|function| function.name.as_deref()))? {
         return Ok(Some(address));
     }
-    if let Some(address) = one(functions_named(|function| function.symbol_name.as_deref()))? {
-        return Ok(Some(address));
+    one_address(functions_named(|function| function.symbol_name.as_deref()))
+}
+
+/// The one address of a group of candidates for a name; none; or the
+/// refusal of a name that several addresses share.
+fn one_address(mut addresses: Vec<u64>) -> Result<Option<u64>, ApiError> {
+    addresses.sort_unstable();
+    addresses.dedup();
+    match addresses.as_slice() {
+        [] => Ok(None),
+        [address] => Ok(Some(*address)),
+        many => {
+            let shown: Vec<String> = many
+                .iter()
+                .take(8)
+                .map(|address| format!("{address:#x}"))
+                .collect();
+            Err(ApiError {
+                status: StatusCode::BAD_REQUEST,
+                error: output::ErrorResponse {
+                    code: "ambiguous_function",
+                    message: format!("the name is at {} addresses; pass one of them", many.len()),
+                    details: Some(shown.join(", ")),
+                },
+            })
+        }
     }
-    one(image.symbol_addresses(name))
 }
 
 /// The address of a resolve expression. `name` answers a name's address.
