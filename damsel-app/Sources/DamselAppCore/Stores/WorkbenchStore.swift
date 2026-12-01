@@ -100,6 +100,16 @@ public final class WorkbenchStore: ObservableObject {
             }
         }
     }
+    /// Shows the pseudocode beside the listing on the Disassembly
+    /// surface, with the selection linked both ways (MAC-F07).
+    @Published public var showsPseudocodeBesideListing = false {
+        didSet {
+            guard showsPseudocodeBesideListing != oldValue else {
+                return
+            }
+            defaults?.set(showsPseudocodeBesideListing, forKey: PseudocodeLink.splitDefaultsKey)
+        }
+    }
     /// The rows Find marks. Empty in Filter mode.
     @Published public private(set) var findMatches = FindMatches.empty
     /// The recent and the pinned queries of the search field (MAC-F20).
@@ -135,6 +145,11 @@ public final class WorkbenchStore: ObservableObject {
     private var progressOperationID: Int?
     /// The newest request per surface; an older surface result is dropped.
     private var latestSurfaceRequests: [SurfaceMode: Int] = [:]
+    /// The target of the listing the pseudocode was decompiled for. Nil
+    /// when the pseudocode was decompiled for something else than the
+    /// listing that was on screen. The split shows pseudocode only
+    /// beside its own listing (MAC-F07).
+    private var pseudocodeListingTarget: String?
     private var lastDisassemblyRequest: DisasmAPIRequest?
     private var activeAddressRoute: UInt64?
     /// The controls a running jump replaced, keyed by the jump's
@@ -161,6 +176,7 @@ public final class WorkbenchStore: ObservableObject {
         self.defaults = defaults
         instructionSearchMode = Self.storedSearchMode(in: defaults)
         savedQueries = SavedQueries(defaults: defaults)
+        showsPseudocodeBesideListing = defaults.bool(forKey: PseudocodeLink.splitDefaultsKey)
     }
 
     init(
@@ -181,6 +197,7 @@ public final class WorkbenchStore: ObservableObject {
         if let defaults {
             instructionSearchMode = Self.storedSearchMode(in: defaults)
             savedQueries = SavedQueries(defaults: defaults)
+            showsPseudocodeBesideListing = defaults.bool(forKey: PseudocodeLink.splitDefaultsKey)
         }
     }
 
@@ -595,7 +612,7 @@ public final class WorkbenchStore: ObservableObject {
                 return .disabled("Select an instruction first.")
             }
             return .enabled
-        case .showDisassembly, .showPseudocode, .showGraph, .showHex:
+        case .showDisassembly, .showPseudocode, .showGraph, .showHex, .togglePseudocodeSplit:
             return .enabled
         }
     }
@@ -618,6 +635,121 @@ public final class WorkbenchStore: ObservableObject {
 
     public func showSurface(_ mode: SurfaceMode) {
         surfaceMode = mode
+    }
+
+    // MARK: - Listing beside pseudocode (MAC-F07)
+
+    /// True while the listing and the pseudocode show side by side.
+    public var isPseudocodeSplitVisible: Bool {
+        showsPseudocodeBesideListing && surfaceMode == .disassembly
+    }
+
+    /// Shows the pseudocode beside the listing, or hides it. The split
+    /// belongs to the Disassembly surface, so turning it on shows that
+    /// surface.
+    public func togglePseudocodeSplit() {
+        showsPseudocodeBesideListing.toggle()
+        if showsPseudocodeBesideListing {
+            surfaceMode = .disassembly
+        }
+    }
+
+    /// True when the pseudocode was decompiled for the listing on
+    /// screen.
+    private var pseudocodeBelongsToListing: Bool {
+        guard pseudocode != nil, let recorded = pseudocodeListingTarget else {
+            return false
+        }
+        return recorded == disassembly?.target
+    }
+
+    /// The pseudocode the split shows: only the one that was decompiled
+    /// for the listing on screen. The Pseudocode surface shows
+    /// `pseudocode`, whatever it was decompiled for.
+    public var pseudocodeForSplit: PseudocodeResponse? {
+        pseudocodeBelongsToListing ? pseudocode : nil
+    }
+
+    /// The target the split decompiles without being asked: the symbol
+    /// of a symbol listing. The server ends the pseudocode of a symbol
+    /// at the end of its function. For an address and for a section it
+    /// decompiles to the end of the section, which is costly, so beside
+    /// those listings the pane keeps its Decompile button.
+    private var splitAutomaticTarget: DisasmTarget? {
+        guard let target = lastDisassemblyRequest?.target, target.kind == .symbol else {
+            return nil
+        }
+        return target
+    }
+
+    /// True when a Decompile from the controls asks for the code of the
+    /// listing on screen. The section control decompiles at the selected
+    /// instruction, which is a row of the listing. A symbol or an
+    /// address control must name the target of the listing itself.
+    private var controlsDecompileTheListing: Bool {
+        guard let listing = lastDisassemblyRequest?.target, let target = functionTarget else {
+            return false
+        }
+        if targetKind == .section {
+            return true
+        }
+        return target.kind == listing.kind && target.value == listing.value
+    }
+
+    /// Decompiles when the split shows without the pseudocode of the
+    /// listing on screen. It sends no request when the split is hidden
+    /// or when that pseudocode is loaded already.
+    public func loadPseudocodeForSplitIfNeeded() async {
+        guard !pseudocodeBelongsToListing else {
+            return
+        }
+        await reloadPseudocodeForSplit()
+    }
+
+    /// Decompiles the symbol of the listing when another listing comes
+    /// on screen, so the pseudocode of the split follows the listing. It
+    /// sends no request when the split is hidden and beside an address
+    /// or a section listing. Pseudocode of another listing stays loaded
+    /// for the Pseudocode surface; the split does not show it. A change
+    /// of the selection inside one listing never calls this.
+    public func reloadPseudocodeForSplit() async {
+        guard isPseudocodeSplitVisible, loadedImage != nil, let target = splitAutomaticTarget else {
+            return
+        }
+        await loadPseudocode(listingTarget: target)
+    }
+
+    /// The pseudocode lines whose source addresses contain the address
+    /// of the selected instruction.
+    public var highlightedPseudocodeLines: [Int] {
+        guard let lines = pseudocodeForSplit?.lines else {
+            return []
+        }
+        return PseudocodeLink.highlightedLines(for: selectedInstructionAddress, in: lines)
+    }
+
+    /// Selects the instruction at the first source address of a
+    /// pseudocode line and brings it into view. A row of the current
+    /// listing is selected in place and is not a Back entry. Any other
+    /// address takes the jump path, which decodes it and records the
+    /// place it left. Returns false for a line without addresses and
+    /// when the jump did not happen.
+    @discardableResult
+    public func selectPseudocodeLine(_ line: PseudocodeLine) async -> Bool {
+        guard let address = PseudocodeLink.firstSourceAddress(of: line) else {
+            return false
+        }
+        if runningDecodeID == nil,
+           let instructions = disassembly?.instructions,
+           let row = PseudocodeLink.instructionRow(for: address, in: instructions) {
+            if !visibleInstructions.contains(where: { $0.address == address }) {
+                // The filter hides the row.
+                clearInstructionFilter()
+            }
+            selectionRevealRequest += 1
+            return selectInstruction(instructions[row])
+        }
+        return await jumpReportingResult(to: address)
     }
 
     public var disassemblyNeedsRefresh: Bool {
@@ -774,9 +906,30 @@ public final class WorkbenchStore: ObservableObject {
 
     /// Load the pseudocode surface (plan feature 20b).
     public func loadPseudocode() async {
-        await loadFunctionSurface(.pseudocode) { client, imageId, request in
+        await loadPseudocode(listingTarget: nil)
+    }
+
+    /// Decompiles `listingTarget`, the target of the listing on screen,
+    /// or the target of the controls when it is nil. The result is tied
+    /// to the listing that is on screen now only when it was decompiled
+    /// for that listing, so a listing that comes later, or pseudocode of
+    /// another target, never counts as belonging (MAC-F07).
+    private func loadPseudocode(listingTarget: DisasmTarget?) async {
+        let target: (kind: TargetKind, value: String)?
+        let recordedTarget: String?
+        if let listingTarget {
+            target = (kind: listingTarget.kind, value: listingTarget.value)
+            recordedTarget = disassembly?.target
+        } else {
+            target = functionTarget
+            recordedTarget = controlsDecompileTheListing ? disassembly?.target : nil
+        }
+        await loadFunctionSurface(.pseudocode, target: target) { client, imageId, request in
             try await client.decompile(imageId: imageId, request: request)
-        } into: { self.pseudocode = $0 }
+        } into: { payload in
+            self.pseudocode = payload
+            self.pseudocodeListingTarget = recordedTarget
+        }
     }
 
     /// Load the graph surface (plan feature 20c).
@@ -788,6 +941,7 @@ public final class WorkbenchStore: ObservableObject {
 
     private func loadFunctionSurface<T: Sendable>(
         _ surface: SurfaceMode,
+        target requestedTarget: (kind: TargetKind, value: String)? = nil,
         fetch: @escaping @MainActor (any WorkbenchAPIClient, String, DisasmAPIRequest) async throws -> T,
         into assign: (T) -> Void
     ) async {
@@ -795,7 +949,7 @@ public final class WorkbenchStore: ObservableObject {
             bannerMessage = "Load a Mach-O first."
             return
         }
-        guard let target = functionTarget else {
+        guard let target = requestedTarget ?? functionTarget else {
             bannerMessage = "Enter a symbol or address target for this surface."
             return
         }
@@ -845,6 +999,11 @@ public final class WorkbenchStore: ObservableObject {
     ) async {
         await bootstrap()
         guard let client, let imageId = loadedImage?.imageId else { return }
+        // A newer request for a surface replaces the one that still
+        // runs, so the server does not finish work nobody waits for.
+        if let previous = latestSurfaceRequests[surface] {
+            requestCancellers[previous]?()
+        }
         let requestID = beginBusy()
         latestSurfaceRequests[surface] = requestID
         defer { endBusy(requestID) }
@@ -1385,6 +1544,7 @@ public final class WorkbenchStore: ObservableObject {
         instructionFilterText = ""
         disassembly = nil
         pseudocode = nil
+        pseudocodeListingTarget = nil
         cfg = nil
         hexData = nil
         hexHighlight = nil
