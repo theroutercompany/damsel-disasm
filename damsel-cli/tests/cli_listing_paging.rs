@@ -572,6 +572,8 @@ fn matrix(project: &Path, extra_targets: &[u64]) -> Vec<Vec<String>> {
         .map(|address| u64::from_str_radix(address.trim_start_matches("0x"), 16).unwrap())
         .collect();
     targets.extend_from_slice(extra_targets);
+    targets.sort_unstable();
+    targets.dedup();
     let mut counted: Vec<(u64, u64, Value)> = targets
         .iter()
         .map(|target| {
@@ -885,8 +887,11 @@ fn listing_counts_match_nav() {
             .map(|function| function.address)
             .take(25)
             .collect();
+        let named = index.functions_by_name(None, usize::MAX).unwrap().len() as u64;
         let mut expected: Vec<(Vec<String>, u64)> = vec![
             (args(&["functions"]), index.function_count(None).unwrap()),
+            // An empty filter keeps the named functions.
+            (args(&["functions", "--name", ""]), named),
             (
                 args(&["functions", "--name", &literal]),
                 index.function_count(Some(&literal)).unwrap(),
@@ -929,6 +934,13 @@ fn listing_counts_match_nav() {
                     "{stage} {}: {shape:?}",
                     project.display()
                 );
+                // The total stays exact under a limit, and `truncated` says
+                // whether rows were left out.
+                let mut limited = shape.clone();
+                limited.extend(args(&["--limit", "1"]));
+                let value = json_of(project, Mode::Require, &limited);
+                assert_eq!(count_of(&value), *count, "{stage}: {limited:?}");
+                assert_eq!(value["truncated"], *count > 1, "{stage}: {limited:?}");
             }
         };
         check("with facts");
