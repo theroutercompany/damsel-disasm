@@ -1,7 +1,8 @@
 //! The decoders ask Capstone for a bounded number of instructions per
-//! call. These tests pin the decoded output on long buffers, with data
-//! the decoder cannot decode placed on and next to every position a call
-//! could end at, so the size of a call never shows in the result.
+//! call. These tests pin the decoded output on long buffers: data the
+//! decoder cannot decode at every phase of short runs, and runs longer
+//! than a call followed by an instruction, data, or the end, so the size
+//! of a call never shows in the result.
 
 use damsel_core::{
     DecodedInstruction, DisassemblyLimit, DisassemblyOptions, decode_aarch64_with_limit,
@@ -57,6 +58,10 @@ fn arm64_buffer_decodes_as_its_words_do() {
         (1024, 1023),
         (1024, 0),
         (7, 3),
+        (1025, 1024),
+        (1025, 0),
+        (2049, 2048),
+        (3000, 2999),
     ] {
         let bytes = arm64_buffer(period, phase);
         let whole = arm64(&bytes, start, DisassemblyLimit::Unlimited);
@@ -118,6 +123,45 @@ fn arm64_limits_cut_the_same_prefix() {
     assert!(decoded.iter().all(|i| i.mnemonic == ".inst"));
 }
 
+/// Runs of decodable words longer than one call, so calls end at their
+/// count and the next word is an instruction, data, or the end.
+#[test]
+fn arm64_runs_longer_than_a_call() {
+    let nops = |count: usize| NOP.repeat(count);
+    for count in [1023usize, 1024, 1025, 2047, 2048, 2049, 3072, 3073] {
+        let bytes = nops(count);
+        let decoded = arm64(&bytes, 0x8000, DisassemblyLimit::Unlimited);
+        assert_eq!(decoded.len(), count, "{count} nops");
+        assert!(decoded.iter().all(|i| i.mnemonic == "nop"), "{count} nops");
+        assert!(
+            decoded
+                .iter()
+                .enumerate()
+                .all(|(index, i)| i.address == 0x8000 + 4 * index as u64)
+        );
+
+        // Data right after the run, then one more instruction.
+        let mut with_data = nops(count);
+        with_data.extend_from_slice(&BAD_WORD);
+        with_data.extend_from_slice(&RET);
+        let decoded = arm64(&with_data, 0x8000, DisassemblyLimit::Unlimited);
+        let mnemonics: Vec<_> = decoded.iter().map(|i| i.mnemonic.as_str()).collect();
+        assert_eq!(decoded.len(), count + 2, "{count} nops, data, ret");
+        assert!(mnemonics[..count].iter().all(|m| *m == "nop"));
+        assert_eq!(mnemonics[count..], [".inst", "ret"], "{count} nops");
+
+        // Limits on both sides of every call end.
+        for limit in [count - 1, count, count + 1, count + 2, count + 3] {
+            let cut = arm64(&with_data, 0x8000, DisassemblyLimit::Instructions(limit));
+            assert_eq!(
+                cut,
+                decoded[..limit.min(count + 2)],
+                "{count} nops limit {limit}"
+            );
+        }
+    }
+}
+
 /// Entries of the x86 pattern: (bytes, mnemonic).
 const X86_PATTERN: [(&[u8], &str); 5] = [
     (&[0x90], "nop"),
@@ -173,6 +217,30 @@ fn x86_long_buffer_with_data_at_every_phase() {
                 .take_while(|(address, _, _)| address - 0x2000 < budget as u64)
                 .count();
             assert_eq!(cut, whole[..entries], "shift {shift} budget {budget}");
+        }
+    }
+}
+
+/// Runs of instructions longer than one call, followed by an
+/// instruction, data, or the end.
+#[test]
+fn x86_runs_longer_than_a_call() {
+    for count in [1023usize, 1024, 1025, 2048, 2049, 3073] {
+        let mut bytes = vec![0x90u8; count];
+        let decoded = x86(&bytes, 0x2000, DisassemblyLimit::Unlimited);
+        assert_eq!(decoded.len(), count);
+        assert!(decoded.iter().all(|i| i.mnemonic == "nop" && i.size == 1));
+        bytes.extend_from_slice(&[0x06, 0x48, 0x89, 0xe5, 0xc3]);
+        let decoded = x86(&bytes, 0x2000, DisassemblyLimit::Unlimited);
+        let tail: Vec<_> = decoded[count..]
+            .iter()
+            .map(|i| (i.address - 0x2000 - count as u64, i.mnemonic.as_str()))
+            .collect();
+        assert_eq!(tail, [(0, ".byte"), (1, "mov"), (4, "ret")], "{count} nops");
+        assert!(decoded[..count].iter().all(|i| i.mnemonic == "nop"));
+        for limit in [count - 1, count, count + 1, count + 2] {
+            let cut = x86(&bytes, 0x2000, DisassemblyLimit::Instructions(limit));
+            assert_eq!(cut, decoded[..limit], "{count} nops limit {limit}");
         }
     }
 }
