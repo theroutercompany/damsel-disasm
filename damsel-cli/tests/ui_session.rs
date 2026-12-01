@@ -122,7 +122,8 @@ fn session_lists_project() {
 
     let session = server.session();
     let bound = &session["project"];
-    assert_eq!(bound["id"], project.to_string_lossy().as_ref());
+    let full = project.canonicalize().expect("project path");
+    assert_eq!(bound["id"], full.to_string_lossy().as_ref());
     assert_eq!(bound["name"], "arm64-symbolized");
     let sources = bound["sources"].as_array().expect("sources");
     assert!(!sources.is_empty(), "sources: {bound}");
@@ -154,6 +155,65 @@ fn session_lists_project() {
         .send()
         .expect("anonymous request");
     assert!(!anonymous.status().is_success());
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Uploads push older uploads out of the server's bounded store, but never
+/// the bound project's image.
+#[test]
+fn uploads_never_evict_the_bound_image() {
+    let dir = scratch_dir("pinned");
+    let project = analyze_fixture(&dir, "arm64-symbolized");
+    let server = UiServer::spawn(&["--project".as_ref(), project.as_os_str()]);
+    let client = server.client();
+    let bound = server.session()["project"]["image"]["imageId"]
+        .as_str()
+        .expect("image id")
+        .to_string();
+
+    let upload = |bytes: Vec<u8>| -> Value {
+        let form = reqwest::blocking::multipart::Form::new().part(
+            "file",
+            reqwest::blocking::multipart::Part::bytes(bytes).file_name("upload"),
+        );
+        let response = client
+            .post(format!("{}/api/images", server.base_url))
+            .multipart(form)
+            .send()
+            .expect("upload");
+        assert!(response.status().is_success(), "upload: {response:?}");
+        response.json().expect("upload json")
+    };
+    let decodes = |image_id: &str| {
+        client
+            .get(format!(
+                "{}/api/images/{image_id}/symbols?q=main",
+                server.base_url
+            ))
+            .send()
+            .expect("symbols request")
+            .status()
+            .is_success()
+    };
+
+    // Twelve different files: more than the store keeps. Bytes after the
+    // end of a Mach-O do not change how it loads.
+    let other = std::fs::read(fixture("arm64-stripped")).expect("read fixture");
+    let mut first_upload = None;
+    for extra in 0..12u8 {
+        let mut bytes = other.clone();
+        bytes.extend(std::iter::repeat_n(extra, usize::from(extra) + 1));
+        let id = upload(bytes)["imageId"].as_str().expect("id").to_string();
+        first_upload.get_or_insert(id);
+    }
+    let first_upload = first_upload.expect("an upload");
+    assert!(!decodes(&first_upload), "the oldest upload was not evicted");
+    assert!(decodes(&bound), "the bound image was evicted");
+
+    // The project's own binary, uploaded, is the bound image.
+    let same = upload(std::fs::read(dir.join("arm64-symbolized")).expect("read binary"));
+    assert_eq!(same["imageId"], bound.as_str());
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }

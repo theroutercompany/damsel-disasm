@@ -483,12 +483,18 @@ fn bind_project(
             ),
         )
     };
+    // The full path: the id works on the project routes whatever directory
+    // the server was started in, and `--project .` names the project.
+    let Ok(project_dir) = project_dir.canonicalize() else {
+        return Err(not_found());
+    };
+    let project_dir = project_dir.as_path();
     let db = project_dir.join("project.db");
-    if !db.is_file() {
+    if !db.is_file() || !damsel_project::is_project_store(&db) {
         return Err(not_found());
     }
     let project = damsel_project::open_store(&db, damsel_project::Create::Existing, &open_meta())
-        .map_err(|_| not_found())?;
+        .map_err(crate::commands::common::map_store_error)?;
     let meta = damsel_project::ProjectStore::meta(&project).map_err(crate::commands::common::map_store_error)?;
     let sources = damsel_project::ProjectStore::sources(&project).map_err(crate::commands::common::map_store_error)?;
     let image = crate::load_project_image(project_dir)?;

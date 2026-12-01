@@ -12,8 +12,11 @@ if (inPage) {
     const sameLaunch = launchTag(token) === launchTag(sessionToken);
     sessionToken = token;
     if (!sameLaunch) {
-      // The image ids of the old launch name other files in the new one.
+      // The image ids of the old launch name other files in the new one,
+      // and the new server may be bound to another project or to none.
+      state.project = null;
       forgetImage();
+      restorePlace().catch(() => forgetImage());
     }
   });
 }
@@ -277,6 +280,7 @@ function updateFileSummary() {
   if (!state.imageId) {
     label.textContent = "Idle";
     value.textContent = "Awaiting local binary";
+    elements.fileSummary.title = "";
     return;
   }
 
@@ -3644,8 +3648,18 @@ async function fetchBoundProject() {
 async function restorePlace() {
   const fromUrl = places.current();
   const session = loadSession(pageStorage("sessionStorage"), sessionToken);
-  state.project = await fetchBoundProject();
-  const project = state.project;
+  const launch = sessionToken;
+  const project = await fetchBoundProject();
+  if (launch !== sessionToken || state.imageId) {
+    // While the answer was on its way the tab moved to another launch, or
+    // a file was loaded: that newer state stays.
+    if (launch === sessionToken) {
+      state.project = project;
+      updateFileSummary();
+    }
+    return;
+  }
+  state.project = project;
   // A tab that had another file loaded keeps that file over a reload.
   if (project !== null && (session === null || session.image.imageId === project.image.imageId)) {
     adoptImage(project.image);
