@@ -49,6 +49,14 @@ pub fn harvest_strings(
         if !is_string_section || section.size == 0 {
             continue;
         }
+        // Only sections that hold C strings, as the address reader takes
+        // them: `__cfstring` holds CFString objects, not text.
+        let holds_c_strings = section.kind.to_ascii_lowercase().contains("string")
+            || section.name.contains("cstring")
+            || section.name.contains("objc");
+        if !is_utf16 && !holds_c_strings {
+            continue;
+        }
         let start = section.address;
         let end = section.address.saturating_add(section.size);
         let mut cursor = start;
@@ -118,7 +126,9 @@ fn read_string(
     // Only bytes the file holds: a section larger than its file data
     // ends where the data ends.
     let readable_end = end.min(section.address.saturating_add(section.file_size));
-    let file_offset = section.file_offset? + (address - section.address);
+    let file_offset = section
+        .file_offset?
+        .checked_add(address - section.address)?;
     let bytes = image.bytes_for_file_range(file_offset, readable_end.checked_sub(address)?)?;
     let printable = |value: &str| {
         value
@@ -144,7 +154,7 @@ fn read_string(
             index += 2;
             if unit == 0 {
                 let value = String::from_utf16_lossy(&units);
-                let value = (!units.is_empty() && printable(&value)).then(|| ("utf16le", value));
+                let value = (!units.is_empty() && printable(&value)).then_some(("utf16le", value));
                 return Some(StringRun {
                     consumed: index as u64,
                     value,
