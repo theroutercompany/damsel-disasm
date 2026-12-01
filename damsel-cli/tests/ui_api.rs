@@ -305,7 +305,7 @@ fn ui_shell_smoke_test_serves_html_assets_and_api() {
     assert!(html.contains("data-theme=\"dark\""));
     assert!(html.contains("data-component=\"floating-dock\""));
     assert!(html.contains("data-component=\"floating-load\""));
-    assert!(html.contains("Drop Mach-O or choose file"));
+    assert!(html.contains("Drop Mach-O or ELF, or choose file"));
     assert!(html.contains("id=\"from-input\" type=\"text\""));
     assert!(html.contains("id=\"to-input\" type=\"text\""));
     assert!(html.contains("0x100000460 or decimal"));

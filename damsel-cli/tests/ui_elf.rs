@@ -1,0 +1,601 @@
+//! The server opens ELF64 files and projects: `damsel ui --project` on a
+//! project analysed from an ELF, and an ELF uploaded to `POST /api/images`.
+//! The image routes answer the shapes they answer for a Mach-O.
+
+use reqwest::blocking::{Client, multipart};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+struct UiServer {
+    child: Child,
+    base_url: String,
+    token: String,
+}
+
+impl Drop for UiServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl UiServer {
+    fn spawn(extra: &[&std::ffi::OsStr]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+            .args(["ui", "--no-open", "--port", "0"])
+            .args(extra)
+            .env_remove("DAMSEL_ACTOR")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn ui server");
+        let stdout = child.stdout.take().expect("stdout pipe");
+        let mut line = String::new();
+        BufReader::new(stdout)
+            .read_line(&mut line)
+            .expect("read ui server line");
+        // The printed URL carries the session token: `http://host:port/#token=...`.
+        let printed = line.split_whitespace().last().expect("ui server url");
+        let (base_url, token) = printed.split_once("/#token=").expect("token in ui url");
+        let server = Self {
+            child,
+            base_url: base_url.to_string(),
+            token: token.to_string(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let plain = Client::new();
+        while !plain
+            .get(&server.base_url)
+            .send()
+            .is_ok_and(|response| response.status().is_success())
+        {
+            assert!(Instant::now() < deadline, "ui server did not become ready");
+            thread::sleep(Duration::from_millis(50));
+        }
+        server
+    }
+
+    /// A client that sends the session token like the real UI clients.
+    fn client(&self) -> Client {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "x-damsel-token",
+            reqwest::header::HeaderValue::from_str(&self.token).expect("token header"),
+        );
+        Client::builder()
+            .timeout(Duration::from_secs(30))
+            .default_headers(headers)
+            .build()
+            .expect("http client")
+    }
+
+    fn get(&self, path: &str) -> (u16, Value) {
+        let response = self
+            .client()
+            .get(format!("{}{path}", self.base_url))
+            .send()
+            .expect("get request");
+        (
+            response.status().as_u16(),
+            response.json().expect("json body"),
+        )
+    }
+
+    fn post(&self, path: &str, body: &Value) -> (u16, Value) {
+        let response = self
+            .client()
+            .post(format!("{}{path}", self.base_url))
+            .json(body)
+            .send()
+            .expect("post request");
+        (
+            response.status().as_u16(),
+            response.json().expect("json body"),
+        )
+    }
+
+    fn upload(&self, name: &str, bytes: Vec<u8>) -> (u16, Value) {
+        let form = multipart::Form::new().part(
+            "file",
+            multipart::Part::bytes(bytes).file_name(name.to_string()),
+        );
+        let response = self
+            .client()
+            .post(format!("{}/api/images", self.base_url))
+            .multipart(form)
+            .send()
+            .expect("upload");
+        (
+            response.status().as_u16(),
+            response.json().expect("json body"),
+        )
+    }
+
+    /// The listing of a target of an image: the answer of the disasm route.
+    fn listing(&self, image_id: &str, kind: &str, value: &str, window: Value) -> (u16, Value) {
+        self.post(
+            &format!("/api/images/{image_id}/disasm"),
+            &json!({ "target": { "kind": kind, "value": value }, "window": window, "options": {} }),
+        )
+    }
+}
+
+/// An empty directory of one test, removed when the test ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("damsel-ui-elf-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        Self(dir)
+    }
+
+    /// Write `bytes` as `name` and analyze it; the project directory.
+    fn analyze(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let target = self.0.join(name);
+        std::fs::write(&target, bytes).expect("write target");
+        let status = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+            .arg("analyze")
+            .arg(&target)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run analyze");
+        assert!(status.success(), "analyze failed for {name}");
+        PathBuf::from(format!("{}.damsel", target.display()))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Percent-encode a path for use as a single URL segment.
+fn encode_segment(raw: &Path) -> String {
+    let mut out = String::new();
+    for byte in raw.to_string_lossy().bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn base64_decode(text: &str) -> Vec<u8> {
+    let value = |c: u8| match c {
+        b'A'..=b'Z' => u32::from(c - b'A'),
+        b'a'..=b'z' => u32::from(c - b'a') + 26,
+        b'0'..=b'9' => u32::from(c - b'0') + 52,
+        b'+' => 62,
+        b'/' => 63,
+        _ => panic!("not base64: {text}"),
+    };
+    let mut out = Vec::new();
+    for chunk in text.as_bytes().chunks(4) {
+        let digits: Vec<u8> = chunk.iter().copied().filter(|c| *c != b'=').collect();
+        let mut group = 0u32;
+        for (index, digit) in digits.iter().enumerate() {
+            group |= value(*digit) << (18 - 6 * index);
+        }
+        out.extend(group.to_be_bytes()[1..].iter().take(digits.len() - 1));
+    }
+    out
+}
+
+/// The x86_64 shared object of the ELF crate's fixtures: `.text` is
+/// 0xe8..0xf8, `exported_func` is 0xe8..0xf7 and calls the `ret` at 0xf7.
+fn shared_object() -> Vec<u8> {
+    damsel_elf::synth::shared_object()
+}
+
+/// The same file for arm64: the machine is `EM_AARCH64` and `.text` holds
+/// four arm64 instructions; `exported_func` is all of them.
+fn shared_object_arm64() -> Vec<u8> {
+    let mut bytes = shared_object();
+    bytes[0x12..0x14].copy_from_slice(&183u16.to_le_bytes());
+    let code: [u8; 16] = [
+        0xfd, 0x7b, 0xbf, 0xa9, // stp x29, x30, [sp, #-0x10]!
+        0x02, 0x00, 0x00, 0x94, // bl 0xf4
+        0xfd, 0x7b, 0xc1, 0xa8, // ldp x29, x30, [sp], #0x10
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    ];
+    bytes[0xe8..0xf8].copy_from_slice(&code);
+    let symbol: Vec<u8> = [0xe8u64, 15].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let at = bytes
+        .windows(symbol.len())
+        .position(|window| window == symbol)
+        .expect("the exported_func symbol");
+    bytes[at + 8..at + 16].copy_from_slice(&16u64.to_le_bytes());
+    bytes
+}
+
+fn mnemonics(listing: &Value) -> Vec<&str> {
+    listing["instructions"]
+        .as_array()
+        .expect("instructions")
+        .iter()
+        .map(|row| row["mnemonic"].as_str().expect("mnemonic"))
+        .collect()
+}
+
+/// The image summary of an ELF has every member the summary of a Mach-O
+/// has, with the same types.
+fn assert_image_summary(image: &Value, file_name: &str, architecture: &str) {
+    assert_eq!(image["fileName"], file_name, "{image}");
+    assert_eq!(image["architecture"], architecture, "{image}");
+    assert!(
+        image["imageId"].as_str().is_some_and(|id| !id.is_empty()),
+        "{image}"
+    );
+    // The fixture's entry address is 0: it has no entry point.
+    assert!(image["entryPoint"].is_null(), "{image}");
+    assert_eq!(image["defaultSection"], ".text", "{image}");
+    let sections = image["sections"].as_array().expect("sections");
+    assert_eq!(
+        sections[0],
+        json!({
+            "name": ".text",
+            "shortName": ".text",
+            "segmentName": "",
+            "address": "0xe8",
+            "size": "0x10",
+            "executable": true,
+        })
+    );
+    let names: Vec<&str> = sections
+        .iter()
+        .map(|section| section["name"].as_str().expect("section name"))
+        .collect();
+    // Sections that are not part of the loaded image have no address and
+    // are not listed.
+    assert!(names.contains(&".rodata"), "{names:?}");
+    assert!(!names.contains(&".shstrtab"), "{names:?}");
+    for section in sections {
+        for member in ["address", "size"] {
+            assert!(
+                section[member]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("0x")),
+                "{section}"
+            );
+        }
+        assert!(section["executable"].is_boolean(), "{section}");
+        assert!(section["segmentName"].is_string(), "{section}");
+    }
+}
+
+/// `damsel ui --project` binds a project analysed from an ELF: the session
+/// has the image, and the image and project routes answer.
+#[test]
+fn elf_project_is_bound_and_served() {
+    let scratch = Scratch::new("bound");
+    let project = scratch.analyze("libfake.so.1", &shared_object());
+    let server = UiServer::spawn(&["--project".as_ref(), project.as_os_str()]);
+
+    let (status, session) = server.get("/api/session");
+    assert_eq!(status, 200, "{session}");
+    let bound = &session["project"];
+    let full = project.canonicalize().expect("project path");
+    assert_eq!(bound["id"], full.to_string_lossy().as_ref());
+    assert_eq!(bound["name"], "libfake.so.1");
+    assert!(
+        bound["sources"].as_array().is_some_and(|s| !s.is_empty()),
+        "{bound}"
+    );
+    let image = &bound["image"];
+    assert_image_summary(image, "libfake.so.1", "x86_64");
+    let image_id = image["imageId"].as_str().expect("image id");
+
+    // A listing of the default section: x86_64 code, rows with labels.
+    let (status, section) = server.listing(image_id, "section", ".text", json!({}));
+    assert_eq!(status, 200, "{section}");
+    assert_eq!(section["target"], ".text");
+    assert_eq!(section["start_address"], "0xe8");
+    assert_eq!(section["end_address"], "0xf8");
+    assert_eq!(
+        mnemonics(&section),
+        ["push", "mov", "call", "pop", "ret", "nop", "nop", "nop", "nop", "ret"]
+    );
+    let rows = section["instructions"].as_array().expect("rows");
+    assert_eq!(rows[0]["address"], "0xe8");
+    assert_eq!(rows[0]["labels"], json!(["exported_func"]));
+    assert_eq!(rows[1]["labels"], json!([]));
+    assert_eq!(rows[1]["size"], 3);
+    assert_eq!(rows[2]["address"], "0xec");
+    assert_eq!(
+        rows[2]["references"],
+        json!([{ "type": "call", "target": "0xf7" }])
+    );
+    assert!(
+        rows[2]["rendered"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("call")),
+        "{}",
+        rows[2]
+    );
+
+    // A listing at a function, by name and by address.
+    let (status, function) = server.listing(image_id, "symbol", "exported_func", json!({}));
+    assert_eq!(status, 200, "{function}");
+    assert_eq!(function["target"], "exported_func");
+    assert_eq!(function["start_address"], "0xe8");
+    // The symbol's size ends the listing: 0xf7 is not part of it.
+    assert_eq!(function["end_address"], "0xf7");
+    assert_eq!(mnemonics(&function).len(), 9);
+    let (status, at) = server.listing(image_id, "address", "0xec", json!({ "limit": 2 }));
+    assert_eq!(status, 200, "{at}");
+    assert_eq!(at["start_address"], "0xec");
+    assert_eq!(mnemonics(&at), ["call", "pop"]);
+    assert_eq!(at["end_address"], "0xf2");
+    // A window ends at `to`.
+    let (status, window) = server.listing(
+        image_id,
+        "section",
+        ".text",
+        json!({ "from": "0xe9", "to": "0xf1" }),
+    );
+    assert_eq!(status, 200, "{window}");
+    assert_eq!(mnemonics(&window), ["mov", "call"]);
+    assert_eq!(window["window_end"], "0xf1");
+
+    // The bytes for the hex pane.
+    let (status, hex) = server.get(&format!("/api/images/{image_id}/hex?address=0xe8&length=16"));
+    assert_eq!(status, 200, "{hex}");
+    assert_eq!(hex["address"], "0xe8");
+    assert_eq!(hex["section"], ".text");
+    assert_eq!(hex["length"], 16);
+    let (code, _, _) = damsel_elf::synth::text_two_functions();
+    assert_eq!(base64_decode(hex["data"].as_str().expect("data")), code);
+    // With no address: the start of the default section.
+    let (status, start) = server.get(&format!("/api/images/{image_id}/hex?length=4"));
+    assert_eq!(status, 200, "{start}");
+    assert_eq!(start["address"], "0xe8");
+
+    // Symbol names for the symbol box.
+    let (status, symbols) = server.get(&format!("/api/images/{image_id}/symbols?q=exported"));
+    assert_eq!(status, 200, "{symbols}");
+    assert_eq!(symbols["symbols"], json!(["exported_func"]));
+
+    // Pseudocode and the control-flow graph of a function of the image.
+    let target = json!({ "target": { "kind": "symbol", "value": "exported_func" } });
+    let (status, pseudocode) = server.post(&format!("/api/images/{image_id}/decompile"), &target);
+    assert_eq!(status, 200, "{pseudocode}");
+    assert_eq!(pseudocode["function"], "exported_func");
+    assert!(
+        pseudocode["lines"]
+            .as_array()
+            .is_some_and(|lines| !lines.is_empty()
+                && lines.iter().all(|line| line["text"].is_string())),
+        "{pseudocode}"
+    );
+    let (status, cfg) = server.post(&format!("/api/images/{image_id}/cfg"), &target);
+    assert_eq!(status, 200, "{cfg}");
+    assert_eq!(cfg["blocks"][0]["address"], "0xe8", "{cfg}");
+
+    // The project routes.
+    let id = encode_segment(&full);
+    let (status, functions) = server.get(&format!("/api/projects/{id}/functions"));
+    assert_eq!(status, 200, "{functions}");
+    assert!(
+        functions["functions"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|function| {
+                function["address"] == "0xe8" && function["name"] == "exported_func"
+            })),
+        "{functions}"
+    );
+    let (status, resolved) = server.get(&format!("/api/projects/{id}/resolve?address=0xec"));
+    assert_eq!(status, 200, "{resolved}");
+    assert_eq!(
+        resolved,
+        json!({
+            "address": "0xec",
+            "function": {
+                "address": "0xe8",
+                "name": "exported_func",
+                "rename": null,
+                "offset": "0x4",
+            },
+            "segment": "load",
+            "section": ".text",
+        })
+    );
+    for route in ["xrefs?to=0xf7", "strings", "annotations"] {
+        let (status, body) = server.get(&format!("/api/projects/{id}/{route}"));
+        assert_eq!(status, 200, "{route}: {body}");
+    }
+    let (status, pseudocode) = server.get(&format!("/api/projects/{id}/pseudocode/exported_func"));
+    assert_eq!(status, 200, "{pseudocode}");
+    assert!(
+        pseudocode["lines"]
+            .as_array()
+            .is_some_and(|lines| !lines.is_empty()),
+        "{pseudocode}"
+    );
+    let (status, cfg) = server.get(&format!("/api/projects/{id}/cfg/0xe8"));
+    assert_eq!(status, 200, "{cfg}");
+    assert_eq!(cfg["blocks"][0]["address"], "0xe8", "{cfg}");
+
+    // The project's own file, uploaded, is the bound image.
+    let (status, same) = server.upload("libfake.so.1", shared_object());
+    assert_eq!(status, 200, "{same}");
+    assert_eq!(same["imageId"], image_id);
+}
+
+/// An ELF dropped on the page: the upload answers the image summary and
+/// the listing decodes arm64 code.
+#[test]
+fn elf_upload_is_listed() {
+    let server = UiServer::spawn(&[]);
+
+    let (status, image) = server.upload("libfake-arm64.so", shared_object_arm64());
+    assert_eq!(status, 200, "{image}");
+    assert_image_summary(&image, "libfake-arm64.so", "arm64");
+    let image_id = image["imageId"].as_str().expect("image id");
+
+    let (status, section) = server.listing(image_id, "section", ".text", json!({}));
+    assert_eq!(status, 200, "{section}");
+    assert_eq!(mnemonics(&section), ["stp", "bl", "ldp", "ret"]);
+    let rows = section["instructions"].as_array().expect("rows");
+    assert_eq!(rows[0]["address"], "0xe8");
+    assert_eq!(rows[0]["size"], 4);
+    assert_eq!(rows[0]["labels"], json!(["exported_func"]));
+    assert_eq!(
+        rows[1]["references"],
+        json!([{ "type": "call", "target": "0xf4" }])
+    );
+    assert_eq!(section["end_address"], "0xf8");
+
+    let (status, function) = server.listing(image_id, "symbol", "exported_func", json!({}));
+    assert_eq!(status, 200, "{function}");
+    assert_eq!(mnemonics(&function), ["stp", "bl", "ldp", "ret"]);
+    let (status, at) = server.listing(image_id, "address", "0xf0", json!({ "limit": 1 }));
+    assert_eq!(status, 200, "{at}");
+    assert_eq!(mnemonics(&at), ["ldp"]);
+
+    let (status, hex) = server.get(&format!("/api/images/{image_id}/hex?address=0xf4&length=64"));
+    assert_eq!(status, 200, "{hex}");
+    // The bytes end with the section.
+    assert_eq!(hex["length"], 4);
+    assert_eq!(
+        base64_decode(hex["data"].as_str().expect("data")),
+        [0xc0, 0x03, 0x5f, 0xd6]
+    );
+
+    let target = json!({ "target": { "kind": "symbol", "value": "exported_func" } });
+    let (status, pseudocode) = server.post(&format!("/api/images/{image_id}/decompile"), &target);
+    assert_eq!(status, 200, "{pseudocode}");
+    assert!(
+        pseudocode["lines"]
+            .as_array()
+            .is_some_and(|lines| !lines.is_empty()),
+        "{pseudocode}"
+    );
+
+    // The x86_64 file is another image; the same bytes again are not.
+    let (status, other) = server.upload("libfake.so.1", shared_object());
+    assert_eq!(status, 200, "{other}");
+    assert_eq!(other["architecture"], "x86_64");
+    assert_ne!(other["imageId"], image_id);
+    let (status, again) = server.upload("libfake-arm64.so", shared_object_arm64());
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["imageId"], image_id);
+}
+
+/// What an ELF listing cannot answer is a plain error, like for a Mach-O.
+#[test]
+fn elf_listing_errors_are_plain() {
+    let server = UiServer::spawn(&[]);
+    let (status, image) = server.upload("libfake.so.1", shared_object());
+    assert_eq!(status, 200, "{image}");
+    let image_id = image["imageId"].as_str().expect("image id");
+
+    for (kind, value, window, code) in [
+        ("symbol", "no_such_symbol", json!({}), "symbol_not_found"),
+        ("section", ".no_such_section", json!({}), "section_not_found"),
+        ("address", "0x100000", json!({}), "address_not_mapped"),
+        ("section", ".text", json!({ "bytes": 8, "limit": 2 }), "invalid_args"),
+        ("section", ".text", json!({ "from": "0xf0", "to": "0xe8" }), "invalid_args"),
+    ] {
+        let (status, body) = server.listing(image_id, kind, value, window);
+        assert_eq!(status, 400, "{kind} {value}: {body}");
+        assert_eq!(body["code"], code, "{kind} {value}: {body}");
+    }
+    let (status, hex) = server.get(&format!("/api/images/{image_id}/hex?address=0x100000"));
+    assert_eq!(status, 404, "{hex}");
+    assert_eq!(hex["code"], "address_unmapped");
+    let (status, missing) = server.post(
+        &format!("/api/images/{image_id}/decompile"),
+        &json!({ "target": { "kind": "symbol", "value": "no_such_symbol" } }),
+    );
+    assert_eq!(status, 404, "{missing}");
+    assert_eq!(missing["code"], "symbol_not_found");
+
+    // A file with no program headers maps no bytes: the summary lists its
+    // sections, and a listing says that there is nothing to decode.
+    let (status, unmapped) = server.upload("static-exec", damsel_elf::synth::static_exec());
+    assert_eq!(status, 200, "{unmapped}");
+    assert_eq!(unmapped["defaultSection"], ".text");
+    let unmapped_id = unmapped["imageId"].as_str().expect("image id");
+    let (status, body) = server.listing(unmapped_id, "section", ".text", json!({}));
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], "no_file_bytes", "{body}");
+}
+
+/// A 32-bit ELF, a big-endian ELF and an ELF for another machine are
+/// refused with the reason, on upload and for `--project`.
+#[test]
+fn unsupported_elf_is_refused() {
+    let server = UiServer::spawn(&[]);
+    let mut class32 = shared_object();
+    class32[4] = 1;
+    let mut big_endian = shared_object();
+    big_endian[5] = 2;
+    let mut riscv = shared_object();
+    riscv[0x12..0x14].copy_from_slice(&243u16.to_le_bytes());
+
+    for (bytes, code, reason) in [
+        (class32.clone(), "unsupported_input", "32-bit ELF"),
+        (big_endian, "unsupported_input", "big-endian ELF"),
+        (riscv, "unsupported_architecture", "ELF machine 243"),
+    ] {
+        let (status, body) = server.upload("other.elf", bytes);
+        assert_eq!(status, 400, "{reason}: {body}");
+        assert_eq!(body["code"], code, "{reason}: {body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(reason)),
+            "{reason}: {body}"
+        );
+    }
+    // A file that is neither format is still refused as before.
+    let (status, text) = server.upload("notes.txt", b"plain text\n".to_vec());
+    assert_eq!(status, 400, "{text}");
+    assert_eq!(text["code"], "unsupported_input");
+
+    // A project whose file is now a 32-bit ELF: the server does not start.
+    let scratch = Scratch::new("refused");
+    let project = scratch.analyze("libfake.so.1", &shared_object());
+    std::fs::write(scratch.0.join("libfake.so.1"), &class32).expect("replace target");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+        .args(["ui", "--no-open", "--port", "0", "--project"])
+        .arg(&project)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ui");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("ui kept running with a 32-bit ELF project");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(!status.success());
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .expect("read stderr");
+    assert!(
+        stderr.contains("unsupported_input") && stderr.contains("32-bit ELF"),
+        "stderr: {stderr}"
+    );
+}

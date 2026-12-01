@@ -379,6 +379,19 @@ test("hex_rows_from_compact_answer", async () => {
   assert.equal(expandHex(null), null);
 });
 
+// The decompile request names the function by its symbol and by the
+// address of the row that starts it: an ELF can define one name at several
+// addresses (static functions), and the address tells which one is meant.
+test("pseudocode_request_names_the_function_start", async () => {
+  const { pseudocodeRequest } = await loadApp();
+
+  assert.deepEqual(pseudocodeRequest({ name: "usage", address: "0x4011d6" }), {
+    target: { kind: "symbol", value: "usage" },
+    window: { from: "0x4011d6" },
+    options: {},
+  });
+});
+
 test("pseudocode_follows_selection", async () => {
   const { pseudocodeTarget, pseudocodeView, pseudocodeRow, shortcutAction, loadSettings } =
     await loadApp();
