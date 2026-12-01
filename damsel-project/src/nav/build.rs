@@ -721,3 +721,30 @@ fn patch_name(
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::maybe_mangled;
+
+    #[test]
+    fn mangled_prefixes() {
+        for name in [
+            "_ZN3fooE",
+            "__ZN3fooE",
+            "___ZN3foo3barEv_block_invoke",
+            "$s4main3fooyyF",
+            "_$s4main3fooyyF",
+            "$S4main3fooyyF",
+            "_$S4main3fooyyF",
+            "_T04main3fooyyF",
+            "__T04main3fooyyF",
+            "_RNvC4main3foo",
+            "__RNvC4main3foo",
+        ] {
+            assert!(maybe_mangled(name), "{name}");
+        }
+        for name in ["main", "_main", "sub_1000", "foo(int)", "R", "", "Zed"] {
+            assert!(!maybe_mangled(name), "{name}");
+        }
+    }
+}

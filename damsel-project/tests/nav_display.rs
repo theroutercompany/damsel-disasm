@@ -340,6 +340,7 @@ fn a_rename_by_hand_keeps_the_index_right() {
     assert_eq!(hits(&index, "foo(int)"), vec![]);
     assert_eq!(hits(&index, "_Z3fooi"), vec![]);
     drop(index);
+    assert_search_index_matches_names(dir.path());
 
     // Undone: the name is the mangled one again. Its display cannot be
     // made without the function, so the index must not pass as fresh
@@ -360,4 +361,46 @@ fn a_rename_by_hand_keeps_the_index_right() {
     let (index, _) = nav::open_with(&store, &SHOWN).unwrap();
     assert_eq!(hits(&index, "foo(int)").len(), 1);
     assert_eq!(hits(&index, "my_name"), vec![]);
+    drop(index);
+    assert_search_index_matches_names(dir.path());
+}
+
+/// The search index is kept by hand beside the name table; SQLite can
+/// compare the two.
+fn assert_search_index_matches_names(dir: &Path) {
+    let conn = rusqlite::Connection::open(dir.join("p.damsel").join("nav.db")).unwrap();
+    conn.execute(
+        "INSERT INTO name_fts (name_fts, rank) VALUES ('integrity-check', 1)",
+        [],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_display_without_an_id_is_no_display() {
+    // An empty id cannot be told from an index built without a function.
+    const UNNAMED: NameDisplay<'static> = NameDisplay {
+        id: "",
+        render: &readable,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = project(dir.path());
+    let index = nav::rebuild_with(&store, &UNNAMED).unwrap();
+    assert_eq!(display_of(&index, "_Z3fooi"), None);
+    drop(index);
+    let (index, status) = nav::open_with(&store, &UNNAMED).unwrap();
+    assert_eq!(status, NavStatus::Fresh);
+    assert_eq!(display_of(&index, "_Z3fooi"), None);
+}
+
+#[test]
+fn a_damaged_index_is_built_again_with_its_display() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = project(dir.path());
+    drop(nav::rebuild_with(&store, &SHOWN).unwrap());
+    let file = dir.path().join("p.damsel").join("nav.db");
+    std::fs::write(&file, vec![0x5a; 8192]).unwrap();
+    let (index, status) = nav::open_with(&store, &SHOWN).unwrap();
+    assert_eq!(status, NavStatus::Rebuilt);
+    assert_eq!(display_of(&index, "_Z3fooi"), Some("foo(int)".to_string()));
 }
