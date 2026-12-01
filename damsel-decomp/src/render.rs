@@ -163,41 +163,92 @@ pub fn render_pseudocode_with_loops(
     name: Option<&str>,
     diamonds: &[crate::structure::Diamond],
 ) -> Pseudocode {
-    let loops = crate::structure::find_loops(function);
-    let natural = crate::structure::find_natural_loops(function);
-    let (mut pseudocode, block_starts) = render_pseudocode_impl(function, name, diamonds);
+    let (mut pseudocode, mut block_starts) = render_pseudocode_impl(function, name, diamonds);
 
-    // do-while: a natural loop whose back edge is the header's own
-    // CondBranch renders `} while (cond);`. Other back edges get their
-    // specific goto annotated in place.
-    for line in &mut pseudocode.lines {
-        let Some((taken, _fall)) = parse_goto_branch(&line.text) else {
+    // The block that printed line `index`: the last block that starts at
+    // or before it. Returns its position in `block_starts`.
+    let owner_of = |block_starts: &[(u64, usize)], index: usize| {
+        block_starts
+            .iter()
+            .rposition(|(_, first_line)| *first_line <= index)
+    };
+
+    // A block whose own conditional branch goes back to its start is a
+    // do-while when the code after the loop is the next block in the
+    // listing. Any other jump to an address at or before the block it is
+    // in is marked as a loop back.
+    // (first line of the block, its branch line, condition text, address)
+    let mut do_whiles: Vec<(usize, usize, String, u64)> = Vec::new();
+    for index in 0..pseudocode.lines.len() {
+        let text = &pseudocode.lines[index].text;
+        let Some(owner) = owner_of(&block_starts, index) else {
+            continue;
+        };
+        let (block_address, first_line) = block_starts[owner];
+        let Some((taken, fallthrough)) = parse_goto_branch(text) else {
             // Bare `goto sub_X;` lines (Branch terminators).
-            if let Some(address) = parse_goto_target(&line.text) {
-                if loops.iter().any(|l| l.to_address == address) {
-                    line.text = line.text.replace(
-                        &format!("goto sub_{address:x};"),
-                        &format!("goto sub_{address:x}; /* loop back */"),
-                    );
-                }
+            if let Some(address) = parse_goto_target(text)
+                && address <= block_address
+            {
+                pseudocode.lines[index].text = text.replace(
+                    &format!("goto sub_{address:x};"),
+                    &format!("goto sub_{address:x}; /* loop back */"),
+                );
             }
             continue;
         };
-        if let Some(natural_loop) = natural
+        if taken > block_address {
+            continue;
+        }
+        let next_in_listing = block_starts
             .iter()
-            .find(|l| l.back_edge_from == l.header_block && l.to_address == taken)
-        {
-            if let Some(condition) = &natural_loop.condition {
-                let text = crate::structure::render_condition_text(condition);
-                line.text = format!("}} while ({text});");
-                continue;
+            .find(|(_, line)| *line > index)
+            .map(|(address, _)| *address);
+        let own_branch = function
+            .blocks
+            .iter()
+            .find(|block| block.start_address == block_address)
+            .and_then(|block| match &block.terminator {
+                IrTerminator::CondBranch {
+                    condition,
+                    taken: block_taken,
+                    fallthrough: block_fallthrough,
+                } if *block_taken == taken && *block_fallthrough == fallthrough => {
+                    Some(condition_text(function, block.id, condition))
+                }
+                _ => None,
+            });
+        match own_branch {
+            Some(condition) if taken == block_address && next_in_listing == Some(fallthrough) => {
+                do_whiles.push((first_line, index, condition, block_address));
+            }
+            _ => {
+                pseudocode.lines[index].text = text.replace(
+                    &format!("goto sub_{taken:x};"),
+                    &format!("goto sub_{taken:x}; /* loop back */"),
+                );
             }
         }
-        if loops.iter().any(|l| l.to_address == taken) {
-            line.text = line.text.replace(
-                &format!("goto sub_{taken:x};"),
-                &format!("goto sub_{taken:x}; /* loop back */"),
-            );
+    }
+    // Last loop first, so the line numbers of earlier ones stay valid.
+    for (first_line, branch_line, condition, block_address) in do_whiles.into_iter().rev() {
+        pseudocode.lines[branch_line].text = format!("}} while ({condition});");
+        for line in &mut pseudocode.lines[first_line..branch_line] {
+            line.indent += 1;
+        }
+        pseudocode.lines.insert(
+            first_line,
+            PseudocodeLine {
+                indent: 1,
+                text: "do {".to_string(),
+                source_addresses: vec![block_address],
+                warnings: Vec::new(),
+            },
+        );
+        for (_, line) in &mut block_starts {
+            if *line > first_line {
+                *line += 1;
+            }
         }
     }
     label_goto_targets(&mut pseudocode, &block_starts);
@@ -596,8 +647,11 @@ fn render_condition(condition: &crate::ir::IrCondition) -> String {
             bit,
         } => match bit {
             None => format!("{register} {} 0", if *nonzero { "!=" } else { "==" }),
+            // The mask as a constant: `1 << bit` read as C shifts an
+            // `int`, which is wrong from bit 31 up.
             Some(bit) => format!(
-                "({register} & (1 << {bit})) {} 0",
+                "({register} & {:#x}) {} 0",
+                1u64.checked_shl(*bit).unwrap_or(0),
                 if *nonzero { "!=" } else { "==" }
             ),
         },
