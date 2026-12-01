@@ -74,54 +74,212 @@ impl InstructionDecoder for Bad64Decoder {
         limit: DisassemblyLimit,
         options: DisassemblyOptions,
     ) -> Result<Vec<DecodedInstruction>, DecodeError> {
-        let cs = Capstone::new()
-            .arm64()
-            .mode(arch::arm64::ArchMode::Arm)
-            .detail(true)
-            .build()
-            .map_err(|err| DecodeError::InvalidInstruction(err.to_string()))?;
+        let cs = arm64_capstone()?;
         let instruction_cap = limit.instruction_cap().unwrap_or(usize::MAX);
-        let mut instructions = Vec::new();
-        let mut offset = 0;
-
-        // Capstone stops at the first word it cannot decode. Record that
-        // word as an `.inst` entry and resume after it, so a data word
-        // inside code does not hide the instructions behind it.
-        while offset < bytes.len() && instructions.len() < instruction_cap {
-            let wanted = (instruction_cap - instructions.len()).min(INSTRUCTIONS_PER_CALL);
-            let insns = cs
-                .disasm_count(
-                    &bytes[offset..],
-                    start_address.wrapping_add(offset as u64),
-                    wanted,
-                )
-                .map_err(|err| DecodeError::InvalidInstruction(err.to_string()))?;
-            for insn in insns.iter() {
-                instructions.push(decode_arm64_instruction(&cs, insn, start_address, options)?);
-                offset += insn.bytes().len();
-            }
-            if insns.len() == wanted {
-                // The call ended at its count, not at a word it could
-                // not decode.
-                continue;
-            }
-            if offset >= bytes.len() {
-                break;
-            }
-            let Some(word) = bytes.get(offset..offset + 4) else {
-                break;
-            };
-            instructions.push(undecodable_word(
-                start_address.wrapping_add(offset as u64),
-                word,
+        WORD_MEMO.with(|memo| {
+            decode_arm64_words(
+                &cs,
+                bytes,
                 start_address,
+                instruction_cap,
                 options,
-            ));
+                Some(&mut memo.borrow_mut()),
+            )
+        })
+    }
+}
+
+fn arm64_capstone() -> Result<Capstone, DecodeError> {
+    Capstone::new()
+        .arm64()
+        .mode(arch::arm64::ArchMode::Arm)
+        .detail(true)
+        .build()
+        .map_err(|err| DecodeError::InvalidInstruction(err.to_string()))
+}
+
+/// Words remembered per thread. A full memo stops taking new words.
+const WORD_MEMO_ENTRIES: usize = 1 << 16;
+
+thread_local! {
+    static WORD_MEMO: std::cell::RefCell<WordMemo> = std::cell::RefCell::new(WordMemo::default());
+}
+
+/// Decoded instruction words whose decoding does not depend on their
+/// address ([`is_pc_relative`] is false), so a later copy of the same
+/// word takes the remembered instruction with its own address instead
+/// of going through Capstone. `None` remembers a word that does not
+/// decode. Entries hold the notes of one `include_annotations` setting.
+#[derive(Default)]
+struct WordMemo {
+    include_annotations: bool,
+    entries: std::collections::HashMap<u32, Option<DecodedInstruction>, WordHash>,
+}
+
+impl WordMemo {
+    fn prepare(&mut self, options: DisassemblyOptions) {
+        if self.include_annotations != options.include_annotations {
+            self.entries.clear();
+            self.include_annotations = options.include_annotations;
+        }
+    }
+
+    fn remember(&mut self, word: u32, instruction: Option<&DecodedInstruction>) {
+        if self.entries.len() < WORD_MEMO_ENTRIES {
+            self.entries.insert(word, instruction.cloned());
+        }
+    }
+}
+
+/// A multiplicative hash for instruction words: the default SipHash
+/// costs more than the lookup saves.
+#[derive(Default, Clone, Copy)]
+struct WordHash;
+
+impl std::hash::BuildHasher for WordHash {
+    type Hasher = WordHasher;
+
+    fn build_hasher(&self) -> WordHasher {
+        WordHasher(0)
+    }
+}
+
+struct WordHasher(u64);
+
+impl std::hash::Hasher for WordHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.0 = u64::from(value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+/// Words whose decoding names an address computed from their own:
+/// `b`, `bl`, `b.cond`, `bc.cond` (and the unallocated 0x55 neighbour),
+/// `cbz`, `cbnz`, `tbz`, `tbnz`, `adr`, `adrp`, and the literal forms of
+/// `ldr`, `ldrsw` and `prfm`. Every other word decodes the same at any
+/// address except for the address itself; the test
+/// `non_pc_relative_words_decode_the_same_at_any_address` checks that
+/// for every 32-bit word and is run by hand.
+pub(crate) fn is_pc_relative(word: u32) -> bool {
+    word & 0x7c00_0000 == 0x1400_0000
+        || word & 0xfe00_0000 == 0x5400_0000
+        || word & 0x7c00_0000 == 0x3400_0000
+        || word & 0x1f00_0000 == 0x1000_0000
+        || word & 0x3b00_0000 == 0x1800_0000
+}
+
+/// Decodes `bytes` from `start_address`, at most `instruction_cap`
+/// instructions. With a memo, a word it holds is not decoded again.
+/// The first word of the range is always decoded: it carries the
+/// range-start note.
+fn decode_arm64_words(
+    cs: &Capstone,
+    bytes: &[u8],
+    start_address: u64,
+    instruction_cap: usize,
+    options: DisassemblyOptions,
+    mut memo: Option<&mut WordMemo>,
+) -> Result<Vec<DecodedInstruction>, DecodeError> {
+    if let Some(memo) = memo.as_deref_mut() {
+        memo.prepare(options);
+    }
+    let word_at = |offset: usize| -> Option<u32> {
+        bytes
+            .get(offset..offset + 4)
+            .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+    };
+    // The remembered decoding of the word at `offset`, if it may be used.
+    let remembered = |memo: &WordMemo, offset: usize| -> Option<Option<DecodedInstruction>> {
+        if offset == 0 {
+            return None;
+        }
+        let word = word_at(offset)?;
+        if is_pc_relative(word) {
+            return None;
+        }
+        memo.entries.get(&word).cloned()
+    };
+    let mut instructions = Vec::new();
+    let mut offset = 0;
+
+    // Capstone stops at the first word it cannot decode. Record that
+    // word as an `.inst` entry and resume after it, so a data word
+    // inside code does not hide the instructions behind it.
+    while offset < bytes.len() && instructions.len() < instruction_cap {
+        let address = start_address.wrapping_add(offset as u64);
+        if let Some(entry) = memo.as_deref().and_then(|memo| remembered(memo, offset)) {
+            instructions.push(match entry {
+                Some(mut instruction) => {
+                    instruction.address = address;
+                    instruction
+                }
+                None => {
+                    undecodable_word(address, &bytes[offset..offset + 4], start_address, options)
+                }
+            });
             offset += 4;
+            continue;
         }
 
-        Ok(instructions)
+        // The words up to the next remembered one go to Capstone together.
+        let wanted = (instruction_cap - instructions.len()).min(INSTRUCTIONS_PER_CALL);
+        let mut end = offset;
+        let mut count = 0;
+        while count < wanted
+            && end + 4 <= bytes.len()
+            && (count == 0
+                || memo
+                    .as_deref()
+                    .is_none_or(|memo| remembered(memo, end).is_none()))
+        {
+            end += 4;
+            count += 1;
+        }
+        if count == 0 {
+            // Fewer than four bytes are left: no instruction.
+            break;
+        }
+        let insns = cs
+            .disasm_count(&bytes[offset..end], address, count)
+            .map_err(|err| DecodeError::InvalidInstruction(err.to_string()))?;
+        for insn in insns.iter() {
+            let instruction = decode_arm64_instruction(cs, insn, start_address, options)?;
+            if let Some(memo) = memo.as_deref_mut()
+                && offset != 0
+                && let Some(word) = word_at(offset)
+                && !is_pc_relative(word)
+            {
+                memo.remember(word, Some(&instruction));
+            }
+            instructions.push(instruction);
+            offset += insn.bytes().len();
+        }
+        if insns.len() == count {
+            continue;
+        }
+        let word = &bytes[offset..offset + 4];
+        let address = start_address.wrapping_add(offset as u64);
+        if let Some(memo) = memo.as_deref_mut()
+            && offset != 0
+            && let Some(value) = word_at(offset)
+            && !is_pc_relative(value)
+        {
+            memo.remember(value, None);
+        }
+        instructions.push(undecodable_word(address, word, start_address, options));
+        offset += 4;
     }
+
+    Ok(instructions)
 }
 
 fn decode_arm64_instruction(
@@ -912,5 +1070,196 @@ fn format_memory_operand(
         format!("[{base}+{}]", mem.disp())
     } else {
         format!("[{base}+{index}*{}]", mem.scale())
+    }
+}
+
+#[cfg(test)]
+mod word_memo_tests {
+    use super::*;
+
+    const BASE: u64 = 0x1_0000_0000;
+    /// Differs from `BASE` in high and low address bits.
+    const OTHER: u64 = 0x7f_5a3c_9e40;
+
+    fn options(include_annotations: bool) -> DisassemblyOptions {
+        DisassemblyOptions {
+            include_annotations,
+            include_value_flow: false,
+        }
+    }
+
+    fn bytes_of(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    fn decode_plain(
+        words: &[u32],
+        base: u64,
+        options: DisassemblyOptions,
+    ) -> Vec<DecodedInstruction> {
+        let cs = arm64_capstone().expect("capstone");
+        decode_arm64_words(&cs, &bytes_of(words), base, usize::MAX, options, None).expect("decode")
+    }
+
+    /// Words, not PC-relative, whose decoding at `BASE` and at `OTHER`
+    /// differs in more than the address.
+    fn address_dependent(words: &[u32]) -> Vec<u32> {
+        let at_base = decode_plain(words, BASE, options(true));
+        let at_other = decode_plain(words, OTHER, options(true));
+        assert_eq!(at_base.len(), words.len());
+        assert_eq!(at_other.len(), words.len());
+        words
+            .iter()
+            .zip(at_base.into_iter().zip(at_other))
+            .filter(|(word, _)| !is_pc_relative(**word))
+            .filter_map(|(word, (mut base, other))| {
+                base.address = other.address;
+                (base != other).then_some(*word)
+            })
+            .collect()
+    }
+
+    /// A small fixed generator, so the sample is the same on every run.
+    fn sample(seed: u64, count: usize) -> Vec<u32> {
+        let mut state = seed;
+        (0..count)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 16) as u32
+            })
+            .collect()
+    }
+
+    fn assert_none(found: Vec<u32>) {
+        assert!(
+            found.is_empty(),
+            "{} words decode differently at another address, first ones: {:#010x?}",
+            found.len(),
+            &found[..found.len().min(40)]
+        );
+    }
+
+    #[test]
+    fn non_pc_relative_words_decode_the_same_at_two_addresses_on_every_top_half() {
+        let words: Vec<u32> = (0..=0xffff_u32)
+            .flat_map(|high| [0x0000_u32, 0xffff, 0x03e0, 0x7c1f].map(|low| (high << 16) | low))
+            .collect();
+        assert_none(words.chunks(4096).flat_map(address_dependent).collect());
+    }
+
+    #[test]
+    fn non_pc_relative_words_decode_the_same_at_two_addresses_on_a_fixed_sample() {
+        let words = sample(0x2545_f491_4f6c_dd1d, 1 << 17);
+        assert_none(words.chunks(4096).flat_map(address_dependent).collect());
+    }
+
+    /// Every 32-bit word. About half an hour on four cores in a release
+    /// build. Run by hand after a decoder upgrade or a change to
+    /// `is_pc_relative`:
+    /// `cargo test --release -p damsel-core non_pc_relative_words_decode_the_same_at_any_address -- --ignored`
+    #[test]
+    #[ignore = "exhaustive; run by hand"]
+    fn non_pc_relative_words_decode_the_same_at_any_address() {
+        let next = std::sync::atomic::AtomicU32::new(0);
+        let found = std::sync::Mutex::new(Vec::new());
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    loop {
+                        let high = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if high > 0xffff {
+                            break;
+                        }
+                        let words: Vec<u32> =
+                            (0..=0xffff_u32).map(|low| (high << 16) | low).collect();
+                        let mut local: Vec<u32> =
+                            words.chunks(4096).flat_map(address_dependent).collect();
+                        if !local.is_empty() {
+                            found.lock().unwrap().append(&mut local);
+                        }
+                    }
+                });
+            }
+        });
+        let mut found = found.into_inner().unwrap();
+        found.sort_unstable();
+        assert_none(found);
+    }
+
+    /// Words with many repeats, PC-relative ones and words that do not
+    /// decode among them.
+    fn repeating_code() -> Vec<u32> {
+        let pool = sample(0x9e37_79b9_7f4a_7c15, 3000);
+        let common = [
+            0xa9bf_7bfd_u32, // stp x29, x30, [sp, #-16]!
+            0x9100_03fd,     // mov x29, sp
+            0xaa13_03e0,     // mov x0, x19
+            0xd65f_03c0,     // ret
+            0x9400_0010,     // bl
+            0x1400_0004,     // b
+            0x9000_0008,     // adrp x8
+            0x5800_0040,     // ldr x0, literal
+            0x0000_0000,     // udf #0
+            0xffff_ffff,     // does not decode
+            0xd503_201f,     // nop
+        ];
+        sample(0x0123_4567_89ab_cdef, 40_000)
+            .into_iter()
+            .map(|r| {
+                if r % 3 == 0 {
+                    common[(r >> 8) as usize % common.len()]
+                } else {
+                    pool[(r >> 8) as usize % pool.len()]
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_decode_with_the_memo_equals_one_without() {
+        let words = repeating_code();
+        let bytes = bytes_of(&words);
+        let cs = arm64_capstone().expect("capstone");
+        for include_annotations in [false, true, false] {
+            let options = options(include_annotations);
+            let mut memo = WordMemo::default();
+            for (start, base, cap) in [
+                (0, BASE, usize::MAX),
+                (4, BASE + 4, usize::MAX),
+                (0, OTHER, 12_345),
+                (8, OTHER + 8, usize::MAX),
+            ] {
+                let slice = &bytes[start..];
+                let plain =
+                    decode_arm64_words(&cs, slice, base, cap, options, None).expect("decode");
+                let memoized = decode_arm64_words(&cs, slice, base, cap, options, Some(&mut memo))
+                    .expect("decode");
+                assert_eq!(plain.len(), memoized.len());
+                assert!(plain == memoized, "memoized decode differs at {base:#x}");
+            }
+            assert!(!memo.entries.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_trailing_part_of_a_word_is_dropped_with_the_memo() {
+        let mut bytes = bytes_of(&[0xd503_201f, 0xd503_201f, 0xd503_201f]);
+        bytes.extend([0x1f, 0x20]);
+        let cs = arm64_capstone().expect("capstone");
+        let mut memo = WordMemo::default();
+        let decoded = decode_arm64_words(
+            &cs,
+            &bytes,
+            BASE,
+            usize::MAX,
+            options(false),
+            Some(&mut memo),
+        )
+        .expect("decode");
+        assert_eq!(decoded.len(), 3);
+        assert_eq!(decoded[2].address, BASE + 8);
     }
 }
