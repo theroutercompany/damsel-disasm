@@ -398,88 +398,13 @@ fn f19_search_finds_comments_and_tags_only_when_asked() {
 }
 
 // ---------------------------------------------------------------------------
-// Readable names. The C++ tests never use the tools of the host: `PATH` is
-// set to a directory that holds only a fake demangler written by the test,
-// or to an empty directory.
+// Readable names. C++ and Swift names are demangled in process; the tests run
+// with an empty `PATH`, so no tool of the host can take part.
 // ---------------------------------------------------------------------------
-
-/// Fake demangler: logs each run, its arguments and each input line, maps
-/// `_Z3fooi`, `_Z3barv` and `_Z8exportedv`, echoes every other line. `after`
-/// runs after the loop.
-#[cfg(unix)]
-const FAKE_DEMANGLER: &str = r#"#!/bin/sh
-printf 'run\n' >> '@LOG@/runs'
-printf '%s\n' "$*" >> '@LOG@/args'
-while IFS= read -r line; do
-  printf '%s\n' "$line" >> '@LOG@/stdin'
-  case "$line" in
-    _Z3fooi) printf '%s\n' 'foo(int)' ;;
-    _Z3barv) printf '%s\n' 'bar()' ;;
-    _Z8exportedv) printf '%s\n' 'exported()' ;;
-    *) printf '%s\n' "$line" ;;
-  esac
-done
-@AFTER@
-"#;
-
-#[cfg(unix)]
-struct FakeTools {
-    path: PathBuf,
-    log: PathBuf,
-}
-
-#[cfg(unix)]
-impl FakeTools {
-    fn new(name: &str) -> Self {
-        let root = scratch_dir(name);
-        let path = root.join("bin");
-        let log = root.join("log");
-        std::fs::create_dir_all(&path).unwrap();
-        std::fs::create_dir_all(&log).unwrap();
-        Self { path, log }
-    }
-
-    fn install(&self, tool: &str, script: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        let file = self.path.join(tool);
-        let script = script.replace("@LOG@", self.log.to_str().unwrap());
-        std::fs::write(&file, script).unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    fn demangler(&self, tool: &str, after: &str) {
-        self.install(tool, &FAKE_DEMANGLER.replace("@AFTER@", after));
-    }
-
-    fn runs(&self) -> usize {
-        std::fs::read_to_string(self.log.join("runs"))
-            .map(|text| text.lines().count())
-            .unwrap_or(0)
-    }
-
-    fn args(&self) -> Vec<String> {
-        std::fs::read_to_string(self.log.join("args"))
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_string)
-            .collect()
-    }
-
-    fn stdin_lines(&self) -> Vec<String> {
-        let mut lines: Vec<String> = std::fs::read_to_string(self.log.join("stdin"))
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_string)
-            .collect();
-        lines.sort();
-        lines
-    }
-}
 
 fn run_with_path(path: &Path, args: &[&str]) -> std::process::Output {
     damsel()
         .env("PATH", path)
-        .env_remove("DAMSEL_DEMANGLE_TIMEOUT_MS")
         .args(args)
         .output()
         .expect("run damsel")
@@ -532,36 +457,168 @@ fn patched_symbols_binary(name: &str) -> PathBuf {
     target
 }
 
-/// A C++ name longer than a pipe buffer (64 KiB on Linux), so writing the
-/// names to the tool blocks until the tool reads them.
-fn long_cxx_name() -> String {
-    format!("_Z{}", "a".repeat(70_000))
-}
+/// A short C++ name whose readable form is far larger than the per-name
+/// bound.
+const HUGE_READABLE_FORM: &str = "_Z1f1AIiiES_IS0_S0_ES_IS1_S1_ES_IS2_S2_ES_IS3_S3_ES_IS4_S4_ES_IS5_S5_ES_IS6_S6_ES_IS7_S7_ES_IS8_S8_ES_IS9_S9_ES_ISA_SA_ES_ISB_SB_ES_ISC_SC_ES_ISD_SD_ES_ISE_SE_ES_ISF_SF_ES_ISG_SG_ES_ISH_SH_ES_ISI_SI_ES_ISJ_SJ_ES_ISK_SK_ES_ISL_SL_ES_ISM_SM_E";
 
-/// Whether a process still runs. A zombie (ended, waiting for its new
-/// parent to collect it) does not count.
-fn pid_alive(pid: &str) -> bool {
-    std::process::Command::new("ps")
-        .args(["-o", "stat=", "-p", pid])
-        .output()
-        .is_ok_and(|out| {
-            let stat = String::from_utf8_lossy(&out.stdout);
-            let stat = stat.trim();
-            !stat.is_empty() && !stat.starts_with('Z')
-        })
-}
-
-/// Whether a process is still running after a short grace period: a
-/// killed process can take a moment to end.
-fn still_running_after_grace(pid: &str) -> bool {
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while pid_alive(pid) {
-        if std::time::Instant::now() >= until {
-            return true;
+/// Runs damsel with `PATH` set to `path` and returns its output, the wall
+/// time, and on Linux the peak resident memory seen while it ran (KiB).
+fn run_measured(
+    path: &Path,
+    args: &[&str],
+) -> (std::process::Output, std::time::Duration, Option<u64>) {
+    use std::io::Read;
+    let started = std::time::Instant::now();
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("damsel-cli"))
+        .env("PATH", path)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn damsel");
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let out = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        stdout.read_to_end(&mut buffer).map(|_| buffer)
+    });
+    let err = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        stderr.read_to_end(&mut buffer).map(|_| buffer)
+    });
+    let mut peak_kib: Option<u64> = None;
+    let status = loop {
+        #[cfg(target_os = "linux")]
+        if let Ok(text) = std::fs::read_to_string(format!("/proc/{}/status", child.id())) {
+            let hwm = text
+                .lines()
+                .find_map(|line| line.strip_prefix("VmHWM:"))
+                .and_then(|value| {
+                    value
+                        .trim()
+                        .trim_end_matches("kB")
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                });
+            if let Some(kib) = hwm {
+                peak_kib = Some(peak_kib.unwrap_or(0).max(kib));
+            }
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    let elapsed = started.elapsed();
+    let output = std::process::Output {
+        status,
+        stdout: out.join().unwrap().unwrap(),
+        stderr: err.join().unwrap().unwrap(),
+    };
+    (output, elapsed, peak_kib)
+}
+
+/// A minimal x86-64 ELF executable with one function per name: `.text` of
+/// `ret` instructions and a `.symtab` with one global function symbol of
+/// one byte each. Layout follows `damsel_elf::synth::static_exec`.
+fn elf_with_functions(names: &[String]) -> Vec<u8> {
+    fn strtab(strings: &[&str]) -> (Vec<u8>, Vec<u32>) {
+        let mut data = vec![0u8];
+        let mut offsets = Vec::new();
+        for string in strings {
+            offsets.push(u32::try_from(data.len()).unwrap());
+            data.extend_from_slice(string.as_bytes());
+            data.push(0);
+        }
+        (data, offsets)
     }
-    false
+    fn shdr(
+        name: u32,
+        kind: u32,
+        flags: u64,
+        offset: usize,
+        size: usize,
+        link: u32,
+        entsize: u64,
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64);
+        out.extend(name.to_le_bytes());
+        out.extend(kind.to_le_bytes());
+        out.extend(flags.to_le_bytes());
+        out.extend((offset as u64).to_le_bytes()); // addr == offset
+        out.extend((offset as u64).to_le_bytes());
+        out.extend((size as u64).to_le_bytes());
+        out.extend(link.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend(1u64.to_le_bytes());
+        out.extend(entsize.to_le_bytes());
+        out
+    }
+    let text = vec![0xC3u8; names.len()];
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (strings, offsets) = strtab(&refs);
+    let text_off = 0x40usize;
+    let strtab_off = text_off + text.len();
+    let symtab_off = (strtab_off + strings.len()).next_multiple_of(8);
+    let symtab_len = 24 * (names.len() + 1);
+    let shstrtab_off = symtab_off + symtab_len;
+    let (shstrtab, section_names) = strtab(&[".text", ".symtab", ".strtab", ".shstrtab"]);
+    let shoff = (shstrtab_off + shstrtab.len()).next_multiple_of(8);
+
+    let mut file = Vec::new();
+    file.extend_from_slice(b"\x7fELF");
+    file.extend_from_slice(&[2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    file.extend(2u16.to_le_bytes()); // ET_EXEC
+    file.extend(62u16.to_le_bytes()); // EM_X86_64
+    file.extend(1u32.to_le_bytes());
+    file.extend(0u64.to_le_bytes()); // entry
+    file.extend(0u64.to_le_bytes()); // phoff
+    file.extend((shoff as u64).to_le_bytes());
+    file.extend(0u32.to_le_bytes());
+    file.extend(64u16.to_le_bytes());
+    file.extend(56u16.to_le_bytes());
+    file.extend(0u16.to_le_bytes()); // phnum
+    file.extend(64u16.to_le_bytes());
+    file.extend(5u16.to_le_bytes()); // shnum
+    file.extend(4u16.to_le_bytes()); // shstrndx
+    file.resize(text_off, 0);
+    file.extend_from_slice(&text);
+    file.extend_from_slice(&strings);
+    file.resize(symtab_off, 0);
+    file.extend_from_slice(&[0u8; 24]);
+    for (index, offset) in offsets.iter().enumerate() {
+        file.extend(offset.to_le_bytes());
+        file.push(0x12); // STB_GLOBAL | STT_FUNC
+        file.push(0);
+        file.extend(1u16.to_le_bytes()); // .text
+        file.extend(((text_off + index) as u64).to_le_bytes());
+        file.extend(1u64.to_le_bytes());
+    }
+    file.extend_from_slice(&shstrtab);
+    file.resize(shoff, 0);
+    file.extend_from_slice(&[0u8; 64]);
+    file.extend(shdr(section_names[0], 1, 0x6, text_off, text.len(), 0, 0));
+    file.extend(shdr(section_names[1], 2, 0, symtab_off, symtab_len, 3, 24));
+    file.extend(shdr(
+        section_names[2],
+        3,
+        0,
+        strtab_off,
+        strings.len(),
+        0,
+        0,
+    ));
+    file.extend(shdr(
+        section_names[3],
+        3,
+        0,
+        shstrtab_off,
+        shstrtab.len(),
+        0,
+        0,
+    ));
+    file
 }
 
 fn analyzed_copy(fixture: &str, name: &str) -> PathBuf {
@@ -698,51 +755,47 @@ fn f09_json_rows_carry_display_name_unless_raw_names() {
     );
 }
 
-#[cfg(unix)]
 #[test]
-fn f09_symbols_json_demangles_cxx_names_and_text_never_runs_the_tool() {
+fn f09_symbols_json_demangles_cxx_names_and_text_stays_raw() {
     let binary = patched_symbols_binary("f09-symbols-cxx");
     let binary = binary.to_str().unwrap();
-    let tools = FakeTools::new("f09-symbols-tools");
-    tools.demangler("llvm-cxxfilt", "");
+    let no_tool = scratch_dir("f09-symbols-empty-path");
 
-    // Text output: raw names, and the tool is not run.
-    let out = run_with_path(&tools.path, &["symbols", binary]);
+    // Text output: raw names.
+    let out = run_with_path(&no_tool, &["symbols", binary]);
     assert!(out.status.success());
+    assert!(out.stderr.is_empty());
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("__Z8exportedv"), "{text}");
     assert!(!text.contains("exported()"), "{text}");
-    assert_eq!(tools.runs(), 0, "text output never runs the tool");
 
-    // JSON: one tool run, the C++ name demangled, other names as they are.
-    let body = json_with_path(&tools.path, &["--format", "json", "symbols", binary]);
-    assert_eq!(tools.runs(), 1);
-    assert_eq!(tools.stdin_lines(), ["_Z8exportedv"]);
+    // JSON: the C++ name demangled, other names as they are.
+    let body = json_with_path(&no_tool, &["--format", "json", "symbols", binary]);
+    let mut seen = false;
     for row in body["data"].as_array().unwrap() {
         if row["name"] == "__Z8exportedv" {
             assert_eq!(row["display_name"], "exported()");
+            seen = true;
         } else {
             assert_eq!(row["display_name"], row["name"], "{row}");
         }
     }
-
-    // With no C++ name the tool is not run.
-    let plain = FakeTools::new("f09-symbols-plain");
-    plain.demangler("llvm-cxxfilt", "");
-    json_with_path(
-        &plain.path,
-        &["--format", "json", "symbols", &fixture_binary()],
+    assert!(seen);
+    let body = json_with_path(
+        &no_tool,
+        &["--format", "json", "symbols", binary, "--raw-names"],
     );
-    assert_eq!(plain.runs(), 0, "no C++ name, no tool run");
+    for row in body["data"].as_array().unwrap() {
+        assert!(row.get("display_name").is_none(), "{row}");
+    }
 }
 
 // ---------------------------------------------------------------------------
-// CLI-F10: C++ names through llvm-cxxfilt / c++filt on PATH
+// CLI-F10: C++ names demangled in process
 // ---------------------------------------------------------------------------
 
-#[cfg(unix)]
 #[test]
-fn f10_cxx_names_demangle_through_one_tool_run() {
+fn f10_cxx_names_demangle_in_process() {
     let target = analyzed_fixture("f10");
     let project = target.to_str().unwrap();
     let helper = function_address(project, "_helper");
@@ -750,136 +803,123 @@ fn f10_cxx_names_demangle_through_one_tool_run() {
     // Mach-O form (one more underscore) and the plain Itanium form.
     rename(project, "_helper", "__Z3fooi");
     rename(project, "_exported_sum", "_Z3barv");
+    let no_tool = scratch_dir("f10-empty-path");
 
-    let tools = FakeTools::new("f10-tools");
-    tools.demangler("llvm-cxxfilt", "");
-    // llvm-cxxfilt comes first; this one must not be used.
-    tools.install(
-        "c++filt",
-        "#!/bin/sh\nwhile IFS= read -r line; do echo WRONG; done\n",
-    );
-
-    let out = run_with_path(&tools.path, &["functions", project]);
+    let out = run_with_path(&no_tool, &["functions", project]);
     assert!(out.status.success());
+    assert!(out.stderr.is_empty());
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("foo(int)"), "{text}");
     assert!(text.contains("bar()"), "{text}");
     assert!(!text.contains("__Z3fooi"), "{text}");
-    assert!(!text.contains("WRONG"), "{text}");
-    assert_eq!(tools.runs(), 1, "one tool run per command");
-    // The extra Mach-O underscore is stripped before sending, and `-n`
-    // keeps the tool from stripping one more.
-    assert_eq!(tools.stdin_lines(), ["_Z3barv", "_Z3fooi"]);
-    assert_eq!(tools.args(), ["-n"]);
 
-    let body = json_with_path(&tools.path, &["--format", "json", "functions", project]);
-    assert_eq!(
-        row_at(&body["functions"], &helper)["display_name"],
-        "foo(int)"
-    );
-    assert_eq!(row_at(&body["functions"], &helper)["name"], "__Z3fooi");
-    assert_eq!(
-        row_at(&body["functions"], &exported)["display_name"],
-        "bar()"
-    );
-    assert_eq!(tools.runs(), 2);
+    let body = json_with_path(&no_tool, &["--format", "json", "functions", project]);
+    let rows = &body["functions"];
+    assert_eq!(row_at(rows, &helper)["display_name"], "foo(int)");
+    assert_eq!(row_at(rows, &helper)["name"], "__Z3fooi");
+    assert_eq!(row_at(rows, &exported)["display_name"], "bar()");
+    assert_eq!(row_at(rows, &exported)["name"], "_Z3barv");
 
-    // --raw-names: raw names, and the tool is not run.
-    let out = run_with_path(&tools.path, &["functions", project, "--raw-names"]);
+    // --raw-names: raw names in text, no display_name in JSON.
+    let out = run_with_path(&no_tool, &["functions", project, "--raw-names"]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("__Z3fooi"), "{text}");
     assert!(!text.contains("foo(int)"), "{text}");
-    assert_eq!(tools.runs(), 2);
-
-    // c++filt is used when llvm-cxxfilt is absent.
-    let only_cxxfilt = FakeTools::new("f10-cxxfilt");
-    only_cxxfilt.demangler("c++filt", "");
-    let out = run_with_path(&only_cxxfilt.path, &["functions", project]);
-    assert!(String::from_utf8_lossy(&out.stdout).contains("foo(int)"));
-    assert_eq!(only_cxxfilt.runs(), 1);
-}
-
-#[cfg(unix)]
-#[test]
-fn f10_falls_back_to_raw_names_when_the_tool_is_missing_or_fails() {
-    let target = analyzed_fixture("f10-fallback");
-    let project = target.to_str().unwrap();
-    rename(project, "_helper", "__Z3fooi");
-    rename(project, "_exported_sum", "_Z3barv");
-
-    let no_tool = scratch_dir("f10-empty-path");
-    let baseline = run_with_path(&no_tool, &["functions", project]);
-    assert!(baseline.status.success());
-    let baseline_text = String::from_utf8_lossy(&baseline.stdout).into_owned();
-    assert!(baseline_text.contains("__Z3fooi"), "{baseline_text}");
-    assert!(baseline.stderr.is_empty());
-
-    let cases = [
-        ("f10-fails", "exit 1"),
-        ("f10-extra-line", "printf 'extra\\n'"),
-        ("f10-slow", "exec /bin/sleep 30"),
-        ("f10-fewer", ""),
-    ];
-    for (name, after) in cases {
-        let tools = FakeTools::new(name);
-        if name == "f10-fewer" {
-            // One line less than the names sent: the first is swallowed.
-            tools.install(
-                "c++filt",
-                "#!/bin/sh\nprintf 'run\\n' >> '@LOG@/runs'\nread -r first\nwhile IFS= read -r line; do echo \"$line\"; done\n",
-            );
-        } else {
-            tools.demangler("c++filt", after);
-        }
-        let started = std::time::Instant::now();
-        let out = damsel()
-            .env("PATH", &tools.path)
-            .env("DAMSEL_DEMANGLE_TIMEOUT_MS", "500")
-            .args(["functions", project])
-            .output()
-            .unwrap();
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(20),
-            "{name}"
-        );
-        assert_eq!(out.status.code(), baseline.status.code(), "{name}");
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
-            baseline_text,
-            "{name}: raw names, nothing else on stdout"
-        );
-        assert_eq!(tools.runs(), 1, "{name}");
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn f10_only_printable_non_space_names_are_sent() {
-    let target = analyzed_fixture("f10-printable");
-    let project = target.to_str().unwrap();
-    rename(project, "_helper", "_Z3foo i");
-    rename(project, "_exported_sum", "_Z3bar\tv");
-    rename(project, "_main", "_Z1x\n_Z3barv");
-    rename(project, "__mh_execute_header", "__Z3fooi");
-
-    let tools = FakeTools::new("f10-printable-tools");
-    tools.demangler("llvm-cxxfilt", "");
-    let body = json_with_path(&tools.path, &["--format", "json", "functions", project]);
-    assert_eq!(tools.stdin_lines(), ["_Z3fooi"]);
+    let body = json_with_path(
+        &no_tool,
+        &["--format", "json", "functions", project, "--raw-names"],
+    );
     for row in body["functions"].as_array().unwrap() {
-        if row["name"] == "__Z3fooi" {
-            assert_eq!(row["display_name"], "foo(int)");
-        } else {
-            assert_eq!(row["display_name"], row["name"], "{row}");
-        }
+        assert!(row.get("display_name").is_none(), "{row}");
     }
+}
+
+#[test]
+fn f10_names_that_do_not_demangle_stay_raw() {
+    let target = analyzed_fixture("f10-invalid");
+    let project = target.to_str().unwrap();
+    rename(project, "_helper", "_Zinvalid");
+    rename(project, "_exported_sum", "_Z3fooiXYZ");
+    rename(project, "_main", "_Z3foo i");
+    rename(project, "__mh_execute_header", "___Z3fooi");
+    let no_tool = scratch_dir("f10-invalid-empty-path");
+    let out = run_with_path(&no_tool, &["--format", "json", "functions", project]);
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    for row in body["functions"].as_array().unwrap() {
+        assert_eq!(row["display_name"], row["name"], "{row}");
+    }
+}
+
+/// A name whose readable form passes the per-name bound stays raw, at once
+/// and with little memory.
+#[test]
+fn f10_a_name_over_the_readable_bound_stays_raw_quickly() {
+    let target = analyzed_fixture("f10-over-bound");
+    let project = target.to_str().unwrap();
+    rename(project, "_helper", HUGE_READABLE_FORM);
+    rename(project, "_exported_sum", "_Z3barv");
+    let no_tool = scratch_dir("f10-over-bound-empty-path");
+    for args in [
+        &["functions", project][..],
+        &["--format", "json", "functions", project][..],
+        &[
+            "--format", "json", "search", project, "_", "--kind", "function",
+        ][..],
+    ] {
+        let (out, elapsed, peak_kib) = run_measured(&no_tool, args);
+        assert!(out.status.success(), "{args:?}");
+        assert!(out.stderr.is_empty(), "{args:?}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "{args:?}: {elapsed:?}"
+        );
+        if let Some(kib) = peak_kib {
+            assert!(kib < 200 * 1024, "{args:?}: peak {kib} KiB");
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(HUGE_READABLE_FORM), "{args:?}");
+        assert!(text.contains("bar()"), "{args:?}: {text}");
+        assert!(out.stdout.len() < 64 * 1024, "{args:?}");
+    }
+}
+
+/// Many names in one project all get their readable form: there is a bound
+/// per name, none for the whole list.
+#[test]
+fn f10_every_name_of_a_large_project_gets_its_readable_form() {
+    const COUNT: usize = 20_000;
+    let names: Vec<String> = (0..COUNT).map(|index| format!("_Z6f{index:05}v")).collect();
+    let dir = scratch_dir("f10-many-names");
+    let target = dir.join("many-functions");
+    std::fs::write(&target, elf_with_functions(&names)).unwrap();
+    damsel().arg("analyze").arg(&target).assert().success();
+    let project = target.to_str().unwrap();
+    let no_tool = scratch_dir("f10-many-names-empty-path");
+    let body = json_with_path(&no_tool, &["--format", "json", "functions", project]);
+    let rows = body["functions"].as_array().unwrap();
+    let mut readable = 0;
+    for row in rows {
+        let Some(name) = row["name"].as_str() else {
+            continue;
+        };
+        let Some(index) = name
+            .strip_prefix("_Z6f")
+            .and_then(|rest| rest.strip_suffix('v'))
+        else {
+            continue;
+        };
+        assert_eq!(row["display_name"], format!("f{index}()"), "{row}");
+        readable += 1;
+    }
+    assert_eq!(readable, COUNT);
 }
 
 // ---------------------------------------------------------------------------
 // CLI-F18: search matches display names
 // ---------------------------------------------------------------------------
 
-#[cfg(unix)]
 #[test]
 fn f18_search_matches_raw_and_display_names() {
     let target = analyzed_fixture("f18");
@@ -887,8 +927,7 @@ fn f18_search_matches_raw_and_display_names() {
     rename(project, "_helper", "__Z3fooi");
     rename(project, "_exported_sum", "_Afoo(int)");
 
-    let tools = FakeTools::new("f18-tools");
-    tools.demangler("llvm-cxxfilt", "");
+    let no_tool = scratch_dir("f18-empty-path");
     let search = |path: &Path, query: &str, extra: &[&str]| {
         let mut args = vec![
             "--format", "json", "search", project, query, "--kind", "function",
@@ -899,29 +938,22 @@ fn f18_search_matches_raw_and_display_names() {
 
     // `__Z3fooi` matches through its display name, exactly (rank 0), so it
     // comes before the substring match `_Afoo(int)` (rank 2).
-    let rows = search(&tools.path, "foo(int)", &[]);
+    let rows = search(&no_tool, "foo(int)", &[]);
     assert_eq!(names(&rows, "name"), ["__Z3fooi", "_Afoo(int)"], "{rows}");
     assert_eq!(rows[0]["display_name"], "foo(int)");
-    assert_eq!(tools.runs(), 1, "one tool run per search");
 
     // Case is ignored on the display name too: `foo(int)` starts with the
     // query (rank 1), `_Afoo(int)` contains it (rank 2).
-    let rows = search(&tools.path, "FOO(", &["-i"]);
+    let rows = search(&no_tool, "FOO(", &["-i"]);
     assert_eq!(names(&rows, "name"), ["__Z3fooi", "_Afoo(int)"], "{rows}");
 
     // Both forms match: the better rank wins. Raw `__Z3fooi` contains `foo`
     // (rank 2); its display name starts with it (rank 1).
-    let rows = search(&tools.path, "foo", &[]);
+    let rows = search(&no_tool, "foo", &[]);
     assert_eq!(names(&rows, "name"), ["__Z3fooi", "_Afoo(int)"], "{rows}");
 
-    // --raw-names matches raw names only, and does not run the tool.
-    let rows = search(&tools.path, "foo(int)", &["--raw-names"]);
-    assert_eq!(names(&rows, "name"), ["_Afoo(int)"], "{rows}");
-    assert_eq!(tools.runs(), 3);
-
-    // Without a tool the raw name is all there is.
-    let no_tool = scratch_dir("f18-empty-path");
-    let rows = search(&no_tool, "foo(int)", &[]);
+    // --raw-names matches raw names only.
+    let rows = search(&no_tool, "foo(int)", &["--raw-names"]);
     assert_eq!(names(&rows, "name"), ["_Afoo(int)"], "{rows}");
 }
 
@@ -994,339 +1026,8 @@ fn f05_symbols_case_modes_are_deliberate() {
     );
 }
 
-/// A zero or non-numeric `DAMSEL_DEMANGLE_TIMEOUT_MS` falls back to the
-/// default limit: the tool still runs and its names are used.
-#[cfg(unix)]
-#[test]
-fn f10_bad_timeout_values_fall_back_to_the_default() {
-    let target = analyzed_fixture("f10-timeout-env");
-    let project = target.to_str().unwrap();
-    rename(project, "_helper", "__Z3fooi");
-    for value in ["0", "abc", "", "-5"] {
-        let tools = FakeTools::new("f10-timeout-env-tools");
-        tools.demangler("llvm-cxxfilt", "");
-        let out = damsel()
-            .env("PATH", &tools.path)
-            .env("DAMSEL_DEMANGLE_TIMEOUT_MS", value)
-            .args(["functions", project])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{value:?}");
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(text.contains("foo(int)"), "{value:?}: {text}");
-        assert_eq!(tools.runs(), 1, "{value:?}");
-    }
-}
-
-/// SIGPIPE is ignored only while the tool runs. Whatever way the run ends
-/// (success, failure, timeout, spawn failure), a closed stdout afterwards
-/// still ends the process by SIGPIPE, as `damsel functions x | head -1`
-/// always did, with nothing on stderr.
-#[cfg(unix)]
-#[test]
-fn f10_closed_stdout_still_ends_by_sigpipe_after_the_tool_runs() {
-    use std::os::unix::process::ExitStatusExt;
-
-    const SIGPIPE: i32 = 13;
-    let target = analyzed_fixture("f10-sigpipe");
-    let project = target.to_str().unwrap();
-    rename(project, "_helper", "__Z3fooi");
-
-    let cases = [
-        ("ok", Some("")),
-        ("fails", Some("exit 1")),
-        ("slow", Some("exec /bin/sleep 30")),
-        ("no-tool", None),
-    ];
-    for (name, after) in cases {
-        let tools = FakeTools::new(&format!("f10-sigpipe-{name}"));
-        if let Some(after) = after {
-            tools.demangler("llvm-cxxfilt", after);
-        }
-        let (reader, writer) = std::io::pipe().expect("pipe");
-        drop(reader);
-        let out = std::process::Command::new(assert_cmd::cargo::cargo_bin("damsel-cli"))
-            .env("PATH", &tools.path)
-            .env("DAMSEL_DEMANGLE_TIMEOUT_MS", "300")
-            .args(["functions", project])
-            .stdout(writer)
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .unwrap();
-        assert_eq!(
-            out.status.signal(),
-            Some(SIGPIPE),
-            "{name}: {:?} stderr: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(out.stderr.is_empty(), "{name}");
-    }
-
-    // Spawn failure: an executable whose interpreter does not exist.
-    let tools = FakeTools::new("f10-sigpipe-spawn");
-    tools.install("llvm-cxxfilt", "#!/nonexistent/interpreter\n");
-    let (reader, writer) = std::io::pipe().expect("pipe");
-    drop(reader);
-    let out = std::process::Command::new(assert_cmd::cargo::cargo_bin("damsel-cli"))
-        .env("PATH", &tools.path)
-        .args(["functions", project])
-        .stdout(writer)
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .unwrap();
-    assert_eq!(out.status.signal(), Some(SIGPIPE), "spawn failure");
-    assert!(out.stderr.is_empty());
-}
-
 // ---------------------------------------------------------------------------
-// Review round 2: the tool run, its output and its processes
-// ---------------------------------------------------------------------------
-
-/// Output of `functions` with no tool on PATH, the reference for fallbacks.
-#[cfg(unix)]
-fn raw_functions_text(project: &str) -> Vec<u8> {
-    let no_tool = scratch_dir("raw-functions-empty-path");
-    let out = run_with_path(&no_tool, &["functions", project]);
-    assert!(out.status.success());
-    out.stdout
-}
-
-/// The size of the tool's output is bounded: a tool that answers one name
-/// with far more output than the bound is a failure like any other (raw
-/// names, same exit status, nothing on stderr), and damsel stops reading.
-#[cfg(unix)]
-#[test]
-fn f10_tool_output_size_is_bounded() {
-    let target = analyzed_fixture("f10-output-bound");
-    let project = target.to_str().unwrap();
-    rename(project, "_helper", "__Z3fooi");
-    let baseline = raw_functions_text(project);
-
-    // One name answered with a single 32 MiB line: the tool exits 0 (it
-    // ignores SIGPIPE, so a closed pipe does not make it fail), or it keeps
-    // its stdout open afterwards. With a long time limit, the run must end
-    // well before it: damsel stops reading at the bound and ends the tool.
-    for (name, linger) in [("exits", ""), ("lingers", "exec /bin/sleep 120\n")] {
-        let tools = FakeTools::new(&format!("f10-output-bound-{name}"));
-        tools.install(
-            "llvm-cxxfilt",
-            &format!(
-                "#!/bin/sh\ntrap '' PIPE\nprintf 'run\\n' >> '@LOG@/runs'\n/bin/cat > /dev/null\n/usr/bin/head -c 33554432 /dev/zero | /usr/bin/tr '\\0' a\necho\n{linger}exit 0\n"
-            ),
-        );
-        let started = std::time::Instant::now();
-        let out = damsel()
-            .env("PATH", &tools.path)
-            .env("DAMSEL_DEMANGLE_TIMEOUT_MS", "60000")
-            .args(["functions", project])
-            .output()
-            .unwrap();
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < std::time::Duration::from_secs(30),
-            "{name}: {elapsed:?}"
-        );
-        assert_eq!(out.status.code(), Some(0), "{name}");
-        assert!(out.stderr.is_empty(), "{name}");
-        assert_eq!(tools.runs(), 1, "{name}");
-        assert!(
-            out.stdout == baseline,
-            "{name}: raw names expected, got {} bytes of stdout",
-            out.stdout.len()
-        );
-    }
-}
-
-/// A wrapper-style tool that exits at once while its own child keeps the
-/// stdin pipe open, unread. The names (more than a pipe buffer) cannot all
-/// be written. The child is ended with the tool, and the late failed write
-/// must not end damsel while it prints: full output, exit 0.
-#[cfg(unix)]
-#[test]
-fn f10_tool_children_holding_stdin_neither_survive_nor_end_damsel() {
-    use std::io::Read;
-
-    let target = analyzed_fixture("f10-grandchild-stdin");
-    let project = target.to_str().unwrap();
-    rename(project, "_helper", &long_cxx_name());
-    let baseline = raw_functions_text(project);
-    assert!(baseline.len() > 70_000);
-
-    let tools = FakeTools::new("f10-grandchild-stdin-tools");
-    tools.install(
-        "llvm-cxxfilt",
-        "#!/bin/sh\nexec 3<&0\n( exec /bin/sleep 2 <&3 >/dev/null 2>&1 ) &\necho $! > '@LOG@/child'\nexit 0\n",
-    );
-    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("damsel-cli"))
-        .env("PATH", &tools.path)
-        .args(["functions", project])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    // A slow reader: damsel's output (more than a pipe buffer) waits for us
-    // while the tool's child is still holding the stdin pipe, then lets go.
-    std::thread::sleep(std::time::Duration::from_secs(3));
-    let mut stdout = Vec::new();
-    child
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_end(&mut stdout)
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    let pid = std::fs::read_to_string(tools.log.join("child")).unwrap_or_default();
-    assert_eq!(out.status.code(), Some(0), "{:?}", out.status);
-    assert!(
-        out.stderr.is_empty(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        stdout == baseline,
-        "{} of {} bytes",
-        stdout.len(),
-        baseline.len()
-    );
-    let pid = pid.trim();
-    assert!(!pid.is_empty());
-    assert!(
-        !still_running_after_grace(pid),
-        "the tool's child is still running"
-    );
-}
-
-/// A tool that never answers and leaves a background child: at the time
-/// limit both are killed; raw names, exit 0, no process left over.
-#[cfg(unix)]
-#[test]
-fn f10_timed_out_tool_and_its_children_are_killed() {
-    let target = analyzed_fixture("f10-timeout-children");
-    let project = target.to_str().unwrap();
-    rename(project, "_helper", "__Z3fooi");
-    let baseline = raw_functions_text(project);
-
-    let tools = FakeTools::new("f10-timeout-children-tools");
-    tools.install(
-        "llvm-cxxfilt",
-        "#!/bin/sh\necho $$ > '@LOG@/tool'\n/bin/sleep 30 &\necho $! > '@LOG@/child'\nwait\n",
-    );
-    let started = std::time::Instant::now();
-    let out = damsel()
-        .env("PATH", &tools.path)
-        .env("DAMSEL_DEMANGLE_TIMEOUT_MS", "500")
-        .args(["functions", project])
-        .output()
-        .unwrap();
-    assert!(started.elapsed() < std::time::Duration::from_secs(20));
-    assert_eq!(out.status.code(), Some(0));
-    assert!(out.stderr.is_empty());
-    assert!(out.stdout == baseline);
-    for file in ["tool", "child"] {
-        let pid = std::fs::read_to_string(tools.log.join(file)).unwrap_or_default();
-        let pid = pid.trim();
-        assert!(!pid.is_empty(), "{file} pid recorded");
-        let alive = still_running_after_grace(pid);
-        if alive {
-            let _ = std::process::Command::new("kill")
-                .args(["-9", pid])
-                .status();
-        }
-        assert!(!alive, "{file} still running after damsel exited");
-    }
-}
-
-/// A tool that closes its stdin before reading names that do not fit in the
-/// pipe: the failed write must not end damsel (SIGPIPE), raw names follow.
-#[cfg(unix)]
-#[test]
-fn f10_tool_closing_stdin_early_does_not_end_damsel() {
-    let target = analyzed_fixture("f10-closes-stdin");
-    let project = target.to_str().unwrap();
-    rename(project, "_helper", &long_cxx_name());
-    let baseline = raw_functions_text(project);
-
-    let tools = FakeTools::new("f10-closes-stdin-tools");
-    tools.install(
-        "llvm-cxxfilt",
-        "#!/bin/sh\nexec 0<&-\n/bin/sleep 0.3\nexit 0\n",
-    );
-    let out = run_with_path(&tools.path, &["functions", project]);
-    assert_eq!(out.status.code(), Some(0), "{:?}", out.status);
-    assert!(out.stderr.is_empty());
-    assert!(out.stdout == baseline);
-}
-
-/// Only absolute PATH entries are searched for the tool.
-#[cfg(unix)]
-#[test]
-fn f10_relative_path_entries_are_not_searched() {
-    let target = analyzed_fixture("f10-relative-path");
-    let project = target.to_str().unwrap();
-    rename(project, "_helper", "__Z3fooi");
-    let tools = FakeTools::new("f10-relative-path-tools");
-    tools.demangler("llvm-cxxfilt", "");
-    let out = damsel()
-        .current_dir(tools.path.parent().unwrap())
-        .env("PATH", "bin")
-        .env_remove("DAMSEL_DEMANGLE_TIMEOUT_MS")
-        .args(["functions", project])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("__Z3fooi"), "{text}");
-    assert_eq!(tools.runs(), 0);
-}
-
-/// A non-executable file named like the tool is skipped; the next PATH
-/// entry with an executable one is used.
-#[cfg(unix)]
-#[test]
-fn f10_non_executable_files_are_skipped() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let target = analyzed_fixture("f10-non-executable");
-    let project = target.to_str().unwrap();
-    rename(project, "_helper", "__Z3fooi");
-    let first = FakeTools::new("f10-non-executable-first");
-    first.demangler("llvm-cxxfilt", "");
-    let file = first.path.join("llvm-cxxfilt");
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let second = FakeTools::new("f10-non-executable-second");
-    second.demangler("llvm-cxxfilt", "");
-    let path = std::env::join_paths([&first.path, &second.path]).unwrap();
-    let out = damsel()
-        .env("PATH", &path)
-        .env_remove("DAMSEL_DEMANGLE_TIMEOUT_MS")
-        .args(["functions", project])
-        .output()
-        .unwrap();
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("foo(int)"), "{text}");
-    assert_eq!(second.runs(), 1);
-}
-
-/// When the first tool found cannot be started, the next one is tried.
-#[cfg(unix)]
-#[test]
-fn f10_next_tool_is_tried_when_the_first_cannot_start() {
-    let target = analyzed_fixture("f10-next-tool");
-    let project = target.to_str().unwrap();
-    rename(project, "_helper", "__Z3fooi");
-    let tools = FakeTools::new("f10-next-tool-tools");
-    tools.install("llvm-cxxfilt", "#!/nonexistent/interpreter\n");
-    tools.demangler("c++filt", "");
-    let out = run_with_path(&tools.path, &["functions", project]);
-    assert!(out.status.success());
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("foo(int)"), "{text}");
-    assert_eq!(tools.runs(), 1);
-}
-
-// ---------------------------------------------------------------------------
-// Review round 2: filters
+// Filters: verbose patterns, smart case on regexes, kind list items
 // ---------------------------------------------------------------------------
 
 /// A verbose-mode pattern that ends in a comment ranks like any other.
@@ -1360,6 +1061,12 @@ fn f05_smart_case_ignores_regex_escapes() {
         ["_HELPER"]
     );
     assert!(function_names(project, &["--name", r"_Help\S+", "--regex", "-S"]).is_empty());
+    // A literal upper-case letter in a class range counts.
+    assert!(function_names(project, &["--name", r"_[A-Z]elper", "--regex", "-S"]).is_empty());
+    assert_eq!(
+        function_names(project, &["--name", r"_[A-Z]ELPER", "--regex", "-S"]),
+        ["_HELPER"]
+    );
 }
 
 /// Empty items in a kind list are ignored; an unknown kind is reported once.

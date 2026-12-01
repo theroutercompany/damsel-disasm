@@ -354,6 +354,7 @@ mod tests {
         // Literal upper-case letters, also inside a class, make it exact.
         assert!(!matcher(r"Foo\S+", true, CaseMode::Smart).is_match("fooBAR"));
         assert!(!matcher(r"[F]oo", true, CaseMode::Smart).is_match("foo"));
+        assert!(!matcher(r"[A-Z]oo", true, CaseMode::Smart).is_match("aoo"));
         // Plain text: every character is literal.
         assert!(!matcher(r"foo\S", false, CaseMode::Smart).is_match(r"foo\s"));
     }
