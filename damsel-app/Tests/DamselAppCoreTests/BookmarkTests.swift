@@ -624,6 +624,13 @@ final class BookmarkTests: XCTestCase {
         XCTAssertEqual(store.disassembly?.instructions.map(\.address), [Self.b4])
         XCTAssertEqual(store.instructionFilterText, "")
         XCTAssertEqual(store.selectedInstructionAddress, Self.b4)
+
+        // The palette opens a bookmark with a jump, which does the same.
+        store.instructionFilterText = "ret"
+        await store.jump(to: 0x100000600)
+        XCTAssertEqual(store.disassembly?.instructions.map(\.address), [0x100000600])
+        XCTAssertEqual(store.instructionFilterText, "")
+        XCTAssertEqual(store.selectedInstructionAddress, 0x100000600)
     }
 
     /// A bookmark outside the listing is decoded, as any other jump.

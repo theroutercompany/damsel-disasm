@@ -860,18 +860,7 @@ public final class WorkbenchStore: ObservableObject {
             selectionRevealRequest += 1
             return selectInstruction(row)
         }
-        guard await jumpReportingResult(to: target.address) else {
-            return false
-        }
-        // The filter stays through a decode and can hide the bookmark
-        // in the new listing.
-        if let row = disassembly?.instructions.first(where: { $0.address == target.address }),
-           !visibleInstructions.contains(where: { $0.address == target.address }) {
-            clearInstructionFilter()
-            selectionRevealRequest += 1
-            selectInstruction(row)
-        }
-        return true
+        return await jumpReportingResult(to: target.address)
     }
 
     /// Writes the bookmarks of the loaded binary. A failed write keeps
@@ -1372,6 +1361,14 @@ public final class WorkbenchStore: ObservableObject {
             return false
         }
         pushAddressRouteForNavigation(from: source, to: address, clearsForward: true)
+        // The filter stays through a decode and can hide the address in
+        // the new listing, as it can in the listing that was there.
+        if let row = disassembly?.instructions.first(where: { $0.address == address }),
+           !visibleInstructions.contains(where: { $0.address == address }) {
+            clearInstructionFilter()
+            selectionRevealRequest += 1
+            selectInstruction(row)
+        }
         return true
     }
 
