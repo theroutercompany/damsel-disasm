@@ -55,6 +55,15 @@ fn functions_methods_and_accessors_are_readable() {
             "Swift.CommandLine.arguments.getter();",
         ),
         ("_$s4main3FooCACycfC", "main.Foo(init)();"),
+        // Private type `Helper`: the discriminator follows its name.
+        (
+            "_$s4main6Helper33_0123456789ABCDEF0123456789ABCDEFLLV3runyyF",
+            "main.Helper.run();",
+        ),
+        (
+            "_$s4main6Helper33_0123456789ABCDEF0123456789ABCDEFLLV5valueSivg",
+            "main.Helper.value.getter();",
+        ),
     ] {
         assert_eq!(call_line(mangled), readable, "{mangled}");
     }
@@ -76,6 +85,16 @@ fn partly_read_shapes_keep_the_mangled_name() {
         "_$s4main3fooyyF3barL_yyF",
         // Method `foo` in an extension of `Array` declared in `main`.
         "_$sSa4mainE3fooyyF",
+        // Operators `==` and `+` of `Vec`.
+        "_$s4main3VecV2eeoiySbAC_ACtFZ",
+        "_$s4main3VecV1poiyA2C_ACtFZ",
+        // Method `write` of `LoginProvider.Log`: `3Log` also occurs inside
+        // the identifier `LoginProvider`.
+        "_$s3App13LoginProviderV3LogV5writeyyF",
+        // Method `fetch` in an extension declared in module `Net`.
+        "_$s4Base13NetworkClientV3NetE5fetchyyF",
+        // Initializer of a type nested in `Outer`, through a substitution.
+        "_$s4main5OuterVAAVADycfC",
     ] {
         assert_eq!(call_line(mangled), format!("{mangled}();"), "{mangled}");
     }
