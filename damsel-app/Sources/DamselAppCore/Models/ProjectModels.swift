@@ -66,6 +66,24 @@ public struct ProjectFunctionsQuery: Equatable, Sendable {
     }
 }
 
+/// One reference of a project, as `GET /api/projects/{id}/xrefs` lists
+/// it. `from` is the address of the instruction that refers, an exact
+/// hex string on the wire. `kind` is the kind of the reference, for
+/// example `call`, `branch` or `data`. `to` names what it refers to, for
+/// example `function:0x100000460`.
+public struct ProjectXref: Decodable, Equatable, Sendable {
+    public let from: UInt64
+    public let kind: String
+    public let to: String
+}
+
+/// The answer of `GET /api/projects/{id}/xrefs?to=<address>`: the
+/// references to that address and how many they are.
+public struct ProjectXrefsResponse: Decodable, Equatable, Sendable {
+    public let xrefs: [ProjectXref]
+    public let count: Int
+}
+
 /// The kinds of annotation the server stores, by the text of `kind` on
 /// the annotation routes. The app writes renames and comments.
 public enum ProjectAnnotationKind: String, Sendable {

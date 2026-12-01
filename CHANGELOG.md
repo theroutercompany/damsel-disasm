@@ -11,12 +11,19 @@ GitHub prerelease conventions:
 
 ### Added
 - Readable Swift names in pseudocode: a call to a Swift function,
-  method, getter, setter or allocating initializer prints its demangled
-  name (`Swift.print();`, `Swift.Array.count.getter();`), and so does the
-  `fn` header line. JSON keeps the mangled name in `name`. Names the
-  demangler reads only in part or labels (thunks, value operations,
-  metadata, operators, members of nested types or extensions, local
-  functions) stay mangled.
+  method, getter, setter or initializer prints its demangled name
+  (`Swift.print();`, `Swift.Array.count.getter();`, `main.Foo.init();`),
+  and so does the `fn` header line. JSON keeps the mangled name in
+  `name`. Names that are not a plain declaration in Swift's own reading
+  (thunks, specializations, value operations, metadata, closures, local
+  functions, members of extensions in another module) stay mangled.
+- Pseudocode prints an Objective-C message send in bracket form:
+  `[x0 title];`, `[x0 setName:x2 age:x3]; /* arguments as integer
+  registers */`. It used to print the stub name with two fixed
+  registers (`objc:_objc_msgSend$title(x0, x1);`). The receiver is `x0`
+  and each colon of the selector takes the next integer register from
+  `x2`; a floating-point or struct argument is passed elsewhere, so a
+  send with arguments carries that comment. arm64 selector stubs only.
 - ELF function recovery from the entry point: the entry point of an
   ELF file is a function seed (`entry_point`) when no symbol or
   `.eh_frame` entry names it, and the target of a direct call from a
@@ -128,15 +135,19 @@ GitHub prerelease conventions:
 
 ### Fixed
 - Readable Swift names (the `swift` command, the `functions` listing)
-  no longer name a different entity: an identifier spelled with a word
-  substitution (`appendInterpolation` read as `append`), a member of a
-  nested type or of an extension, a local function and an operator
-  have no readable name; metadata, witnesses and value operations of a
-  type say what they are (`swift_rich.Rect (type metadata)`) instead of
-  reading as the type; thunks say so (`Swift.print (default argument
-  1)`); a static getter keeps `.getter`; a private declaration is read
-  past its discriminator; an initializer names its type, not its first
-  argument label (`swift_rich.Rect(init)`, was `swift_rich.Rect.w(init)`).
+  are now read by the Swift project's own demangler (vendored by the
+  `symbolic-demangle` crate) and no longer name a different entity. The
+  in-tree reader misread word substitutions (`appendInterpolation` as
+  `append`), nested types, extensions, local functions, operators,
+  metadata and value witnesses (read as the type itself) and private
+  declarations. A plain declaration still reads `Module.Type.member`
+  (`Swift.Array.count.getter`, `main.Foo.init`, generic functions end
+  in `<A>`), but only when Swift's full reading starts with that
+  module; anything else reads as Swift prints it
+  (`type metadata for Rect`, `default argument 1 of print`,
+  `closure #1 in foo`, `merged main.foo() -> ()`,
+  `(extension in MyApp):__C.UIView.shake() -> ()`). A name the
+  demangler cannot read stays mangled.
 - ELF loader: the strings copied out of a file (symbol names with
   their versions, relocation names, dynamic strings, section names) are
   each bounded by twice the file size, and the reading to find their

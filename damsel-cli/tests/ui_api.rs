@@ -305,7 +305,7 @@ fn ui_shell_smoke_test_serves_html_assets_and_api() {
     assert!(html.contains("data-theme=\"dark\""));
     assert!(html.contains("data-component=\"floating-dock\""));
     assert!(html.contains("data-component=\"floating-load\""));
-    assert!(html.contains("Drop Mach-O or choose file"));
+    assert!(html.contains("Drop Mach-O or ELF, or choose file"));
     assert!(html.contains("id=\"from-input\" type=\"text\""));
     assert!(html.contains("id=\"to-input\" type=\"text\""));
     assert!(html.contains("0x100000460 or decimal"));
@@ -919,13 +919,25 @@ fn ui_project_xrefs_and_strings_answers_are_pinned() {
 
     let one_string = serde_json::json!({
         "count": 1,
-        "strings": [{ "address": "0x100000500", "kind": "utf8", "object": "string:0x100000500" }],
+        "next": null,
+        "strings": [{
+            "address": "0x100000500",
+            "class": null,
+            "encoding": "utf8",
+            "kind": "utf8",
+            "length": 17,
+            "object": "string:0x100000500",
+            "section": "__TEXT:__cstring",
+            "text": "hello from damsel",
+            "truncated": false,
+        }],
+        "total": 1,
     });
     assert_eq!(get("strings").1, one_string);
     assert_eq!(get("strings?limit=5").1, one_string);
     assert_eq!(
         get("strings?limit=0").1,
-        serde_json::json!({ "count": 0, "strings": [] })
+        serde_json::json!({ "count": 0, "next": null, "strings": [], "total": 1 })
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1789,4 +1801,347 @@ fn ui_project_refresh_after_xrefs_request() {
         let server = UiServer::spawn();
         assert_eq!(project.get(&server, route), one_call);
     }
+}
+
+/// Every page of the strings route for `query`, from the first page on,
+/// following `next` until it is null.
+fn string_pages(project: &XrefProject, server: &UiServer, query: &str) -> Vec<Value> {
+    let mut pages: Vec<Value> = Vec::new();
+    let mut route = format!("strings?{query}");
+    loop {
+        let page = project.get(server, &route);
+        let next = page["next"].clone();
+        pages.push(page);
+        match next.as_str() {
+            Some(after) => route = format!("strings?{query}&after={after}"),
+            None => {
+                assert!(next.is_null(), "`next` is an address or null: {next}");
+                return pages;
+            }
+        }
+        assert!(pages.len() < 10_000, "the pages do not end");
+    }
+}
+
+/// The entries of `pages`, checked as one walk: every page says the same
+/// `total` and counts its entries, the addresses only go up (so no string
+/// comes twice), each `next` is the last address of its page, and the walk
+/// visits `total` strings.
+fn walked_strings(pages: &[Value]) -> Vec<Value> {
+    let total = pages[0]["total"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("`total` is a count: {}", pages[0]));
+    let mut entries: Vec<Value> = Vec::new();
+    for page in pages {
+        assert_eq!(page["total"], total, "{page}");
+        let strings = page["strings"].as_array().expect("strings");
+        assert_eq!(page["count"], strings.len(), "{page}");
+        if !page["next"].is_null() {
+            assert_eq!(
+                page["next"],
+                strings.last().expect("a full page")["address"]
+            );
+        }
+        entries.extend(strings.iter().cloned());
+    }
+    let addresses: Vec<u64> = entries
+        .iter()
+        .map(|entry| wire_u64(&entry["address"]))
+        .collect();
+    assert!(
+        addresses.windows(2).all(|pair| pair[0] < pair[1]),
+        "addresses go up: {addresses:x?}"
+    );
+    assert_eq!(entries.len() as u64, total, "the walk visits every string");
+    entries
+}
+
+/// What the strings route says about a project: the whole list in one
+/// answer, a walk of small pages, and a walk of one class.
+fn strings_answers(project: &XrefProject, server: &UiServer, class: Option<&str>) -> Vec<Value> {
+    let mut answers = vec![project.get(server, "strings?limit=1000")];
+    answers.extend(string_pages(project, server, "limit=2"));
+    if let Some(class) = class {
+        answers.extend(string_pages(
+            project,
+            server,
+            &format!("class={class}&limit=2"),
+        ));
+    }
+    answers
+}
+
+/// The strings route answers the same with the index `analyze` built,
+/// with no index, and with the index `damsel index` builds again; it
+/// creates no index of its own.
+fn assert_strings_same_in_every_index_state(project: &XrefProject, class: Option<&str>) {
+    let server = UiServer::spawn();
+    let index = project.index_file();
+    assert!(index.is_file(), "analyze builds the index");
+    let indexed = strings_answers(project, &server, class);
+    project.remove_index();
+    assert_eq!(
+        strings_answers(project, &server, class),
+        indexed,
+        "no index"
+    );
+    assert!(
+        !index.exists(),
+        "the strings route does not create the index"
+    );
+    let report = project.cli(&["--format", "json", "index"]);
+    assert!(report.contains("\"rebuilt\""), "{report}");
+    assert_eq!(
+        strings_answers(project, &server, class),
+        indexed,
+        "rebuilt index"
+    );
+}
+
+/// The strings of an analysed Mach-O: each entry has the text at its
+/// address, its encoding, length, class and section; the pages walk every
+/// string once; `class=` keeps one class; and the answers do not depend on
+/// the navigation index.
+#[test]
+fn ui_project_strings_text_paging_and_class() {
+    let bytes = std::fs::read(fixture("objc-sample")).expect("read fixture");
+    let image =
+        damsel_macho::load_bytes(Some("objc-sample".into()), bytes.clone()).expect("load fixture");
+    let project = XrefProject::new("strings-macho", "objc-sample", &bytes);
+    let server = UiServer::spawn();
+
+    // The fixture's `__cstring` holds 18 strings, 5 of them format strings.
+    let all = project.get(&server, "strings?limit=1000");
+    assert_eq!(all["total"], 18, "{all}");
+    assert_eq!(all["count"], 18, "{all}");
+    assert!(all["next"].is_null(), "{all}");
+    let entries = all["strings"].as_array().expect("strings").clone();
+    for entry in &entries {
+        let address = wire_u64(&entry["address"]);
+        let length = entry["length"].as_u64().expect("length") as usize;
+        // The text is the bytes at the address, up to their terminator.
+        let (_, at) = image
+            .bytes_for_virtual_range(address, length + 1)
+            .expect("the string's bytes");
+        assert_eq!(at[length], 0, "{entry}");
+        let text = std::str::from_utf8(&at[..length]).expect("utf8");
+        assert_eq!(entry["text"], text, "{entry}");
+        assert_eq!(entry["truncated"], false, "{entry}");
+        assert_eq!(entry["encoding"], "utf8", "{entry}");
+        // The members current clients read stay.
+        assert_eq!(entry["kind"], "utf8", "{entry}");
+        assert_eq!(entry["object"], format!("string:{address:#x}"), "{entry}");
+        assert_eq!(entry["section"], "__TEXT:__cstring", "{entry}");
+        assert!(
+            entry["class"].is_null() || entry["class"] == "format",
+            "{entry}"
+        );
+    }
+    // The default limit is 100: one page holds them all.
+    assert_eq!(project.get(&server, "strings"), all);
+
+    // Pages of 5: four pages, every string once, in the same order.
+    let pages = string_pages(&project, &server, "limit=5");
+    assert_eq!(pages.len(), 4, "{pages:?}");
+    assert_eq!(walked_strings(&pages), entries);
+
+    // `class=format` keeps the format strings.
+    let formats: Vec<Value> = entries
+        .iter()
+        .filter(|entry| entry["class"] == "format")
+        .cloned()
+        .collect();
+    assert_eq!(formats.len(), 5);
+    let pages = string_pages(&project, &server, "class=format&limit=2");
+    assert_eq!(pages.len(), 3, "{pages:?}");
+    assert_eq!(pages[0]["total"], 5);
+    assert_eq!(walked_strings(&pages), formats);
+    let none = project.get(&server, "strings?class=no-such-class");
+    assert_eq!(
+        none,
+        serde_json::json!({ "count": 0, "next": null, "strings": [], "total": 0 })
+    );
+
+    // `after` that is not an address is refused.
+    let response = server
+        .client()
+        .get(project.url(&server, "strings?after=nowhere"))
+        .send()
+        .expect("strings request");
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(parse_json(response)["code"], "invalid_args");
+
+    drop(server);
+    assert_strings_same_in_every_index_state(&project, Some("format"));
+}
+
+/// The strings of an analysed ELF have their text, read from the file.
+#[test]
+fn ui_project_strings_elf_text() {
+    let bytes = damsel_elf::synth::shared_object();
+    let project = XrefProject::new("strings-elf", "libfake.so.1", &bytes);
+    let server = UiServer::spawn();
+
+    let all = project.get(&server, "strings?limit=1000");
+    let entries = all["strings"].as_array().expect("strings");
+    assert!(entries.len() > 2, "{all}");
+    assert_eq!(all["total"], entries.len(), "{all}");
+    for entry in entries {
+        // The fixture maps each address to the same file offset.
+        let address = wire_u64(&entry["address"]) as usize;
+        let length = entry["length"].as_u64().expect("length") as usize;
+        let text = std::str::from_utf8(&bytes[address..address + length]).expect("utf8");
+        assert_eq!(entry["text"], text, "{entry}");
+        assert_eq!(bytes[address + length], 0, "{entry}");
+        assert_eq!(entry["truncated"], false, "{entry}");
+        assert_eq!(entry["encoding"], "utf8", "{entry}");
+        assert!(entry["class"].is_null(), "{entry}");
+        assert!(entry["section"].is_string(), "{entry}");
+    }
+    let hello = entries
+        .iter()
+        .find(|entry| entry["text"] == "hello from damsel elf")
+        .unwrap_or_else(|| panic!("the `.rodata` string: {all}"));
+    assert_eq!(hello["section"], ".rodata", "{hello}");
+    assert_eq!(
+        walked_strings(&string_pages(&project, &server, "limit=2")),
+        *entries
+    );
+
+    drop(server);
+    assert_strings_same_in_every_index_state(&project, None);
+}
+
+/// Where `elf_with_rodata` maps the file.
+const RODATA_BASE: u64 = 0x10000;
+/// The file offset of `elf_with_rodata`'s `.rodata`.
+const RODATA_OFFSET: usize = 0x200;
+
+/// An x86_64 ELF64 shared object with one `PT_LOAD` that maps the whole
+/// file at `RODATA_BASE`: a `.text` of one `ret` at offset 0x100 and a
+/// `.rodata` of `rodata` at `RODATA_OFFSET`.
+fn elf_with_rodata(rodata: &[u8]) -> Vec<u8> {
+    let words = |values: &[u64]| -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    };
+    // `.text` is name 1, `.rodata` 7, `.shstrtab` 15.
+    let shstrtab = b"\0.text\0.rodata\0.shstrtab\0";
+    let shstrtab_at = RODATA_OFFSET + rodata.len();
+    let headers_at = (shstrtab_at + shstrtab.len()).next_multiple_of(8);
+    let loaded = shstrtab_at as u64;
+    let mut file = b"\x7fELF\x02\x01\x01\0".to_vec();
+    file.extend([0u8; 8]);
+    file.extend(3u16.to_le_bytes()); // ET_DYN
+    file.extend(62u16.to_le_bytes()); // EM_X86_64
+    file.extend(1u32.to_le_bytes());
+    file.extend(words(&[RODATA_BASE + 0x100, 64, headers_at as u64])); // entry, phoff, shoff
+    file.extend(0u32.to_le_bytes());
+    for half in [64u16, 56, 1, 64, 4, 3] {
+        file.extend(half.to_le_bytes());
+    }
+    // PT_LOAD, readable and executable, from the start of the file.
+    file.extend(1u32.to_le_bytes());
+    file.extend(5u32.to_le_bytes());
+    file.extend(words(&[
+        0,
+        RODATA_BASE,
+        RODATA_BASE,
+        loaded,
+        loaded,
+        0x1000,
+    ]));
+    file.resize(0x100, 0);
+    file.push(0xc3); // ret
+    file.resize(RODATA_OFFSET, 0);
+    file.extend(rodata);
+    file.extend(shstrtab);
+    file.resize(headers_at, 0);
+    let section = |name: u32, kind: u32, fields: [u64; 4]| {
+        let mut header = Vec::new();
+        header.extend(name.to_le_bytes());
+        header.extend(kind.to_le_bytes());
+        header.extend(words(&fields)); // flags, address, offset, size
+        header.extend(0u32.to_le_bytes()); // link
+        header.extend(0u32.to_le_bytes()); // info
+        header.extend(words(&[1, 0])); // alignment, entry size
+        header
+    };
+    file.extend([0u8; 64]);
+    file.extend(section(1, 1, [6, RODATA_BASE + 0x100, 0x100, 1]));
+    file.extend(section(
+        7,
+        1,
+        [
+            2,
+            RODATA_BASE + RODATA_OFFSET as u64,
+            RODATA_OFFSET as u64,
+            rodata.len() as u64,
+        ],
+    ));
+    file.extend(section(
+        15,
+        3,
+        [0, 0, shstrtab_at as u64, shstrtab.len() as u64],
+    ));
+    file
+}
+
+/// A string longer than the bound is cut to it and flagged, and `limit`
+/// has a default and an upper bound: a larger one is cut to the bound.
+#[test]
+fn ui_project_strings_long_text_and_limit_bound() {
+    // One string of 1500 characters, then 1100 short ones.
+    let long: String = (0..1500)
+        .map(|i| char::from(b'a' + (i % 26) as u8))
+        .collect();
+    let mut rodata = long.as_bytes().to_vec();
+    rodata.push(0);
+    for i in 0..1100 {
+        rodata.extend(format!("s{i:04}").as_bytes());
+        rodata.push(0);
+    }
+    let project = XrefProject::new("strings-long", "long-strings.so", &elf_with_rodata(&rodata));
+    let server = UiServer::spawn();
+
+    let first = project.get(&server, "strings?limit=1");
+    assert_eq!(first["total"], 1101, "{first}");
+    let entry = &first["strings"][0];
+    assert_eq!(
+        wire_u64(&entry["address"]),
+        RODATA_BASE + RODATA_OFFSET as u64,
+        "{entry}"
+    );
+    assert_eq!(entry["length"], 1500, "{entry}");
+    assert_eq!(entry["text"], long[..1024], "{entry}");
+    assert_eq!(entry["truncated"], true, "{entry}");
+    assert_eq!(entry["section"], ".rodata", "{entry}");
+    let second = project.get(
+        &server,
+        &format!(
+            "strings?limit=1&after={}",
+            entry["address"].as_str().unwrap()
+        ),
+    );
+    assert_eq!(second["strings"][0]["text"], "s0000", "{second}");
+    assert_eq!(second["strings"][0]["truncated"], false, "{second}");
+
+    // The default page is 100 strings.
+    let page = project.get(&server, "strings");
+    assert_eq!(page["count"], 100, "{page}");
+    assert_eq!(page["next"], page["strings"][99]["address"], "{page}");
+    // A limit over 1000 is cut to 1000.
+    let page = project.get(&server, "strings?limit=5000");
+    assert_eq!(page["count"], 1000, "{page}");
+    assert_eq!(page["total"], 1101, "{page}");
+    assert_eq!(page["next"], page["strings"][999]["address"], "{page}");
+    let pages = string_pages(&project, &server, "limit=5000");
+    assert_eq!(pages.len(), 2);
+    let entries = walked_strings(&pages);
+    assert_eq!(entries[1100]["text"], "s1099");
+
+    drop(server);
+    assert_strings_same_in_every_index_state(&project, None);
 }
