@@ -76,6 +76,9 @@ const state = {
   // The project's renames, comments and tags by function address; see
   // `noteIndex`.
   notes: new Map(),
+  // The places the user marked in this file, in address order; see
+  // `toggleBookmark`.
+  bookmarks: [],
   // The project's functions around the listing, in address order; see
   // `functionList`.
   functions: [],
@@ -143,6 +146,8 @@ const elements = !inPage ? {} : {
   controlsPane: document.querySelector(".controls-pane"),
   recentSection: document.getElementById("recent-section"),
   recentList: document.getElementById("recent-list"),
+  bookmarkSection: document.getElementById("bookmark-section"),
+  bookmarkList: document.getElementById("bookmark-list"),
   shortcutOverlay: document.getElementById("shortcut-overlay"),
   copyMenu: document.getElementById("copy-menu"),
   filterInput: document.getElementById("filter-input"),
@@ -595,6 +600,7 @@ function forgetImage() {
   state.disasm = null;
   state.selectedInstructionIndex = 0;
   state.recent = [];
+  state.bookmarks = [];
   state.highlight = null;
   previews.clear();
   hidePreview();
@@ -604,6 +610,7 @@ function forgetImage() {
   renderDisasm();
   renderInspector();
   renderRecent();
+  renderBookmarks();
   syncWorkbenchState();
 }
 
@@ -618,11 +625,13 @@ function adoptImage(image) {
   state.sections = image.sections || [];
   state.defaultSection = image.defaultSection;
   state.recent = loadRecent(pageStorage("localStorage"), state.fileName);
+  state.bookmarks = loadBookmarks(pageStorage("localStorage"), state.fileName);
   state.highlight = null;
   previews.clear();
   populateSections();
   updateFileSummary();
   renderRecent();
+  renderBookmarks();
   syncWorkbenchState();
 }
 
@@ -903,6 +912,7 @@ function renderDisasm() {
     return;
   }
 
+  const bookmarked = new Set(state.bookmarks.map((mark) => mark.address));
   const inProject = projectShown();
   const functionStarts = new Set(state.functions.map((entry) => entry.address));
   data.instructions.forEach((instruction, index) => {
@@ -924,6 +934,7 @@ function renderDisasm() {
 
     const row = document.createElement("tr");
     row.classList.toggle("is-selected", index === state.selectedInstructionIndex);
+    row.classList.toggle("is-bookmarked", bookmarked.has(rowAddress));
     row.addEventListener("click", (event) => {
       const operand = event.target instanceof Element ? event.target.closest(".operand") : null;
       if (operand) {
@@ -951,7 +962,7 @@ function renderDisasm() {
     const jumpChip = targetRef ? renderInstructionJumpChip(targetRef.target) : "";
 
     row.innerHTML = `
-      <td class="instruction-address mono" title="${escapeHtml(formatAddress(instruction.address))}">${escapeHtml(shownAddress(instruction.address))}</td>
+      <td class="instruction-address mono" title="${escapeHtml(formatAddress(instruction.address))}${bookmarked.has(rowAddress) ? " · bookmarked" : ""}">${escapeHtml(shownAddress(instruction.address))}</td>
       <td class="instruction-opcode mono">${formatAddress(instruction.opcode)}</td>
       <td>
         <div class="instruction-main">
@@ -1965,6 +1976,71 @@ function saveRecent(storage, fileName, list) {
   writeStored(storage, recentKey(fileName), list);
 }
 
+// --- Bookmarks: places the user marked, kept per file like the recent list.
+
+const BOOKMARK_LIMIT = 500;
+const BOOKMARK_TEXT = 80;
+
+function bookmarkKey(fileName) {
+  return `damsel-bookmarks:${fileName}`;
+}
+
+// The stored bookmarks of a file as `{ address, label }` in address order.
+// Entries the page cannot use, and a second entry for an address, are dropped.
+function loadBookmarks(storage, fileName) {
+  const stored = readStored(storage, bookmarkKey(fileName));
+  if (!Array.isArray(stored)) {
+    return [];
+  }
+  let list = [];
+  for (const entry of stored) {
+    if (
+      entry !== null &&
+      typeof entry === "object" &&
+      typeof entry.address === "string" &&
+      normalAddress(entry.address) === entry.address &&
+      typeof entry.label === "string" &&
+      !list.some((mark) => mark.address === entry.address) &&
+      list.length < BOOKMARK_LIMIT
+    ) {
+      list = toggleBookmark(list, entry.address, entry.label);
+    }
+  }
+  return list;
+}
+
+function saveBookmarks(storage, fileName, list) {
+  writeStored(storage, bookmarkKey(fileName), list);
+}
+
+// The list with the bookmark at `address` added, or taken out if it was
+// there. Address order. The same list when `address` is no address.
+function toggleBookmark(list, address, label) {
+  const place = normalAddress(address);
+  if (place === null) {
+    return list;
+  }
+  if (list.some((mark) => mark.address === place)) {
+    return list.filter((mark) => mark.address !== place);
+  }
+  return [...list, { address: place, label: String(label).slice(0, BOOKMARK_TEXT) }].sort(
+    (a, b) => (BigInt(a.address) < BigInt(b.address) ? -1 : 1),
+  );
+}
+
+// What a bookmark of this row is called: the name the row starts (a rename
+// first), else its instruction text, as one short line.
+function bookmarkText(instruction, note) {
+  const lines = labelLines(instruction?.labels, note ?? undefined);
+  const text =
+    lines !== null && lines.names.length > 0
+      ? lines.names[0]
+      : typeof instruction?.rendered === "string"
+        ? instruction.rendered
+        : "";
+  return text.replace(/\s+/g, " ").trim().slice(0, BOOKMARK_TEXT);
+}
+
 const ADDRESS_MODES = ["compact", "fixed", "relative"];
 const THEMES = ["dark", "light", "system"];
 const DENSITIES = ["comfortable", "compact"];
@@ -2702,6 +2778,11 @@ const SHORTCUTS = [
     description: "Show or hide the pseudocode of the function of the selected row",
   },
   {
+    action: "bookmark",
+    match: [{ key: " " }],
+    description: "Add or remove a bookmark on the selected row",
+  },
+  {
     action: "rename",
     match: [{ key: "n" }],
     description: "Rename the function of the selected row (project only)",
@@ -2753,7 +2834,7 @@ const SHORTCUTS = [
   },
 ];
 
-const KEY_NAMES = { ArrowLeft: "←", ArrowRight: "→", Escape: "Esc" };
+const KEY_NAMES = { ArrowLeft: "←", ArrowRight: "→", Escape: "Esc", " ": "Space" };
 
 // The keys of a shortcut as the list shows them.
 function shortcutKeys(shortcut) {
@@ -3055,7 +3136,29 @@ function installEventHandlers() {
       return;
     }
     state.keyPrefix = prefix;
-    if (action === null) {
+    // Space on a button, a link or a checkbox presses it, and without a
+    // listing it scrolls the page as usual.
+    const spaceIsOurs =
+      event.key === " " &&
+      Boolean(state.imageId) &&
+      !(
+        event.target instanceof Element &&
+        event.target.closest("button, a, input, select, summary, [role='button']")
+      );
+    if (
+      spaceHeld(event.key, {
+        repeat: event.repeat,
+        typing: isTextEntry(event.target),
+        modal,
+        modified: event.ctrlKey || event.metaKey || event.altKey,
+      }) &&
+      spaceIsOurs
+    ) {
+      // A held Space is one toggle; it must not scroll the marked row away.
+      event.preventDefault();
+      return;
+    }
+    if (action === null || (action === "bookmark" && !spaceIsOurs)) {
       return;
     }
     if (action !== "cancel") {
@@ -4223,6 +4326,75 @@ function recordPlace() {
   persistSession();
 }
 
+// True for the repeats of a held Space that the page takes as its own key.
+function spaceHeld(key, { repeat = false, typing = false, modal = false, modified = false } = {}) {
+  return key === " " && repeat && !typing && !modal && !modified;
+}
+
+function toggleSelectedBookmark() {
+  const instruction = state.disasm?.instructions?.[state.selectedInstructionIndex];
+  const address = normalAddress(formatAddress(instruction?.address));
+  if (!state.imageId || address === null) {
+    return;
+  }
+  const had = state.bookmarks.length;
+  if (had >= BOOKMARK_LIMIT && !state.bookmarks.some((mark) => mark.address === address)) {
+    setBanner(`This file already has ${BOOKMARK_LIMIT} bookmarks.`, "info");
+    return;
+  }
+  const note = projectShown() ? state.notes.get(address) : null;
+  state.bookmarks = toggleBookmark(state.bookmarks, address, bookmarkText(instruction, note));
+  saveBookmarks(pageStorage("localStorage"), state.fileName, state.bookmarks);
+  setBanner(
+    state.bookmarks.length > had ? `Bookmarked ${address}.` : `Removed the bookmark at ${address}.`,
+    "info",
+  );
+  renderDisasm();
+  renderBookmarks();
+}
+
+function renderBookmarks() {
+  elements.bookmarkSection.hidden = state.bookmarks.length === 0;
+  elements.bookmarkList.replaceChildren(
+    ...state.bookmarks.map((mark) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "recent-item";
+      const address = document.createElement("span");
+      address.className = "mono";
+      address.textContent = mark.address;
+      const label = document.createElement("span");
+      label.className = "recent-label";
+      label.textContent = mark.label;
+      button.append(address, label);
+      button.addEventListener("click", () => {
+        jumpToAddress(mark.address);
+      });
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "bookmark-remove";
+      remove.textContent = "×";
+      remove.title = `Remove the bookmark at ${mark.address}`;
+      remove.setAttribute("aria-label", remove.title);
+      remove.addEventListener("click", () => {
+        const at = state.bookmarks.findIndex((entry) => entry.address === mark.address);
+        state.bookmarks = toggleBookmark(state.bookmarks, mark.address, mark.label);
+        saveBookmarks(pageStorage("localStorage"), state.fileName, state.bookmarks);
+        renderDisasm();
+        renderBookmarks();
+        // The focus stays in the list: on the entry that took this place,
+        // or on the run button once the list is empty.
+        const buttons = elements.bookmarkList.querySelectorAll(".bookmark-remove");
+        (buttons[Math.min(at, buttons.length - 1)] ?? elements.runButton).focus();
+      });
+      const item = document.createElement("li");
+      item.className = "bookmark-item";
+      item.append(button, remove);
+      return item;
+    }),
+  );
+}
+
 function renderRecent() {
   elements.recentSection.hidden = state.recent.length === 0;
   elements.recentList.replaceChildren(
@@ -4296,6 +4468,8 @@ function runShortcut(action) {
     toggleHex();
   } else if (action === "pseudocode") {
     togglePseudocode();
+  } else if (action === "bookmark") {
+    toggleSelectedBookmark();
   } else if (action === "rename" || action === "comment") {
     openNote(action);
   } else if (action === "undo-note") {
@@ -4618,6 +4792,11 @@ export {
   loadSession,
   boundProject,
   noteIndex,
+  toggleBookmark,
+  loadBookmarks,
+  saveBookmarks,
+  bookmarkText,
+  spaceHeld,
   labelLines,
   noteRequest,
   noteTarget,
