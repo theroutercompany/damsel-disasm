@@ -4,7 +4,8 @@
 //! is wrong C: the literal is unsigned, so the compare would be unsigned
 //! and 64-bit. Unsigned relations carry explicit casts, so a bare
 //! relation reads as signed: its constant prints as the signed value of
-//! the compare's width, for equality too. A negative constant prints in
+//! the compare's width. Equality at 32 and 64 bits keeps a hex literal
+//! truncated to that width. A negative constant prints in
 //! decimal: a hex literal that does not fit `int` is unsigned in C, so
 //! `-0x80000000` would not be negative.
 //!
@@ -71,14 +72,22 @@ fn signed_relation_uses_the_sign_bit_of_the_compare_width() {
 }
 
 #[test]
-fn equality_prints_the_same_signed_constant() {
-    assert_relation(&x86_condition_line(&CMP_EAX_M1, JE), "eax == -1");
-    assert_relation(&x86_condition_line(&CMP_AX_M3, JNE), "ax != -3");
-    assert_relation(&x86_condition_line(&CMP_RAX_M5, JE), "rax == -5");
+fn equality_keeps_hex_at_32_and_64_bits() {
+    // Equality does not depend on signedness at 32 and 64 bits, so the
+    // constant stays hex, truncated to the compare width: magic numbers
+    // stay recognisable.
+    // cmp eax, 0xdeadbeef
+    let magic = [0x3d, 0xef, 0xbe, 0xad, 0xde];
+    assert_relation(&x86_condition_line(&magic, JE), "eax == 0xdeadbeef");
+    assert_relation(&x86_condition_line(&CMP_EAX_M1, JE), "eax == 0xffffffff");
+    assert_relation(
+        &x86_condition_line(&CMP_RAX_M5, JNE),
+        "rax != 0xfffffffffffffffb",
+    );
 }
 
 #[test]
-fn signed_relation_of_unknown_width_keeps_the_sign() {
+fn sign_extended_constant_of_unknown_width_keeps_the_sign() {
     // cmp dword ptr [rdi], -1. The resolver does not render the memory
     // operand, so no width is known; the sign-extended immediate still
     // must not print as a huge unsigned literal.
