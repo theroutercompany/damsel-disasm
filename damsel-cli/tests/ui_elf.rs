@@ -2021,3 +2021,88 @@ fn elf_project_fuzzy_search_same_in_every_index_state() {
     let (_, empty) = server.get(&format!("/api/projects/{id}/search?q=&mode=fuzzy"));
     assert_eq!(empty["results"], json!([]), "{empty}");
 }
+
+/// The bytes of a listing row, decoded from its `bytes` hex digits.
+fn row_bytes(row: &Value) -> Vec<u8> {
+    let text = row["bytes"]
+        .as_str()
+        .unwrap_or_else(|| panic!("row has no bytes: {row}"));
+    assert!(
+        text.len().is_multiple_of(2)
+            && text.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')),
+        "bytes are lowercase hex pairs: {row}"
+    );
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).expect("hex pair"))
+        .collect()
+}
+
+/// Every listing row has `bytes`, its instruction's bytes as hex digits:
+/// an x86_64 row has no instruction word (its `opcode` stays 0), so a
+/// client needs them to show the row. The bytes are `size` long and are
+/// the bytes the hex route reads there. An arm64 row's bytes are its
+/// `opcode` word in memory order, for an ELF and for a Mach-O.
+#[test]
+fn listing_rows_carry_their_bytes() {
+    let server = UiServer::spawn(&[]);
+    let macho = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .join("fixtures/bin/arm64-symbolized"),
+    )
+    .expect("fixture");
+    for (name, file, section, x86) in [
+        ("libfake.so", shared_object(), ".text", true),
+        ("libfake-arm64.so", shared_object_arm64(), ".text", false),
+        ("arm64-symbolized", macho, "__TEXT:__text", false),
+    ] {
+        let (status, image) = server.upload(name, file);
+        assert_eq!(status, 200, "{name}: {image}");
+        let image_id = image["imageId"].as_str().expect("image id");
+        let (status, listing) =
+            server.listing(image_id, "section", section, json!({ "limit": 16 }));
+        assert_eq!(status, 200, "{name}: {listing}");
+        let rows = listing["instructions"].as_array().expect("rows");
+        assert!(!rows.is_empty(), "{name}");
+
+        let mut listed = Vec::new();
+        for row in rows {
+            let bytes = row_bytes(row);
+            assert_eq!(
+                Some(bytes.len() as u64),
+                row["size"].as_u64(),
+                "{name}: {row}"
+            );
+            if x86 {
+                assert_eq!(row["opcode"], 0, "{name}: {row}");
+            } else {
+                let word = u32::from_le_bytes(bytes.as_slice().try_into().expect("4 bytes"));
+                assert_eq!(
+                    row["opcode"].as_u64(),
+                    Some(u64::from(word)),
+                    "{name}: {row}"
+                );
+            }
+            listed.extend(bytes);
+        }
+        if x86 {
+            // push rbp; mov rbp, rsp
+            assert_eq!(rows[0]["bytes"], "55", "{name}");
+            assert_eq!(rows[1]["bytes"], "4889e5", "{name}");
+        }
+
+        let start = listing["start_address"].as_str().expect("start");
+        let (status, hex) = server.get(&format!(
+            "/api/images/{image_id}/hex?address={start}&length={}",
+            listed.len()
+        ));
+        assert_eq!(status, 200, "{name}: {hex}");
+        assert_eq!(
+            base64_decode(hex["data"].as_str().expect("data")),
+            listed,
+            "{name}: the rows' bytes are the file's bytes"
+        );
+    }
+}
