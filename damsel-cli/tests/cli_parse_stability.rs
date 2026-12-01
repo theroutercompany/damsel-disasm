@@ -262,6 +262,15 @@ project export
 project export project --no-such-flag
 project export project extra
 
+# index
+index project
+index project --force
+# rejected
+index
+index project --force=yes
+index project --no-such-flag
+index project extra
+
 # functions
 functions project
 functions project --name name --limit 7
