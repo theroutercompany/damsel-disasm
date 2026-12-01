@@ -6,7 +6,9 @@
 
 use crate::error::ObserveError;
 use crate::model::{ProcessSnapshot, ThreadActivity, ThreadSnapshot};
+use crate::model::MemoryRegion;
 use crate::procfs::{parse_context_switches, parse_maps, parse_syscall, parse_thread_stat};
+use crate::report::{FileState, ModuleFile, ModuleLoader};
 use std::io::ErrorKind;
 
 /// `ESRCH`: the task went away between opening and reading its file.
@@ -116,6 +118,154 @@ fn thread_snapshot(root: &str, pid: u32, tid: u32) -> Result<ThreadSnapshot, Obs
         involuntary_switches: switches.involuntary,
         activity,
     })
+}
+
+/// Opens the files behind the mappings of one process.
+///
+/// A path in a memory map is a path in the view of the process. Each
+/// view is a directory that path is looked up under: first the root
+/// directory of the process (`/proc/<pid>/root`), which is right for a
+/// process in another mount namespace or a changed root, then the plain
+/// path.
+pub(crate) struct ProcessFiles {
+    views: Vec<String>,
+}
+
+impl ProcessFiles {
+    pub(crate) fn of(pid: u32) -> Self {
+        Self::under(vec![format!("/proc/{pid}/root"), String::new()])
+    }
+
+    fn under(views: Vec<String>) -> Self {
+        Self { views }
+    }
+}
+
+impl ModuleLoader for ProcessFiles {
+    fn load(&mut self, path: &str, region: &MemoryRegion) -> ModuleFile {
+        let _ = (&self.views, path, region);
+        ModuleFile {
+            state: FileState::Unreadable,
+            detail: None,
+            image: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    //! The file comparison on real files. The image is the test program
+    //! itself: an ELF file that is certainly there.
+
+    use super::ProcessFiles;
+    use crate::model::{Backing, MemoryRegion, Permissions};
+    use crate::report::{FileState, ModuleLoader};
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    /// A mapping of the file with `inode` that the kernel printed as
+    /// `path`.
+    fn mapping(path: &str, inode: u64) -> MemoryRegion {
+        MemoryRegion {
+            start: 0x7f00_0000_0000,
+            end: 0x7f00_0000_1000,
+            permissions: Permissions {
+                read: true,
+                write: false,
+                execute: true,
+                shared: false,
+            },
+            offset: 0,
+            device: "fe:00".to_string(),
+            inode,
+            backing: Backing::File(path.to_string()),
+            deleted: false,
+        }
+    }
+
+    /// A directory that stands for the root directory of a process,
+    /// with a copy of this test program at `path` inside it. Returns
+    /// the inode of the copy.
+    fn view_with_image(path: &str) -> (tempfile::TempDir, u64) {
+        let view = tempfile::tempdir().expect("temporary directory");
+        let inside = view.path().join(path.trim_start_matches('/'));
+        fs::create_dir_all(inside.parent().expect("parent")).expect("directories");
+        fs::copy(std::env::current_exe().expect("test program"), &inside).expect("copy");
+        let inode = fs::metadata(&inside).expect("metadata").ino();
+        (view, inode)
+    }
+
+    fn text(path: &Path) -> String {
+        path.to_str().expect("utf-8 path").to_string()
+    }
+
+    #[test]
+    fn the_file_with_the_mapped_inode_is_read_as_an_image() {
+        let (view, inode) = view_with_image("/opt/app/server");
+        let mut files = ProcessFiles::under(vec![text(view.path())]);
+        let file = files.load("/opt/app/server", &mapping("/opt/app/server", inode));
+        assert_eq!(file.state, FileState::Same);
+        assert_eq!(file.detail, None);
+        let image = file.image.expect("an image");
+        assert!(image.layout.segments.iter().any(|segment| segment.executable));
+        assert!(!image.symbols.is_empty());
+    }
+
+    #[test]
+    fn another_file_at_the_path_is_not_read() {
+        let (view, inode) = view_with_image("/opt/app/server");
+        let mut files = ProcessFiles::under(vec![text(view.path())]);
+        let file = files.load("/opt/app/server", &mapping("/opt/app/server", inode + 1));
+        assert_eq!(file.state, FileState::Replaced);
+        assert!(file.image.is_none());
+        let detail = file.detail.expect("says which files");
+        assert!(detail.contains(&inode.to_string()), "{detail}");
+        assert!(detail.contains(&(inode + 1).to_string()), "{detail}");
+    }
+
+    #[test]
+    fn the_view_that_holds_the_mapped_file_is_the_one_read() {
+        // The same path names one file in the first view and the mapped
+        // file in the second, as for a path seen from two mount
+        // namespaces.
+        let (first, other_inode) = view_with_image("/usr/bin/tool");
+        let (second, inode) = view_with_image("/usr/bin/tool");
+        assert_ne!(other_inode, inode);
+        let mut files = ProcessFiles::under(vec![text(first.path()), text(second.path())]);
+        let file = files.load("/usr/bin/tool", &mapping("/usr/bin/tool", inode));
+        assert_eq!(file.state, FileState::Same);
+        assert!(file.image.is_some());
+
+        // A view without the path is passed over.
+        let empty = tempfile::tempdir().expect("temporary directory");
+        let mut files = ProcessFiles::under(vec![text(empty.path()), text(second.path())]);
+        let file = files.load("/usr/bin/tool", &mapping("/usr/bin/tool", inode));
+        assert_eq!(file.state, FileState::Same);
+    }
+
+    #[test]
+    fn a_mapped_file_that_is_no_image_is_the_same_file_without_an_image() {
+        let view = tempfile::tempdir().expect("temporary directory");
+        let data = view.path().join("locale.dat");
+        fs::write(&data, b"not an image, only data that a program maps").expect("write");
+        let inode = fs::metadata(&data).expect("metadata").ino();
+        let mut files = ProcessFiles::under(vec![text(view.path())]);
+        let file = files.load("/locale.dat", &mapping("/locale.dat", inode));
+        assert_eq!(file.state, FileState::Same);
+        assert!(file.image.is_none());
+        assert!(file.detail.expect("says why").contains("ELF"));
+    }
+
+    #[test]
+    fn a_path_in_no_view_is_unreadable() {
+        let view = tempfile::tempdir().expect("temporary directory");
+        let mut files = ProcessFiles::under(vec![text(view.path())]);
+        let file = files.load("/gone/away", &mapping("/gone/away", 7));
+        assert_eq!(file.state, FileState::Unreadable);
+        assert!(file.image.is_none());
+        assert!(file.detail.is_some());
+    }
 }
 
 #[cfg(test)]

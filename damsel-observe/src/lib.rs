@@ -17,7 +17,9 @@ mod error;
 mod linux;
 mod model;
 pub mod procfs;
+mod report;
 mod resolve;
+mod tools;
 
 pub use elf::{SymbolHit, SymbolIndex, module_layout};
 pub use error::ObserveError;
@@ -25,8 +27,17 @@ pub use model::{
     Backing, BlockedSyscall, MemoryRegion, Permissions, ProcessSnapshot, ThreadActivity,
     ThreadSnapshot, ThreadState,
 };
+pub use report::{
+    FileState, FunctionName, MemorySummary, ModuleFile, ModuleImage, ModuleLoader, ModuleReport,
+    NameSource, Place, ProcessReport, ProjectUse, RegionNote, ThreadReport, Unresolved,
+    build_report,
+};
 pub use resolve::{
     LoadSegment, ModuleLayout, ResolveError, StaticLocation, region_containing, resolve,
+};
+pub use tools::{
+    Ability, Access, KernelSettings, Tier, ToolReport, ToolState, access, check_tools,
+    parse_tool_version, tool_names,
 };
 
 /// Read the memory map and the threads of process `pid` once.
