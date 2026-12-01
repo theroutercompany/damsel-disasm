@@ -167,3 +167,66 @@ test("note_keys_wait_for_their_turn", async () => {
     assert.equal(shortcutAction(key, { meta: true }).action, null);
   }
 });
+
+test("bookmark_toggle", async () => {
+  const { toggleBookmark, loadBookmarks, saveBookmarks, bookmarkText, shortcutAction } =
+    await loadApp();
+  const store = new Map();
+  const storage = {
+    getItem: (key) => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => store.set(key, String(value)),
+    removeItem: (key) => store.delete(key),
+  };
+
+  // Adding keeps address order; the same address again removes it.
+  let list = toggleBookmark([], "0x1000004B8", "_main");
+  list = toggleBookmark(list, "0x100000460", "sub sp, sp, #0x20");
+  list = toggleBookmark(list, "0xfffffff007004000", "kernel");
+  assert.deepEqual(list, [
+    { address: "0x100000460", label: "sub sp, sp, #0x20" },
+    { address: "0x1000004b8", label: "_main" },
+    { address: "0xfffffff007004000", label: "kernel" },
+  ]);
+  assert.deepEqual(
+    toggleBookmark(list, "0x1000004b8", "other").map((mark) => mark.address),
+    ["0x100000460", "0xfffffff007004000"],
+  );
+  // Nothing to mark.
+  assert.equal(toggleBookmark(list, "n/a", "x"), list);
+
+  // Kept per file.
+  saveBookmarks(storage, "tool", list);
+  assert.deepEqual(loadBookmarks(storage, "tool"), list);
+  assert.deepEqual(loadBookmarks(storage, "other"), []);
+  // Stored data the page cannot use is dropped, entry by entry.
+  store.set(
+    "damsel-bookmarks:tool",
+    JSON.stringify([
+      { address: "0x100000460", label: "ok" },
+      { address: "0X1", label: "not normal" },
+      { address: "0x100000460", label: "again" },
+      { address: "0x2", label: 7 },
+      null,
+    ]),
+  );
+  assert.deepEqual(loadBookmarks(storage, "tool"), [{ address: "0x100000460", label: "ok" }]);
+  store.set("damsel-bookmarks:tool", "{not json");
+  assert.deepEqual(loadBookmarks(storage, "tool"), []);
+
+  // The text of a bookmark: the row's name if it starts one, else its
+  // instruction, cut to one short line.
+  assert.equal(bookmarkText({ labels: ["_main"], rendered: "sub sp, sp, #0x20" }, null), "_main");
+  assert.equal(
+    bookmarkText({ labels: ["_main"], rendered: "x" }, { rename: "entry", comments: [], tags: [] }),
+    "entry",
+  );
+  assert.equal(bookmarkText({ labels: [], rendered: "bl 0x1000004a0" }, null), "bl 0x1000004a0");
+  assert.equal(bookmarkText({ rendered: "a".repeat(200) }, null).length, 80);
+  assert.equal(bookmarkText(undefined, null), "");
+
+  // Space toggles; not while typing, in a box, or with a modifier.
+  assert.equal(shortcutAction(" ").action, "bookmark");
+  assert.equal(shortcutAction(" ", { typing: true }).action, null);
+  assert.equal(shortcutAction(" ", { modal: true }).action, null);
+  assert.equal(shortcutAction(" ", { ctrl: true }).action, null);
+});
