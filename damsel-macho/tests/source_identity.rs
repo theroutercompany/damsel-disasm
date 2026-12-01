@@ -40,10 +40,7 @@ fn thin_file_records_the_sha256_of_the_file() {
         stored_identity(&image),
         Some(damsel_project::content_identity(&file))
     );
-    assert_eq!(
-        stored_identity(&image),
-        Some(macho_content_identity(&image))
-    );
+    assert_eq!(stored_identity(&image), macho_content_identity(&image));
 }
 
 /// One changed byte gives another identity.
@@ -74,7 +71,7 @@ fn universal_file_records_the_analyzed_slice() {
     let image = load(fixture("universal-hello")).expect("load fixture");
     let identity = stored_identity(&image).expect("identity recorded");
     assert!(identity.starts_with("sha256:"), "{identity}");
-    assert_eq!(identity, macho_content_identity(&image));
+    assert_eq!(Some(&identity), macho_content_identity(&image).as_ref());
     assert_eq!(
         identity,
         damsel_project::content_identity(image.slice_bytes())

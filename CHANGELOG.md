@@ -14,7 +14,7 @@ GitHub prerelease conventions:
   file or a Mach-O file stores `sha256:<hex>` in the source's
   `content_hash` (the whole ELF file; the analyzed slice of a Mach-O
   file, which is the whole file when it is thin). It shows in
-  `project show --format json` and in canonical exports.
+  canonical exports (`project export`).
   `damsel_elf::elf_content_identity` and
   `damsel_macho::macho_content_identity` compute the same string for a
   loaded image, so a reader can check a file against a project. Stores
