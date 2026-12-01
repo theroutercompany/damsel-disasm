@@ -454,8 +454,11 @@ fn refresh_refuses_an_index_beside_an_empty_store() {
 /// Runs `analyze --refresh` again and again while other processes read the
 /// same project. A reader may re-create the index or the store's side files
 /// in the directory that the refresh is deleting; the refresh must still
-/// succeed and leave a project. Bounded in time: it stops after a few
-/// seconds even when every round passes.
+/// delete it and leave a project. A round may only fail before anything is
+/// deleted (`not_a_project`, or `project_exists` when a reader opened the
+/// new store first), with `project.db` in place, and the next refresh must
+/// work. Bounded in time: it stops after a few seconds even when every
+/// round passes.
 #[test]
 fn refresh_survives_concurrent_readers() {
     let (_dir, target) = macho_target("race");
@@ -490,8 +493,13 @@ fn refresh_survives_concurrent_readers() {
             .arg("--refresh")
             .output()
             .unwrap();
-        if !out.status.success() || !project.join("project.db").is_file() {
-            failure = Some(format!("round {rounds}: {}", error_text(&out)));
+        let text = error_text(&out);
+        let refused_before_delete =
+            text.contains("[not_a_project]") || text.contains("[project_exists]");
+        if (!out.status.success() && !refused_before_delete)
+            || !project.join("project.db").is_file()
+        {
+            failure = Some(format!("round {rounds}: {text}"));
             break;
         }
     }

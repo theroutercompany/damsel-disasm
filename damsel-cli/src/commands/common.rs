@@ -78,18 +78,25 @@ pub(crate) fn project_dir_for(target: &Path) -> PathBuf {
 /// that `analyze` writes or Finder's `.DS_Store`, as a regular file or a
 /// symlink to one (deleting a symlink removes the link only). The
 /// navigation index (`nav.db` and its side files) counts as such a file
-/// only beside a `project.db`.
+/// only beside a non-empty `project.db`: no index is built from a store
+/// without a header.
 /// Without a `project.db`, only SQLite's side files of a deleted store may
 /// remain: `project.db-shm` (a rebuildable index), and a zero-length
 /// `project.db-wal` or `project.db-journal`. An empty directory counts.
 /// Anything else, such as a user directory that shares the `<binary>.damsel`
 /// name, notes saved inside a project, or a FIFO, fails with `not_a_project`
 /// before anything is deleted.
+///
+/// Another damsel process may read the project while it is deleted. It can
+/// create the index or the store's side files again (a reader that still
+/// holds the old store open builds an index from it), so the directory may
+/// not be empty at the end. Such derived files are deleted again, a bounded
+/// number of times; any other entry that appears stops the deletion.
 pub(crate) fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> {
     const DB: &str = "project.db";
     const SIDE_FILES: [&str; 3] = ["project.db-wal", "project.db-shm", "project.db-journal"];
     // The navigation index is derived from the store and rebuilt on use.
-    const NAV_FILES: [&str; 3] = ["nav.db", "nav.db-wal", "nav.db-shm"];
+    const NAV_FILES: [&str; 4] = ["nav.db", "nav.db-wal", "nav.db-shm", "nav.db-journal"];
     // Finder view settings, written into any folder a user opens.
     const FINDER: &str = ".DS_Store";
     let refuse = |reason: String| {
@@ -116,7 +123,17 @@ pub(crate) fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> 
     // file that is not regular, so a FIFO cannot block it.
     let db_path = project_dir.join(DB);
     let has_db = std::fs::symlink_metadata(&db_path).is_ok();
-    if has_db && !damsel_project::is_project_store(&db_path) {
+    // A reader that has the store open can make the read-only look fail
+    // for a moment (its side files change under it): look a few times.
+    let is_store = || {
+        (0..5).any(|attempt| {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            damsel_project::is_project_store(&db_path)
+        })
+    };
+    if has_db && !is_store() {
         return Err(refuse(format!("it holds no damsel {DB}")));
     }
 
@@ -128,12 +145,18 @@ pub(crate) fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> 
             || name == FINDER
             || name == damsel_project::TARGET_FILE
             || SIDE_FILES.iter().any(|side| name == *side)
-            || (has_db && NAV_FILES.iter().any(|nav| name == *nav));
+            || NAV_FILES.iter().any(|nav| name == *nav);
         if !known {
             return Err(refuse(format!(
                 "`{}` was not written by damsel analyze",
                 name.to_string_lossy()
             )));
+        }
+        // A side file that a reader closed since the listing is gone.
+        if std::fs::symlink_metadata(entry.path())
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            continue;
         }
         // `metadata` follows a symlink and opens nothing.
         if !std::fs::metadata(entry.path()).is_ok_and(|meta| meta.is_file()) {
@@ -154,6 +177,16 @@ pub(crate) fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> 
         let has_target = files
             .iter()
             .any(|(name, _)| name == damsel_project::TARGET_FILE);
+        if empty_store
+            && let Some((name, _)) = files
+                .iter()
+                .find(|(name, _)| NAV_FILES.iter().any(|nav| name == *nav))
+        {
+            return Err(refuse(format!(
+                "`{}` sits beside an empty {DB}",
+                name.to_string_lossy()
+            )));
+        }
         if has_target
             && (empty_store
                 || !matches!(
@@ -184,33 +217,75 @@ pub(crate) fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> 
     // directory this check still recognizes.
     files.sort_by_key(|(name, _)| name == DB);
     for (_, path) in files {
-        std::fs::remove_file(path).map_err(io_error)?;
+        remove_if_present(&path).map_err(io_error)?;
     }
-    std::fs::remove_dir(project_dir).map_err(|e| {
-        let left: Vec<String> = std::fs::read_dir(project_dir)
+
+    // What a concurrent reader may have created since the listing: the
+    // index, the store's side files, or an empty store (opening a store
+    // that has just gone creates a zero-byte file). Only regular files.
+    let derived = |entry: &std::fs::DirEntry| {
+        let name = entry.file_name();
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            return true; // gone already
+        };
+        meta.is_file()
+            && (NAV_FILES.iter().any(|nav| name == *nav)
+                || SIDE_FILES.iter().any(|side| name == *side)
+                || (name == DB && meta.len() == 0))
+    };
+    const ATTEMPTS: u32 = 10;
+    let mut attempt = 0;
+    loop {
+        let error = match std::fs::remove_dir(project_dir) {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        let entries: Vec<std::fs::DirEntry> = std::fs::read_dir(project_dir)
             .into_iter()
             .flatten()
             .flatten()
-            .map(|entry| format!("`{}`", entry.file_name().to_string_lossy()))
             .collect();
-        CliRunError::command(
-            "store_error",
-            format!(
-                "failed to remove {}: {e}; it now holds {}",
-                project_dir.display(),
-                left.join(", ")
-            ),
-        )
-    })
+        attempt += 1;
+        if entries.is_empty() || attempt > ATTEMPTS || !entries.iter().all(derived) {
+            let left: Vec<String> = entries
+                .iter()
+                .map(|entry| format!("`{}`", entry.file_name().to_string_lossy()))
+                .collect();
+            return Err(CliRunError::command(
+                "store_error",
+                format!(
+                    "failed to remove {}: {error}; it now holds {}",
+                    project_dir.display(),
+                    left.join(", ")
+                ),
+            ));
+        }
+        for entry in entries {
+            remove_if_present(&entry.path()).map_err(io_error)?;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Removes a file; one that is already gone counts as removed.
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
 }
 
 /// Builds the navigation index again after an analysis committed its
 /// facts: the analysis logs no event, so the index cannot see them by
 /// itself. The index is derived data, so a failure is one warning line on
-/// stderr and the next use builds it.
-pub(crate) fn rebuild_nav_index(store: &damsel_project::StoreHandle) {
+/// stderr, naming the project, and the next use builds it.
+pub(crate) fn rebuild_nav_index(store: &damsel_project::StoreHandle, project_dir: &Path) {
     if let Err(error) = damsel_project::nav::rebuild(store) {
-        eprintln!("warning: navigation index not built: {error}");
+        let error = error.to_string().replace('\n', " ");
+        eprintln!(
+            "warning: navigation index not built for {}: {error}",
+            project_dir.display()
+        );
     }
 }
 
