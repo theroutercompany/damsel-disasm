@@ -1,0 +1,1227 @@
+//! The server opens ELF64 files and projects: `damsel ui --project` on a
+//! project analysed from an ELF, and an ELF uploaded to `POST /api/images`.
+//! The image routes answer the shapes they answer for a Mach-O.
+
+use reqwest::blocking::{Client, multipart};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+struct UiServer {
+    child: Child,
+    base_url: String,
+    token: String,
+}
+
+impl Drop for UiServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl UiServer {
+    fn spawn(extra: &[&std::ffi::OsStr]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+            .args(["ui", "--no-open", "--port", "0"])
+            .args(extra)
+            .env_remove("DAMSEL_ACTOR")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn ui server");
+        let stdout = child.stdout.take().expect("stdout pipe");
+        let mut line = String::new();
+        BufReader::new(stdout)
+            .read_line(&mut line)
+            .expect("read ui server line");
+        // The printed URL carries the session token: `http://host:port/#token=...`.
+        let printed = line.split_whitespace().last().expect("ui server url");
+        let (base_url, token) = printed.split_once("/#token=").expect("token in ui url");
+        let server = Self {
+            child,
+            base_url: base_url.to_string(),
+            token: token.to_string(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let plain = Client::new();
+        while !plain
+            .get(&server.base_url)
+            .send()
+            .is_ok_and(|response| response.status().is_success())
+        {
+            assert!(Instant::now() < deadline, "ui server did not become ready");
+            thread::sleep(Duration::from_millis(50));
+        }
+        server
+    }
+
+    /// A client that sends the session token like the real UI clients.
+    fn client(&self) -> Client {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "x-damsel-token",
+            reqwest::header::HeaderValue::from_str(&self.token).expect("token header"),
+        );
+        Client::builder()
+            .timeout(Duration::from_secs(30))
+            .default_headers(headers)
+            .build()
+            .expect("http client")
+    }
+
+    fn get(&self, path: &str) -> (u16, Value) {
+        let response = self
+            .client()
+            .get(format!("{}{path}", self.base_url))
+            .send()
+            .expect("get request");
+        (
+            response.status().as_u16(),
+            response.json().expect("json body"),
+        )
+    }
+
+    fn post(&self, path: &str, body: &Value) -> (u16, Value) {
+        let response = self
+            .client()
+            .post(format!("{}{path}", self.base_url))
+            .json(body)
+            .send()
+            .expect("post request");
+        (
+            response.status().as_u16(),
+            response.json().expect("json body"),
+        )
+    }
+
+    fn upload(&self, name: &str, bytes: Vec<u8>) -> (u16, Value) {
+        let form = multipart::Form::new().part(
+            "file",
+            multipart::Part::bytes(bytes).file_name(name.to_string()),
+        );
+        let response = self
+            .client()
+            .post(format!("{}/api/images", self.base_url))
+            .multipart(form)
+            .send()
+            .expect("upload");
+        (
+            response.status().as_u16(),
+            response.json().expect("json body"),
+        )
+    }
+
+    /// The listing of a target of an image: the answer of the disasm route.
+    fn listing(&self, image_id: &str, kind: &str, value: &str, window: Value) -> (u16, Value) {
+        self.post(
+            &format!("/api/images/{image_id}/disasm"),
+            &json!({ "target": { "kind": kind, "value": value }, "window": window, "options": {} }),
+        )
+    }
+}
+
+/// An empty directory of one test, removed when the test ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("damsel-ui-elf-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        Self(dir)
+    }
+
+    /// Write `bytes` as `name` and analyze it; the project directory.
+    fn analyze(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let target = self.0.join(name);
+        std::fs::write(&target, bytes).expect("write target");
+        let status = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+            .arg("analyze")
+            .arg(&target)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run analyze");
+        assert!(status.success(), "analyze failed for {name}");
+        PathBuf::from(format!("{}.damsel", target.display()))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Percent-encode a path for use as a single URL segment.
+fn encode_segment(raw: &Path) -> String {
+    let mut out = String::new();
+    for byte in raw.to_string_lossy().bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn base64_decode(text: &str) -> Vec<u8> {
+    let value = |c: u8| match c {
+        b'A'..=b'Z' => u32::from(c - b'A'),
+        b'a'..=b'z' => u32::from(c - b'a') + 26,
+        b'0'..=b'9' => u32::from(c - b'0') + 52,
+        b'+' => 62,
+        b'/' => 63,
+        _ => panic!("not base64: {text}"),
+    };
+    let mut out = Vec::new();
+    for chunk in text.as_bytes().chunks(4) {
+        let digits: Vec<u8> = chunk.iter().copied().filter(|c| *c != b'=').collect();
+        let mut group = 0u32;
+        for (index, digit) in digits.iter().enumerate() {
+            group |= value(*digit) << (18 - 6 * index);
+        }
+        out.extend(group.to_be_bytes()[1..].iter().take(digits.len() - 1));
+    }
+    out
+}
+
+/// The x86_64 shared object of the ELF crate's fixtures: `.text` is
+/// 0xe8..0xf8, `exported_func` is 0xe8..0xf7 and calls the `ret` at 0xf7.
+fn shared_object() -> Vec<u8> {
+    damsel_elf::synth::shared_object()
+}
+
+/// The same file for arm64: the machine is `EM_AARCH64` and `.text` holds
+/// four arm64 instructions; `exported_func` is all of them.
+fn shared_object_arm64() -> Vec<u8> {
+    let mut bytes = shared_object();
+    bytes[0x12..0x14].copy_from_slice(&183u16.to_le_bytes());
+    let code: [u8; 16] = [
+        0xfd, 0x7b, 0xbf, 0xa9, // stp x29, x30, [sp, #-0x10]!
+        0x02, 0x00, 0x00, 0x94, // bl 0xf4
+        0xfd, 0x7b, 0xc1, 0xa8, // ldp x29, x30, [sp], #0x10
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    ];
+    bytes[0xe8..0xf8].copy_from_slice(&code);
+    let symbol: Vec<u8> = [0xe8u64, 15].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let at = bytes
+        .windows(symbol.len())
+        .position(|window| window == symbol)
+        .expect("the exported_func symbol");
+    bytes[at + 8..at + 16].copy_from_slice(&16u64.to_le_bytes());
+    bytes
+}
+
+fn mnemonics(listing: &Value) -> Vec<&str> {
+    listing["instructions"]
+        .as_array()
+        .expect("instructions")
+        .iter()
+        .map(|row| row["mnemonic"].as_str().expect("mnemonic"))
+        .collect()
+}
+
+/// The image summary of an ELF has every member the summary of a Mach-O
+/// has, with the same types.
+fn assert_image_summary(image: &Value, file_name: &str, architecture: &str) {
+    assert_eq!(image["fileName"], file_name, "{image}");
+    assert_eq!(image["architecture"], architecture, "{image}");
+    assert!(
+        image["imageId"].as_str().is_some_and(|id| !id.is_empty()),
+        "{image}"
+    );
+    // The fixture's entry address is 0: it has no entry point.
+    assert!(image["entryPoint"].is_null(), "{image}");
+    assert_eq!(image["defaultSection"], ".text", "{image}");
+    let sections = image["sections"].as_array().expect("sections");
+    assert_eq!(
+        sections[0],
+        json!({
+            "name": ".text",
+            "shortName": ".text",
+            "segmentName": "",
+            "address": "0xe8",
+            "size": "0x10",
+            "executable": true,
+        })
+    );
+    let names: Vec<&str> = sections
+        .iter()
+        .map(|section| section["name"].as_str().expect("section name"))
+        .collect();
+    // Sections that are not part of the loaded image have no address and
+    // are not listed.
+    assert!(names.contains(&".rodata"), "{names:?}");
+    assert!(!names.contains(&".shstrtab"), "{names:?}");
+    for section in sections {
+        for member in ["address", "size"] {
+            assert!(
+                section[member]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("0x")),
+                "{section}"
+            );
+        }
+        assert!(section["executable"].is_boolean(), "{section}");
+        assert!(section["segmentName"].is_string(), "{section}");
+    }
+}
+
+/// `damsel ui --project` binds a project analysed from an ELF: the session
+/// has the image, and the image and project routes answer.
+#[test]
+fn elf_project_is_bound_and_served() {
+    let scratch = Scratch::new("bound");
+    let project = scratch.analyze("fake-shared", &shared_object());
+    let server = UiServer::spawn(&["--project".as_ref(), project.as_os_str()]);
+
+    let (status, session) = server.get("/api/session");
+    assert_eq!(status, 200, "{session}");
+    let bound = &session["project"];
+    let full = project.canonicalize().expect("project path");
+    assert_eq!(bound["id"], full.to_string_lossy().as_ref());
+    assert_eq!(bound["name"], "fake-shared");
+    assert!(
+        bound["sources"].as_array().is_some_and(|s| !s.is_empty()),
+        "{bound}"
+    );
+    let image = &bound["image"];
+    assert_image_summary(image, "fake-shared", "x86_64");
+    let image_id = image["imageId"].as_str().expect("image id");
+
+    // A listing of the default section: x86_64 code, rows with labels.
+    let (status, section) = server.listing(image_id, "section", ".text", json!({}));
+    assert_eq!(status, 200, "{section}");
+    assert_eq!(section["target"], ".text");
+    assert_eq!(section["start_address"], "0xe8");
+    assert_eq!(section["end_address"], "0xf8");
+    assert_eq!(
+        mnemonics(&section),
+        [
+            "push", "mov", "call", "pop", "ret", "nop", "nop", "nop", "nop", "ret"
+        ]
+    );
+    let rows = section["instructions"].as_array().expect("rows");
+    assert_eq!(rows[0]["address"], "0xe8");
+    assert_eq!(rows[0]["labels"], json!(["exported_func"]));
+    assert_eq!(rows[1]["labels"], json!([]));
+    assert_eq!(rows[1]["size"], 3);
+    assert_eq!(rows[2]["address"], "0xec");
+    assert_eq!(
+        rows[2]["references"],
+        json!([{ "type": "call", "target": "0xf7" }])
+    );
+    assert!(
+        rows[2]["rendered"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("call")),
+        "{}",
+        rows[2]
+    );
+
+    // A listing at a function, by name and by address.
+    let (status, function) = server.listing(image_id, "symbol", "exported_func", json!({}));
+    assert_eq!(status, 200, "{function}");
+    assert_eq!(function["target"], "exported_func");
+    assert_eq!(function["start_address"], "0xe8");
+    // The symbol's size ends the listing: 0xf7 is not part of it.
+    assert_eq!(function["end_address"], "0xf7");
+    assert_eq!(mnemonics(&function).len(), 9);
+    let (status, at) = server.listing(image_id, "address", "0xec", json!({ "limit": 2 }));
+    assert_eq!(status, 200, "{at}");
+    assert_eq!(at["start_address"], "0xec");
+    assert_eq!(mnemonics(&at), ["call", "pop"]);
+    assert_eq!(at["end_address"], "0xf2");
+    // A window ends at `to`.
+    let (status, window) = server.listing(
+        image_id,
+        "section",
+        ".text",
+        json!({ "from": "0xe9", "to": "0xf1" }),
+    );
+    assert_eq!(status, 200, "{window}");
+    assert_eq!(mnemonics(&window), ["mov", "call"]);
+    assert_eq!(window["window_end"], "0xf1");
+
+    // The bytes for the hex pane.
+    let (status, hex) = server.get(&format!(
+        "/api/images/{image_id}/hex?address=0xe8&length=16"
+    ));
+    assert_eq!(status, 200, "{hex}");
+    assert_eq!(hex["address"], "0xe8");
+    assert_eq!(hex["section"], ".text");
+    assert_eq!(hex["length"], 16);
+    let (code, _, _) = damsel_elf::synth::text_two_functions();
+    assert_eq!(base64_decode(hex["data"].as_str().expect("data")), code);
+    // With no address: the start of the default section.
+    let (status, start) = server.get(&format!("/api/images/{image_id}/hex?length=4"));
+    assert_eq!(status, 200, "{start}");
+    assert_eq!(start["address"], "0xe8");
+
+    // Symbol names for the symbol box.
+    let (status, symbols) = server.get(&format!("/api/images/{image_id}/symbols?q=exported"));
+    assert_eq!(status, 200, "{symbols}");
+    assert_eq!(symbols["symbols"], json!(["exported_func"]));
+
+    // Pseudocode and the control-flow graph of a function of the image.
+    let target = json!({ "target": { "kind": "symbol", "value": "exported_func" } });
+    let (status, pseudocode) = server.post(&format!("/api/images/{image_id}/decompile"), &target);
+    assert_eq!(status, 200, "{pseudocode}");
+    assert_eq!(pseudocode["function"], "exported_func");
+    assert!(
+        pseudocode["lines"].as_array().is_some_and(
+            |lines| !lines.is_empty() && lines.iter().all(|line| line["text"].is_string())
+        ),
+        "{pseudocode}"
+    );
+    let (status, cfg) = server.post(&format!("/api/images/{image_id}/cfg"), &target);
+    assert_eq!(status, 200, "{cfg}");
+    assert_eq!(cfg["blocks"][0]["address"], "0xe8", "{cfg}");
+
+    // The project routes.
+    let id = encode_segment(&full);
+    let (status, functions) = server.get(&format!("/api/projects/{id}/functions"));
+    assert_eq!(status, 200, "{functions}");
+    assert!(
+        functions["functions"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|function| {
+                function["address"] == "0xe8" && function["name"] == "exported_func"
+            })),
+        "{functions}"
+    );
+    let (status, resolved) = server.get(&format!("/api/projects/{id}/resolve?address=0xec"));
+    assert_eq!(status, 200, "{resolved}");
+    assert_eq!(
+        resolved,
+        json!({
+            "address": "0xec",
+            "function": {
+                "address": "0xe8",
+                "name": "exported_func",
+                "rename": null,
+                "offset": "0x4",
+            },
+            "segment": "load",
+            "section": ".text",
+        })
+    );
+    for route in ["xrefs?to=0xf7", "strings", "annotations"] {
+        let (status, body) = server.get(&format!("/api/projects/{id}/{route}"));
+        assert_eq!(status, 200, "{route}: {body}");
+    }
+    let (status, pseudocode) = server.get(&format!("/api/projects/{id}/pseudocode/exported_func"));
+    assert_eq!(status, 200, "{pseudocode}");
+    assert!(
+        pseudocode["lines"]
+            .as_array()
+            .is_some_and(|lines| !lines.is_empty()),
+        "{pseudocode}"
+    );
+    let (status, cfg) = server.get(&format!("/api/projects/{id}/cfg/0xe8"));
+    assert_eq!(status, 200, "{cfg}");
+    assert_eq!(cfg["blocks"][0]["address"], "0xe8", "{cfg}");
+
+    // The project's own file, uploaded, is the bound image.
+    let (status, same) = server.upload("fake-shared", shared_object());
+    assert_eq!(status, 200, "{same}");
+    assert_eq!(same["imageId"], image_id);
+}
+
+/// The shared object with a function of two returns: `exported_func`
+/// (0xe8..0xf7) returns at 0xee and again at 0xf4, in the block at 0xef
+/// that its first branch jumps to.
+fn shared_object_two_returns() -> Vec<u8> {
+    let mut bytes = shared_object();
+    let code: [u8; 16] = [
+        0x85, 0xff, // 0xe8 test edi, edi
+        0x74, 0x03, // 0xea je 0xef
+        0x31, 0xc0, // 0xec xor eax, eax
+        0xc3, // 0xee ret
+        0xb8, 0x01, 0x00, 0x00, 0x00, // 0xef mov eax, 1
+        0xc3, // 0xf4 ret
+        0x90, 0x90, // 0xf5 nop, nop
+        0xc3, // 0xf7 ret
+    ];
+    bytes[0xe8..0xf8].copy_from_slice(&code);
+    bytes
+}
+
+/// The shared object with a function whose symbol has no size and whose
+/// code goes on after its only reachable return: `exported_func` returns
+/// at 0xea, and the block at 0xeb follows.
+fn shared_object_code_after_return() -> Vec<u8> {
+    let mut bytes = shared_object();
+    let code: [u8; 16] = [
+        0x85, 0xff, // 0xe8 test edi, edi
+        0xc3, // 0xea ret
+        0xb8, 0x01, 0x00, 0x00, 0x00, // 0xeb mov eax, 1
+        0xc3, // 0xf0 ret
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, // 0xf1 nop
+        0xc3, // 0xf7 ret
+    ];
+    bytes[0xe8..0xf8].copy_from_slice(&code);
+    let symbol: Vec<u8> = [0xe8u64, 15].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let at = bytes
+        .windows(symbol.len())
+        .position(|window| window == symbol)
+        .expect("the exported_func symbol");
+    bytes[at + 8..at + 16].copy_from_slice(&0u64.to_le_bytes());
+    bytes
+}
+
+/// A stored bound can end at the first return of its function: every
+/// bound of an older analysis does, and a newer one does where neither a
+/// symbol size nor a branch says that the function goes on. The project
+/// routes do not take such a bound for the function's end: the pseudocode
+/// and the graph hold the code after the first return.
+#[test]
+fn elf_project_function_runs_past_its_first_return() {
+    for (tag, bytes, after_return) in [
+        // The size of the symbol ends the function.
+        ("two-returns", shared_object_two_returns(), "0xef"),
+        // No size: the function runs to the end of its section.
+        ("no-size", shared_object_code_after_return(), "0xeb"),
+    ] {
+        let scratch = Scratch::new(tag);
+        let project = scratch.analyze(tag, &bytes);
+        let server = UiServer::spawn(&["--project".as_ref(), project.as_os_str()]);
+        let id = encode_segment(&project.canonicalize().expect("project path"));
+
+        for selector in ["exported_func", "0xe8"] {
+            let (status, cfg) = server.get(&format!("/api/projects/{id}/cfg/{selector}"));
+            assert_eq!(status, 200, "{tag}: {cfg}");
+            let blocks: Vec<&str> = cfg["blocks"]
+                .as_array()
+                .expect("blocks")
+                .iter()
+                .map(|block| block["address"].as_str().expect("block address"))
+                .collect();
+            assert_eq!(blocks[0], "0xe8", "{tag}: {cfg}");
+            assert!(blocks.contains(&after_return), "{tag} {selector}: {cfg}");
+
+            let (status, pseudocode) =
+                server.get(&format!("/api/projects/{id}/pseudocode/{selector}"));
+            assert_eq!(status, 200, "{tag}: {pseudocode}");
+            let text: Vec<&str> = pseudocode["lines"]
+                .as_array()
+                .expect("lines")
+                .iter()
+                .map(|line| line["text"].as_str().expect("line text"))
+                .collect();
+            // `mov eax, 1` of the block after the first return.
+            assert!(
+                text.iter().any(|line| line.contains("eax = 0x1")),
+                "{tag} {selector}: {text:?}"
+            );
+        }
+    }
+}
+
+/// An ELF dropped on the page: the upload answers the image summary and
+/// the listing decodes arm64 code.
+#[test]
+fn elf_upload_is_listed() {
+    let server = UiServer::spawn(&[]);
+
+    let (status, image) = server.upload("libfake-arm64.so", shared_object_arm64());
+    assert_eq!(status, 200, "{image}");
+    assert_image_summary(&image, "libfake-arm64.so", "arm64");
+    let image_id = image["imageId"].as_str().expect("image id");
+
+    let (status, section) = server.listing(image_id, "section", ".text", json!({}));
+    assert_eq!(status, 200, "{section}");
+    assert_eq!(mnemonics(&section), ["stp", "bl", "ldp", "ret"]);
+    let rows = section["instructions"].as_array().expect("rows");
+    assert_eq!(rows[0]["address"], "0xe8");
+    assert_eq!(rows[0]["size"], 4);
+    assert_eq!(rows[0]["labels"], json!(["exported_func"]));
+    assert_eq!(
+        rows[1]["references"],
+        json!([{ "type": "call", "target": "0xf4" }])
+    );
+    assert_eq!(section["end_address"], "0xf8");
+
+    let (status, function) = server.listing(image_id, "symbol", "exported_func", json!({}));
+    assert_eq!(status, 200, "{function}");
+    assert_eq!(mnemonics(&function), ["stp", "bl", "ldp", "ret"]);
+    let (status, at) = server.listing(image_id, "address", "0xf0", json!({ "limit": 1 }));
+    assert_eq!(status, 200, "{at}");
+    assert_eq!(mnemonics(&at), ["ldp"]);
+
+    let (status, hex) = server.get(&format!(
+        "/api/images/{image_id}/hex?address=0xf4&length=64"
+    ));
+    assert_eq!(status, 200, "{hex}");
+    // The bytes end with the section.
+    assert_eq!(hex["length"], 4);
+    assert_eq!(
+        base64_decode(hex["data"].as_str().expect("data")),
+        [0xc0, 0x03, 0x5f, 0xd6]
+    );
+
+    let target = json!({ "target": { "kind": "symbol", "value": "exported_func" } });
+    let (status, pseudocode) = server.post(&format!("/api/images/{image_id}/decompile"), &target);
+    assert_eq!(status, 200, "{pseudocode}");
+    assert!(
+        pseudocode["lines"]
+            .as_array()
+            .is_some_and(|lines| !lines.is_empty()),
+        "{pseudocode}"
+    );
+
+    // The x86_64 file is another image; the same bytes again are not.
+    let (status, other) = server.upload("libfake.so.1", shared_object());
+    assert_eq!(status, 200, "{other}");
+    assert_eq!(other["architecture"], "x86_64");
+    assert_ne!(other["imageId"], image_id);
+    let (status, again) = server.upload("libfake-arm64.so", shared_object_arm64());
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["imageId"], image_id);
+}
+
+/// An ELF with no section headers: its `PT_LOAD` segment stands in for the
+/// sections, so the code can still be listed.
+#[test]
+fn elf_without_section_headers_is_listed() {
+    let server = UiServer::spawn(&[]);
+    let (status, image) = server.upload("stripped.so", damsel_elf::synth::elf_nosections());
+    assert_eq!(status, 200, "{image}");
+    assert_eq!(image["defaultSection"], "load@0x0", "{image}");
+    let sections = image["sections"].as_array().expect("sections");
+    assert_eq!(sections.len(), 1, "{image}");
+    assert_eq!(sections[0]["name"], "load@0x0");
+    assert_eq!(sections[0]["address"], "0x0");
+    assert_eq!(sections[0]["executable"], true);
+    let image_id = image["imageId"].as_str().expect("image id");
+
+    // The dynamic symbol table still names the function.
+    let (status, function) = server.listing(image_id, "symbol", "exported_func", json!({}));
+    assert_eq!(status, 200, "{function}");
+    assert_eq!(function["start_address"], "0xe8");
+    assert_eq!(function["end_address"], "0xf7");
+    assert_eq!(
+        function["instructions"][0]["labels"],
+        json!(["exported_func"])
+    );
+    let (status, at) = server.listing(image_id, "address", "0xec", json!({ "limit": 1 }));
+    assert_eq!(status, 200, "{at}");
+    assert_eq!(mnemonics(&at), ["call"]);
+    let (status, hex) = server.get(&format!("/api/images/{image_id}/hex?address=0xe8&length=4"));
+    assert_eq!(status, 200, "{hex}");
+    assert_eq!(hex["section"], "load@0x0");
+    assert_eq!(
+        base64_decode(hex["data"].as_str().expect("data")),
+        [0x55, 0x48, 0x89, 0xe5]
+    );
+}
+
+/// An ELF can define one name at several addresses. The decompile and cfg
+/// routes take the address of the one that is meant in `window.from`.
+#[test]
+fn elf_function_of_a_repeated_name() {
+    // The second dynamic symbol (`malloc`, undefined) becomes a second
+    // `exported_func`, defined at the `ret` at 0xf7.
+    let mut bytes = shared_object();
+    let first: Vec<u8> = [0xe8u64, 15].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let at = bytes
+        .windows(first.len())
+        .position(|window| window == first)
+        .expect("the exported_func symbol")
+        - 8;
+    let mut second = bytes[at..at + 24].to_vec();
+    second[8..16].copy_from_slice(&0xf7u64.to_le_bytes());
+    second[16..24].copy_from_slice(&1u64.to_le_bytes());
+    bytes[at + 24..at + 48].copy_from_slice(&second);
+
+    let server = UiServer::spawn(&[]);
+    let (status, image) = server.upload("twice.so", bytes);
+    assert_eq!(status, 200, "{image}");
+    let image_id = image["imageId"].as_str().expect("image id");
+    let start_of = |window: Value| {
+        let (status, cfg) = server.post(
+            &format!("/api/images/{image_id}/cfg"),
+            &json!({ "target": { "kind": "symbol", "value": "exported_func" }, "window": window }),
+        );
+        assert_eq!(status, 200, "{cfg}");
+        cfg["blocks"][0]["address"].clone()
+    };
+    assert_eq!(start_of(json!({})), "0xe8");
+    assert_eq!(start_of(json!({ "from": "0xe8" })), "0xe8");
+    assert_eq!(start_of(json!({ "from": "0xf7" })), "0xf7");
+    // An address that has no symbol of the name: the first one.
+    assert_eq!(start_of(json!({ "from": "0xec" })), "0xe8");
+}
+
+/// What an ELF listing cannot answer is a plain error, like for a Mach-O.
+#[test]
+fn elf_listing_errors_are_plain() {
+    let server = UiServer::spawn(&[]);
+    let (status, image) = server.upload("libfake.so.1", shared_object());
+    assert_eq!(status, 200, "{image}");
+    let image_id = image["imageId"].as_str().expect("image id");
+
+    for (kind, value, window, code) in [
+        ("symbol", "no_such_symbol", json!({}), "symbol_not_found"),
+        (
+            "section",
+            ".no_such_section",
+            json!({}),
+            "section_not_found",
+        ),
+        ("address", "0x100000", json!({}), "address_not_mapped"),
+        (
+            "section",
+            ".text",
+            json!({ "bytes": 8, "limit": 2 }),
+            "invalid_args",
+        ),
+        (
+            "section",
+            ".text",
+            json!({ "from": "0xf0", "to": "0xe8" }),
+            "invalid_args",
+        ),
+    ] {
+        let (status, body) = server.listing(image_id, kind, value, window);
+        assert_eq!(status, 400, "{kind} {value}: {body}");
+        assert_eq!(body["code"], code, "{kind} {value}: {body}");
+    }
+    let (status, hex) = server.get(&format!("/api/images/{image_id}/hex?address=0x100000"));
+    assert_eq!(status, 404, "{hex}");
+    assert_eq!(hex["code"], "address_unmapped");
+    let (status, missing) = server.post(
+        &format!("/api/images/{image_id}/decompile"),
+        &json!({ "target": { "kind": "symbol", "value": "no_such_symbol" } }),
+    );
+    assert_eq!(status, 404, "{missing}");
+    assert_eq!(missing["code"], "symbol_not_found");
+
+    // A file with no program headers maps no bytes: the summary lists its
+    // sections, and a listing says that there is nothing to decode.
+    let (status, unmapped) = server.upload("static-exec", damsel_elf::synth::static_exec());
+    assert_eq!(status, 200, "{unmapped}");
+    assert_eq!(unmapped["defaultSection"], ".text");
+    let unmapped_id = unmapped["imageId"].as_str().expect("image id");
+    let (status, body) = server.listing(unmapped_id, "section", ".text", json!({}));
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], "no_file_bytes", "{body}");
+}
+
+/// A 32-bit ELF, a big-endian ELF, an object file that is not linked and
+/// an ELF for another machine are refused with the reason, on upload and
+/// for `--project`.
+#[test]
+fn unsupported_elf_is_refused() {
+    let server = UiServer::spawn(&[]);
+    let mut class32 = shared_object();
+    class32[4] = 1;
+    let mut big_endian = shared_object();
+    big_endian[5] = 2;
+    let mut no_byte_order = shared_object();
+    no_byte_order[5] = 0;
+    // `e_type` 1 is ET_REL: the sections of an object file have no
+    // addresses yet.
+    let mut object_file = shared_object();
+    object_file[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
+    let mut riscv = shared_object();
+    riscv[0x12..0x14].copy_from_slice(&243u16.to_le_bytes());
+
+    for (bytes, code, reason) in [
+        (class32.clone(), "unsupported_input", "32-bit ELF"),
+        (big_endian, "unsupported_input", "big-endian ELF"),
+        (no_byte_order, "unsupported_input", "unknown byte order"),
+        (object_file, "unsupported_input", "object file"),
+        (riscv, "unsupported_architecture", "ELF machine 243"),
+    ] {
+        let (status, body) = server.upload("other.elf", bytes);
+        assert_eq!(status, 400, "{reason}: {body}");
+        assert_eq!(body["code"], code, "{reason}: {body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(reason)),
+            "{reason}: {body}"
+        );
+    }
+    // A file that is neither format is still refused as before.
+    let (status, text) = server.upload("notes.txt", b"plain text\n".to_vec());
+    assert_eq!(status, 400, "{text}");
+    assert_eq!(text["code"], "unsupported_input");
+
+    // A project whose file is now a 32-bit ELF: the server does not start.
+    let scratch = Scratch::new("refused");
+    let project = scratch.analyze("libfake.so.1", &shared_object());
+    std::fs::write(scratch.0.join("libfake.so.1"), &class32).expect("replace target");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+        .args(["ui", "--no-open", "--port", "0", "--project"])
+        .arg(&project)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ui");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("ui kept running with a 32-bit ELF project");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(!status.success());
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .expect("read stderr");
+    assert!(
+        stderr.contains("unsupported_input") && stderr.contains("32-bit ELF"),
+        "stderr: {stderr}"
+    );
+}
+
+/// `damsel analyze` takes an object file that is not linked (ET_REL), so
+/// the server serves the project made from one: `ui --project` starts, the
+/// image routes list its sections and the project routes answer.
+#[test]
+fn elf_object_file_project_is_served() {
+    let mut object_file = shared_object();
+    object_file[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
+    let scratch = Scratch::new("object");
+    let project = scratch.analyze("fake.o", &object_file);
+    let server = UiServer::spawn(&["--project".as_ref(), project.as_os_str()]);
+
+    let (status, session) = server.get("/api/session");
+    assert_eq!(status, 200, "{session}");
+    let image = &session["project"]["image"];
+    let image_id = image["imageId"].as_str().expect("image id");
+    let (status, section) = server.listing(image_id, "section", ".text", json!({}));
+    assert_eq!(status, 200, "{section}");
+    assert_eq!(section["target"], ".text");
+    assert_eq!(mnemonics(&section)[0], "push", "{section}");
+
+    let id = encode_segment(&project.canonicalize().expect("project path"));
+    let (status, functions) = server.get(&format!("/api/projects/{id}/functions"));
+    assert_eq!(status, 200, "{functions}");
+    let (status, cfg) = server.get(&format!("/api/projects/{id}/cfg/exported_func"));
+    assert_eq!(status, 200, "{cfg}");
+    // An upload of an object file stays refused (`unsupported_elf_is_refused`);
+    // an upload of these same bytes answers with the bound project's image.
+    let (status, body) = server.upload("fake.o", object_file);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["imageId"], image_id, "{body}");
+}
+
+/// Where `elf_with_code` maps its code.
+const CODE_BASE: u64 = 0x10000;
+const EM_X86_64: u16 = 62;
+const EM_AARCH64: u16 = 183;
+
+/// An ELF64 with one executable `PT_LOAD` segment that maps `code` at
+/// `CODE_BASE`. With `symbols` (name, address, size) the file has `.text`
+/// over the code and a `.symtab` with those functions; with none it has
+/// no section headers.
+fn elf_with_code(machine: u16, code: &[u8], symbols: &[(&str, u64, u64)]) -> Vec<u8> {
+    const OFFSET: usize = 0x1000;
+    let words = |values: &[u64]| -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    };
+    // What follows the code, and the place and count of the section headers.
+    let mut tail = Vec::new();
+    let mut headers = (0u64, 0u16, 0u16);
+    if !symbols.is_empty() {
+        // `.text` is name 1, `.symtab` 7, `.strtab` 15, `.shstrtab` 23.
+        let shstrtab = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
+        let mut strtab = vec![0u8];
+        let mut symtab = vec![0u8; 24];
+        for (name, address, size) in symbols {
+            symtab.extend((strtab.len() as u32).to_le_bytes());
+            symtab.extend([0x12, 0]); // STB_GLOBAL | STT_FUNC
+            symtab.extend(1u16.to_le_bytes()); // in `.text`
+            symtab.extend(words(&[*address, *size]));
+            strtab.extend(name.as_bytes());
+            strtab.push(0);
+        }
+        let symtab_at = OFFSET + code.len();
+        let strtab_at = symtab_at + symtab.len();
+        let shstrtab_at = strtab_at + strtab.len();
+        let section = |name: u32, kind: u32, fields: [u64; 4], link: u32, entry: u64| {
+            let mut header = Vec::new();
+            header.extend(name.to_le_bytes());
+            header.extend(kind.to_le_bytes());
+            header.extend(words(&fields)); // flags, address, offset, size
+            header.extend(link.to_le_bytes());
+            header.extend(1u32.to_le_bytes()); // info
+            header.extend(words(&[1, entry])); // alignment, entry size
+            header
+        };
+        let size = |length: usize| length as u64;
+        headers = (size(shstrtab_at + shstrtab.len()), 5, 4);
+        tail.extend(&symtab);
+        tail.extend(&strtab);
+        tail.extend(shstrtab);
+        tail.extend([0u8; 64]);
+        tail.extend(section(
+            1,
+            1,
+            [6, CODE_BASE, size(OFFSET), size(code.len())],
+            0,
+            0,
+        ));
+        tail.extend(section(
+            7,
+            2,
+            [0, 0, size(symtab_at), size(symtab.len())],
+            3,
+            24,
+        ));
+        tail.extend(section(
+            15,
+            3,
+            [0, 0, size(strtab_at), size(strtab.len())],
+            0,
+            0,
+        ));
+        tail.extend(section(
+            23,
+            3,
+            [0, 0, size(shstrtab_at), size(shstrtab.len())],
+            0,
+            0,
+        ));
+    }
+    let (section_headers_at, section_count, names_index) = headers;
+    let mut file = b"\x7fELF\x02\x01\x01\0".to_vec();
+    file.extend([0u8; 8]);
+    file.extend(3u16.to_le_bytes()); // ET_DYN
+    file.extend(machine.to_le_bytes());
+    file.extend(1u32.to_le_bytes());
+    file.extend(words(&[CODE_BASE, 64, section_headers_at])); // entry, phoff, shoff
+    file.extend(0u32.to_le_bytes());
+    for half in [64u16, 56, 1, 64, section_count, names_index] {
+        file.extend(half.to_le_bytes());
+    }
+    // PT_LOAD, readable and executable.
+    file.extend(1u32.to_le_bytes());
+    file.extend(5u32.to_le_bytes());
+    let length = code.len() as u64;
+    file.extend(words(&[
+        OFFSET as u64,
+        CODE_BASE,
+        CODE_BASE,
+        length,
+        length,
+        0x1000,
+    ]));
+    file.resize(OFFSET, 0);
+    file.extend(code);
+    file.extend(tail);
+    file
+}
+
+/// x86_64 code of `count` blocks: `je` to the next instruction, `count - 1`
+/// times, and a `ret`.
+fn branches_x86(count: usize) -> Vec<u8> {
+    let mut code = [0x74, 0x00].repeat(count - 1);
+    code.push(0xc3);
+    code
+}
+
+/// The answer of a decompile or cfg request must come in this time. A
+/// function over the limits is refused before the work; without the
+/// limits these requests take from seconds to many minutes.
+const REFUSAL_TIME: Duration = Duration::from_secs(10);
+
+fn assert_too_large(what: &str, status: u16, body: &Value, started: Instant) {
+    assert!(
+        started.elapsed() < REFUSAL_TIME,
+        "{what}: answered after {:?}",
+        started.elapsed()
+    );
+    assert_eq!(status, 400, "{what}: {body}");
+    assert_eq!(body["code"], "function_too_large", "{what}: {body}");
+    // The message says the limits.
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("2048 blocks")),
+        "{what}: {body}"
+    );
+}
+
+/// One request must not keep the server busy for long: it serves one
+/// request at a time. A function with more code, instructions or blocks
+/// than the server decompiles is refused with `function_too_large`, at
+/// once, and the next request is answered.
+#[test]
+fn elf_function_over_the_limits_is_refused() {
+    let server = UiServer::spawn(&[]);
+    let arm64 = |word: u32, count: usize| word.to_le_bytes().repeat(count);
+    let mut pushes = [0x50].repeat(20_000); // push rax
+    pushes.push(0xc3);
+    // movabs rax, 0: ten bytes each.
+    let wide = [0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0].repeat(13_200);
+    for (what, machine, code) in [
+        ("blocks, x86_64", EM_X86_64, branches_x86(8192)),
+        // cbz x0, the next instruction
+        ("blocks, arm64", EM_AARCH64, arm64(0xb400_0020, 8192)),
+        ("instructions", EM_X86_64, pushes),
+        ("bytes", EM_X86_64, wide),
+        ("1 MiB of branches", EM_X86_64, branches_x86(1 << 19)),
+        (
+            "1 MiB of branches, arm64",
+            EM_AARCH64,
+            arm64(0xb400_0020, 1 << 18),
+        ),
+    ] {
+        let (status, image) = server.upload("dense.elf", elf_with_code(machine, &code, &[]));
+        assert_eq!(status, 200, "{what}: {image}");
+        let image_id = image["imageId"].as_str().expect("image id");
+        let target = json!({ "target": { "kind": "address", "value": "0x10000" } });
+        for route in ["decompile", "cfg"] {
+            let started = Instant::now();
+            let (status, body) = server.post(&format!("/api/images/{image_id}/{route}"), &target);
+            assert_too_large(&format!("{what}, {route}"), status, &body, started);
+            let (status, session) = server.get("/api/session");
+            assert_eq!(status, 200, "{what}, after {route}: {session}");
+        }
+    }
+
+    // A function inside the limits is still answered.
+    let (status, image) = server.upload(
+        "inside.elf",
+        elf_with_code(EM_X86_64, &branches_x86(2000), &[]),
+    );
+    assert_eq!(status, 200, "{image}");
+    let image_id = image["imageId"].as_str().expect("image id");
+    let target = json!({ "target": { "kind": "address", "value": "0x10000" } });
+    let (status, cfg) = server.post(&format!("/api/images/{image_id}/cfg"), &target);
+    assert_eq!(status, 200, "{cfg}");
+    assert_eq!(cfg["blocks"].as_array().map(Vec::len), Some(2000), "{cfg}");
+    let (status, pseudocode) = server.post(&format!("/api/images/{image_id}/decompile"), &target);
+    assert_eq!(status, 200, "{pseudocode}");
+}
+
+/// The project routes refuse a function over the limits the same way.
+#[test]
+fn elf_project_function_over_the_limits_is_refused() {
+    let code = branches_x86(8192);
+    let scratch = Scratch::new("dense");
+    let project = scratch.analyze(
+        "dense",
+        &elf_with_code(
+            EM_X86_64,
+            &code,
+            &[("dense_function", CODE_BASE, code.len() as u64)],
+        ),
+    );
+    let server = UiServer::spawn(&["--project".as_ref(), project.as_os_str()]);
+    let id = encode_segment(&project.canonicalize().expect("project path"));
+    for route in [
+        "cfg/dense_function",
+        "pseudocode/dense_function",
+        "cfg/0x10000",
+        "pseudocode/0x10000",
+    ] {
+        let started = Instant::now();
+        let (status, body) = server.get(&format!("/api/projects/{id}/{route}"));
+        assert_too_large(route, status, &body, started);
+        let (status, session) = server.get("/api/session");
+        assert_eq!(status, 200, "after {route}: {session}");
+    }
+}
+
+/// A short function with a long stretch of the section after it and no
+/// other function there. With a size for its symbol the function ends
+/// there. With none, the stretch is more than the server decompiles, and
+/// the function ends with its stored bound: a function that may be cut is
+/// better than none.
+#[test]
+fn elf_project_function_before_a_gap_is_served() {
+    // test edi, edi; je 0x10007; xor eax, eax; ret; mov eax, 1; ret
+    let function = [
+        0x85, 0xff, 0x74, 0x03, 0x31, 0xc0, 0xc3, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3,
+    ];
+    let mut code = function.to_vec();
+    code.resize(function.len() + (128 << 10), 0);
+    for (tag, size) in [("sized", function.len() as u64), ("unsized", 0)] {
+        let scratch = Scratch::new(&format!("gap-{tag}"));
+        let project = scratch.analyze(
+            "gap",
+            &elf_with_code(EM_X86_64, &code, &[("only_function", CODE_BASE, size)]),
+        );
+        let server = UiServer::spawn(&["--project".as_ref(), project.as_os_str()]);
+        let id = encode_segment(&project.canonicalize().expect("project path"));
+        for selector in ["only_function", "0x10000"] {
+            let (status, cfg) = server.get(&format!("/api/projects/{id}/cfg/{selector}"));
+            assert_eq!(status, 200, "{tag} {selector}: {cfg}");
+            let blocks: Vec<&str> = cfg["blocks"]
+                .as_array()
+                .expect("blocks")
+                .iter()
+                .map(|block| block["address"].as_str().expect("block address"))
+                .collect();
+            // Both returns, and nothing of the stretch after them.
+            assert_eq!(
+                blocks,
+                ["0x10000", "0x10004", "0x10007"],
+                "{tag} {selector}"
+            );
+            let (status, pseudocode) =
+                server.get(&format!("/api/projects/{id}/pseudocode/{selector}"));
+            assert_eq!(status, 200, "{tag} {selector}: {pseudocode}");
+            let lines = pseudocode["lines"].as_array().expect("lines");
+            assert!(lines.len() < 20, "{tag} {selector}: {} lines", lines.len());
+            assert!(
+                lines.iter().any(|line| line["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("eax = 0x1"))),
+                "{tag} {selector}: {pseudocode}"
+            );
+        }
+    }
+}
+
+/// A symbol whose value is not an address of the image (a file name, an
+/// absolute or thread-local symbol) is not a name of a place: it is not
+/// suggested, labels no row and is no listing target.
+#[test]
+fn elf_symbols_outside_the_image_are_not_names() {
+    let server = UiServer::spawn(&[]);
+    let code = [0x90, 0xc3]; // nop; ret
+    let (status, image) = server.upload(
+        "names.elf",
+        elf_with_code(
+            EM_X86_64,
+            &code,
+            &[("start_here", CODE_BASE, 2), ("prog.c", 0, 0)],
+        ),
+    );
+    assert_eq!(status, 200, "{image}");
+    let image_id = image["imageId"].as_str().expect("image id");
+    let (status, symbols) = server.get(&format!("/api/images/{image_id}/symbols?q=prog"));
+    assert_eq!(status, 200, "{symbols}");
+    assert_eq!(symbols["symbols"], json!([]));
+    let (status, symbols) = server.get(&format!("/api/images/{image_id}/symbols?q=start"));
+    assert_eq!(status, 200, "{symbols}");
+    assert_eq!(symbols["symbols"], json!(["start_here"]));
+    let (status, listing) = server.listing(image_id, "symbol", "prog.c", json!({}));
+    assert_eq!(status, 400, "{listing}");
+    assert_eq!(listing["code"], "symbol_not_found", "{listing}");
+}
+
+/// A window of an ELF listing ends like a window of a Mach-O listing.
+#[test]
+fn elf_window_ends_like_a_mach_o_window() {
+    let server = UiServer::spawn(&[]);
+
+    // arm64: an instruction that the window cuts is not listed.
+    let (status, image) = server.upload("libfake-arm64.so", shared_object_arm64());
+    assert_eq!(status, 200, "{image}");
+    let image_id = image["imageId"].as_str().expect("image id");
+    let (status, cut) = server.listing(image_id, "section", ".text", json!({ "bytes": 6 }));
+    assert_eq!(status, 200, "{cut}");
+    assert_eq!(mnemonics(&cut), ["stp"]);
+    assert_eq!(cut["decoded_bytes"], 4);
+    assert_eq!(cut["end_address"], "0xec");
+    assert_eq!(cut["window_end"], "0xee");
+    assert_eq!(cut["stop_reason"], "ByteLimitReached");
+    let (status, whole) = server.listing(image_id, "section", ".text", json!({ "bytes": 8 }));
+    assert_eq!(status, 200, "{whole}");
+    assert_eq!(mnemonics(&whole), ["stp", "bl"]);
+    assert_eq!(whole["stop_reason"], "ByteLimitReached");
+
+    // A window that reaches past the target is clipped, and says so.
+    let (status, image) = server.upload("libfake.so.1", shared_object());
+    assert_eq!(status, 200, "{image}");
+    let image_id = image["imageId"].as_str().expect("image id");
+    for (window, reason) in [
+        (json!({ "to": "0x200" }), "WindowClipped"),
+        (json!({ "bytes": 64 }), "WindowClipped"),
+        (json!({ "to": "0xf8" }), "ByteLimitReached"),
+        (json!({}), "TargetRangeEnd"),
+    ] {
+        let (status, listing) = server.listing(image_id, "section", ".text", window.clone());
+        assert_eq!(status, 200, "{window}: {listing}");
+        assert_eq!(listing["end_address"], "0xf8", "{window}");
+        assert_eq!(listing["stop_reason"], reason, "{window}");
+    }
+}
+
+/// A file that ends before its segment does: the bytes that are there
+/// are listed.
+#[test]
+fn elf_cut_short_is_listed_to_its_end() {
+    let server = UiServer::spawn(&[]);
+    let code = [0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3]; // push; mov; pop; ret
+    let mut bytes = elf_with_code(EM_X86_64, &code, &[]);
+    // `p_filesz` and `p_memsz` of the one segment say 0x100 bytes.
+    bytes[0x60..0x68].copy_from_slice(&0x100u64.to_le_bytes());
+    bytes[0x68..0x70].copy_from_slice(&0x100u64.to_le_bytes());
+    let (status, image) = server.upload("cut.elf", bytes);
+    assert_eq!(status, 200, "{image}");
+    let image_id = image["imageId"].as_str().expect("image id");
+    let (status, listing) = server.listing(image_id, "section", "load@0x10000", json!({}));
+    assert_eq!(status, 200, "{listing}");
+    assert_eq!(mnemonics(&listing), ["push", "mov", "pop", "ret"]);
+    assert_eq!(listing["stop_reason"], "InputExhausted");
+    let (status, hex) = server.get(&format!(
+        "/api/images/{image_id}/hex?address=0x10000&length=64"
+    ));
+    assert_eq!(status, 200, "{hex}");
+    assert_eq!(base64_decode(hex["data"].as_str().expect("data")), code);
+}
+
+/// The strings of the bound ELF project have their text, read from the
+/// image the server holds: the file can be gone once the server has it.
+#[test]
+fn elf_project_strings_have_text() {
+    let bytes = shared_object();
+    let scratch = Scratch::new("strings");
+    let project = scratch.analyze("fake-shared", &bytes);
+    let server = UiServer::spawn(&["--project".as_ref(), project.as_os_str()]);
+    let id = encode_segment(&project.canonicalize().expect("project path"));
+    std::fs::remove_file(scratch.0.join("fake-shared")).expect("remove the file");
+
+    let (status, strings) = server.get(&format!("/api/projects/{id}/strings?limit=1000"));
+    assert_eq!(status, 200, "{strings}");
+    let entries = strings["strings"].as_array().expect("strings");
+    assert!(entries.len() > 2, "{strings}");
+    assert_eq!(strings["total"], entries.len(), "{strings}");
+    for entry in entries {
+        // The fixture maps each address to the same file offset.
+        let address = usize::from_str_radix(
+            entry["address"]
+                .as_str()
+                .and_then(|a| a.strip_prefix("0x"))
+                .expect("address"),
+            16,
+        )
+        .expect("hex address");
+        let length = entry["length"].as_u64().expect("length") as usize;
+        let text = std::str::from_utf8(&bytes[address..address + length]).expect("utf8");
+        assert_eq!(entry["text"], text, "{entry}");
+        assert!(entry["section"].is_string(), "{entry}");
+    }
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["text"] == "hello from damsel elf" && entry["section"] == ".rodata"),
+        "{strings}"
+    );
+}

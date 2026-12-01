@@ -144,6 +144,7 @@ test("rejected_file_offers_another_file", async () => {
     "Could not load notes.txt: unsupported input kind: unrecognized Mach-O magic.",
   );
   assert.match(failure.fix, /Mach-O/);
+  assert.match(failure.fix, /ELF64/);
   assert.equal(failure.recovery, "choose-file");
 });
 
@@ -302,6 +303,12 @@ test("rejected_file_hint_is_true_for_the_cause", async () => {
     ],
     ["invalid_args", "uploaded file is empty"],
     ["load_error", "object parse error: Invalid Mach-O load command"],
+    // An ELF for a machine the server does not decode, and a damaged ELF.
+    [
+      "unsupported_architecture",
+      "unsupported ELF machine 243; damsel reads ELF64 for x86_64 and arm64",
+    ],
+    ["malformed_input", "malformed ELF payload: Invalid ELF section header offset/size/alignment"],
   ];
   for (const [code, message] of causes) {
     assert.deepEqual(rejected(code, message), {
@@ -311,11 +318,15 @@ test("rejected_file_hint_is_true_for_the_cause", async () => {
     });
   }
 
-  // Not a Mach-O the page can load: say what it can load.
-  for (const kind of ["unrecognized Mach-O magic", "Elf64"]) {
-    assert.deepEqual(rejected("unsupported_input", `unsupported input kind: ${kind}`), {
-      message: `Could not load sample: unsupported input kind: ${kind}.`,
-      fix: "The web UI loads 64-bit Mach-O binaries for arm64 or arm64e. Choose another file.",
+  // Not a file the page can load (neither format, or a 32-bit ELF): say
+  // what it can load.
+  for (const cause of [
+    "unsupported input kind: unrecognized Mach-O magic",
+    "32-bit ELF is not supported; damsel reads ELF64",
+  ]) {
+    assert.deepEqual(rejected("unsupported_input", cause), {
+      message: `Could not load sample: ${cause}.`,
+      fix: "The web UI loads Mach-O binaries for arm64 or arm64e and ELF64 binaries for arm64 or x86_64. Choose another file.",
       recovery: "choose-file",
     });
   }
