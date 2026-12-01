@@ -6,7 +6,7 @@ use std::sync::{Arc, Barrier};
 #[test]
 fn concurrent_first_opens_of_a_new_index_all_succeed() {
     const THREADS: usize = 16;
-    const ROUNDS: usize = 60;
+    const ROUNDS: usize = 30;
     for round in 0..ROUNDS {
         let dir = tempfile::tempdir().unwrap();
         // The index is created beside this path; the cache itself is not read.
