@@ -921,7 +921,7 @@ function renderInspector() {
       ["Rendered", instruction.rendered],
     ]),
   );
-  blocks.push(renderObjectBlock("Operands", structuredOperandEntries(instruction)));
+  blocks.push(renderObjectBlock("Operands", structuredOperandEntries(instruction), [], ["value"]));
   blocks.push(renderReferenceBlock(instruction.references || []));
   blocks.push(renderObjectBlock("Annotations", instruction.annotations || []));
   blocks.push(renderObjectBlock("Recovered Values", instruction.recovered_values || [], ["value"]));
@@ -1623,9 +1623,19 @@ function renderReferenceBlock(references) {
   `;
 }
 
+// An exact unsigned value from the server ("0x..." string) in decimal. Any
+// other value is returned as it is.
+function exactDecimal(value) {
+  return typeof value === "string" && /^0x[0-9a-f]+$/i.test(value)
+    ? BigInt(value).toString(10)
+    : value;
+}
+
 // `hexKeys` names the keys of this block whose numbers are addresses even
-// though the key alone does not say so.
-function renderObjectBlock(title, entries, hexKeys = []) {
+// though the key alone does not say so. `decimalKeys` names the keys whose
+// values are quantities: the server sends a 64-bit one as an exact hex
+// string, and it is shown in decimal.
+function renderObjectBlock(title, entries, hexKeys = [], decimalKeys = []) {
   if (!entries.length) {
     return renderEmptyBlock(title, `No ${title.toLowerCase()} for the selected instruction.`);
   }
@@ -1643,7 +1653,12 @@ function renderObjectBlock(title, entries, hexKeys = []) {
                     ([key, value]) => `
                       <div class="detail-row">
                         <span class="detail-key">${escapeHtml(key)}</span>
-                        <span class="mono">${escapeHtml(formatValue(value, hexKeys.includes(key) ? "address" : key))}</span>
+                        <span class="mono">${escapeHtml(
+                          formatValue(
+                            decimalKeys.includes(key) ? exactDecimal(value) : value,
+                            hexKeys.includes(key) ? "address" : key,
+                          ),
+                        )}</span>
                       </div>
                     `,
                   )

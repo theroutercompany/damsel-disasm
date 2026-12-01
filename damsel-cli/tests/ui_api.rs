@@ -109,6 +109,17 @@ fn upload_fixture(client: &Client, server: &UiServer, name: &str) -> Value {
     response.json().expect("upload json")
 }
 
+/// A 64-bit value of a GUI route: an exact `"0x..."` string.
+fn wire_u64(value: &Value) -> u64 {
+    let text = value
+        .as_str()
+        .unwrap_or_else(|| panic!("expected a hex string, got {value}"));
+    let digits = text
+        .strip_prefix("0x")
+        .unwrap_or_else(|| panic!("expected a 0x prefix, got {text}"));
+    u64::from_str_radix(digits, 16).unwrap_or_else(|_| panic!("not hex: {text}"))
+}
+
 fn parse_json(response: Response) -> Value {
     response.json().expect("json body")
 }
@@ -124,7 +135,12 @@ fn ui_upload_returns_metadata_and_default_section() {
     assert_eq!(payload["architecture"], "arm64");
     assert_eq!(payload["defaultSection"], "__TEXT:__text");
     assert!(payload["imageId"].as_str().is_some());
-    assert!(payload["entryPoint"].is_number());
+    // 64-bit values travel as exact strings on the GUI routes.
+    assert!(
+        payload["entryPoint"]
+            .as_str()
+            .is_some_and(|entry| entry.starts_with("0x"))
+    );
     assert!(
         payload["sections"]
             .as_array()
@@ -150,9 +166,7 @@ fn ui_disasm_supports_section_symbol_and_address_targets() {
         .expect("section request");
     assert!(section_response.status().is_success());
     let section_json = parse_json(section_response);
-    let first_address = section_json["instructions"][0]["address"]
-        .as_u64()
-        .expect("section address");
+    let first_address = wire_u64(&section_json["instructions"][0]["address"]);
     assert!(
         section_json["analysis"]["summary"]["basic_block_count"]
             .as_u64()
@@ -193,10 +207,10 @@ fn ui_disasm_supports_section_symbol_and_address_targets() {
         .expect("address request");
     assert!(address_response.status().is_success());
     let address_json = parse_json(address_response);
-    assert_eq!(address_json["start_address"].as_u64(), Some(first_address));
+    assert_eq!(wire_u64(&address_json["start_address"]), first_address);
     assert_eq!(
-        address_json["instructions"][0]["address"].as_u64(),
-        Some(first_address)
+        wire_u64(&address_json["instructions"][0]["address"]),
+        first_address
     );
 
     let bounded_to = first_address + 0x10;
@@ -214,8 +228,8 @@ fn ui_disasm_supports_section_symbol_and_address_targets() {
         .expect("string window request");
     assert!(bounded_response.status().is_success());
     let bounded_json = parse_json(bounded_response);
-    assert_eq!(bounded_json["start_address"].as_u64(), Some(first_address));
-    assert_eq!(bounded_json["window_end"].as_u64(), Some(bounded_to));
+    assert_eq!(wire_u64(&bounded_json["start_address"]), first_address);
+    assert_eq!(wire_u64(&bounded_json["window_end"]), bounded_to);
 }
 
 #[test]

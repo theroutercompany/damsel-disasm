@@ -1245,8 +1245,10 @@ async fn upload_image(
                 "name": section.full_name(),
                 "shortName": section.name,
                 "segmentName": section.segment_name,
-                "address": section.address,
-                "size": section.size,
+                // 64-bit values as exact strings: see
+                // `output::render_disassembly_json_for_gui`.
+                "address": format!("{:#x}", section.address),
+                "size": format!("{:#x}", section.size),
                 "executable": section.executable,
             })
         })
@@ -1256,7 +1258,7 @@ async fn upload_image(
         "imageId": image_id,
         "fileName": file_name,
         "architecture": stored.image.architecture().to_string(),
-        "entryPoint": stored.image.entry_point(),
+        "entryPoint": stored.image.entry_point().map(|address| format!("{address:#x}")),
         "sections": sections,
         "defaultSection": default_section,
     })))
@@ -1562,7 +1564,7 @@ async fn disassemble_image(
         .as_ref()
         .map(|analysis| execution.view_with_analysis(analysis))
         .unwrap_or_else(|| execution.view());
-    let body = output::render_disassembly_json(
+    let body = output::render_disassembly_json_for_gui(
         view,
         output::DisassemblyRenderOptions {
             include_annotations: request.options.include_annotations,

@@ -534,10 +534,18 @@ fn section_disasm_is_capped() {
     let page = disasm(json!({ "limit": null }));
     assert_eq!(page["instruction_count"].as_u64(), Some(CAP), "limit null");
     assert_eq!(page["stop_reason"], "InstructionLimitReached");
-    let start = page["start_address"].as_u64().expect("start");
+    // 64-bit values travel as exact `"0x..."` strings on the GUI routes.
+    let wire_u64 = |value: &Value| {
+        let digits = value
+            .as_str()
+            .and_then(|text| text.strip_prefix("0x"))
+            .unwrap_or_else(|| panic!("expected a hex string, got {value}"));
+        u64::from_str_radix(digits, 16).expect("hex digits")
+    };
+    let start = wire_u64(&page["start_address"]);
     assert_eq!(
-        page["end_address"].as_u64(),
-        Some(start + CAP * 4),
+        wire_u64(&page["end_address"]),
+        start + CAP * 4,
         "end_address is the next decode address"
     );
 
