@@ -674,6 +674,11 @@ fn the_step_bound_is_enforced() {
     let (result, stats) = demangle_with_stats(ORDINARY, &small);
     assert_eq!(result, Err(Stop::Steps));
     assert_eq!(stats.steps, 64, "stops at the bound, not after it");
+    // The name needs more than 64 steps to parse, so it stops in the
+    // parser: nothing was printed, and no more nodes exist than steps
+    // were allowed. A bound that only the printer checks fails here.
+    assert_eq!(stats.bytes_written, 0);
+    assert!(stats.nodes <= 64, "{} nodes", stats.nodes);
 
     // The bound is exact: the steps the name needs are enough, one fewer
     // is not.
