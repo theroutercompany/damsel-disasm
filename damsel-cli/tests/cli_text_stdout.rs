@@ -540,6 +540,7 @@ mod stdout_packets {
 
     const F_GETFL: i32 = 3;
     const F_SETFL: i32 = 4;
+    const O_NONBLOCK: i32 = 0o4000;
     #[cfg(target_arch = "x86_64")]
     const O_DIRECT: i32 = 0o40000;
     #[cfg(target_arch = "aarch64")]
@@ -588,16 +589,26 @@ mod stdout_packets {
         let Some((reader, mut writer)) = packet_pipe() else {
             return false;
         };
-        // The writes run beside the read: a pipe that holds fewer than three
-        // packets would otherwise block the third write for ever.
-        let writes = std::thread::spawn(move || {
-            for line in ["one\n", "two\n", "three\n"] {
-                writer.write_all(line.as_bytes()).expect("write pipe");
+        // Two packets, both written before the first read: a pipe without
+        // packet mode then returns them in one read, every time. The writer
+        // does not block, so a pipe too small for two packets ends the probe
+        // (as "not supported") instead of hanging it.
+        // SAFETY: as in `packet_pipe`; only the status flags of an owned
+        // descriptor are read and set.
+        let nonblocking = unsafe {
+            let flags = fcntl(writer.as_raw_fd(), F_GETFL);
+            flags >= 0 && fcntl(writer.as_raw_fd(), F_SETFL, flags | O_NONBLOCK) == 0
+        };
+        if !nonblocking {
+            return false;
+        }
+        for line in ["one\n", "two\n"] {
+            if writer.write_all(line.as_bytes()).is_err() {
+                return false;
             }
-        });
-        let packets = read_packets(reader);
-        writes.join().expect("probe writer");
-        packets.count == 3
+        }
+        drop(writer);
+        read_packets(reader).count == 2
     }
 
     /// True where the write count can be measured. Where it cannot, a
