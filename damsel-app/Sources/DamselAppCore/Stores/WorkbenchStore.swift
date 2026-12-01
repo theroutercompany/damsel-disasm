@@ -3238,9 +3238,16 @@ public final class WorkbenchStore: ObservableObject {
         // The listing starts at the symbol. A row selected before stays
         // selected when the listing holds it, so the jump selects the
         // symbol itself.
-        if let first = disassembly?.instructions.first, selectedInstructionAddress != first.address {
-            selectionRevealRequest += 1
-            selectInstruction(first)
+        if let first = disassembly?.instructions.first {
+            if !visibleInstructions.contains(where: { $0.address == first.address }) {
+                // The filter stays through a decode and hides the
+                // symbol in the new listing.
+                clearInstructionFilter()
+            }
+            if selectedInstructionAddress != first.address {
+                selectionRevealRequest += 1
+                selectInstruction(first)
+            }
         }
         if let destination = activeAddressRoute {
             pushAddressRouteForNavigation(from: source, to: destination, clearsForward: true)

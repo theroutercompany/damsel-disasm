@@ -264,6 +264,25 @@ final class PaletteSymbolTests: XCTestCase {
         XCTAssertEqual(store.selectedInstructionAddress, 0x1000)
     }
 
+    /// A filter that hides the first row of the symbol is cleared, so
+    /// the jump shows the place it went to.
+    @MainActor
+    func testSymbolJumpClearsAFilterThatHidesTheSymbol() async throws {
+        let client = SymbolPaletteClient(answers: [:])
+        let store = symbolStore(client, gate: SymbolDelayGate())
+        try await store.runDisassembly()
+        store.instructionSearchMode = .filter
+        store.instructionFilterText = "1004"
+        XCTAssertEqual(store.visibleInstructions.map(\.address), [0x1004])
+
+        let jumped = await store.jumpToSymbol("_target")
+
+        XCTAssertTrue(jumped)
+        XCTAssertEqual(store.instructionFilterText, "")
+        XCTAssertEqual(store.visibleInstructions.first?.address, 0x2000)
+        XCTAssertEqual(store.selectedInstructionAddress, 0x2000)
+    }
+
     /// A symbol that does not decode leaves the listing, the controls
     /// and the Back stack as they were.
     @MainActor
