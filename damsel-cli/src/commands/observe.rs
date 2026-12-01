@@ -449,12 +449,32 @@ impl NameBudget {
     /// The budget of a report whose threads already hold the names they
     /// hold.
     pub(crate) fn after(threads: &[ThreadReport]) -> Self {
-        let _ = threads;
+        let held: u64 = threads.iter().map(held_name).sum();
         Self {
-            left: u64::MAX,
+            left: damsel_observe::FUNCTION_NAME_BUDGET.saturating_sub(held),
             dropped: 0,
         }
     }
+
+    /// `name`, when it fits in what is left.
+    fn take(&mut self, name: &str) -> Option<String> {
+        let bytes = name.len() as u64;
+        if bytes > self.left {
+            self.dropped += 1;
+            return None;
+        }
+        self.left -= bytes;
+        Some(name.to_string())
+    }
+}
+
+/// Bytes of the function name `thread` holds.
+fn held_name(thread: &ThreadReport) -> u64 {
+    thread
+        .place
+        .as_ref()
+        .and_then(|place| place.function.as_ref()?.name.as_ref())
+        .map_or(0, |name| name.len() as u64)
 }
 
 /// Name the threads at `placed` with the function `function_of` gives
@@ -465,20 +485,33 @@ fn name_threads(
     names: &mut NameBudget,
     mut function_of: impl FnMut(u64) -> Result<Option<(u64, Option<String>)>, String>,
 ) -> Result<(), String> {
-    let _ = &names;
+    // One question to the project per function, however many threads
+    // are in it; each thread gets a copy of the name while the budget
+    // lasts.
+    let mut known: HashMap<u64, Option<(u64, Option<String>)>> = HashMap::new();
     for index in placed {
+        let held = held_name(&threads[*index]);
         let Some(place) = threads[*index].place.as_mut() else {
             continue;
         };
         let Some(address) = place.static_address else {
             continue;
         };
-        let Some((start, name)) = function_of(address)? else {
+        let function = match known.get(&address) {
+            Some(function) => function,
+            None => {
+                let function = function_of(address)?;
+                known.entry(address).or_insert(function)
+            }
+        };
+        let Some((start, name)) = function else {
             continue;
         };
+        // The name this thread held goes back to the budget.
+        names.left = names.left.saturating_add(held);
         place.function = Some(FunctionName {
-            name,
-            address: start,
+            name: name.as_deref().and_then(|name| names.take(name)),
+            address: *start,
             offset: address - start,
             source: NameSource::Project,
         });
@@ -1091,9 +1124,11 @@ mod tests {
         );
         assert!(names.dropped > 0);
         // A thread past the budget keeps the project's function, unnamed.
-        let last = threads[99].place.as_ref().expect("place");
-        let function = last.function.as_ref().expect("function");
-        assert_eq!(function.name, None);
+        let function = threads
+            .iter()
+            .filter_map(|thread| thread.place.as_ref()?.function.as_ref())
+            .find(|function| function.name.is_none())
+            .expect("a thread past the budget");
         assert_eq!(function.source, NameSource::Project);
         assert_eq!((function.address, function.offset), (0x1000, 0x10));
         // One question to the project per function, however many threads.

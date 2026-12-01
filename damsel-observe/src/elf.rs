@@ -315,17 +315,23 @@ impl SymbolIndex {
     /// symbol of unknown size holds the addresses up to the next symbol,
     /// inside its own code range only.
     pub fn lookup(&self, static_address: u64) -> Option<SymbolHit> {
+        self.lookup_name(static_address)
+            .map(|(name, address, offset)| SymbolHit {
+                name: name.to_string(),
+                address,
+                offset,
+            })
+    }
+
+    /// As `lookup`, without copying the name: (name, address, offset).
+    pub fn lookup_name(&self, static_address: u64) -> Option<(&str, u64, u64)> {
         let nearest = self
             .symbols
             .partition_point(|symbol| symbol.0 <= static_address)
             .checked_sub(1)?;
         let hit = |index: usize| {
             let (address, _, name) = &self.symbols[index];
-            SymbolHit {
-                name: name.clone(),
-                address: *address,
-                offset: static_address - address,
-            }
+            (name.as_str(), *address, static_address - address)
         };
         let (address, size, _) = &self.symbols[nearest];
         if *size == 0 && self.in_one_code_range(*address, static_address) {

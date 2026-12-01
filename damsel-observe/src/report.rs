@@ -286,14 +286,14 @@ struct Placing {
 
 impl Placing {
     /// `name`, when its bytes fit in what is left for names.
-    fn name(&mut self, name: String) -> Option<String> {
+    fn name(&mut self, name: &str) -> Option<String> {
         let bytes = name.len() as u64;
         if bytes > self.names_left {
             self.names_dropped += 1;
             return None;
         }
         self.names_left -= bytes;
-        Some(name)
+        Some(name.to_string())
     }
 
     /// Take the work of trying `layout` on `mappings` mappings. False
@@ -463,11 +463,11 @@ fn place(
             static_address: Some(location.static_address),
             function: image
                 .symbols
-                .lookup(location.static_address)
-                .map(|hit| FunctionName {
-                    name: placing.name(hit.name),
-                    address: hit.address,
-                    offset: hit.offset,
+                .lookup_name(location.static_address)
+                .map(|(name, address, offset)| FunctionName {
+                    name: placing.name(name),
+                    address,
+                    offset,
                     source: NameSource::ElfSymbols,
                 }),
             unresolved: None,
