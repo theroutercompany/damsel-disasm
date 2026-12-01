@@ -114,6 +114,15 @@ pub fn ingest_projected_cache_image_with_options(
     ingest_image(store, &projected.image, analyzer_version, options, &source)
 }
 
+/// Identity of the bytes `image` was analyzed from: `sha256:<hex>` of
+/// the selected slice (the whole file for a thin Mach-O; the chosen
+/// architecture's slice of a universal file). `ingest_binary_image`
+/// stores it as the source's `content_hash`; compute it for a file on
+/// disk to see whether a project was made from that file.
+pub fn macho_content_identity(image: &BinaryImage) -> String {
+    damsel_project::content_identity(image.slice_bytes())
+}
+
 pub fn ingest_binary_image_with_options(
     store: &mut impl TypedStore,
     image: &BinaryImage,
@@ -128,7 +137,7 @@ pub fn ingest_binary_image_with_options(
     let source = SourceSpec {
         kind: AnalysisSourceKind::MachOImage,
         label,
-        content_hash: None,
+        content_hash: Some(macho_content_identity(image)),
         address_space: damsel_project::names::IMAGE_VMADDR,
         note_suffix: None,
     };

@@ -2,7 +2,7 @@
 
 mod support;
 
-use damsel_elf::{ElfImage, ingest_elf_image, load_bytes};
+use damsel_elf::{ElfImage, elf_content_identity, ingest_elf_image, load_bytes};
 use damsel_project::{AnalysisProjectMeta, Create, ProjectId, ProjectStore, open_store};
 use support::synth;
 
@@ -30,6 +30,12 @@ fn elf_file_records_the_sha256_of_the_file() {
         stored_identity(&image).as_deref(),
         Some("sha256:5e95394ba132e8abc330231573b8dc95c1b73deb7b6756655232e6e59c9c2781")
     );
+    // A reader computes the same identity from the file or the image.
+    assert_eq!(
+        stored_identity(&image),
+        Some(damsel_project::content_identity(&synth::static_exec()))
+    );
+    assert_eq!(stored_identity(&image), Some(elf_content_identity(&image)));
 }
 
 /// One changed byte gives another identity.

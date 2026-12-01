@@ -26,6 +26,14 @@ pub struct ElfIngestOutcome {
 
 const PASS: &str = "ingest_v1";
 
+/// Identity of the file `image` was loaded from: `sha256:<hex>` of the
+/// whole file. `ingest_elf_image` stores it as the source's
+/// `content_hash`; compute it for a file on disk to see whether a
+/// project was made from that file.
+pub fn elf_content_identity(image: &ElfImage) -> String {
+    damsel_project::content_identity(&image.data)
+}
+
 pub fn ingest_elf_image(
     store: &mut impl TypedStore,
     image: &ElfImage,
@@ -35,7 +43,7 @@ pub fn ingest_elf_image(
         source_id: 0,
         kind: AnalysisSourceKind::ElfObject,
         label: image.label().map(str::to_string),
-        content_hash: None,
+        content_hash: Some(elf_content_identity(image)),
         parent_source_id: None,
         address_spaces: vec![AddressSpaceId::new(damsel_project::names::ELF_VADDR)],
     })?;
