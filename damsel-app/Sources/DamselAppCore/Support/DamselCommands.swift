@@ -25,6 +25,7 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case showGraph = "view.show_graph"
     case showHex = "view.show_hex"
     case togglePseudocodeSplit = "view.toggle_pseudocode_split"
+    case toggleSymbolLabels = "view.toggle_symbol_labels"
     case copySelectedAddress = "edit.copy_selected_address"
     case copySelectedInstruction = "edit.copy_selected_instruction"
     case copySelectedRow = "edit.copy_selected_row"
@@ -312,6 +313,12 @@ public enum DamselCommandRegistry {
             title: "Split Listing and Pseudocode",
             menuPath: ["View"],
             shortcut: DamselCommandShortcut("2", modifiers: [.command, .option])
+        ),
+        // Shows the label lines of the listing, or hides them (MAC-F13).
+        DamselCommandDescriptor(
+            id: .toggleSymbolLabels,
+            title: "Show Symbol Labels",
+            menuPath: ["View"]
         ),
         DamselCommandDescriptor(
             id: .copySelectedAddress,

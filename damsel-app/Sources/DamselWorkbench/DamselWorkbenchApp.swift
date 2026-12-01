@@ -82,6 +82,9 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         if commandID == .togglePseudocodeSplit {
             menuItem.state = store.showsPseudocodeBesideListing ? .on : .off
         }
+        if commandID == .toggleSymbolLabels {
+            menuItem.state = store.showsSymbolLabels ? .on : .off
+        }
         menuItem.toolTip = availability.disabledReason
         return availability.isEnabled
     }
@@ -172,6 +175,11 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     @objc private func togglePseudocodeSplit(_ sender: Any?) {
         openMainWindow()
         store.togglePseudocodeSplit()
+    }
+
+    @objc private func toggleSymbolLabels(_ sender: Any?) {
+        openMainWindow()
+        store.toggleSymbolLabels()
     }
 
     /// Mouse buttons 4 and 5 and the swipe gesture go back and forward
@@ -438,6 +446,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         }
         menu.addItem(.separator())
         menu.addItem(commandMenuItem(.togglePseudocodeSplit, action: #selector(togglePseudocodeSplit(_:))))
+        menu.addItem(commandMenuItem(.toggleSymbolLabels, action: #selector(toggleSymbolLabels(_:))))
         return menu
     }
 

@@ -284,6 +284,7 @@ struct InstructionSurfaceView: View {
                 architecture: store.loadedImage?.architecture,
                 findMatches: store.findMatches,
                 bookmarkNames: store.bookmarks.namesByAddress,
+                showsLabels: store.showsSymbolLabels,
                 onSelect: { instruction in
                     store.selectInstruction(instruction)
                 },

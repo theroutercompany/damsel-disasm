@@ -14,6 +14,9 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
     /// The name of each bookmark by its address (MAC-F11). A row with a
     /// bookmark has a bar at its leading edge.
     var bookmarkNames: [UInt64: String]
+    /// Shows a label line above each instruction at the address of a
+    /// symbol (MAC-F13).
+    var showsLabels: Bool
     var onSelect: (InstructionRow) -> Void
     var routeForInstruction: (InstructionRow) -> WorkbenchRoute
     var onFollow: (InstructionRow) -> Void
@@ -57,6 +60,14 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         // Return and a double-click follow the row's target (MAC-F04).
         tableView.followSelection = {
             context.coordinator.followSelectedRow()
+        }
+        // The arrow keys step over the label lines, and a label line has
+        // no menu (MAC-F13).
+        tableView.moveSelection = { step in
+            context.coordinator.moveSelection(step)
+        }
+        tableView.isLabelRow = { row in
+            context.coordinator.layout.isLabelRow(row)
         }
         tableView.target = context.coordinator
         tableView.doubleAction = #selector(Coordinator.followClickedRow(_:))
@@ -172,7 +183,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         scrollView.backgroundColor = .textBackgroundColor
 
         context.coordinator.tableView = tableView
-        context.coordinator.instructions = instructions
+        context.coordinator.setListing(instructions, showsLabels: showsLabels)
         context.coordinator.selectedAddress = selectedAddress
         context.coordinator.revealRequest = revealRequest
         context.coordinator.architecture = architecture
@@ -189,19 +200,20 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             return
         }
 
-        let dataChanged = context.coordinator.instructions != instructions
+        // The rows of the table change with the instructions and when
+        // label lines come or go (MAC-F13).
+        let rowsChanged = context.coordinator.setListing(instructions, showsLabels: showsLabels)
         // A table that was just created shows its selection once: the
         // surface is rebuilt each time the user returns to it.
         let scrollsToSelection = context.coordinator.needsInitialScroll
             || InstructionTableScroll.shouldScrollToSelection(
                 previousSelection: context.coordinator.selectedAddress,
                 selection: selectedAddress,
-                rowsChanged: dataChanged,
+                rowsChanged: rowsChanged,
                 revealRequested: context.coordinator.revealRequest != revealRequest
             )
         context.coordinator.needsInitialScroll = false
         context.coordinator.revealRequest = revealRequest
-        context.coordinator.instructions = instructions
         context.coordinator.selectedAddress = selectedAddress
         context.coordinator.architecture = architecture
         let findMatchesChanged = context.coordinator.findMatches != findMatches
@@ -216,7 +228,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         context.coordinator.onToggleBookmark = onToggleBookmark
         context.coordinator.onRenameBookmark = onRenameBookmark
 
-        if dataChanged {
+        if rowsChanged {
             tableView.reloadData()
             // The old row numbers mean other instructions now.
             tableView.deselectAll(nil)
@@ -245,7 +257,15 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
     }
 
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate, NSMenuItemValidation {
-        var instructions: [InstructionRow] = []
+        /// The instructions the table shows. `setListing` changes them
+        /// together with `layout`.
+        private(set) var instructions: [InstructionRow] = []
+        private(set) var showsLabels = true
+        /// The rows of the table: the instructions and their label lines
+        /// (MAC-F13). A row number of the table is a row of this layout.
+        /// It is an index into `instructions` only after `layout` has
+        /// converted it.
+        private(set) var layout = ListingLayout.empty
         var selectedAddress: UInt64?
         var onSelect: (InstructionRow) -> Void
         var routeForInstruction: (InstructionRow) -> WorkbenchRoute
@@ -269,6 +289,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         private var suppressSelectionCallback = false
         private let rowFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
         private let headerFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
+        private let labelRowIdentifier = NSUserInterfaceItemIdentifier("label-line")
 
         init(
             onSelect: @escaping (InstructionRow) -> Void,
@@ -288,10 +309,46 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             self.onRenameBookmark = onRenameBookmark
         }
 
-        func numberOfRows(in tableView: NSTableView) -> Int {
-            instructions.count
+        /// Takes the instructions to show and builds their layout.
+        /// Returns true when the rows of the table changed: other
+        /// instructions, or label lines that came or went.
+        @discardableResult
+        func setListing(_ instructions: [InstructionRow], showsLabels: Bool) -> Bool {
+            let dataChanged = self.instructions != instructions
+            guard dataChanged || self.showsLabels != showsLabels else {
+                return false
+            }
+            let layout = ListingLayout(instructions: instructions, showsLabels: showsLabels)
+            // Without a label in the listing the choice changes no row.
+            let rowsChanged = dataChanged || layout != self.layout
+            self.instructions = instructions
+            self.showsLabels = showsLabels
+            self.layout = layout
+            return rowsChanged
         }
 
+        /// The instruction in a row of the table. Nil for a label line
+        /// and for a row outside the table.
+        private func instructionShown(atRow row: Int) -> InstructionRow? {
+            guard let index = layout.instructionIndex(atRow: row), instructions.indices.contains(index) else {
+                return nil
+            }
+            return instructions[index]
+        }
+
+        /// The instructions in rows of the table, in listing order. Label
+        /// lines are left out.
+        private func instructionsShown(inRows rows: IndexSet) -> [InstructionRow] {
+            layout.instructionIndexes(inRows: rows)
+                .filter { instructions.indices.contains($0) }
+                .map { instructions[$0] }
+        }
+
+        func numberOfRows(in tableView: NSTableView) -> Int {
+            layout.rowCount
+        }
+
+        /// A label line is as high as an instruction row.
         func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
             31
         }
@@ -301,7 +358,11 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             viewFor tableColumn: NSTableColumn?,
             row: Int
         ) -> NSView? {
-            guard instructions.indices.contains(row), let tableColumn else {
+            // A label line has no cells: its row view draws the text.
+            guard let index = layout.instructionIndex(atRow: row),
+                  instructions.indices.contains(index),
+                  let tableColumn
+            else {
                 return nil
             }
 
@@ -310,24 +371,83 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
                 ?? makeCell(identifier: identifier)
             configure(
                 cell: cell,
-                for: instructions[row],
+                for: instructions[index],
                 columnIdentifier: identifier,
-                isFindMatch: findMatches.contains(row),
-                bookmarkName: bookmarkNames[instructions[row].address]
+                // Find counts instructions, so it marks by index.
+                isFindMatch: findMatches.contains(index),
+                bookmarkName: bookmarkNames[instructions[index].address]
             )
             return cell
+        }
+
+        /// A label line has its own row view, across all columns. An
+        /// instruction row keeps the row view of the table.
+        func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+            guard let shown = layout.row(at: row),
+                  case .label(let index) = shown,
+                  instructions.indices.contains(index)
+            else {
+                return nil
+            }
+            let view = tableView.makeView(withIdentifier: labelRowIdentifier, owner: self) as? ListingLabelRowView
+                ?? ListingLabelRowView()
+            view.identifier = labelRowIdentifier
+            // The first row of the table stands under the header, which
+            // has a line of its own.
+            view.configure(
+                text: ListingLayout.labelText(for: instructions[index].labels),
+                showsSeparator: row > 0
+            )
+            return view
+        }
+
+        /// A label line is not an instruction, so it cannot be selected.
+        func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+            layout.instructionIndex(atRow: row) != nil
         }
 
         func tableViewSelectionDidChange(_ notification: Notification) {
             guard !suppressSelectionCallback,
                   let tableView,
-                  instructions.indices.contains(tableView.selectedRow)
+                  let instruction = instructionShown(atRow: tableView.selectedRow)
             else {
                 return
             }
-            let instruction = instructions[tableView.selectedRow]
             updateOperandKeys(for: instruction)
             onSelect(instruction)
+        }
+
+        /// Moves the selection one instruction up or down for an arrow
+        /// key, over a label line (MAC-F13). Returns false when the
+        /// table has no label line: then the table moves the selection.
+        func moveSelection(_ step: ListingLayout.Step) -> Bool {
+            guard let tableView, layout.hasLabelLines else {
+                return false
+            }
+            // Down goes on from the last selected row, Up from the first.
+            let selected = tableView.selectedRowIndexes
+            let from = step == .down ? selected.last : selected.first
+            if let target = layout.instructionRow(from: from, step) {
+                tableView.selectRowIndexes(IndexSet(integer: target), byExtendingSelection: false)
+                scrollToInstructionRow(target)
+            }
+            return true
+        }
+
+        /// Brings an instruction row into view, with its label line when
+        /// it has one. A row that is already in view stays where it is,
+        /// so a click on it does not move the listing under the pointer.
+        private func scrollToInstructionRow(_ row: Int) {
+            guard let tableView else {
+                return
+            }
+            if tableView.visibleRect.contains(tableView.rect(ofRow: row)) {
+                return
+            }
+            if layout.isLabelRow(row - 1) {
+                tableView.scrollRowToVisible(row - 1)
+            }
+            tableView.scrollRowToVisible(row)
         }
 
         /// Remembers what the selected instruction uses and redraws the
@@ -349,6 +469,8 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
                 return
             }
             // The table also keeps rows ready just outside the visible part.
+            // These are rows of the table, label lines included. A label
+            // line has no cells, so the reload leaves it as it is.
             let visible = tableView.rows(in: tableView.visibleRect.union(tableView.preparedContentRect))
             guard visible.length > 0 else {
                 return
@@ -364,13 +486,15 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
                 return
             }
 
-            let selectedRow = selectedAddress.flatMap { address in
+            let selectedIndex = selectedAddress.flatMap { address in
                 instructions.firstIndex(where: { $0.address == address })
             }
+            // The row of the table that shows the selected instruction.
+            let selectedRow = selectedIndex.flatMap { layout.row(ofInstruction: $0) }
 
             suppressSelectionCallback = true
             defer { suppressSelectionCallback = false }
-            updateOperandKeys(for: selectedRow.map { instructions[$0] })
+            updateOperandKeys(for: selectedIndex.map { instructions[$0] })
 
             if let selectedRow {
                 let indexSet = IndexSet(integer: selectedRow)
@@ -378,7 +502,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
                     tableView.selectRowIndexes(indexSet, byExtendingSelection: false)
                 }
                 if animated {
-                    tableView.scrollRowToVisible(selectedRow)
+                    scrollToInstructionRow(selectedRow)
                 }
             } else if tableView.selectedRow != -1 {
                 tableView.deselectAll(nil)
@@ -413,22 +537,23 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             writePasteboard(routeText(for: instruction))
         }
 
+        /// A double-click on a label line follows nothing.
         @objc func followClickedRow(_ sender: Any?) {
             guard let tableView,
-                  instructions.indices.contains(tableView.clickedRow)
+                  let instruction = instructionShown(atRow: tableView.clickedRow)
             else {
                 return
             }
-            onFollow(instructions[tableView.clickedRow])
+            onFollow(instruction)
         }
 
         func followSelectedRow() {
             guard let tableView,
-                  instructions.indices.contains(tableView.selectedRow)
+                  let instruction = instructionShown(atRow: tableView.selectedRow)
             else {
                 return
             }
-            onFollow(instructions[tableView.selectedRow])
+            onFollow(instruction)
         }
 
         @objc func followTarget(_ sender: Any?) {
@@ -499,7 +624,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             guard let tableView else {
                 return
             }
-            let rows = tableView.selectedRowIndexes.filter { instructions.indices.contains($0) }.map { instructions[$0] }
+            let rows = instructionsShown(inRows: tableView.selectedRowIndexes)
             guard let text = CopyFormatter.text(.listing, rows: rows, architecture: architecture) else {
                 return
             }
@@ -528,7 +653,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             let selected = tableView.selectedRowIndexes
             let clicked = tableView.clickedRow
             let rows = clicked >= 0 && !selected.contains(clicked) ? IndexSet(integer: clicked) : selected
-            return rows.filter { instructions.indices.contains($0) }.map { instructions[$0] }
+            return instructionsShown(inRows: rows)
         }
 
         private var clickedInstruction: InstructionRow? {
@@ -536,10 +661,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
                 return nil
             }
             let row = tableView.clickedRow >= 0 ? tableView.clickedRow : tableView.selectedRow
-            guard instructions.indices.contains(row) else {
-                return nil
-            }
-            return instructions[row]
+            return instructionShown(atRow: row)
         }
 
         private func writePasteboard(_ value: String) {
@@ -679,9 +801,75 @@ final class InstructionCellView: NSTableCellView {
     let bookmarkBar = NSView()
 }
 
+/// The row of a label line (MAC-F13): the names of the symbols at the
+/// address of the instruction below it, across all columns, under a
+/// thin line that marks where the symbol starts. The row draws its text
+/// and has no cells.
+final class ListingLabelRowView: NSTableRowView {
+    private let labelFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)
+    private var text = ""
+    private var showsSeparator = true
+
+    func configure(text: String, showsSeparator: Bool) {
+        self.text = text
+        self.showsSeparator = showsSeparator
+        toolTip = text
+        setAccessibilityLabel(text)
+        needsDisplay = true
+    }
+
+    /// The text is drawn in `draw`, so the row is not a layer that only
+    /// updates.
+    override var wantsUpdateLayer: Bool {
+        false
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+
+        if showsSeparator {
+            // The top edge has the lowest y in a flipped view.
+            let top = isFlipped ? bounds.minY : bounds.maxY - 1
+            NSColor.tertiaryLabelColor.setFill()
+            NSRect(x: bounds.minX, y: top, width: bounds.width, height: 1).fill(using: .sourceOver)
+        }
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: labelFont,
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: paragraph,
+        ]
+        let label = text as NSString
+        let height = ceil(label.size(withAttributes: attributes).height)
+        // The same inset as the text of a cell.
+        label.draw(
+            in: NSRect(
+                x: bounds.minX + 10,
+                y: bounds.midY - height / 2,
+                width: max(bounds.width - 20, 0),
+                height: height
+            ),
+            withAttributes: attributes
+        )
+    }
+
+    /// A label line never shows as selected.
+    override func drawSelection(in dirtyRect: NSRect) {}
+
+    /// No grid line between a label line and its instruction.
+    override func drawSeparator(in dirtyRect: NSRect) {}
+}
+
 private final class InstructionNSTableView: NSTableView {
     var copySelection: (() -> Void)?
     var followSelection: (() -> Void)?
+    /// Moves the selection for an arrow key. False leaves the key to the
+    /// table.
+    var moveSelection: ((ListingLayout.Step) -> Bool)?
+    /// True for a row that shows a label line.
+    var isLabelRow: ((Int) -> Bool)?
 
     override func keyDown(with event: NSEvent) {
         // Return and Enter without a modifier follow the selected row.
@@ -689,6 +877,12 @@ private final class InstructionNSTableView: NSTableView {
         let isReturn = event.keyCode == 36 || event.keyCode == 76
         if isReturn, modifiers.isEmpty {
             followSelection?()
+            return
+        }
+        // Up and Down without a modifier step over the label lines.
+        if modifiers.isEmpty,
+           let step = ListingLayout.Step(keyCode: event.keyCode),
+           moveSelection?(step) == true {
             return
         }
         super.keyDown(with: event)
@@ -702,6 +896,10 @@ private final class InstructionNSTableView: NSTableView {
         let point = convert(event.locationInWindow, from: nil)
         let row = row(at: point)
         if row >= 0 {
+            // A label line is not an instruction and has no menu.
+            if isLabelRow?(row) == true {
+                return nil
+            }
             // A click inside the selection keeps it, so the menu can act
             // on every selected row.
             if !selectedRowIndexes.contains(row) {
