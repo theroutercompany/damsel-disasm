@@ -29,13 +29,32 @@ pub struct Demangled {
     pub is_thunk: bool,
 }
 
+/// The version of the text [`demangle`] gives. It changes whenever the
+/// text of some name can change: a change to this module's reading, or
+/// another version of the demangler. Stored names carry it.
+pub const VERSION: u32 = 1;
+
+/// The longest name [`demangle`] reads, in bytes (the same bound as the
+/// navigation index puts on a name it renders).
+pub const MAX_MANGLED_BYTES: usize = 4096;
+
 /// Demangle a Swift symbol with the Swift project's own demangler (as
 /// vendored by `symbolic-demangle`). Returns `None` for a name that is
 /// not a Swift mangling (`_$s` or `$s` prefix, ASCII letters, digits,
-/// `_` and `$` only) or that the demangler cannot read.
+/// `_` and `$` only), that is longer than [`MAX_MANGLED_BYTES`], or
+/// that the demangler cannot read. The demangler gives at most 4,096
+/// bytes of text, so the reading is bounded too.
+///
+/// The demangler is C++ and checks itself with `assert`. It is called
+/// only in a build that compiled it with asserts off (see `build.rs`);
+/// in any other build every name stays mangled.
 pub fn demangle(mangled: &str) -> Option<Demangled> {
     use symbolic_common::{Language, Name, NameMangling};
     use symbolic_demangle::{Demangle, DemangleOptions};
+
+    if !cfg!(swift_demangler_asserts_off) || mangled.len() > MAX_MANGLED_BYTES {
+        return None;
+    }
 
     let rest = mangled
         .strip_prefix("_$s")
@@ -253,6 +272,19 @@ mod tests {
             cfg!(swift_demangler_asserts_off),
             "the build did not confirm that the Swift demangler has asserts off"
         );
+    }
+
+    /// A name over the bound is not read, whatever it would read as.
+    #[test]
+    fn a_name_over_the_length_bound_is_not_read() {
+        let named = |module: &str| format!("_$s{}{module}3fooyyF", module.len());
+        let fits = named(&"M".repeat(MAX_MANGLED_BYTES - 14));
+        assert_eq!(fits.len(), MAX_MANGLED_BYTES);
+        let over = named(&"M".repeat(MAX_MANGLED_BYTES - 13));
+        assert_eq!(over.len(), MAX_MANGLED_BYTES + 1);
+        // The one that fits is read (its text is under the output bound).
+        assert!(demangle(&fits).is_some());
+        assert!(demangle(&over).is_none());
     }
 
     #[test]

@@ -132,6 +132,13 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
+- A malformed Swift symbol name no longer ends the process. The Swift
+  demangler damsel uses checks itself with C++ `assert`, and a name
+  that no compiler emits could fail one, which stopped the CLI or the
+  server while it rendered names. It is now built with asserts off, the
+  build checks that this held and leaves Swift names mangled when it
+  did not, and a name over 4,096 bytes is not demangled. This lowers
+  the risk and does not bound it: see #355 for the remaining work.
 - Readable Swift names (the `swift` command, the `functions` listing)
   are now read by the Swift project's own demangler (vendored by the
   `symbolic-demangle` crate) and no longer name a different entity. The

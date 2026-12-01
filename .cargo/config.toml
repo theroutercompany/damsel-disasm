@@ -11,3 +11,11 @@ rustflags = [
   "-L",
   "native=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/lib",
 ]
+
+# The Swift demangler that `symbolic-demangle` vendors is C++ and ends
+# the process on a failed `assert`; a malformed name can fail one. It is
+# built with asserts off. `damsel-recon-catalog/build.rs` checks that
+# this flag reached the build and turns Swift demangling off when it did
+# not (for example when the environment sets its own CXXFLAGS).
+[env]
+CXXFLAGS = "-DNDEBUG"
