@@ -169,6 +169,12 @@ pub(crate) fn trusted_dir(dir: &Path, uid: Option<u32>) -> bool {
     }
 }
 
+/// Whether group `gid` is the private group of user `uid`, from the
+/// text of `/etc/passwd` and `/etc/group`.
+pub(crate) fn private_group(_gid: u32, _uid: u32, _passwd: &str, _group: &str) -> bool {
+    false
+}
+
 /// The project directory beside the file at `path`, when it holds a
 /// project.
 ///
@@ -745,7 +751,7 @@ fn check_text(tools: &[ToolReport], settings: &KernelSettings, access: Option<&A
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{beside_project, owned_by, shown, trusted_dir};
+    use super::{beside_project, owned_by, private_group, shown, trusted_dir};
 
     #[test]
     fn text_that_could_drive_a_terminal_is_escaped() {
@@ -773,6 +779,9 @@ mod tests {
         let open = base.join("open");
         let project = open.join("app.damsel");
         std::fs::create_dir_all(&project).expect("create");
+        for dir in [&base, &open, &project] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
         let own = std::fs::metadata(&project).expect("metadata").uid();
         if !trusted_dir(&base, Some(own)) {
             // The temporary directory itself is not trusted here (for
@@ -788,11 +797,23 @@ mod tests {
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).expect("chmod");
         assert!(trusted_dir(&project, Some(own)));
 
-        // A link is never trusted, whatever it points at.
-        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        // The project directory itself is never open to others, sticky
+        // or not: another user could add files beside the store.
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o1777))
+            .expect("chmod");
+        assert!(!trusted_dir(&project, Some(own)));
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        // A link is never trusted, even to a trusted directory, and
+        // neither is a path that ends in one with `/` or `/.`.
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         let link = base.join("link");
         std::os::unix::fs::symlink(&project, &link).expect("link");
+        assert!(trusted_dir(&project, Some(own)));
         assert!(!trusted_dir(&link, Some(own)));
+        let text = link.to_str().expect("utf-8");
+        assert!(!trusted_dir(std::path::Path::new(&format!("{text}/")), Some(own)));
+        assert!(!trusted_dir(std::path::Path::new(&format!("{text}/.")), Some(own)));
         std::fs::remove_dir_all(&base).expect("remove");
     }
 
@@ -806,11 +827,16 @@ mod tests {
             std::process::id(),
             std::thread::current().id()
         ));
+        use std::os::unix::fs::PermissionsExt;
         let kept = base.join("kept/lib.so.damsel");
         std::fs::create_dir_all(&kept).expect("create");
         std::fs::write(kept.join("project.db"), b"").expect("store");
         let other = base.join("other");
         std::fs::create_dir_all(&other).expect("create");
+        // Whatever the umask: the checks below need a trusted project.
+        for dir in [&base, &base.join("kept"), &kept, &other] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
         std::fs::write(other.join("lib.so"), b"").expect("file");
         std::os::unix::fs::symlink(&kept, other.join("lib.so.damsel")).expect("link");
 
@@ -830,7 +856,63 @@ mod tests {
             assert!(!trusted_dir(&other.join("lib.so.damsel"), Some(own)));
             assert!(!trusted_dir(std::path::Path::new("relative/dir"), Some(own)));
         }
+
+        // A real path that is not UTF-8 would not survive the text the
+        // project is carried in: no project is taken for it.
+        use std::os::unix::ffi::OsStrExt;
+        let odd = std::ffi::OsStr::from_bytes(b"\xff");
+        let odd_dir = base.join("odd");
+        std::fs::create_dir_all(odd_dir.join(std::ffi::OsStr::from_bytes(b"\xff.damsel")))
+            .expect("create");
+        std::fs::write(
+            odd_dir
+                .join(std::ffi::OsStr::from_bytes(b"\xff.damsel"))
+                .join("project.db"),
+            b"",
+        )
+        .expect("store");
+        std::fs::write(odd_dir.join(odd), b"").expect("file");
+        // Reached through a link from a file of an ordinary name.
+        std::os::unix::fs::symlink(
+            odd_dir.join(std::ffi::OsStr::from_bytes(b"\xff.damsel")),
+            other.join("lib2.so.damsel"),
+        )
+        .expect("link");
+        std::fs::write(other.join("lib2.so"), b"").expect("file");
+        assert!(beside_project(&other.join("lib2.so")).is_none());
         std::fs::remove_dir_all(&base).expect("remove");
+    }
+
+    #[test]
+    fn a_group_is_private_when_it_is_the_user_s_own_and_no_one_else_s() {
+        let passwd = "root:x:0:0:root:/root:/bin/bash\n\
+                      rex:x:1000:1000:Rex:/home/rex:/bin/bash\n\
+                      ann:x:1001:100:Ann:/home/ann:/bin/bash\n\
+                      bob:x:1002:100:Bob:/home/bob:/bin/bash\n\
+                      eve:x:1003:1004::/home/eve:/bin/sh\n\
+                      mal:x:1005:1000::/home/mal:/bin/sh\n";
+        let group = "root:x:0:\n\
+                     users:x:100:\n\
+                     rex:x:1000:\n\
+                     ann:x:1001:\n\
+                     eve:x:1003:\n\
+                     shared:x:1004:\n\
+                     dev:x:1006:rex,ann\n\
+                     solo:x:1007:rex\n";
+        // Rex's own group, but another user has it as primary group.
+        assert!(!private_group(1000, 1000, passwd, group));
+        let passwd_alone = passwd.replace("mal:x:1005:1000", "mal:x:1005:1005");
+        assert!(private_group(1000, 1000, &passwd_alone, group));
+        assert!(private_group(0, 0, passwd, group));
+        // A shared primary group.
+        assert!(!private_group(100, 1001, passwd, group));
+        // A group with members, a group named for someone else.
+        assert!(!private_group(1006, 1000, passwd, group));
+        assert!(!private_group(1007, 1000, passwd, group));
+        assert!(!private_group(1004, 1003, passwd, group));
+        // Unknown user or group.
+        assert!(!private_group(1000, 4242, passwd, group));
+        assert!(!private_group(4242, 1000, passwd, group));
     }
     use std::os::unix::fs::MetadataExt;
 
