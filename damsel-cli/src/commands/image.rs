@@ -2,6 +2,8 @@ use super::common::{
     CliRunError, ImportSortArg, SectionSortArg, SymbolSortArg, contains_case_insensitive,
     load_image, sort_imports, sort_sections, sort_symbols,
 };
+use super::listing::{REGEX_HELP, SMART_CASE_HELP};
+use super::name_filter::{CaseMode, NameMatcher};
 use crate::output;
 use clap::{Args, ValueEnum};
 use damsel_core::{
@@ -293,6 +295,17 @@ pub(crate) struct SymbolsArgs {
     name: Option<String>,
     #[arg(long, value_enum)]
     sort: Option<SymbolSortArg>,
+    #[arg(long, help = REGEX_HELP)]
+    regex: bool,
+    #[arg(
+        short = 'i',
+        long,
+        conflicts_with = "smart_case",
+        help = "Match the name filter without regard to case (Unicode; --name alone ignores ASCII case)"
+    )]
+    ignore_case: bool,
+    #[arg(short = 'S', long, help = SMART_CASE_HELP)]
+    smart_case: bool,
 }
 
 pub(crate) fn handle_symbols(
@@ -306,7 +319,20 @@ pub(crate) fn handle_symbols(
         section,
         name,
         sort,
+        regex,
+        ignore_case,
+        smart_case,
     } = args;
+    // `--name` has always ignored ASCII case here; that stays the default.
+    let name = name
+        .map(|pattern| {
+            NameMatcher::new(
+                &pattern,
+                regex,
+                CaseMode::from_flags(ignore_case, smart_case, CaseMode::AsciiInsensitive),
+            )
+        })
+        .transpose()?;
     let image = load_image(path)?;
     let mut symbols = image.symbols().to_vec();
     if defined {
@@ -323,8 +349,8 @@ pub(crate) fn handle_symbols(
                 .is_some_and(|value| contains_case_insensitive(value, &section))
         });
     }
-    if let Some(name) = name {
-        symbols.retain(|symbol| contains_case_insensitive(&symbol.name, &name));
+    if let Some(matcher) = name {
+        symbols.retain(|symbol| matcher.is_match(&symbol.name));
     }
     if let Some(sort) = sort {
         sort_symbols(&mut symbols, sort);

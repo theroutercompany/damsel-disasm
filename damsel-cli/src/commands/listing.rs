@@ -2,6 +2,7 @@ use super::common::{
     AnalysisProjectMetaShim, CliRunError, ProjectImageSource, analyzer_version, load_project_image,
     map_store_error, parse_address, project_image_source, project_json, resolve_project_dir,
 };
+use super::name_filter::{CaseMode, NameMatcher, split_kind_list};
 use crate::output;
 use clap::Args;
 use std::path::PathBuf;
@@ -14,21 +15,81 @@ pub(crate) struct SearchArgs {
     pub(crate) query: String,
     #[arg(
         long,
-        help = "Restrict to one kind (function, symbol, import, section, string)"
+        help = "Restrict to kinds, comma-separated (function, symbol, import, section, string, comment, tag)"
     )]
     pub(crate) kind: Option<String>,
     #[arg(long, help = "Maximum rows to print")]
     pub(crate) limit: Option<usize>,
+    #[arg(long, help = "Treat the query as a regular expression (unanchored)")]
+    pub(crate) regex: bool,
+    #[arg(short = 'i', long, conflicts_with = "smart_case", help = IGNORE_CASE_HELP)]
+    pub(crate) ignore_case: bool,
+    #[arg(short = 'S', long, help = SMART_CASE_HELP)]
+    pub(crate) smart_case: bool,
 }
 
+/// Help text shared by the name filters of the listing commands.
+pub(crate) const REGEX_HELP: &str = "Treat the name filter as a regular expression (unanchored)";
+pub(crate) const IGNORE_CASE_HELP: &str = "Match the name filter without regard to case";
+pub(crate) const SMART_CASE_HELP: &str =
+    "Match without regard to case unless the filter has an upper-case letter";
+
+/// Kinds `search --kind` knows.
+const SEARCH_KINDS: [&str; 7] = [
+    "function", "symbol", "import", "section", "string", "comment", "tag",
+];
+
 pub(crate) fn handle_search(
-    project: PathBuf,
-    query: &str,
-    kind_filter: Option<String>,
-    limit: Option<usize>,
+    args: SearchArgs,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
     use damsel_project::{Create, ProjectStore, function_summaries, open_store};
+
+    let SearchArgs {
+        project,
+        query,
+        kind: kind_filter,
+        limit,
+        regex,
+        ignore_case,
+        smart_case,
+    } = args;
+    let query = query.as_str();
+    let matcher = NameMatcher::ranking(
+        query,
+        regex,
+        CaseMode::from_flags(ignore_case, smart_case, CaseMode::Sensitive),
+    )?;
+    let kinds: Option<Vec<String>> = kind_filter.as_deref().map(split_kind_list);
+    if let Some(kinds) = &kinds {
+        let unknown: Vec<&str> = kinds
+            .iter()
+            .map(String::as_str)
+            .filter(|kind| !SEARCH_KINDS.contains(kind))
+            .collect();
+        if !unknown.is_empty() {
+            eprintln!(
+                "warning: unknown search kind {}; known kinds: {}",
+                unknown
+                    .iter()
+                    .map(|kind| format!("`{kind}`"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                SEARCH_KINDS.join(", ")
+            );
+        }
+    }
+    let wants = |kind: &str| {
+        kinds
+            .as_ref()
+            .is_none_or(|kinds| kinds.iter().any(|want| want == kind))
+    };
+    // Annotation kinds are searched only when `--kind` names them.
+    let wants_annotation = |kind: &str| {
+        kinds
+            .as_ref()
+            .is_some_and(|kinds| kinds.iter().any(|want| want == kind))
+    };
 
     let project_dir = resolve_project_dir(&project)?;
     let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
@@ -50,24 +111,15 @@ pub(crate) fn handle_search(
         address: Option<u64>,
     }
     let mut rows: Vec<Row> = Vec::new();
-    let mut push = |rank: u8,
-                    kind_priority: u8,
+    let mut push = |kind_priority: u8,
                     kind: &'static str,
                     name: &str,
                     object: String,
                     address: Option<u64>| {
-        if let Some(want) = &kind_filter {
-            if want != kind {
-                return;
-            }
+        if !wants(kind) {
+            return;
         }
-        let rank = if name == query {
-            0
-        } else if name.starts_with(query) {
-            rank.min(1)
-        } else if name.contains(query) {
-            2
-        } else {
+        let Some(rank) = matcher.rank(name) else {
             return;
         };
         rows.push(Row {
@@ -84,7 +136,6 @@ pub(crate) fn handle_search(
     for f in function_summaries(&store).map_err(map_store_error)? {
         if let Some(name) = &f.name {
             push(
-                u8::MAX,
                 0,
                 "function",
                 name,
@@ -101,7 +152,6 @@ pub(crate) fn handle_search(
         match object.kind() {
             "symbol" if fact.kind.as_str() == "symbol" => {
                 push(
-                    u8::MAX,
                     1,
                     "symbol",
                     object.key(),
@@ -111,7 +161,6 @@ pub(crate) fn handle_search(
             }
             "import" if fact.kind.as_str() == "import" => {
                 push(
-                    u8::MAX,
                     2,
                     "import",
                     object.key(),
@@ -121,7 +170,6 @@ pub(crate) fn handle_search(
             }
             "section" if fact.kind.as_str() == "byte_class" => {
                 push(
-                    u8::MAX,
                     3,
                     "section",
                     object.key(),
@@ -150,7 +198,6 @@ pub(crate) fn handle_search(
             let len: usize = len_part.parse().unwrap_or(0);
             if let Some(value) = image.read_c_string_at_address(address, len.saturating_add(1)) {
                 push(
-                    u8::MAX,
                     4,
                     "string",
                     &value,
@@ -161,8 +208,38 @@ pub(crate) fn handle_search(
         }
     }
 
+    // Comments (5) and tags (6): the annotation text is the name.
+    if wants_annotation("comment") || wants_annotation("tag") {
+        for record in damsel_project::list_annotations(&store).map_err(map_store_error)? {
+            let (kind, kind_priority) = match record.kind.as_str() {
+                "comment" => ("comment", 5),
+                "tag" => ("tag", 6),
+                _ => continue,
+            };
+            if !wants_annotation(kind) {
+                continue;
+            }
+            let address = record
+                .object_id
+                .key()
+                .strip_prefix("0x")
+                .and_then(|hex| u64::from_str_radix(hex, 16).ok());
+            push(
+                kind_priority,
+                kind,
+                &record.value,
+                record.object_id.as_str().to_string(),
+                address,
+            );
+        }
+    }
+
     rows.sort();
-    rows.dedup_by(|a, b| a.object == b.object && a.rank == b.rank);
+    // Rows of the built-in kinds with the same object always share kind and
+    // name, so the extra keys only keep distinct comments and tags apart.
+    rows.dedup_by(|a, b| {
+        a.object == b.object && a.rank == b.rank && a.kind == b.kind && a.name == b.name
+    });
     let total = rows.len();
     let truncated = limit.is_some_and(|l| rows.len() > l);
     if let Some(limit) = limit {
@@ -213,17 +290,39 @@ pub(crate) struct StringsArgs {
     pub(crate) min_len: Option<usize>,
     #[arg(long, help = "Maximum rows to print")]
     pub(crate) limit: Option<usize>,
+    #[arg(long, help = REGEX_HELP)]
+    pub(crate) regex: bool,
+    #[arg(short = 'i', long, conflicts_with = "smart_case", help = IGNORE_CASE_HELP)]
+    pub(crate) ignore_case: bool,
+    #[arg(short = 'S', long, help = SMART_CASE_HELP)]
+    pub(crate) smart_case: bool,
 }
 
 pub(crate) fn handle_strings(
-    project: PathBuf,
-    name_filter: Option<String>,
-    class_filter: Option<String>,
-    min_len: Option<usize>,
-    limit: Option<usize>,
+    args: StringsArgs,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
     use damsel_project::{Create, ProjectStore, open_store};
+
+    let StringsArgs {
+        project,
+        name: name_filter,
+        class: class_filter,
+        min_len,
+        limit,
+        regex,
+        ignore_case,
+        smart_case,
+    } = args;
+    let name_filter = name_filter
+        .map(|pattern| {
+            NameMatcher::new(
+                &pattern,
+                regex,
+                CaseMode::from_flags(ignore_case, smart_case, CaseMode::Sensitive),
+            )
+        })
+        .transpose()?;
 
     let project_dir = resolve_project_dir(&project)?;
     let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
@@ -300,9 +399,9 @@ pub(crate) fn handle_strings(
                     return None;
                 }
             }
-            if let Some(pattern) = &name_filter {
+            if let Some(matcher) = &name_filter {
                 let Some(v) = &value else { return None };
-                if !v.contains(pattern.as_str()) {
+                if !matcher.is_match(v) {
                     return None;
                 }
             }
@@ -352,21 +451,36 @@ pub(crate) struct XrefsArgs {
     pub(crate) to: Option<u64>,
     #[arg(long, value_parser = parse_address, help = "Source address (0x…); references FROM it")]
     pub(crate) from: Option<u64>,
-    #[arg(long, help = "Filter by xref kind (call, branch, data, import, …)")]
+    #[arg(
+        long,
+        help = "Keep xref kinds, comma-separated (call, branch, data, import, …)"
+    )]
     pub(crate) kind: Option<String>,
+    #[arg(long, help = "Drop xref kinds, comma-separated")]
+    pub(crate) exclude_kind: Option<String>,
     #[arg(long, help = "Maximum rows to print")]
     pub(crate) limit: Option<usize>,
 }
 
 pub(crate) fn handle_xrefs(
-    project: PathBuf,
-    to: Option<u64>,
-    from: Option<u64>,
-    kind_filter: Option<String>,
-    limit: Option<usize>,
+    args: XrefsArgs,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
     use damsel_project::{Create, ProjectStore, function_summaries, open_store};
+
+    let XrefsArgs {
+        project,
+        to,
+        from,
+        kind,
+        exclude_kind,
+        limit,
+    } = args;
+    let keep_kinds: Option<Vec<String>> = kind.as_deref().map(split_kind_list);
+    let drop_kinds: Vec<String> = exclude_kind
+        .as_deref()
+        .map(split_kind_list)
+        .unwrap_or_default();
 
     if to.is_none() && from.is_none() {
         return Err(CliRunError::invalid_args(
@@ -425,10 +539,13 @@ pub(crate) fn handle_xrefs(
                 continue;
             }
         }
-        if let Some(kind_want) = &kind_filter {
-            if kind != kind_want.as_str() {
+        if let Some(keep) = &keep_kinds {
+            if !keep.iter().any(|want| want == kind) {
                 continue;
             }
+        }
+        if drop_kinds.iter().any(|drop| drop == kind) {
+            continue;
         }
         rows.push((from_addr, kind.to_string(), target.to_string()));
     }
@@ -479,15 +596,37 @@ pub(crate) struct FunctionsArgs {
     pub(crate) name: Option<String>,
     #[arg(long, help = "Maximum rows to print")]
     pub(crate) limit: Option<usize>,
+    #[arg(long, help = REGEX_HELP)]
+    pub(crate) regex: bool,
+    #[arg(short = 'i', long, conflicts_with = "smart_case", help = IGNORE_CASE_HELP)]
+    pub(crate) ignore_case: bool,
+    #[arg(short = 'S', long, help = SMART_CASE_HELP)]
+    pub(crate) smart_case: bool,
 }
 
 pub(crate) fn handle_functions(
-    project: PathBuf,
-    name_filter: Option<String>,
-    limit: Option<usize>,
+    args: FunctionsArgs,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
     use damsel_project::{Create, ProjectStore, function_summaries, open_store};
+
+    let FunctionsArgs {
+        project,
+        name: name_filter,
+        limit,
+        regex,
+        ignore_case,
+        smart_case,
+    } = args;
+    let name_filter = name_filter
+        .map(|pattern| {
+            NameMatcher::new(
+                &pattern,
+                regex,
+                CaseMode::from_flags(ignore_case, smart_case, CaseMode::Sensitive),
+            )
+        })
+        .transpose()?;
 
     let project_dir = resolve_project_dir(&project)?;
     let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
@@ -498,12 +637,8 @@ pub(crate) fn handle_functions(
     )
     .map_err(map_store_error)?;
     let mut summaries = function_summaries(&store).map_err(map_store_error)?;
-    if let Some(pattern) = &name_filter {
-        summaries.retain(|f| {
-            f.name
-                .as_deref()
-                .is_some_and(|n| n.contains(pattern.as_str()))
-        });
+    if let Some(matcher) = &name_filter {
+        summaries.retain(|f| f.name.as_deref().is_some_and(|n| matcher.is_match(n)));
     }
     let total = summaries.len();
     let truncated = limit.is_some_and(|l| summaries.len() > l);
