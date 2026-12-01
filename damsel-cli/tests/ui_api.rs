@@ -871,3 +871,60 @@ fn base64_decode(text: &str) -> Vec<u8> {
     }
     out
 }
+
+/// The project cross-reference and string routes: exact answers, so a
+/// change of where they read from cannot change what they say.
+#[test]
+fn ui_project_xrefs_and_strings_answers_are_pinned() {
+    let server = UiServer::spawn();
+    let client = server.client();
+    let dir = std::env::temp_dir().join(format!("damsel-ui-xrefs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let project = analyze_fixture(&dir, "arm64-symbolized");
+    let project_id = encode_segment(&project.display().to_string());
+    let get = |route: &str| {
+        let response = client
+            .get(format!(
+                "{}/api/projects/{}/{route}",
+                server.base_url, project_id
+            ))
+            .send()
+            .expect("project request");
+        let status = response.status();
+        (status, parse_json(response))
+    };
+
+    let one_call = serde_json::json!({
+        "count": 1,
+        "xrefs": [{ "from": "0x100000488", "kind": "call", "to": "function:0x1000004a0" }],
+    });
+    // Twice: the second request finds the index the first one built.
+    for _ in 0..2 {
+        let (status, xrefs) = get("xrefs?to=0x1000004a0");
+        assert!(status.is_success());
+        assert_eq!(xrefs, one_call);
+    }
+    // Decimal is the same address.
+    assert_eq!(get("xrefs?to=4294968480").1, one_call);
+    // Nothing refers to this address.
+    assert_eq!(
+        get("xrefs?to=0x100000464").1,
+        serde_json::json!({ "count": 0, "xrefs": [] })
+    );
+    let (status, error) = get("xrefs");
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(error["code"], "invalid_args");
+
+    let one_string = serde_json::json!({
+        "count": 1,
+        "strings": [{ "address": "0x100000500", "kind": "utf8", "object": "string:0x100000500" }],
+    });
+    assert_eq!(get("strings").1, one_string);
+    assert_eq!(get("strings?limit=5").1, one_string);
+    assert_eq!(
+        get("strings?limit=0").1,
+        serde_json::json!({ "count": 0, "strings": [] })
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
