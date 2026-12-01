@@ -25,6 +25,7 @@ damsel-project = { path = "../damsel-project" }
 [dev-dependencies]
 criterion.workspace = true
 tempfile.workspace = true
+rusqlite.workspace = true
 
 [[bench]]
 name = "decode_bench"
