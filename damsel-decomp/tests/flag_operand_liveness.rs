@@ -66,6 +66,7 @@ const ADDS_W2_W0_1: [u8; 4] = [0x02, 0x04, 0x00, 0x31]; // adds w2, w0, #1
 const SUBS_W0_W0_1: [u8; 4] = [0x00, 0x04, 0x00, 0x71]; // subs w0, w0, #1
 const SUBS_X2_X2_16: [u8; 4] = [0x42, 0x40, 0x00, 0xf1]; // subs x2, x2, #16
 const CMP_W0_1: [u8; 4] = [0x1f, 0x04, 0x00, 0x71]; // cmp w0, #1
+const MOV_W1_2: [u8; 4] = [0x41, 0x00, 0x80, 0x52]; // mov w1, #2
 const MOV_X0_2: [u8; 4] = [0x40, 0x00, 0x80, 0xd2]; // mov x0, #2
 
 #[test]
@@ -106,4 +107,14 @@ fn operand_written_before_the_branch_is_not_resolved() {
     // cmp eax, 1; mov al, 2; je
     let line = x86_condition_line(&[0x83, 0xf8, 0x01, 0xb0, 0x02], 0x74);
     assert_condition(&line, "flags:je");
+}
+
+#[test]
+fn unrelated_write_before_the_branch_keeps_the_condition() {
+    // cmp w0, #1; mov w1, #2; b.eq
+    let line = arm64_condition_line(&[CMP_W0_1, MOV_W1_2], B_EQ);
+    assert_condition(&line, "w0 == 0x1");
+    // cmp eax, 1; mov ecx, 2; je
+    let line = x86_condition_line(&[0x83, 0xf8, 0x01, 0xb9, 0x02, 0x00, 0x00, 0x00], 0x74);
+    assert_condition(&line, "eax == 0x1");
 }

@@ -361,9 +361,10 @@ fn conditions_render_semantically() {
         text.iter().any(|l| l.contains("!= 0)")),
         "cbnz/tbnz form: {text:#?}"
     );
+    // `subs x8, x8, x9; b.ne` overwrites its operand: the relational
+    // form tests the result register against zero.
     assert!(
-        text.iter()
-            .any(|l| l.contains("!= x") || l.contains("== x")),
+        text.iter().any(|l| l.starts_with("if (x8 != 0)")),
         "resolved relational form: {text:#?}"
     );
     // A tbnz bit test renders the mask.
