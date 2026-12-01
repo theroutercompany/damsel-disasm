@@ -13,6 +13,25 @@ final class OperandTextTests: XCTestCase {
         }
     }
 
+    func testOperandTextShowsTheValueInDecimal() throws {
+        for value in ["42", "\"0x2a\""] {
+            let operands = try XCTUnwrap(immediateRow(value: value).structuredOperands)
+
+            XCTAssertEqual(
+                OperandText.description(of: operands[1]),
+                "display: #0x2a, type: immediate_unsigned, value: 42, value_hex: 0x2a",
+                value
+            )
+            XCTAssertEqual(OperandText.description(of: operands[0]), operands[0].compactDescription)
+        }
+        // The largest value keeps every digit.
+        XCTAssertEqual(OperandText.decimal(.string("0xffffffffffffffff")), "18446744073709551615")
+        // Text that is no exact integer stays as it is.
+        XCTAssertEqual(OperandText.decimal(.string("0xzz")), "0xzz")
+        XCTAssertEqual(OperandText.decimal(.string("x0")), "x0")
+        XCTAssertEqual(OperandText.decimal(.signed(-5)), "-5")
+    }
+
     private func immediateRow(value: String) throws -> InstructionRow {
         let json = """
         {
