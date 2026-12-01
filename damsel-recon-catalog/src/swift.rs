@@ -73,22 +73,29 @@ pub fn demangle(mangled: &str) -> Option<Demangled> {
 
     // Parse the first identifier (type name or function name).
     let (first, after_first) = parse_identifier(after_module)?;
+    let after_first = skip_private_discriminator(after_first);
 
     // Check for a type marker (V=struct, C=class, O=enum) followed by
     // a member name: `RectV8describe...` = Rect.describe()
-    let (name, display, after_name) = if let Some(stripped) = after_first
+    let (name, member, display, after_name) = if let Some(stripped) = after_first
         .strip_prefix('V')
         .or_else(|| after_first.strip_prefix('C'))
         .or_else(|| after_first.strip_prefix('O'))
         .or_else(|| after_first.strip_prefix('P'))
     {
         if let Some((member, rest)) = parse_identifier(stripped) {
-            (member, format!("{module}.{first}.{member}"), rest)
+            let rest = skip_private_discriminator(rest);
+            (
+                member,
+                Some(member),
+                format!("{module}.{first}.{member}"),
+                rest,
+            )
         } else {
-            (first, format!("{module}.{first}"), after_first)
+            (first, None, format!("{module}.{first}"), after_first)
         }
     } else {
-        (first, format!("{module}.{first}"), after_first)
+        (first, None, format!("{module}.{first}"), after_first)
     };
 
     // Check for special suffixes in the type section.
@@ -114,7 +121,20 @@ pub fn demangle(mangled: &str) -> Option<Demangled> {
     }
     let mut member_read = true;
     let mut type_entity = None;
+    let mut display = display;
     let mut bytes = type_section.bytes();
+    let starts_with_type_marker =
+        matches!(type_section.as_bytes().first(), Some(b'V' | b'C' | b'O'));
+    if initializer {
+        if member.is_some() && !starts_with_type_marker {
+            // The identifier after the type was the first argument
+            // label, not a member: the initializer is the type's.
+            display = format!("{module}.{first}");
+        }
+        if starts_with_type_marker && nested_through_substitution(&type_section[1..]) {
+            return None;
+        }
+    }
     match (bytes.next(), bytes.next()) {
         // a type marker followed by another identifier: a member of a
         // nested type, which was not read;
@@ -228,6 +248,32 @@ fn type_entity_kind(entity: &str) -> &'static str {
         return "outlined copy or destroy";
     }
     "compiler-generated"
+}
+
+/// Skip the discriminator a private declaration carries after its
+/// identifier (`33_<hash>LL`).
+fn skip_private_discriminator(rest: &str) -> &str {
+    match parse_identifier(rest) {
+        Some((discriminator, after)) if discriminator.starts_with('_') => {
+            after.strip_prefix("LL").unwrap_or(rest)
+        }
+        _ => rest,
+    }
+}
+
+/// A substitution (`A<letter>`, `A<n><letter>`) followed by another
+/// context marker after a type marker: the entity belongs to a type
+/// nested inside the one that was read (`OuterVAAVADycfC`).
+fn nested_through_substitution(after_marker: &str) -> bool {
+    let Some(rest) = after_marker.strip_prefix('A') else {
+        return false;
+    };
+    let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    let mut chars = rest.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars
+            .next()
+            .is_some_and(|c| matches!(c, 'V' | 'C' | 'O' | 'E' | 'P'))
 }
 
 /// A local entity is spelled `L_` or `L<digits>_` after its identifier.
