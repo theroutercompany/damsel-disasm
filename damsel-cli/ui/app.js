@@ -3227,7 +3227,7 @@ function installEventHandlers() {
       Boolean(state.imageId) &&
       !(
         event.target instanceof Element &&
-        event.target.closest("button, a, input, select, summary, [role='button']")
+        event.target.closest(SPACE_KEEPERS)
       );
     if (
       spaceHeld(event.key, {
@@ -3296,6 +3296,10 @@ function installEventHandlers() {
   elements.hexButton.addEventListener("click", toggleHex);
   installPseudocodeHandlers();
 }
+
+// The elements that take Space themselves: on them it presses, selects or
+// types, and never toggles the bookmark of the listing's row.
+const SPACE_KEEPERS = "button, a, input, select, summary, [role='button'], [role='listbox']";
 
 // `window.localStorage` and `window.sessionStorage` can throw on access.
 function pageStorage(name) {
@@ -4144,10 +4148,12 @@ function stringsHeld(held, page, cap = STRINGS_HELD) {
 }
 
 // Characters that would hide text, move it or make it look like other text:
-// controls, invisible and zero-width characters, and the ones that reorder
-// text. The backslash is here so that an escape is never ambiguous.
+// controls, format characters (zero-width, invisible and the ones that
+// reorder text), line and paragraph separators, fillers that draw as
+// blanks, and variation selectors. The backslash is here so that an escape
+// is never ambiguous.
 const HIDDEN_CHARACTERS =
-  /[\\\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\u{e0000}-\u{e007f}]/gu;
+  /[\\\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\uffa0\u{e0000}-\u{e0fff}]/gu;
 const CHARACTER_ESCAPES = { "\\": "\\\\", "\n": "\\n", "\t": "\\t", "\r": "\\r" };
 
 // The text of a string as the panel shows it: those characters as escapes,
@@ -4171,7 +4177,12 @@ function filterStrings(rows, query) {
   const words = typeof query === "string" ? query.toLowerCase().split(/\s+/).filter(Boolean) : [];
   const shown = [];
   (Array.isArray(rows) ? rows : []).forEach((row, index) => {
-    const text = [row?.address, stringDisplay(row?.text) ?? "", row?.section ?? "", row?.class ?? ""]
+    const text = [
+      row?.address,
+      stringDisplay(row?.text) ?? "",
+      stringDisplay(row?.section) ?? "",
+      stringDisplay(row?.class) ?? "",
+    ]
       .join(" ")
       .toLowerCase();
     if (words.every((word) => text.includes(word))) {
@@ -4179,6 +4190,47 @@ function filterStrings(rows, query) {
     }
   });
   return shown;
+}
+
+// What a row of the panel shows, every part as text: the section and an
+// unknown class are the binary's text too, escaped like the string. `text`
+// is null when the server could not read it; `class` is null for none.
+function stringRowParts(string, uses) {
+  return {
+    address: string.address,
+    section: stringDisplay(string.section) ?? "",
+    class:
+      typeof string.class === "string"
+        ? (STRING_CLASSES.find((entry) => entry.value === string.class)?.label ??
+          stringDisplay(string.class))
+        : null,
+    uses: usedByText(uses),
+    text: stringDisplay(string.text, string.truncated === true),
+  };
+}
+
+// The row to keep in place when a page arrives: `visible`, the row in view
+// before, while it is still held, else the first row held (the window let
+// the rows above go). Null for an empty list.
+function stringsAnchor(visible, rows) {
+  if (visible !== null && rows.some((row) => row.address === visible)) {
+    return visible;
+  }
+  return rows[0]?.address ?? null;
+}
+
+// The chosen row after a page arrives: the same row while it is held and
+// shown, else `anchor` (the row in view) if shown, else the first row shown.
+// The window lets old rows go, so the chosen row can go with them.
+function stringsSelectionAfterDrop(selected, rows, shown, anchor) {
+  const shownAddresses = shown.map((index) => rows[index]?.address).filter(Boolean);
+  if (selected !== null && shownAddresses.includes(selected)) {
+    return selected;
+  }
+  if (anchor !== null && shownAddresses.includes(anchor)) {
+    return anchor;
+  }
+  return shownAddresses[0] ?? null;
 }
 
 // The line over the list: which strings are held, of how many, and how many
@@ -4299,6 +4351,7 @@ function renderStrings() {
   elements.stringsList.replaceChildren(
     ...stringsBox.shown.map((index) => {
       const string = stringsBox.rows[index];
+      const parts = stringRowParts(string, uses.get(string.address));
       const row = document.createElement("li");
       row.className = "strings-row";
       row.id = `string-${string.address}`;
@@ -4309,31 +4362,29 @@ function renderStrings() {
       meta.className = "strings-meta";
       const address = document.createElement("span");
       address.className = "mono strings-address";
-      address.textContent = string.address;
+      address.textContent = parts.address;
       const section = document.createElement("span");
       section.className = "strings-section";
-      section.textContent = string.section ?? "";
+      section.textContent = parts.section;
       meta.append(address, section);
-      if (string.class !== null) {
+      if (parts.class !== null) {
         const kind = document.createElement("span");
         kind.className = "strings-class";
-        kind.textContent =
-          STRING_CLASSES.find((entry) => entry.value === string.class)?.label ?? string.class;
+        kind.textContent = parts.class;
         meta.append(kind);
       }
       const used = document.createElement("span");
       used.className = "strings-uses";
-      used.textContent = usedByText(uses.get(string.address));
+      used.textContent = parts.uses;
       meta.append(used);
       const text = document.createElement("div");
       text.className = "mono strings-text";
-      const shown = stringDisplay(string.text, string.truncated);
-      if (shown === null) {
+      if (parts.text === null) {
         text.classList.add("is-unread");
         text.textContent = "(the text could not be read)";
       } else {
-        text.textContent = shown;
-        row.title = shown;
+        text.textContent = parts.text;
+        row.title = parts.text;
       }
       row.append(meta, text);
       return row;
@@ -4350,7 +4401,7 @@ function renderStrings() {
 // Reads a page of strings: the first one of the class chosen when `fresh`,
 // else the one after the rows held. An answer that comes after a newer
 // read, or after the panel closed, is dropped.
-async function loadStrings({ fresh = false } = {}) {
+async function loadStrings({ fresh = false, reveal = false } = {}) {
   if (!projectShown() || (!fresh && (stringsBox.loading || stringsBox.next === null))) {
     return;
   }
@@ -4395,19 +4446,52 @@ async function loadStrings({ fresh = false } = {}) {
     renderStrings();
     return;
   }
+  // The list is drawn anew and the window may let the rows above go: the
+  // row in view is kept where it was, so that no new row is scrolled past.
+  const before = fresh ? null : rowInView();
   const held = stringsHeld(stringsBox, page);
   stringsBox.started = true;
   stringsBox.rows = held.rows;
   stringsBox.dropped = held.dropped;
   stringsBox.next = page.next;
   stringsBox.total = page.total;
-  if (!stringsBox.rows.some((row) => row.address === stringsBox.selected)) {
-    stringsBox.selected = null;
-  }
+  const selected = stringsBox.selected;
   renderStrings();
-  if (stringsBox.selected === null && stringsBox.shown.length > 0) {
-    selectString(stringsBox.shown[0], { scroll: false });
+  const shownRows = stringsBox.shown.map((index) => stringsBox.rows[index]);
+  const anchor = stringsAnchor(before?.address ?? null, shownRows);
+  if (before !== null && anchor !== null) {
+    const row = document.getElementById(`string-${anchor}`);
+    if (row) {
+      const offset = anchor === before.address ? before.offset : 0;
+      elements.stringsList.scrollTop +=
+        row.getBoundingClientRect().top - elements.stringsList.getBoundingClientRect().top - offset;
+    }
   }
+  const choice = stringsSelectionAfterDrop(selected, stringsBox.rows, stringsBox.shown, anchor);
+  const index = stringsBox.rows.findIndex((row) => row.address === choice);
+  if (choice !== selected) {
+    stringsBox.selected = null;
+    if (index >= 0) {
+      selectString(index, { scroll: reveal });
+    } else {
+      elements.stringsUsedBy.disabled = true;
+    }
+  } else if (reveal && index >= 0) {
+    selectString(index);
+  }
+}
+
+// The first row of the list in view and how far its top is below the top
+// of the list, or null when the list shows no row.
+function rowInView() {
+  const top = elements.stringsList.getBoundingClientRect().top;
+  for (const row of stringRows()) {
+    const box = row.getBoundingClientRect();
+    if (box.bottom > top) {
+      return { address: row.dataset.address, offset: box.top - top };
+    }
+  }
+  return null;
 }
 
 // Brings row `row` into view inside the list only, so that the page stays
@@ -4496,8 +4580,10 @@ async function showStringUses() {
   if (!string || !projectShown()) {
     return;
   }
-  const text = stringDisplay(string.text) ?? "";
-  const label = text === "" ? "" : `"${text.length > 40 ? `${text.slice(0, 40)}…` : text}"`;
+  // Cut by characters before escaping, so that no escape or pair is split.
+  const characters = Array.from(string.text ?? "");
+  const text = stringDisplay(characters.slice(0, 40).join(""), characters.length > 40) ?? "";
+  const label = text === "" ? "" : `"${text}"`;
   if (!xrefsOpen()) {
     xrefBox.opener = elements.stringsList;
   }
@@ -4689,6 +4775,12 @@ function installStringsHandlers() {
       }
       return;
     }
+    if (event.key === " ") {
+      // Space is the list's: it never toggles the listing's bookmark.
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     if (event.key === "/") {
       event.preventDefault();
       event.stopPropagation();
@@ -4705,7 +4797,7 @@ function installStringsHandlers() {
     // Near the end of what is held, the next page is read.
     const nearEnd = step >= stringsBox.shown.length - 3;
     if (nearEnd && ["ArrowDown", "PageDown", "End"].includes(event.key)) {
-      loadStrings();
+      loadStrings({ reveal: true });
     }
   });
   // Scrolling to the end of the list reads the next page. Only a scroll by
@@ -6052,8 +6144,12 @@ export {
   xrefPlace,
   xrefStep,
   escapeClosesReferences,
+  SPACE_KEEPERS,
   STRINGS_HELD,
   STRINGS_PAGE,
+  stringRowParts,
+  stringsAnchor,
+  stringsSelectionAfterDrop,
   STRING_CLASSES,
   filterStrings,
   stringDisplay,
