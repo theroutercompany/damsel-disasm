@@ -84,10 +84,13 @@ const SCHEMA: &str = r#"
         id   INTEGER PRIMARY KEY,
         kind INTEGER NOT NULL,
         name TEXT NOT NULL,
-        addr INTEGER
+        addr INTEGER,
+        -- A readable form of the name, where the builder was given a
+        -- function for it and it differs from the name.
+        display TEXT
     );
     CREATE VIRTUAL TABLE name_fts USING fts5 (
-        name, content = 'nav_name', content_rowid = 'id', tokenize = 'trigram'
+        name, display, content = 'nav_name', content_rowid = 'id', tokenize = 'trigram'
     );
 "#;
 
@@ -162,6 +165,15 @@ fn is_user_annotation(kind: &str, confidence: &str, pass: &str) -> bool {
     kind == ANNOTATION_FACT_KIND && confidence == "user_asserted" && pass == ANNOTATION_PASS
 }
 
+/// True for a name a compiler may have mangled (Itanium C++, Swift).
+/// Only such names are handed to a display function, and only such a
+/// name can be missing its display after a patch.
+pub(super) fn maybe_mangled(name: &str) -> bool {
+    ["_Z", "__Z", "$s", "_$s", "_T"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
 /// A value no other build has: the time, the process and a count.
 fn build_token() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -178,7 +190,12 @@ fn build_token() -> String {
 
 /// Fill `nav` from `project`. Runs inside the caller's transaction on
 /// `nav`; the caller holds one read snapshot of `project`.
-pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result<(), StoreError> {
+pub(super) fn build(
+    project: &Connection,
+    nav: &Connection,
+    key: &str,
+    display: Option<&super::NameDisplay<'_>>,
+) -> Result<(), StoreError> {
     nav.execute_batch(SCHEMA)?;
 
     let mut functions: BTreeMap<(u64, i64), Function> = BTreeMap::new();
@@ -199,7 +216,14 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
     let mut insert_name =
-        nav.prepare("INSERT INTO nav_name (kind, name, addr) VALUES (?1, ?2, ?3)")?;
+        nav.prepare("INSERT INTO nav_name (kind, name, addr, display) VALUES (?1, ?2, ?3, ?4)")?;
+    let shown = |name: &str| -> Option<String> {
+        let display = display?;
+        if !maybe_mangled(name) {
+            return None;
+        }
+        (display.render)(name).filter(|text| text != name)
+    };
     // Symbols, imports and sections are named by their object key; one
     // row per object.
     let mut named: std::collections::BTreeSet<(u8, String)> = Default::default();
@@ -457,7 +481,7 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
             let name = function.rename.or(function.seed_name);
             let name_id = match &name {
                 Some(name) => {
-                    insert_name.execute(params![0, name, key_of(address)])?;
+                    insert_name.execute(params![0, name, key_of(address), shown(name)])?;
                     Some(nav.last_insert_rowid())
                 }
                 None => None,
@@ -481,7 +505,7 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
         }
     }
     for (kind, name) in named {
-        insert_name.execute(params![kind, name, Option::<i64>::None])?;
+        insert_name.execute(params![kind, name, Option::<i64>::None, shown(&name)])?;
     }
     {
         let mut insert =
@@ -507,6 +531,10 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
     nav.execute(
         "INSERT INTO nav_meta (key, value) VALUES ('key', ?1)",
         [key],
+    )?;
+    nav.execute(
+        "INSERT INTO nav_meta (key, value) VALUES ('display', ?1)",
+        [display.map_or("", |display| display.id)],
     )?;
     // Row ids and their order belong to one build: a rebuild of the same
     // project state may number the names differently.
@@ -634,17 +662,36 @@ fn patch_name(
     if name == old_name {
         return Ok(());
     }
+    // A patch has no display function. In an index that holds readable
+    // names, a name that may be mangled would go without one: leave the
+    // index stale, the next build with the function sets it.
+    let shows: Option<String> = nav
+        .query_row(
+            "SELECT value FROM nav_meta WHERE key = 'display'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if shows.is_some_and(|id| !id.is_empty()) && name.as_deref().is_some_and(maybe_mangled) {
+        return Err(StoreError::Io(std::io::Error::other(
+            "a patched name would need a display",
+        )));
+    }
     // The name index row is addressed by rowid, old text first.
     if let (Some(id), Some(old)) = (name_id, &old_name) {
+        let old_display: Option<String> =
+            nav.query_row("SELECT display FROM nav_name WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })?;
         nav.execute(
-            "INSERT INTO name_fts (name_fts, rowid, name) VALUES ('delete', ?1, ?2)",
-            params![id, old],
+            "INSERT INTO name_fts (name_fts, rowid, name, display) VALUES ('delete', ?1, ?2, ?3)",
+            params![id, old, old_display],
         )?;
     }
     let name_id = match (&name, name_id) {
         (Some(new), Some(id)) => {
             nav.execute(
-                "UPDATE nav_name SET name = ?1 WHERE id = ?2",
+                "UPDATE nav_name SET name = ?1, display = NULL WHERE id = ?2",
                 params![new, id],
             )?;
             Some(id)
