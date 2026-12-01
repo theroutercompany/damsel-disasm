@@ -1510,9 +1510,9 @@ const STDOUT_BUFFER_BYTES: usize = 64 * 1024;
 
 /// Runs `print` on a locked, buffered stdout and flushes it before returning.
 ///
-/// `println!` locks stdout and makes one `write` call for every line. That
-/// call is the main cost of a long listing. Here the lines leave in blocks of
-/// `STDOUT_BUFFER_BYTES`.
+/// `println!` locks stdout and makes one `write` call for every line, which is
+/// the main cost of a long listing. Here the lines leave in blocks of
+/// `STDOUT_BUFFER_BYTES`. `print` writes to its argument only, never `println!`.
 ///
 /// Nothing stays buffered when this returns, so a `println!` or a write to
 /// stderr that follows keeps its place in the output. A write error ends the
