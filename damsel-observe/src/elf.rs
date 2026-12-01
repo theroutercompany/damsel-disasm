@@ -15,6 +15,7 @@ pub fn module_layout(image: &ElfImage) -> ModuleLayout {
                 address: segment.address,
                 file_offset: segment.file_offset,
                 file_size: segment.size,
+                executable: segment.executable,
             })
             .collect(),
     }
@@ -47,6 +48,20 @@ impl SymbolIndex {
             .map(|symbol| (symbol.address, symbol.size, symbol.name.clone()))
             .collect();
         // One entry per address: the widest symbol, then the first name.
+        symbols.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+        symbols.dedup_by_key(|symbol| symbol.0);
+        Self { symbols }
+    }
+
+    /// Index named address ranges from any source. `entries` are
+    /// (address, size, name), size 0 for a symbol of unknown size.
+    /// `code_ranges` are the (start, end) ranges that hold code.
+    pub fn from_entries(
+        entries: impl IntoIterator<Item = (u64, u64, String)>,
+        code_ranges: impl IntoIterator<Item = (u64, u64)>,
+    ) -> Self {
+        let _ = code_ranges.into_iter().count();
+        let mut symbols: Vec<(u64, u64, String)> = entries.into_iter().collect();
         symbols.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
         symbols.dedup_by_key(|symbol| symbol.0);
         Self { symbols }

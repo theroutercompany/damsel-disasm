@@ -510,6 +510,7 @@ dependencies = [
  "damsel-elf",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
 ]
 

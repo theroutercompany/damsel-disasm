@@ -2,9 +2,10 @@
 #![cfg(target_os = "linux")]
 
 use damsel_observe::{
-    ObserveError, SymbolIndex, ThreadActivity, ThreadState, module_layout, region_containing,
-    resolve, snapshot,
+    ObserveError, ResolveError, SymbolIndex, ThreadActivity, ThreadState, module_layout,
+    region_containing, resolve, snapshot,
 };
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,19 @@ use std::time::{Duration, Instant};
 pub extern "C" fn damsel_observe_test_anchor(value: u32) -> u32 {
     std::hint::black_box(value).wrapping_mul(3)
 }
+
+/// Read-only bytes with a known symbol name.
+#[unsafe(no_mangle)]
+pub static DAMSEL_OBSERVE_TEST_RODATA: [u8; 24] = *b"damsel observe test data";
+
+/// Initialized, writable data with a known symbol name.
+#[unsafe(no_mangle)]
+pub static DAMSEL_OBSERVE_TEST_DATA: AtomicU32 = AtomicU32::new(0x5eed);
+
+/// Zero-filled memory with a known symbol name: three pages the file
+/// holds no bytes for.
+#[unsafe(no_mangle)]
+pub static DAMSEL_OBSERVE_TEST_ZEROED: [AtomicU8; 0x3000] = [const { AtomicU8::new(0) }; 0x3000];
 
 fn own_executable() -> String {
     std::env::current_exe()
@@ -135,6 +149,110 @@ fn runtime_address_of_a_function_resolves_to_its_symbol_in_the_file() {
     let inside = index.lookup(location.static_address + 1).expect("inside the function");
     assert_eq!((inside.address, inside.offset), (symbol.address, 1));
     assert_eq!(index.lookup(0), None, "address 0 is the file header, not code");
+}
+
+fn static_address_of(image: &damsel_elf::ElfImage, name: &str) -> u64 {
+    image
+        .symbols
+        .iter()
+        .find(|symbol| symbol.defined && symbol.name == name)
+        .unwrap_or_else(|| panic!("{name} is in the symbol table"))
+        .address
+}
+
+#[test]
+fn runtime_addresses_of_data_resolve_to_their_symbols_in_the_file() {
+    assert_eq!(std::hint::black_box(&DAMSEL_OBSERVE_TEST_RODATA)[0], b'd');
+    assert_eq!(DAMSEL_OBSERVE_TEST_DATA.load(Ordering::Relaxed), 0x5eed);
+    let objects = [
+        (
+            "DAMSEL_OBSERVE_TEST_RODATA",
+            std::ptr::from_ref(&DAMSEL_OBSERVE_TEST_RODATA) as usize as u64,
+        ),
+        (
+            "DAMSEL_OBSERVE_TEST_DATA",
+            std::ptr::from_ref(&DAMSEL_OBSERVE_TEST_DATA) as usize as u64,
+        ),
+    ];
+
+    let taken = snapshot(std::process::id()).expect("own process is readable");
+    let image = damsel_elf::load(own_executable()).expect("test binary loads");
+    let layout = module_layout(&image);
+    let index = SymbolIndex::from_elf(&image);
+    for (name, runtime) in objects {
+        let expected = static_address_of(&image, name);
+        let location = resolve(&taken.regions, runtime, &layout)
+            .unwrap_or_else(|error| panic!("{name} at {runtime:#x}: {error}"));
+        assert_eq!(location.static_address, expected, "{name}");
+        assert_eq!(
+            image.vaddr_to_offset(location.static_address),
+            Some(location.file_offset),
+            "{name}: the file offset agrees with the loader's own translation"
+        );
+        assert_eq!(
+            index.lookup(location.static_address),
+            None,
+            "{name} is data, not part of a function"
+        );
+    }
+}
+
+#[test]
+fn the_segment_table_holds_the_sizes_in_the_file() {
+    assert_eq!(DAMSEL_OBSERVE_TEST_ZEROED[0x2fff].load(Ordering::Relaxed), 0);
+    let image = damsel_elf::load(own_executable()).expect("test binary loads");
+    let layout = module_layout(&image);
+    let file_len = image.slice_bytes().len() as u64;
+    let holds = |address: u64| {
+        layout
+            .segments
+            .iter()
+            .any(|segment| address >= segment.address && address - segment.address < segment.file_size)
+    };
+
+    assert!(layout.segments.iter().any(|segment| segment.executable));
+    assert!(layout.segments.iter().any(|segment| !segment.executable));
+    for segment in &layout.segments {
+        assert!(
+            segment.file_offset + segment.file_size <= file_len,
+            "{segment:?} ends past the end of the file"
+        );
+        if segment.file_size == 0 {
+            continue;
+        }
+        // The loader's own translation, which follows the file sizes,
+        // knows the last byte and nothing after it.
+        let last = segment.address + segment.file_size - 1;
+        assert_eq!(
+            image.vaddr_to_offset(last),
+            Some(segment.file_offset + segment.file_size - 1),
+            "{segment:?}"
+        );
+        let past = last + 1;
+        if !holds(past) {
+            assert_eq!(image.vaddr_to_offset(past), None, "{segment:?}");
+        }
+    }
+
+    // The zero-filled block takes memory and no file bytes.
+    let zeroed = static_address_of(&image, "DAMSEL_OBSERVE_TEST_ZEROED");
+    assert!(!holds(zeroed + 0x1000), "zero-filled memory counted as file bytes");
+    assert!(!holds(zeroed + 0x2fff), "zero-filled memory counted as file bytes");
+
+    // And its runtime address has no static location: no answer, not a
+    // wrong one.
+    let taken = snapshot(std::process::id()).expect("own process is readable");
+    for offset in [0x1000_usize, 0x2fff] {
+        let runtime = std::ptr::from_ref(&DAMSEL_OBSERVE_TEST_ZEROED[offset]) as usize as u64;
+        let result = resolve(&taken.regions, runtime, &layout);
+        assert!(
+            matches!(
+                result,
+                Err(ResolveError::NoFile { .. } | ResolveError::OutsideSegments { .. })
+            ),
+            "zero-filled memory at {runtime:#x}: {result:?}"
+        );
+    }
 }
 
 #[test]

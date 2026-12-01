@@ -43,11 +43,17 @@ fn process_error(pid: u32, path: String, error: ReadError) -> ObserveError {
 }
 
 pub(crate) fn snapshot(pid: u32) -> Result<ProcessSnapshot, ObserveError> {
-    let maps_path = format!("/proc/{pid}/maps");
+    snapshot_in("/proc", pid)
+}
+
+/// The snapshot of process `pid` from the process file system mounted
+/// at `root`.
+fn snapshot_in(root: &str, pid: u32) -> Result<ProcessSnapshot, ObserveError> {
+    let maps_path = format!("{root}/{pid}/maps");
     let maps = read(&maps_path).map_err(|error| process_error(pid, maps_path, error))?;
     let regions = parse_maps(&maps)?;
 
-    let task_dir = format!("/proc/{pid}/task");
+    let task_dir = format!("{root}/{pid}/task");
     let entries = std::fs::read_dir(&task_dir).map_err(|error| {
         let error = match error.kind() {
             ErrorKind::NotFound => ReadError::Gone,
@@ -63,7 +69,7 @@ pub(crate) fn snapshot(pid: u32) -> Result<ProcessSnapshot, ObserveError> {
 
     let mut threads = Vec::with_capacity(tids.len());
     for tid in tids {
-        match thread_snapshot(pid, tid) {
+        match thread_snapshot(root, pid, tid) {
             Ok(thread) => threads.push(thread),
             // The thread exited after it was listed: leave it out.
             Err(ObserveError::ProcessNotFound { .. }) => {}
@@ -77,8 +83,8 @@ pub(crate) fn snapshot(pid: u32) -> Result<ProcessSnapshot, ObserveError> {
     })
 }
 
-fn thread_snapshot(pid: u32, tid: u32) -> Result<ThreadSnapshot, ObserveError> {
-    let base = format!("/proc/{pid}/task/{tid}");
+fn thread_snapshot(root: &str, pid: u32, tid: u32) -> Result<ThreadSnapshot, ObserveError> {
+    let base = format!("{root}/{pid}/task/{tid}");
     let stat_path = format!("{base}/stat");
     let stat = read(&stat_path).map_err(|error| process_error(pid, stat_path, error))?;
     let stat = parse_thread_stat(&stat)?;
@@ -105,4 +111,103 @@ fn thread_snapshot(pid: u32, tid: u32) -> Result<ThreadSnapshot, ObserveError> {
         involuntary_switches: switches.involuntary,
         activity,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    //! The collector on a directory tree shaped like `/proc`, for the
+    //! cases a live kernel cannot be made to show on demand: a file that
+    //! is missing, and threads that went away after they were listed.
+    //! The file contents are text captured from a real kernel.
+
+    use super::snapshot_in;
+    use crate::error::ObserveError;
+    use crate::model::ThreadActivity;
+    use std::fs;
+    use std::path::Path;
+
+    const PID: u32 = 1127;
+    const MAPS: &str = "\
+560f5d6c9000-560f5d6ca000 r--p 00000000 fe:00 688186                     /work/probe
+7ffd72db1000-7ffd72dd5000 rw-p 00000000 00:00 0                          [stack]
+";
+    const STAT: &str = "1127 (probe bin) S 1112 1127 1112 0 -1 4194304 143 0 0 0 0 0 0 0 20 0 1 0 97909 2764800 402 18446744073709551615 94623991899952 94623991900416 140726530539840 0 0 0 0 0 0 1 0 0 17 2 0 0 0 0 0 94623991909104 94623991909184 94624574898176 140726530546980 140726530547007 140726530547007 140726530559965 0\n";
+    const STATUS: &str = "Name:\tprobe bin\nThreads:\t1\nvoluntary_ctxt_switches:\t5\nnonvoluntary_ctxt_switches:\t12\n";
+    const SYSCALL: &str = "230 0x0 0x0 0x7ffd72dcffe0 0x7ffd72dcffe0 0x7f0311804b20 0x0 0x7ffd72dcff50 0x7f03116ecb3a\n";
+
+    /// A process directory with its map and one directory per thread.
+    /// Each thread gets the files named for it.
+    fn tree(threads: &[(u32, &[&str])]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let process = root.path().join(PID.to_string());
+        fs::create_dir_all(process.join("task")).expect("task directory");
+        fs::write(process.join("maps"), MAPS).expect("maps");
+        for (tid, files) in threads {
+            let thread = process.join("task").join(tid.to_string());
+            fs::create_dir(&thread).expect("thread directory");
+            for file in *files {
+                let text = match *file {
+                    "stat" => STAT.replacen("1127", &tid.to_string(), 1),
+                    "status" => STATUS.to_string(),
+                    "syscall" => SYSCALL.to_string(),
+                    other => panic!("no text for {other}"),
+                };
+                fs::write(thread.join(file), text).expect("thread file");
+            }
+        }
+        root
+    }
+
+    fn root_of(tree: &tempfile::TempDir) -> &str {
+        Path::to_str(tree.path()).expect("utf-8 path")
+    }
+
+    #[test]
+    fn a_complete_tree_reads_like_a_process() {
+        let tree = tree(&[(PID, &["stat", "status", "syscall"])]);
+        let taken = snapshot_in(root_of(&tree), PID).expect("reads");
+        assert_eq!(taken.regions.len(), 2);
+        assert_eq!(taken.threads.len(), 1);
+        assert_eq!(taken.threads[0].tid, PID);
+        assert_eq!(taken.threads[0].voluntary_switches, Some(5));
+        assert_eq!(
+            taken.threads[0].activity.program_counter(),
+            Some(0x7f03_116e_cb3a)
+        );
+    }
+
+    #[test]
+    fn a_thread_without_a_syscall_file_is_still_listed() {
+        // A kernel built without the file: the thread is there, what it
+        // is doing is unknown.
+        let tree = tree(&[(PID, &["stat", "status"])]);
+        let taken = snapshot_in(root_of(&tree), PID).expect("reads");
+        assert_eq!(taken.threads.len(), 1);
+        assert_eq!(taken.threads[0].activity, ThreadActivity::Unknown);
+        assert_eq!(taken.threads[0].voluntary_switches, Some(5));
+    }
+
+    #[test]
+    fn a_thread_that_went_away_after_it_was_listed_is_left_out() {
+        let tree = tree(&[(PID, &["stat", "status", "syscall"]), (1130, &[])]);
+        let taken = snapshot_in(root_of(&tree), PID).expect("reads");
+        assert_eq!(taken.threads.len(), 1);
+        assert_eq!(taken.threads[0].tid, PID);
+    }
+
+    #[test]
+    fn a_process_whose_threads_all_went_away_is_not_found() {
+        // The process exited between the read of its map and the read
+        // of its threads.
+        let tree = tree(&[(PID, &[]), (1130, &[])]);
+        assert_eq!(
+            snapshot_in(root_of(&tree), PID),
+            Err(ObserveError::ProcessNotFound { pid: PID })
+        );
+        let no_threads = self::tree(&[]);
+        assert_eq!(
+            snapshot_in(root_of(&no_threads), PID),
+            Err(ObserveError::ProcessNotFound { pid: PID })
+        );
+    }
 }

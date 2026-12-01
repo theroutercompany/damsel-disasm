@@ -9,7 +9,11 @@ use serde::Serialize;
 pub struct LoadSegment {
     pub address: u64,
     pub file_offset: u64,
+    /// Bytes the file holds for this segment (`p_filesz`), not the
+    /// larger size it takes in memory.
     pub file_size: u64,
+    /// The segment is meant to be executed.
+    pub executable: bool,
 }
 
 /// The loadable segments of one file.
@@ -44,6 +48,12 @@ pub enum ResolveError {
     FirstSegmentNotMapped { path: String },
     #[error("the mapping at {address:#x} does not agree with the segments of {path}")]
     LayoutMismatch { address: u64, path: String },
+    #[error("{path} was deleted after it was mapped")]
+    FileDeleted { path: String },
+    #[error("address {address:#x} is in a mapping of {path}, outside the bytes its segments load")]
+    OutsideSegments { address: u64, path: String },
+    #[error("the mappings of {path} around {address:#x} fit its segments in more than one way")]
+    AmbiguousLayout { address: u64, path: String },
 }
 
 /// Largest page size of the supported architectures (64 KiB on some
