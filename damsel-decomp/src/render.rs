@@ -167,10 +167,10 @@ fn argument_registers_written(statement: &IrStatement) -> u16 {
 /// such a block the register is not known to hold the argument.
 ///
 /// A branch into the middle of a block counts as an edge to that block,
-/// so the whole block sees what the branch brings. A block other than
-/// the entry that no edge reaches (a jump-table case, code after an
-/// indirect jump) is entered from somewhere unknown, so every argument
-/// register counts as written there.
+/// so the whole block sees what the branch brings. A block that no path
+/// from the entry reaches (a jump-table case, code after an indirect
+/// jump) is entered from somewhere unknown, so every argument register
+/// counts as written there.
 fn stale_arguments_at_entry(function: &IrFunction) -> std::collections::BTreeMap<usize, u16> {
     let count = function.blocks.len();
     let index_at: std::collections::BTreeMap<u64, usize> = function
@@ -181,10 +181,16 @@ fn stale_arguments_at_entry(function: &IrFunction) -> std::collections::BTreeMap
         .collect();
     // The block that holds `address`: the last one that starts at or
     // before it.
+    // No instruction is longer than 15 bytes, so an address at or past
+    // this one is outside the function for certain.
+    let outside_from = function
+        .entry_address
+        .saturating_add(15u64.saturating_mul(function.instruction_count as u64));
     let containing = |address: &u64| {
         index_at
             .range(..=*address)
             .next_back()
+            .filter(|_| *address < outside_from)
             .map(|(_, index)| *index)
     };
     let written: Vec<u16> = function
@@ -216,22 +222,42 @@ fn stale_arguments_at_entry(function: &IrFunction) -> std::collections::BTreeMap
                 .collect(),
         })
         .collect();
+    // Only a block the entry reaches starts with nothing written.
     let entry = index_at.get(&function.entry_address).copied().unwrap_or(0);
     let mut reached = vec![false; count];
-    for targets in &successors {
-        for target in targets {
-            reached[*target] = true;
+    let mut stack = Vec::new();
+    if count > 0 {
+        reached[entry] = true;
+        stack.push(entry);
+    }
+    while let Some(index) = stack.pop() {
+        for successor in &successors[index] {
+            if !reached[*successor] {
+                reached[*successor] = true;
+                stack.push(*successor);
+            }
         }
     }
-    let mut at_entry: Vec<u16> = (0..count)
-        .map(|index| {
-            if index == entry || reached[index] {
-                0
-            } else {
-                u16::MAX
-            }
-        })
+    let mut at_entry: Vec<u16> = reached
+        .iter()
+        .map(|reached| if *reached { 0 } else { u16::MAX })
         .collect();
+    // The last block has no known end: a branch to an address past its
+    // start that is not outside for certain may land inside it or
+    // not. Nothing is known about the registers in that block then.
+    if let Some((last_start, last)) = index_at.iter().next_back() {
+        let past_start = |target: &u64| target > last_start && *target < outside_from;
+        let unknown_entry = function.blocks.iter().any(|block| match &block.terminator {
+            IrTerminator::Branch(target) => past_start(target),
+            IrTerminator::CondBranch {
+                taken, fallthrough, ..
+            } => past_start(taken) || past_start(fallthrough),
+            _ => false,
+        });
+        if unknown_entry {
+            at_entry[*last] = u16::MAX;
+        }
+    }
     let mut queued = vec![true; count];
     let mut work: std::collections::VecDeque<usize> = (0..count).collect();
     while let Some(index) = work.pop_front() {
