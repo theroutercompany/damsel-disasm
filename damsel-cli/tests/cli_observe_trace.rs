@@ -616,6 +616,39 @@ mod run {
     }
 
     #[test]
+    fn a_trace_that_strace_did_not_finish_says_that_it_ends_early() {
+        let _alone = alone();
+        if strace().is_none() {
+            return;
+        }
+        // The program kills its tracer: the logs stop with no line for
+        // the end of the program.
+        let report = json_of(
+            damsel()
+                .args(["observe", "trace", "--format", "json", "--"])
+                .args(["/bin/sh", "-c", "kill -9 $PPID; sleep 0.2"]),
+        );
+        assert_eq!(report["run"]["exit_status"], Value::Null, "{report:#}");
+        let notes = report["notes"].to_string();
+        assert!(
+            notes.contains("have no end in the logs: strace stopped before the program did"),
+            "{notes}"
+        );
+
+        // A run that strace saw to its end says nothing of the kind.
+        let report = json_of(
+            damsel()
+                .args(["observe", "trace", "--format", "json", "--"])
+                .args(["/bin/sh", "-c", "exit 3"]),
+        );
+        assert_eq!(report["run"]["exit_status"], 3, "{report:#}");
+        assert!(
+            !report["notes"].to_string().contains("no end in the logs"),
+            "{report:#}"
+        );
+    }
+
+    #[test]
     fn a_strace_without_stack_support_still_reports_the_flip_and_says_so() {
         let _alone = alone();
         let Some((real, _)) = strace() else {
