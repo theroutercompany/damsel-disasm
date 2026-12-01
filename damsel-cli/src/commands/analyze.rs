@@ -40,13 +40,26 @@ pub(crate) struct AnalyzeArgs {
     pub(crate) refresh: bool,
 }
 
+/// The error of the combined code passes, under the code of the pass
+/// that failed.
+fn code_pass_error(error: damsel_macho::CodePassError) -> CliRunError {
+    match error {
+        damsel_macho::CodePassError::Xref(error) => {
+            CliRunError::command("xref_error", error.to_string())
+        }
+        damsel_macho::CodePassError::Recovery(error) => {
+            CliRunError::command("recovery_error", error.to_string())
+        }
+    }
+}
+
 pub(crate) fn handle_analyze(
     path: PathBuf,
     refresh: bool,
     image_selector: Option<&str>,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
-    use damsel_macho::{harvest_strings, harvest_xrefs, recover_functions};
+    use damsel_macho::{harvest_strings, harvest_xrefs_and_recover};
     use damsel_project::{AnalysisProjectMeta, ProjectId, ProjectStore, open_store};
 
     if let Some(selector) = image_selector {
@@ -107,22 +120,14 @@ pub(crate) fn handle_analyze(
             .iter()
             .map(|f| f.address)
             .collect();
-        let xref_outcome = harvest_xrefs(
+        let (xref_outcome, recovery_outcome) = harvest_xrefs_and_recover(
             &mut store,
             &image,
             outcome.source_id,
             &function_addresses,
             analyzer_version(),
         )
-        .map_err(|e| CliRunError::command("xref_error", e.to_string()))?;
-        let recovery_outcome = recover_functions(
-            &mut store,
-            &image,
-            outcome.source_id,
-            &function_addresses,
-            analyzer_version(),
-        )
-        .map_err(|e| CliRunError::command("recovery_error", e.to_string()))?;
+        .map_err(code_pass_error)?;
         let strings_outcome =
             harvest_strings(&mut store, &image, outcome.source_id, analyzer_version())
                 .map_err(|e| CliRunError::command("strings_error", e.to_string()))?;
@@ -188,7 +193,7 @@ fn handle_analyze_cache_image(
     refresh: bool,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
-    use damsel_macho::{harvest_strings, harvest_xrefs, inspect_shared_cache, recover_functions};
+    use damsel_macho::{harvest_strings, harvest_xrefs_and_recover, inspect_shared_cache};
     use damsel_project::{
         AnalysisProjectMeta, Create, ProjectId, ProjectStore, ProjectTarget, open_store,
         write_project_target,
@@ -245,22 +250,14 @@ fn handle_analyze_cache_image(
             .iter()
             .map(|f| f.address)
             .collect();
-        let xref_outcome = harvest_xrefs(
+        let (xref_outcome, recovery_outcome) = harvest_xrefs_and_recover(
             &mut store,
             &projected.image,
             outcome.source_id,
             &function_addresses,
             analyzer_version(),
         )
-        .map_err(|e| CliRunError::command("xref_error", e.to_string()))?;
-        let recovery_outcome = recover_functions(
-            &mut store,
-            &projected.image,
-            outcome.source_id,
-            &function_addresses,
-            analyzer_version(),
-        )
-        .map_err(|e| CliRunError::command("recovery_error", e.to_string()))?;
+        .map_err(code_pass_error)?;
         let strings_outcome = harvest_strings(
             &mut store,
             &projected.image,
