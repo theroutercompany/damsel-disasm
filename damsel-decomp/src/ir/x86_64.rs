@@ -91,7 +91,8 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
             || sem::is_trap(&lower)
             || op == UNDECODABLE
         {
-            let next = original.address + original.size as u64;
+            // None when the instruction ends at 2^64: no address follows it.
+            let next = original.address.checked_add(original.size as u64);
             let terminator = if sem::is_return(&lower) {
                 IrTerminator::Return
             } else if sem::is_trap(&lower) {
@@ -101,15 +102,18 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
                 _ => None,
             }) {
                 if sem::is_conditional_branch(&lower) {
-                    IrTerminator::CondBranch {
-                        condition: branch_condition(
-                            original,
-                            op,
-                            &mut current.statements,
-                            writer.take(),
-                        ),
-                        taken: target,
-                        fallthrough: next,
+                    let condition =
+                        branch_condition(original, op, &mut current.statements, writer.take());
+                    match next {
+                        Some(fallthrough) => IrTerminator::CondBranch {
+                            condition,
+                            taken: target,
+                            fallthrough,
+                        },
+                        // No fall-through address exists to name.
+                        None => IrTerminator::Unknown {
+                            mnemonic: lower.clone(),
+                        },
                     }
                 } else {
                     IrTerminator::Branch(target)
@@ -124,7 +128,9 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
                 &mut current,
                 IrBlock {
                     id: blocks.len() + 1,
-                    start_address: next,
+                    // With no address after this instruction the window ends
+                    // here; the empty block is dropped below.
+                    start_address: next.unwrap_or(original.address),
                     statements: Vec::new(),
                     terminator: IrTerminator::WindowEnd,
                 },
@@ -134,6 +140,9 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
                 blocks.last().unwrap().terminator,
                 IrTerminator::Unknown { .. }
             ));
+            if next.is_none() {
+                break;
+            }
             continue;
         }
 
@@ -204,6 +213,12 @@ fn lift_instruction(
     let first = operands.first();
     let second = operands.get(1);
     let destination = first.and_then(register_of);
+
+    // An operand under a relocation the loader did not apply is a
+    // placeholder: neither its displacement nor its immediate is a value.
+    if super::holds_unapplied_relocation(instruction) {
+        return None;
+    }
 
     // `rep`, `lock` and the other prefixes change the meaning of everything
     // but a call.

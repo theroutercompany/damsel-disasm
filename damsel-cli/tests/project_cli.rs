@@ -556,6 +556,195 @@ fn decompile_elf_function_via_x86_lift() {
     assert!(texts.iter().any(|t| t.contains("*(uint64_t *)(sp")));
 }
 
+/// Whether a line of pseudocode calls `name`: `name(` where no letter,
+/// digit or underscore comes right before it.
+fn calls(line: &str, name: &str) -> bool {
+    let call = format!("{name}(");
+    line.match_indices(&call).any(|(at, _)| {
+        !line[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// An ELF object file (`cc -c`, not linked) holds each call as a
+/// relocation over a zero field: `e8 00 00 00 00` on x86_64 and `bl` to
+/// itself on arm64. The pseudocode of `h` names its callees, `f` (defined
+/// in the file) and `ext` (defined elsewhere), and never the instruction
+/// that the zero field points at.
+/// An instruction of an object file whose relocation the loader does not
+/// apply holds a placeholder: the pseudocode must show it as unknown and
+/// not print an address computed from the zero field.
+#[test]
+fn decompile_elf_object_file_does_not_read_an_unrelocated_operand() {
+    let dir = smoke_dir("decompile-elf-object-unapplied");
+    let target = dir.join("unapplied.o");
+    let mut bytes = std::fs::read(repo_root().join("fixtures/bin/elf-object-x86_64.o")).unwrap();
+    // `.text` is at 0x40. `f` has `add eax, [rip + g]` at 0x6
+    // (`03 05` and a zero field at 0x8), made `mov eax, [rip + g]` here.
+    assert_eq!(bytes[0x46..0x48], [0x03, 0x05]);
+    bytes[0x46] = 0x8b;
+    // `.rela.text` is at 0x1e0; its first entry is the R_X86_64_PC32 of
+    // `g - 4` at 0x8. Type 9 is R_X86_64_GOTPCREL, which is not applied.
+    let r_type = 0x1e0 + 8;
+    assert_eq!(bytes[r_type..r_type + 4], 2u32.to_le_bytes());
+    bytes[r_type..r_type + 4].copy_from_slice(&9u32.to_le_bytes());
+    std::fs::write(&target, bytes).unwrap();
+    damsel().arg("analyze").arg(&target).assert().success();
+
+    for arguments in [vec!["--function", "f"], vec!["--all"]] {
+        let out = damsel()
+            .arg("decompile")
+            .arg(&target)
+            .args(&arguments)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        // The zero field reads as the address of the next instruction.
+        assert!(!text.contains("0x100c"), "{arguments:?}: {text}");
+        assert!(text.contains("unknown: mov"), "{arguments:?}: {text}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The same on arm64: `f` reads `g` with `adrp` and `ldr [x8, :lo12:g]`,
+/// neither of which the loader applies. The load does not print the
+/// placeholder offset 0 as the place it reads.
+#[test]
+fn decompile_arm64_elf_object_file_does_not_read_an_unrelocated_operand() {
+    let dir = smoke_dir("decompile-elf-object-unapplied-arm64");
+    let target = dir.join("elf-object-arm64.o");
+    std::fs::copy(repo_root().join("fixtures/bin/elf-object-arm64.o"), &target).unwrap();
+    damsel().arg("analyze").arg(&target).assert().success();
+    let out = damsel()
+        .arg("decompile")
+        .arg(&target)
+        .args(["--function", "f"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.contains("*(uint32_t *)(x8)"), "{text}");
+    assert!(text.contains("unknown: ldr"), "{text}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An absolute symbol of an object file is a number, not a place: its
+/// name selects no function, even when its value is a function's address.
+#[test]
+fn decompile_elf_object_file_absolute_symbol_is_no_function() {
+    let dir = smoke_dir("decompile-elf-object-absolute");
+    let target = dir.join("absolute.o");
+    let mut bytes = std::fs::read(repo_root().join("fixtures/bin/elf-object-x86_64.o")).unwrap();
+    // `.symtab` is at 0x120. Symbol 1 (`elf-object.c`, STT_FILE, SHN_ABS)
+    // becomes an untyped absolute symbol with the value 0x1000, where `f`
+    // is laid out.
+    let symbol = 0x120 + 24;
+    assert_eq!(bytes[symbol + 6..symbol + 8], 0xfff1u16.to_le_bytes());
+    bytes[symbol + 4] = 0;
+    bytes[symbol + 8..symbol + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+    std::fs::write(&target, bytes).unwrap();
+    damsel().arg("analyze").arg(&target).assert().success();
+    let out = damsel()
+        .arg("decompile")
+        .arg(&target)
+        .args(["--function", "elf-object.c"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("function_not_found"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn decompile_elf_object_file_names_callees() {
+    // h calls at 0x1019 and 0x1022 (x86_64), whose zero fields point at
+    // 0x101e and 0x1027; and at 0x1020 and 0x102c (arm64), which point
+    // at themselves.
+    for (fixture, wrong) in [
+        ("elf-object-x86_64.o", ["sub_101e(", "sub_1027("]),
+        ("elf-object-arm64.o", ["sub_1020(", "sub_102c("]),
+    ] {
+        let dir = smoke_dir("decompile-elf-object");
+        let target = dir.join(fixture);
+        std::fs::copy(repo_root().join("fixtures/bin").join(fixture), &target).unwrap();
+        damsel().arg("analyze").arg(&target).assert().success();
+
+        let out = damsel()
+            .arg("decompile")
+            .arg(&target)
+            .arg("--function")
+            .arg("h")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{fixture}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            text.lines().any(|line| calls(line, "f")),
+            "{fixture}: {text}"
+        );
+        assert!(
+            text.lines().any(|line| calls(line, "ext")),
+            "{fixture}: {text}"
+        );
+        for wrong in wrong {
+            assert!(!text.contains(wrong), "{fixture}: {text}");
+        }
+
+        // `decompile --all` names them the same way.
+        let out = damsel()
+            .arg("decompile")
+            .arg(&target)
+            .arg("--all")
+            .arg("--format")
+            .arg("json")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{fixture}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let body = String::from_utf8_lossy(&out.stdout);
+        let h = body
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|record| record["function"] == "h")
+            .unwrap_or_else(|| panic!("{fixture}: no record of h in {body}"));
+        let lines: Vec<&str> = h["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line.as_str().unwrap())
+            .collect();
+        assert!(
+            lines.iter().any(|line| calls(line, "f")),
+            "{fixture}: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| calls(line, "ext")),
+            "{fixture}: {lines:?}"
+        );
+        for wrong in wrong {
+            assert!(
+                !lines.iter().any(|line| line.contains(wrong)),
+                "{fixture}: {lines:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn recon_reports_entropy_and_verdict() {
     let out = damsel()

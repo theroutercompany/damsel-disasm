@@ -992,9 +992,12 @@ fn handle_decompile_elf(
             "function bytes unreadable",
         ));
     };
-    let instructions = image
+    // The decoder and lift of the image's machine; calls to a function
+    // symbol, or to an object file's external slot, are named.
+    let mut instructions = image
         .decode(bytes, start)
         .map_err(|e| CliRunError::command("engine_error", e.to_string()))?;
+    image.target_names().annotate(&mut instructions);
     let function = match image.architecture {
         Architecture::Arm64 | Architecture::Arm64e => damsel_decomp::lift_arm64(&instructions),
         Architecture::X86_64 => damsel_decomp::lift_x86_64(&instructions),

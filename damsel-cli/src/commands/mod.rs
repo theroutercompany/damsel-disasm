@@ -15,6 +15,7 @@ pub(crate) mod identify;
 pub(crate) mod image;
 pub(crate) mod index;
 pub(crate) mod listing;
+pub(crate) mod listing_source;
 pub(crate) mod name_filter;
 pub(crate) mod observe;
 pub(crate) mod observe_trace;

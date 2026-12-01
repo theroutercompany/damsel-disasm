@@ -2,8 +2,8 @@
 //! `BinaryImage`'s role. No Mach-O types cross this boundary.
 
 use damsel_core::{
-    Architecture, ControlFlowClass, DecodeError, DecodedInstruction, DisassemblyLimit,
-    DisassemblyOptions,
+    Annotation, Architecture, ControlFlowClass, DecodeError, DecodedInstruction,
+    DisassemblyLimit, DisassemblyOptions, Reference,
 };
 
 /// A loaded ELF64 image. Owns its bytes (mirroring `BinaryImage`) so
@@ -11,13 +11,32 @@ use damsel_core::{
 #[derive(Clone)]
 pub struct ElfImage {
     pub(crate) label: Option<String>,
+    /// The file's bytes as they are on disk (identity, content hash).
     pub(crate) data: std::sync::Arc<[u8]>,
-    /// PT_LOAD mapping for vaddr→file-offset reads.
+    /// PT_LOAD mapping for vaddr→file-offset reads; for an object file,
+    /// its laid-out sections with file bytes.
     pub(crate) loads: Vec<(u64, u64, u64)>, // (vaddr, filesz, offset)
+    /// Object file: the file's bytes with the applied relocations written
+    /// in, which `loads` maps. `None` for a linked file, whose mapped
+    /// bytes are `data`.
+    pub(crate) relocated: Option<std::sync::Arc<[u8]>>,
+    /// Object file: `[start, end)` of each relocation field of a mapped
+    /// section that was left as the file has it, sorted.
+    pub(crate) unapplied: Vec<(u64, u64)>,
+    /// Object file: no relocation was applied at all (see
+    /// `object_file`), so every instruction holds the file's fields.
+    pub(crate) unrelocated: bool,
     /// ELF class/machine identity summary.
     pub architecture: Architecture,
     /// `ET_EXEC` (static-position) or `ET_DYN` (PIE / shared object).
     pub is_position_independent: bool,
+    /// `ET_REL`: an object file that is not linked (`cc -c` output). The
+    /// loader lays its sections out from 0x1000 and applies its call and
+    /// PC-relative relocations (`crate::object_file` has the rules).
+    pub is_relocatable: bool,
+    /// Object file: the undefined symbols that its relocations name, each
+    /// at its slot after the laid-out sections. Empty for a linked file.
+    pub externals: Vec<ElfExternal>,
     /// Entry point (`e_entry`); 0 when the file has none.
     pub entry_address: u64,
     /// `.note.gnu.build-id` hex string when present (diffing identity).
@@ -62,9 +81,17 @@ impl ElfImage {
         self.label.as_deref()
     }
 
-    /// Raw file bytes (analysis use: decode windows, strings).
+    /// The file's bytes as they are on disk. Code and data are read by
+    /// address ([`Self::read_at_vaddr`]), which in an object file has the
+    /// relocations applied.
     pub fn slice_bytes(&self) -> &[u8] {
         &self.data
+    }
+
+    /// The bytes that `loads` maps: the file's, or an object file's with
+    /// its relocations applied.
+    fn mapped(&self) -> &[u8] {
+        self.relocated.as_deref().unwrap_or(&self.data)
     }
 
     /// Translate a virtual address to a file offset via PT_LOAD.
@@ -80,7 +107,25 @@ impl ElfImage {
             return None;
         }
         let offset = usize::try_from(offset).ok()?;
-        self.data.get(offset..offset.checked_add(len)?)
+        self.mapped().get(offset..offset.checked_add(len)?)
+    }
+
+    /// The bytes at a virtual address, at most `len` of them: fewer where
+    /// the file bytes of the PT_LOAD (or of an object file's section) or
+    /// the file itself end first, and none where nothing maps the address.
+    pub fn bytes_from_vaddr(&self, vaddr: u64, len: usize) -> &[u8] {
+        let Some((offset, remaining)) = self.load_span(vaddr) else {
+            return &[];
+        };
+        let bytes = self.mapped();
+        let Ok(offset) = usize::try_from(offset) else {
+            return &[];
+        };
+        let available = bytes
+            .len()
+            .saturating_sub(offset)
+            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        bytes.get(offset..offset + len.min(available)).unwrap_or(&[])
     }
 
     /// File offset of `vaddr` and the file bytes left in its PT_LOAD from
@@ -96,12 +141,85 @@ impl ElfImage {
     /// Decode `bytes` at `address` with the decoder for this image's
     /// architecture, which the loader takes from `e_machine`. Every ELF
     /// consumer that decodes code goes through here.
+    ///
+    /// In an object file, an instruction that holds a relocation field the
+    /// loader left as the file has it gets no call, branch or data
+    /// reference: the field holds a placeholder, not the place. It gets a
+    /// `Relocation` annotation of kind [`damsel_core::UNAPPLIED_RELOCATION`]
+    /// at the field instead, so that a consumer does not read the operand
+    /// as a value.
     pub fn decode(&self, bytes: &[u8], address: u64) -> Result<Vec<DecodedInstruction>, DecodeError> {
         let decode = match self.architecture {
             Architecture::Arm64 | Architecture::Arm64e => damsel_core::decode_aarch64_with_limit,
             Architecture::X86_64 => damsel_core::decode_x86_64_with_limit,
         };
-        decode(bytes, address, DisassemblyLimit::Unlimited, DisassemblyOptions::default())
+        let mut instructions =
+            decode(bytes, address, DisassemblyLimit::Unlimited, DisassemblyOptions::default())?;
+        if self.unrelocated || !self.unapplied.is_empty() {
+            for instruction in &mut instructions {
+                let end = instruction.address.saturating_add(u64::from(instruction.size));
+                let field = if self.unrelocated {
+                    Some(instruction.address)
+                } else {
+                    self.unapplied_field(instruction.address, end)
+                };
+                if let Some(field) = field {
+                    instruction.references.retain(|reference| {
+                        !matches!(
+                            reference,
+                            Reference::Call { .. }
+                                | Reference::Branch { .. }
+                                | Reference::Data { .. }
+                                | Reference::Page { .. }
+                        )
+                    });
+                    instruction.annotations.push(Annotation::Relocation {
+                        address: field,
+                        kind: damsel_core::UNAPPLIED_RELOCATION.to_string(),
+                        encoding: String::new(),
+                        target: String::new(),
+                        addend: 0,
+                    });
+                }
+            }
+        }
+        Ok(instructions)
+    }
+
+    /// The start of the first unapplied relocation field that `[start,
+    /// end)` overlaps.
+    fn unapplied_field(&self, start: u64, end: u64) -> Option<u64> {
+        // No field is wider than 8 bytes, so one that starts 8 or more
+        // bytes before `start` ends at or before it.
+        let first = self
+            .unapplied
+            .partition_point(|(field, _)| *field < start.saturating_sub(8));
+        self.unapplied[first..]
+            .iter()
+            .take_while(|(field, _)| *field < end)
+            .find(|(_, field_end)| *field_end > start)
+            .map(|(field, _)| *field)
+    }
+
+    /// The names of the places that direct calls and branches go to; see
+    /// [`ElfTargetNames`].
+    pub fn target_names(&self) -> ElfTargetNames<'_> {
+        let mut by_address: Vec<(u64, &str)> = self
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.defined && symbol.is_text && !symbol.name.is_empty())
+            .map(|symbol| (symbol.address, symbol.name.as_str()))
+            .chain(
+                self.externals
+                    .iter()
+                    .map(|external| (external.address, external.name.as_str())),
+            )
+            .collect();
+        // The sort is stable: of several names at one address, the first
+        // in table order stays.
+        by_address.sort_by_key(|(address, _)| *address);
+        by_address.dedup_by_key(|(address, _)| *address);
+        ElfTargetNames { by_address }
     }
 
     /// Control-flow class of a lower-case mnemonic from [`Self::decode`].
@@ -161,6 +279,68 @@ impl ElfImage {
     }
 }
 
+/// The names of the places of an image that direct calls and branches go
+/// to: each function symbol (a defined symbol in code) at its address, the
+/// first in table order where several share one, and each external slot
+/// of an object file. Build it once per image; looking a name up is a
+/// binary search.
+#[derive(Debug, Clone)]
+pub struct ElfTargetNames<'a> {
+    /// Sorted by address; one name per address.
+    by_address: Vec<(u64, &'a str)>,
+}
+
+impl ElfTargetNames<'_> {
+    /// The name of the function or external at `address`.
+    pub fn name_at(&self, address: u64) -> Option<&str> {
+        let at = self
+            .by_address
+            .binary_search_by_key(&address, |(address, _)| *address)
+            .ok()?;
+        Some(self.by_address[at].1)
+    }
+
+    /// Give each instruction a target-symbol annotation for every call or
+    /// branch target that has a name, as a Mach-O disassembly has: the
+    /// pseudocode names a callee from it.
+    pub fn annotate(&self, instructions: &mut [DecodedInstruction]) {
+        for instruction in instructions {
+            let targets: Vec<u64> = instruction
+                .references
+                .iter()
+                .filter_map(|reference| match reference {
+                    Reference::Call { target } | Reference::Branch { target } => Some(*target),
+                    _ => None,
+                })
+                .collect();
+            for target in targets {
+                let Some(name) = self.name_at(target) else {
+                    continue;
+                };
+                let annotation = Annotation::TargetSymbol {
+                    address: target,
+                    name: name.to_string(),
+                };
+                if !instruction.annotations.contains(&annotation) {
+                    instruction.annotations.push(annotation);
+                }
+            }
+        }
+    }
+}
+
+/// An undefined symbol of an object file that its relocations name, at
+/// its slot: an 8-byte place with no bytes in the external area after
+/// the laid-out sections. A call or reference to the symbol goes there.
+/// Its `ElfSymbol` (undefined) has the slot's address too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElfExternal {
+    pub name: String,
+    pub address: u64,
+    /// `STB_WEAK`: the link may leave it undefined.
+    pub weak: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElfSegment {
     /// Program header type name: `load`, `dynamic`, `note`, `interp`,
@@ -191,6 +371,7 @@ pub struct ElfSection {
     /// `SHF_ALLOC`: the section is part of the loaded image. Non-alloc
     /// sections (`.symtab`, `.strtab`, `.debug_*`) have no address (0), so
     /// reading them through `read_at_vaddr` would read unrelated bytes.
+    /// In an object file an allocated section of size 0 has address 0 too.
     pub allocated: bool,
 }
 
@@ -241,6 +422,7 @@ impl PartialEq for ElfImage {
         self.label == other.label
             && self.architecture == other.architecture
             && self.is_position_independent == other.is_position_independent
+            && self.is_relocatable == other.is_relocatable
             && self.entry_address == other.entry_address
             && self.build_id == other.build_id
             && self.soname == other.soname
@@ -248,6 +430,7 @@ impl PartialEq for ElfImage {
             && self.sections == other.sections
             && self.symbols == other.symbols
             && self.dynamic == other.dynamic
+            && self.externals == other.externals
     }
 }
 
