@@ -499,9 +499,10 @@ fn addresses_with_all_is_a_usage_error() {
 // CLI-D46: the window extends from the bound to the next function start
 // ---------------------------------------------------------------------------
 
-/// `swift-sample`: the recovered bounds end at the first `ret`; the
-/// overflow traps that branches reach sit after it, before the next
-/// function. (name, start, trap addresses, next function start)
+/// `swift-sample`: the overflow traps that branches reach sit after the
+/// first `ret`, before the next function; the window keeps them whether
+/// the stored bound stops at that `ret` (older recovery) or covers them.
+/// (name, start, trap addresses, next function start)
 const SWIFT_TRAPS: [(&str, &str, &[u64], u64); 2] = [
     (
         "_$s17DamselSwiftSample9publicAddyS2iF",
@@ -558,8 +559,8 @@ fn address_window_matches_name_window() {
 
 #[test]
 fn address_inside_trap_block_names_its_function() {
-    // 0x10000086c is publicAdd's trap, past its stored bound but inside
-    // its window.
+    // 0x10000086c is publicAdd's trap, inside its window (past the
+    // stored bound where recovery stops at the first `ret`).
     let target = analyzed_fixture("swift-sample", "traps-inside");
     let out = decompile_text(&target, &["--function", "0x10000086c"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
@@ -567,6 +568,20 @@ fn address_inside_trap_block_names_its_function() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("inside the function at 0x100000840"),
+        "names the containing function: {stderr}"
+    );
+}
+
+#[test]
+fn elf_address_past_the_bound_names_its_function() {
+    // 0x20139a is checked_div's trap (`ud2`), after its first `ret`.
+    let target = analyzed_fixture("elf-x86_64-sample", "elf-inside");
+    let out = decompile_text(&target, &["--function", "0x20139a"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(error_code(&out), "function_not_found");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("inside the function at 0x201390 (checked_div)"),
         "names the containing function: {stderr}"
     );
 }
@@ -747,20 +762,50 @@ fn tampered_x86_64(scratch: &str, address: u64, edit: impl Fn(&mut [u8])) -> Pat
 #[test]
 fn elf_window_keeps_the_bound_past_a_short_symbol() {
     // several_returns (0x2013a0) with a 4-byte symbol and no FDE: the
-    // window still covers the stored bound (to its first `ret`).
+    // window still covers whatever the stored bound covers. Every block
+    // a branch reaches below the bound's end is listed.
     let target = tampered_x86_64("short-symbol", 0x20_13a0, |field| {
         field[8..16].copy_from_slice(&4u64.to_le_bytes());
     });
-    let body = decompile_json(&target, &["--function", "several_returns"]);
-    let returns = lines(&body)
+    let out = damsel()
+        .arg("functions")
+        .arg(&target)
+        .arg("--format")
+        .arg("json")
+        .output()
+        .unwrap();
+    let listing: Value = serde_json::from_slice(&out.stdout).expect("functions json");
+    let bound = listing["functions"]
+        .as_array()
+        .expect("functions")
         .iter()
-        .filter(|line| line["text"].as_str().unwrap_or_default().trim() == "return;")
-        .count();
-    assert!(returns >= 1, "the bound reaches a return: {body:#}");
-    assert!(
-        source_addresses(&body).iter().any(|a| *a > 0x20_13a4),
-        "past the symbol size: {body:#}"
-    );
+        .find(|row| row["address"] == "0x2013a0")
+        .and_then(|row| row["bound"].as_str())
+        .unwrap_or_else(|| panic!("a bound for several_returns: {listing}"))
+        .to_string();
+    let bound_end = bound
+        .split('|')
+        .next()
+        .and_then(|range| range.split_once('-'))
+        .and_then(|(_, end)| u64::from_str_radix(end.trim_start_matches("0x"), 16).ok())
+        .expect("bound end");
+
+    let body = decompile_json(&target, &["--function", "several_returns"]);
+    let addresses = source_addresses(&body);
+    if bound_end > 0x20_13a4 {
+        assert!(
+            addresses.iter().any(|a| *a > 0x20_13a4),
+            "the bound {bound} reaches past the symbol size: {body:#}"
+        );
+    }
+    for target in goto_targets(&body) {
+        if target < bound_end {
+            assert!(
+                addresses.contains(&target),
+                "block {target:#x} inside the bound {bound} is missing: {body:#}"
+            );
+        }
+    }
 }
 
 #[test]

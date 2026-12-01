@@ -631,9 +631,12 @@ fn macho_function_window(
 /// bound's end and an upper limit, the smallest of the end of a symbol
 /// at the start (its size, else the next symbol in its section, as the
 /// engine's symbol window), the next function or bound start, and the
-/// section end. Recovery ends a bound at the first return or trap, so
-/// code after it that branches reach (more returns, overflow traps)
-/// stays in the window, and the next function never enters it.
+/// section end. A stored bound can be shorter than the function: older
+/// recovery ended it at the first return or trap, and projects analyzed
+/// then keep such bounds. Code after it that branches reach (more
+/// returns, overflow traps) stays in the window, and the next function
+/// never enters it. Where recovery stores the whole function, the bound
+/// alone decides.
 fn macho_window(
     image: &BinaryImage,
     index: &FunctionIndex,
