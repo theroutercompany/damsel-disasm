@@ -149,6 +149,7 @@ struct Coverage {
     instruction_lines: usize,
     plain_lines: usize,
     commented_lines: usize,
+    /// Headers whose end is a window end that differs from the decoded end.
     windowed_headers: usize,
     analysis_blocks: usize,
 }
@@ -158,7 +159,9 @@ struct Coverage {
 fn assert_text_matches_json(context: &str, lines: &[&str], json: &Value, coverage: &mut Coverage) {
     let end = match json["window_end"].as_u64() {
         Some(window_end) => {
-            coverage.windowed_headers += 1;
+            if window_end != u64_field(json, "end_address") {
+                coverage.windowed_headers += 1;
+            }
             window_end
         }
         None => u64_field(json, "end_address"),
@@ -256,10 +259,10 @@ fn text_disassembly_matches_the_json_view_on_every_fixture() {
         let whole = json_payload(&section, &["data"]);
         let instructions = whole["instructions"].as_array().expect("instructions");
         assert!(instructions.len() >= 8, "{fixture}: section is too small");
-        // A window that starts and ends inside the section, at instruction
-        // boundaries.
+        // Windows that end inside an instruction: the header then shows the
+        // end of the window, which is not where the last line ends.
         let from = format!("{:#x}", u64_field(&instructions[2], "address"));
-        let to = format!("{:#x}", u64_field(&instructions[7], "address"));
+        let to = format!("{:#x}", u64_field(&instructions[7], "address") + 2);
 
         let mut commands = Vec::new();
         for flags in RENDER_VARIANTS {
@@ -267,7 +270,7 @@ fn text_disassembly_matches_the_json_view_on_every_fixture() {
         }
         for target in [
             &["--limit", "5"][..],
-            &["--bytes", "24"][..],
+            &["--bytes", "22"][..],
             &["--from", &from, "--to", &to][..],
         ] {
             for flags in HEADER_VARIANTS {
@@ -442,6 +445,8 @@ fn text_disassembly_commands() -> Vec<Vec<String>> {
         section.clone(),
         with_flags(&section, &["--show-references", "--show-values"]),
         with_flags(&section, &["--analysis"]),
+        // A few lines only: nothing reaches stdout before the final flush.
+        with_flags(&section, &["--limit", "4"]),
         strings(&[
             "cache",
             "disasm",
