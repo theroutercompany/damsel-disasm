@@ -6,6 +6,9 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
     var selectedAddress: UInt64?
     /// Changes when the selected row must come into view again.
     var revealRequest: Int
+    /// The image's architecture, which decides if rows can be copied as
+    /// bytes.
+    var architecture: String?
     var onSelect: (InstructionRow) -> Void
     var routeForInstruction: (InstructionRow) -> WorkbenchRoute
     var onFollow: (InstructionRow) -> Void
@@ -32,7 +35,8 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         tableView.usesAlternatingRowBackgroundColors = false
         tableView.allowsColumnResizing = true
         tableView.allowsColumnReordering = false
-        tableView.allowsMultipleSelection = false
+        // Several rows can be selected and copied together (MAC-F16).
+        tableView.allowsMultipleSelection = true
         tableView.selectionHighlightStyle = .regular
         tableView.gridStyleMask = [.solidHorizontalGridLineMask]
         tableView.gridColor = NSColor.separatorColor.withAlphaComponent(0.28)
@@ -51,6 +55,10 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         addColumn("address", title: "Address", width: 138, minWidth: 112, to: tableView)
         addColumn("opcode", title: "Opcode", width: 124, minWidth: 104, to: tableView)
         addColumn("instruction", title: "Instruction", width: 520, minWidth: 260, to: tableView)
+        addColumn("comment", title: "Comment", width: 280, minWidth: 80, to: tableView)
+        // Only the Instruction column has the autoresizing mask, so it
+        // keeps following the window width with Comment after it.
+        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
 
         let menu = NSMenu()
         menu.delegate = context.coordinator
@@ -110,6 +118,22 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         )
         copyRoute.target = context.coordinator
         menu.addItem(copyRoute)
+
+        // The selected rows in a form for notes, scripts and tests.
+        let copyAsMenu = NSMenu(title: "Copy As")
+        for format in InstructionCopyFormat.allCases {
+            let item = NSMenuItem(
+                title: format.title,
+                action: #selector(Coordinator.copyAs(_:)),
+                keyEquivalent: ""
+            )
+            item.target = context.coordinator
+            item.representedObject = format.rawValue
+            copyAsMenu.addItem(item)
+        }
+        let copyAs = NSMenuItem(title: "Copy As", action: nil, keyEquivalent: "")
+        copyAs.submenu = copyAsMenu
+        menu.addItem(copyAs)
         tableView.menu = menu
 
         let scrollView = NSScrollView()
@@ -125,6 +149,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         context.coordinator.instructions = instructions
         context.coordinator.selectedAddress = selectedAddress
         context.coordinator.revealRequest = revealRequest
+        context.coordinator.architecture = architecture
         tableView.reloadData()
         context.coordinator.syncSelection(animated: false)
 
@@ -150,6 +175,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         context.coordinator.revealRequest = revealRequest
         context.coordinator.instructions = instructions
         context.coordinator.selectedAddress = selectedAddress
+        context.coordinator.architecture = architecture
         context.coordinator.onSelect = onSelect
         context.coordinator.routeForInstruction = routeForInstruction
         context.coordinator.onFollow = onFollow
@@ -158,6 +184,8 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
 
         if dataChanged {
             tableView.reloadData()
+            // The old row numbers mean other instructions now.
+            tableView.deselectAll(nil)
         }
 
         context.coordinator.syncSelection(animated: scrollsToSelection)
@@ -190,6 +218,11 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         /// True until the first update after the table was created.
         var needsInitialScroll = true
         var revealRequest = 0
+        var architecture: String?
+        /// What the selected instruction uses. Rows that share one of
+        /// these are tinted (MAC-F18).
+        private var selectedOperandKeys: Set<String> = []
+        private var operandKeysAddress: UInt64?
 
         private var suppressSelectionCallback = false
         private let rowFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
@@ -240,7 +273,33 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             else {
                 return
             }
-            onSelect(instructions[tableView.selectedRow])
+            let instruction = instructions[tableView.selectedRow]
+            updateOperandKeys(for: instruction)
+            onSelect(instruction)
+        }
+
+        /// Remembers what the selected instruction uses and redraws the
+        /// rows on screen, so their tint follows the selection.
+        private func updateOperandKeys(for instruction: InstructionRow?) {
+            guard operandKeysAddress != instruction?.address else {
+                return
+            }
+            operandKeysAddress = instruction?.address
+            // The selected row itself is never tinted, so a new selection
+            // needs a redraw even when it uses the same operands.
+            selectedOperandKeys = instruction.map(OperandHighlight.keys(for:)) ?? []
+            guard let tableView, tableView.numberOfColumns > 0 else {
+                return
+            }
+            // The table also keeps rows ready just outside the visible part.
+            let visible = tableView.rows(in: tableView.visibleRect.union(tableView.preparedContentRect))
+            guard visible.length > 0 else {
+                return
+            }
+            tableView.reloadData(
+                forRowIndexes: IndexSet(integersIn: visible.location..<(visible.location + visible.length)),
+                columnIndexes: IndexSet(integersIn: 0..<tableView.numberOfColumns)
+            )
         }
 
         func syncSelection(animated: Bool) {
@@ -254,6 +313,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
 
             suppressSelectionCallback = true
             defer { suppressSelectionCallback = false }
+            updateOperandKeys(for: selectedRow.map { instructions[$0] })
 
             if let selectedRow {
                 let indexSet = IndexSet(integer: selectedRow)
@@ -344,6 +404,12 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         }
 
         private func isEnabled(_ menuItem: NSMenuItem) -> Bool {
+            if menuItem.action == #selector(copyAs(_:)) {
+                guard let format = copyFormat(of: menuItem) else {
+                    return false
+                }
+                return CopyFormatter.text(format, rows: menuInstructions, architecture: architecture) != nil
+            }
             guard let instruction = clickedInstruction else {
                 return false
             }
@@ -354,13 +420,41 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             return true
         }
 
+        /// Copy puts every selected row on the pasteboard as listing text.
         func copySelectedRow() {
-            guard let tableView,
-                  instructions.indices.contains(tableView.selectedRow)
+            guard let tableView else {
+                return
+            }
+            let rows = tableView.selectedRowIndexes.filter { instructions.indices.contains($0) }.map { instructions[$0] }
+            guard let text = CopyFormatter.text(.listing, rows: rows, architecture: architecture) else {
+                return
+            }
+            writePasteboard(text)
+        }
+
+        @objc func copyAs(_ sender: Any?) {
+            guard let format = copyFormat(of: sender),
+                  let text = CopyFormatter.text(format, rows: menuInstructions, architecture: architecture)
             else {
                 return
             }
-            writePasteboard(rowText(for: instructions[tableView.selectedRow]))
+            writePasteboard(text)
+        }
+
+        private func copyFormat(of sender: Any?) -> InstructionCopyFormat? {
+            ((sender as? NSMenuItem)?.representedObject as? String).flatMap(InstructionCopyFormat.init(rawValue:))
+        }
+
+        /// The rows a menu command applies to: the whole selection when
+        /// the clicked row is part of it, else the clicked row.
+        private var menuInstructions: [InstructionRow] {
+            guard let tableView else {
+                return []
+            }
+            let selected = tableView.selectedRowIndexes
+            let clicked = tableView.clickedRow
+            let rows = clicked >= 0 && !selected.contains(clicked) ? IndexSet(integer: clicked) : selected
+            return rows.filter { instructions.indices.contains($0) }.map { instructions[$0] }
         }
 
         private var clickedInstruction: InstructionRow? {
@@ -427,12 +521,25 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
                 textField.stringValue = DamselFormat.address(instruction.opcode)
                 textField.textColor = .tertiaryLabelColor
                 textField.lineBreakMode = .byTruncatingMiddle
+            case "comment":
+                textField.stringValue = InstructionComment.text(for: instruction)
+                textField.textColor = .tertiaryLabelColor
+                textField.lineBreakMode = .byTruncatingTail
             default:
                 textField.stringValue = instruction.rendered
                 textField.textColor = .labelColor
                 textField.lineBreakMode = .byTruncatingTail
             }
-            textField.font = columnIdentifier.rawValue == "instruction" ? rowFont : headerFont
+            // A row that uses what the selected instruction uses.
+            let sharesOperand = columnIdentifier.rawValue == "instruction"
+                && instruction.address != operandKeysAddress
+                && OperandHighlight.matches(instruction, selectedKeys: selectedOperandKeys)
+            textField.drawsBackground = sharesOperand
+            textField.backgroundColor = sharesOperand
+                ? NSColor.systemYellow.withAlphaComponent(0.22)
+                : .clear
+            let usesRowFont = columnIdentifier.rawValue == "instruction" || columnIdentifier.rawValue == "comment"
+            textField.font = usesRowFont ? rowFont : headerFont
             textField.toolTip = textField.stringValue
             cell.toolTip = textField.stringValue
         }
@@ -479,7 +586,11 @@ private final class InstructionNSTableView: NSTableView {
         let point = convert(event.locationInWindow, from: nil)
         let row = row(at: point)
         if row >= 0 {
-            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            // A click inside the selection keeps it, so the menu can act
+            // on every selected row.
+            if !selectedRowIndexes.contains(row) {
+                selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            }
         } else if selectedRow == -1 {
             return nil
         }
