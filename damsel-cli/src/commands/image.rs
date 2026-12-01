@@ -3,7 +3,6 @@ use super::common::{
     load_image, sort_imports, sort_sections, sort_symbols,
 };
 use super::demangle;
-use super::listing::RAW_NAMES_HELP;
 use super::name_filter::{CaseMode, NameMatcher};
 use crate::output;
 use clap::{Args, ValueEnum};
@@ -317,7 +316,10 @@ pub(crate) struct SymbolsArgs {
         help = "Ignore case in --name unless it has an upper-case letter; then match case exactly (stricter than the default)"
     )]
     smart_case: bool,
-    #[arg(long, help = RAW_NAMES_HELP)]
+    #[arg(
+        long,
+        help = "Leave display_name out of JSON (text and --name always use raw names; C++ time limit DAMSEL_DEMANGLE_TIMEOUT_MS, default 10000)"
+    )]
     raw_names: bool,
 }
 

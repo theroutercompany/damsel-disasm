@@ -70,7 +70,7 @@ impl NameMatcher {
         let insensitive = match case {
             CaseMode::Sensitive => false,
             CaseMode::Insensitive => true,
-            CaseMode::Smart => !pattern.chars().any(char::is_uppercase),
+            CaseMode::Smart => !has_upper_case_letter(pattern, regex),
             CaseMode::AsciiInsensitive => {
                 if !regex {
                     return Ok(Self {
@@ -101,11 +101,16 @@ impl NameMatcher {
                 })
         };
         let any = compile(&source)?;
+        // The anchored forms for ranking. A verbose-mode (`(?x)`) pattern
+        // that ends in a comment swallows the closing parenthesis; a newline
+        // ends the comment. Without an anchored form, a match ranks 2.
+        let anchored = |prefix: &str, suffix: &str| {
+            compile(&format!("{prefix}(?:{source}){suffix}"))
+                .or_else(|_| compile(&format!("{prefix}(?:{source}\n){suffix}")))
+                .ok()
+        };
         let (whole, start) = if ranks {
-            (
-                Some(compile(&format!(r"\A(?:{source})\z"))?),
-                Some(compile(&format!(r"\A(?:{source})"))?),
-            )
+            (anchored(r"\A", r"\z"), anchored(r"\A", ""))
         } else {
             (None, None)
         };
@@ -166,12 +171,54 @@ impl NameMatcher {
     }
 }
 
-/// Splits a comma list (`--kind a,b`). Pieces are trimmed; empty pieces are
-/// kept so that `--kind ""` still matches nothing, as before lists.
+/// Whether smart case sees an upper-case letter. In a regex only literal
+/// characters count (also inside a class such as `[A-Z]`); escapes and
+/// classes such as `\S`, `\W` or `\p{Lu}` do not. A pattern that does not
+/// parse is looked at as text (compiling it reports the error).
+fn has_upper_case_letter(pattern: &str, regex: bool) -> bool {
+    use regex_syntax::ast::{self, Ast, Visitor};
+
+    struct Upper(bool);
+    impl Visitor for Upper {
+        type Output = bool;
+        type Err = std::convert::Infallible;
+        fn finish(self) -> Result<bool, Self::Err> {
+            Ok(self.0)
+        }
+        fn visit_pre(&mut self, ast: &Ast) -> Result<(), Self::Err> {
+            if let Ast::Literal(literal) = ast {
+                self.0 |= literal.c.is_uppercase();
+            }
+            Ok(())
+        }
+        fn visit_class_set_item_pre(&mut self, item: &ast::ClassSetItem) -> Result<(), Self::Err> {
+            match item {
+                ast::ClassSetItem::Literal(literal) => self.0 |= literal.c.is_uppercase(),
+                ast::ClassSetItem::Range(range) => {
+                    self.0 |= range.start.c.is_uppercase() || range.end.c.is_uppercase();
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    if regex && let Ok(parsed) = ast::parse::Parser::new().parse(pattern) {
+        let Ok(found) = ast::visit(&parsed, Upper(false));
+        return found;
+    }
+    pattern.chars().any(char::is_uppercase)
+}
+
+/// Splits a comma list (`--kind a,b`). Pieces are trimmed and empty pieces
+/// dropped; `--kind ""` gives an empty list, which matches nothing, as
+/// before lists.
 pub(crate) fn split_kind_list(value: &str) -> Vec<String> {
     value
         .split(',')
-        .map(|kind| kind.trim().to_string())
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty())
+        .map(str::to_string)
         .collect()
 }
 
