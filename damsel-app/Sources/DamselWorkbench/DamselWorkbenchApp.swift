@@ -19,6 +19,10 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     /// The one Settings window (MAC-F21). It is made when first shown.
     private var settingsWindowController: NSWindowController?
     private var appearanceObservation: AnyCancellable?
+    /// The menu item of each command, which takes the shortcut of the
+    /// keymap (MAC-F22).
+    private var commandMenuItems: [DamselCommandID: NSMenuItem] = [:]
+    private var keymapObservation: AnyCancellable?
     private var openedLaunchFile = false
     /// A file that Finder opened before the launch decided about the
     /// last session (MAC-F12).
@@ -47,6 +51,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
+        followKeymap()
         installNavigationGestureMonitor()
         followAppearancePreference()
         DispatchQueue.main.async { [weak self] in
@@ -503,7 +508,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
 
     private func makeSettingsWindowController() -> NSWindowController {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 560),
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 620),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -512,7 +517,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         window.isReleasedWhenClosed = false
         // The window takes the size of its content.
         window.contentViewController = NSHostingController(
-            rootView: SettingsView(preferences: store.preferences)
+            rootView: SettingsView(preferences: store.preferences, keymap: store.keymap)
         )
         window.center()
         return NSWindowController(window: window)
@@ -734,7 +739,9 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     private func commandMenuItem(_ commandID: DamselCommandID, action: Selector) -> NSMenuItem {
-        let descriptor = DamselCommandRegistry.descriptor(for: commandID)
+        // The shortcut of the keymap, which is the default of the
+        // registry unless the user chose another one (MAC-F22).
+        let descriptor = store.keymap.descriptor(for: commandID)
         let item = NSMenuItem(
             title: descriptor.title,
             action: action,
@@ -743,6 +750,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         item.keyEquivalentModifierMask = descriptor.shortcut?.appKitModifierFlags ?? []
         item.target = self
         item.representedObject = commandID.rawValue
+        commandMenuItems[commandID] = item
         return item
     }
 
@@ -880,6 +888,36 @@ extension DamselWorkbenchApplication {
             return
         }
         Task { _ = await store.openSelectedGraphBlock() }
+    }
+}
+
+// MARK: - Keymap (MAC-F22)
+
+extension DamselWorkbenchApplication {
+    /// The menu items of the commands take each new shortcut of the
+    /// keymap that Settings records.
+    private func followKeymap() {
+        guard keymapObservation == nil else {
+            return
+        }
+        // The publisher sends the keymap at once, then each new one.
+        keymapObservation = store.keymap.$current.sink { [weak self] keymap in
+            guard let self else {
+                return
+            }
+            // The keymap changes on the main thread.
+            MainActor.assumeIsolated {
+                self.applyKeymap(keymap)
+            }
+        }
+    }
+
+    private func applyKeymap(_ keymap: Keymap) {
+        for (commandID, item) in commandMenuItems {
+            let shortcut = keymap.shortcut(for: commandID)
+            item.keyEquivalent = shortcut?.keyEquivalent ?? ""
+            item.keyEquivalentModifierMask = shortcut?.appKitModifierFlags ?? []
+        }
     }
 }
 
