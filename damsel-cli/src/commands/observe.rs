@@ -423,19 +423,21 @@ fn apply_project_names(
     threads: &mut [ThreadReport],
     names: &mut NameBudget,
 ) -> Result<(), String> {
-    name_threads(placed, threads, names, |address| {
-        let Some(start) = nav
-            .function_containing(address)
-            .map_err(|error| error.to_string())?
-        else {
-            return Ok(None);
-        };
-        let name = nav
-            .function_at(start)
-            .map_err(|error| error.to_string())?
-            .and_then(|function| function.name);
-        Ok(Some((start, name)))
-    })
+    name_threads(
+        placed,
+        threads,
+        names,
+        |address| {
+            nav.function_containing(address)
+                .map_err(|error| error.to_string())
+        },
+        |start| {
+            Ok(nav
+                .function_at(start)
+                .map_err(|error| error.to_string())?
+                .and_then(|function| function.name))
+        },
+    )
 }
 
 /// What is left of the bytes of function names one report may hold, and
@@ -477,13 +479,15 @@ fn held_name(thread: &ThreadReport) -> u64 {
         .map_or(0, |name| name.len() as u64)
 }
 
-/// Name the threads at `placed` with the function `function_of` gives
-/// for their static address: its start and its name.
+/// Name the threads at `placed` with the function their static address
+/// is in: `start_of` gives the start of that function, and `name_of` the
+/// name of the function that starts there.
 fn name_threads(
     placed: &[usize],
     threads: &mut [ThreadReport],
     names: &mut NameBudget,
-    mut function_of: impl FnMut(u64) -> Result<Option<(u64, Option<String>)>, String>,
+    mut start_of: impl FnMut(u64) -> Result<Option<u64>, String>,
+    mut name_of: impl FnMut(u64) -> Result<Option<String>, String>,
 ) -> Result<(), String> {
     // One question to the project per function, however many threads
     // are in it; each thread gets a copy of the name while the budget
@@ -500,7 +504,10 @@ fn name_threads(
         let function = match known.get(&address) {
             Some(function) => function,
             None => {
-                let function = function_of(address)?;
+                let function = match start_of(address)? {
+                    Some(start) => Some((start, name_of(start)?)),
+                    None => None,
+                };
                 known.entry(address).or_insert(function)
             }
         };
@@ -1107,11 +1114,20 @@ mod tests {
         let mut names = NameBudget::after(&threads);
         let long = "n".repeat(1 << 20);
         let mut asked = 0;
-        name_threads(&placed, &mut threads, &mut names, |address| {
-            asked += 1;
-            assert_eq!(address, 0x1010);
-            Ok(Some((0x1000, Some(long.clone()))))
-        })
+        name_threads(
+            &placed,
+            &mut threads,
+            &mut names,
+            |address| {
+                assert_eq!(address, 0x1010);
+                Ok(Some(0x1000))
+            },
+            |start| {
+                asked += 1;
+                assert_eq!(start, 0x1000);
+                Ok(Some(long.clone()))
+            },
+        )
         .expect("named");
         let held: usize = threads
             .iter()
@@ -1133,6 +1149,106 @@ mod tests {
         assert_eq!((function.address, function.offset), (0x1000, 0x10));
         // One question to the project per function, however many threads.
         assert_eq!(asked, 1);
+    }
+
+    /// `count` threads waiting at addresses one byte apart from 0x1010,
+    /// in one module, with no name yet.
+    fn threads_one_byte_apart(count: u32) -> Vec<damsel_observe::ThreadReport> {
+        use damsel_observe::{Place, ThreadReport, ThreadState};
+        (0..count)
+            .map(|tid| ThreadReport {
+                tid,
+                name: "t".to_string(),
+                state: ThreadState::Sleeping,
+                user_ticks: 0,
+                system_ticks: 0,
+                activity: "in_syscall",
+                syscall: Some(230),
+                program_counter: Some(0x7010 + u64::from(tid)),
+                place: Some(Place {
+                    module: Some("/opt/app".to_string()),
+                    static_address: Some(0x1010 + u64::from(tid)),
+                    function: None,
+                    unresolved: None,
+                }),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_project_is_asked_for_a_name_once_for_each_function() {
+        use super::{NameBudget, name_threads};
+        // The observed process chooses where its threads wait. Every
+        // thread here waits at another address of one function, so a
+        // name kept for each address would be kept a hundred times.
+        let mut threads = threads_one_byte_apart(100);
+        let placed: Vec<usize> = (0..100).collect();
+        let mut names = NameBudget::after(&threads);
+        let long = "n".repeat(1 << 20);
+        let (mut starts_asked, mut names_asked) = (0, 0);
+        name_threads(
+            &placed,
+            &mut threads,
+            &mut names,
+            |_| {
+                starts_asked += 1;
+                Ok(Some(0x1000))
+            },
+            |start| {
+                names_asked += 1;
+                assert_eq!(start, 0x1000);
+                Ok(Some(long.clone()))
+            },
+        )
+        .expect("named");
+        assert_eq!(starts_asked, 100);
+        assert_eq!(names_asked, 1, "copies of the name taken from the project");
+        let functions: Vec<_> = threads
+            .iter()
+            .filter_map(|thread| thread.place.as_ref()?.function.as_ref())
+            .collect();
+        assert_eq!(functions.len(), 100);
+        for (index, function) in functions.iter().enumerate() {
+            assert_eq!(function.address, 0x1000);
+            assert_eq!(function.offset, 0x10 + index as u64);
+        }
+        // 64 names of 1 MiB fill the budget; the other 36 are left out.
+        let named = functions
+            .iter()
+            .filter(|function| function.name.is_some())
+            .count();
+        assert_eq!((named, names.dropped), (64, 36));
+    }
+
+    #[test]
+    fn a_name_longer_than_the_budget_is_asked_for_once_and_left_out() {
+        use super::{NameBudget, name_threads};
+        let mut threads = threads_one_byte_apart(40);
+        let placed: Vec<usize> = (0..40).collect();
+        let mut names = NameBudget::after(&threads);
+        let over = "n".repeat(damsel_observe::FUNCTION_NAME_BUDGET as usize + 1);
+        let mut names_asked = 0;
+        name_threads(
+            &placed,
+            &mut threads,
+            &mut names,
+            |_| Ok(Some(0x1000)),
+            |_| {
+                names_asked += 1;
+                Ok(Some(over.clone()))
+            },
+        )
+        .expect("named");
+        assert_eq!(names_asked, 1, "times the name was read from the project");
+        assert_eq!(names.dropped, 40);
+        for thread in &threads {
+            let function = thread
+                .place
+                .as_ref()
+                .and_then(|place| place.function.as_ref())
+                .expect("the project's function");
+            assert_eq!((function.address, function.name.as_ref()), (0x1000, None));
+        }
     }
 
     #[test]
