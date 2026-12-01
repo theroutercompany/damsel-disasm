@@ -19,7 +19,12 @@
 //! it puts a stand-in in front of the real strace that reports no
 //! stack support.
 
+//!
+//! The command is for Linux. On other systems one test stands for all:
+//! the command answers with the typed error `unsupported_platform`.
+
 #![cfg(unix)]
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
 use assert_cmd::Command;
 use serde_json::Value;
@@ -100,6 +105,7 @@ fn error_of(command: &mut Command, exit: i32) -> Value {
         .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&text).into_owned()))
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn imported_logs_that_are_not_there_are_a_typed_error() {
     let dir = work_dir("missing");
@@ -113,6 +119,7 @@ fn imported_logs_that_are_not_there_are_a_typed_error() {
     assert!(error.to_string().contains("trace_not_found"), "{error}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_log_with_two_threads_in_one_file_is_refused_with_the_way_to_record_it() {
     let dir = work_dir("mixed");
@@ -134,6 +141,7 @@ fn a_log_with_two_threads_in_one_file_is_refused_with_the_way_to_record_it() {
     assert!(text.contains("-ff"), "{text}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn names_in_an_imported_log_cannot_drive_the_terminal() {
     let dir = work_dir("escapes");
@@ -158,6 +166,7 @@ fn names_in_an_imported_log_cannot_drive_the_terminal() {
     assert!(text.contains("\\x07"), "{text}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_newline_in_a_name_cannot_start_a_line_of_the_report() {
     // A file whose name holds newlines and the text of report lines,
@@ -215,6 +224,7 @@ fn a_newline_in_a_name_cannot_start_a_line_of_the_report() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_syscall_class_that_is_not_one_is_refused_before_anything_runs() {
     let dir = work_dir("classes");
@@ -229,6 +239,38 @@ fn a_syscall_class_that_is_not_one_is_refused_before_anything_runs() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("invalid_args"));
     assert!(!marker.exists(), "the program ran");
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn the_command_is_a_typed_error_where_tracing_is_not_supported() {
+    let dir = work_dir("unsupported");
+    std::fs::write(
+        dir.join("trace.200"),
+        "1796134001.000000 getpid() = 200 <0.000001>\n",
+    )
+    .expect("write log");
+    let error = error_of(
+        damsel()
+            .args(["observe", "trace", "--import"])
+            .arg(dir.join("trace"))
+            .args(["--format", "json"]),
+        1,
+    );
+    assert!(
+        error.to_string().contains("unsupported_platform"),
+        "{error}"
+    );
+    let error = error_of(
+        damsel().args([
+            "observe", "trace", "--format", "json", "--", "/bin/sh", "-c", "true",
+        ]),
+        1,
+    );
+    assert!(
+        error.to_string().contains("unsupported_platform"),
+        "{error}"
+    );
 }
 
 #[test]
