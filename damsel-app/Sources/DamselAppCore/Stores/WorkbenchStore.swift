@@ -145,6 +145,10 @@ public final class WorkbenchStore: ObservableObject {
     /// Where the search mode and the saved queries are kept. Nil keeps
     /// them in memory only.
     private let defaults: UserDefaults?
+    /// The previews of jump targets for the Inspector (MAC-F17), and the
+    /// client that fetches them. `TargetPreview.swift` holds the logic.
+    let targetPreviews = TargetPreviewCache()
+    var targetPreviewClient: (any WorkbenchAPIClient)? { client }
 
     public init(
         serverProcess: DamselServerProcess = DamselServerProcess(),
@@ -1391,6 +1395,7 @@ public final class WorkbenchStore: ObservableObject {
         backAddressRoutes = []
         forwardAddressRoutes = []
         activeAddressRoute = nil
+        targetPreviews.reset()
     }
 
     private func recordRecentRoute(for request: DisasmAPIRequest, fallbackAddress: UInt64?) {
