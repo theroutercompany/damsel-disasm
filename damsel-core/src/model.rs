@@ -4078,11 +4078,16 @@ impl BinaryImage {
         if length == 0 {
             return None;
         }
-        let value = String::from_utf8_lossy(&data[..length]).into_owned();
-        let printable = value
-            .chars()
-            .all(|ch| ch.is_ascii_graphic() || ch == ' ' || ch == ':');
-        printable.then_some(value)
+        // A string cut off by `max_len` can end inside a character:
+        // the whole characters before the cut are its text.
+        let text = match std::str::from_utf8(&data[..length]) {
+            Ok(text) => text,
+            Err(error) if error.error_len().is_none() && length == data.len() => {
+                std::str::from_utf8(&data[..error.valid_up_to()]).ok()?
+            }
+            Err(_) => return None,
+        };
+        crate::is_reader_string(text).then(|| text.to_string())
     }
 
     pub fn objc_selector_ref_at_address(&self, address: u64) -> Option<&ObjcPointerRef> {

@@ -62,7 +62,7 @@ pub fn harvest_strings(
         let mut cursor = start;
         while cursor < end {
             let address = cursor;
-            // A string that is not kept (empty, not printable) is skipped
+            // A string that is not kept (empty, not text) is skipped
             // past its terminator; only a missing terminator ends the
             // section.
             let Some(run) = read_string(image, cursor, end, is_utf16) else {
@@ -105,7 +105,8 @@ pub fn harvest_strings(
 }
 
 /// One zero-terminated run of a string section: how many bytes it
-/// takes with its terminator, and its text when it is a printable string.
+/// takes with its terminator, and its text when it is a string a reader
+/// wants (`damsel_core::is_reader_string`).
 struct StringRun {
     consumed: u64,
     value: Option<(&'static str, String)>,
@@ -130,16 +131,11 @@ fn read_string(
         .file_offset?
         .checked_add(address - section.address)?;
     let bytes = image.bytes_for_file_range(file_offset, readable_end.checked_sub(address)?)?;
-    let printable = |value: &str| {
-        value
-            .chars()
-            .all(|ch| ch.is_ascii_graphic() || ch == ' ' || ch == ':')
-    };
     if !utf16 {
         let length = bytes.iter().position(|&byte| byte == 0)?;
         let value = std::str::from_utf8(&bytes[..length])
             .ok()
-            .filter(|value| !value.is_empty() && printable(value))
+            .filter(|value| damsel_core::is_reader_string(value))
             .map(|value| ("utf8", value.to_string()));
         Some(StringRun {
             consumed: length as u64 + 1,
@@ -153,8 +149,10 @@ fn read_string(
             let unit = u16::from_le_bytes([bytes[index], bytes[index + 1]]);
             index += 2;
             if unit == 0 {
-                let value = String::from_utf16_lossy(&units);
-                let value = (!units.is_empty() && printable(&value)).then_some(("utf16le", value));
+                let value = String::from_utf16(&units)
+                    .ok()
+                    .filter(|value| damsel_core::is_reader_string(value))
+                    .map(|value| ("utf16le", value));
                 return Some(StringRun {
                     consumed: index as u64,
                     value,

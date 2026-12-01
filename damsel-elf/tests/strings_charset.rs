@@ -55,3 +55,13 @@ fn strings_with_newline_tab_or_non_ascii_text_are_harvested() {
         );
     }
 }
+
+#[test]
+fn bytes_that_are_not_text_are_not_strings() {
+    let strings = harvested();
+    assert_eq!(strings.len(), 4, "only the four texts: {strings:?}");
+    assert!(
+        strings.values().all(Option::is_some),
+        "every string fact reads back: {strings:?}"
+    );
+}

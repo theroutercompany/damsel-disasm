@@ -52,3 +52,10 @@ fn string_with_newline_tab_and_non_ascii_text_is_harvested() {
     let text = "caf\u{e9}: %s\tdamsel\n";
     assert_eq!(string_values(text.as_bytes()), [Some(text.to_string())]);
 }
+
+#[test]
+fn bytes_that_are_not_text_are_not_strings() {
+    // A bell character, then bytes that are not UTF-8.
+    assert_eq!(string_values(b"ring\x07 from damsel"), []);
+    assert_eq!(string_values(b"hello\xff\xfe from dams"), []);
+}
