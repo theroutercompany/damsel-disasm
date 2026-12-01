@@ -378,3 +378,75 @@ test("hex_rows_from_compact_answer", async () => {
   assert.deepEqual(expandHex({ address: "main", data: "AAAA" }).rows, []);
   assert.equal(expandHex(null), null);
 });
+
+test("pseudocode_follows_selection", async () => {
+  const { pseudocodeTarget, pseudocodeView, pseudocodeRow, shortcutAction, loadSettings } =
+    await loadApp();
+
+  // The listing: two functions; rows carry the symbols at their address.
+  const row = (address, labels = []) => ({ address, size: 4, labels });
+  const listing = [
+    row("0x100000460", ["_exported_sum"]),
+    row("0x100000464"),
+    row("0x1000004a0", ["_helper", "_helper_alias"]),
+    row("0x1000004a4"),
+    row("0x1000004b8", ["_main"]),
+    row("0x1000004d0"),
+  ];
+  // The function of a row is the nearest symbol start at or above it.
+  assert.deepEqual(pseudocodeTarget(listing, 0), { name: "_exported_sum", address: "0x100000460" });
+  assert.deepEqual(pseudocodeTarget(listing, 1), { name: "_exported_sum", address: "0x100000460" });
+  assert.deepEqual(pseudocodeTarget(listing, 3), { name: "_helper", address: "0x1000004a0" });
+  assert.deepEqual(pseudocodeTarget(listing, 5), { name: "_main", address: "0x1000004b8" });
+  // No symbol starts above the row, or there is no such row: no function.
+  assert.equal(pseudocodeTarget([row("0x10"), row("0x14")], 1), null);
+  assert.equal(pseudocodeTarget([{ address: "0x10", labels: "main" }], 0), null);
+  assert.equal(pseudocodeTarget(listing, -1), null);
+  assert.equal(pseudocodeTarget(listing, 9), null);
+  assert.equal(pseudocodeTarget(undefined, 0), null);
+
+  // The answer of the decompile route: a line's first address is the start
+  // of its basic block; a call line also has the address of the call.
+  const payload = {
+    function: "_main",
+    lines: [
+      { text: "fn _main() {", addresses: ["0x1000004b8"] },
+      { text: "sp = (sp - 0x20);", addresses: ["0x1000004b8"] },
+      { text: "puts();", addresses: ["0x1000004b8", "0x1000004d0"] },
+      { text: "w0 = 0x2;", addresses: ["0x1000004e0"] },
+      { text: "sub_100000460();", addresses: ["0x1000004e0", "0x1000004e8"] },
+      { text: "}", addresses: [] },
+    ],
+  };
+  const marks = (address) => pseudocodeView(payload, address).map((line) => line.mark);
+  // A row inside the first block marks the lines of that block.
+  assert.deepEqual(marks("0x1000004bc"), ["block", "block", "block", "", "", ""]);
+  assert.deepEqual(marks(0x1000004b8), ["block", "block", "block", "", "", ""]);
+  // The row of a call marks the call line exactly, the rest of its block as block.
+  assert.deepEqual(marks("0x1000004d0"), ["block", "block", "exact", "", "", ""]);
+  assert.deepEqual(marks("0x1000004e8"), ["", "", "", "block", "exact", ""]);
+  assert.deepEqual(marks("0x1000004e4"), ["", "", "", "block", "block", ""]);
+  // A row before the function, or no row: nothing is marked.
+  assert.deepEqual(marks("0x1000004a0"), ["", "", "", "", "", ""]);
+  assert.deepEqual(marks(null), ["", "", "", "", "", ""]);
+  // The text is kept; a damaged line is left out; another form gives no lines.
+  assert.equal(pseudocodeView(payload, null)[2].text, "puts();");
+  assert.equal(pseudocodeView({ lines: [{ text: 5 }, { text: "x", addresses: "0x10" }] }, null).length, 1);
+  assert.deepEqual(pseudocodeView({ pseudocode: [] }, "0x10"), []);
+  assert.deepEqual(pseudocodeView(null, "0x10"), []);
+
+  // The row a line leads to: its call, else the start of its block; the
+  // row has to be in the listing.
+  const lines = pseudocodeView(payload, null);
+  assert.equal(pseudocodeRow(lines[2], listing), 5);
+  assert.equal(pseudocodeRow(lines[1], listing), 4);
+  assert.equal(pseudocodeRow(lines[4], listing), -1);
+  assert.equal(pseudocodeRow(lines[5], listing), -1);
+
+  assert.deepEqual(shortcutAction("d"), { action: "pseudocode", prefix: null });
+  assert.deepEqual(shortcutAction("d", { typing: true }), { action: null, prefix: null });
+  const stored = (value) => ({ getItem: () => JSON.stringify(value) });
+  assert.equal(loadSettings(stored({ pseudocode: true })).pseudocode, true);
+  assert.equal(loadSettings(stored({ pseudocode: "yes" })).pseudocode, false);
+  assert.equal(loadSettings(stored({})).pseudocode, false);
+});
