@@ -1,0 +1,736 @@
+//! strace logs read into events, and the events placed: on logs
+//! recorded from real runs (`fixtures/strace-6.8`, see its README) and
+//! on small logs written here for the cases a run does not show.
+
+use damsel_observe::strace::{CallResult, EventKind, ParseLimits, StraceError, StraceReader};
+use damsel_observe::strace_run::{read_logs, strace_has_stacks, trace_set};
+use damsel_observe::{
+    AlarmKind, LoadSegment, ModuleImage, ModuleLayout, NameSource, SymbolIndex, TraceFile,
+    TraceFileLoader, TraceReport, build_trace_report, static_address_of_offset,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+fn fixture(path: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/strace-6.8")
+        .join(path)
+}
+
+/// Module files that tests hand out by path; any other path is not
+/// there.
+#[derive(Default)]
+struct Files {
+    images: HashMap<String, (ModuleImage, Option<u64>)>,
+    asked: Vec<String>,
+}
+
+impl TraceFileLoader for Files {
+    fn load(&mut self, path: &str) -> TraceFile {
+        self.asked.push(path.to_string());
+        match self.images.get(path) {
+            Some((image, changed_us)) => TraceFile {
+                state: "read",
+                detail: None,
+                image: Some(image.clone()),
+                changed_us: *changed_us,
+            },
+            None => TraceFile {
+                state: "deleted",
+                detail: Some(format!("{path} is not there any more")),
+                image: None,
+                changed_us: None,
+            },
+        }
+    }
+}
+
+/// The `flip` program of the fixtures: its segments and the symbols
+/// `nm` lists.
+fn flip_image() -> ModuleImage {
+    ModuleImage {
+        layout: ModuleLayout {
+            segments: vec![
+                segment(0x0, 0x0, 0x8e8, false),
+                segment(0x1000, 0x1000, 0x459, true),
+                segment(0x2000, 0x2000, 0x15c, false),
+                segment(0x3d60, 0x2d60, 0x2b6, false),
+            ],
+        },
+        symbols: SymbolIndex::from_entries(
+            [
+                (0x12a9, 0x62, "worker".to_string()),
+                (0x130b, 0x71, "unpack_and_run".to_string()),
+                (0x137c, 0xa0, "main".to_string()),
+                (0x11c0, 0x26, "_start".to_string()),
+            ],
+            [(0x1000, 0x1459)],
+        ),
+        build_id: None,
+    }
+}
+
+fn segment(address: u64, file_offset: u64, file_size: u64, executable: bool) -> LoadSegment {
+    LoadSegment {
+        address,
+        file_offset,
+        file_size,
+        executable,
+    }
+}
+
+fn flip_report(files: &mut Files) -> TraceReport {
+    let log = read_logs(&fixture("flip/t"), ParseLimits::default()).expect("flip logs");
+    build_trace_report(log, files)
+}
+
+fn call_name(report: &TraceReport, index: usize) -> &str {
+    match &report.events[index].kind {
+        EventKind::Call(call) => &call.name,
+        other => panic!("event {index} is not a call: {other:?}"),
+    }
+}
+
+#[test]
+fn the_logs_of_every_thread_are_read_in_order_of_time() {
+    let log = read_logs(&fixture("flip/t"), ParseLimits::default()).expect("flip logs");
+    assert_eq!(log.unknown_lines, 0, "{:?}", log.unknown_examples);
+    assert_eq!(log.orphan_frames, 0);
+    assert_eq!(log.events.len(), 32);
+    let tids: Vec<u32> = log.events.iter().map(|event| event.tid).collect();
+    assert_eq!(tids.iter().filter(|tid| **tid == 3513).count(), 4);
+    let times: Vec<u64> = log
+        .events
+        .iter()
+        .map(|event| event.time_us.expect("time"))
+        .collect();
+    assert!(times.windows(2).all(|pair| pair[0] <= pair[1]), "{times:?}");
+
+    // The worker's open comes between the clone that made it and the
+    // main thread's next call.
+    let names: Vec<String> = log
+        .events
+        .iter()
+        .map(|event| match &event.kind {
+            EventKind::Call(call) => format!("{}:{}", event.tid, call.name),
+            EventKind::Exited { .. } => format!("{}:exited", event.tid),
+            other => format!("{}:{other:?}", event.tid),
+        })
+        .collect();
+    let clone = names
+        .iter()
+        .position(|name| name == "3507:clone3")
+        .expect("clone3");
+    assert_eq!(names[clone + 1], "3513:openat");
+}
+
+#[test]
+fn a_stack_belongs_to_the_last_call_of_its_thread() {
+    let log = read_logs(&fixture("flip/t"), ParseLimits::default()).expect("flip logs");
+    let exit_group = log
+        .events
+        .iter()
+        .find(|event| matches!(&event.kind, EventKind::Call(call) if call.name == "exit_group"))
+        .expect("exit_group");
+    // strace prints this stack after `+++ exited with 0 +++`.
+    assert_eq!(exit_group.frames.len(), 6);
+    assert_eq!(exit_group.frames[0].symbol.as_deref(), Some("_exit"));
+    assert_eq!(exit_group.frames[5].module.as_deref(), Some("/work/flip"));
+    assert_eq!(exit_group.frames[5].value, 0x11e5);
+
+    let mprotect = log
+        .events
+        .iter()
+        .rev()
+        .find(|event| matches!(&event.kind, EventKind::Call(call) if call.name == "mprotect"))
+        .expect("mprotect");
+    assert_eq!(mprotect.frames[1].symbol.as_deref(), Some("unpack_and_run"));
+    assert_eq!(mprotect.frames[1].symbol_offset, Some(0x57));
+    assert_eq!(mprotect.frames[1].value, 0x1362);
+}
+
+#[test]
+fn results_descriptors_and_errors_are_read() {
+    let log = read_logs(&fixture("flip/t"), ParseLimits::default()).expect("flip logs");
+    let calls: Vec<_> = log
+        .events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Call(call) => Some(call),
+            _ => None,
+        })
+        .collect();
+    let connect = calls
+        .iter()
+        .find(|call| call.name == "connect")
+        .expect("connect");
+    assert_eq!(
+        connect.result,
+        CallResult::Error {
+            errno: "ECONNREFUSED".to_string(),
+            message: Some("Connection refused".to_string())
+        }
+    );
+    let hostname = calls
+        .iter()
+        .find(|call| call.arguments.contains("/etc/hostname"))
+        .expect("open of /etc/hostname");
+    match &hostname.result {
+        CallResult::Value {
+            value, descriptor, ..
+        } => {
+            assert_eq!(*value, Some(3));
+            assert_eq!(descriptor.as_deref(), Some("/etc/hostname"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(hostname.duration_us, Some(74));
+    let exit_group = calls
+        .iter()
+        .find(|call| call.name == "exit_group")
+        .expect("exit");
+    assert_eq!(exit_group.result, CallResult::NoReturn);
+}
+
+#[test]
+fn a_flip_from_writable_to_executable_names_the_function_that_made_it() {
+    let mut files = Files::default();
+    files
+        .images
+        .insert("/work/flip".to_string(), (flip_image(), None));
+    let report = flip_report(&mut files);
+
+    assert_eq!(report.alarms.len(), 1, "{:#?}", report.alarms);
+    let alarm = &report.alarms[0];
+    assert_eq!(
+        alarm.kinds,
+        vec![
+            AlarmKind::WritableToExecutable,
+            AlarmKind::ExecutableWithoutFile
+        ]
+    );
+    assert_eq!(call_name(&report, alarm.event), "mprotect");
+    assert_eq!(alarm.before.as_deref(), Some("rw-"));
+    assert_eq!(alarm.protection.text(), "r-x");
+    assert_eq!(alarm.length, 4096);
+    let mapped_by = alarm.mapped_by.expect("mapped by a traced call");
+    assert_eq!(call_name(&report, mapped_by), "mmap");
+
+    let event = &report.events[alarm.event];
+    let caller = &event.frames[event.caller.expect("a caller")];
+    assert_eq!(caller.module.as_deref(), Some("/work/flip"));
+    assert_eq!(caller.static_address, Some(0x1362));
+    let function = caller.function.as_ref().expect("named");
+    assert_eq!(function.name.as_deref(), Some("unpack_and_run"));
+    assert_eq!(function.offset, 0x57);
+    assert_eq!(function.source, NameSource::ElfSymbols);
+}
+
+#[test]
+fn files_and_endpoints_are_listed_with_their_first_event() {
+    let report = flip_report(&mut Files::default());
+    let paths: Vec<&str> = report.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/etc/ld.so.cache",
+            "/usr/lib/x86_64-linux-gnu/libc.so.6",
+            "/etc/hostname"
+        ]
+    );
+    let hostname = &report.files[2];
+    assert_eq!(report.events[hostname.first_event].tid, 3513);
+    assert_eq!(report.endpoints.len(), 1);
+    let endpoint = &report.endpoints[0];
+    assert_eq!(endpoint.call, "connect");
+    assert_eq!(endpoint.endpoint, "127.0.0.1:9");
+    assert_eq!((endpoint.count, endpoint.failed), (1, 1));
+    assert_eq!(report.threads.len(), 2);
+    assert_eq!(report.threads[1].end.as_deref(), Some("exited with 0"));
+}
+
+#[test]
+fn a_file_that_is_not_there_leaves_its_frames_unplaced() {
+    let mut files = Files::default();
+    let report = flip_report(&mut files);
+    // Each file is asked for once.
+    let mut asked = files.asked.clone();
+    asked.sort();
+    asked.dedup();
+    assert_eq!(asked.len(), files.asked.len());
+    let module = report
+        .modules
+        .iter()
+        .find(|module| module.path == "/work/flip")
+        .expect("module");
+    assert_eq!(module.state, "deleted");
+    for event in &report.events {
+        for frame in &event.frames {
+            assert_eq!(frame.static_address, None);
+            assert!(frame.unresolved.is_some());
+        }
+    }
+}
+
+#[test]
+fn a_file_whose_symbols_disagree_with_strace_is_not_the_traced_file() {
+    let mut image = flip_image();
+    // Another build: `unpack_and_run` 0x10 further on.
+    image.symbols = SymbolIndex::from_entries(
+        [
+            (0x131b, 0x71, "unpack_and_run".to_string()),
+            (0x137c, 0xa0, "main".to_string()),
+        ],
+        [(0x1000, 0x1459)],
+    );
+    let mut files = Files::default();
+    files.images.insert("/work/flip".to_string(), (image, None));
+    let report = flip_report(&mut files);
+    let module = report
+        .modules
+        .iter()
+        .find(|module| module.path == "/work/flip")
+        .expect("module");
+    assert_eq!(module.state, "mismatch", "{module:?}");
+    for event in &report.events {
+        for frame in &event.frames {
+            if frame.module.as_deref() == Some("/work/flip") {
+                assert_eq!(frame.static_address, None);
+                assert_eq!(
+                    frame.unresolved.as_ref().map(|why| why.reason),
+                    Some("file_mismatch")
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_file_changed_after_a_call_does_not_place_that_calls_frames() {
+    let log = read_logs(&fixture("flip/t"), ParseLimits::default()).expect("flip logs");
+    let mprotect_time = log
+        .events
+        .iter()
+        .rev()
+        .find(|event| matches!(&event.kind, EventKind::Call(call) if call.name == "mprotect"))
+        .and_then(|event| event.time_us)
+        .expect("time");
+    let mut files = Files::default();
+    // Changed just after the mprotect: the calls after it are placed,
+    // the mprotect and the calls before it are not.
+    files.images.insert(
+        "/work/flip".to_string(),
+        (flip_image(), Some(mprotect_time + 1)),
+    );
+    let report = build_trace_report(log, &mut files);
+    let alarm = &report.alarms[0];
+    let event = &report.events[alarm.event];
+    let caller = &event.frames[1];
+    assert_eq!(caller.static_address, None);
+    assert_eq!(
+        caller.unresolved.as_ref().map(|why| why.reason),
+        Some("file_changed")
+    );
+    let munmap = report
+        .events
+        .iter()
+        .rev()
+        .find(|event| matches!(&event.kind, EventKind::Call(call) if call.name == "munmap"))
+        .expect("munmap");
+    assert_eq!(munmap.frames[1].static_address, Some(0x1373));
+}
+
+#[test]
+fn code_in_anonymous_memory_and_in_a_memfd_raise_alarms_and_are_tied_to_their_mapping() {
+    let log = read_logs(&fixture("anon/trace"), ParseLimits::default()).expect("anon log");
+    let report = build_trace_report(log, &mut Files::default());
+    let kinds: Vec<&Vec<AlarmKind>> = report.alarms.iter().map(|alarm| &alarm.kinds).collect();
+    assert_eq!(
+        kinds,
+        [
+            &vec![
+                AlarmKind::WritableAndExecutable,
+                AlarmKind::ExecutableWithoutFile
+            ],
+            &vec![AlarmKind::ExecutableWithoutFile],
+        ]
+    );
+    assert_eq!(report.alarms[1].backing.text(), "memfd:stage2");
+
+    let getpid = report
+        .events
+        .iter()
+        .find(|event| matches!(&event.kind, EventKind::Call(call) if call.name == "getpid"))
+        .expect("getpid");
+    // The call was made by the code itself: it is the caller.
+    assert_eq!(getpid.caller, Some(0));
+    let memory = getpid.frames[0].memory.as_ref().expect("tied to a mapping");
+    assert_eq!(memory.mapped_by, Some(report.alarms[0].event));
+    assert!(memory.were_writable);
+    assert_eq!(memory.protection.text(), "rwx");
+}
+
+#[test]
+fn a_file_offset_is_placed_through_the_segment_table() {
+    // lld with 64 KiB alignment: the text segment at file offset 0x840
+    // and address 0x10840. strace printed `[0x971]` for
+    // `unpack_and_run+0x41` (address 0x10930).
+    let image = ModuleImage {
+        layout: ModuleLayout {
+            segments: vec![
+                segment(0x0, 0x0, 0x840, false),
+                segment(0x10840, 0x840, 0x200, true),
+            ],
+        },
+        symbols: SymbolIndex::default(),
+        build_id: None,
+    };
+    assert_eq!(static_address_of_offset(&image, 0x971), Ok(0x10971));
+    assert_eq!(
+        static_address_of_offset(&image, 0x5000),
+        Err("outside_segments")
+    );
+
+    let overlapping = ModuleImage {
+        layout: ModuleLayout {
+            segments: vec![
+                segment(0x0, 0x0, 0x1000, false),
+                segment(0x20000, 0x800, 0x1000, true),
+            ],
+        },
+        ..image
+    };
+    assert_eq!(
+        static_address_of_offset(&overlapping, 0x900),
+        Err("ambiguous_offset")
+    );
+}
+
+fn read_text(
+    text: &str,
+    limits: ParseLimits,
+) -> Result<damsel_observe::strace::StraceLog, StraceError> {
+    let mut reader = StraceReader::new(limits);
+    reader.read_thread_log(None, text.as_bytes())?;
+    Ok(reader.finish())
+}
+
+#[test]
+fn lines_that_are_not_understood_are_counted_and_kept_as_examples() {
+    let log = read_text(
+        "1.000000 openat(AT_FDCWD, \"/a\", O_RDONLY) = 3</a> <0.000001>\n\
+         this is not strace\n \
+         > /lib/libc.so.6(open+0x5) [0x100]\n\
+         1.000002 write(1, \"a) = b\", 6) = 6 <0.000001>\n",
+        ParseLimits::default(),
+    )
+    .expect("log");
+    assert_eq!(log.unknown_lines, 1);
+    assert_eq!(log.unknown_examples, ["this is not strace"]);
+    // The stack after an unknown line belongs to no call.
+    assert_eq!(log.orphan_frames, 1);
+    assert_eq!(log.events.len(), 2);
+    match &log.events[1].kind {
+        EventKind::Call(call) => {
+            assert_eq!(call.name, "write");
+            assert_eq!(call.arguments, "1, \"a) = b\", 6");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_unfinished_call_is_joined_with_its_second_half() {
+    let log = read_text(
+        "1.000000 read(0,  <unfinished ...>\n\
+         1.000005 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED} ---\n\
+         1.000009 <... read resumed>\"x\", 1) = 1 <0.000009>\n \
+         > /lib/libc.so.6(read+0x10) [0x200]\n\
+         1.000010 nanosleep({tv_sec=1, tv_nsec=0},  <unfinished ...>\n",
+        ParseLimits::default(),
+    )
+    .expect("log");
+    assert_eq!(log.unknown_lines, 0, "{:?}", log.unknown_examples);
+    assert_eq!(log.events.len(), 3);
+    match &log.events[0].kind {
+        EventKind::Call(call) => {
+            assert_eq!(call.name, "read");
+            assert_eq!(call.arguments, "0, \"x\", 1");
+            assert_eq!(log.events[0].time_us, Some(1_000_000));
+            assert_eq!(log.events[0].frames.len(), 1);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(log.events[1].kind, EventKind::Signal { .. }));
+    match &log.events[2].kind {
+        EventKind::Call(call) => assert_eq!(call.result, CallResult::Unfinished),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn one_file_with_the_calls_of_two_threads_is_refused() {
+    let error = read_text(
+        "100 1.000000 getpid() = 100\n101 1.000001 getpid() = 100\n",
+        ParseLimits::default(),
+    )
+    .expect_err("two threads in one file");
+    assert!(matches!(
+        error,
+        StraceError::ThreadsMixed {
+            first: 100,
+            second: 101
+        }
+    ));
+    // One thread with the column of `-f` reads.
+    let log = read_text("100 1.000000 getpid() = 100\n", ParseLimits::default()).expect("log");
+    assert_eq!(log.events[0].tid, 100);
+}
+
+#[test]
+fn what_is_past_a_limit_is_counted() {
+    let mut text = String::new();
+    for index in 0..10 {
+        text.push_str(&format!("1.{index:06} getpid() = 1\n"));
+        for _ in 0..5 {
+            text.push_str(" > /lib/libc.so.6(getpid+0x5) [0x100]\n");
+        }
+    }
+    text.push_str(&format!(
+        "2.000000 write(1, \"{}\", 1) = 1\n",
+        "a".repeat(500)
+    ));
+    let log = read_text(
+        &text,
+        ParseLimits {
+            line_bytes: 200,
+            events: 4,
+            frames: 2,
+            ..ParseLimits::default()
+        },
+    )
+    .expect("log");
+    assert_eq!(log.events.len(), 4);
+    assert_eq!(log.dropped_events, 6);
+    assert_eq!(log.long_lines, 1);
+    assert!(log.events.iter().all(|event| event.frames.len() == 2));
+    assert_eq!(log.dropped_frames, 4 * 3);
+    // The stacks of dropped events are not counted as frames of anything.
+    assert_eq!(log.orphan_frames, 0);
+}
+
+#[test]
+fn events_are_kept_from_a_bounded_part_of_the_log() {
+    // Ten lines of 22 bytes; events are kept from the first 100 bytes.
+    let mut text = String::new();
+    for index in 0..10 {
+        text.push_str(&format!("{index}.000000 getpid() = 1\n"));
+        text.push_str(" > /lib/libc.so.6(getpid+0x5) [0x100]\n");
+    }
+    let line = "0.000000 getpid() = 1\n > /lib/libc.so.6(getpid+0x5) [0x100]\n".len() as u64;
+    let log = read_text(
+        &text,
+        ParseLimits {
+            text_bytes: 2 * line + 30,
+            ..ParseLimits::default()
+        },
+    )
+    .expect("log");
+    assert_eq!(log.bytes, 10 * line);
+    // Two calls with their stacks, and the third call, whose stack is
+    // past the limit.
+    assert_eq!(log.events.len(), 3);
+    assert_eq!(
+        log.events
+            .iter()
+            .map(|event| event.frames.len())
+            .collect::<Vec<_>>(),
+        [1, 1, 0]
+    );
+    assert_eq!((log.dropped_events, log.dropped_frames), (7, 1));
+    assert_eq!(log.text_limit_reached, Some(2 * line + 30));
+    let report = build_trace_report(log, &mut Files::default());
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|note| note.contains("of the log; what came after is counted")),
+        "{:?}",
+        report.notes
+    );
+
+    // A log within the limit says nothing of it.
+    let log = read_text(&text, ParseLimits::default()).expect("log");
+    assert_eq!((log.events.len(), log.text_limit_reached), (10, None));
+}
+
+#[test]
+fn the_function_names_of_one_trace_are_limited_by_the_size_of_the_log() {
+    use damsel_observe::{FUNCTION_NAME_BUDGET, trace_name_budget};
+    // A file can give a function a name as long as the file, and the
+    // line of a frame in the log is short: the names a report holds are
+    // held to the size of the log, 64 MiB at least.
+    assert_eq!(trace_name_budget(0), FUNCTION_NAME_BUDGET);
+    assert_eq!(trace_name_budget(1 << 30), 1 << 30);
+
+    const MIB: usize = 1 << 20;
+    let mut files = Files::default();
+    files.images.insert(
+        "/opt/app".to_string(),
+        (
+            ModuleImage {
+                layout: ModuleLayout {
+                    segments: vec![segment(0x1000, 0x1000, 0x1000, true)],
+                },
+                symbols: SymbolIndex::from_entries(
+                    [(0x1000, 0x100, "n".repeat(MIB))],
+                    [(0x1000, 0x2000)],
+                ),
+                build_id: None,
+            },
+            None,
+        ),
+    );
+    let mut text = String::new();
+    for index in 0..100 {
+        text.push_str(&format!(
+            "{index}.000000 getpid() = 1\n > /opt/app() [0x1010]\n"
+        ));
+    }
+    let report = build_trace_report(
+        read_text(&text, ParseLimits::default()).expect("log"),
+        &mut files,
+    );
+    let functions: Vec<_> = report
+        .events
+        .iter()
+        .flat_map(|event| event.frames.iter())
+        .filter_map(|frame| frame.function.as_ref())
+        .collect();
+    assert_eq!(functions.len(), 100);
+    assert!(
+        functions
+            .iter()
+            .all(|function| (function.address, function.offset) == (0x1000, 0x10))
+    );
+    let held: usize = functions
+        .iter()
+        .filter_map(|function| function.name.as_ref())
+        .map(String::len)
+        .sum();
+    assert_eq!(held, 64 * MIB);
+    assert_eq!(
+        functions
+            .iter()
+            .filter(|function| function.name_left_out && function.name.is_none())
+            .count(),
+        36
+    );
+    assert_eq!(report.name_budget, FUNCTION_NAME_BUDGET);
+    assert!(
+        report
+            .notes
+            .contains(&damsel_observe::frame_names_left_out_note(
+                36,
+                FUNCTION_NAME_BUDGET
+            )),
+        "{:?}",
+        report.notes
+    );
+    assert!(
+        damsel_observe::frame_names_left_out_note(1, 64 << 20)
+            .starts_with("1 function name left out: the names of one trace are limited to 64 MiB")
+    );
+}
+
+#[test]
+fn strace_s_own_name_is_checked_against_the_one_symbol_of_that_name() {
+    let symbols = SymbolIndex::from_entries(
+        [
+            (0x1000, 0x10, "once".to_string()),
+            (0x2000, 0x10, "twice".to_string()),
+            (0x3000, 0x10, "twice".to_string()),
+        ],
+        [(0x1000, 0x4000)],
+    );
+    assert_eq!(symbols.address_of_unique_name("once"), Some(0x1000));
+    assert_eq!(symbols.address_of_unique_name("twice"), None);
+    assert_eq!(symbols.address_of_unique_name("never"), None);
+    assert_eq!(SymbolIndex::default().address_of_unique_name("once"), None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_log_that_is_not_a_regular_file_is_not_opened() {
+    // A pipe with no writer: opening it for reading would wait for
+    // ever, so this test ends only when the pipe is not opened.
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let pipe = directory.path().join("trace.7");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success());
+    // As the log of thread 7 of the prefix `trace`.
+    let error =
+        read_logs(&directory.path().join("trace"), ParseLimits::default()).expect_err("refused");
+    assert!(error.to_string().contains("not a regular file"), "{error}");
+    // Named itself, it is no log and no prefix of logs.
+    read_logs(&pipe, ParseLimits::default()).expect_err("refused");
+}
+
+#[test]
+fn the_logs_of_threads_past_the_limit_are_counted_and_not_read() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    for tid in 1..=5 {
+        std::fs::write(
+            directory.path().join(format!("trace.{tid}")),
+            format!("{tid}.000000 getpid() = {tid}\n"),
+        )
+        .expect("write");
+    }
+    let log = read_logs(
+        &directory.path().join("trace"),
+        ParseLimits {
+            logs: 3,
+            ..ParseLimits::default()
+        },
+    )
+    .expect("log");
+    assert_eq!(log.dropped_logs, 2);
+    assert_eq!(
+        log.events.iter().map(|event| event.tid).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    let report = build_trace_report(log, &mut Files::default());
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|note| note.contains("the logs of 2 threads past the limit")),
+        "{:?}",
+        report.notes
+    );
+}
+
+#[test]
+fn the_classes_of_calls_map_to_strace_sets_and_nothing_else_is_passed_on() {
+    assert_eq!(
+        trace_set(&["memory".to_string(), "getpid".to_string()]).expect("set"),
+        Some("%memory,getpid".to_string())
+    );
+    assert_eq!(trace_set(&["all".to_string()]).expect("set"), None);
+    for bad in ["!mmap", "/re/", "%memory", "a;b", "", "Mmap"] {
+        assert!(trace_set(&[bad.to_string()]).is_err(), "{bad} was accepted");
+    }
+}
+
+#[test]
+fn stack_support_is_read_from_the_version_text() {
+    assert!(strace_has_stacks(
+        "strace -- version 6.8\nCopyright\n\nOptional features enabled: stack-trace=libunwind stack-demangle m32-mpers\n"
+    ));
+    assert!(!strace_has_stacks(
+        "strace -- version 6.8\nOptional features enabled: m32-mpers mx32-mpers\n"
+    ));
+}

@@ -19,7 +19,10 @@ mod model;
 pub mod procfs;
 mod report;
 mod resolve;
+pub mod strace;
+pub mod strace_run;
 mod tools;
+mod trace;
 
 pub use elf::{SymbolHit, SymbolIndex, module_layout};
 pub use error::ObserveError;
@@ -36,6 +39,11 @@ pub use report::{
 pub use resolve::{
     LoadSegment, ModuleLayout, ResolveError, StaticLocation, load_biases, region_containing,
     resolve,
+};
+pub use trace::{
+    Alarm, AlarmKind, EndpointUse, EventReport, FileUse, FrameMemory, FramePlace, MemoryBacking,
+    MemoryEffect, Protection, ThreadSummary, TraceFile, TraceFileLoader, TraceModule, TraceReport,
+    build_trace_report, frame_names_left_out_note, static_address_of_offset, trace_name_budget,
 };
 pub use tools::{
     Ability, Access, KernelSettings, Tier, ToolReport, ToolState, access, check_tools,
@@ -76,4 +84,14 @@ pub fn report(pid: u32) -> Result<ProcessReport, ObserveError> {
         let _ = pid;
         Err(ObserveError::UnsupportedPlatform)
     }
+}
+
+/// Place a parsed trace: memory replayed, alarms raised, every stack
+/// frame placed in its file and named from its symbol table. The files
+/// are opened by their plain path, and a frame is not placed in a file
+/// that changed after the call was made.
+pub fn trace_report(log: strace::StraceLog) -> Result<TraceReport, strace_run::TraceError> {
+    // Not written yet.
+    let _ = log;
+    Err(strace_run::TraceError::UnsupportedPlatform)
 }

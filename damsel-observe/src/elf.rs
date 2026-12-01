@@ -300,6 +300,14 @@ impl SymbolIndex {
         }
     }
 
+    /// The address of the symbol called `name`, when exactly one
+    /// symbol of this index has that name.
+    pub fn address_of_unique_name(&self, name: &str) -> Option<u64> {
+        // Not written yet.
+        let _ = name;
+        None
+    }
+
     pub fn len(&self) -> usize {
         self.symbols.len()
     }

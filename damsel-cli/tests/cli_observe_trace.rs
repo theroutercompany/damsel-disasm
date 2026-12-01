@@ -1,0 +1,614 @@
+//! `damsel observe trace` through the built binary.
+//!
+//! The run tests trace a real program under strace: a static,
+//! position-independent ELF file of a few instructions that the test
+//! writes itself, so that no compiler is needed. `_start` calls
+//! `unpack_here`, which maps a page writable, writes a byte, makes the
+//! page executable (the flip), and returns; `_start` then exits. Its
+//! text sits at file offset 0x1000 but address 0x11000, so a file
+//! offset (what strace prints) and a static address differ.
+//!
+//! These tests need `strace` with stack support. Where it is missing
+//! they are skipped with a message, except in CI, where they fail.
+
+#![cfg(unix)]
+
+use assert_cmd::Command;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// One test at a time: each test writes a program and runs it at once,
+/// and a process started by another thread in between would inherit
+/// the descriptor the file is written through ("text file busy").
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn alone() -> MutexGuard<'static, ()> {
+    ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A new directory, by its real path: strace reports files by real
+/// path.
+fn work_dir(name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "damsel-observe-trace-{name}-{}-{nanos}-{}",
+        std::process::id(),
+        DIR_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("create work dir");
+    // Whatever the umask: a project is taken only from a directory no
+    // one else can write.
+    set_mode(&dir, 0o755);
+    dir.canonicalize().expect("real path of the work dir")
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+fn damsel() -> Command {
+    Command::cargo_bin("damsel-cli").expect("damsel-cli binary")
+}
+
+fn json_of(command: &mut Command) -> Value {
+    let output = command.output().expect("run damsel-cli");
+    assert!(
+        output.status.success(),
+        "exit {:?}\nstdout: {}\nstderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("JSON on stdout")
+}
+
+/// The typed error code a failed command printed as JSON.
+fn error_of(command: &mut Command, exit: i32) -> Value {
+    let output = command.output().expect("run damsel-cli");
+    assert_eq!(
+        output.status.code(),
+        Some(exit),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = if output.stdout.is_empty() {
+        output.stderr
+    } else {
+        output.stdout
+    };
+    serde_json::from_slice(&text)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&text).into_owned()))
+}
+
+#[test]
+fn imported_logs_that_are_not_there_are_a_typed_error() {
+    let dir = work_dir("missing");
+    let error = error_of(
+        damsel()
+            .args(["observe", "trace", "--import"])
+            .arg(dir.join("nothing"))
+            .args(["--format", "json"]),
+        1,
+    );
+    assert!(error.to_string().contains("trace_not_found"), "{error}");
+}
+
+#[test]
+fn a_log_with_two_threads_in_one_file_is_refused_with_the_way_to_record_it() {
+    let dir = work_dir("mixed");
+    let log = dir.join("trace.log");
+    std::fs::write(
+        &log,
+        "100 1796134001.000000 getpid() = 100 <0.000001>\n101 1796134001.000001 getpid() = 100 <0.000001>\n",
+    )
+    .expect("write log");
+    let error = error_of(
+        damsel()
+            .args(["observe", "trace", "--import"])
+            .arg(&log)
+            .args(["--format", "json"]),
+        1,
+    );
+    let text = error.to_string();
+    assert!(text.contains("trace_unreadable"), "{text}");
+    assert!(text.contains("-ff"), "{text}");
+}
+
+#[test]
+fn names_in_an_imported_log_cannot_drive_the_terminal() {
+    let dir = work_dir("escapes");
+    std::fs::write(
+        dir.join("trace.200"),
+        "1796134001.000000 openat(AT_FDCWD, \"/tmp/evil\x1b[2J\rname\u{202e}\", O_RDONLY) = 3</tmp/evil\x1b[2J\rname\u{202e}> <0.000001>\n\
+         1796134001.000001 --- SIGUSR1 {si_signo=SIGUSR1, si_code=SI_USER, si_pid=1\x1b]0;title\x07} ---\n\
+         1796134001.000002 +++ exited with 0 +++\n",
+    )
+    .expect("write log");
+    let output = damsel()
+        .args(["observe", "trace", "--import"])
+        .arg(dir.join("trace"))
+        .output()
+        .expect("run damsel-cli");
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).expect("utf-8 text");
+    for raw in ['\x1b', '\r', '\x07', '\u{202e}'] {
+        assert!(!text.contains(raw), "{raw:?} reached the terminal:\n{text}");
+    }
+    assert!(text.contains("evil\\x1b[2J\\x0dname\\u{202e}"), "{text}");
+    assert!(text.contains("\\x07"), "{text}");
+}
+
+#[test]
+fn a_syscall_class_that_is_not_one_is_refused_before_anything_runs() {
+    let dir = work_dir("classes");
+    let marker = dir.join("ran");
+    let output = damsel()
+        .args(["observe", "trace", "--syscalls", "memory,!mmap", "--"])
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg(format!("touch {}", marker.display()))
+        .output()
+        .expect("run damsel-cli");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid_args"));
+    assert!(!marker.exists(), "the program ran");
+}
+
+#[test]
+fn a_run_needs_a_program_or_an_import() {
+    damsel()
+        .args(["observe", "trace"])
+        .assert()
+        .failure()
+        .code(2);
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod run {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Where the text segment is in the file, and where it is meant to
+    /// be.
+    const TEXT_OFFSET: u64 = 0x1000;
+    const TEXT: u64 = 0x11000;
+    /// Static address of `unpack_here`.
+    const UNPACK_HERE: u64 = TEXT + 0x20;
+
+    #[cfg(target_arch = "x86_64")]
+    mod machine {
+        /// `EM_X86_64`.
+        pub const ELF_MACHINE: u16 = 62;
+        /// The instruction after the `syscall` of `mprotect`, from the
+        /// start of `unpack_here`.
+        pub const FLIP_RETURN: u64 = 0x3a;
+
+        pub fn start() -> Vec<u8> {
+            let mut code = vec![
+                0xe8, 0x1b, 0x00, 0x00, 0x00, // call unpack_here
+                0x31, 0xff, // xor edi, edi
+                0xb8, 0xe7, 0x00, 0x00, 0x00, // mov eax, 231 (exit_group)
+                0x0f, 0x05, // syscall
+                0x0f, 0x0b, // ud2
+            ];
+            code.resize(0x20, 0xcc);
+            code
+        }
+
+        pub fn unpack_here() -> Vec<u8> {
+            vec![
+                0x31, 0xff, // xor edi, edi
+                0xbe, 0x00, 0x10, 0x00, 0x00, // mov esi, 4096
+                0xba, 0x03, 0x00, 0x00, 0x00, // mov edx, PROT_READ|PROT_WRITE
+                0x41, 0xba, 0x22, 0x00, 0x00, 0x00, // mov r10d, MAP_PRIVATE|MAP_ANONYMOUS
+                0x49, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, // mov r8, -1
+                0x45, 0x31, 0xc9, // xor r9d, r9d
+                0xb8, 0x09, 0x00, 0x00, 0x00, // mov eax, 9 (mmap)
+                0x0f, 0x05, // syscall
+                0xc6, 0x00, 0xc3, // mov byte [rax], 0xc3
+                0x48, 0x89, 0xc7, // mov rdi, rax
+                0xbe, 0x00, 0x10, 0x00, 0x00, // mov esi, 4096
+                0xba, 0x05, 0x00, 0x00, 0x00, // mov edx, PROT_READ|PROT_EXEC
+                0xb8, 0x0a, 0x00, 0x00, 0x00, // mov eax, 10 (mprotect)
+                0x0f, 0x05, // syscall
+                0xc3, // ret
+            ]
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    mod machine {
+        /// `EM_AARCH64`.
+        pub const ELF_MACHINE: u16 = 183;
+        /// The instruction after the `svc` of `mprotect`, from the start
+        /// of `unpack_here`.
+        pub const FLIP_RETURN: u64 = 0x34;
+
+        fn words(words: &[u32]) -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        }
+
+        pub fn start() -> Vec<u8> {
+            words(&[
+                0x9400_0008, // bl unpack_here
+                0xd280_0000, // mov x0, #0
+                0xd280_0bc8, // mov x8, #94 (exit_group)
+                0xd400_0001, // svc #0
+                0xd420_0000, // brk #0
+                0xd420_0000,
+                0xd420_0000,
+                0xd420_0000,
+            ])
+        }
+
+        pub fn unpack_here() -> Vec<u8> {
+            words(&[
+                0xd280_0000, // mov x0, #0
+                0xd282_0001, // mov x1, #4096
+                0xd280_0062, // mov x2, #3 (PROT_READ|PROT_WRITE)
+                0xd280_0443, // mov x3, #0x22 (MAP_PRIVATE|MAP_ANONYMOUS)
+                0x9280_0004, // mov x4, #-1
+                0xd280_0005, // mov x5, #0
+                0xd280_1bc8, // mov x8, #222 (mmap)
+                0xd400_0001, // svc #0
+                0x3900_001f, // strb wzr, [x0]
+                0xd282_0001, // mov x1, #4096
+                0xd280_00a2, // mov x2, #5 (PROT_READ|PROT_EXEC)
+                0xd280_1c48, // mov x8, #226 (mprotect)
+                0xd400_0001, // svc #0
+                0xd65f_03c0, // ret
+            ])
+        }
+    }
+
+    use machine::{ELF_MACHINE, FLIP_RETURN};
+
+    fn u16le(out: &mut Vec<u8>, value: u16) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    fn u32le(out: &mut Vec<u8>, value: u32) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    fn u64le(out: &mut Vec<u8>, value: u64) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    /// The test program. Two `PT_LOAD` segments: the headers (read only,
+    /// file offset 0, address 0) and the code (read and execute, file
+    /// offset 0x1000, address 0x11000). Sections: `.text`, `.symtab`,
+    /// `.strtab`, `.shstrtab`.
+    fn program() -> Vec<u8> {
+        let start = machine::start();
+        let unpack = machine::unpack_here();
+        assert_eq!(TEXT + start.len() as u64, UNPACK_HERE);
+        let code_len = (start.len() + unpack.len()) as u64;
+
+        let strtab = b"\0_start\0unpack_here\0";
+        // (name, info, section, value, size)
+        let symbols: [(u32, u8, u16, u64, u64); 3] = [
+            (0, 0, 0, 0, 0),
+            (1, 0x12, 1, TEXT, start.len() as u64),
+            (8, 0x12, 1, UNPACK_HERE, unpack.len() as u64),
+        ];
+        let mut symtab = Vec::new();
+        for (name, info, section, value, size) in symbols {
+            u32le(&mut symtab, name);
+            symtab.push(info);
+            symtab.push(0);
+            u16le(&mut symtab, section);
+            u64le(&mut symtab, value);
+            u64le(&mut symtab, size);
+        }
+        let shstrtab = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
+
+        let mut file = vec![0u8; TEXT_OFFSET as usize];
+        file.extend_from_slice(&start);
+        file.extend_from_slice(&unpack);
+        while !file.len().is_multiple_of(8) {
+            file.push(0);
+        }
+        let symtab_at = file.len() as u64;
+        file.extend_from_slice(&symtab);
+        let strtab_at = file.len() as u64;
+        file.extend_from_slice(strtab);
+        let shstrtab_at = file.len() as u64;
+        file.extend_from_slice(shstrtab);
+        while !file.len().is_multiple_of(8) {
+            file.push(0);
+        }
+        let sections_at = file.len() as u64;
+
+        // (name, type, flags, address, offset, size, link, info, align, entry size)
+        type Section = (u32, u32, u64, u64, u64, u64, u32, u32, u64, u64);
+        let sections: [Section; 5] = [
+            (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            (1, 1, 6, TEXT, TEXT_OFFSET, code_len, 0, 0, 16, 0),
+            (7, 2, 0, 0, symtab_at, symtab.len() as u64, 3, 1, 8, 24),
+            (15, 3, 0, 0, strtab_at, strtab.len() as u64, 0, 0, 1, 0),
+            (23, 3, 0, 0, shstrtab_at, shstrtab.len() as u64, 0, 0, 1, 0),
+        ];
+        for (name, kind, flags, address, offset, size, link, info, align, entry) in sections {
+            u32le(&mut file, name);
+            u32le(&mut file, kind);
+            u64le(&mut file, flags);
+            u64le(&mut file, address);
+            u64le(&mut file, offset);
+            u64le(&mut file, size);
+            u32le(&mut file, link);
+            u32le(&mut file, info);
+            u64le(&mut file, align);
+            u64le(&mut file, entry);
+        }
+
+        const HEADER: u64 = 64;
+        const PROGRAM_HEADER: u64 = 56;
+        let mut header = b"\x7fELF".to_vec();
+        header.extend_from_slice(&[2, 1, 1, 0]);
+        header.extend_from_slice(&[0; 8]);
+        u16le(&mut header, 3); // ET_DYN
+        u16le(&mut header, ELF_MACHINE);
+        u32le(&mut header, 1);
+        u64le(&mut header, TEXT); // entry
+        u64le(&mut header, HEADER);
+        u64le(&mut header, sections_at);
+        u32le(&mut header, 0);
+        u16le(&mut header, HEADER as u16);
+        u16le(&mut header, PROGRAM_HEADER as u16);
+        u16le(&mut header, 2);
+        u16le(&mut header, 64);
+        u16le(&mut header, sections.len() as u16);
+        u16le(&mut header, sections.len() as u16 - 1);
+        assert_eq!(header.len() as u64, HEADER);
+
+        let headers_len = HEADER + 2 * PROGRAM_HEADER;
+        // (flags, offset, address, size)
+        for (flags, offset, address, size) in [
+            (4u32, 0u64, 0u64, headers_len),
+            (5, TEXT_OFFSET, TEXT, code_len),
+        ] {
+            u32le(&mut header, 1); // PT_LOAD
+            u32le(&mut header, flags);
+            u64le(&mut header, offset);
+            u64le(&mut header, address);
+            u64le(&mut header, address);
+            u64le(&mut header, size);
+            u64le(&mut header, size);
+            u64le(&mut header, 0x1000);
+        }
+        file[..header.len()].copy_from_slice(&header);
+        file
+    }
+
+    fn write_program(path: &Path) {
+        std::fs::write(path, program()).expect("write the test program");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("make the test program executable");
+    }
+
+    /// Whether strace is here and prints stacks. In CI a missing strace
+    /// fails the test: the job installs it.
+    fn strace_with_stacks() -> bool {
+        let found = std::process::Command::new("strace").arg("-V").output();
+        let why = match found {
+            Ok(output) => {
+                let text = String::from_utf8_lossy(&output.stdout);
+                if text.contains("stack-trace=") {
+                    return true;
+                }
+                "strace was built without stack support"
+            }
+            Err(_) => "strace is not on PATH",
+        };
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "{why}; CI installs strace for these tests"
+        );
+        eprintln!("skipped: {why}");
+        false
+    }
+
+    fn trace(program: &Path, more: &[&std::ffi::OsStr]) -> Value {
+        json_of(
+            damsel()
+                .args(["observe", "trace", "--format", "json"])
+                .args(more)
+                .arg("--")
+                .arg(program),
+        )
+    }
+
+    fn hex(value: u64) -> String {
+        format!("{value:#x}")
+    }
+
+    /// The alarm of the flip, and the frame that stands for its caller.
+    fn flip(report: &Value) -> (&Value, &Value) {
+        let alarms = report["alarms"].as_array().expect("alarms");
+        assert_eq!(alarms.len(), 1, "{report:#}");
+        let alarm = &alarms[0];
+        let event = &report["events"][alarm["event"].as_u64().expect("event") as usize];
+        assert_eq!(event["name"], "mprotect", "{event:#}");
+        let caller = &event["frames"][event["caller"].as_u64().expect("caller") as usize];
+        (alarm, caller)
+    }
+
+    #[test]
+    fn a_flip_is_reported_with_the_function_and_static_address_that_made_it() {
+        let _alone = alone();
+        if !strace_with_stacks() {
+            return;
+        }
+        let dir = work_dir("flip");
+        let program = dir.join("unpacker");
+        write_program(&program);
+
+        let report = trace(&program, &[]);
+        assert_eq!(report["command"], "observe trace");
+        assert_eq!(report["run"]["exit_status"], 0, "{report:#}");
+        assert_eq!(report["run"]["stacks"], true);
+        let (alarm, caller) = flip(&report);
+        assert_eq!(
+            alarm["kinds"],
+            serde_json::json!(["writable_to_executable", "executable_without_file"])
+        );
+        assert_eq!(alarm["before"], "rw-");
+        assert_eq!(alarm["protection"], "r-x");
+
+        let flip_return = UNPACK_HERE + FLIP_RETURN;
+        assert_eq!(caller["module"], program.to_str().expect("utf-8 path"));
+        // strace printed the file offset; the static address is
+        // 0x10000 further on.
+        assert_eq!(caller["value"], hex(flip_return - TEXT + TEXT_OFFSET));
+        assert_eq!(caller["static_address"], hex(flip_return), "{caller:#}");
+        assert_eq!(caller["function"]["name"], "unpack_here");
+        assert_eq!(caller["function"]["offset"], FLIP_RETURN);
+        assert_eq!(caller["function"]["source"], "elf_symbols");
+
+        let text = damsel()
+            .args(["observe", "trace", "--"])
+            .arg(&program)
+            .output()
+            .expect("run damsel-cli");
+        let text = String::from_utf8_lossy(&text.stdout);
+        assert!(text.contains("writable_to_executable"), "{text}");
+        assert!(
+            text.contains(&format!(
+                "by unpack_here+{FLIP_RETURN:#x} in unpacker ({flip_return:#x}) [elf symbols]"
+            )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_project_beside_the_program_names_the_function_the_analyst_renamed() {
+        let _alone = alone();
+        if !strace_with_stacks() {
+            return;
+        }
+        let dir = work_dir("project");
+        let program = dir.join("unpacker");
+        write_program(&program);
+        damsel().arg("analyze").arg(&program).assert().success();
+        set_mode(&dir.join("unpacker.damsel"), 0o755);
+        damsel()
+            .arg("annotate")
+            .arg(dir.join("unpacker.damsel"))
+            .args(["--function", "unpack_here", "--rename", "decrypt_stage_two"])
+            .assert()
+            .success();
+
+        let report = trace(&program, &[]);
+        let (_, caller) = flip(&report);
+        assert_eq!(
+            caller["function"]["name"], "decrypt_stage_two",
+            "{caller:#}"
+        );
+        assert_eq!(caller["function"]["source"], "project");
+        assert_eq!(caller["function"]["address"], hex(UNPACK_HERE));
+        let module = report["modules"]
+            .as_array()
+            .expect("modules")
+            .iter()
+            .find(|module| module["path"] == program.to_str().expect("utf-8 path"))
+            .expect("the program's module");
+        assert_eq!(module["project"]["used"], true);
+        assert_eq!(module["project"]["identity"], "unverified");
+    }
+
+    #[test]
+    fn a_project_in_a_directory_others_can_write_is_not_taken_unnamed() {
+        let _alone = alone();
+        if !strace_with_stacks() {
+            return;
+        }
+        let dir = work_dir("open-dir");
+        let program = dir.join("unpacker");
+        write_program(&program);
+        damsel().arg("analyze").arg(&program).assert().success();
+        set_mode(&dir.join("unpacker.damsel"), 0o755);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777))
+            .expect("open the directory to everyone");
+
+        let report = trace(&program, &[]);
+        let (_, caller) = flip(&report);
+        assert_eq!(caller["function"]["source"], "elf_symbols", "{caller:#}");
+        let module = report["modules"]
+            .as_array()
+            .expect("modules")
+            .iter()
+            .find(|module| module["path"] == program.to_str().expect("utf-8 path"))
+            .expect("the program's module");
+        assert_eq!(module["project"]["used"], false, "{module:#}");
+        assert!(
+            module["project"]["detail"]
+                .as_str()
+                .expect("detail")
+                .contains("another user can change"),
+            "{module:#}"
+        );
+    }
+
+    #[test]
+    fn kept_logs_read_back_the_same_until_the_program_file_changes() {
+        let _alone = alone();
+        if !strace_with_stacks() {
+            return;
+        }
+        let dir = work_dir("keep");
+        let program = dir.join("unpacker");
+        write_program(&program);
+        let logs = dir.join("logs");
+        let report = trace(
+            &program,
+            &[std::ffi::OsStr::new("--keep"), logs.as_os_str()],
+        );
+        assert_eq!(report["run"]["logs"], logs.to_str().expect("utf-8 path"));
+
+        let imported = json_of(
+            damsel()
+                .args(["observe", "trace", "--format", "json", "--import"])
+                .arg(logs.join("trace")),
+        );
+        let (_, caller) = flip(&imported);
+        assert_eq!(caller["static_address"], hex(UNPACK_HERE + FLIP_RETURN));
+
+        // Another file at the path now: the same bytes, written again.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::remove_file(&program).expect("remove the program");
+        write_program(&program);
+        let imported = json_of(
+            damsel()
+                .args(["observe", "trace", "--format", "json", "--import"])
+                .arg(logs.join("trace")),
+        );
+        let (_, caller) = flip(&imported);
+        assert_eq!(caller["static_address"], Value::Null, "{caller:#}");
+        assert_eq!(caller["unresolved"]["reason"], "file_changed");
+
+        // The logs are not written over by another run.
+        let refused = damsel()
+            .args(["observe", "trace", "--keep"])
+            .arg(&logs)
+            .arg("--")
+            .arg(&program)
+            .output()
+            .expect("run damsel-cli");
+        assert_eq!(refused.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("trace_unwritable"));
+    }
+}

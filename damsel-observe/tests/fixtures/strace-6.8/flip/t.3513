@@ -1,0 +1,13 @@
+1796134037.306065 openat(AT_FDCWD</work>, "/etc/hostname", O_RDONLY) = 3</etc/hostname> <0.000074>
+ > /usr/lib/x86_64-linux-gnu/libc.so.6(__open64+0xc5) [0x11b475]
+ > /work/flip(worker+0x2a) [0x12d3]
+ > /usr/lib/x86_64-linux-gnu/libc.so.6(pthread_condattr_setpshared+0x684) [0x9cb64]
+ > /usr/lib/x86_64-linux-gnu/libc.so.6(__clone+0x24c) [0x129e8c]
+1796134037.307090 madvise(0x7f5062dff000, 8368128, MADV_DONTNEED) = 0 <0.000037>
+ > /usr/lib/x86_64-linux-gnu/libc.so.6(__madvise+0xb) [0x12534b]
+ > /usr/lib/x86_64-linux-gnu/libc.so.6(pthread_condattr_setpshared+0x6eb) [0x9cbcb]
+ > /usr/lib/x86_64-linux-gnu/libc.so.6(__clone+0x24c) [0x129e8c]
+1796134037.307760 exit(0)               = ?
+1796134037.307882 +++ exited with 0 +++
+ > /usr/lib/x86_64-linux-gnu/libc.so.6(pthread_condattr_setpshared+0x616) [0x9caf6]
+ > /usr/lib/x86_64-linux-gnu/libc.so.6(__clone+0x24c) [0x129e8c]

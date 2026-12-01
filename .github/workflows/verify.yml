@@ -242,6 +242,12 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
+      # The observe trace tests run real programs under strace and fail
+      # without it when CI is set. Ubuntu's strace prints stacks (-k).
+      - name: Install strace
+        run: |
+          command -v strace || { sudo apt-get update && sudo apt-get install -y strace; }
+          strace -V | head -n 1
       - name: Run workspace tests
         run: |
           node --version
