@@ -256,6 +256,9 @@ public final class WorkbenchStore: ObservableObject {
     /// leaves functions out between its rows, and then it does not tell
     /// which function holds an address.
     private var listedFunctionsNameFilter: String?
+    /// The first page the Functions list was last asked for, nil before
+    /// the list of the project was asked for.
+    private var askedFunctionsQuery: ProjectFunctionsQuery?
     private var client: (any WorkbenchAPIClient)?
     private var bootstrapTask: Task<URL, Error>?
     /// The server exited while `bootstrap` was still finishing its start.
@@ -1869,6 +1872,7 @@ public final class WorkbenchStore: ObservableObject {
             return
         }
         projectFunctionsLoad = .loading
+        askedFunctionsQuery = ProjectFunctionList.query(filter: functionFilterText)
         await bootstrap()
         guard let client else {
             // The server did not start, and `bootstrap` said why.
@@ -1880,6 +1884,9 @@ public final class WorkbenchStore: ObservableObject {
             return
         }
         let query = ProjectFunctionList.query(filter: functionFilterText)
+        if generation == projectFunctionsGeneration {
+            askedFunctionsQuery = query
+        }
         let nameEdits = functionNameEditCount
         do {
             let answer = try await client.projectFunctions(projectId: opened.id, query: query)
@@ -1905,6 +1912,22 @@ public final class WorkbenchStore: ObservableObject {
             projectFunctionsLoad = .failed
             bannerMessage = error.localizedDescription
         }
+    }
+
+    /// Asks for the Functions list again when the filter field has a
+    /// text the list was not asked for. The Functions pane calls this
+    /// when it shows: it gives up its waiting request when it goes
+    /// away, so a text typed just before the Strings navigator showed
+    /// was never asked for.
+    public func resumeProjectFunctionsFilter() async {
+        guard project != nil, let asked = askedFunctionsQuery else {
+            // The list of a project is asked for when the project opens.
+            return
+        }
+        guard ProjectFunctionList.query(filter: functionFilterText) != asked else {
+            return
+        }
+        await loadProjectFunctions()
     }
 
     /// Adds the next page of the Functions list: the functions after
@@ -4149,6 +4172,7 @@ public final class WorkbenchStore: ObservableObject {
         references = nil
         referencesRequestID += 1
         listedFunctionsNameFilter = nil
+        askedFunctionsQuery = nil
         // The strings belong to the project that was shown.
         resetProjectStrings()
         targetKind = .section
