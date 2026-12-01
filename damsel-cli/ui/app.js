@@ -137,6 +137,7 @@ const elements = !inPage ? {} : {
   resultMeta: document.getElementById("result-meta"),
   instructionRows: document.getElementById("instruction-rows"),
   inspectorTitle: document.getElementById("inspector-title"),
+  inspectorWhere: document.getElementById("inspector-where"),
   inspectorContent: document.getElementById("inspector-content"),
   sectionGroup: document.getElementById("section-group"),
   symbolGroup: document.getElementById("symbol-group"),
@@ -700,6 +701,8 @@ async function runDisasm() {
   state.disasm = payload;
   if (projectShown()) {
     // The functions around the new listing; it is drawn again with them.
+    // The ones of the listing before say nothing about this one.
+    state.functions = [];
     refreshNotes();
   }
   state.selectedInstructionIndex = 0;
@@ -1045,6 +1048,7 @@ function renderInspector() {
   const instruction = data?.instructions?.[state.selectedInstructionIndex];
   if (!instruction) {
     elements.inspectorTitle.textContent = "No selection";
+    elements.inspectorWhere.hidden = true;
     elements.inspectorContent.innerHTML =
       '<p class="inspector-empty">Select an instruction to inspect references and recovered values.</p>';
     renderHex();
@@ -1057,6 +1061,11 @@ function renderInspector() {
   elements.inspectorTitle.textContent = `${instruction.mnemonic} · ${shownAddress(
     instruction.address,
   )}`;
+  const where = selectedWhere();
+  elements.inspectorWhere.textContent = whereText(where);
+  elements.inspectorWhere.hidden = elements.inspectorWhere.textContent === "";
+  elements.inspectorWhere.disabled = !where?.start;
+  elements.inspectorWhere.title = where?.start ? `Go to ${where.name} at ${where.start}` : "";
 
   const blocks = [];
   blocks.push(
@@ -2778,6 +2787,16 @@ const SHORTCUTS = [
     description: "Show or hide the pseudocode of the function of the selected row",
   },
   {
+    action: "next-function",
+    match: [{ key: "]" }],
+    description: "Select the next function start in the listing",
+  },
+  {
+    action: "previous-function",
+    match: [{ key: "[" }],
+    description: "Select the previous function start in the listing",
+  },
+  {
     action: "bookmark",
     match: [{ key: " " }],
     description: "Add or remove a bookmark on the selected row",
@@ -3514,6 +3533,135 @@ async function submitGoto() {
   await runDisasm();
 }
 
+// --- Where the selected row is.
+
+// The function of the row at `index`, the offset into it and the section:
+// `{ name, start, offset, section }`, each null when not known. `functions`
+// is the project's function list, or null without a project: then the
+// function is the nearest label at or above the row. Null for no row.
+function whereAmI(instructions, index, sections, functions, notes) {
+  if (
+    !Array.isArray(instructions) ||
+    !Number.isInteger(index) ||
+    index < 0 ||
+    index >= instructions.length
+  ) {
+    return null;
+  }
+  const row = normalAddress(formatAddress(instructions[index]?.address));
+  if (row === null) {
+    return null;
+  }
+  const at = BigInt(row);
+  const holder = (Array.isArray(sections) ? sections : []).find((section) => {
+    const start = addressBigInt(formatAddress(section?.address));
+    const size = addressBigInt(formatAddress(section?.size));
+    return start !== null && size !== null && at >= start && at < start + size;
+  });
+  const section = holder && typeof holder.name === "string" ? holder.name : null;
+  const target = Array.isArray(functions)
+    ? noteTarget(instructions, index, notes, functions)
+    : pseudocodeTarget(instructions, index);
+  const start = target === null ? null : normalAddress(target.address);
+  // A function that starts in another section does not hold the row: the
+  // row is past its end, in stubs or data.
+  const inSection = (address) => {
+    const from = addressBigInt(formatAddress(holder.address));
+    return address >= from && address < from + addressBigInt(formatAddress(holder.size));
+  };
+  if (start === null || BigInt(start) > at || (holder && !inSection(BigInt(start)))) {
+    return { name: null, start: null, offset: null, section };
+  }
+  return { name: target.name, start, offset: `0x${(at - BigInt(start)).toString(16)}`, section };
+}
+
+// The line of the header: "_main+0x24 · __TEXT:__text".
+function whereText(where) {
+  if (!where) {
+    return "";
+  }
+  const place =
+    where.name === null ? "" : where.offset === "0x0" ? where.name : `${where.name}+${where.offset}`;
+  return [place, where.section ?? ""].filter((part) => part !== "").join(" · ");
+}
+
+// The row to select for `]` (`direction` 1) or `[` (-1): the next row in
+// that direction, among the rows that show, that starts a function. A row
+// starts one if it has a label or its address is in `starts`. Null if none.
+function functionStep(instructions, shown, index, direction, starts) {
+  const order = direction > 0 ? shown : [...shown].reverse();
+  for (const candidate of order) {
+    if (direction > 0 ? candidate <= index : candidate >= index) {
+      continue;
+    }
+    const instruction = instructions[candidate];
+    const labelled =
+      Array.isArray(instruction?.labels) &&
+      instruction.labels.some((label) => typeof label === "string" && label !== "");
+    if (labelled || starts.has(normalAddress(formatAddress(instruction?.address)))) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function selectedWhere() {
+  return whereAmI(
+    state.disasm?.instructions,
+    state.selectedInstructionIndex,
+    state.sections,
+    projectShown() ? state.functions : null,
+    state.notes,
+  );
+}
+
+// Selects the previous or next function start of the listing and brings it
+// into view.
+function stepFunction(direction) {
+  const instructions = state.disasm?.instructions;
+  if (!Array.isArray(instructions) || instructions.length === 0) {
+    return;
+  }
+  const shown = filterInstructions(instructions, state.filter, state.sections);
+  const starts = new Set(projectShown() ? state.functions.map((entry) => entry.address) : []);
+  const next = functionStep(instructions, shown, state.selectedInstructionIndex, direction, starts);
+  if (next === null) {
+    setBanner(
+      direction > 0
+        ? "No function starts below this row in the listing."
+        : "No function starts above this row in the listing.",
+      "info",
+    );
+    return;
+  }
+  selectInstruction(next);
+  elements.instructionRows.querySelector("tr.is-selected")?.scrollIntoView({ block: "center" });
+}
+
+// The header's place goes to the start of the function: the row if the
+// listing has it, else a decode there.
+function goToFunctionStart() {
+  const where = selectedWhere();
+  if (!where?.start) {
+    return;
+  }
+  const row = (state.disasm?.instructions ?? []).findIndex(
+    (instruction) => normalAddress(formatAddress(instruction?.address)) === where.start,
+  );
+  if (row >= 0) {
+    const instructions = state.disasm.instructions;
+    if (!filterInstructions(instructions, state.filter, state.sections).includes(row)) {
+      // The filter hides the start: the place asked for wins.
+      state.filter = "";
+      elements.filterInput.value = "";
+    }
+    selectInstruction(row);
+    elements.instructionRows.querySelector("tr.is-selected")?.scrollIntoView({ block: "center" });
+  } else {
+    jumpToAddress(where.start);
+  }
+}
+
 // --- Renames, comments and tags of the bound project.
 
 // True while the listing shows the image of the bound project: the only
@@ -3836,6 +3984,7 @@ async function undoNote() {
 }
 
 function installNoteHandlers() {
+  elements.inspectorWhere.addEventListener("click", goToFunctionStart);
   elements.noteForm.addEventListener("submit", (event) => {
     event.preventDefault();
     submitNote();
@@ -4468,6 +4617,10 @@ function runShortcut(action) {
     toggleHex();
   } else if (action === "pseudocode") {
     togglePseudocode();
+  } else if (action === "next-function") {
+    stepFunction(1);
+  } else if (action === "previous-function") {
+    stepFunction(-1);
   } else if (action === "bookmark") {
     toggleSelectedBookmark();
   } else if (action === "rename" || action === "comment") {
@@ -4792,6 +4945,9 @@ export {
   loadSession,
   boundProject,
   noteIndex,
+  whereAmI,
+  whereText,
+  functionStep,
   toggleBookmark,
   loadBookmarks,
   saveBookmarks,

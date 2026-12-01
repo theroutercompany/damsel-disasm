@@ -1437,3 +1437,34 @@ body[data-density="compact"] #instruction-rows .label-row td {
   outline: none;
   box-shadow: var(--focus);
 }
+
+/* Where the selected row is: its function, the offset and the section. */
+.inspector-where {
+  display: block;
+  max-width: 100%;
+  margin-top: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+  /* Symbols are case-sensitive. */
+  letter-spacing: normal;
+  text-transform: none;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.inspector-where:disabled {
+  cursor: default;
+}
+
+.inspector-where:not(:disabled):hover {
+  color: var(--text-strong);
+}
+
+.inspector-where:focus-visible {
+  outline: none;
+  box-shadow: var(--focus);
+}
