@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, BufWriter, StdoutLock, Write as _};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -1027,9 +1027,10 @@ pub(crate) fn print_sections(sections: &[Section], output: &OutputSettings) {
 
 pub(crate) fn print_symbols(symbols: &[Symbol], output: &OutputSettings) {
     match output.format {
-        OutputFormat::Text => {
+        OutputFormat::Text => with_buffered_stdout(|out| {
             for symbol in symbols {
-                println!(
+                writeln!(
+                    out,
                     "{:>#18x} {:>#8x} {:<8} {:<6} {:<5} {}{}",
                     symbol.address,
                     symbol.size,
@@ -1042,9 +1043,10 @@ pub(crate) fn print_symbols(symbols: &[Symbol], output: &OutputSettings) {
                         .as_ref()
                         .map(|section| format!(" [{section}]"))
                         .unwrap_or_default()
-                );
+                )?;
             }
-        }
+            Ok(())
+        }),
         OutputFormat::Json => emit_json_response("symbols", &SymbolsJsonDto { symbols }, output),
     }
 }
@@ -1500,6 +1502,34 @@ pub(crate) fn print_slices(image: &BinaryImage, output: &OutputSettings) {
     }
 }
 
+/// Stdout behind one lock and one buffer, for a printer that writes a line
+/// per item.
+type BufferedStdout = BufWriter<StdoutLock<'static>>;
+
+const STDOUT_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Runs `print` on a locked, buffered stdout and flushes it before returning.
+///
+/// `println!` locks stdout and makes one `write` call for every line, which is
+/// the main cost of a long listing. Here the lines leave in blocks of
+/// `STDOUT_BUFFER_BYTES`. `print` writes to its argument only, never `println!`.
+///
+/// Nothing stays buffered when this returns, so a `println!` or a write to
+/// stderr that follows keeps its place in the output. A write error ends the
+/// process as a failed `println!` does (a panic with the same message, exit
+/// status 101). A closed pipe needs no handling here: the commands that print
+/// listings run with the default SIGPIPE action, which ends the process at
+/// the failing write.
+fn with_buffered_stdout(print: impl FnOnce(&mut BufferedStdout) -> io::Result<()>) {
+    let mut out = BufWriter::with_capacity(STDOUT_BUFFER_BYTES, io::stdout().lock());
+    if let Err(error) = print(&mut out).and_then(|()| out.flush()) {
+        // Give up what is still buffered, so that dropping the writer during
+        // the unwind does not write a second time after the error.
+        drop(out.into_parts());
+        panic!("failed printing to stdout: {error}");
+    }
+}
+
 pub(crate) fn print_disassembly(
     view: DisassemblyView<'_>,
     render_options: DisassemblyRenderOptions,
@@ -1507,68 +1537,9 @@ pub(crate) fn print_disassembly(
 ) {
     match output.format {
         OutputFormat::Text => {
-            if let Some(window_end) = view.window_end {
-                println!(
-                    "target: {} start={:#x} end={:#x} bytes={:#x} decoded={:#x} instructions={} stop={}",
-                    view.target,
-                    view.start_address,
-                    window_end,
-                    view.bytes_len,
-                    view.decoded_bytes,
-                    view.instruction_count,
-                    view.stop_reason
-                );
-            } else {
-                println!(
-                    "target: {} start={:#x} end={:#x} bytes={:#x} decoded={:#x} instructions={} stop={}",
-                    view.target,
-                    view.start_address,
-                    view.end_address,
-                    view.bytes_len,
-                    view.decoded_bytes,
-                    view.instruction_count,
-                    view.stop_reason
-                );
-            }
-            for instruction in view.instructions {
-                let rendered = instruction.render();
-                let mut comments = Vec::new();
-                if render_options.include_annotations {
-                    comments.extend(instruction.annotations.iter().map(ToString::to_string));
-                }
-                if render_options.include_references {
-                    comments.extend(
-                        instruction
-                            .references
-                            .iter()
-                            .map(reference_to_text)
-                            .map(|value| format!("ref {value}")),
-                    );
-                }
-                if render_options.include_values {
-                    comments.extend(
-                        instruction
-                            .recovered_values
-                            .iter()
-                            .map(recovered_value_to_text)
-                            .map(|value| format!("value {value}")),
-                    );
-                }
-                if comments.is_empty() {
-                    println!(
-                        "{:>#18x}  {:08x}  {}",
-                        instruction.address, instruction.opcode, rendered
-                    );
-                } else {
-                    println!(
-                        "{:>#18x}  {:08x}  {} ; {}",
-                        instruction.address,
-                        instruction.opcode,
-                        rendered,
-                        comments.join(" | ")
-                    );
-                }
-            }
+            with_buffered_stdout(|out| print_disassembly_lines_text(out, &view, render_options));
+            // The analysis block prints with `println!`; the lines above have
+            // been flushed by then.
             if let Some(analysis) = view.analysis {
                 print_disassembly_analysis_text(analysis);
             }
@@ -1582,6 +1553,81 @@ pub(crate) fn print_disassembly(
             output,
         ),
     }
+}
+
+/// The header line and one line per instruction.
+fn print_disassembly_lines_text(
+    out: &mut BufferedStdout,
+    view: &DisassemblyView<'_>,
+    render_options: DisassemblyRenderOptions,
+) -> io::Result<()> {
+    if let Some(window_end) = view.window_end {
+        writeln!(
+            out,
+            "target: {} start={:#x} end={:#x} bytes={:#x} decoded={:#x} instructions={} stop={}",
+            view.target,
+            view.start_address,
+            window_end,
+            view.bytes_len,
+            view.decoded_bytes,
+            view.instruction_count,
+            view.stop_reason
+        )?;
+    } else {
+        writeln!(
+            out,
+            "target: {} start={:#x} end={:#x} bytes={:#x} decoded={:#x} instructions={} stop={}",
+            view.target,
+            view.start_address,
+            view.end_address,
+            view.bytes_len,
+            view.decoded_bytes,
+            view.instruction_count,
+            view.stop_reason
+        )?;
+    }
+    for instruction in view.instructions {
+        let rendered = instruction.render();
+        let mut comments = Vec::new();
+        if render_options.include_annotations {
+            comments.extend(instruction.annotations.iter().map(ToString::to_string));
+        }
+        if render_options.include_references {
+            comments.extend(
+                instruction
+                    .references
+                    .iter()
+                    .map(reference_to_text)
+                    .map(|value| format!("ref {value}")),
+            );
+        }
+        if render_options.include_values {
+            comments.extend(
+                instruction
+                    .recovered_values
+                    .iter()
+                    .map(recovered_value_to_text)
+                    .map(|value| format!("value {value}")),
+            );
+        }
+        if comments.is_empty() {
+            writeln!(
+                out,
+                "{:>#18x}  {:08x}  {}",
+                instruction.address, instruction.opcode, rendered
+            )?;
+        } else {
+            writeln!(
+                out,
+                "{:>#18x}  {:08x}  {} ; {}",
+                instruction.address,
+                instruction.opcode,
+                rendered,
+                comments.join(" | ")
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn print_disassembly_analysis_text(analysis: &DisassemblyAnalysis) {
