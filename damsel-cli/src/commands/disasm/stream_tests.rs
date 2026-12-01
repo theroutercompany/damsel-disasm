@@ -778,14 +778,14 @@ fn streamed_disassembly_stops_at_a_chunk_that_does_not_match_the_header() {
     }
 }
 
-/// The first chunk is decoded before the header is written, so a mismatch
+/// The first round is decoded before the header is written, so a mismatch
 /// there leaves stdout empty, as an error of the whole-window path does.
 #[test]
-fn streamed_disassembly_writes_nothing_when_the_first_chunk_does_not_match() {
+fn streamed_disassembly_writes_nothing_when_the_first_round_does_not_match() {
     let image = long_image(Architecture::Arm64);
     let index = AnnotationIndex::build(&image);
     let decode = section_decoder(&image, &index, SECTION, true);
-    for bad_row in [0] {
+    for bad_row in [0, 3] {
         let bad_chunk = TEXT_ADDRESS + 4 * bad_row;
         let liar = |addresses: Range<u64>| {
             if addresses.start == bad_chunk {

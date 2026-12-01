@@ -264,9 +264,7 @@ const RANGE_START_NOTE: &str = "range start";
 struct StreamTuning {
     /// Instructions per chunk; at least 1.
     chunk_instructions: usize,
-    /// Chunks decoded and rendered at the same time; at least 1. Not read
-    /// yet: the chunks are decoded one after the other.
-    #[allow(dead_code)]
+    /// Chunks decoded and rendered at the same time; at least 1.
     workers: usize,
 }
 
@@ -425,11 +423,16 @@ impl SectionStream {
     /// Writes the listing: the header, the rows of every chunk in address
     /// order, the footer.
     ///
-    /// The header is written after the first chunk is decoded, so a request
-    /// that fails there writes nothing. A failure in a later chunk leaves
-    /// the header and the rows of the chunks before it written and returns
-    /// the error. A chunk that does not hold the rows the header implies is
-    /// such a failure.
+    /// The chunks are decoded and rendered `tuning.workers` at a time, each
+    /// on its own thread, and written by the calling thread once all chunks
+    /// of the round are there. No other thread runs while this one writes,
+    /// so a failed write ends the listing as it does without threads.
+    ///
+    /// The header is written after the first round, so a request that fails
+    /// there writes nothing. A failure in a later round leaves the header
+    /// and the rows of the rounds before it written and returns the error.
+    /// A chunk that does not hold the rows the header implies is such a
+    /// failure.
     fn write(
         &self,
         out: &mut impl io::Write,
@@ -439,6 +442,7 @@ impl SectionStream {
         tuning: StreamTuning,
     ) -> Result<(), DisasmWriteError> {
         let chunk_instructions = tuning.chunk_instructions.max(1);
+        let workers = tuning.workers.max(1);
         // A section without a whole instruction still has one chunk, an
         // empty one: the decoder runs for it as it runs for the section, and
         // reports what it would report there.
@@ -488,13 +492,22 @@ impl SectionStream {
         };
 
         let mut written_rows = 0;
-        for chunk in 0..chunk_count {
-            let rendered = render(chunk)?;
-            if chunk == 0 {
+        let mut next_chunk = 0;
+        while next_chunk < chunk_count {
+            let round = next_chunk..next_chunk.saturating_add(workers).min(chunk_count);
+            // The first error in chunk order; nothing of the round is
+            // written then.
+            let chunks = in_chunk_order(round.clone(), &render)
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()?;
+            if next_chunk == 0 {
                 frame.write_header(out)?;
             }
-            out.write_all(&rendered.bytes)?;
-            written_rows += rendered.rows;
+            for chunk in &chunks {
+                out.write_all(&chunk.bytes)?;
+                written_rows += chunk.rows;
+            }
+            next_chunk = round.end;
         }
         if written_rows != self.instruction_count {
             return Err(stream_mismatch(format!(
@@ -506,6 +519,44 @@ impl SectionStream {
         frame.write_footer(out)?;
         Ok(())
     }
+}
+
+/// Runs `render` for every chunk of `round`, each on its own thread, and
+/// returns the results in chunk order. The calling thread takes the first
+/// chunk, so a round of one chunk starts no thread. All threads have ended
+/// when this returns.
+fn in_chunk_order<T: Send>(round: Range<usize>, render: &(impl Fn(usize) -> T + Sync)) -> Vec<T> {
+    enum Pending<'scope, T> {
+        Running(std::thread::ScopedJoinHandle<'scope, T>),
+        Done(T),
+    }
+
+    let Some(first_chunk) = round.clone().next() else {
+        return Vec::new();
+    };
+    std::thread::scope(|scope| {
+        let pending: Vec<_> = (first_chunk + 1..round.end)
+            .map(|chunk| {
+                match std::thread::Builder::new().spawn_scoped(scope, move || render(chunk)) {
+                    Ok(handle) => Pending::Running(handle),
+                    // No thread to be had: this one does the work.
+                    Err(_) => Pending::Done(render(chunk)),
+                }
+            })
+            .collect();
+        let mut results = Vec::with_capacity(round.len());
+        results.push(render(first_chunk));
+        for chunk in pending {
+            results.push(match chunk {
+                Pending::Running(handle) => match handle.join() {
+                    Ok(result) => result,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                },
+                Pending::Done(result) => result,
+            });
+        }
+        results
+    })
 }
 
 /// Takes the `range start` note off the first of `instructions`. The decoder
