@@ -163,26 +163,44 @@ pub(crate) fn trusted_dir(dir: &Path, uid: Option<u32>) -> bool {
 
 /// The project directory beside the file at `path`, when it holds a
 /// project.
+///
+/// The directory is taken by its real path, links resolved: that path
+/// is the one `trusted_dir` judges, and the one opened. A link on the
+/// way, in a directory of the observed program's owner, could otherwise
+/// point at a project that passes the check and then at another one.
 pub(crate) fn beside_project(path: &Path) -> Option<PathBuf> {
-    let beside = project_dir_for(path);
+    let beside = std::fs::canonicalize(project_dir_for(path)).ok()?;
     beside.join("project.db").is_file().then_some(beside)
 }
 
 /// Text that the observed process or its files chose, made safe to
 /// print on a terminal: control characters (escape sequences, carriage
 /// returns, newlines) and the characters that reorder text on screen
-/// are written as escapes.
+/// are written as escapes, and a backslash as two, so that an escape
+/// in the text itself does not read as one of these.
 pub(crate) fn shown(text: &str) -> std::borrow::Cow<'_, str> {
     let unsafe_char = |character: char| {
         character.is_control()
-            || matches!(character, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            || matches!(
+                character,
+                '\\'
+                    | '\u{61c}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )
     };
     if !text.chars().any(unsafe_char) {
         return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len() + 8);
     for character in text.chars() {
-        if unsafe_char(character) {
+        if character == '\\' {
+            out.push_str("\\\\");
+        } else if unsafe_char(character) {
             if (character as u32) < 0x80 {
                 out.push_str(&format!("\\x{:02x}", character as u32));
             } else {

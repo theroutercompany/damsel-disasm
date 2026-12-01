@@ -301,7 +301,10 @@ impl ProcessFiles {
         if size > self.limits.file {
             return Err(over_file(size));
         }
-        let left = self.limits.snapshot.saturating_sub(self.read - read as u64);
+        let left = self
+            .limits
+            .snapshot
+            .saturating_sub(self.read.saturating_sub(read as u64));
         if size > left {
             return Err(NoImage::OverLimit(format!(
                 "the file is {}: with the module files read before it that is more than the {} one snapshot reads",
@@ -313,7 +316,9 @@ impl ProcessFiles {
         // fits.
         let most = self.limits.file.min(left);
         let rest = file
-            .take((most - read as u64).saturating_add(1))
+            // The size was taken before the first bytes were read: the
+            // file can have grown past a budget smaller than them.
+            .take(most.saturating_sub(read as u64).saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(cannot_read)?;
         self.read = self.read.saturating_add(rest as u64);
