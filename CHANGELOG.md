@@ -114,9 +114,10 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
-- Pseudocode if/else on `cbz`, `cbnz`, `tbz` or `tbnz`: the condition
-  shows the register test (`w0 == 0`, `(w0 & (1 << 3)) != 0`); it read
-  `flags:compare-branch`.
+- Pseudocode if/else on a compare-and-branch (arm64 `cbz`, `cbnz`,
+  `tbz`, `tbnz`; x86_64 `jrcxz`, `jecxz`, `loop`, and `dec` followed by
+  `jne`): the condition shows the register test (`w0 == 0`,
+  `(w0 & (1 << 3)) != 0`, `rcx == 0`); it read `flags:compare-branch`.
 - Pseudocode if/else: the statements of the block that holds the
   condition are printed before the `if`, in the order the code runs
   (they were printed after the closing brace). When the two arms meet
