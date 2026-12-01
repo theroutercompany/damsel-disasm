@@ -113,30 +113,37 @@ fn read_strtab_bytes<'a>(bytes: &'a [u8], segments: &[RawSegment], strtab: u64, 
     Some(&bytes[offset..end])
 }
 
-/// How many bytes of symbol names and version names a loader may copy
-/// out of one file. Many symbols can name one long string, so the copies
-/// can cost far more than the file holds; honest files stay well below
-/// the file's own size.
+/// How many bytes of strings of one kind (symbol names with their
+/// versions, relocation names, dynamic strings, section names) a loader
+/// may copy out of one file, and how many bytes it may read to find
+/// where those strings end. Many entries can name one long string, so
+/// the copies and the reading can cost far more than the file holds;
+/// honest files stay well below the file's own size.
 pub(crate) struct NameBudget {
+    kind: &'static str,
     limit: usize,
     left: usize,
+    scan_left: usize,
     skipped: usize,
 }
 
 impl NameBudget {
-    /// Twice the file: room for the second copy a dynamic symbol's name
-    /// gets in the by-index table.
-    pub(crate) fn for_file(file_len: usize) -> Self {
+    /// Twice the file for the copies: room for the second copy a dynamic
+    /// symbol's name gets in the by-index table. Eight times the file
+    /// for the reading.
+    pub(crate) fn for_file(kind: &'static str, file_len: usize) -> Self {
         let limit = file_len.saturating_mul(2);
         Self {
+            kind,
             limit,
             left: limit,
+            scan_left: file_len.saturating_mul(8),
             skipped: 0,
         }
     }
 
     /// Take `bytes` from the budget. False when they do not fit; the
-    /// caller then leaves the symbol out.
+    /// caller then leaves the string out.
     pub(crate) fn take(&mut self, bytes: usize) -> bool {
         match self.left.checked_sub(bytes) {
             Some(left) => {
@@ -150,36 +157,77 @@ impl NameBudget {
         }
     }
 
-    /// The problem to record when names were left out.
+    /// Count a string that was left out without being measured.
+    pub(crate) fn skip(&mut self) {
+        self.skipped += 1;
+    }
+
+    /// Record that `bytes` were read to find the end of a string.
+    pub(crate) fn scanned(&mut self, bytes: usize) {
+        self.scan_left = self.scan_left.saturating_sub(bytes);
+    }
+
+    /// True when no more strings may be read.
+    pub(crate) fn scan_spent(&self) -> bool {
+        self.scan_left == 0
+    }
+
+    /// The copy of `bytes` as text, charged `copies` times. `None` when
+    /// it does not fit. Invalid UTF-8 grows when it is replaced, so the
+    /// text is charged at its final length.
+    pub(crate) fn text(&mut self, bytes: &[u8], copies: usize) -> Option<String> {
+        if !self.take(bytes.len().saturating_mul(copies)) {
+            return None;
+        }
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        let growth = text.len().saturating_sub(bytes.len());
+        if growth > 0 && !self.take(growth.saturating_mul(copies)) {
+            return None;
+        }
+        Some(text)
+    }
+
+    /// The string at `offset` of `strtab`, charged `copies` times.
+    /// `None` when there is no terminated string there, or when it does
+    /// not fit (counted). The search for its end stops where the string
+    /// could no longer fit.
+    pub(crate) fn string_at(&mut self, strtab: &[u8], offset: u64, copies: usize) -> Option<String> {
+        let start = usize::try_from(offset).ok()?;
+        if start >= strtab.len() {
+            return None;
+        }
+        if self.scan_spent() {
+            self.skip();
+            return None;
+        }
+        let rest = &strtab[start..];
+        let fits = (self.left / copies.max(1)).min(self.scan_left);
+        let window = &rest[..rest.len().min(fits.saturating_add(1))];
+        match window.iter().position(|b| *b == 0) {
+            Some(len) => {
+                self.scanned(len + 1);
+                self.text(&window[..len], copies)
+            }
+            None => {
+                self.scanned(window.len());
+                // The window ended before the table did: too long.
+                if window.len() < rest.len() {
+                    self.skip();
+                }
+                None
+            }
+        }
+    }
+
+    /// The problem to record when strings were left out.
     pub(crate) fn problem(&self) -> Option<String> {
         (self.skipped > 0).then(|| {
             format!(
-                "symbol_names_over_budget|budget_bytes={}|names_skipped={}",
-                self.limit, self.skipped
+                "{}_over_budget|budget_bytes={}|names_skipped={}",
+                self.kind, self.limit, self.skipped
             )
         })
     }
-}
-
-/// Length of the string at `offset`, without copying it.
-fn string_len_at(strtab: &[u8], offset: u64) -> Option<usize> {
-    let start = usize::try_from(offset).ok()?;
-    if start >= strtab.len() {
-        return None;
-    }
-    strtab[start..].iter().position(|b| *b == 0)
-}
-
-fn string_at(strtab: &[u8], offset: u64) -> Option<String> {
-    let start = offset as usize;
-    if start >= strtab.len() {
-        return None;
-    }
-    let end = strtab[start..]
-        .iter()
-        .position(|b| *b == 0)
-        .map(|p| start + p)?;
-    Some(String::from_utf8_lossy(&strtab[start..end]).into_owned())
 }
 
 /// The symbol count a hash table declares (steps 1 and 2 in the module docs).
@@ -292,9 +340,22 @@ pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnly
     let strsz = get(object::elf::DT_STRSZ as u64)?;
     let strtab = read_strtab_bytes(bytes, segments, strtab_addr, strsz)?;
 
+    let mut problems = Vec::new();
     let mut out_entries = Vec::new();
+    let mut dynamic_budget = NameBudget::for_file("dynamic_strings", bytes.len());
     for entry in &entries {
-        let Some(text) = string_at(strtab, entry.value) else { continue };
+        let wanted = [
+            object::elf::DT_NEEDED,
+            object::elf::DT_SONAME,
+            object::elf::DT_RPATH,
+            object::elf::DT_RUNPATH,
+        ]
+        .iter()
+        .any(|tag| *tag as u64 == entry.tag);
+        if !wanted {
+            continue;
+        }
+        let Some(text) = dynamic_budget.string_at(strtab, entry.value, 1) else { continue };
         match entry.tag {
             t if t == object::elf::DT_NEEDED as u64 => out_entries.push(ElfDynamicEntry::Needed(text)),
             t if t == object::elf::DT_SONAME as u64 => out_entries.push(ElfDynamicEntry::Soname(text)),
@@ -304,11 +365,11 @@ pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnly
         }
     }
 
+    problems.extend(dynamic_budget.problem());
+
     let mut symbols = Vec::new();
     let mut dynsym_by_index = Vec::new();
-    let mut problems = Vec::new();
-    let mut budget = NameBudget::for_file(bytes.len());
-    let mut name_lengths: std::collections::HashMap<u64, Option<usize>> = Default::default();
+    let mut budget = NameBudget::for_file("symbol_names", bytes.len());
     if let Some(symtab_addr) = get(object::elf::DT_SYMTAB as u64) {
         // Every count is bounded by the entries the file holds before it
         // sizes any allocation. A declared (hash table) count is file data:
@@ -325,7 +386,7 @@ pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnly
             Some(declared) => declared,
             None => layout.map_or(0, |layout| layout.min(available)),
         };
-        let versions = resolve_versions(bytes, segments, &entries, strtab, count);
+        let versions = resolve_versions(bytes, segments, &entries, strtab, count, &mut budget);
         if let Some(symtab_off) = symtab_off {
             for index in 0..count {
                 // Holds the table index for entries that are not listed.
@@ -356,30 +417,15 @@ pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnly
                     continue; // null symbol
                 }
                 // The name and the version are each kept twice.
-                // Many symbols may name one string: measure it once.
-                let name_len = match name_lengths.get(&name_off) {
-                    Some(name_len) => *name_len,
-                    None => {
-                        let name_len = string_len_at(strtab, name_off);
-                        name_lengths.insert(name_off, name_len);
-                        name_len
-                    }
-                };
-                let Some(name_len) = name_len else { continue };
-                if name_len == 0 {
+                let Some(name) = budget.string_at(strtab, name_off, 2) else { continue };
+                if name.is_empty() {
                     continue;
                 }
-                let version_len = versions
-                    .get(index)
-                    .and_then(|version| version.as_ref())
-                    .map_or(0, |version| version.len());
-                if !budget.take((name_len + version_len).saturating_mul(2)) {
-                    continue;
-                }
-                let Some(name) = string_at(strtab, name_off) else { continue };
+                // A version that does not fit is left off; the symbol stays.
                 let version = versions
                     .get(index)
                     .and_then(|version| version.as_deref())
+                    .filter(|version| budget.take(version.len().saturating_mul(2)))
                     .map(str::to_string);
                 dynsym_by_index[index] = (name.clone(), version.clone());
                 let defined = shndx != 0; // SHN_UNDEF
@@ -422,6 +468,7 @@ fn resolve_versions(
     entries: &[RawDynamic],
     strtab: &[u8],
     symbol_count: usize,
+    budget: &mut NameBudget,
 ) -> Vec<Option<std::sync::Arc<str>>> {
     let mut out = vec![None; symbol_count];
     let get = |tag: u64| entries.iter().find(|e| e.tag == tag).map(|e| e.value);
@@ -460,7 +507,7 @@ fn resolve_versions(
                     else {
                         break;
                     };
-                    if let Some(name) = string_at(strtab, u64::from(name_off)) {
+                    if let Some(name) = budget.string_at(strtab, u64::from(name_off), 1) {
                         by_index.insert(other, name.into());
                     }
                     if aux_next == 0 {
@@ -527,9 +574,12 @@ pub fn walk_relocations(
     segments: &[RawSegment],
     architecture: Architecture,
     dynsym: &[(String, Option<String>)],
+    problems: &mut Vec<String>,
 ) -> Vec<crate::image::ElfRelocation> {
     use crate::image::{ElfRelocation, ElfRelocationSymbol};
     let mut out = Vec::new();
+    // Each relocation keeps its own copy of the name of its symbol.
+    let mut budget = NameBudget::for_file("relocation_names", bytes.len());
     let Some(entries) = parse_dynamic_entries(bytes, segments) else {
         return out;
     };
@@ -567,17 +617,22 @@ pub fn walk_relocations(
             let r_type = (info & 0xffff_ffff) as u32;
             let sym_index = (info >> 32) as usize;
             let kind = relocation_kind(architecture, r_type).to_string();
-            let symbol = if sym_index > 0 {
-                dynsym
-                    .get(sym_index)
-                    .filter(|(name, _)| !name.is_empty())
-                    .map(|(name, version)| ElfRelocationSymbol {
-                        name: name.clone(),
-                        version: version.clone(),
-                    })
-            } else {
-                None
-            };
+            let named = (sym_index > 0)
+                .then(|| dynsym.get(sym_index))
+                .flatten()
+                .filter(|(name, _)| !name.is_empty());
+            // A relocation whose name does not fit is left out whole:
+            // without the name it would read as one that has no symbol.
+            if let Some((name, version)) = named {
+                let cost = name.len() + version.as_ref().map_or(0, String::len);
+                if !budget.take(cost) {
+                    continue;
+                }
+            }
+            let symbol = named.map(|(name, version)| ElfRelocationSymbol {
+                name: name.clone(),
+                version: version.clone(),
+            });
             out.push(ElfRelocation {
                 offset,
                 kind,
@@ -586,6 +641,7 @@ pub fn walk_relocations(
             });
         }
     }
+    problems.extend(budget.problem());
     out
 }
 
