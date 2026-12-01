@@ -285,6 +285,7 @@ struct InstructionSurfaceView: View {
                 findMatches: store.findMatches,
                 bookmarkNames: store.bookmarks.namesByAddress,
                 showsLabels: store.showsSymbolLabels,
+                style: store.preferences.listingStyle,
                 onSelect: { instruction in
                     store.selectInstruction(instruction)
                 },
