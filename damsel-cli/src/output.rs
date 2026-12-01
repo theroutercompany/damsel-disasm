@@ -1641,24 +1641,11 @@ pub(crate) fn write_disassembly(
     render_options: DisassemblyRenderOptions,
     output: &OutputSettings,
 ) -> io::Result<()> {
-    match output.format {
-        OutputFormat::Text => {
-            out.write_all(disassembly_header_text(view).as_bytes())?;
-            write_disassembly_lines_text(out, view.instructions, render_options)
-        }
-        OutputFormat::Json => {
-            let dto = DisasmJsonDto {
-                view: view.clone(),
-                render_options,
-            };
-            let envelope = JsonEnvelope {
-                command: "disasm",
-                data: &dto,
-            };
-            out.write_all(envelope.to_json_value().render(output.pretty).as_bytes())?;
-            out.write_all(b"\n")
-        }
-    }
+    let has_rows = !view.instructions.is_empty();
+    let frame = DisassemblyFrame::new(view, has_rows, render_options, output);
+    frame.write_header(out)?;
+    frame.write_rows(out, view.instructions, true)?;
+    frame.write_footer(out)
 }
 
 /// One disassembly answer in three parts: what comes before the instruction
@@ -4984,6 +4971,27 @@ impl JsonDto for DisasmJsonDto<'_> {
             .collect();
         disassembly_json(&self.view, JsonValue::Array(instructions))
     }
+}
+
+/// The JSON answer of `disasm` rendered from one value tree, as it was
+/// printed before the rows were written one at a time. `DisassemblyFrame`
+/// must print these bytes. The tree is still what the GUI routes and
+/// `cache disasm` render.
+#[cfg(test)]
+pub(crate) fn render_disassembly_json_as_one_tree(
+    view: &DisassemblyView<'_>,
+    render_options: DisassemblyRenderOptions,
+    pretty: bool,
+) -> String {
+    JsonEnvelope {
+        command: "disasm",
+        data: &DisasmJsonDto {
+            view: view.clone(),
+            render_options,
+        },
+    }
+    .to_json_value()
+    .render(pretty)
 }
 
 /// The disassembly answer with one mark in place of its instruction rows.

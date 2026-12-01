@@ -177,18 +177,29 @@ fn whole_window_bytes(
         Some(analysis) => execution.view_with_analysis(analysis),
         None => execution.view(),
     };
+    let render_options = output::DisassemblyRenderOptions {
+        include_annotations: !flags.no_annotations,
+        include_references: flags.show_references,
+        include_values: flags.show_values,
+    };
     let mut bytes = Vec::new();
-    output::write_disassembly(
-        &mut bytes,
-        &view,
-        output::DisassemblyRenderOptions {
-            include_annotations: !flags.no_annotations,
-            include_references: flags.show_references,
-            include_values: flags.show_values,
-        },
-        settings,
-    )
-    .expect("write to memory");
+    output::write_disassembly(&mut bytes, &view, render_options, settings)
+        .expect("write to memory");
+    // The whole-window path writes its JSON rows one at a time too. Its
+    // bytes must be the answer rendered from one value tree, which is how
+    // it was printed before.
+    if settings.format == output::OutputFormat::Json {
+        let mut tree =
+            output::render_disassembly_json_as_one_tree(&view, render_options, settings.pretty);
+        tree.push('\n');
+        assert!(
+            bytes == tree.as_bytes(),
+            "{flags:?} {settings:?}: the JSON written in parts differs from the rendered tree\n\
+             in parts: {}\ntree: {}",
+            first_difference(&bytes, tree.as_bytes()),
+            first_difference(tree.as_bytes(), &bytes),
+        );
+    }
     Ok(bytes)
 }
 
