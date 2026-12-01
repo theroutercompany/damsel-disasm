@@ -32,7 +32,7 @@ pub enum ResolvedCondition {
 
 /// The block with this id. The lifters number blocks by position, so
 /// the block is looked up there first; the scan is for a function that
-/// was built another way.
+/// was built another way. Ids are taken to be unique.
 pub(crate) fn block_by_id(function: &IrFunction, id: usize) -> Option<&crate::ir::IrBlock> {
     match function.blocks.get(id) {
         Some(block) if block.id == id => Some(block),
