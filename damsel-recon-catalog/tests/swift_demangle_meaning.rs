@@ -56,7 +56,11 @@ fn nested_extension_local_and_closure_members() {
             "_$s3App13LoginProviderV3LogV5writeyyF",
             Some("App.LoginProvider.Log.write"),
         ),
-        ("_$sSa4mainE3fooyyF", Some("Swift.Array.foo")),
+        // Declared in `main`, not in `Swift`.
+        (
+            "_$sSa4mainE3fooyyF",
+            Some("(extension in main):Swift.Array.foo() -> ()"),
+        ),
         (
             "_$s4main5ShapePAAE8describeSSyF",
             Some("main.Shape.describe"),

@@ -12,14 +12,16 @@ pub struct Demangled {
     /// The readable form. A plain declaration reads
     /// `Module.Type.member` (`DamselSwiftSample.publicAdd`,
     /// `Swift.Array.count.getter`); anything else reads as Swift's own
-    /// demangler prints it (`closure #1 in foo`,
-    /// `type metadata for Rect`, `default argument 1 of print`).
+    /// demangler prints it, in short form when that says what it is
+    /// (`closure #1 in foo`, `type metadata for Rect`), else in full
+    /// (`merged main.foo() -> ()`,
+    /// `(extension in MyApp):__C.UIView.shake() -> ()`).
     pub display: String,
-    /// The module the name is declared in (`Swift` for the standard
-    /// library), when the mangling names one first.
+    /// The module of a plain declaration (`Swift` for the standard
+    /// library); empty otherwise.
     pub module: String,
     /// The declaration's own name for a plain declaration (`publicAdd`,
-    /// `getter`), else the whole display.
+    /// `count` for `count.getter`), else the whole display.
     pub name: String,
     /// True when the name is not a plain declaration: a thunk, a
     /// specialization, a closure, metadata or another entity the
@@ -45,27 +47,70 @@ pub fn demangle(mangled: &str) -> Option<Demangled> {
     if !well_formed {
         return None;
     }
-    let reading = Name::new(mangled, NameMangling::Mangled, Language::Swift)
-        .demangle(DemangleOptions::name_only())?;
-    // The demangler gives the input back when it cannot read it.
-    if reading.is_empty() || reading == mangled || reading.contains('$') {
+    let name = Name::new(mangled, NameMangling::Mangled, Language::Swift);
+    let reading = name.demangle(DemangleOptions::name_only())?;
+    let full = name.demangle(DemangleOptions::complete())?;
+    // The demangler gives the input back when it cannot read it, reads a
+    // cut-off mangling as a bare word, and gives up on deep nesting.
+    let unread = |text: &str| {
+        text.is_empty() || text == mangled || text.contains('$') || text.contains("<<")
+    };
+    if unread(&reading) || unread(&full) || !full.contains('.') {
         return None;
     }
-    let module = module_of(rest);
     // A static member reads `static Type.member`: still a declaration.
-    let declaration = reading.strip_prefix("static ").unwrap_or(&reading);
-    let declaration = declaration
-        .strip_suffix(".__allocating_init")
-        .map(|context| format!("{context}.init"))
-        .unwrap_or_else(|| declaration.to_string());
-    if declaration.contains(' ') {
+    let short = reading.strip_prefix("static ").unwrap_or(&reading);
+    let qualified = without_private_discriminators(full.strip_prefix("static ").unwrap_or(&full));
+    // An extension in the module that declares the type reads as a
+    // member of that type: `(extension in main):main.Shape.describe`.
+    let qualified = qualified
+        .strip_prefix("(extension in ")
+        .and_then(|tail| tail.split_once("):"))
+        .filter(|(module, tail)| tail.starts_with(&format!("{module}.")))
+        .map_or(qualified.as_str(), |(_, tail)| tail);
+    if short.contains(' ') {
+        // Swift's short form says what it is (`closure #1 in foo`).
         return Some(Demangled {
             display: reading.clone(),
-            module: module.unwrap_or_default(),
+            module: String::new(),
             name: reading,
             is_thunk: true,
         });
     }
+    // The short form drops the module and some markers (`merged`, async
+    // resume partials, `(extension in M):`). It is a plain declaration
+    // only when the full reading is `<module>.<short form>...`.
+    let head = short.split('<').next().unwrap_or(short);
+    let module = qualified
+        .find(&format!(".{head}"))
+        .map(|end| &qualified[..end])
+        .filter(|module| {
+            !module.is_empty()
+                && module
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        })
+        // And the mangling spells that module: `s` or a standard
+        // substitution for `Swift`, else its length-prefixed name.
+        .filter(|module| {
+            if *module == "Swift" {
+                rest.starts_with(['s', 'S'])
+            } else {
+                rest.contains(&format!("{}{module}", module.len()))
+            }
+        });
+    let Some(module) = module else {
+        return Some(Demangled {
+            display: full.clone(),
+            module: String::new(),
+            name: full,
+            is_thunk: true,
+        });
+    };
+    let declaration = short
+        .strip_suffix(".__allocating_init")
+        .map(|context| format!("{context}.init"))
+        .unwrap_or_else(|| short.to_string());
     // `count.getter` names the property `count`; `foo<A>` is the
     // generic function `foo`.
     let mut components = declaration.rsplit('.');
@@ -74,17 +119,45 @@ pub fn demangle(mangled: &str) -> Option<Demangled> {
         Some(owner) if ACCESSORS.contains(&last) => owner,
         _ => last,
     };
-    let name = last.split('<').next().unwrap_or(last).to_string();
-    let display = match &module {
-        Some(module) => format!("{module}.{declaration}"),
-        None => declaration.clone(),
-    };
     Some(Demangled {
-        display,
-        module: module.unwrap_or_default(),
-        name,
+        display: format!("{module}.{declaration}"),
+        module: module.to_string(),
+        name: last.split('<').next().unwrap_or(last).to_string(),
         is_thunk: false,
     })
+}
+
+/// `main.(Helper in _0123ABCD).run` with the file-private
+/// discriminator dropped: `main.Helper.run`. Anything else is unchanged.
+fn without_private_discriminators(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('(') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let private = after.split_once(" in _").and_then(|(name, tail)| {
+            let (discriminator, tail) = tail.split_once(')')?;
+            let identifier = |part: &str| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            };
+            (identifier(name) && identifier(discriminator)).then_some((name, tail))
+        });
+        match private {
+            Some((name, tail)) => {
+                out.push_str(name);
+                rest = tail;
+            }
+            None => {
+                out.push('(');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Accessor names the demangler prints after a property or subscript.
@@ -100,41 +173,6 @@ const ACCESSORS: [&str; 10] = [
     "nativeOwningAddressor",
     "nativeOwningMutableAddressor",
 ];
-
-/// The module a mangling names first: `s` or a standard substitution
-/// (`Sa`, `SS`, ...) for the standard library, else a length-prefixed
-/// identifier.
-fn module_of(rest: &str) -> Option<String> {
-    let mut bytes = rest.bytes();
-    match (bytes.next(), bytes.next()) {
-        (Some(b's'), Some(b'0'..=b'9')) => Some("Swift".to_string()),
-        (Some(b'S'), Some(b'A'..=b'Z' | b'a'..=b'z')) => Some("Swift".to_string()),
-        (Some(b'1'..=b'9'), _) => parse_identifier(rest).map(|(module, _)| module.to_string()),
-        _ => None,
-    }
-}
-
-/// Parse a length-prefixed identifier: `<len><name>`. A length that
-/// starts with `0` is a word-substituted spelling (`06appendC0` is
-/// `appendInterpolation`), which this reader does not expand.
-fn parse_identifier(input: &str) -> Option<(&str, &str)> {
-    let digits: String = input.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() || digits.starts_with('0') {
-        return None;
-    }
-    let len: usize = digits.parse().ok()?;
-    let rest = &input[digits.len()..];
-    // `len` counts bytes; it must end inside `rest` on a char boundary.
-    if !rest.is_char_boundary(len) {
-        return None;
-    }
-    let (name, remainder) = rest.split_at(len);
-    // Identifiers must be valid word chars.
-    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-        return None;
-    }
-    Some((name, remainder))
-}
 
 /// Demangle a type abbreviation to a readable type name.
 /// Returns None for unhandled type encodings.
@@ -177,7 +215,7 @@ mod tests {
         // `_$ss5print_...` — module Swift, function print
         let d = demangle("_$ss5print_9separator10terminatoryypd_S2StFfA0_").unwrap();
         assert_eq!(d.display, "default argument 1 of print");
-        assert_eq!(d.module, "Swift");
+        assert_eq!(d.module, "");
         assert!(d.is_thunk); // default argument thunk
     }
 

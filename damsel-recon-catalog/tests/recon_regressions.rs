@@ -41,8 +41,8 @@ fn conformance_overflow_no_panic() {
 /// `SCT` is not a standard substitution (`docs/ABI/Mangling.rst`
 /// defines none), so a name that uses it gives no answer, never one that
 /// names `Swift.CaseIterable`. `ss` is not a spelling of the Swift module:
-/// the Swift demangler reads `$sss5printyyF` as a function `print` in an
-/// odd context, and the reading names no module it cannot state.
+/// the Swift demangler reads `$sss5printyyF` as `print` in a module it
+/// prints `SwiftSwift`, which is no plain declaration.
 #[test]
 fn nonstandard_substitutions_not_invented() {
     for mangled in ["$sSCT8allCasesSayxGvg", "_$sSCT8allCasesSayxGvg", "$sSCTMn"] {
@@ -50,12 +50,13 @@ fn nonstandard_substitutions_not_invented() {
     }
     for mangled in ["$sss5printyyF", "_$sss5printyyF"] {
         let read = swift::demangle(mangled).unwrap();
-        assert_eq!(read.display, "print", "{mangled}");
+        assert_eq!(read.display, "SwiftSwift.print() -> ()", "{mangled}");
         assert_eq!(read.module, "", "{mangled}");
+        assert!(read.is_thunk, "{mangled}");
     }
 
     let print = swift::demangle("_$ss5print_9separator10terminatoryypd_S2StFfA0_").unwrap();
-    assert_eq!(print.module, "Swift");
+    assert!(print.is_thunk);
     assert_eq!(print.display, "default argument 1 of print");
 }
 
@@ -160,10 +161,15 @@ fn standard_substitutions() {
     for (symbol, display, name) in cases {
         let demangled =
             swift::demangle(symbol).unwrap_or_else(|| panic!("{symbol} did not demangle"));
-        assert_eq!(demangled.module, "Swift", "{symbol}");
+        let plain = !display.contains(' ');
+        assert_eq!(
+            demangled.module,
+            if plain { "Swift" } else { "" },
+            "{symbol}"
+        );
         assert_eq!(demangled.display, display, "{symbol}");
         assert_eq!(demangled.name, name, "{symbol}");
-        assert_eq!(demangled.is_thunk, display.contains(' '), "{symbol}");
+        assert_eq!(demangled.is_thunk, !plain, "{symbol}");
     }
 }
 

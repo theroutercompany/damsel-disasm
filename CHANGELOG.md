@@ -135,9 +135,12 @@ GitHub prerelease conventions:
   metadata and value witnesses (read as the type itself) and private
   declarations. A plain declaration still reads `Module.Type.member`
   (`Swift.Array.count.getter`, `main.Foo.init`, generic functions end
-  in `<A>`); anything else reads as Swift prints it
+  in `<A>`), but only when Swift's full reading starts with that
+  module; anything else reads as Swift prints it
   (`type metadata for Rect`, `default argument 1 of print`,
-  `closure #1 in foo`). A name the demangler cannot read stays mangled.
+  `closure #1 in foo`, `merged main.foo() -> ()`,
+  `(extension in MyApp):__C.UIView.shake() -> ()`). A name the
+  demangler cannot read stays mangled.
 - ELF loader: the strings copied out of a file (symbol names with
   their versions, relocation names, dynamic strings, section names) are
   each bounded by twice the file size, and the reading to find their
