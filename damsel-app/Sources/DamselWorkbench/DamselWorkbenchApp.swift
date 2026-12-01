@@ -19,7 +19,13 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     /// The one Settings window (MAC-F21). It is made when first shown.
     private var settingsWindowController: NSWindowController?
     private var appearanceObservation: AnyCancellable?
+    /// True when a file was opened at launch, by an argument or by the
+    /// system. Then the last session is not reopened.
     private var openedLaunchFile = false
+    private var reopenedLastSession = false
+    /// AppKit keeps the frame of the main window under this name in the
+    /// defaults database (MAC-F12).
+    private static let mainWindowFrameName = "DamselMainWindow"
     private var navigationGestureMonitor: Any?
 
     static func main() {
@@ -48,6 +54,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
             }
             self.openMainWindow()
             self.openLaunchFileIfNeeded()
+            self.reopenLastSessionIfNeeded()
         }
     }
 
@@ -62,12 +69,17 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
             return
         }
 
+        // A file the system opens at launch takes the place of the last
+        // session.
+        openedLaunchFile = true
         openMainWindow()
         sender.reply(toOpenOrPrint: .success)
         Task { await store.loadFile(URL(fileURLWithPath: filename)) }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // The session of this moment is what the next launch reopens.
+        store.saveSession()
         store.shutdown()
     }
 
@@ -222,7 +234,8 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
             return
         }
         openMainWindow()
-        Task { await store.loadFile(url) }
+        // A folder opens as a project, a file as a binary.
+        Task { await store.openRecent(url) }
     }
 
     @objc private func runDisassembly(_ sender: Any?) {
@@ -481,7 +494,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
 
     private func makeSettingsWindowController() -> NSWindowController {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 470),
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 560),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -583,7 +596,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         openRecentMenu.removeAllItems()
         let urls = NSDocumentController.shared.recentDocumentURLs
         guard !urls.isEmpty else {
-            let item = openRecentMenu.addItem(withTitle: "No Recent Binaries", action: nil, keyEquivalent: "")
+            let item = openRecentMenu.addItem(withTitle: "No Recent Items", action: nil, keyEquivalent: "")
             item.isEnabled = false
             return
         }
@@ -760,8 +773,21 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         window.titlebarAppearsTransparent = true
         window.toolbarStyle = .unified
         window.contentViewController = NSHostingController(rootView: rootView)
-        recenter(window)
-        return NSWindowController(window: window)
+        let controller = NSWindowController(window: window)
+        // The frame is set here, so the controller does not move the
+        // window when it shows it.
+        controller.shouldCascadeWindows = false
+        if store.preferences.reopensLastSession {
+            // The frame of the last session, or the centre of the screen
+            // at the first launch (MAC-F12).
+            if !window.setFrameUsingName(Self.mainWindowFrameName) {
+                recenter(window)
+            }
+            _ = window.setFrameAutosaveName(Self.mainWindowFrameName)
+        } else {
+            recenter(window)
+        }
+        return controller
     }
 
     private func openLaunchFileIfNeeded() {
@@ -770,6 +796,17 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         }
         openedLaunchFile = true
         Task { await store.loadFile(url) }
+    }
+
+    /// Reopens what was open last, once, at a launch that opened no
+    /// file (MAC-F12). The store does nothing when the preference is
+    /// off.
+    private func reopenLastSessionIfNeeded() {
+        guard !openedLaunchFile, !reopenedLastSession else {
+            return
+        }
+        reopenedLastSession = true
+        Task { await store.restoreLastSession() }
     }
 
     private static func launchFileURL() -> URL? {

@@ -29,7 +29,13 @@ public final class WorkbenchStore: ObservableObject {
         }
     }
 
-    @Published public var surfaceMode: SurfaceMode = .disassembly
+    @Published public var surfaceMode: SurfaceMode = .disassembly {
+        didSet {
+            if surfaceMode != oldValue {
+                saveSession()
+            }
+        }
+    }
     @Published public private(set) var serverState: ServerState = .stopped
     @Published public private(set) var loadedImage: ImageUploadResponse?
     @Published public private(set) var selectedFileURL: URL?
@@ -117,6 +123,7 @@ public final class WorkbenchStore: ObservableObject {
                 return
             }
             defaults?.set(showsPseudocodeBesideListing, forKey: PseudocodeLink.splitDefaultsKey)
+            saveSession()
         }
     }
     /// Shows a label line above each instruction at the address of a
@@ -273,6 +280,16 @@ public final class WorkbenchStore: ObservableObject {
     /// The loaded binary in the bookmark file. Nil when the binary could
     /// not be read, so its bookmarks stay in memory.
     private var bookmarkFileKey: BookmarkFileKey?
+    /// Where the last session is kept (MAC-F12): in the defaults
+    /// database of the store. Nil keeps no session.
+    private let sessionStore: SessionStore?
+    /// Above zero while the last session is being reopened. Nothing is
+    /// stored then, so the stored session stays until its place is
+    /// shown again.
+    private var sessionSaveSuspensions = 0
+    /// The binary or the folder of the last session that a launch tried
+    /// to reopen. Its path stays out of the diagnostics report.
+    private var lastSessionDocument: URL?
 
     public init(
         serverProcess: DamselServerProcess = DamselServerProcess(),
@@ -286,6 +303,7 @@ public final class WorkbenchStore: ObservableObject {
         validatesLocalFiles = true
         self.recordRecentDocument = recordRecentDocument
         self.defaults = defaults
+        sessionStore = SessionStore(defaults: defaults)
         preferences = PreferenceStore(defaults: defaults)
         self.bookmarkStore = bookmarkStore
         annotationActor = ProjectNotes.serverActor(in: ProcessInfo.processInfo.environment)
@@ -316,6 +334,7 @@ public final class WorkbenchStore: ObservableObject {
         self.validatesLocalFiles = validatesLocalFiles
         self.recordRecentDocument = recordRecentDocument
         self.defaults = defaults
+        sessionStore = defaults.map { SessionStore(defaults: $0) }
         preferences = PreferenceStore(defaults: defaults)
         self.bookmarkStore = bookmarkStore
         self.annotationActor = annotationActor
@@ -346,6 +365,19 @@ public final class WorkbenchStore: ObservableObject {
                 // A preference changes on the main actor.
                 MainActor.assumeIsolated {
                     self.applyDefaultLimit(limit)
+                }
+            }
+            .store(in: &preferenceObservations)
+        // The stored choice is read at launch, so only a new one counts.
+        preferences.$reopensLastSession
+            .dropFirst()
+            .sink { [weak self] reopens in
+                guard let self else {
+                    return
+                }
+                // A preference changes on the main actor.
+                MainActor.assumeIsolated {
+                    self.followReopenPreference(reopens)
                 }
             }
             .store(in: &preferenceObservations)
@@ -1344,6 +1376,8 @@ public final class WorkbenchStore: ObservableObject {
         loadRequestID += 1
         let requestID = loadRequestID
         resetForLoadedImage(opened.image, url: nil, project: opened)
+        // Open Recent lists the folder and opens it as a project again.
+        recordRecentDocument(directory)
         statusText = "\(opened.image.fileName) · \(opened.image.architecture) · \(opened.image.sections.count) sections"
         do {
             try await runDisassembly()
@@ -2203,6 +2237,250 @@ public final class WorkbenchStore: ObservableObject {
         return await openReference(at: index)
     }
 
+    // MARK: - Last session (MAC-F12)
+
+    /// The session as it is now: what is open, the listing on screen,
+    /// the selected row, the surface, the filter and the Back and
+    /// Forward stacks. Nil when nothing is open that a launch can open
+    /// again.
+    var currentSession: WorkbenchSession? {
+        guard loadedImage != nil else {
+            return nil
+        }
+        let documentKind: WorkbenchSession.DocumentKind
+        let path: String
+        if project != nil {
+            guard let directory = serverProjectDirectory else {
+                return nil
+            }
+            documentKind = .project
+            path = directory.path
+        } else if let selectedFileURL {
+            documentKind = .binary
+            path = selectedFileURL.path
+        } else {
+            return nil
+        }
+        var target: WorkbenchSession.Target?
+        if let request = lastDisassemblyRequest {
+            target = WorkbenchSession.Target(
+                kind: request.target.kind,
+                value: request.target.value,
+                limit: request.window.limit.flatMap { AddressValue(text: $0)?.rawValue }
+            )
+        }
+        return WorkbenchSession(
+            documentKind: documentKind,
+            path: path,
+            target: target,
+            selectedAddress: selectedInstructionAddress,
+            surface: surfaceMode.rawValue,
+            showsPseudocodeSplit: showsPseudocodeBesideListing,
+            filter: instructionFilterText,
+            back: backAddressRoutes,
+            forward: forwardAddressRoutes
+        )
+    }
+
+    /// Stores the session as it is now. The store calls this after an
+    /// open, a decode, a jump, a step Back or Forward and a change of
+    /// the surface. The app calls it before it quits, which also keeps
+    /// the selection and the filter of that moment. Nothing is stored
+    /// while the preference is off, while nothing is open and while the
+    /// last session is being reopened.
+    public func saveSession() {
+        guard preferences.reopensLastSession else {
+            return
+        }
+        storeCurrentSession()
+    }
+
+    private func storeCurrentSession() {
+        guard sessionSaveSuspensions == 0, let sessionStore, let session = currentSession else {
+            return
+        }
+        sessionStore.save(session)
+    }
+
+    /// A preference that is turned off removes the stored session, so
+    /// no path stays behind. Turned on, the session of this moment is
+    /// stored.
+    private func followReopenPreference(_ reopens: Bool) {
+        if reopens {
+            storeCurrentSession()
+        } else {
+            sessionStore?.clear()
+        }
+    }
+
+    /// Reopens the binary or the project of the last session at its
+    /// place, for a launch. It opens as the user does, with `loadFile`
+    /// or `openProject`, and shows the place only while that open is
+    /// still the one on screen.
+    ///
+    /// When the binary or the folder is gone, the banner says so, the
+    /// stored session is removed, so the next launch says nothing, and
+    /// the app stays empty.
+    @discardableResult
+    public func restoreLastSession() async -> SessionRestoreResult {
+        guard preferences.reopensLastSession else {
+            return .disabled
+        }
+        guard let sessionStore, let session = sessionStore.load() else {
+            return .nothingStored
+        }
+        let isProject = session.documentKind == .project
+        let url = URL(fileURLWithPath: session.path, isDirectory: isProject)
+        lastSessionDocument = url
+        let loads = loadRequestID
+        let projectOpens = projectOpenID
+        // The check reads the disk, so it runs off the main actor.
+        let exists = await Task.detached(priority: .userInitiated) {
+            SessionStore.documentExists(at: url, isDirectory: isProject)
+        }.value
+        guard loads == loadRequestID, projectOpens == projectOpenID else {
+            // The user opened something while the check ran.
+            return .notOpened
+        }
+        guard exists else {
+            sessionStore.clear()
+            bannerMessage = Self.sessionDocumentGoneMessage(name: url.lastPathComponent, isProject: isProject)
+            return .documentGone
+        }
+
+        sessionSaveSuspensions += 1
+        let result = await reopen(session, at: url)
+        sessionSaveSuspensions -= 1
+        // What is on screen now is the session, whatever it is.
+        saveSession()
+        return result
+    }
+
+    /// The banner text for a session whose binary or folder is gone. It
+    /// names the file and leaves its path out.
+    static func sessionDocumentGoneMessage(name: String, isProject: Bool) -> String {
+        "Could not reopen the last session. The \(isProject ? "project" : "binary") \(name) "
+            + "was moved or deleted."
+    }
+
+    private func reopen(_ session: WorkbenchSession, at url: URL) async -> SessionRestoreResult {
+        let isProject = session.documentKind == .project
+        let shownImages = annotationEpoch
+        let loads = loadRequestID
+        if isProject {
+            await openProject(url)
+        } else {
+            await loadFile(url)
+        }
+        // An open that succeeds counts one load and shows one image. A
+        // failed open shows none, and a newer open or Cancel counts
+        // another load.
+        guard loadRequestID == loads + 1,
+              annotationEpoch == shownImages + 1,
+              loadedImage != nil,
+              (project != nil) == isProject
+        else {
+            return .notOpened
+        }
+
+        if let target = session.target {
+            let controls = (targetKind, selectedSection, symbolText, addressText, limitText)
+            let limitFollowedDefault = limitFollowsDefault
+            guard applySessionTarget(target) else {
+                return .openedAtStart
+            }
+            if lastDisassemblyRequest == nil || (try? buildRequest()) != lastDisassemblyRequest {
+                // runDisassembly claims this ID before its first suspension.
+                let requestID = disassemblyRequestID + 1
+                let decoded = (try? await runDisassembly()) ?? false
+                guard decoded else {
+                    // The listing of the open stays, with its controls. A
+                    // newer request keeps the controls it has.
+                    if requestID == disassemblyRequestID {
+                        (targetKind, selectedSection, symbolText, addressText, limitText) = controls
+                        limitFollowsDefault = limitFollowedDefault
+                    }
+                    return .openedAtStart
+                }
+            }
+        }
+
+        // The listing of the session is on screen. The rest needs no
+        // request, so nothing can come between.
+        instructionFilterText = session.filter
+        if let address = session.selectedAddress,
+           let row = visibleInstructions.first(where: { $0.address == address }) {
+            selectionRevealRequest += 1
+            selectInstruction(row)
+        }
+        // The stacks are shown as they were stored. The place itself
+        // was decoded, not jumped to, so it is no Back entry.
+        backAddressRoutes = Self.storedNavigationRoutes(session.back)
+        forwardAddressRoutes = Self.storedNavigationRoutes(session.forward)
+        showsPseudocodeBesideListing = session.showsPseudocodeSplit
+        if let surface = SurfaceMode(rawValue: session.surface) {
+            surfaceMode = surface
+        }
+        return .restored
+    }
+
+    /// Puts the target of a session into the controls. Returns false,
+    /// and changes nothing, for a target that the loaded image cannot
+    /// have: a section it has not, an empty symbol, text that is no
+    /// address.
+    private func applySessionTarget(_ target: WorkbenchSession.Target) -> Bool {
+        switch target.kind {
+        case .section:
+            guard loadedImage?.sections.contains(where: { $0.name == target.value }) == true else {
+                return false
+            }
+            targetKind = .section
+            selectedSection = target.value
+        case .symbol:
+            let symbol = target.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !symbol.isEmpty else {
+                return false
+            }
+            targetKind = .symbol
+            symbolText = symbol
+        case .address:
+            guard let address = AddressValue(text: target.value) else {
+                return false
+            }
+            targetKind = .address
+            addressText = address.requestString
+        }
+        // The same limit as the field shows is not an edit of the field.
+        if let limit = target.limit, limit > 0, String(limit) != limitText {
+            setLimitText(String(limit))
+        }
+        return true
+    }
+
+    /// A stored stack with each address once and no longer than a stack
+    /// gets.
+    private static func storedNavigationRoutes(_ routes: [UInt64]) -> [UInt64] {
+        var seen: Set<UInt64> = []
+        let unique = routes.filter { seen.insert($0).inserted }
+        return Array(unique.prefix(maxNavigationAddressRoutes))
+    }
+
+    // MARK: - Open Recent
+
+    /// Opens an entry of Open Recent: a folder as a project, anything
+    /// else as a binary.
+    public func openRecent(_ url: URL) async {
+        // The check reads the disk, so it runs off the main actor.
+        let isFolder = await Task.detached(priority: .userInitiated) {
+            SessionStore.documentExists(at: url, isDirectory: true)
+        }.value
+        if isFolder {
+            await openProject(url)
+        } else {
+            await loadFile(url)
+        }
+    }
+
     public func loadFile(_ url: URL) async {
         loadRequestID += 1
         disassemblyRequestID += 1
@@ -2512,6 +2790,7 @@ public final class WorkbenchStore: ObservableObject {
             reconcileSelectedInstructionWithFilter()
             recordRecentRoute(for: request, fallbackAddress: selectedInstructionAddress)
             statusText = resultSubtitle
+            saveSession()
             return true
         } catch {
             guard requestID == disassemblyRequestID, loadedImage?.imageId == imageId else {
@@ -2625,7 +2904,9 @@ public final class WorkbenchStore: ObservableObject {
                 clearInstructionFilter()
             }
             selectionRevealRequest += 1
-            return selectInstruction(row, recordsNavigation: true)
+            let selected = selectInstruction(row, recordsNavigation: true)
+            saveSession()
+            return selected
         }
         let source = activeAddressRoute
         guard await decodeAddressRoute(address) else {
@@ -2640,6 +2921,7 @@ public final class WorkbenchStore: ObservableObject {
             selectionRevealRequest += 1
             selectInstruction(row)
         }
+        saveSession()
         return true
     }
 
@@ -2713,6 +2995,7 @@ public final class WorkbenchStore: ObservableObject {
         for route in skippedRoutes {
             insertNavigationRoute(route, into: &forwardAddressRoutes)
         }
+        saveSession()
     }
 
     /// Moves to the Forward entry at `index` in one decode. The entries
@@ -2735,6 +3018,7 @@ public final class WorkbenchStore: ObservableObject {
         for route in skippedRoutes {
             insertNavigationRoute(route, into: &backAddressRoutes)
         }
+        saveSession()
     }
 
     /// Opens the Hex surface at the instruction and marks its bytes
@@ -3021,6 +3305,7 @@ public final class WorkbenchStore: ObservableObject {
         targetPreviews.reset()
         bookmarks = BookmarkList()
         bookmarkFileKey = nil
+        saveSession()
     }
 
     private func recordRecentRoute(for request: DisasmAPIRequest, fallbackAddress: UInt64?) {
@@ -3128,15 +3413,16 @@ public final class WorkbenchStore: ObservableObject {
     /// The paths that the report leaves out, the longest first: the
     /// loaded binary, the folder of the project the server is bound to,
     /// the folder of the last project open, also of one that the server
-    /// refused, and the id of the open project, which is the full path
-    /// of its folder as the server resolved it. Each with the folder
-    /// that holds it.
+    /// refused, the binary or the folder of the last session, also of
+    /// one that is gone, and the id of the open project, which is the
+    /// full path of its folder as the server resolved it. Each with the
+    /// folder that holds it.
     private var diagnosticsPathRedactions: [String] {
         var locations: [URL] = []
         if let selectedFileURL {
             locations.append(selectedFileURL)
         }
-        for directory in [serverProjectDirectory, lastProjectDirectory] {
+        for directory in [serverProjectDirectory, lastProjectDirectory, lastSessionDocument] {
             if let directory {
                 locations.append(directory)
                 locations.append(directory.resolvingSymlinksInPath())
