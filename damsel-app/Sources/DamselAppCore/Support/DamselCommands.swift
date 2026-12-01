@@ -12,6 +12,8 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case navigateForward = "navigation.forward"
     case focusInstructionFilter = "navigation.focus_instruction_filter"
     case clearInstructionFilter = "navigation.clear_instruction_filter"
+    case findNext = "navigation.find_next"
+    case findPrevious = "navigation.find_previous"
     case followTarget = "navigation.follow_target"
     case showInHex = "navigation.show_in_hex"
     case showDisassembly = "view.show_disassembly"
@@ -222,6 +224,19 @@ public enum DamselCommandRegistry {
             menuPath: ["Navigate"],
             shortcut: DamselCommandShortcut("f", modifiers: [.command, .shift]),
             notificationName: .damselClearInstructionFilterCommand
+        ),
+        // Find mode marks the matching rows; these step through them.
+        DamselCommandDescriptor(
+            id: .findNext,
+            title: "Find Next",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("g")
+        ),
+        DamselCommandDescriptor(
+            id: .findPrevious,
+            title: "Find Previous",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("g", modifiers: [.command, .shift])
         ),
         // Return follows a target in the listing itself. A menu item with
         // a plain Return shortcut would take the key from every text field.

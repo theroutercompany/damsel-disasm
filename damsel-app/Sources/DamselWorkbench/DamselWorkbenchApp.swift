@@ -223,6 +223,22 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         NotificationCenter.default.post(name: .damselClearInstructionFilterCommand, object: nil)
     }
 
+    @objc private func findNext(_ sender: Any?) {
+        guard store.commandAvailability(for: .findNext).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        store.selectFindMatch(.next)
+    }
+
+    @objc private func findPrevious(_ sender: Any?) {
+        guard store.commandAvailability(for: .findPrevious).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        store.selectFindMatch(.previous)
+    }
+
     @objc private func revealLoadedBinary(_ sender: Any?) {
         guard let url = store.selectedFileURL else {
             NSSound.beep()
@@ -403,6 +419,8 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(.separator())
         menu.addItem(commandMenuItem(.focusInstructionFilter, action: #selector(focusInstructionFilter(_:))))
         menu.addItem(commandMenuItem(.clearInstructionFilter, action: #selector(clearInstructionFilter(_:))))
+        menu.addItem(commandMenuItem(.findNext, action: #selector(findNext(_:))))
+        menu.addItem(commandMenuItem(.findPrevious, action: #selector(findPrevious(_:))))
         return menu
     }
 

@@ -43,12 +43,12 @@ fn indexed_load_keeps_index() {
     // ldr x9, [x10, x11, lsl #3]
     assert_eq!(
         lines([0x49, 0x79, 0x6b, 0xf8]),
-        ["x9 = *(uint64_t *)(&x10[x11 * 0x8]);"]
+        ["x9 = ((uint64_t *)x10)[x11];"]
     );
     // ldrb w9, [x10, x11]
     assert_eq!(
         lines([0x49, 0x69, 0x6b, 0x38]),
-        ["w9 = *(uint8_t *)(&x10[x11]);"]
+        ["w9 = ((uint8_t *)x10)[x11];"]
     );
     // ldr x9, [x10, w11, sxtw #3]: the IR has no sign-extended index, so
     // the load is marked unknown instead of dropping the index.

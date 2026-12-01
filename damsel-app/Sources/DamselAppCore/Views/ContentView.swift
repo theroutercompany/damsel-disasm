@@ -198,6 +198,10 @@ public struct ContentView: View {
             NotificationCenter.default.post(name: .damselFocusInstructionFilterCommand, object: nil)
         case .clearInstructionFilter:
             NotificationCenter.default.post(name: .damselClearInstructionFilterCommand, object: nil)
+        case .findNext:
+            store.selectFindMatch(.next)
+        case .findPrevious:
+            store.selectFindMatch(.previous)
         case .copySelectedAddress:
             copySelectedInstruction(.address)
         case .copySelectedInstruction:
