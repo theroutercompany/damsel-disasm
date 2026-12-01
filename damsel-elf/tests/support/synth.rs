@@ -64,16 +64,16 @@ const AARCH64_TEXT: [u32; 23] = [
 
 /// lld's PLT header and the `puts@plt` stub.
 const AARCH64_PLT: [u32; 12] = [
-    0xa9bf7bf0, 0x90000110, 0xf9423211, 0x91118210, 0xd61f0220, 0xd503201f, 0xd503201f,
-    0xd503201f, 0x90000110, 0xf9423611, 0x9111a210, 0xd61f0220,
+    0xa9bf7bf0, 0x90000110, 0xf9423211, 0x91118210, 0xd61f0220, 0xd503201f, 0xd503201f, 0xd503201f,
+    0x90000110, 0xf9423611, 0x9111a210, 0xd61f0220,
 ];
 
 /// The CIE clang emits for aarch64: version 1, "zR", code alignment 1,
 /// data alignment -4, return address register 30, pointer encoding
 /// `DW_EH_PE_pcrel | DW_EH_PE_sdata4`, `DW_CFA_def_cfa sp, 0`.
 const AARCH64_CIE: [u8; 20] = [
-    0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, b'z', b'R', 0x00, 0x01, 0x7c, 0x1e,
-    0x01, 0x1b, 0x0c, 0x1f, 0x00,
+    0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, b'z', b'R', 0x00, 0x01, 0x7c, 0x1e, 0x01,
+    0x1b, 0x0c, 0x1f, 0x00,
 ];
 
 fn words(words: &[u32]) -> Vec<u8> {
@@ -166,8 +166,17 @@ pub fn aarch64_shared_object() -> Vec<u8> {
     let (dynstr, d) = strtab_of(&["puts", "exported_func", "_start_like", "libsample.so"]);
     let (strtab, s) = strtab_of(&["$x", "$d", "exported_func", "puts", "_start_like"]);
     let (shstrtab, n) = strtab_of(&[
-        ".dynsym", ".dynstr", ".rela.plt", ".dynamic", ".rodata", ".eh_frame", ".text", ".plt",
-        ".symtab", ".strtab", ".shstrtab",
+        ".dynsym",
+        ".dynstr",
+        ".rela.plt",
+        ".dynamic",
+        ".rodata",
+        ".eh_frame",
+        ".text",
+        ".plt",
+        ".symtab",
+        ".strtab",
+        ".shstrtab",
     ]);
     let text = words(&AARCH64_TEXT);
     let plt = words(&AARCH64_PLT);
@@ -216,13 +225,33 @@ pub fn aarch64_shared_object() -> Vec<u8> {
     file.extend((shnum - 1).to_le_bytes()); // .shstrtab
 
     put_phdr(&mut file, 1, 4, 0, 0, segment_a_len as u64); // PT_LOAD R
-    put_phdr(&mut file, 1, 5, text_off as u64, AARCH64_TEXT_VADDR, segment_b_len as u64); // PT_LOAD R|X
-    put_phdr(&mut file, 2, 4, dynamic_off as u64, dynamic_off as u64, dynamic_len as u64); // PT_DYNAMIC
+    put_phdr(
+        &mut file,
+        1,
+        5,
+        text_off as u64,
+        AARCH64_TEXT_VADDR,
+        segment_b_len as u64,
+    ); // PT_LOAD R|X
+    put_phdr(
+        &mut file,
+        2,
+        4,
+        dynamic_off as u64,
+        dynamic_off as u64,
+        dynamic_len as u64,
+    ); // PT_DYNAMIC
 
     pad_to(&mut file, dynsym_off);
     file.extend([0u8; 24]);
     file.extend(sym(d[0], STT_NOTYPE_GLOBAL, 0, 0, 0)); // puts (undefined)
-    file.extend(sym(d[1], STT_FUNC_GLOBAL, SHN_TEXT, AARCH64_EXPORTED_FUNC, 60));
+    file.extend(sym(
+        d[1],
+        STT_FUNC_GLOBAL,
+        SHN_TEXT,
+        AARCH64_EXPORTED_FUNC,
+        60,
+    ));
     file.extend(sym(d[2], STT_FUNC_GLOBAL, SHN_TEXT, AARCH64_START_LIKE, 32));
     file.extend(&dynstr);
 
@@ -232,15 +261,15 @@ pub fn aarch64_shared_object() -> Vec<u8> {
     file.extend(0u64.to_le_bytes());
 
     for (tag, value) in [
-        (14u64, u64::from(d[3])), // DT_SONAME
-        (5, dynstr_off as u64),   // DT_STRTAB
+        (14u64, u64::from(d[3])),  // DT_SONAME
+        (5, dynstr_off as u64),    // DT_STRTAB
         (10, dynstr.len() as u64), // DT_STRSZ
-        (6, dynsym_off as u64),   // DT_SYMTAB
-        (11, 24),                 // DT_SYMENT
-        (23, rela_off as u64),    // DT_JMPREL
-        (2, 24),                  // DT_PLTRELSZ
-        (20, 7),                  // DT_PLTREL = DT_RELA
-        (0, 0),                   // DT_NULL
+        (6, dynsym_off as u64),    // DT_SYMTAB
+        (11, 24),                  // DT_SYMENT
+        (23, rela_off as u64),     // DT_JMPREL
+        (2, 24),                   // DT_PLTRELSZ
+        (20, 7),                   // DT_PLTREL = DT_RELA
+        (0, 0),                    // DT_NULL
     ] {
         file.extend(tag.to_le_bytes());
         file.extend(value.to_le_bytes());
@@ -266,9 +295,27 @@ pub fn aarch64_shared_object() -> Vec<u8> {
 
     pad_to(&mut file, symtab_off);
     file.extend([0u8; 24]);
-    file.extend(sym(s[0], STT_NOTYPE_LOCAL, SHN_TEXT, AARCH64_EXPORTED_FUNC, 0)); // $x
-    file.extend(sym(s[1], STT_NOTYPE_LOCAL, SHN_RODATA, AARCH64_RODATA_VADDR, 0)); // $d
-    file.extend(sym(s[2], STT_FUNC_GLOBAL, SHN_TEXT, AARCH64_EXPORTED_FUNC, 60));
+    file.extend(sym(
+        s[0],
+        STT_NOTYPE_LOCAL,
+        SHN_TEXT,
+        AARCH64_EXPORTED_FUNC,
+        0,
+    )); // $x
+    file.extend(sym(
+        s[1],
+        STT_NOTYPE_LOCAL,
+        SHN_RODATA,
+        AARCH64_RODATA_VADDR,
+        0,
+    )); // $d
+    file.extend(sym(
+        s[2],
+        STT_FUNC_GLOBAL,
+        SHN_TEXT,
+        AARCH64_EXPORTED_FUNC,
+        60,
+    ));
     file.extend(sym(s[3], STT_NOTYPE_GLOBAL, 0, 0, 0)); // puts
     file.extend(sym(s[4], STT_FUNC_GLOBAL, SHN_TEXT, AARCH64_START_LIKE, 32));
     file.extend(&strtab);
@@ -277,17 +324,94 @@ pub fn aarch64_shared_object() -> Vec<u8> {
     pad_to(&mut file, shoff);
     file.extend([0u8; 64]);
     let a = |off: usize| off as u64; // segment A: address == offset
-    put_shdr(&mut file, n[0], 11, 0x2, a(dynsym_off), dynsym_off, dynsym_len, 2, 1, 24); // .dynsym
-    put_shdr(&mut file, n[1], 3, 0x2, a(dynstr_off), dynstr_off, dynstr.len(), 0, 0, 0); // .dynstr
+    put_shdr(
+        &mut file,
+        n[0],
+        11,
+        0x2,
+        a(dynsym_off),
+        dynsym_off,
+        dynsym_len,
+        2,
+        1,
+        24,
+    ); // .dynsym
+    put_shdr(
+        &mut file,
+        n[1],
+        3,
+        0x2,
+        a(dynstr_off),
+        dynstr_off,
+        dynstr.len(),
+        0,
+        0,
+        0,
+    ); // .dynstr
     put_shdr(&mut file, n[2], 4, 0x2, a(rela_off), rela_off, 24, 1, 0, 24); // .rela.plt
-    put_shdr(&mut file, n[3], 6, 0x3, a(dynamic_off), dynamic_off, dynamic_len, 2, 0, 16); // .dynamic
-    put_shdr(&mut file, n[4], 1, 0x32, a(rodata_off), rodata_off, rodata.len(), 0, 0, 1); // .rodata
+    put_shdr(
+        &mut file,
+        n[3],
+        6,
+        0x3,
+        a(dynamic_off),
+        dynamic_off,
+        dynamic_len,
+        2,
+        0,
+        16,
+    ); // .dynamic
+    put_shdr(
+        &mut file,
+        n[4],
+        1,
+        0x32,
+        a(rodata_off),
+        rodata_off,
+        rodata.len(),
+        0,
+        0,
+        1,
+    ); // .rodata
     put_shdr(&mut file, n[5], 1, 0x2, a(eh_off), eh_off, eh_len, 0, 0, 0); // .eh_frame
-    put_shdr(&mut file, n[6], 1, 0x6, AARCH64_TEXT_VADDR, text_off, text.len(), 0, 0, 0); // .text
-    put_shdr(&mut file, n[7], 1, 0x6, AARCH64_PLT_VADDR, plt_off, plt.len(), 0, 0, 16); // .plt
+    put_shdr(
+        &mut file,
+        n[6],
+        1,
+        0x6,
+        AARCH64_TEXT_VADDR,
+        text_off,
+        text.len(),
+        0,
+        0,
+        0,
+    ); // .text
+    put_shdr(
+        &mut file,
+        n[7],
+        1,
+        0x6,
+        AARCH64_PLT_VADDR,
+        plt_off,
+        plt.len(),
+        0,
+        0,
+        16,
+    ); // .plt
     put_shdr(&mut file, n[8], 2, 0, 0, symtab_off, symtab_len, 10, 3, 24); // .symtab
     put_shdr(&mut file, n[9], 3, 0, 0, strtab_off, strtab.len(), 0, 0, 0); // .strtab
-    put_shdr(&mut file, n[10], 3, 0, 0, shstrtab_off, shstrtab.len(), 0, 0, 0); // .shstrtab
+    put_shdr(
+        &mut file,
+        n[10],
+        3,
+        0,
+        0,
+        shstrtab_off,
+        shstrtab.len(),
+        0,
+        0,
+        0,
+    ); // .shstrtab
     file
 }
 
@@ -408,7 +532,11 @@ pub fn code_image(
     let phoff = 0x40;
     let phnum = 2;
     let eh_off = phoff + phnum * 56;
-    let fdes = if extent == Extent::Fde { functions.len() } else { 0 };
+    let fdes = if extent == Extent::Fde {
+        functions.len()
+    } else {
+        0
+    };
     let eh_len = AARCH64_CIE.len() + fdes * 20 + 4;
     let segment_a_len = eh_off + eh_len;
     let text_off = align8(segment_a_len);
@@ -437,7 +565,14 @@ pub fn code_image(
     file.extend((shnum - 1).to_le_bytes());
 
     put_phdr(&mut file, 1, 4, 0, 0, segment_a_len as u64);
-    put_phdr(&mut file, 1, 5, text_off as u64, text_vaddr, text.len() as u64);
+    put_phdr(
+        &mut file,
+        1,
+        5,
+        text_off as u64,
+        text_vaddr,
+        text.len() as u64,
+    );
 
     pad_to(&mut file, eh_off);
     file.extend(AARCH64_CIE); // the CIE holds nothing specific to a machine
@@ -455,7 +590,11 @@ pub fn code_image(
     pad_to(&mut file, symtab_off);
     file.extend([0u8; 24]);
     for (index, (_, start, size)) in functions.iter().enumerate() {
-        let size = if extent == Extent::SymbolSize { *size } else { 0 };
+        let size = if extent == Extent::SymbolSize {
+            *size
+        } else {
+            0
+        };
         file.extend(sym(s[index], STT_FUNC_GLOBAL, SHN_TEXT, *start, size));
     }
     file.extend_from_slice(&strtab);
@@ -463,10 +602,43 @@ pub fn code_image(
 
     pad_to(&mut file, shoff);
     file.extend([0u8; 64]);
-    put_shdr(&mut file, n[0], 1, 0x2, eh_off as u64, eh_off, eh_len, 0, 0, 0); // .eh_frame
-    put_shdr(&mut file, n[1], 1, 0x6, text_vaddr, text_off, text.len(), 0, 0, 0); // .text
+    put_shdr(
+        &mut file,
+        n[0],
+        1,
+        0x2,
+        eh_off as u64,
+        eh_off,
+        eh_len,
+        0,
+        0,
+        0,
+    ); // .eh_frame
+    put_shdr(
+        &mut file,
+        n[1],
+        1,
+        0x6,
+        text_vaddr,
+        text_off,
+        text.len(),
+        0,
+        0,
+        0,
+    ); // .text
     put_shdr(&mut file, n[2], 2, 0, 0, symtab_off, symtab_len, 4, 1, 24); // .symtab
     put_shdr(&mut file, n[3], 3, 0, 0, strtab_off, strtab.len(), 0, 0, 0); // .strtab
-    put_shdr(&mut file, n[4], 3, 0, 0, shstrtab_off, shstrtab.len(), 0, 0, 0); // .shstrtab
+    put_shdr(
+        &mut file,
+        n[4],
+        3,
+        0,
+        0,
+        shstrtab_off,
+        shstrtab.len(),
+        0,
+        0,
+        0,
+    ); // .shstrtab
     file
 }

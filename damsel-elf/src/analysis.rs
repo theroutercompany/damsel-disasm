@@ -4,8 +4,9 @@
 //! Strings arrive with the ELF strings unit.
 
 use crate::image::ElfImage;
-use damsel_core::{ControlFlowClass, Reference};
+use damsel_core::{ControlFlowClass, DecodedInstruction, Reference};
 use damsel_project::{AnalysisFact, Confidence, FactKind, FactProvenance, ObjectId, TypedStore};
+use std::collections::HashMap;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -46,6 +47,8 @@ pub fn harvest_elf_xrefs(
         .map(|s| (s.address, s.address.saturating_add(s.size)))
         .collect();
 
+    let extents = known_extents(image);
+
     let provenance = FactProvenance::analyzer(PASS, analyzer_version);
     let mut outcome = ElfXrefOutcome {
         function_windows: 0,
@@ -78,33 +81,13 @@ pub fn harvest_elf_xrefs(
         }
         outcome.function_windows += 1;
 
-        // First hard terminator ends the function (v1 bound policy).
-        let mut bound_end = None;
-        let mut stop_reason = "seed_boundary";
-        for instruction in &instructions {
-            let lower = instruction.mnemonic.to_ascii_lowercase();
-            match image.control_flow(&lower) {
-                ControlFlowClass::Return => {
-                    bound_end = Some(instruction.address + instruction.size as u64);
-                    stop_reason = "return";
-                    break;
-                }
-                ControlFlowClass::Trap => {
-                    bound_end = Some(instruction.address + instruction.size as u64);
-                    stop_reason = "trap";
-                    break;
-                }
-                _ => {}
-            }
-        }
-        let end = bound_end.unwrap_or(window_end);
-        if bound_end.is_none() {
-            stop_reason = if window_end == section_end {
-                "section_end"
-            } else {
-                "seed_boundary"
-            };
-        }
+        let (end, stop_reason) = recover_elf_bound(
+            image,
+            &instructions,
+            window_end,
+            section_end,
+            extents.get(&address).copied(),
+        );
 
         // References → xref facts on instruction objects.
         for instruction in &instructions {
@@ -146,4 +129,109 @@ pub fn harvest_elf_xrefs(
     }
 
     Ok(outcome)
+}
+
+/// Function start → end of its known extent: start + symbol size for text
+/// symbols with a size, and the end of the `.eh_frame` FDE range. The
+/// larger wins when a function has both.
+fn known_extents(image: &ElfImage) -> HashMap<u64, u64> {
+    let mut extents: HashMap<u64, u64> = HashMap::new();
+    let mut record = |start: u64, end: u64| {
+        if end > start {
+            let entry = extents.entry(start).or_insert(end);
+            *entry = (*entry).max(end);
+        }
+    };
+    for symbol in &image.symbols {
+        if symbol.defined && symbol.is_text && symbol.size > 0 {
+            record(symbol.address, symbol.address.saturating_add(symbol.size));
+        }
+    }
+    if let Some(section) = image.sections.iter().find(|s| s.name == ".eh_frame")
+        && let Some(bytes) = image.read_at_vaddr(section.address, section.size as usize)
+    {
+        for fde in crate::eh_frame::parse_eh_frame(bytes, section.address) {
+            record(fde.start, fde.end);
+        }
+    }
+    extents
+}
+
+/// End and stop reason of the function decoded into `instructions`
+/// (which run from its start to `window_end`, the next function start or
+/// the section end).
+///
+/// With a known extent the bound ends there, cut at `window_end`: the
+/// symbol table or the unwind table says where the function ends, and
+/// returns and traps before that point are inside it.
+///
+/// Without one, a return or trap ends the function unless an earlier
+/// direct branch goes past it (blocks placed after the first return).
+/// Past the first return, an unconditional jump that nothing branches
+/// over ends the function too, so the bound does not run on into code
+/// with no function start.
+fn recover_elf_bound(
+    image: &ElfImage,
+    instructions: &[DecodedInstruction],
+    window_end: u64,
+    section_end: u64,
+    extent_end: Option<u64>,
+) -> (u64, &'static str) {
+    let start = instructions.first().map_or(window_end, |i| i.address);
+    let extent_end = extent_end
+        .map(|end| end.min(window_end))
+        .filter(|end| *end > start);
+    let mut farthest_target = start;
+    let mut passed_terminator = false;
+    for instruction in instructions {
+        let end = instruction.address + instruction.size as u64;
+        let lower = instruction.mnemonic.to_ascii_lowercase();
+        let class = image.control_flow(&lower);
+        if let Some(extent_end) = extent_end {
+            if end >= extent_end {
+                let reason = match class {
+                    ControlFlowClass::Return => "return",
+                    ControlFlowClass::Trap => "trap",
+                    _ => "extent",
+                };
+                return (extent_end, reason);
+            }
+            continue;
+        }
+        for reference in &instruction.references {
+            if let Reference::Branch { target } = reference
+                && *target > instruction.address
+                && *target < window_end
+            {
+                farthest_target = farthest_target.max(*target);
+            }
+        }
+        match class {
+            ControlFlowClass::Return | ControlFlowClass::Trap => {
+                if farthest_target >= end {
+                    passed_terminator = true;
+                    continue;
+                }
+                let reason = if class == ControlFlowClass::Return {
+                    "return"
+                } else {
+                    "trap"
+                };
+                return (end, reason);
+            }
+            ControlFlowClass::DirectBranch if passed_terminator && farthest_target < end => {
+                return (end, "jump");
+            }
+            _ => {}
+        }
+    }
+    if let Some(extent_end) = extent_end {
+        return (extent_end, "extent");
+    }
+    let reason = if window_end == section_end {
+        "section_end"
+    } else {
+        "seed_boundary"
+    };
+    (window_end, reason)
 }
