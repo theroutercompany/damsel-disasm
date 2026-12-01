@@ -538,12 +538,17 @@ fn long_cxx_name() -> String {
     format!("_Z{}", "a".repeat(70_000))
 }
 
+/// Whether a process still runs. A zombie (ended, waiting for its new
+/// parent to collect it) does not count.
 fn pid_alive(pid: &str) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", pid])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .is_ok_and(|out| {
+            let stat = String::from_utf8_lossy(&out.stdout);
+            let stat = stat.trim();
+            !stat.is_empty() && !stat.starts_with('Z')
+        })
 }
 
 fn analyzed_copy(fixture: &str, name: &str) -> PathBuf {
