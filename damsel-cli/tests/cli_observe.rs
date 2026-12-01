@@ -484,6 +484,37 @@ mod snapshot {
         assert!(text.contains("writable and executable: none"), "{text}");
     }
 
+    /// Edited: a process chooses the names of its file, its threads and
+    /// its symbols. Printed as they are, escape sequences in them take
+    /// over the terminal of whoever runs the snapshot (set its title,
+    /// erase lines, hide the rest of the report).
+    #[test]
+    fn names_the_process_chose_cannot_drive_the_terminal() {
+        let _alone = alone();
+        if !positions_are_readable() {
+            return;
+        }
+        let dir = work_dir("escape");
+        let path = dir.join("evil\x1b[2K\rname\u{202e}");
+        write_program(&path, "park\x1b]0;title\x07here");
+        let parked = Parked::start(&path);
+        snapshot_when_parked(parked.pid(), &[]);
+
+        let output = damsel()
+            .args(["observe", "snapshot"])
+            .arg(parked.pid().to_string())
+            .output()
+            .expect("run damsel-cli");
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).expect("utf-8");
+        assert!(!text.contains('\x1b'), "{text:?}");
+        assert!(!text.contains('\r'), "{text:?}");
+        assert!(!text.contains('\x07'), "{text:?}");
+        assert!(!text.contains('\u{202e}'), "{text:?}");
+        assert!(text.contains("evil\\x1b[2K\\x0dname\\u{202e}"), "{text}");
+        assert!(text.contains("park\\x1b]0;title\\x07here"), "{text}");
+    }
+
     #[test]
     fn a_project_beside_the_module_gives_the_name_the_analyst_chose() {
         let _alone = alone();

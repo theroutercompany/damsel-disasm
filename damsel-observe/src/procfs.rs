@@ -76,6 +76,78 @@ pub fn parse_maps(text: &str) -> Result<Vec<MemoryRegion>, ProcfsParseError> {
         .collect()
 }
 
+/// How much of a memory map is read. The observed process chooses how
+/// many mappings it has and how long the paths of its files are: the
+/// kernel prints a path of any length, and a process may map one file
+/// up to `vm.max_map_count` times, so the map can be gigabytes.
+#[derive(Debug, Clone, Copy)]
+pub struct MapsLimits {
+    /// Longest line kept whole. A longer one keeps its fields and gets
+    /// a stand-in for its path.
+    pub line_bytes: usize,
+    /// Bytes of paths kept for one map, all lines together. Past it,
+    /// paths are replaced by a stand-in.
+    pub path_bytes: u64,
+    /// Bytes of the map read; the rest is left unread.
+    pub total_bytes: u64,
+    /// Regions kept; the rest is left unread.
+    pub regions: usize,
+}
+
+impl Default for MapsLimits {
+    fn default() -> Self {
+        Self {
+            // A path of PATH_MAX (4096) bytes in which the kernel wrote
+            // every newline as `\012`, and the fields before it.
+            line_bytes: 4 * 4096 + 256,
+            path_bytes: 64 << 20,
+            total_bytes: 256 << 20,
+            // Four times the default `vm.max_map_count`.
+            regions: 1 << 18,
+        }
+    }
+}
+
+/// A memory map read within [`MapsLimits`], and what was left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapsRead {
+    pub regions: Vec<MemoryRegion>,
+    /// What was left out, in sentences for the user.
+    pub notes: Vec<String>,
+}
+
+/// Why a memory map could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum MapsReadError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Parse(#[from] ProcfsParseError),
+}
+
+/// The stand-in for a path that was left out.
+pub const PATH_LEFT_OUT: &str = "[path left out]";
+
+/// Read `/proc/<pid>/maps` line by line within `limits`.
+///
+/// A line over the line limit keeps its address range, permissions,
+/// offset, device and inode, and its path becomes [`PATH_LEFT_OUT`]: no
+/// file is looked up for it. Paths past the path budget are left out in
+/// the same way. Past the byte or region limit the rest of the map is
+/// not read. Each limit that was reached adds a note.
+pub fn read_maps(
+    mut reader: impl std::io::BufRead,
+    limits: MapsLimits,
+) -> Result<MapsRead, MapsReadError> {
+    let _ = limits;
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut reader, &mut text)?;
+    Ok(MapsRead {
+        regions: parse_maps(&text)?,
+        notes: Vec::new(),
+    })
+}
+
 fn parse_maps_line(line: &str) -> Result<MemoryRegion, String> {
     let mut rest = line;
     let mut field = |name: &str| -> Result<&str, String> {

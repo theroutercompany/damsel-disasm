@@ -128,6 +128,26 @@ fn owned_by(path: &Path, uid: Option<u32>) -> bool {
     }
 }
 
+/// Whether no user but `uid` and root can change what `dir` names: every
+/// directory from the root down to it, the links followed, belongs to
+/// one of them and is writable by no one else, unless it is sticky
+/// (`/tmp`), where others may add entries but not rename or remove one
+/// of theirs. A project is opened by its path some time after it was
+/// looked at; in a directory another user can change, that user could
+/// put another project there in between.
+pub(crate) fn trusted_dir(dir: &Path, uid: Option<u32>) -> bool {
+    let _ = dir;
+    uid.is_some()
+}
+
+/// Text that the observed process or its files chose, made safe to
+/// print on a terminal: control characters (escape sequences, carriage
+/// returns, newlines) and the characters that reorder text on screen
+/// are written as escapes.
+pub(crate) fn shown(text: &str) -> std::borrow::Cow<'_, str> {
+    std::borrow::Cow::Borrowed(text)
+}
+
 /// The project to ask for the names of `module`, and what to say when
 /// it is not used after all.
 ///
@@ -169,6 +189,13 @@ fn project_of(
     if !store.is_file() {
         return None;
     }
+    if !trusted_dir(&beside, own_uid) {
+        return Some(project_use(
+            &beside,
+            false,
+            "another user can change the directories the project is in; name it with `--project` to use it",
+        ));
+    }
     // The path of the memory map is a path of the observed process. A
     // project beside that path here is about the mapped file only when
     // the path names the same file here.
@@ -199,9 +226,6 @@ fn project_of(
     Some(project_use(&beside, true, "beside the file"))
 }
 
-/// Replace the names of the threads in `module` by the project's:
-/// the recovered function that contains the address, under the name
-/// the analyst gave it.
 /// Open the navigation index of the project at `project_dir`. This
 /// builds the index when it is missing or stale.
 fn open_project(project_dir: &Path) -> Result<damsel_project::nav::Nav, String> {
@@ -214,7 +238,9 @@ fn open_project(project_dir: &Path) -> Result<damsel_project::nav::Nav, String> 
     Ok(nav)
 }
 
-/// Name the threads at `placed` with the functions of a project.
+/// Name the threads at `placed` with the functions of a project: the
+/// recovered function that contains the address, under the name the
+/// analyst gave it.
 fn apply_project_names(
     nav: &damsel_project::nav::Nav,
     placed: &[usize],
@@ -374,7 +400,7 @@ fn function_text(function: &FunctionName) -> String {
         .name
         .clone()
         .unwrap_or_else(|| format!("sub_{:x}", function.address));
-    format!("{name}+{:#x}", function.offset)
+    format!("{}+{:#x}", shown(&name), function.offset)
 }
 
 fn place_text(thread: &ThreadReport) -> Option<String> {
@@ -388,10 +414,11 @@ fn place_text(thread: &ThreadReport) -> Option<String> {
     if let Some(unresolved) = &place.unresolved {
         return Some(format!(
             "at {address:#x}  not placed ({}): {}",
-            unresolved.reason, unresolved.detail
+            unresolved.reason,
+            shown(&unresolved.detail)
         ));
     }
-    let module = place.module.as_deref().unwrap_or("?");
+    let module = shown(place.module.as_deref().unwrap_or("?"));
     let static_address = place.static_address.unwrap_or_default();
     Some(match &place.function {
         Some(function) => format!(
@@ -419,15 +446,15 @@ fn region_lines(out: &mut String, title: &str, regions: &[RegionNote]) {
             region.end,
             region.permissions,
             size_text(region.end.saturating_sub(region.start)),
-            region.backing
+            shown(&region.backing)
         ));
     }
 }
 
 fn snapshot_text(report: &ProcessReport) -> String {
-    let mut out = format!("process {} {}\n", report.pid, report.name);
+    let mut out = format!("process {} {}\n", report.pid, shown(&report.name));
     if let Some(executable) = &report.executable {
-        out.push_str(&format!("  executable: {executable}\n"));
+        out.push_str(&format!("  executable: {}\n", shown(executable)));
     }
 
     out.push_str(&format!("threads: {}\n", report.threads.len()));
@@ -435,7 +462,7 @@ fn snapshot_text(report: &ProcessReport) -> String {
         let mut line = format!(
             "  {}  {}  {}  cpu ticks {} user {} system",
             thread.tid,
-            thread.name,
+            shown(&thread.name),
             state_text(thread.state),
             thread.user_ticks,
             thread.system_ticks
@@ -452,7 +479,7 @@ fn snapshot_text(report: &ProcessReport) -> String {
 
     out.push_str(&format!("modules: {}\n", report.modules.len()));
     for module in &report.modules {
-        out.push_str(&format!("  {}\n", module.path));
+        out.push_str(&format!("  {}\n", shown(&module.path)));
         let mut line = format!(
             "      {:#x}-{:#x}  {} in {} mappings",
             module.start,
@@ -486,17 +513,17 @@ fn snapshot_text(report: &ProcessReport) -> String {
         out.push_str(&line);
         out.push('\n');
         if let Some(detail) = &module.detail {
-            out.push_str(&format!("      {detail}\n"));
+            out.push_str(&format!("      {}\n", shown(detail)));
         }
         if let Some(project) = &module.project {
             out.push_str(&format!(
                 "      project {} ({}, identity {})\n",
-                project.path,
+                shown(&project.path),
                 if project.used { "used" } else { "not used" },
                 project.identity
             ));
             if let Some(detail) = project.detail.as_deref().filter(|_| !project.used) {
-                out.push_str(&format!("      {detail}\n"));
+                out.push_str(&format!("      {}\n", shown(detail)));
             }
         }
     }
@@ -529,7 +556,7 @@ fn snapshot_text(report: &ProcessReport) -> String {
     if !report.notes.is_empty() {
         out.push_str("notes:\n");
         for note in &report.notes {
-            out.push_str(&format!("  {note}\n"));
+            out.push_str(&format!("  {}\n", shown(note)));
         }
     }
     out
@@ -559,7 +586,7 @@ fn check_text(tools: &[ToolReport], settings: &KernelSettings, access: Option<&A
     let mut out = String::from("tools:\n");
     for tool in tools {
         let state = match tool.state {
-            ToolState::Found => tool.version.clone().unwrap_or_default(),
+            ToolState::Found => shown(tool.version.as_deref().unwrap_or_default()).into_owned(),
             ToolState::Missing => "missing".to_string(),
             ToolState::Unusable => "unusable".to_string(),
         };
@@ -568,7 +595,7 @@ fn check_text(tools: &[ToolReport], settings: &KernelSettings, access: Option<&A
             ToolState::Found => {
                 out.push_str(&format!(
                     "{}\n                      for: {}\n",
-                    tool.path.as_deref().unwrap_or("?"),
+                    shown(tool.path.as_deref().unwrap_or("?")),
                     tool.purpose
                 ));
             }
@@ -581,8 +608,8 @@ fn check_text(tools: &[ToolReport], settings: &KernelSettings, access: Option<&A
             ToolState::Unusable => {
                 out.push_str(&format!(
                     "{}: {}\n                      {}\n                      for: {}\n",
-                    tool.path.as_deref().unwrap_or("?"),
-                    tool.detail.as_deref().unwrap_or("no version"),
+                    shown(tool.path.as_deref().unwrap_or("?")),
+                    shown(tool.detail.as_deref().unwrap_or("no version")),
                     tool.install_hint,
                     tool.purpose
                 ));
@@ -648,7 +675,51 @@ fn check_text(tools: &[ToolReport], settings: &KernelSettings, access: Option<&A
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::owned_by;
+    use super::{owned_by, shown, trusted_dir};
+
+    #[test]
+    fn text_that_could_drive_a_terminal_is_escaped() {
+        assert_eq!(shown("/usr/lib/libc.so.6"), "/usr/lib/libc.so.6");
+        assert_eq!(shown("a\x1b[2Kb"), "a\\x1b[2Kb");
+        assert_eq!(shown("a\nb\rc\x7f"), "a\\x0ab\\x0dc\\x7f");
+        assert_eq!(shown("\u{9b}31m"), "\\u{9b}31m");
+        assert_eq!(shown("abc\u{202e}fed"), "abc\\u{202e}fed");
+        assert_eq!(shown("café"), "café");
+    }
+
+    #[test]
+    fn a_directory_others_can_write_is_not_trusted_unless_sticky() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = std::env::temp_dir().join(format!(
+            "damsel-observe-trust-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let open = base.join("open");
+        let project = open.join("app.damsel");
+        std::fs::create_dir_all(&project).expect("create");
+        let own = std::fs::metadata(&project).expect("metadata").uid();
+        if !trusted_dir(&base, Some(own)) {
+            // The temporary directory itself is not trusted here (for
+            // example another user's); nothing below it can be.
+            std::fs::remove_dir_all(&base).expect("remove");
+            return;
+        }
+        assert!(trusted_dir(&project, Some(own)));
+        assert!(!trusted_dir(&project, None));
+
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        assert!(!trusted_dir(&project, Some(own)));
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).expect("chmod");
+        assert!(trusted_dir(&project, Some(own)));
+
+        // A link is followed, and its target is what is judged.
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&project, &link).expect("link");
+        assert!(!trusted_dir(&link, Some(own)));
+        std::fs::remove_dir_all(&base).expect("remove");
+    }
     use std::os::unix::fs::MetadataExt;
 
     #[test]

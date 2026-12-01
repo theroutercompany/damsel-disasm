@@ -170,4 +170,6 @@ pub struct ProcessSnapshot {
     pub regions: Vec<MemoryRegion>,
     /// Sorted by thread id.
     pub threads: Vec<ThreadSnapshot>,
+    /// What was left out while reading, in sentences for the user.
+    pub notes: Vec<String>,
 }

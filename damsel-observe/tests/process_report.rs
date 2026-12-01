@@ -176,6 +176,7 @@ fn taken(maps: &str, threads: Vec<ThreadSnapshot>) -> ProcessSnapshot {
         pid: 4272,
         regions: parse_maps(maps).expect("captured maps parse"),
         threads,
+        notes: Vec::new(),
     }
 }
 
@@ -611,6 +612,82 @@ fn placing_stops_at_a_limit_of_work_for_one_report() {
     assert!(server.load_biases.is_empty());
     assert!(
         report.notes.iter().any(|note| note.contains("placing")),
+        "{:?}",
+        report.notes
+    );
+}
+
+/// Edited: a segment table longer than the resolver takes (over 1024
+/// segments) is refused at once, so trying it costs no work: it must
+/// not use up the work of the report, and the threads in it say why
+/// they are not placed. A module that placing skipped says so itself.
+#[test]
+fn a_table_the_resolver_refuses_uses_no_work_and_a_skipped_module_says_why() {
+    let image = ModuleImage {
+        layout: ModuleLayout {
+            segments: (0..5000)
+                .map(|index| segment(index * 0x1000, index * 0x1000, 0x1000, true))
+                .collect(),
+        },
+        ..ModuleImage::default()
+    };
+    let maps = "7f0000000000-7f0000400000 r-xp 00000000 fe:00 77 /opt/app/server\n";
+    let threads = (0..2)
+        .map(|index| waiting_thread(4272 + index, 0x7f00_0000_0010 + u64::from(index)))
+        .collect();
+    let mut files = Every {
+        image: Some(image),
+        asked: 0,
+    };
+    let report = build_report(&taken(maps, threads), &mut files);
+    for thread in &report.threads {
+        let place = thread.place.as_ref().expect("place");
+        assert_eq!(
+            place.unresolved.as_ref().expect("reason").reason,
+            "too_many_segments"
+        );
+    }
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+
+    // The other case: a table that is tried until the work runs out.
+    let image = ModuleImage {
+        layout: ModuleLayout {
+            segments: (0..1000)
+                .map(|index| segment(index * 0x1000, index * 0x3000, 0x1000, true))
+                .collect(),
+        },
+        ..ModuleImage::default()
+    };
+    let maps: String = (0..40u64)
+        .map(|index| {
+            let start = 0x7f00_0000_0000 + index * 0x10_0000;
+            format!(
+                "{start:x}-{:x} r-xp 00000000 fe:00 {} /opt/app/part-{index}\n",
+                start + 0x1000,
+                100 + index
+            )
+        })
+        .collect();
+    let mut files = Every {
+        image: Some(image),
+        asked: 0,
+    };
+    let report = build_report(&taken(&maps, Vec::new()), &mut files);
+    // Tried modules whose table does not fit have no bias and no word
+    // about it; skipped ones say they were skipped.
+    let skipped = report
+        .modules
+        .iter()
+        .filter(|module| {
+            module
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("limit of work"))
+        })
+        .count();
+    assert!(skipped > 0 && skipped < 40, "{skipped}");
+    assert!(
+        report.notes.iter().any(|note| note.contains(&format!("{skipped} modules"))),
         "{:?}",
         report.notes
     );

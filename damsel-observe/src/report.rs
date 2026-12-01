@@ -4,7 +4,9 @@
 
 use crate::elf::SymbolIndex;
 use crate::model::{Backing, MemoryRegion, ProcessSnapshot, ThreadActivity, ThreadState};
-use crate::resolve::{ModuleLayout, ResolveError, load_biases, region_containing, resolve};
+use crate::resolve::{
+    ModuleLayout, ResolveError, load_biases, region_containing, resolve,
+};
 use serde::{Serialize, Serializer};
 use std::collections::HashMap;
 
@@ -285,7 +287,8 @@ impl Placing {
             .segments
             .iter()
             .filter(|segment| segment.file_size > 0)
-            .count() as u64;
+            .count();
+        let segments = segments as u64;
         let cost = segments
             .saturating_mul(segments)
             .max(1)
@@ -425,8 +428,7 @@ fn place(
         return unresolved(
             Some(path),
             "placing_limit",
-            "not placed: the limit of work for placing addresses in one snapshot was reached"
-                .to_string(),
+            "the limit of work for placing addresses in one snapshot was reached".to_string(),
         );
     }
     // The mappings of this file are all that placing looks at.
@@ -572,7 +574,7 @@ pub fn build_report(snapshot: &ProcessSnapshot, loader: &mut dyn ModuleLoader) -
         })
         .collect();
 
-    let mut notes = Vec::new();
+    let mut notes = snapshot.notes.clone();
     let hidden = threads
         .iter()
         .filter(|thread| thread.activity == "unknown")
@@ -588,6 +590,7 @@ pub fn build_report(snapshot: &ProcessSnapshot, loader: &mut dyn ModuleLoader) -
     let mut without_bias = 0_usize;
     for module in &modules.list {
         let image = module.file.image.as_ref();
+        let detail = module.file.detail.clone();
         let load_biases = match image {
             Some(image) if placing.take(&image.layout, module.mappings) => {
                 load_biases(&module.regions, module.first, &image.layout)
@@ -610,7 +613,7 @@ pub fn build_report(snapshot: &ProcessSnapshot, loader: &mut dyn ModuleLoader) -
             load_biases,
             build_id: image.and_then(|image| image.build_id.clone()),
             symbols: image.map_or(0, |image| image.symbols.len()),
-            detail: module.file.detail.clone(),
+            detail,
             project: None,
         });
     }

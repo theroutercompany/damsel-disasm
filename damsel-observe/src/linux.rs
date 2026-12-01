@@ -7,7 +7,10 @@
 use crate::error::ObserveError;
 use crate::model::{ProcessSnapshot, ThreadActivity, ThreadSnapshot};
 use crate::model::MemoryRegion;
-use crate::procfs::{parse_context_switches, parse_maps, parse_syscall, parse_thread_stat};
+use crate::procfs::{
+    MapsLimits, MapsRead, MapsReadError, parse_context_switches, parse_syscall, parse_thread_stat,
+    read_maps,
+};
 use crate::elf::read_module;
 use crate::report::{
     FileState, ModuleFile, ModuleImage, ModuleLoader, ProcessReport, build_report,
@@ -23,20 +26,30 @@ enum ReadError {
     Other(String),
 }
 
-/// Read a `/proc` text file. Kernel text is ASCII apart from file and
-/// thread names, which need not be UTF-8: those bytes are replaced.
-fn read(path: &str) -> Result<String, ReadError> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
-        Err(error)
-            if error.kind() == ErrorKind::NotFound
-                || error.raw_os_error() == Some(NO_SUCH_PROCESS) =>
-        {
-            Err(ReadError::Gone)
-        }
-        Err(error) if error.kind() == ErrorKind::PermissionDenied => Err(ReadError::Denied),
-        Err(error) => Err(ReadError::Other(error.to_string())),
+fn read_error(error: std::io::Error) -> ReadError {
+    if error.kind() == ErrorKind::NotFound || error.raw_os_error() == Some(NO_SUCH_PROCESS) {
+        ReadError::Gone
+    } else if error.kind() == ErrorKind::PermissionDenied {
+        ReadError::Denied
+    } else {
+        ReadError::Other(error.to_string())
     }
+}
+
+/// The longest per-thread `/proc` file read: `stat`, `status` and
+/// `syscall` are a few hundred bytes; a thread name is at most 16.
+const MAX_THREAD_FILE_BYTES: u64 = 64 * 1024;
+
+/// Read a small `/proc` text file, at most [`MAX_THREAD_FILE_BYTES`].
+/// Kernel text is ASCII apart from file and thread names, which need
+/// not be UTF-8: those bytes are replaced.
+fn read(path: &str) -> Result<String, ReadError> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_THREAD_FILE_BYTES).read_to_end(&mut bytes))
+        .map_err(read_error)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn process_error(pid: u32, path: String, error: ReadError) -> ObserveError {
@@ -55,8 +68,15 @@ pub(crate) fn snapshot(pid: u32) -> Result<ProcessSnapshot, ObserveError> {
 /// at `root`.
 fn snapshot_in(root: &str, pid: u32) -> Result<ProcessSnapshot, ObserveError> {
     let maps_path = format!("{root}/{pid}/maps");
-    let maps = read(&maps_path).map_err(|error| process_error(pid, maps_path, error))?;
-    let regions = parse_maps(&maps)?;
+    let maps = std::fs::File::open(&maps_path)
+        .map_err(|error| process_error(pid, maps_path.clone(), read_error(error)))?;
+    let MapsRead { regions, notes } =
+        read_maps(std::io::BufReader::new(maps), MapsLimits::default()).map_err(|error| {
+            match error {
+                MapsReadError::Io(error) => process_error(pid, maps_path.clone(), read_error(error)),
+                MapsReadError::Parse(error) => ObserveError::Parse(error),
+            }
+        })?;
 
     let task_dir = format!("{root}/{pid}/task");
     let entries = std::fs::read_dir(&task_dir).map_err(|error| {
@@ -90,6 +110,7 @@ fn snapshot_in(root: &str, pid: u32) -> Result<ProcessSnapshot, ObserveError> {
         pid,
         regions,
         threads,
+        notes,
     })
 }
 
@@ -189,6 +210,42 @@ impl ProcessFiles {
 /// case that the path became a pipe after it was looked at.
 const NO_WAIT: i32 = 0o4000;
 
+/// `O_PATH` on x86_64 and arm64: a handle on a path that opens nothing.
+const PATH_ONLY: i32 = 0o10000000;
+
+/// `O_NOCTTY` on x86_64 and arm64.
+const NO_TERMINAL: i32 = 0o400;
+
+/// What [`open_regular`] found at a path.
+enum Opened {
+    /// A regular file, open for reading, and its metadata.
+    File(std::fs::File, std::fs::Metadata),
+    /// Something else: a directory, a device, a pipe, a socket.
+    Other(std::fs::Metadata),
+}
+
+/// Open `path` for reading only when it names a regular file, and open
+/// nothing else on the way.
+///
+/// The observed process can change what a path names at any time: a
+/// look at the path followed by an open of the path can open a pipe or
+/// a device that was put there in between, which can block or have
+/// effects. So the path is resolved once, into a handle that opens
+/// nothing (`O_PATH`); the handle is looked at, and only a regular file
+/// is opened for reading, through the handle itself.
+fn open_regular(path: &str) -> std::io::Result<Opened> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(NO_WAIT | NO_TERMINAL)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Ok(Opened::Other(metadata));
+    }
+    Ok(Opened::File(file, metadata))
+}
+
 /// First bytes of an ELF file.
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 
@@ -280,47 +337,31 @@ impl ModuleLoader for ProcessFiles {
     /// then has to fit the mappings as well before anything is placed
     /// in it.
     fn load(&mut self, path: &str, region: &MemoryRegion) -> ModuleFile {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::unix::fs::MetadataExt;
         let mut other_inode = None;
         let mut failure = None;
         for view in self.views.clone() {
             let candidate = format!("{view}{path}");
-            // Look before opening: the path can name a device or a
-            // pipe, and opening one of those can block or have effects.
-            let named = match std::fs::metadata(&candidate) {
-                Ok(metadata) => metadata,
-                Err(error) => {
-                    failure.get_or_insert(format!("cannot read {candidate}: {error}"));
+            let (file, metadata) = match open_regular(&candidate) {
+                Ok(Opened::File(file, metadata)) => (file, metadata),
+                Ok(Opened::Other(metadata)) if metadata.ino() == region.inode => {
+                    return ModuleFile {
+                        state: FileState::Same,
+                        opened_at: None,
+                        detail: Some("not a regular file".to_string()),
+                        image: None,
+                    };
+                }
+                Ok(Opened::Other(metadata)) => {
+                    other_inode.get_or_insert(metadata.ino());
                     continue;
                 }
-            };
-            if named.ino() != region.inode {
-                other_inode.get_or_insert(named.ino());
-                continue;
-            }
-            if !named.is_file() {
-                return ModuleFile {
-                    state: FileState::Same,
-                    opened_at: None,
-                    detail: Some("not a regular file".to_string()),
-                    image: None,
-                };
-            }
-            // Then one open, and everything through the handle: the
-            // path may have changed its meaning since the look.
-            let opened = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(NO_WAIT)
-                .open(&candidate)
-                .and_then(|file| file.metadata().map(|metadata| (file, metadata)));
-            let (file, metadata) = match opened {
-                Ok(opened) => opened,
                 Err(error) => {
                     failure.get_or_insert(format!("cannot open {candidate}: {error}"));
                     continue;
                 }
             };
-            if metadata.ino() != region.inode || !metadata.is_file() {
+            if metadata.ino() != region.inode {
                 other_inode.get_or_insert(metadata.ino());
                 continue;
             }
@@ -372,11 +413,11 @@ mod file_tests {
     //! The file comparison on real files. The image is the test program
     //! itself: an ELF file that is certainly there.
 
-    use super::{MAX_IMAGE_BYTES, ProcessFiles, ReadLimits};
+    use super::{MAX_IMAGE_BYTES, Opened, ProcessFiles, ReadLimits, open_regular};
     use crate::model::{Backing, MemoryRegion, Permissions};
     use crate::report::{FileState, ModuleLoader};
     use std::fs;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::path::Path;
 
     /// A mapping of the file with `inode` that the kernel printed as
@@ -634,6 +675,78 @@ mod file_tests {
         assert_eq!(file.state, FileState::Unreadable);
         assert!(file.image.is_none());
         assert!(file.detail.is_some());
+    }
+
+    /// A pipe at `path`, and a thread that waits to write into it. Its
+    /// open returns only when something opens the pipe for reading.
+    fn pipe_with_a_writer(path: &Path) -> std::thread::JoinHandle<()> {
+        let made = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        let path = path.to_path_buf();
+        let writer = std::thread::spawn(move || {
+            let _ = fs::OpenOptions::new().write(true).open(path);
+        });
+        // Let the writer reach its open: a reader that comes and goes
+        // before it would not let it through.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        writer
+    }
+
+    /// Whether the writer got through, which it does only when the pipe
+    /// was opened for reading. The writer is let through afterwards.
+    fn pipe_was_opened(path: &Path, writer: std::thread::JoinHandle<()>) -> bool {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let opened = writer.is_finished();
+        if !opened {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _reader = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(super::NO_WAIT)
+                .open(path);
+            writer.join().expect("writer");
+        }
+        opened
+    }
+
+    #[test]
+    fn a_pipe_is_never_opened_by_its_path_or_by_a_link_to_it() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let pipe = dir.path().join("pipe");
+        let writer = pipe_with_a_writer(&pipe);
+        assert!(matches!(
+            open_regular(&text(&pipe)),
+            Ok(Opened::Other(metadata)) if metadata.file_type().is_fifo()
+        ));
+        assert!(!pipe_was_opened(&pipe, writer), "the pipe was opened");
+
+        let other = dir.path().join("other");
+        let writer = pipe_with_a_writer(&other);
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&other, &link).expect("link");
+        assert!(matches!(open_regular(&text(&link)), Ok(Opened::Other(_))));
+        assert!(!pipe_was_opened(&other, writer), "the pipe was opened through the link");
+    }
+
+    #[test]
+    fn a_regular_file_is_opened_and_a_directory_is_not() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let file = dir.path().join("file");
+        fs::write(&file, b"bytes").expect("write");
+        match open_regular(&text(&file)) {
+            Ok(Opened::File(mut opened, metadata)) => {
+                use std::io::Read;
+                assert_eq!(metadata.ino(), fs::metadata(&file).expect("metadata").ino());
+                let mut bytes = Vec::new();
+                opened.read_to_end(&mut bytes).expect("read");
+                assert_eq!(bytes, b"bytes");
+            }
+            _ => panic!("not opened"),
+        }
+        assert!(matches!(open_regular(&text(dir.path())), Ok(Opened::Other(_))));
+        assert!(open_regular(&text(&dir.path().join("missing"))).is_err());
     }
 }
 
