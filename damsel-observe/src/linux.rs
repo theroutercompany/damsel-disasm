@@ -8,7 +8,7 @@ use crate::error::ObserveError;
 use crate::model::{ProcessSnapshot, ThreadActivity, ThreadSnapshot};
 use crate::model::MemoryRegion;
 use crate::procfs::{parse_context_switches, parse_maps, parse_syscall, parse_thread_stat};
-use crate::elf::{SymbolIndex, module_layout};
+use crate::elf::read_module;
 use crate::report::{
     FileState, ModuleFile, ModuleImage, ModuleLoader, ProcessReport, build_report,
 };
@@ -135,6 +135,8 @@ pub(crate) struct ProcessFiles {
     limits: ReadLimits,
     /// Bytes read from module files so far.
     read: u64,
+    /// Bytes the symbol indexes read so far take.
+    indexed: u64,
 }
 
 /// How much of the module files one snapshot reads. The files are the
@@ -145,6 +147,8 @@ struct ReadLimits {
     file: u64,
     /// The bytes read over all the module files of one snapshot.
     snapshot: u64,
+    /// The bytes the symbol indexes of one snapshot take together.
+    index: u64,
 }
 
 /// The largest module file read as an image: 1 GiB.
@@ -152,6 +156,9 @@ const MAX_IMAGE_BYTES: u64 = 1 << 30;
 
 /// The bytes one snapshot reads from module files: 4 GiB.
 const MAX_SNAPSHOT_BYTES: u64 = 4 << 30;
+
+/// The bytes one snapshot keeps as symbol indexes: 1 GiB.
+const MAX_INDEX_BYTES: u64 = 1 << 30;
 
 impl ProcessFiles {
     pub(crate) fn of(pid: u32) -> Self {
@@ -164,8 +171,10 @@ impl ProcessFiles {
             limits: ReadLimits {
                 file: MAX_IMAGE_BYTES,
                 snapshot: MAX_SNAPSHOT_BYTES,
+                index: MAX_INDEX_BYTES,
             },
             read: 0,
+            indexed: 0,
         }
     }
 
@@ -205,8 +214,7 @@ impl ProcessFiles {
         &mut self,
         mut file: std::fs::File,
         size: u64,
-        path: &str,
-    ) -> Result<ModuleImage, NoImage> {
+    ) -> Result<(ModuleImage, Option<String>), NoImage> {
         use std::io::Read;
         let cannot_read = |error| NoImage::Not(format!("cannot read the file: {error}"));
         let mut bytes = Vec::new();
@@ -249,13 +257,17 @@ impl ProcessFiles {
         if bytes.len() as u64 > most {
             return Err(over_file(bytes.len() as u64));
         }
-        let image = damsel_elf::load_bytes(Some(path.to_string()), bytes)
+        let parts = read_module(&bytes, self.limits.index.saturating_sub(self.indexed))
             .map_err(|error| NoImage::Not(format!("not an ELF file this build reads: {error}")))?;
-        Ok(ModuleImage {
-            layout: module_layout(&image),
-            symbols: SymbolIndex::from_elf(&image),
-            build_id: image.build_id.clone(),
-        })
+        self.indexed = self.indexed.saturating_add(parts.index_bytes);
+        Ok((
+            ModuleImage {
+                layout: parts.layout,
+                symbols: parts.symbols,
+                build_id: parts.build_id,
+            },
+            parts.note,
+        ))
     }
 }
 
@@ -312,8 +324,8 @@ impl ModuleLoader for ProcessFiles {
                 other_inode.get_or_insert(metadata.ino());
                 continue;
             }
-            let (state, image, detail) = match self.read_image(file, metadata.len(), path) {
-                Ok(image) => (FileState::Same, Some(image), None),
+            let (state, image, detail) = match self.read_image(file, metadata.len()) {
+                Ok((image, note)) => (FileState::Same, Some(image), note),
                 Err(NoImage::Not(detail)) => (FileState::Same, None, Some(detail)),
                 Err(NoImage::OverLimit(detail)) => (FileState::OverLimit, None, Some(detail)),
             };
@@ -514,6 +526,7 @@ mod file_tests {
         let mut files = ProcessFiles::under(vec![text(view.path())]).with_limits(ReadLimits {
             file: size,
             snapshot: size + size / 2,
+            index: u64::MAX,
         });
 
         let file = files.load("/opt/app/server", &mapping("/opt/app/server", first));
@@ -536,10 +549,68 @@ mod file_tests {
         let mut files = ProcessFiles::under(vec![text(view.path())]).with_limits(ReadLimits {
             file: size - 1,
             snapshot: u64::MAX,
+            index: u64::MAX,
         });
         let file = files.load("/opt/app/server", &mapping("/opt/app/server", first));
         assert_eq!(file.state, FileState::OverLimit);
         assert_eq!(files.read, 4);
+    }
+
+    #[test]
+    fn the_symbols_of_one_snapshot_are_kept_up_to_a_total() {
+        let (view, first) = view_with_image("/opt/app/server");
+        let copy = view.path().join("opt/app/libserver.so");
+        fs::copy(view.path().join("opt/app/server"), &copy).expect("copy");
+        let second = fs::metadata(&copy).expect("metadata").ino();
+
+        // What the index of one of them takes.
+        let mut files = ProcessFiles::under(vec![text(view.path())]);
+        let file = files.load("/opt/app/server", &mapping("/opt/app/server", first));
+        let symbols = file.image.expect("an image").symbols.len();
+        let cost = files.indexed;
+        assert!(cost > 40 * symbols as u64, "{cost} for {symbols} symbols");
+
+        // Room for one of the two and a half.
+        let mut files = ProcessFiles::under(vec![text(view.path())]).with_limits(ReadLimits {
+            file: u64::MAX,
+            snapshot: u64::MAX,
+            index: cost + cost / 2,
+        });
+        let file = files.load("/opt/app/server", &mapping("/opt/app/server", first));
+        assert_eq!(file.detail, None);
+        assert_eq!(file.image.expect("an image").symbols.len(), symbols);
+
+        let file = files.load(
+            "/opt/app/libserver.so",
+            &mapping("/opt/app/libserver.so", second),
+        );
+        assert_eq!(file.state, FileState::Same);
+        let image = file.image.expect("still an image: addresses are placed in it");
+        assert!(!image.layout.segments.is_empty());
+        assert!(image.symbols.is_empty());
+        let detail = file.detail.expect("says why there are no names");
+        assert!(detail.contains("one snapshot"), "{detail}");
+        assert_eq!(files.indexed, cost);
+    }
+
+    #[test]
+    fn a_small_file_cannot_make_its_symbols_take_more_than_it_holds() {
+        let view = tempfile::tempdir().expect("temporary directory");
+        let path = view.path().join("plugin.so");
+        fs::write(
+            &path,
+            crate::elf::test_files::with_one_name_for_all(2000, 64 << 10),
+        )
+        .expect("write");
+        let inode = fs::metadata(&path).expect("metadata").ino();
+        let mut files = ProcessFiles::under(vec![text(view.path())]);
+        let file = files.load("/plugin.so", &mapping("/plugin.so", inode));
+        assert_eq!(file.state, FileState::Same);
+        let image = file.image.expect("an image");
+        assert_eq!(image.layout.segments.len(), 1);
+        assert!(image.symbols.is_empty());
+        assert!(file.detail.expect("says why").contains("than the file"));
+        assert_eq!(files.indexed, 0);
     }
 
     #[test]
