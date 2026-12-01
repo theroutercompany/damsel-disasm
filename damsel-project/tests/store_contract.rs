@@ -301,3 +301,118 @@ fn annotations_persist_list_undo_and_override_names() {
         assert!(export.contains("annotation") && export.contains("comment|text=exported"));
     }
 }
+
+fn fact_on(source_id: i64, object: &str, kind: &str, payload: &str) -> AnalysisFact {
+    AnalysisFact {
+        source_id,
+        object_id: Some(damsel_project::ObjectId::parse(object).unwrap()),
+        kind: FactKind::new(kind),
+        payload: payload.to_string(),
+        confidence: Confidence::Exact,
+        provenance: FactProvenance::analyzer("ingest_v1", "0.1.0"),
+    }
+}
+
+fn count(db: &std::path::Path, table: &str) -> i64 {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn a_fact_on_an_object_of_an_unknown_source_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("p.damsel").join("project.db");
+    let mut store = open_store(&db, Create::New, &meta()).unwrap();
+    let source = store
+        .add_source(sample_source(AnalysisSourceKind::MachOImage))
+        .unwrap();
+    assert!(matches!(
+        store.put_fact(fact_on(999, "function:0x1000", "seed", "orphan")),
+        Err(damsel_project::StoreError::SourceNotFound(999))
+    ));
+    assert_eq!(count(&db, "objects"), 0);
+    assert_eq!(count(&db, "facts"), 0);
+
+    // The same inside a batch, which stays usable.
+    store.begin_batch().unwrap();
+    store
+        .put_fact(fact_on(source, "function:0x1000", "seed", "kept"))
+        .unwrap();
+    assert!(matches!(
+        store.put_fact(fact_on(999, "function:0x2000", "seed", "orphan")),
+        Err(damsel_project::StoreError::SourceNotFound(999))
+    ));
+    store
+        .put_fact(fact_on(source, "function:0x3000", "seed", "kept too"))
+        .unwrap();
+    store.commit_batch().unwrap();
+    assert_eq!(count(&db, "objects"), 2);
+    assert_eq!(count(&db, "facts"), 2);
+}
+
+#[test]
+fn objects_are_numbered_in_order_of_first_use_and_repeats_add_no_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("p.damsel").join("project.db");
+    let mut store = open_store(&db, Create::New, &meta()).unwrap();
+    let source = store
+        .add_source(sample_source(AnalysisSourceKind::MachOImage))
+        .unwrap();
+    let other = store
+        .add_source(sample_source(AnalysisSourceKind::MachOImage))
+        .unwrap();
+    store.begin_batch().unwrap();
+    for (source_id, object, payload) in [
+        (source, "function:0x3000", "a"),
+        (source, "function:0x1000", "b"),
+        (source, "function:0x3000", "c"),
+        // The same fact again: kept as it is, no new row, no new id.
+        (source, "function:0x1000", "b"),
+        // The same key under another source is another object.
+        (other, "function:0x3000", "d"),
+        (source, "function:0x2000", "e"),
+        (source, "function:0x1000", "f"),
+    ] {
+        store
+            .put_fact(fact_on(source_id, object, "seed", payload))
+            .unwrap();
+    }
+    store.commit_batch().unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let objects: Vec<(i64, i64, String)> = conn
+        .prepare("SELECT object_id, source_id, key FROM objects ORDER BY object_id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        objects,
+        vec![
+            (1, source, "0x3000".to_string()),
+            (2, source, "0x1000".to_string()),
+            (3, other, "0x3000".to_string()),
+            (4, source, "0x2000".to_string()),
+        ]
+    );
+    let facts: Vec<(i64, i64, String)> = conn
+        .prepare("SELECT fact_id, object_id, payload FROM facts ORDER BY fact_id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        facts,
+        vec![
+            (1, 1, "a".to_string()),
+            (2, 2, "b".to_string()),
+            (3, 1, "c".to_string()),
+            (4, 3, "d".to_string()),
+            (5, 4, "e".to_string()),
+            (6, 2, "f".to_string()),
+        ]
+    );
+}
