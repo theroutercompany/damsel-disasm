@@ -529,3 +529,56 @@ test("address_forms", async () => {
   }
   assert.equal(displayAddress(0x10, "other", sections), "0x10");
 });
+
+test("goto_parses_forms", async () => {
+  const { parseGoto, gotoSymbolAddress, shortcutAction } = await loadApp();
+
+  const sections = [
+    { name: "__TEXT:__text", shortName: "__text", address: 0x100000460, size: 0x100 },
+    { name: "__DATA:__data", shortName: "__data", address: "0xfffffff007004000", size: 16 },
+  ];
+  const address = (value) => ({ kind: "address", address: value });
+  const symbol = (name, offset = "0x0") => ({ kind: "symbol", name, offset });
+
+  // Hex and decimal addresses.
+  assert.deepEqual(parseGoto("0x1000004A0", sections), address("0x1000004a0"));
+  assert.deepEqual(parseGoto("  4096 ", sections), address("0x1000"));
+  assert.deepEqual(parseGoto("0x1_0000", sections), address("0x10000"));
+  assert.deepEqual(parseGoto("0xffffffffffffffff", sections), address("0xffffffffffffffff"));
+  // Symbols, with and without an offset.
+  assert.deepEqual(parseGoto("_main", sections), symbol("_main"));
+  assert.deepEqual(parseGoto("_main+0x24", sections), symbol("_main", "0x24"));
+  assert.deepEqual(parseGoto("_main + 36", sections), symbol("_main", "0x24"));
+  assert.deepEqual(parseGoto("-[Greeter greet:]", sections), symbol("-[Greeter greet:]"));
+  assert.deepEqual(parseGoto("+[Greeter new]", sections), symbol("+[Greeter new]"));
+  assert.deepEqual(parseGoto("-[Greeter greet:]+8", sections), symbol("-[Greeter greet:]", "0x8"));
+  assert.deepEqual(parseGoto("operator+", sections), symbol("operator+"));
+  // Section and offset, by the short or the full name of the section.
+  assert.deepEqual(parseGoto("__text:0x40", sections), address("0x1000004a0"));
+  assert.deepEqual(parseGoto("__TEXT:__text:64", sections), address("0x1000004a0"));
+  assert.deepEqual(parseGoto("__data : 0xf", sections), address("0xfffffff00700400f"));
+  // A name with a colon that is no section is a symbol.
+  assert.deepEqual(parseGoto("nosuch:0x10", sections), symbol("nosuch:0x10"));
+  assert.deepEqual(parseGoto("__text:0x40", []), symbol("__text:0x40"));
+  assert.deepEqual(parseGoto("__text:0x40", undefined), symbol("__text:0x40"));
+
+  // What cannot be a place says why.
+  for (const text of ["", "   ", null, undefined, 42]) {
+    assert.equal(parseGoto(text, sections).kind, "error", String(text));
+  }
+  assert.match(parseGoto("", sections).message, /address/i);
+  assert.match(parseGoto("0xzz", sections).message, /0xzz/);
+  assert.match(parseGoto("12ab", sections).message, /12ab/);
+  assert.match(parseGoto("0x1ffffffffffffffff", sections).message, /64/);
+  assert.match(parseGoto("__text:0x100", sections).message, /__text/);
+  assert.match(parseGoto("__text:0x100", sections).message, /0x100/);
+
+  // The place of symbol+offset once the symbol is known; none past 64 bits.
+  assert.equal(gotoSymbolAddress("0x1000004a0", "0x24"), "0x1000004c4");
+  assert.equal(gotoSymbolAddress(0x1000, "0x0"), "0x1000");
+  assert.equal(gotoSymbolAddress("0xffffffffffffffff", "0x1"), null);
+  assert.equal(gotoSymbolAddress("main", "0x1"), null);
+
+  assert.deepEqual(shortcutAction("g"), { action: "goto", prefix: null });
+  assert.deepEqual(shortcutAction("g", { typing: true }), { action: null, prefix: null });
+});
