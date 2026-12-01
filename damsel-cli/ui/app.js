@@ -9,7 +9,12 @@ const inPage = typeof document !== "undefined";
 let sessionToken = inPage ? readSessionToken(window) : null;
 if (inPage) {
   installTokenRefresh(window, (token) => {
+    const sameLaunch = launchTag(token) === launchTag(sessionToken);
     sessionToken = token;
+    if (!sameLaunch) {
+      // The image ids of the old launch name other files in the new one.
+      forgetImage();
+    }
   });
 }
 
@@ -76,8 +81,9 @@ const state = {
   file: null,
   // The last places of this file, newest first.
   recent: [],
-  // A place to open once an image is loaded: from the URL, or from a
-  // restored session whose image the server no longer holds.
+  // A place to open once an image is loaded, as `{ address, fileName }`:
+  // from the URL, or from a restored session whose image the server no
+  // longer holds. See `pendingPlaceFor`.
   pendingLocation: null,
   // The first key of a two-key shortcut, while the second is awaited.
   keyPrefix: null,
@@ -465,14 +471,41 @@ async function loadImage(file) {
 
   pulseSurface(elements.controlsPane);
   persistSession();
-  // A link that was opened before any image was loaded names its place.
-  const pending = state.pendingLocation;
+  // A place that waited for this file opens now. If the file has no such
+  // address, the default section is decoded instead.
+  const waited = state.pendingLocation !== null;
+  const pending = pendingPlaceFor(state.pendingLocation, state.fileName);
   state.pendingLocation = null;
-  if (pending !== null) {
-    await jumpToAddress(pending);
-  } else {
-    await runDisasm();
+  if (pending !== null && (await jumpToAddress(pending))) {
+    return;
   }
+  if (waited) {
+    // The address target was set for the place that did not open.
+    document.querySelector('input[name="target-kind"][value="section"]').checked = true;
+    updateTargetControls();
+  }
+  await runDisasm();
+}
+
+// Drops the loaded image, after the server behind the page changed.
+function forgetImage() {
+  state.file = null;
+  state.imageId = null;
+  state.fileName = null;
+  state.architecture = null;
+  state.entryPoint = null;
+  state.sections = [];
+  state.defaultSection = null;
+  state.disasm = null;
+  state.selectedInstructionIndex = 0;
+  state.recent = [];
+  forgetSession(pageStorage("sessionStorage"));
+  populateSections();
+  updateFileSummary();
+  renderDisasm();
+  renderInspector();
+  renderRecent();
+  syncWorkbenchState();
 }
 
 // Takes an upload answer, or the same data restored after a reload, as the
@@ -747,6 +780,10 @@ function renderDisasm() {
       selectInstruction(index);
     });
     row.addEventListener("contextmenu", (event) => {
+      // With text selected, the browser's own menu copies the selection.
+      if (window.getSelection()?.toString()) {
+        return;
+      }
       event.preventDefault();
       selectInstruction(index);
       showCopyMenu(event.clientX, event.clientY);
@@ -1663,7 +1700,13 @@ function recordRecent(list, entry, cap = RECENT_LIMIT) {
   if (address === null) {
     return list;
   }
-  const place = { address, label: String(entry.label ?? ""), time: entry.time };
+  // A jump by address names its target with the address itself. The place
+  // then keeps the name it was first opened under.
+  let label = String(entry.label ?? "");
+  if (label === "" || label === address) {
+    label = list.find((other) => other.address === address)?.label ?? "";
+  }
+  const place = { address, label, time: entry.time };
   return [place, ...list.filter((other) => other.address !== address)].slice(0, cap);
 }
 
@@ -1764,7 +1807,11 @@ function usableImage(image) {
     image.imageId !== "" &&
     typeof image.fileName === "string" &&
     typeof image.architecture === "string" &&
-    Array.isArray(image.sections)
+    Array.isArray(image.sections) &&
+    image.sections.every(
+      (section) =>
+        section !== null && typeof section === "object" && typeof section.name === "string",
+    )
   );
 }
 
@@ -1791,86 +1838,124 @@ function loadSession(storage, token) {
   return { image: stored.image, location: normalAddress(stored.location) };
 }
 
+function forgetSession(storage) {
+  try {
+    storage.removeItem("damsel-session");
+  } catch (error) {
+    // Nothing was stored, or storage is not available.
+  }
+}
+
+// A place waits for an image: `{ address, fileName }`. A place from a link
+// has no file name and opens in the file that is loaded next. A place of a
+// restored session opens only in the file it was in.
+function pendingPlaceFor(pending, fileName) {
+  if (pending === null || (pending.fileName !== null && pending.fileName !== fileName)) {
+    return null;
+  }
+  return pending.address;
+}
+
 // One table for the key handler and for the list that `?` shows. `match`
-// is the key, or the two keys in a row, that start the action. `always`
-// marks a key that also works while the user types in a field.
+// is the key, or the two keys in a row, that start the action; the list
+// shows the same field. `always` marks a key that acts in every state:
+// while the user types, with a modifier held, after a first key.
 const SHORTCUTS = [
   {
     action: "help",
-    keys: ["?"],
     match: [{ key: "?" }],
     description: "Show or hide this list",
   },
   {
     action: "back",
-    keys: ["Alt", "←"],
     match: [{ key: "ArrowLeft", alt: true }],
     description: "Go back to the previous location",
   },
   {
     action: "forward",
-    keys: ["Alt", "→"],
     match: [{ key: "ArrowRight", alt: true }],
     description: "Go forward again",
   },
   {
     action: "cancel",
-    keys: ["Esc"],
     match: [{ key: "Escape" }],
     always: true,
     description: "Cancel the running request and close this list or a menu",
   },
   {
     action: "copy-address",
-    keys: ["c", "a"],
     match: [{ key: "c" }, { key: "a" }],
     description: "Copy the address of the selected row",
   },
   {
     action: "copy-instruction",
-    keys: ["c", "i"],
     match: [{ key: "c" }, { key: "i" }],
     description: "Copy the instruction text",
   },
   {
     action: "copy-row",
-    keys: ["c", "r"],
     match: [{ key: "c" }, { key: "r" }],
     description: "Copy the whole row",
   },
   {
     action: "copy-bytes",
-    keys: ["c", "b"],
     match: [{ key: "c" }, { key: "b" }],
     description: "Copy the bytes of the instruction",
   },
   {
     action: "copy-c-array",
-    keys: ["c", "c"],
     match: [{ key: "c" }, { key: "c" }],
     description: "Copy the bytes as a C array",
   },
   {
     action: "copy-permalink",
-    keys: ["c", "p"],
     match: [{ key: "c" }, { key: "p" }],
     description: "Copy a link to the selected row",
   },
 ];
 
+const KEY_NAMES = { ArrowLeft: "←", ArrowRight: "→", Escape: "Esc" };
+
+// The keys of a shortcut as the list shows them.
+function shortcutKeys(shortcut) {
+  return shortcut.match.flatMap((step) => [
+    ...(step.alt ? ["Alt"] : []),
+    KEY_NAMES[step.key] ?? step.key,
+  ]);
+}
+
 // What a key press starts. `prefix` is the first key of a two-key shortcut
 // that was pressed just before, or null; the result carries the prefix to
-// keep for the next press.
+// keep for the next press. `modal` is true while the shortcut list is open:
+// then only the keys that close it act.
 function shortcutAction(
-  key,
-  { alt = false, ctrl = false, meta = false, typing = false, prefix = null } = {},
+  pressed,
+  {
+    alt = false,
+    ctrl = false,
+    meta = false,
+    typing = false,
+    repeat = false,
+    modal = false,
+    prefix = null,
+  } = {},
 ) {
   const none = { action: null, prefix: null };
-  if (ctrl || meta) {
+  // Caps Lock or Shift does not change which letter key was pressed.
+  const key = /^[A-Z]$/.test(pressed) ? pressed.toLowerCase() : pressed;
+  const always = SHORTCUTS.find((shortcut) => shortcut.always && shortcut.match[0].key === key);
+  if (always) {
+    return { action: always.action, prefix: null };
+  }
+  if (repeat) {
+    // A held key is one press; the awaited second key is still awaited.
+    return { action: null, prefix };
+  }
+  if (ctrl || meta || typing) {
     return none;
   }
   for (const shortcut of SHORTCUTS) {
-    if (typing && !shortcut.always) {
+    if (modal && shortcut.action !== "help") {
       continue;
     }
     const [first, second] = shortcut.match;
@@ -1878,18 +1963,14 @@ function shortcutAction(
       if (prefix === first.key && !alt && key === second.key) {
         return { action: shortcut.action, prefix: null };
       }
-    } else if (
-      (prefix === null || shortcut.always) &&
-      key === first.key &&
-      Boolean(first.alt) === alt
-    ) {
+    } else if (prefix === null && key === first.key && Boolean(first.alt) === alt) {
       return { action: shortcut.action, prefix: null };
     }
   }
   const startsPair = SHORTCUTS.some(
     (shortcut) => shortcut.match.length === 2 && shortcut.match[0].key === key,
   );
-  if (!typing && prefix === null && !alt && startsPair) {
+  if (!modal && prefix === null && !alt && startsPair) {
     return { action: null, prefix: key };
   }
   return none;
@@ -1899,7 +1980,7 @@ function renderShortcutOverlay() {
   const rows = SHORTCUTS.map(
     (shortcut) => `
       <div class="shortcut-row">
-        <dt>${shortcut.keys.map((key) => `<kbd>${escapeHtml(key)}</kbd>`).join(" ")}</dt>
+        <dt>${shortcutKeys(shortcut).map((key) => `<kbd>${escapeHtml(key)}</kbd>`).join(" ")}</dt>
         <dd>${escapeHtml(shortcut.description)}</dd>
       </div>`,
   ).join("");
@@ -2080,6 +2161,8 @@ function installEventHandlers() {
       ctrl: event.ctrlKey,
       meta: event.metaKey,
       typing: isTextEntry(event.target),
+      repeat: event.repeat,
+      modal: !elements.shortcutOverlay.hidden,
       prefix: state.keyPrefix,
     });
     state.keyPrefix = prefix;
@@ -2247,7 +2330,7 @@ function renderRecent() {
 // Opens a place the user moved to with back, forward or a pasted link.
 function openLocation(address) {
   if (!state.imageId) {
-    state.pendingLocation = address;
+    state.pendingLocation = { address, fileName: null };
     return;
   }
   jumpToAddress(address);
@@ -2310,9 +2393,14 @@ async function copySelected(kind) {
     return;
   }
   const needsBytes = kind === "bytes" || kind === "c-array";
+  const bytes = needsBytes ? await fetchInstructionBytes(instruction) : null;
+  if (needsBytes && bytes === null) {
+    setBanner("The server did not return the bytes of this instruction.");
+    return;
+  }
   const hash = formatLocationHash(instruction.address);
   const text = copyText(kind, instruction, {
-    bytes: needsBytes ? await fetchInstructionBytes(instruction) : null,
+    bytes,
     permalink:
       hash === "" ? "" : window.location.origin + window.location.pathname + window.location.search + hash,
   });
@@ -2334,7 +2422,7 @@ async function restorePlace() {
   const fromUrl = places.current();
   const session = loadSession(pageStorage("sessionStorage"), sessionToken);
   if (session === null) {
-    state.pendingLocation = fromUrl;
+    state.pendingLocation = fromUrl === null ? null : { address: fromUrl, fileName: null };
     return;
   }
   adoptImage(session.image);
@@ -2347,7 +2435,7 @@ async function restorePlace() {
     return;
   }
   // If the server no longer holds the image, the place waits for the file.
-  state.pendingLocation = place;
+  state.pendingLocation = { address: place, fileName: session.image.fileName };
   await jumpToAddress(place);
 }
 
@@ -2361,7 +2449,10 @@ if (inPage) {
   renderInspector();
   syncWorkbenchState();
   installEventHandlers();
-  restorePlace();
+  restorePlace().catch(() => {
+    // Stored state that cannot be used must not stop the page.
+    forgetImage();
+  });
 }
 
 // --- Project Functions Panel (RE Power Wave 7) ---
@@ -2511,10 +2602,12 @@ export {
   formatValue,
   installTokenRefresh,
   isKeyRepeatActivation,
+  launchTag,
   loadRecent,
   loadSession,
   loadSettings,
   parseLocationHash,
+  pendingPlaceFor,
   readSessionToken,
   recordRecent,
   renderObjectBlock,
@@ -2525,4 +2618,5 @@ export {
   saveSession,
   saveSettings,
   shortcutAction,
+  shortcutKeys,
 };
