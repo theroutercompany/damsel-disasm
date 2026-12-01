@@ -230,8 +230,9 @@ fn sql_error(error: rusqlite::Error) -> MachoError {
 pub fn build_index(cache: &SharedCache, cache_path: &Path) -> Result<CacheIndexStats, MachoError> {
     let index_path = index_path_for(cache_path);
     let mut conn = open_index(&index_path, true)?;
-    // Take the write lock up front: a deferred transaction that upgrades
-    // after another writer committed fails at once, without the wait.
+    // Take the write lock up front. The first statement is a write today,
+    // so this is a precaution: a transaction that read first would fail
+    // on its upgrade without waiting.
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(sql_error)?;
@@ -480,8 +481,9 @@ pub fn build_symbol_index(
     let index_path = index_path_for(cache_path);
     let mut conn = open_index(&index_path, true)?;
     ensure_symbol_tables(&conn)?;
-    // Take the write lock up front: a deferred transaction that upgrades
-    // after another writer committed fails at once, without the wait.
+    // Take the write lock up front. The first statement is a write today,
+    // so this is a precaution: a transaction that read first would fail
+    // on its upgrade without waiting.
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(sql_error)?;
