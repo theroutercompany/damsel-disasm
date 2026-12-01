@@ -438,7 +438,14 @@ fn missing_stale_or_damaged_index_is_rebuilt() {
     let dir = tempfile::tempdir().unwrap();
     let (db, mut store) = project(dir.path());
     let nav_db = db.parent().unwrap().join("nav.db");
-    assert_eq!(nav::nav_path(&store).as_deref(), Some(nav_db.as_path()));
+    // SQLite reports the store's path with links resolved (the macOS
+    // temporary directory is one), so compare resolved directories.
+    let reported = nav::nav_path(&store).unwrap();
+    assert_eq!(reported.file_name(), nav_db.file_name());
+    assert_eq!(
+        reported.parent().unwrap().canonicalize().unwrap(),
+        nav_db.parent().unwrap().canonicalize().unwrap()
+    );
 
     assert_eq!(nav::open(&store).unwrap().1, NavStatus::Rebuilt);
     assert_eq!(nav::open(&store).unwrap().1, NavStatus::Fresh);
