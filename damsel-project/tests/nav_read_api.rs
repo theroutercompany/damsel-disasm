@@ -178,7 +178,7 @@ fn names_follow_a_rename() {
     put_annotation(
         &mut store,
         &ObjectId::parse("function:0x1300").unwrap(),
-        AnnotationKind::Name,
+        AnnotationKind::Rename,
         "renamed_by_hand",
         "tester",
     )
@@ -283,7 +283,7 @@ fn open_fresh_never_builds() {
     put_annotation(
         &mut store,
         &ObjectId::parse("function:0x1300").unwrap(),
-        AnnotationKind::Name,
+        AnnotationKind::Rename,
         "renamed_by_hand",
         "tester",
     )
