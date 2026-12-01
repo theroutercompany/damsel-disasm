@@ -253,3 +253,140 @@ fn chained_fixup_stub_selects_pointer_slot() {
     );
     assert_eq!(stub.dylib.as_deref(), Some("/usr/lib/libSystem.B.dylib"));
 }
+
+#[test]
+fn fat_entry_subtype_that_differs_from_the_slice_header_loads() {
+    // The table says arm64e (subtype 2); the slice header says arm64.
+    // The slice header describes the code, so the image is arm64 and the
+    // load does not fail on the disagreement.
+    let thin = read_fixture("arm64-symbolized");
+    let bytes = universal_with_repeated_entries(&thin, 1, 2, 2);
+    let image = load_bytes(None, bytes).expect("load file with a mislabelled entry");
+    assert_eq!(image.architecture(), damsel_core::Architecture::Arm64);
+    let selected = image
+        .selected_slice_descriptor()
+        .expect("selected descriptor");
+    assert_eq!(selected.architecture, damsel_core::Architecture::Arm64);
+}
+
+/// File offset of the `section_64` header named `segment,section`.
+fn section_header(bytes: &[u8], segment: &str, section: &str) -> usize {
+    const LC_SEGMENT_64: u32 = 0x19;
+    let name = |offset: usize| {
+        let raw = &bytes[offset..offset + 16];
+        let end = raw.iter().position(|byte| *byte == 0).unwrap_or(16);
+        std::str::from_utf8(&raw[..end]).unwrap()
+    };
+    for (cmd, offset) in load_commands(bytes) {
+        if cmd != LC_SEGMENT_64 || name(offset + 8) != segment {
+            continue;
+        }
+        let nsects = u32_at(bytes, offset + 64) as usize;
+        for index in 0..nsects {
+            let header = offset + 72 + index * 80;
+            if name(header) == section {
+                return header;
+            }
+        }
+    }
+    panic!("no section {segment},{section}");
+}
+
+#[test]
+fn zerofill_section_stays_inside_its_segment() {
+    // `__bss` of the fixture with its size field set to the largest
+    // value and the pure-instructions attribute added. A zerofill
+    // section has no bytes: it is not code, and its size cannot pass the
+    // end of its segment.
+    const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000;
+    let mut bytes = read_fixture("bss-flat-sample");
+    let header = section_header(&bytes, "__DATA", "__bss");
+    bytes[header + 40..header + 48].copy_from_slice(&u64::MAX.to_le_bytes());
+    let flags = u32_at(&bytes, header + 64) | S_ATTR_PURE_INSTRUCTIONS;
+    bytes[header + 64..header + 68].copy_from_slice(&flags.to_le_bytes());
+
+    let image = load_bytes(None, bytes).expect("load patched fixture");
+    let segment = image
+        .segments()
+        .iter()
+        .find(|segment| segment.name == "__DATA")
+        .expect("__DATA segment");
+    let bss = image
+        .sections()
+        .iter()
+        .find(|section| section.name == "__bss")
+        .expect("__bss section");
+    assert!(!bss.executable, "a zerofill section holds no code");
+    assert!(bss.address >= segment.address);
+    let end = bss.address.checked_add(bss.size).expect("section end");
+    assert!(
+        end <= segment.address + segment.size,
+        "section end {end:#x} is past the segment"
+    );
+}
+
+#[test]
+fn object_file_imports_name_no_library() {
+    // A relocatable object is not linked: its undefined symbols name no
+    // library, and they are not flat-namespace lookups either.
+    let image = load(fixture("hello-dwarf.o")).expect("load object file");
+    assert!(!image.imports().is_empty());
+    for import in image.imports() {
+        assert_eq!(import.dylib, "", "{}", import.name);
+    }
+}
+
+/// `entitled-sample` with the text of its XML entitlements replaced by
+/// `plist`, padded with spaces to the same length.
+fn entitled_sample_with_plist(plist: &str) -> Vec<u8> {
+    let mut bytes = read_fixture("entitled-sample");
+    let find = |needle: &[u8]| {
+        bytes
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .expect("fixture holds an XML plist")
+    };
+    let start = find(b"<?xml");
+    let end = find(b"</plist>") + b"</plist>".len();
+    assert!(plist.len() <= end - start, "replacement is too long");
+    let mut text = plist.as_bytes().to_vec();
+    text.resize(end - start, b' ');
+    bytes[start..end].copy_from_slice(&text);
+    bytes
+}
+
+fn entitlement_pairs(bytes: Vec<u8>) -> Vec<(String, String)> {
+    let image = load_bytes(None, bytes).expect("load patched fixture");
+    damsel_macho::read_codesign(&image)
+        .expect("read signature")
+        .expect("fixture is signed")
+        .entitlements
+        .into_iter()
+        .map(|entry| (entry.key, entry.value))
+        .collect()
+}
+
+#[test]
+fn entitlement_comments_and_cdata_do_not_hide_keys() {
+    // Markup characters inside a comment or a CDATA section are text.
+    // They must not change the nesting depth and hide later keys.
+    let pairs = entitlement_pairs(entitled_sample_with_plist(
+        "<plist><dict><key>first</key><dict><key>inner</key>\
+         <string><![CDATA[ > <dict> ]]></string></dict>\
+         <!-- > <dict> <key>commented</key> -->\
+         <key>second</key><true/></dict></plist>",
+    ));
+    let expected = [("first", "(value)"), ("second", "true")]
+        .map(|(key, value)| (key.to_string(), value.to_string()));
+    assert_eq!(pairs, expected);
+}
+
+#[test]
+fn entitlement_top_level_is_the_outer_dictionary() {
+    // A dictionary where a key is expected: its keys are still nested.
+    let pairs = entitlement_pairs(entitled_sample_with_plist(
+        "<plist><dict><dict><key>nested</key><true/></dict>\
+         <key>real</key><true/></dict></plist>",
+    ));
+    assert_eq!(pairs, [("real".to_string(), "true".to_string())]);
+}
