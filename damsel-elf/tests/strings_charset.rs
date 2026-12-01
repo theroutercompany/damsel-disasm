@@ -17,9 +17,16 @@ fn meta() -> damsel_project::AnalysisProjectMeta {
 /// The harvested strings of `fixtures/bin/elf-x86_64-strings`, as read
 /// back at their addresses.
 fn harvested() -> BTreeMap<u64, Option<String>> {
+    harvested_with(|_| {})
+}
+
+/// The harvested strings of the fixture after `patch` changed its bytes.
+fn harvested_with(patch: impl FnOnce(&mut Vec<u8>)) -> BTreeMap<u64, Option<String>> {
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/bin/elf-x86_64-strings");
-    let image = load_bytes(Some("strings".into()), std::fs::read(path).unwrap()).expect("loads");
+    let mut bytes = std::fs::read(path).unwrap();
+    patch(&mut bytes);
+    let image = load_bytes(Some("strings".into()), bytes).expect("loads");
     let dir = tempfile::tempdir().unwrap();
     let mut store = open_store(&dir.path().join("project.db"), Create::New, &meta()).unwrap();
     let outcome = ingest_elf_image(&mut store, &image, "0.1.0").unwrap();
@@ -63,5 +70,52 @@ fn bytes_that_are_not_text_are_not_strings() {
     assert!(
         strings.values().all(Option::is_some),
         "every string fact reads back: {strings:?}"
+    );
+}
+
+/// Overwrite the fixture's `plain text` string with `text` and zeros.
+fn replace_plain_text(bytes: &mut [u8], text: &str) {
+    const ORIGINAL: &[u8] = b"plain text\0";
+    assert!(text.len() < ORIGINAL.len());
+    let at = bytes
+        .windows(ORIGINAL.len())
+        .position(|window| window == ORIGINAL)
+        .expect("the fixture holds its string");
+    bytes[at..at + ORIGINAL.len()].fill(0);
+    bytes[at..at + text.len()].copy_from_slice(text.as_bytes());
+}
+
+#[test]
+fn the_minimum_length_counts_characters_not_bytes() {
+    // Three characters (nine bytes) are too short; four (eight bytes) are
+    // not, as in a Mach-O file.
+    let short = harvested_with(|bytes| replace_plain_text(bytes, "\u{65e5}\u{672c}\u{8a9e}"));
+    assert_eq!(short.len(), 3, "{short:?}");
+    let long = harvested_with(|bytes| replace_plain_text(bytes, "\u{e9}\u{e9}\u{e9}\u{e9}"));
+    assert!(
+        long.values()
+            .any(|v| v.as_deref() == Some("\u{e9}\u{e9}\u{e9}\u{e9}")),
+        "{long:?}"
+    );
+}
+
+#[test]
+fn a_string_cut_inside_a_character_keeps_the_characters_before_the_cut() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/bin/elf-x86_64-strings");
+    let image = load_bytes(Some("strings".into()), std::fs::read(path).unwrap()).expect("loads");
+    let (&address, _) = harvested()
+        .iter()
+        .find(|(_, value)| value.as_deref() == Some("caf\u{e9} ouvert"))
+        .map(|(address, value)| (address, value.clone()))
+        .expect("the accent string");
+    // `caf` and the first byte of the two-byte `\u{e9}`.
+    assert_eq!(
+        read_elf_c_string(&image, address, 4).as_deref(),
+        Some("caf")
+    );
+    assert_eq!(
+        read_elf_c_string(&image, address, 5).as_deref(),
+        Some("caf\u{e9}")
     );
 }
