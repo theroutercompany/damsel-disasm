@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 const SHUTDOWN_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 mod image;
+#[cfg(test)]
+mod project_image_tests;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_JS: &str = include_str!("../ui/app.js");
