@@ -37,7 +37,7 @@ pub use recon::{
     detect_packers, detect_string_encryption, render_recon_markdown, shannon_entropy,
 };
 pub use render::{
-    Pseudocode, PseudocodeLine, StructFieldHint, TypeHints, render_pseudocode,
+    ElidedInstruction, Pseudocode, PseudocodeLine, StructFieldHint, TypeHints, render_pseudocode,
     render_pseudocode_with_types,
 };
 pub use ssa::{
