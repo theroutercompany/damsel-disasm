@@ -91,6 +91,14 @@
 
               <button class="primary-button" id="run-button" type="button">Disassemble</button>
             </section>
+
+            <section class="pane-section" id="recent-section" hidden>
+              <div class="section-head">
+                <p class="micro-label">History</p>
+                <h2>Recent</h2>
+              </div>
+              <ol class="recent-list" id="recent-list"></ol>
+            </section>
           </aside>
 
           <section class="pane-section" id="project-functions-section" style="display:none">
@@ -167,6 +175,15 @@
         </div>
       </div>
     </div>
+
+    <div class="copy-menu" id="copy-menu" role="menu" aria-label="Copy from the selected row" hidden></div>
+    <div
+      class="shortcut-overlay"
+      id="shortcut-overlay"
+      role="dialog"
+      aria-label="Keyboard shortcuts"
+      hidden
+    ></div>
 
     <script type="module" src="/app.js"></script>
   </body>
