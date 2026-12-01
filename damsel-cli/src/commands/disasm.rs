@@ -159,7 +159,7 @@ enum DisasmListing {
     /// analysis block that the caller still has to print: the text output
     /// prints it after the lines, the JSON output holds it already.
     WholeWindow {
-        text_analysis: Option<DisassemblyAnalysis>,
+        text_analysis: Option<Box<DisassemblyAnalysis>>,
     },
 }
 
@@ -238,7 +238,9 @@ fn write_disasm(
     };
     output::write_disassembly(out, &view, render_options, output_settings)?;
     Ok(DisasmListing::WholeWindow {
-        text_analysis: analysis.filter(|_| output_settings.format == output::OutputFormat::Text),
+        text_analysis: analysis
+            .filter(|_| output_settings.format == output::OutputFormat::Text)
+            .map(Box::new),
     })
 }
 
