@@ -288,7 +288,6 @@ impl Emulator {
             IrExpr::BinOp { op, lhs, rhs } => {
                 let left = self.eval_expr(lhs)?;
                 let right = self.eval_expr(rhs)?;
-                let l64 = left as i64;
                 Ok(match op {
                     IrBinOp::Add => left.wrapping_add(right),
                     IrBinOp::Sub => left.wrapping_sub(right),
@@ -298,13 +297,9 @@ impl Emulator {
                     IrBinOp::Xor => left ^ right,
                     IrBinOp::Shl => left.wrapping_shl(right as u32),
                     IrBinOp::Shr => left.wrapping_shr(right as u32),
-                    IrBinOp::Asr => (l64.wrapping_shr(right as u32)) as u64,
-                    IrBinOp::Div => {
-                        if right == 0 {
-                            return Err("division by zero".to_string());
-                        }
-                        left.wrapping_div(right)
-                    }
+                    IrBinOp::Asr | IrBinOp::Sdiv => op.eval_signed(lhs, left, right),
+                    // arm64 `udiv` by zero gives zero.
+                    IrBinOp::Div => left.checked_div(right).unwrap_or(0),
                     IrBinOp::CmpEq => u64::from(left == right),
                     IrBinOp::CmpGt => u64::from(left > right),
                 })
