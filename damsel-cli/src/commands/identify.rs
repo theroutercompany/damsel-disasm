@@ -324,25 +324,122 @@ fn decode_for_fingerprint(
 }
 
 /// The (mnemonic, [immediates]) pairs of decoded instructions.
+///
+/// arm64 builds a wide constant from 16-bit pieces: `mov`/`movz`/`movn`
+/// on a register, then `movk` on the same register. The pieces count as
+/// the one constant they build, at the first instruction, so that it
+/// compares with the single immediate of other code. A `movk` with no
+/// such start right before it gives the bits it writes.
 fn fingerprint_instructions(
-    _architecture: damsel_core::Architecture,
+    architecture: damsel_core::Architecture,
     instructions: &[damsel_core::DecodedInstruction],
 ) -> Vec<(String, Vec<u64>)> {
-    instructions
-        .iter()
-        .map(|inst| {
-            let immediates: Vec<u64> = inst
-                .operands
-                .iter()
-                .filter_map(|op| match op {
-                    damsel_core::Operand::ImmediateUnsigned(v) => Some(*v),
-                    damsel_core::Operand::ImmediateSigned(v) => Some(v.unsigned_abs()),
-                    _ => None,
-                })
-                .collect();
-            (inst.mnemonic.to_string(), immediates)
-        })
-        .collect()
+    let arm64 = matches!(
+        architecture,
+        damsel_core::Architecture::Arm64 | damsel_core::Architecture::Arm64e
+    );
+    let mut out: Vec<(String, Vec<u64>)> = Vec::with_capacity(instructions.len());
+    // The register number of the constant being built, and its place in `out`.
+    let mut building: Option<(u8, usize)> = None;
+    for inst in instructions {
+        if arm64 && let Some(wide) = arm64_wide_move(inst) {
+            let piece = |value: u64| value.checked_shl(wide.shift).unwrap_or(0);
+            let immediates = match wide.kind {
+                WideMove::Set => vec![piece(wide.value) & wide.mask],
+                WideMove::SetInverted => vec![!piece(wide.value) & wide.mask],
+                WideMove::Keep => match building {
+                    Some((register, at)) if register == wide.register => {
+                        let built = &mut out[at].1[0];
+                        *built =
+                            ((*built & !piece(0xffff)) | piece(wide.value & 0xffff)) & wide.mask;
+                        Vec::new()
+                    }
+                    _ => vec![piece(wide.value & 0xffff) & wide.mask],
+                },
+            };
+            building = match wide.kind {
+                WideMove::Keep if immediates.is_empty() => building,
+                WideMove::Keep => None,
+                _ => Some((wide.register, out.len())),
+            };
+            out.push((inst.mnemonic.to_string(), immediates));
+            continue;
+        }
+        building = None;
+        let immediates: Vec<u64> = inst
+            .operands
+            .iter()
+            .filter_map(|op| match op {
+                damsel_core::Operand::ImmediateUnsigned(v) => Some(*v),
+                damsel_core::Operand::ImmediateSigned(v) => Some(v.unsigned_abs()),
+                _ => None,
+            })
+            .collect();
+        out.push((inst.mnemonic.to_string(), immediates));
+    }
+    out
+}
+
+enum WideMove {
+    /// `mov`/`movz` of an immediate: the register is the value.
+    Set,
+    /// `movn`: the register is the inverted value.
+    SetInverted,
+    /// `movk`: 16 bits of the register are replaced.
+    Keep,
+}
+
+/// An arm64 move of an immediate into a general register.
+struct Arm64WideMove {
+    kind: WideMove,
+    register: u8,
+    /// All ones in the width of the register.
+    mask: u64,
+    value: u64,
+    shift: u32,
+}
+
+fn arm64_wide_move(inst: &damsel_core::DecodedInstruction) -> Option<Arm64WideMove> {
+    use damsel_core::Operand;
+    let kind = match inst.mnemonic.to_ascii_lowercase().as_str() {
+        "mov" | "movz" => WideMove::Set,
+        "movn" => WideMove::SetInverted,
+        "movk" => WideMove::Keep,
+        _ => return None,
+    };
+    let (register, mask) = match inst.operands.first()? {
+        Operand::Register(name) => {
+            let mask = match name.as_bytes().first()? {
+                b'w' => 0xffff_ffff,
+                b'x' => u64::MAX,
+                _ => return None,
+            };
+            (name[1..].parse::<u8>().ok()?, mask)
+        }
+        _ => return None,
+    };
+    // The decoder gives the `mov` alias of `movn` its value as a signed
+    // number: its bits are the register's.
+    let value = match inst.operands.get(1)? {
+        Operand::ImmediateUnsigned(value) => *value,
+        Operand::ImmediateSigned(value) => *value as u64,
+        _ => return None,
+    };
+    let shift = match inst.operands.get(2) {
+        None => 0,
+        Some(Operand::Other(text)) => text.strip_prefix("lsl #")?.parse().ok()?,
+        Some(_) => return None,
+    };
+    if inst.operands.len() > 3 {
+        return None;
+    }
+    Some(Arm64WideMove {
+        kind,
+        register,
+        mask,
+        value,
+        shift,
+    })
 }
 
 /// Join string facts to functions: for each xref whose target is a

@@ -395,7 +395,12 @@ pub fn fingerprint_from_instructions(
 
     for (mnemonic, immediates) in instructions {
         let lower = mnemonic.to_ascii_lowercase();
-        if lower == "call" || lower == "bl" {
+        // Direct and indirect calls of x86_64 and arm64 (`blr` and its
+        // pointer-authenticated forms).
+        if matches!(
+            lower.as_str(),
+            "call" | "bl" | "blr" | "blraa" | "blraaz" | "blrab" | "blrabz"
+        ) {
             call_count += 1;
         }
         for value in immediates {

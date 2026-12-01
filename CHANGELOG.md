@@ -127,6 +127,12 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
+- `damsel identify` and `damsel corpus-export` on arm64: an indirect
+  call (`blr` and its authenticated forms) counts as a call, and a
+  constant built with `mov`/`movk` pieces counts as the one value it
+  builds (`0xdeadbeef`, where it gave `0xbeef` and `0xdead`). `mov w0,
+  #-1` gives `0xffffffff`; it gave 1. A corpus exported from an arm64
+  file before this change should be exported again.
 - `damsel identify` and `damsel corpus-export` fingerprint the functions
   of an arm64 ELF from arm64 instructions. They decoded every ELF
   function as x86_64, so the instruction count, call count and
