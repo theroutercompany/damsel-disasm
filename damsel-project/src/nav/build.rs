@@ -223,7 +223,7 @@ pub(super) fn build(
         nav.prepare("INSERT INTO nav_name (kind, name, addr, display) VALUES (?1, ?2, ?3, ?4)")?;
     let shown = |name: &str| -> Option<String> {
         let display = display?;
-        if !maybe_mangled(name) {
+        if !maybe_mangled(name) || name.len() > super::MAX_RENDER_NAME_BYTES {
             return None;
         }
         (display.render)(name).filter(|text| text != name)

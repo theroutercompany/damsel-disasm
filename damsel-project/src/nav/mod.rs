@@ -55,6 +55,11 @@ const NAV_SCHEMA: u32 = 3;
 /// File name of the index, beside `project.db`.
 pub const NAV_FILE: &str = "nav.db";
 
+/// The longest name, in bytes, that a build gives to a display function.
+/// A longer name is stored without a readable form and is found by its
+/// raw text only.
+pub const MAX_RENDER_NAME_BYTES: usize = 4096;
+
 /// A function that gives a name its readable form (a demangler), for a
 /// build to store beside each name so that searches match either text.
 ///
@@ -64,6 +69,11 @@ pub const NAV_FILE: &str = "nav.db";
 /// (or none) is stale to the `_with` forms, so change it whenever
 /// `render` would answer differently. With an empty `id` every `_with`
 /// form is its plain form.
+///
+/// `render` must bound its own work for every input: a build calls it
+/// once per name and cannot interrupt it, so one name it never finishes
+/// stalls the build and every reader that waits for the index. The build
+/// only keeps names longer than [`MAX_RENDER_NAME_BYTES`] away from it.
 #[derive(Clone, Copy)]
 pub struct NameDisplay<'a> {
     pub id: &'a str,
