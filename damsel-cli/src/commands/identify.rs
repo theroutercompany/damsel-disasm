@@ -328,8 +328,9 @@ fn decode_for_fingerprint(
 /// arm64 builds a wide constant from 16-bit pieces: `mov`/`movz`/`movn`
 /// on a register, then `movk` on the same register. The pieces count as
 /// the one constant they build, at the first instruction, so that it
-/// compares with the single immediate of other code. A `movk` with no
-/// such start right before it gives the bits it writes.
+/// compares with the single immediate of other code. Several registers
+/// can be built at once. A `movk` whose register has no such start in
+/// the run of moves right before it gives the bits it writes.
 fn fingerprint_instructions(
     architecture: damsel_core::Architecture,
     instructions: &[damsel_core::DecodedInstruction],
@@ -339,33 +340,31 @@ fn fingerprint_instructions(
         damsel_core::Architecture::Arm64 | damsel_core::Architecture::Arm64e
     );
     let mut out: Vec<(String, Vec<u64>)> = Vec::with_capacity(instructions.len());
-    // The register number of the constant being built, and its place in `out`.
-    let mut building: Option<(u8, usize)> = None;
+    // Per register number, the place in `out` of the constant being built.
+    let mut building: [Option<usize>; 32] = [None; 32];
     for inst in instructions {
         if arm64 && let Some(wide) = arm64_wide_move(inst) {
             let piece = |value: u64| value.checked_shl(wide.shift).unwrap_or(0);
             let immediates = match wide.kind {
                 WideMove::Set => vec![piece(wide.value) & wide.mask],
                 WideMove::SetInverted => vec![!piece(wide.value) & wide.mask],
-                WideMove::Keep => match building {
-                    Some((register, at)) if register == wide.register => {
+                WideMove::Keep => match building[usize::from(wide.register)] {
+                    Some(at) => {
                         let built = &mut out[at].1[0];
                         *built =
                             ((*built & !piece(0xffff)) | piece(wide.value & 0xffff)) & wide.mask;
                         Vec::new()
                     }
-                    _ => vec![piece(wide.value & 0xffff) & wide.mask],
+                    None => vec![piece(wide.value & 0xffff) & wide.mask],
                 },
             };
-            building = match wide.kind {
-                WideMove::Keep if immediates.is_empty() => building,
-                WideMove::Keep => None,
-                _ => Some((wide.register, out.len())),
-            };
+            if !matches!(wide.kind, WideMove::Keep) {
+                building[usize::from(wide.register)] = Some(out.len());
+            }
             out.push((inst.mnemonic.to_string(), immediates));
             continue;
         }
-        building = None;
+        building = [None; 32];
         let immediates: Vec<u64> = inst
             .operands
             .iter()
@@ -408,14 +407,23 @@ fn arm64_wide_move(inst: &damsel_core::DecodedInstruction) -> Option<Arm64WideMo
         _ => return None,
     };
     let (register, mask) = match inst.operands.first()? {
-        Operand::Register(name) => {
-            let mask = match name.as_bytes().first()? {
-                b'w' => 0xffff_ffff,
-                b'x' => u64::MAX,
-                _ => return None,
-            };
-            (name[1..].parse::<u8>().ok()?, mask)
-        }
+        // The decoder names `x29` and `x30` as `fp` and `lr`.
+        Operand::Register(name) => match name.as_ref() {
+            "fp" => (29, u64::MAX),
+            "lr" => (30, u64::MAX),
+            name => {
+                let mask = match name.as_bytes().first()? {
+                    b'w' => 0xffff_ffff,
+                    b'x' => u64::MAX,
+                    _ => return None,
+                };
+                let number = name[1..].parse::<u8>().ok()?;
+                if number > 30 {
+                    return None;
+                }
+                (number, mask)
+            }
+        },
         _ => return None,
     };
     // The decoder gives the `mov` alias of `movn` its value as a signed
@@ -740,6 +748,28 @@ mod tests {
         assert_eq!(
             arm64_immediates(&[0xd297_dde0, 0xd297_dde1, 0xf2bb_d5a0, 0xf2bb_d5a1]),
             [0xdead_beef, 0xdead_beef]
+        );
+    }
+
+    /// A 64-bit constant in four pieces is one constant.
+    #[test]
+    fn arm64_four_piece_constant_is_one_constant() {
+        // mov x0, #0x1111; movk x0, #0x2222, lsl #16;
+        // movk x0, #0x3333, lsl #32; movk x0, #0x4444, lsl #48
+        assert_eq!(
+            arm64_immediates(&[0xd282_2220, 0xf2a4_4440, 0xf2c6_6660, 0xf2e8_8880]),
+            [0x4444_3333_2222_1111]
+        );
+    }
+
+    /// Another instruction between the start and the `movk` ends the
+    /// constant: the `movk` gives the bits it writes.
+    #[test]
+    fn arm64_keep_move_after_a_gap_stands_alone() {
+        // mov w0, #0xbeef; nop; movk w0, #0xdead, lsl #16
+        assert_eq!(
+            arm64_immediates(&[0x5297_dde0, 0xd503_201f, 0x72bb_d5a0]),
+            [0xbeef, 0xdead_0000]
         );
     }
 }
