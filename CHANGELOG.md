@@ -132,6 +132,20 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
+- Readable Swift names (the `swift` command, the `functions` listing)
+  are now read by the Swift project's own demangler (vendored by the
+  `symbolic-demangle` crate) and no longer name a different entity. The
+  in-tree reader misread word substitutions (`appendInterpolation` as
+  `append`), nested types, extensions, local functions, operators,
+  metadata and value witnesses (read as the type itself) and private
+  declarations. A plain declaration still reads `Module.Type.member`
+  (`Swift.Array.count.getter`, `main.Foo.init`, generic functions end
+  in `<A>`), but only when Swift's full reading starts with that
+  module; anything else reads as Swift prints it
+  (`type metadata for Rect`, `default argument 1 of print`,
+  `closure #1 in foo`, `merged main.foo() -> ()`,
+  `(extension in MyApp):__C.UIView.shake() -> ()`). A name the
+  demangler cannot read stays mangled.
 - Mach-O loader: a section whose segment holds no file bytes has no
   file data. A dSYM keeps the program's `__TEXT` and `__DATA` section
   headers with offset 0, so those sections read the dSYM's own header
