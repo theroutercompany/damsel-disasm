@@ -137,7 +137,7 @@ Options:
       --regex              Treat --name as a regular expression (unanchored; ignores case unless -S is given)
   -i, --ignore-case        Ignore case in --name with Unicode case folding (the default folds only ASCII)
   -S, --smart-case         Ignore case in --name unless it has an upper-case letter; then match case exactly (stricter than the default)
-      --raw-names          Do not demangle names (no display_name in JSON, raw names in text and matching). C++ names go through llvm-cxxfilt or c++filt on PATH, limited to 10 s; DAMSEL_DEMANGLE_TIMEOUT_MS sets another limit (a positive number of milliseconds)
+      --raw-names          Leave display_name out of JSON (text and --name always use raw names; C++ time limit DAMSEL_DEMANGLE_TIMEOUT_MS, default 10000)
   -h, --help               Print help
 ===== damsel-cli imports --help
 Usage: damsel-cli imports [OPTIONS] <PATH>
@@ -460,8 +460,8 @@ Options:
       --pretty           
       --regex            Treat the name filter as a regular expression (unanchored)
   -i, --ignore-case      Match the name filter without regard to case
-  -S, --smart-case       Match without regard to case unless the filter has an upper-case letter
-      --raw-names        Do not demangle names (no display_name in JSON, raw names in text and matching). C++ names go through llvm-cxxfilt or c++filt on PATH, limited to 10 s; DAMSEL_DEMANGLE_TIMEOUT_MS sets another limit (a positive number of milliseconds)
+  -S, --smart-case       Match without regard to case unless the filter has an upper-case letter (escapes such as \S do not count)
+      --raw-names        Show and match raw names only (C++ names use llvm-cxxfilt or c++filt; time limit DAMSEL_DEMANGLE_TIMEOUT_MS, default 10000)
   -h, --help             Print help
 ===== damsel-cli recon --help
 First-touch triage: stripped-ness, entropy, packers, anti-analysis (Wave 7)
@@ -875,9 +875,9 @@ Options:
       --limit <LIMIT>    Maximum rows to print
       --pretty           
       --regex            Treat the query as a regular expression (unanchored)
-  -i, --ignore-case      Match the name filter without regard to case
-  -S, --smart-case       Match without regard to case unless the filter has an upper-case letter
-      --raw-names        Do not demangle names (no display_name in JSON, raw names in text and matching). C++ names go through llvm-cxxfilt or c++filt on PATH, limited to 10 s; DAMSEL_DEMANGLE_TIMEOUT_MS sets another limit (a positive number of milliseconds)
+  -i, --ignore-case      Match the query without regard to case
+  -S, --smart-case       Match without regard to case unless the query has an upper-case letter (escapes such as \S do not count)
+      --raw-names        Show and match raw names only (C++ names use llvm-cxxfilt or c++filt; time limit DAMSEL_DEMANGLE_TIMEOUT_MS, default 10000)
   -h, --help             Print help
 ===== damsel-cli annotate --help
 Add, list, or undo user annotations.
@@ -935,7 +935,7 @@ Options:
       --limit <LIMIT>      Maximum rows to print
       --regex              Treat the name filter as a regular expression (unanchored)
   -i, --ignore-case        Match the name filter without regard to case
-  -S, --smart-case         Match without regard to case unless the filter has an upper-case letter
+  -S, --smart-case         Match without regard to case unless the filter has an upper-case letter (escapes such as \S do not count)
   -h, --help               Print help
 ===== damsel-cli xrefs --help
 Query stored cross-references by direction

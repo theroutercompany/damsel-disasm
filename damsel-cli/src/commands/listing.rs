@@ -23,9 +23,18 @@ pub(crate) struct SearchArgs {
     pub(crate) limit: Option<usize>,
     #[arg(long, help = "Treat the query as a regular expression (unanchored)")]
     pub(crate) regex: bool,
-    #[arg(short = 'i', long, conflicts_with = "smart_case", help = IGNORE_CASE_HELP)]
+    #[arg(
+        short = 'i',
+        long,
+        conflicts_with = "smart_case",
+        help = "Match the query without regard to case"
+    )]
     pub(crate) ignore_case: bool,
-    #[arg(short = 'S', long, help = SMART_CASE_HELP)]
+    #[arg(
+        short = 'S',
+        long,
+        help = "Match without regard to case unless the query has an upper-case letter (escapes such as \\S do not count)"
+    )]
     pub(crate) smart_case: bool,
     #[arg(long, help = RAW_NAMES_HELP)]
     pub(crate) raw_names: bool,
@@ -34,9 +43,10 @@ pub(crate) struct SearchArgs {
 /// Help text shared by the name filters of the listing commands.
 pub(crate) const REGEX_HELP: &str = "Treat the name filter as a regular expression (unanchored)";
 pub(crate) const IGNORE_CASE_HELP: &str = "Match the name filter without regard to case";
-pub(crate) const SMART_CASE_HELP: &str =
-    "Match without regard to case unless the filter has an upper-case letter";
-pub(crate) const RAW_NAMES_HELP: &str = "Do not demangle names (no display_name in JSON, raw names in text and matching). C++ names go through llvm-cxxfilt or c++filt on PATH, limited to 10 s; DAMSEL_DEMANGLE_TIMEOUT_MS sets another limit (a positive number of milliseconds)";
+pub(crate) const SMART_CASE_HELP: &str = "Match without regard to case unless the filter has an upper-case letter (escapes such as \\S do not count)";
+/// `--raw-names` on `functions` and `search`. C++ names are demangled by
+/// llvm-cxxfilt or c++filt from PATH within DAMSEL_DEMANGLE_TIMEOUT_MS.
+pub(crate) const RAW_NAMES_HELP: &str = "Show and match raw names only (C++ names use llvm-cxxfilt or c++filt; time limit DAMSEL_DEMANGLE_TIMEOUT_MS, default 10000)";
 
 /// Kinds `search --kind` knows.
 const SEARCH_KINDS: [&str; 7] = [
@@ -67,11 +77,12 @@ pub(crate) fn handle_search(
     )?;
     let kinds: Option<Vec<String>> = kind_filter.as_deref().map(split_kind_list);
     if let Some(kinds) = &kinds {
-        let unknown: Vec<&str> = kinds
-            .iter()
-            .map(String::as_str)
-            .filter(|kind| !SEARCH_KINDS.contains(kind))
-            .collect();
+        let mut unknown: Vec<&str> = Vec::new();
+        for kind in kinds.iter().map(String::as_str) {
+            if !SEARCH_KINDS.contains(&kind) && !unknown.contains(&kind) {
+                unknown.push(kind);
+            }
+        }
         if !unknown.is_empty() {
             eprintln!(
                 "warning: unknown search kind {}; known kinds: {}",

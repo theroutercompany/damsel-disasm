@@ -70,7 +70,7 @@ impl NameMatcher {
         let insensitive = match case {
             CaseMode::Sensitive => false,
             CaseMode::Insensitive => true,
-            CaseMode::Smart => !pattern.chars().any(char::is_uppercase),
+            CaseMode::Smart => !has_upper_case_letter(pattern, regex),
             CaseMode::AsciiInsensitive => {
                 if !regex {
                     return Ok(Self {
@@ -101,11 +101,16 @@ impl NameMatcher {
                 })
         };
         let any = compile(&source)?;
+        // The anchored forms for ranking. A verbose-mode (`(?x)`) pattern
+        // that ends in a comment swallows the closing parenthesis; a newline
+        // ends the comment. Without an anchored form, a match ranks 2.
+        let anchored = |prefix: &str, suffix: &str| {
+            compile(&format!("{prefix}(?:{source}){suffix}"))
+                .or_else(|_| compile(&format!("{prefix}(?:{source}\n){suffix}")))
+                .ok()
+        };
         let (whole, start) = if ranks {
-            (
-                Some(compile(&format!(r"\A(?:{source})\z"))?),
-                Some(compile(&format!(r"\A(?:{source})"))?),
-            )
+            (anchored(r"\A", r"\z"), anchored(r"\A", ""))
         } else {
             (None, None)
         };
@@ -166,12 +171,54 @@ impl NameMatcher {
     }
 }
 
-/// Splits a comma list (`--kind a,b`). Pieces are trimmed; empty pieces are
-/// kept so that `--kind ""` still matches nothing, as before lists.
+/// Whether smart case sees an upper-case letter. In a regex only literal
+/// characters count (also inside a class such as `[A-Z]`); escapes and
+/// classes such as `\S`, `\W` or `\p{Lu}` do not. A pattern that does not
+/// parse is looked at as text (compiling it reports the error).
+fn has_upper_case_letter(pattern: &str, regex: bool) -> bool {
+    use regex_syntax::ast::{self, Ast, Visitor};
+
+    struct Upper(bool);
+    impl Visitor for Upper {
+        type Output = bool;
+        type Err = std::convert::Infallible;
+        fn finish(self) -> Result<bool, Self::Err> {
+            Ok(self.0)
+        }
+        fn visit_pre(&mut self, ast: &Ast) -> Result<(), Self::Err> {
+            if let Ast::Literal(literal) = ast {
+                self.0 |= literal.c.is_uppercase();
+            }
+            Ok(())
+        }
+        fn visit_class_set_item_pre(&mut self, item: &ast::ClassSetItem) -> Result<(), Self::Err> {
+            match item {
+                ast::ClassSetItem::Literal(literal) => self.0 |= literal.c.is_uppercase(),
+                ast::ClassSetItem::Range(range) => {
+                    self.0 |= range.start.c.is_uppercase() || range.end.c.is_uppercase();
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    if regex && let Ok(parsed) = ast::parse::Parser::new().parse(pattern) {
+        let Ok(found) = ast::visit(&parsed, Upper(false));
+        return found;
+    }
+    pattern.chars().any(char::is_uppercase)
+}
+
+/// Splits a comma list (`--kind a,b`). Pieces are trimmed and empty pieces
+/// dropped; `--kind ""` gives an empty list, which matches nothing, as
+/// before lists.
 pub(crate) fn split_kind_list(value: &str) -> Vec<String> {
     value
         .split(',')
-        .map(|kind| kind.trim().to_string())
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty())
+        .map(str::to_string)
         .collect()
 }
 
@@ -276,6 +323,38 @@ mod tests {
     #[test]
     fn kind_lists_split_and_trim() {
         assert_eq!(split_kind_list("call, data"), ["call", "data"]);
-        assert_eq!(split_kind_list(""), [""]);
+        assert_eq!(split_kind_list("call,"), ["call"]);
+        assert_eq!(split_kind_list(" , ,call,,data"), ["call", "data"]);
+        assert!(split_kind_list("").is_empty());
+    }
+
+    #[test]
+    fn verbose_pattern_with_a_trailing_comment_ranks() {
+        let m = matcher("(?x) _main # comment", true, CaseMode::Sensitive);
+        assert_eq!(m.rank("_main"), Some(0));
+        assert_eq!(m.rank("_main_loop"), Some(1));
+        assert_eq!(m.rank("x_main"), Some(2));
+    }
+
+    #[test]
+    fn smart_case_counts_literal_letters_only() {
+        for (pattern, subject) in [
+            (r"foo\S+", "FOOBAR"),
+            (r"foo\W", "FOO-"),
+            (r"foo\D", "FOOB"),
+            (r"\Afoo\B", "FOOBAR"),
+            (r"foo\P{Lu}", "FOO1"),
+            (r"foo\p{Lu}*", "FOOBAR"),
+        ] {
+            assert!(
+                matcher(pattern, true, CaseMode::Smart).is_match(subject),
+                "{pattern}"
+            );
+        }
+        // Literal upper-case letters, also inside a class, make it exact.
+        assert!(!matcher(r"Foo\S+", true, CaseMode::Smart).is_match("fooBAR"));
+        assert!(!matcher(r"[F]oo", true, CaseMode::Smart).is_match("foo"));
+        // Plain text: every character is literal.
+        assert!(!matcher(r"foo\S", false, CaseMode::Smart).is_match(r"foo\s"));
     }
 }
