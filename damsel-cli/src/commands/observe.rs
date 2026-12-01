@@ -479,6 +479,19 @@ fn held_name(thread: &ThreadReport) -> u64 {
         .map_or(0, |name| name.len() as u64)
 }
 
+/// What a project says of the name of one function, kept for the
+/// threads after the first one in it.
+enum KnownName {
+    /// The project has no name for it.
+    Unnamed,
+    /// Its name. The first thread in the function took it from the
+    /// budget, so the names kept here are never more than the budget.
+    Named(String),
+    /// Its name did not fit in what was left of the budget, and was not
+    /// kept.
+    LeftOut,
+}
+
 /// Name the threads at `placed` with the function their static address
 /// is in: `start_of` gives the start of that function, and `name_of` the
 /// name of the function that starts there.
@@ -489,10 +502,14 @@ fn name_threads(
     mut start_of: impl FnMut(u64) -> Result<Option<u64>, String>,
     mut name_of: impl FnMut(u64) -> Result<Option<String>, String>,
 ) -> Result<(), String> {
-    // One question to the project per function, however many threads
-    // are in it; each thread gets a copy of the name while the budget
-    // lasts.
-    let mut known: HashMap<u64, Option<(u64, Option<String>)>> = HashMap::new();
+    // The observed process chooses where its threads wait, so nothing
+    // kept here grows with a name for each address: an address keeps
+    // the start of its function, and a function keeps its name once.
+    // The project is read once for a name, however many threads are in
+    // the function and whether the name fits or not; each thread gets a
+    // copy while the budget lasts.
+    let mut starts: HashMap<u64, Option<u64>> = HashMap::new();
+    let mut known: HashMap<u64, KnownName> = HashMap::new();
     for index in placed {
         let held = held_name(&threads[*index]);
         let Some(place) = threads[*index].place.as_mut() else {
@@ -501,24 +518,51 @@ fn name_threads(
         let Some(address) = place.static_address else {
             continue;
         };
-        let function = match known.get(&address) {
-            Some(function) => function,
+        let start = match starts.get(&address) {
+            Some(start) => *start,
             None => {
-                let function = match start_of(address)? {
-                    Some(start) => Some((start, name_of(start)?)),
-                    None => None,
-                };
-                known.entry(address).or_insert(function)
+                let start = start_of(address)?;
+                starts.insert(address, start);
+                start
             }
         };
-        let Some((start, name)) = function else {
+        let Some(start) = start else {
             continue;
+        };
+        let read = if known.contains_key(&start) {
+            None
+        } else {
+            Some(name_of(start)?)
         };
         // The name this thread held goes back to the budget.
         names.left = names.left.saturating_add(held);
+        let name = match read {
+            Some(None) => {
+                known.insert(start, KnownName::Unnamed);
+                None
+            }
+            Some(Some(name)) => match names.take(&name) {
+                Some(copy) => {
+                    known.insert(start, KnownName::Named(name));
+                    Some(copy)
+                }
+                None => {
+                    known.insert(start, KnownName::LeftOut);
+                    None
+                }
+            },
+            None => match known.get(&start) {
+                Some(KnownName::Named(name)) => names.take(name),
+                Some(KnownName::LeftOut) => {
+                    names.dropped += 1;
+                    None
+                }
+                Some(KnownName::Unnamed) | None => None,
+            },
+        };
         place.function = Some(FunctionName {
-            name: name.as_deref().and_then(|name| names.take(name)),
-            address: *start,
+            name,
+            address: start,
             offset: address - start,
             source: NameSource::Project,
         });
