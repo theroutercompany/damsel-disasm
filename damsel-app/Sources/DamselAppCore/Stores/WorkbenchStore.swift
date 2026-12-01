@@ -283,10 +283,11 @@ public final class WorkbenchStore: ObservableObject {
     /// Where the last session is kept (MAC-F12): in the defaults
     /// database of the store. Nil keeps no session.
     private let sessionStore: SessionStore?
-    /// Above zero while the last session is being reopened. Nothing is
+    /// The path of the binary or the folder that is being reopened at
+    /// its place, nil at any other time. A session of that path is not
     /// stored then, so the stored session stays until its place is
-    /// shown again.
-    private var sessionSaveSuspensions = 0
+    /// shown again. Anything else the user opens meanwhile is stored.
+    private var restoringSessionPath: String?
     /// The binary or the folder of the last session that a launch tried
     /// to reopen. Its path stays out of the diagnostics report.
     private var lastSessionDocument: URL?
@@ -2286,8 +2287,9 @@ public final class WorkbenchStore: ObservableObject {
     /// open, a decode, a jump, a step Back or Forward and a change of
     /// the surface. The app calls it before it quits, which also keeps
     /// the selection and the filter of that moment. Nothing is stored
-    /// while the preference is off, while nothing is open and while the
-    /// last session is being reopened.
+    /// while the preference is off and while nothing is open. While the
+    /// last session is being reopened, its own binary or project is not
+    /// stored, but another one that the user opened is.
     public func saveSession() {
         guard preferences.reopensLastSession else {
             return
@@ -2296,7 +2298,10 @@ public final class WorkbenchStore: ObservableObject {
     }
 
     private func storeCurrentSession() {
-        guard sessionSaveSuspensions == 0, let sessionStore, let session = currentSession else {
+        guard let sessionStore, let session = currentSession else {
+            return
+        }
+        if let restoringSessionPath, session.path == restoringSessionPath {
             return
         }
         sessionStore.save(session)
@@ -2320,10 +2325,14 @@ public final class WorkbenchStore: ObservableObject {
     ///
     /// When the binary or the folder is gone, the banner says so, the
     /// stored session is removed, so the next launch says nothing, and
-    /// the app stays empty.
+    /// the app stays empty. When the folder that held it is not there
+    /// either, for example on a disk that is not connected, the banner
+    /// says so and the session is kept for a later launch.
     @discardableResult
     public func restoreLastSession() async -> SessionRestoreResult {
         guard preferences.reopensLastSession else {
+            // A session from the time the preference was on goes.
+            sessionStore?.clear()
             return .disabled
         }
         guard let sessionStore, let session = sessionStore.load() else {
@@ -2335,25 +2344,41 @@ public final class WorkbenchStore: ObservableObject {
         let loads = loadRequestID
         let projectOpens = projectOpenID
         // The check reads the disk, so it runs off the main actor.
-        let exists = await Task.detached(priority: .userInitiated) {
-            SessionStore.documentExists(at: url, isDirectory: isProject)
+        let (exists, holderExists) = await Task.detached(priority: .userInitiated) {
+            (
+                SessionStore.documentExists(at: url, isDirectory: isProject),
+                SessionStore.documentExists(at: url.deletingLastPathComponent(), isDirectory: true)
+            )
         }.value
         guard loads == loadRequestID, projectOpens == projectOpenID else {
             // The user opened something while the check ran.
             return .notOpened
         }
         guard exists else {
+            let name = url.lastPathComponent
+            guard holderExists else {
+                bannerMessage = Self.sessionDocumentUnavailableMessage(name: name, isProject: isProject)
+                return .documentUnavailable
+            }
             sessionStore.clear()
-            bannerMessage = Self.sessionDocumentGoneMessage(name: url.lastPathComponent, isProject: isProject)
+            bannerMessage = Self.sessionDocumentGoneMessage(name: name, isProject: isProject)
             return .documentGone
         }
 
-        sessionSaveSuspensions += 1
+        restoringSessionPath = session.path
         let result = await reopen(session, at: url)
-        sessionSaveSuspensions -= 1
+        restoringSessionPath = nil
         // What is on screen now is the session, whatever it is.
         saveSession()
         return result
+    }
+
+    /// The banner text for a session whose binary or folder is not
+    /// there, and the folder that held it is not there either. It names
+    /// the file and leaves its path out.
+    static func sessionDocumentUnavailableMessage(name: String, isProject: Bool) -> String {
+        "Could not reopen the last session. The folder that holds the "
+            + "\(isProject ? "project" : "binary") \(name) is not available now."
     }
 
     /// The banner text for a session whose binary or folder is gone. It
@@ -2374,11 +2399,15 @@ public final class WorkbenchStore: ObservableObject {
         }
         // An open that succeeds counts one load and shows one image. A
         // failed open shows none, and a newer open or Cancel counts
-        // another load.
+        // another load. Another project that the user opened meanwhile
+        // counts the same, so what is open must also be what was asked
+        // for.
+        let openedPath = isProject ? serverProjectDirectory?.path : selectedFileURL?.path
         guard loadRequestID == loads + 1,
               annotationEpoch == shownImages + 1,
               loadedImage != nil,
-              (project != nil) == isProject
+              (project != nil) == isProject,
+              openedPath == url.path
         else {
             return .notOpened
         }
@@ -2386,17 +2415,20 @@ public final class WorkbenchStore: ObservableObject {
         if let target = session.target {
             let controls = (targetKind, selectedSection, symbolText, addressText, limitText)
             let limitFollowedDefault = limitFollowsDefault
+            let listingRequest = lastDisassemblyRequest
             guard applySessionTarget(target) else {
                 return .openedAtStart
             }
-            if lastDisassemblyRequest == nil || (try? buildRequest()) != lastDisassemblyRequest {
-                // runDisassembly claims this ID before its first suspension.
-                let requestID = disassemblyRequestID + 1
+            if listingRequest == nil || (try? buildRequest()) != listingRequest {
                 let decoded = (try? await runDisassembly()) ?? false
                 guard decoded else {
-                    // The listing of the open stays, with its controls. A
-                    // newer request keeps the controls it has.
-                    if requestID == disassemblyRequestID {
+                    // The decode failed or was cancelled. While the
+                    // listing of the open is still on screen and no
+                    // newer decode runs, the controls go back to the
+                    // ones of that listing.
+                    if annotationEpoch == shownImages + 1,
+                       runningDecodeID == nil,
+                       lastDisassemblyRequest == listingRequest {
                         (targetKind, selectedSection, symbolText, addressText, limitText) = controls
                         limitFollowsDefault = limitFollowedDefault
                     }

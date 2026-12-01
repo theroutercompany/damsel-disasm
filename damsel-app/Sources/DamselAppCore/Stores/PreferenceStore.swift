@@ -180,9 +180,22 @@ public final class PreferenceStore: ObservableObject {
         )
         addressCase = (defaults.object(forKey: PreferenceKey.addressCase) as? String)
             .flatMap(AddressCase.init(rawValue:)) ?? PreferenceDefaults.addressCase
-        // A stored value that is not a flag counts as nothing stored.
-        reopensLastSession = (defaults.object(forKey: PreferenceKey.reopenLastSession) as? Bool)
-            ?? PreferenceDefaults.reopensLastSession
+        reopensLastSession = Self.storedFlag(
+            PreferenceKey.reopenLastSession,
+            in: defaults,
+            fallback: PreferenceDefaults.reopensLastSession
+        )
+    }
+
+    /// A stored flag. A value that is not a flag counts as nothing
+    /// stored, also the numbers 0 and 1, which read as a flag.
+    private static func storedFlag(_ key: String, in defaults: UserDefaults, fallback: Bool) -> Bool {
+        guard let number = defaults.object(forKey: key) as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID()
+        else {
+            return fallback
+        }
+        return number.boolValue
     }
 
     /// A stored number. A value that is not a whole number or is outside

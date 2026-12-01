@@ -74,7 +74,8 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         openedLaunchFile = true
         openMainWindow()
         sender.reply(toOpenOrPrint: .success)
-        Task { await store.loadFile(URL(fileURLWithPath: filename)) }
+        // A folder opens as a project, a file as a binary.
+        Task { await store.openRecent(URL(fileURLWithPath: filename)) }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -795,7 +796,8 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
             return
         }
         openedLaunchFile = true
-        Task { await store.loadFile(url) }
+        // A folder opens as a project, a file as a binary.
+        Task { await store.openRecent(url) }
     }
 
     /// Reopens what was open last, once, at a launch that opened no

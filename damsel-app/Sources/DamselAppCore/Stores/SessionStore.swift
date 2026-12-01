@@ -77,6 +77,9 @@ public enum SessionRestoreResult: Equatable, Sendable {
     case nothingStored
     /// The binary or the folder of the session is gone.
     case documentGone
+    /// The binary or the folder of the session is not there, and the
+    /// folder that held it is not there either. The session is kept.
+    case documentUnavailable
     /// The open failed, or another open or Cancel took its place.
     case notOpened
     /// The binary or project is open at its start, because the

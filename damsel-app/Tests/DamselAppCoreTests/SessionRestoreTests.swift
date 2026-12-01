@@ -33,6 +33,10 @@ final class SessionRestoreTests: XCTestCase {
         directory.appendingPathComponent("sample.damsel", isDirectory: true)
     }
 
+    private var otherProjectURL: URL {
+        directory.appendingPathComponent("other.damsel", isDirectory: true)
+    }
+
     override func setUpWithError() throws {
         try super.setUpWithError()
         suiteName = "damsel.tests.session.\(UUID().uuidString)"
@@ -43,6 +47,7 @@ final class SessionRestoreTests: XCTestCase {
         try Data([0xCF, 0xFA, 0xED, 0xFE]).write(to: binaryURL)
         try Data([0xCF, 0xFA, 0xED, 0xFE]).write(to: otherBinaryURL)
         try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: otherProjectURL, withIntermediateDirectories: true)
     }
 
     override func tearDownWithError() throws {
@@ -201,6 +206,15 @@ final class SessionRestoreTests: XCTestCase {
         defaults.set("no", forKey: key)
         XCTAssertTrue(PreferenceStore(defaults: defaults).reopensLastSession)
 
+        // The numbers 0 and 1 read as a flag, but they are not one. The
+        // key is removed before a value of another type is stored.
+        defaults.removeObject(forKey: key)
+        defaults.set(0, forKey: key)
+        XCTAssertTrue(PreferenceStore(defaults: defaults).reopensLastSession)
+        defaults.removeObject(forKey: key)
+        defaults.set(false, forKey: key)
+        XCTAssertFalse(PreferenceStore(defaults: defaults).reopensLastSession)
+
         // Without a defaults database the choice is kept in memory.
         let memory = PreferenceStore()
         memory.setReopensLastSession(false)
@@ -222,6 +236,10 @@ final class SessionRestoreTests: XCTestCase {
         XCTAssertNil(store.bannerMessage)
         XCTAssertEqual(servers.servers[0].startedProjects, [], "no server was started")
         XCTAssertEqual(servers.clientCount, 0)
+        XCTAssertNil(
+            SessionStore(defaults: defaults).load(),
+            "a session from the time the preference was on is removed"
+        )
     }
 
     /// With the preference off nothing is stored, and turning it off
@@ -539,6 +557,58 @@ final class SessionRestoreTests: XCTestCase {
         XCTAssertNil(next.bannerMessage)
     }
 
+    /// A binary whose folder is not there either, as on a disk that is
+    /// not connected, keeps its session. Each launch says so, and a
+    /// launch with the folder back reopens the binary.
+    @MainActor
+    func testBinaryInAFolderThatIsNotThereKeepsItsSession() async throws {
+        let sessions = SessionStore(defaults: defaults)
+        let holder = directory.appendingPathComponent("unplugged", isDirectory: true)
+        let missing = holder.appendingPathComponent("hello", isDirectory: false)
+        let saved = WorkbenchSession(
+            documentKind: .binary,
+            path: missing.path,
+            target: WorkbenchSession.Target(kind: .address, value: "0x1000004b8")
+        )
+        sessions.save(saved)
+        let banner = "Could not reopen the last session. "
+            + "The folder that holds the binary hello is not available now."
+
+        let servers = SessionServers()
+        let store = makeStore(servers)
+        let result = await store.restoreLastSession()
+
+        XCTAssertEqual(result, .documentUnavailable)
+        XCTAssertEqual(store.bannerMessage, banner)
+        XCTAssertNil(store.loadedImage)
+        XCTAssertFalse(store.isBusy)
+        XCTAssertEqual(servers.clientCount, 0)
+        XCTAssertEqual(sessions.load(), saved, "the session is kept")
+
+        store.showBanner("no such file: \(missing.path)")
+        let report = store.diagnosticsReport
+        XCTAssertTrue(report.contains("Banner: no such file: [omitted-path]"), report)
+        XCTAssertFalse(report.contains(directory.path), report)
+
+        // The next launch without the folder says the same.
+        let next = makeStore(SessionServers())
+        let nextResult = await next.restoreLastSession()
+        XCTAssertEqual(nextResult, .documentUnavailable)
+        XCTAssertEqual(next.bannerMessage, banner)
+        XCTAssertEqual(sessions.load(), saved)
+
+        // With the folder back, the binary is reopened at its place.
+        try FileManager.default.createDirectory(at: holder, withIntermediateDirectories: true)
+        try Data([0xCF, 0xFA, 0xED, 0xFE]).write(to: missing)
+        let later = makeStore(SessionServers())
+        let laterResult = await later.restoreLastSession()
+        XCTAssertEqual(laterResult, .restored)
+        XCTAssertNil(later.bannerMessage)
+        XCTAssertEqual(later.selectedFileURL?.path, missing.path)
+        XCTAssertEqual(later.disassembly?.target, "0x1000004b8")
+        XCTAssertEqual(later.selectedInstructionAddress, Self.main)
+    }
+
     /// A project is a folder and a binary is a file. What is there as
     /// the other kind is gone.
     @MainActor
@@ -635,7 +705,127 @@ final class SessionRestoreTests: XCTestCase {
         XCTAssertEqual(other.surfaceMode, .disassembly)
     }
 
+    /// Cancel while the place is decoded leaves the binary open at its
+    /// start, with the controls of that listing, and that is what is
+    /// stored.
+    @MainActor
+    func testCancelWhileThePlaceIsDecodedOpensAtTheStart() async throws {
+        let sessions = SessionStore(defaults: defaults)
+        sessions.save(
+            WorkbenchSession(
+                documentKind: .binary,
+                path: binaryURL.path,
+                target: WorkbenchSession.Target(kind: .symbol, value: "_main", limit: 250),
+                selectedAddress: Self.mainSecondRow,
+                surface: "hex",
+                filter: "nop",
+                back: [Self.far]
+            )
+        )
+        let servers = SessionServers()
+        servers.held = [.symbolDecode]
+        let store = makeStore(servers)
+
+        let restore = Task { await store.restoreLastSession() }
+        let waits = await waitUntil {
+            guard let client = servers.client(of: servers.servers[0]) else {
+                return false
+            }
+            return await client.isWaiting(.symbolDecode)
+        }
+        XCTAssertTrue(waits, "the decode of the place must wait for its answer")
+        XCTAssertTrue(store.isBusy)
+        XCTAssertEqual(store.symbolText, "_main")
+
+        store.cancelCurrentOperation()
+        let result = await restore.value
+
+        XCTAssertEqual(result, .openedAtStart)
+        XCTAssertEqual(store.statusText, "Canceled")
+        XCTAssertNil(store.bannerMessage, "a cancelled decode is not an error")
+        XCTAssertFalse(store.isBusy)
+        XCTAssertEqual(store.disassembly?.target, "__TEXT:__text")
+        XCTAssertEqual(store.targetKind, .section)
+        XCTAssertEqual(store.selectedSection, "__TEXT:__text")
+        XCTAssertEqual(store.symbolText, "")
+        XCTAssertEqual(store.limitText, "1000")
+        XCTAssertFalse(store.disassemblyNeedsRefresh)
+        XCTAssertEqual(store.instructionFilterText, "")
+        XCTAssertEqual(store.surfaceMode, .disassembly)
+        XCTAssertEqual(store.backAddressRoutes, [])
+        XCTAssertEqual(
+            sessions.load(),
+            WorkbenchSession(
+                documentKind: .binary,
+                path: binaryURL.path,
+                target: WorkbenchSession.Target(kind: .section, value: "__TEXT:__text", limit: 1000),
+                selectedAddress: Self.textStart
+            )
+        )
+    }
+
     // MARK: - A newer open wins
+
+    /// A project that the user opens while the launch still waits for
+    /// the server of the last project stays as the user opened it. It
+    /// is stored at once, also while the launch has not ended, so a
+    /// quit in that time keeps it.
+    @MainActor
+    func testNewerProjectWinsOverTheLaunch() async throws {
+        let sessions = SessionStore(defaults: defaults)
+        let lastPath = projectURL.path
+        sessions.save(
+            WorkbenchSession(
+                documentKind: .project,
+                path: lastPath,
+                target: WorkbenchSession.Target(kind: .symbol, value: "_main", limit: 250),
+                selectedAddress: Self.main,
+                surface: "hex",
+                filter: "nop",
+                back: [Self.far]
+            )
+        )
+        let expected = WorkbenchSession(
+            documentKind: .project,
+            path: otherProjectURL.path,
+            target: WorkbenchSession.Target(kind: .section, value: "__TEXT:__text", limit: 1000),
+            selectedAddress: Self.textStart
+        )
+        let servers = SessionServers()
+        servers.startGate.hold(lastPath)
+        let store = makeStore(servers)
+
+        let restore = Task { await store.restoreLastSession() }
+        let waits = await waitUntil { servers.startGate.isWaiting(lastPath) }
+        XCTAssertTrue(waits, "the server of the last project must be starting")
+
+        await store.openProject(otherProjectURL)
+        XCTAssertEqual(store.project?.id, otherProjectURL.path)
+        XCTAssertEqual(sessions.load(), expected, "stored while the launch still waits")
+
+        servers.startGate.release(lastPath)
+        let result = await restore.value
+
+        XCTAssertEqual(result, .notOpened)
+        XCTAssertEqual(servers.servers.count, 3)
+        XCTAssertEqual(servers.servers[1].startedProjects, [lastPath])
+        XCTAssertEqual(servers.servers[2].startedProjects, [otherProjectURL.path])
+        XCTAssertEqual(store.project?.id, otherProjectURL.path)
+        let client = try XCTUnwrap(servers.client(of: servers.servers[2]))
+        let decodes = await client.disassemblyRequests
+        XCTAssertEqual(decodes.map(\.target.value), ["__TEXT:__text"], "the place was not decoded")
+        XCTAssertEqual(store.disassembly?.target, "__TEXT:__text")
+        XCTAssertEqual(store.targetKind, .section)
+        XCTAssertEqual(store.symbolText, "")
+        XCTAssertEqual(store.limitText, "1000")
+        XCTAssertEqual(store.selectedInstructionAddress, Self.textStart)
+        XCTAssertEqual(store.instructionFilterText, "")
+        XCTAssertEqual(store.surfaceMode, .disassembly)
+        XCTAssertEqual(store.backAddressRoutes, [])
+        XCTAssertNil(store.bannerMessage)
+        XCTAssertFalse(store.isBusy)
+        XCTAssertEqual(sessions.load(), expected)
+    }
 
     /// A binary that the user opens while the launch still reopens the
     /// last one stays as the user opened it: no place, no stacks and no
@@ -802,6 +992,43 @@ private func waitUntil(_ condition: @MainActor () async -> Bool) async -> Bool {
 /// A request that a stand-in client can keep waiting for its answer.
 private enum SessionHeldRequest: Hashable, Sendable {
     case upload
+    /// The decode of a symbol target.
+    case symbolDecode
+}
+
+/// The project folders whose server does not get ready until the
+/// folder is released. The state is behind a lock, because a start
+/// reads it off the main thread.
+private final class SessionStartGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var held: Set<String> = []
+    private var waiting: Set<String> = []
+
+    func hold(_ path: String) {
+        lock.withLock { _ = held.insert(path) }
+    }
+
+    func release(_ path: String) {
+        lock.withLock { _ = held.remove(path) }
+    }
+
+    func isHeld(_ path: String) -> Bool {
+        lock.withLock { held.contains(path) }
+    }
+
+    func isWaiting(_ path: String) -> Bool {
+        lock.withLock { waiting.contains(path) }
+    }
+
+    func setWaiting(_ path: String, _ waits: Bool) {
+        lock.withLock {
+            if waits {
+                _ = waiting.insert(path)
+            } else {
+                _ = waiting.remove(path)
+            }
+        }
+    }
 }
 
 /// The image of the stand-in servers: one section of code.
@@ -831,6 +1058,8 @@ private func sessionSampleImage(fileName: String) -> ImageUploadResponse {
 private final class SessionServers {
     /// The requests that the clients made from now on keep waiting.
     var held: Set<SessionHeldRequest> = []
+    /// Holds the start of the servers of chosen project folders.
+    let startGate = SessionStartGate()
     private(set) var servers: [SessionServer] = []
     private var clients: [URL: SessionClient] = [:]
 
@@ -840,7 +1069,7 @@ private final class SessionServers {
 
     func makeServer() -> SessionServer {
         let url = URL(string: "http://127.0.0.1:\(32_000 + servers.count)/")!
-        let server = SessionServer(url: url)
+        let server = SessionServer(url: url, gate: startGate)
         servers.append(server)
         return server
     }
@@ -866,16 +1095,19 @@ private final class SessionServers {
     }
 }
 
-/// A server that starts at once. It keeps the project of each start.
-/// The store can stop a server from another thread than the one that
-/// starts it, so the state is behind a lock.
+/// A server that starts at once, or for a folder that the gate holds,
+/// when the folder is released or after about five seconds. It keeps
+/// the project of each start. The store can stop a server from another
+/// thread than the one that starts it, so the state is behind a lock.
 private final class SessionServer: DamselServerStarting, @unchecked Sendable {
     let url: URL
+    private let gate: SessionStartGate
     private let lock = NSLock()
     private var projects: [String?] = []
 
-    init(url: URL) {
+    init(url: URL, gate: SessionStartGate) {
         self.url = url
+        self.gate = gate
     }
 
     /// The project folder of each start, nil for a start without one.
@@ -890,6 +1122,15 @@ private final class SessionServer: DamselServerStarting, @unchecked Sendable {
     func start(project: URL?) async throws -> URL {
         let path = project?.path
         lock.withLock { projects.append(path) }
+        if let path, gate.isHeld(path) {
+            gate.setWaiting(path, true)
+            var turns = 0
+            while gate.isHeld(path), turns < 5000 {
+                try? await Task.sleep(nanoseconds: 1_000_000)
+                turns += 1
+            }
+            gate.setWaiting(path, false)
+        }
         return url
     }
 
@@ -901,7 +1142,8 @@ private final class SessionServer: DamselServerStarting, @unchecked Sendable {
 /// rows from the start of the code, a symbol decode with three rows
 /// from `_main`, and an address decode with three rows from the
 /// address. The symbol `_gone` is refused. It keeps every request. An
-/// upload can be made to wait until it is released.
+/// upload or the decode of a symbol can be made to wait until it is
+/// released or cancelled, for about five seconds at most.
 private actor SessionClient: WorkbenchAPIClient {
     private let session: SessionResponse
     /// The requests that wait until `release`.
@@ -924,15 +1166,18 @@ private actor SessionClient: WorkbenchAPIClient {
         waiting.contains(request)
     }
 
-    /// Waits while `request` is held. A cancelled wait throws.
+    /// Waits while `request` is held, for about five seconds at most.
+    /// A cancelled wait throws.
     private func waitWhileHeld(_ request: SessionHeldRequest) async throws {
         guard held.contains(request) else {
             return
         }
         waiting.insert(request)
         defer { waiting.remove(request) }
-        while held.contains(request) {
+        var turns = 0
+        while held.contains(request), turns < 5000 {
             try await Task.sleep(nanoseconds: 1_000_000)
+            turns += 1
         }
     }
 
@@ -956,6 +1201,7 @@ private actor SessionClient: WorkbenchAPIClient {
             guard payload.target.value != "_gone" else {
                 throw DamselClientError.invalidResponse
             }
+            try await waitWhileHeld(.symbolDecode)
             first = 0x1000004b8
         case .section:
             first = 0x100000460
