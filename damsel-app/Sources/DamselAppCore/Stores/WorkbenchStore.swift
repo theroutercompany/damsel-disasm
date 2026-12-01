@@ -100,6 +100,16 @@ public final class WorkbenchStore: ObservableObject {
             }
         }
     }
+    /// Shows the pseudocode beside the listing on the Disassembly
+    /// surface, with the selection linked both ways (MAC-F07).
+    @Published public var showsPseudocodeBesideListing = false {
+        didSet {
+            guard showsPseudocodeBesideListing != oldValue else {
+                return
+            }
+            defaults?.set(showsPseudocodeBesideListing, forKey: PseudocodeLink.splitDefaultsKey)
+        }
+    }
     /// The rows Find marks. Empty in Filter mode.
     @Published public private(set) var findMatches = FindMatches.empty
     /// The recent and the pinned queries of the search field (MAC-F20).
@@ -161,6 +171,7 @@ public final class WorkbenchStore: ObservableObject {
         self.defaults = defaults
         instructionSearchMode = Self.storedSearchMode(in: defaults)
         savedQueries = SavedQueries(defaults: defaults)
+        showsPseudocodeBesideListing = defaults.bool(forKey: PseudocodeLink.splitDefaultsKey)
     }
 
     init(
@@ -181,6 +192,7 @@ public final class WorkbenchStore: ObservableObject {
         if let defaults {
             instructionSearchMode = Self.storedSearchMode(in: defaults)
             savedQueries = SavedQueries(defaults: defaults)
+            showsPseudocodeBesideListing = defaults.bool(forKey: PseudocodeLink.splitDefaultsKey)
         }
     }
 
@@ -595,7 +607,7 @@ public final class WorkbenchStore: ObservableObject {
                 return .disabled("Select an instruction first.")
             }
             return .enabled
-        case .showDisassembly, .showPseudocode, .showGraph, .showHex:
+        case .showDisassembly, .showPseudocode, .showGraph, .showHex, .togglePseudocodeSplit:
             return .enabled
         }
     }
@@ -618,6 +630,77 @@ public final class WorkbenchStore: ObservableObject {
 
     public func showSurface(_ mode: SurfaceMode) {
         surfaceMode = mode
+    }
+
+    // MARK: - Listing beside pseudocode (MAC-F07)
+
+    /// True while the listing and the pseudocode show side by side.
+    public var isPseudocodeSplitVisible: Bool {
+        showsPseudocodeBesideListing && surfaceMode == .disassembly
+    }
+
+    /// Shows the pseudocode beside the listing, or hides it. The split
+    /// belongs to the Disassembly surface, so turning it on shows that
+    /// surface.
+    public func togglePseudocodeSplit() {
+        showsPseudocodeBesideListing.toggle()
+        if showsPseudocodeBesideListing {
+            surfaceMode = .disassembly
+        }
+    }
+
+    /// Decompiles when the split shows and has no pseudocode yet. It
+    /// sends no request when the split is hidden, when pseudocode is
+    /// loaded, or when there is no function target.
+    public func loadPseudocodeForSplitIfNeeded() async {
+        guard pseudocode == nil else {
+            return
+        }
+        await reloadPseudocodeForSplit()
+    }
+
+    /// Decompiles for the split when another listing comes on screen,
+    /// so the pseudocode follows the listing. It sends no request when
+    /// the split is hidden or when there is no function target. A change
+    /// of the selection inside one listing never calls it.
+    public func reloadPseudocodeForSplit() async {
+        guard isPseudocodeSplitVisible, loadedImage != nil, functionTarget != nil else {
+            return
+        }
+        await loadPseudocode()
+    }
+
+    /// The pseudocode lines whose source addresses contain the address
+    /// of the selected instruction.
+    public var highlightedPseudocodeLines: [Int] {
+        guard let lines = pseudocode?.lines else {
+            return []
+        }
+        return PseudocodeLink.highlightedLines(for: selectedInstructionAddress, in: lines)
+    }
+
+    /// Selects the instruction at the first source address of a
+    /// pseudocode line and brings it into view. A row of the current
+    /// listing is selected in place and is not a Back entry. Any other
+    /// address takes the jump path, which decodes it and records the
+    /// place it left. Returns false for a line without addresses and
+    /// when the jump did not happen.
+    @discardableResult
+    public func selectPseudocodeLine(_ line: PseudocodeLine) async -> Bool {
+        guard let address = PseudocodeLink.firstSourceAddress(of: line) else {
+            return false
+        }
+        if runningDecodeID == nil,
+           let instructions = disassembly?.instructions,
+           let row = PseudocodeLink.instructionRow(for: address, in: instructions) {
+            if !visibleInstructions.contains(where: { $0.address == address }) {
+                // The filter hides the row.
+                clearInstructionFilter()
+            }
+            selectionRevealRequest += 1
+            return selectInstruction(instructions[row])
+        }
+        return await jumpReportingResult(to: address)
     }
 
     public var disassemblyNeedsRefresh: Bool {

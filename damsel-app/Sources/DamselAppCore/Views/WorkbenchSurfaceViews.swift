@@ -4,6 +4,9 @@ import SwiftUI
 /// source-address gutter and an unknown-count badge.
 struct PseudocodePane: View {
     @ObservedObject var store: WorkbenchStore
+    /// True beside the listing (MAC-F07): a click on a line selects its
+    /// instruction, and the selected instruction marks its lines.
+    var linksSelection = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -12,6 +15,17 @@ struct PseudocodePane: View {
             content
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .onAppear {
+            if linksSelection {
+                Task { await store.loadPseudocodeForSplitIfNeeded() }
+            }
+        }
+        .onChange(of: store.disassembly?.target) { _, _ in
+            // Another listing is on screen: its pseudocode goes beside it.
+            if linksSelection {
+                Task { await store.reloadPseudocodeForSplit() }
+            }
+        }
     }
 
     private var surfaceHeader: some View {
@@ -54,7 +68,9 @@ struct PseudocodePane: View {
 
     @ViewBuilder
     private var content: some View {
-        if let pseudocode = store.pseudocode {
+        if let pseudocode = store.pseudocode, linksSelection {
+            linkedLines(pseudocode)
+        } else if let pseudocode = store.pseudocode {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(Array(pseudocode.lines.enumerated()), id: \.offset) { _, line in
@@ -77,6 +93,64 @@ struct PseudocodePane: View {
                 title: "No pseudocode loaded",
                 message: "Set a symbol or address target and press Decompile."
             )
+        }
+    }
+
+    /// The lines beside the listing. The lines that name the address of
+    /// the selected instruction are marked, and the first of them is
+    /// brought into view when the selection changes.
+    private func linkedLines(_ pseudocode: PseudocodeResponse) -> some View {
+        let marked = Set(store.highlightedPseudocodeLines)
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(pseudocode.lines.enumerated()), id: \.offset) { index, line in
+                        linkedLine(line, isMarked: marked.contains(index))
+                            .id(index)
+                    }
+                }
+                .padding(14)
+            }
+            .onChange(of: store.selectedInstructionAddress) { _, _ in
+                // Without an anchor the view moves only as far as it
+                // must, and not at all when the line shows already.
+                if let first = store.highlightedPseudocodeLines.first {
+                    proxy.scrollTo(first)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func linkedLine(_ line: PseudocodeLine, isMarked: Bool) -> some View {
+        let row = HStack(alignment: .top, spacing: 12) {
+            Text(line.addressLabel ?? "")
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .frame(width: 90, alignment: .trailing)
+            Text(line.text)
+                .font(.system(size: 12, design: .monospaced))
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(isMarked ? Color.accentColor.opacity(0.28) : Color.clear)
+        .contentShape(Rectangle())
+
+        let traits: AccessibilityTraits = isMarked ? [.isButton, .isSelected] : [.isButton]
+
+        if PseudocodeLink.firstSourceAddress(of: line) != nil {
+            row
+                .onTapGesture {
+                    Task { _ = await store.selectPseudocodeLine(line) }
+                }
+                .help("Click to select the instruction of this line")
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(traits)
+                .accessibilityAction {
+                    Task { _ = await store.selectPseudocodeLine(line) }
+                }
+        } else {
+            row
         }
     }
 }

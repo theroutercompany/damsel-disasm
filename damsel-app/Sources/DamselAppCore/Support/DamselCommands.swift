@@ -20,6 +20,7 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case showPseudocode = "view.show_pseudocode"
     case showGraph = "view.show_graph"
     case showHex = "view.show_hex"
+    case togglePseudocodeSplit = "view.toggle_pseudocode_split"
     case copySelectedAddress = "edit.copy_selected_address"
     case copySelectedInstruction = "edit.copy_selected_instruction"
     case copySelectedRow = "edit.copy_selected_row"
@@ -274,6 +275,13 @@ public enum DamselCommandRegistry {
             title: "Show Hex",
             menuPath: ["View"],
             shortcut: DamselCommandShortcut("4")
+        ),
+        // Shows the pseudocode beside the listing, or hides it (MAC-F07).
+        DamselCommandDescriptor(
+            id: .togglePseudocodeSplit,
+            title: "Pseudocode Beside Disassembly",
+            menuPath: ["View"],
+            shortcut: DamselCommandShortcut("2", modifiers: [.command, .option])
         ),
         DamselCommandDescriptor(
             id: .copySelectedAddress,

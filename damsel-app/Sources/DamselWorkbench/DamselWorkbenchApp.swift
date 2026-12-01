@@ -79,6 +79,9 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
             // The View menu checks the surface on screen.
             menuItem.state = store.surfaceMode == mode ? .on : .off
         }
+        if commandID == .togglePseudocodeSplit {
+            menuItem.state = store.showsPseudocodeBesideListing ? .on : .off
+        }
         menuItem.toolTip = availability.disabledReason
         return availability.isEnabled
     }
@@ -164,6 +167,11 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         }
         openMainWindow()
         store.showSurface(mode)
+    }
+
+    @objc private func togglePseudocodeSplit(_ sender: Any?) {
+        openMainWindow()
+        store.togglePseudocodeSplit()
     }
 
     /// Mouse buttons 4 and 5 and the swipe gesture go back and forward
@@ -396,6 +404,8 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         for commandID in [DamselCommandID.showDisassembly, .showPseudocode, .showGraph, .showHex] {
             menu.addItem(commandMenuItem(commandID, action: #selector(showSurface(_:))))
         }
+        menu.addItem(.separator())
+        menu.addItem(commandMenuItem(.togglePseudocodeSplit, action: #selector(togglePseudocodeSplit(_:))))
         return menu
     }
 

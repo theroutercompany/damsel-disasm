@@ -853,6 +853,7 @@ The current app has only a few shortcuts:
 - Command-Shift-F for Clear Instruction Filter
 - Command-G for Find Next
 - Command-Shift-G for Find Previous
+- Option-Command-2 for Pseudocode Beside Disassembly
 - Control-Option-Command-D for Copy Diagnostics (Option-Command-D shows and hides the Dock)
 
 This is a reasonable start, but Hopper-class use requires a complete keymap.
