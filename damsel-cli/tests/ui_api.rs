@@ -897,8 +897,8 @@ fn annotation_round_trip_and_undo() {
     };
     let entry = |kind: &str, value: &str| {
         serde_json::json!({
-            "object": "function:0x100000460",
-            "address": "0x100000460",
+            "object": "function:0x1000004b8",
+            "address": "0x1000004b8",
             "kind": kind,
             "value": value,
             "actor": "ui",
@@ -915,7 +915,7 @@ fn annotation_round_trip_and_undo() {
     assert_eq!(status, reqwest::StatusCode::OK, "{added}");
     assert_eq!(added["annotation"], entry("rename", "entry"));
     assert!(added["eventSeq"].is_i64());
-    assert!(add("0x100000460", "comment", "parses the arguments | first").0.is_success());
+    assert!(add("0x1000004b8", "comment", "parses the arguments | first").0.is_success());
     assert!(add("entry", "tag", "reviewed").0.is_success());
     let listed = list();
     assert_eq!(listed["count"], 3);
@@ -938,7 +938,7 @@ fn annotation_round_trip_and_undo() {
             .send()
             .expect("functions"),
     );
-    assert_eq!(functions["functions"][0]["address"], "0x100000460");
+    assert_eq!(functions["functions"][0]["address"], "0x1000004b8");
 
     // A second rename replaces the first.
     assert!(add("entry", "rename", "start").0.is_success());
@@ -950,7 +950,7 @@ fn annotation_round_trip_and_undo() {
     let remove = |kind: &str, value: &str| {
         send(
             client.delete(&url),
-            serde_json::json!({ "function": "0x100000460", "kind": kind, "value": value }),
+            serde_json::json!({ "function": "0x1000004b8", "kind": kind, "value": value }),
         )
     };
     let (status, removed) = remove("tag", "reviewed");
