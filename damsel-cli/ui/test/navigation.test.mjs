@@ -388,7 +388,16 @@ test("restore_state_try_catch", async () => {
 
   // Settings round-trip.
   const storage = fakeStorage();
-  const settings = { annotations: false, valueFlow: true, analysis: true, limit: "500" };
+  const settings = {
+    annotations: false,
+    valueFlow: true,
+    analysis: true,
+    limit: "500",
+    addressMode: "relative",
+    theme: "light",
+    fontSize: 13,
+    density: "compact",
+  };
   saveSettings(storage, settings);
   assert.deepEqual(loadSettings(storage), settings);
 
@@ -411,6 +420,26 @@ test("restore_state_try_catch", async () => {
     ),
     { ...DEFAULT_SETTINGS, valueFlow: true },
   );
+  assert.deepEqual(
+    loadSettings(
+      fakeStorage({
+        "damsel-settings": JSON.stringify({
+          addressMode: "upside-down",
+          theme: "pink",
+          fontSize: 40,
+          density: "airy",
+        }),
+      }),
+    ),
+    DEFAULT_SETTINGS,
+  );
+  for (const fontSize of [11, 19, 13.5, "14", null]) {
+    assert.equal(
+      loadSettings(fakeStorage({ "damsel-settings": JSON.stringify({ fontSize }) })).fontSize,
+      DEFAULT_SETTINGS.fontSize,
+      String(fontSize),
+    );
+  }
 
   // The loaded image and the last place come back only for the same server
   // launch: image ids of another launch name other files.
@@ -449,4 +478,45 @@ test("restore_state_try_catch", async () => {
   assert.deepEqual(loadRecent(throwingStorage, "kernel"), []);
   assert.deepEqual(loadRecent(null, "kernel"), []);
   assert.doesNotThrow(() => saveRecent(throwingStorage, "kernel", []));
+});
+
+test("address_forms", async () => {
+  const { ADDRESS_MODES, displayAddress } = await loadApp();
+
+  assert.deepEqual(ADDRESS_MODES, ["compact", "fixed", "relative"]);
+  const sections = [
+    { name: "__TEXT:__text", shortName: "__text", address: 0x100000460, size: 0x100 },
+    { name: "__TEXT:__stubs", shortName: "__stubs", address: "0x100000560", size: "0x20" },
+    { name: "__DATA:__bss", shortName: "__bss", address: "0xfffffff007004000", size: 16 },
+  ];
+
+  assert.equal(displayAddress(0x100000460, "compact", sections), "0x100000460");
+  assert.equal(displayAddress("0x100000460", "fixed", sections), "0x0000000100000460");
+  assert.equal(displayAddress("0xfffffff007004004", "fixed", sections), "0xfffffff007004004");
+  assert.equal(displayAddress(0, "fixed", sections), "0x0000000000000000");
+
+  // Relative to the section that holds the address; ends are exclusive.
+  assert.equal(displayAddress(0x100000460, "relative", sections), "__text+0x0");
+  assert.equal(displayAddress("0x1000004a4", "relative", sections), "__text+0x44");
+  assert.equal(displayAddress(0x10000055f, "relative", sections), "__text+0xff");
+  assert.equal(displayAddress(0x100000560, "relative", sections), "__stubs+0x0");
+  assert.equal(displayAddress("0xfffffff00700400f", "relative", sections), "__bss+0xf");
+  // Outside every section the full address is shown.
+  assert.equal(displayAddress("0xfffffff007004010", "relative", sections), "0xfffffff007004010");
+  assert.equal(displayAddress(0x10, "relative", sections), "0x10");
+  assert.equal(displayAddress(0x10, "relative", []), "0x10");
+  assert.equal(displayAddress(0x10, "relative", undefined), "0x10");
+  // A section without a short name uses its full name; a damaged one is skipped.
+  assert.equal(
+    displayAddress(0x20, "relative", [null, { address: "x" }, { name: "seg:sect", address: 0x20, size: 4 }]),
+    "seg:sect+0x0",
+  );
+
+  // No address in any mode; an unknown mode is the compact form.
+  for (const mode of ADDRESS_MODES) {
+    assert.equal(displayAddress("main", mode, sections), "n/a");
+    assert.equal(displayAddress(null, mode, sections), "n/a");
+    assert.equal(displayAddress(-1, mode, sections), "n/a");
+  }
+  assert.equal(displayAddress(0x10, "other", sections), "0x10");
 });
