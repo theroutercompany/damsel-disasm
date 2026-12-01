@@ -513,3 +513,44 @@ test("strings_browser_escapes_every_label", async () => {
     [0],
   );
 });
+
+test("strings_browser_keeps_emoji_and_mongolian_selectors", async () => {
+  const { stringDisplay } = await loadApp();
+  const cp = (...codes) => String.fromCodePoint(...codes);
+  const kept = (...codes) => assert.equal(stringDisplay(cp(...codes)), cp(...codes), codes.map((c) => c.toString(16)).join(" "));
+
+  // One presentation selector right after an emoji base is ordinary text:
+  // a heart, a warning sign, a keycap digit, a flag with a pride sign.
+  kept(0x49, 0x20, 0x2764, 0xfe0f, 0x20, 0x69, 0x74);
+  kept(0x26a0, 0xfe0f);
+  kept(0x31, 0xfe0f, 0x20e3);
+  kept(0x23, 0xfe0f, 0x20e3);
+  kept(0x2764, 0xfe0e);
+  // A joiner between two pictographs builds one emoji: a family, a flag, a
+  // person with a skin tone at work.
+  kept(0x1f468, 0x200d, 0x1f469, 0x200d, 0x1f467);
+  kept(0x1f3f3, 0xfe0f, 0x200d, 0x1f308);
+  kept(0x1f469, 0x1f3fd, 0x200d, 0x1f4bb);
+  // A Mongolian free variation selector right after a Mongolian letter.
+  kept(0x1820, 0x180b);
+  kept(0x1828, 0x180c);
+  kept(0x1822, 0x180f);
+
+  // Everywhere else they stay visible, runs included, so that no text can
+  // be hidden in them.
+  assert.equal(stringDisplay(cp(0x2764, 0xfe0f, 0xfe0f)), `${cp(0x2764, 0xfe0f)}\\u{fe0f}`);
+  assert.equal(stringDisplay(cp(0x2764, 0xfe00)), `${cp(0x2764)}\\u{fe00}`);
+  assert.equal(stringDisplay(cp(0x41, 0xfe01, 0xfe02)), "A\\u{fe01}\\u{fe02}");
+  assert.equal(stringDisplay(cp(0x61, 0xfe0f, 0x62)), "a\\u{fe0f}b");
+  assert.equal(stringDisplay(cp(0xfe0f)), "\\u{fe0f}");
+  assert.equal(stringDisplay(cp(0x2764, 0xe0100)), `${cp(0x2764)}\\u{e0100}`);
+  assert.equal(stringDisplay(cp(0x61, 0x200d, 0x62)), "a\\u{200d}b");
+  assert.equal(stringDisplay(cp(0x1f468, 0x200d)), `${cp(0x1f468)}\\u{200d}`);
+  assert.equal(stringDisplay(cp(0x200d, 0x1f469)), `\\u{200d}${cp(0x1f469)}`);
+  assert.equal(stringDisplay(cp(0x1f468, 0x200d, 0x200d, 0x1f469)), `${cp(0x1f468)}\\u{200d}\\u{200d}${cp(0x1f469)}`);
+  assert.equal(stringDisplay(cp(0x31, 0x200d, 0x1f469)), `1\\u{200d}${cp(0x1f469)}`);
+  assert.equal(stringDisplay(cp(0x1820, 0x180b, 0x180c)), `${cp(0x1820, 0x180b)}\\u{180c}`);
+  assert.equal(stringDisplay(cp(0x1820, 0x180e)), `${cp(0x1820)}\\u{180e}`);
+  assert.equal(stringDisplay(cp(0x61, 0x180b)), "a\\u{180b}");
+  assert.equal(stringDisplay(cp(0x2764, 0x180b)), `${cp(0x2764)}\\u{180b}`);
+});
