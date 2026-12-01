@@ -41,6 +41,11 @@ public enum InstructionComment {
         if let kind = string(fields["kind"]), let value = fields["value"] {
             return "\(kind): \(string(value) ?? value.compactDescription)"
         }
+        // The other kinds (relocation, jump table and binding evidence)
+        // carry many fields. The Inspector shows them in full.
+        if let type = string(fields["type"]) {
+            return type.replacingOccurrences(of: "_", with: " ")
+        }
         return annotation.compactDescription
     }
 

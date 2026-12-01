@@ -62,6 +62,11 @@ final class MacListingToolsTests: XCTestCase {
         XCTAssertEqual(InstructionComment.text(for: rows[0]), "")
         XCTAssertEqual(InstructionComment.text(for: rows[1]), "_helper; _printf (libSystem.B.dylib)")
         XCTAssertEqual(InstructionComment.text(for: rows[2]), "objc-selector: count; tail-call via x16")
+        // A kind with many fields is named, not printed in full.
+        XCTAssertEqual(
+            InstructionComment.text(for: .object(["type": .string("jump_table_candidate"), "entries": .unsigned(4)])),
+            "jump table candidate"
+        )
     }
 
     // MARK: - Operand highlight (MAC-F18)

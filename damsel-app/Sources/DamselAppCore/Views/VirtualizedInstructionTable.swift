@@ -56,6 +56,9 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         addColumn("opcode", title: "Opcode", width: 124, minWidth: 104, to: tableView)
         addColumn("instruction", title: "Instruction", width: 520, minWidth: 260, to: tableView)
         addColumn("comment", title: "Comment", width: 280, minWidth: 80, to: tableView)
+        // Only the Instruction column has the autoresizing mask, so it
+        // keeps following the window width with Comment after it.
+        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
 
         let menu = NSMenu()
         menu.delegate = context.coordinator
@@ -181,6 +184,8 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
 
         if dataChanged {
             tableView.reloadData()
+            // The old row numbers mean other instructions now.
+            tableView.deselectAll(nil)
         }
 
         context.coordinator.syncSelection(animated: scrollsToSelection)
@@ -288,7 +293,8 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             guard let tableView, tableView.numberOfColumns > 0 else {
                 return
             }
-            let visible = tableView.rows(in: tableView.visibleRect)
+            // The table also keeps rows ready just outside the visible part.
+            let visible = tableView.rows(in: tableView.visibleRect.union(tableView.preparedContentRect))
             guard visible.length > 0 else {
                 return
             }
