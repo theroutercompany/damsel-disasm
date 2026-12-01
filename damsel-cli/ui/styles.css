@@ -1468,3 +1468,73 @@ body[data-density="compact"] #instruction-rows .label-row td {
   outline: none;
   box-shadow: var(--focus);
 }
+
+/* References to the selected row: the list in the side pane. */
+.xref-head {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.xref-head .micro-label {
+  grid-column: 1 / -1;
+}
+
+.xref-target,
+.xref-message {
+  margin-top: 8px;
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
+.xref-target {
+  color: var(--text-strong);
+}
+
+.xref-message {
+  color: var(--text-muted);
+}
+
+.xref-message:empty {
+  display: none;
+}
+
+.xref-wider {
+  width: auto;
+  max-width: 100%;
+  margin-top: 6px;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+  /* Symbols are case-sensitive. */
+  letter-spacing: normal;
+  text-transform: none;
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+}
+
+#xref-list {
+  margin-top: 8px;
+  /* Room for the focus ring inside the scrolling box. */
+  padding: 2px;
+}
+
+.xref-item {
+  /* In a narrow pane the function goes below the address. */
+  flex-wrap: wrap;
+  row-gap: 0;
+  border-left: 2px solid transparent;
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+.xref-item[aria-current="true"] {
+  border-left-color: var(--highlight-edge);
+  background: var(--highlight);
+}
+
+.xref-kind {
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.xref-item .recent-label {
+  max-width: 100%;
+}
