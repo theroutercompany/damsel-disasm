@@ -780,7 +780,7 @@ mod tests {
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).expect("chmod");
         assert!(trusted_dir(&project, Some(own)));
 
-        // A link is followed, and its target is what is judged.
+        // A link is never trusted, whatever it points at.
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).expect("chmod");
         let link = base.join("link");
         std::os::unix::fs::symlink(&project, &link).expect("link");
@@ -809,6 +809,19 @@ mod tests {
         let found = beside_project(&other.join("lib.so")).expect("a project");
         assert_eq!(found, kept.canonicalize().expect("real path"));
         assert!(beside_project(&base.join("kept/none")).is_none());
+
+        // The check judges the path it is given, link by link, and does
+        // not look it up again: a directory on the way that is a link
+        // (here to a trusted directory, which another user could repoint
+        // after the check) makes the path untrusted.
+        let own = std::fs::metadata(&found).expect("metadata").uid();
+        if trusted_dir(&found, Some(own)) {
+            let swapped = base.join("swapped");
+            std::os::unix::fs::symlink(base.join("kept"), &swapped).expect("link");
+            assert!(!trusted_dir(&swapped.join("lib.so.damsel"), Some(own)));
+            assert!(!trusted_dir(&other.join("lib.so.damsel"), Some(own)));
+            assert!(!trusted_dir(std::path::Path::new("relative/dir"), Some(own)));
+        }
         std::fs::remove_dir_all(&base).expect("remove");
     }
     use std::os::unix::fs::MetadataExt;
