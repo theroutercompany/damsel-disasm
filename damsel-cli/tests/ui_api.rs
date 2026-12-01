@@ -1109,3 +1109,206 @@ fn ui_project_functions_of_a_window() {
     assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The resolve route: an address or an expression answers the function
+/// that holds it, the offset into the function, the segment and the
+/// section.
+#[test]
+fn ui_project_resolve_address_and_expr() {
+    let server = UiServer::spawn();
+    let client = server.client();
+    let dir = std::env::temp_dir().join(format!("damsel-ui-resolve-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+    let project = analyze_fixture(&dir, "arm64-stripped");
+    let project_id = encode_segment(&project.display().to_string());
+    let url = format!("{}/api/projects/{project_id}/resolve", server.base_url);
+    let resolve = |query: &[(&str, &str)]| {
+        let response = client.get(&url).query(query).send().expect("resolve request");
+        (response.status().as_u16(), parse_json(response))
+    };
+    let answer = |query: &[(&str, &str)]| {
+        let (status, body) = resolve(query);
+        assert_eq!(status, 200, "{query:?}: {body}");
+        body
+    };
+    let refused = |query: &[(&str, &str)], status: u16, code: &str| {
+        let (got, body) = resolve(query);
+        assert_eq!(got, status, "{query:?}: {body}");
+        assert_eq!(body["code"], code, "{query:?}: {body}");
+    };
+
+    // An address inside `_main`.
+    let in_main = serde_json::json!({
+        "address": "0x1000004dc",
+        "function": {
+            "address": "0x1000004b8",
+            "name": "_main",
+            "rename": null,
+            "offset": "0x24",
+        },
+        "segment": "__TEXT",
+        "section": "__TEXT:__text",
+    });
+    assert_eq!(answer(&[("address", "0x1000004dc")]), in_main);
+
+    // The same place as an expression: a name and an offset in hex or
+    // decimal, a plain address, an address and an offset.
+    for expr in [
+        "_main+0x24",
+        "_main+36",
+        " _main + 0x24 ",
+        "0x1000004dc",
+        "4294968540",
+        "0x1000004b8+0x24",
+        "0x1000004e0-4",
+    ] {
+        assert_eq!(answer(&[("expr", expr)]), in_main, "{expr}");
+    }
+    // A `+` that was not percent-encoded reaches the server as a space.
+    let unencoded = client
+        .get(format!("{url}?expr=_main+0x24"))
+        .send()
+        .expect("unencoded plus");
+    assert_eq!(unencoded.status().as_u16(), 200);
+    assert_eq!(parse_json(unencoded), in_main);
+
+    // A function start, by name and by address.
+    let main_start = answer(&[("expr", "_main")]);
+    assert_eq!(main_start["address"], "0x1000004b8");
+    assert_eq!(main_start["function"]["address"], "0x1000004b8");
+    assert_eq!(main_start["function"]["offset"], "0x0");
+    assert_eq!(wire_u64(&main_start["function"]["offset"]), 0);
+    assert_eq!(answer(&[("address", "0x1000004b8")]), main_start);
+
+    // The function without a name: by address, and by a negative offset
+    // from the next function.
+    let unnamed = serde_json::json!({
+        "address": "0x1000004a4",
+        "function": {
+            "address": "0x1000004a0",
+            "name": null,
+            "rename": null,
+            "offset": "0x4",
+        },
+        "segment": "__TEXT",
+        "section": "__TEXT:__text",
+    });
+    assert_eq!(answer(&[("address", "0x1000004a4")]), unnamed);
+    assert_eq!(answer(&[("expr", "_main-0x14")]), unnamed);
+    let exported = answer(&[("expr", "_exported_sum+8")]);
+    assert_eq!(exported["address"], "0x100000468");
+    assert_eq!(exported["function"]["name"], "_exported_sum");
+
+    // A rename made through the annotation route is a name, and shows.
+    let rename = |function: &str, value: &str| {
+        let response = client
+            .post(format!(
+                "{}/api/projects/{project_id}/annotations",
+                server.base_url
+            ))
+            .json(&serde_json::json!({ "function": function, "kind": "rename", "value": value }))
+            .send()
+            .expect("rename");
+        assert!(response.status().is_success(), "{response:?}");
+    };
+    rename("_main", "entry");
+    rename("0x1000004a0", "helper");
+    let renamed = serde_json::json!({
+        "address": "0x1000004dc",
+        "function": {
+            "address": "0x1000004b8",
+            "name": "_main",
+            "rename": "entry",
+            "offset": "0x24",
+        },
+        "segment": "__TEXT",
+        "section": "__TEXT:__text",
+    });
+    assert_eq!(answer(&[("expr", "entry+0x24")]), renamed);
+    assert_eq!(answer(&[("address", "0x1000004dc")]), renamed);
+    // The symbol's own name still resolves.
+    assert_eq!(answer(&[("expr", "_main+0x24")]), renamed);
+    let helper = answer(&[("expr", "helper+4")]);
+    assert_eq!(helper["address"], "0x1000004a4");
+    assert_eq!(
+        helper["function"],
+        serde_json::json!({
+            "address": "0x1000004a0",
+            "name": null,
+            "rename": "helper",
+            "offset": "0x4",
+        })
+    );
+
+    // An address in a segment but in no function and no section.
+    let header = answer(&[("address", "0x10")]);
+    assert_eq!(header["address"], "0x10");
+    assert!(header["function"].is_null(), "{header}");
+    assert!(header["section"].is_null(), "{header}");
+    assert_eq!(header["segment"], "__PAGEZERO");
+    let gap = answer(&[("address", "0x100000010")]);
+    assert!(gap["function"].is_null(), "{gap}");
+    assert!(gap["section"].is_null(), "{gap}");
+    assert_eq!(gap["segment"], "__TEXT");
+    // Past the last function's section: in no function.
+    let stubs = answer(&[("address", "0x1000004f4")]);
+    assert!(stubs["function"].is_null(), "{stubs}");
+    assert_eq!(stubs["section"], "__TEXT:__stubs");
+
+    // Exactly one of the two parameters.
+    refused(&[], 400, "invalid_args");
+    refused(
+        &[("address", "0x1000004dc"), ("expr", "_main")],
+        400,
+        "invalid_args",
+    );
+    // A malformed address or expression.
+    refused(&[("address", "nope")], 400, "invalid_args");
+    refused(&[("address", "_main")], 400, "invalid_args");
+    refused(&[("address", "0x1ffffffffffffffff")], 400, "invalid_args");
+    refused(&[("expr", "")], 400, "invalid_args");
+    refused(&[("expr", "_main+")], 400, "invalid_args");
+    refused(&[("expr", "_main+0xzz")], 400, "invalid_args");
+    refused(&[("expr", "0xzz")], 400, "invalid_args");
+    // An offset that leaves the 64-bit address space.
+    refused(&[("expr", "0xffffffffffffffff+1")], 400, "invalid_args");
+    refused(&[("expr", "0x10-0x11")], 400, "invalid_args");
+    refused(
+        &[("expr", "_main+0xffffffffffffffff")],
+        400,
+        "invalid_args",
+    );
+    // An expression over the length limit.
+    let long = format!("_main+{}", "0".repeat(1024));
+    refused(&[("expr", &long)], 400, "invalid_args");
+    // A name the project does not know.
+    refused(&[("expr", "_nope")], 404, "symbol_not_found");
+    refused(&[("expr", "_nope+4")], 404, "symbol_not_found");
+    // An address outside every segment of the image.
+    refused(
+        &[("address", "0xffffffffffff0000")],
+        404,
+        "address_unmapped",
+    );
+    refused(&[("expr", "_main+0x10000000")], 404, "address_unmapped");
+
+    // An id that is not an analysed project.
+    let missing = client
+        .get(format!(
+            "{}/api/projects/{}/resolve?address=0x1000004dc",
+            server.base_url,
+            encode_segment(&dir.join("absent.damsel").display().to_string())
+        ))
+        .send()
+        .expect("unknown project");
+    assert_eq!(missing.status().as_u16(), 404);
+    assert_eq!(parse_json(missing)["code"], "project_not_found");
+}
