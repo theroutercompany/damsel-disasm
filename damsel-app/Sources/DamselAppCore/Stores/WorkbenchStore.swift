@@ -100,10 +100,22 @@ public final class WorkbenchStore: ObservableObject {
             }
         }
     }
+    /// Shows the pseudocode beside the listing on the Disassembly
+    /// surface, with the selection linked both ways (MAC-F07).
+    @Published public var showsPseudocodeBesideListing = false {
+        didSet {
+            guard showsPseudocodeBesideListing != oldValue else {
+                return
+            }
+            defaults?.set(showsPseudocodeBesideListing, forKey: PseudocodeLink.splitDefaultsKey)
+        }
+    }
     /// The rows Find marks. Empty in Filter mode.
     @Published public private(set) var findMatches = FindMatches.empty
     /// The recent and the pinned queries of the search field (MAC-F20).
     @Published public private(set) var savedQueries = SavedQueries()
+    /// The bookmarks of the loaded binary, in address order (MAC-F11).
+    @Published public private(set) var bookmarks = BookmarkList()
     @Published public private(set) var selectedInstructionAddress: UInt64?
     /// Counts the jumps that selected a row of the current listing. The
     /// table brings the selected row into view when this changes, also
@@ -135,6 +147,11 @@ public final class WorkbenchStore: ObservableObject {
     private var progressOperationID: Int?
     /// The newest request per surface; an older surface result is dropped.
     private var latestSurfaceRequests: [SurfaceMode: Int] = [:]
+    /// The target of the listing the pseudocode was decompiled for. Nil
+    /// when the pseudocode was decompiled for something else than the
+    /// listing that was on screen. The split shows pseudocode only
+    /// beside its own listing (MAC-F07).
+    private var pseudocodeListingTarget: String?
     private var lastDisassemblyRequest: DisasmAPIRequest?
     private var activeAddressRoute: UInt64?
     /// The controls a running jump replaced, keyed by the jump's
@@ -149,18 +166,27 @@ public final class WorkbenchStore: ObservableObject {
     /// client that fetches them. `TargetPreview.swift` holds the logic.
     let targetPreviews = TargetPreviewCache()
     var targetPreviewClient: (any WorkbenchAPIClient)? { client }
+    /// The file that keeps the bookmarks of each binary. Nil keeps them
+    /// in memory only.
+    private let bookmarkStore: BookmarkStore?
+    /// The loaded binary in the bookmark file. Nil when the binary could
+    /// not be read, so its bookmarks stay in memory.
+    private var bookmarkFileKey: BookmarkFileKey?
 
     public init(
         serverProcess: DamselServerProcess = DamselServerProcess(),
         recordRecentDocument: @escaping (URL) -> Void = { _ in },
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        bookmarkStore: BookmarkStore? = BookmarkStore.standard
     ) {
         self.serverProcess = serverProcess
         validatesLocalFiles = true
         self.recordRecentDocument = recordRecentDocument
         self.defaults = defaults
+        self.bookmarkStore = bookmarkStore
         instructionSearchMode = Self.storedSearchMode(in: defaults)
         savedQueries = SavedQueries(defaults: defaults)
+        showsPseudocodeBesideListing = defaults.bool(forKey: PseudocodeLink.splitDefaultsKey)
     }
 
     init(
@@ -169,7 +195,8 @@ public final class WorkbenchStore: ObservableObject {
         loadedImage: ImageUploadResponse? = nil,
         validatesLocalFiles: Bool = false,
         recordRecentDocument: @escaping (URL) -> Void = { _ in },
-        defaults: UserDefaults? = nil
+        defaults: UserDefaults? = nil,
+        bookmarkStore: BookmarkStore? = nil
     ) {
         self.serverProcess = serverProcess
         self.client = client
@@ -177,10 +204,12 @@ public final class WorkbenchStore: ObservableObject {
         self.validatesLocalFiles = validatesLocalFiles
         self.recordRecentDocument = recordRecentDocument
         self.defaults = defaults
+        self.bookmarkStore = bookmarkStore
         selectedSection = loadedImage?.defaultSection ?? loadedImage?.sections.first?.name ?? ""
         if let defaults {
             instructionSearchMode = Self.storedSearchMode(in: defaults)
             savedQueries = SavedQueries(defaults: defaults)
+            showsPseudocodeBesideListing = defaults.bool(forKey: PseudocodeLink.splitDefaultsKey)
         }
     }
 
@@ -595,7 +624,25 @@ public final class WorkbenchStore: ObservableObject {
                 return .disabled("Select an instruction first.")
             }
             return .enabled
-        case .showDisassembly, .showPseudocode, .showGraph, .showHex:
+        case .showDisassembly, .showPseudocode, .showGraph, .showHex, .togglePseudocodeSplit:
+            return .enabled
+        case .toggleBookmark:
+            guard selectedInstruction != nil else {
+                return .disabled("Select an instruction first.")
+            }
+            return .enabled
+        case .renameBookmark:
+            guard selectedInstruction != nil else {
+                return .disabled("Select an instruction first.")
+            }
+            guard selectedBookmark != nil else {
+                return .disabled("Bookmark the selected instruction first.")
+            }
+            return .enabled
+        case .nextBookmark, .previousBookmark:
+            guard !bookmarks.isEmpty else {
+                return .disabled("Add a bookmark first.")
+            }
             return .enabled
         }
     }
@@ -618,6 +665,238 @@ public final class WorkbenchStore: ObservableObject {
 
     public func showSurface(_ mode: SurfaceMode) {
         surfaceMode = mode
+    }
+
+    // MARK: - Listing beside pseudocode (MAC-F07)
+
+    /// True while the listing and the pseudocode show side by side.
+    public var isPseudocodeSplitVisible: Bool {
+        showsPseudocodeBesideListing && surfaceMode == .disassembly
+    }
+
+    /// Shows the pseudocode beside the listing, or hides it. The split
+    /// belongs to the Disassembly surface, so turning it on shows that
+    /// surface.
+    public func togglePseudocodeSplit() {
+        showsPseudocodeBesideListing.toggle()
+        if showsPseudocodeBesideListing {
+            surfaceMode = .disassembly
+        }
+    }
+
+    /// True when the pseudocode was decompiled for the listing on
+    /// screen.
+    private var pseudocodeBelongsToListing: Bool {
+        guard pseudocode != nil, let recorded = pseudocodeListingTarget else {
+            return false
+        }
+        return recorded == disassembly?.target
+    }
+
+    /// The pseudocode the split shows: only the one that was decompiled
+    /// for the listing on screen. The Pseudocode surface shows
+    /// `pseudocode`, whatever it was decompiled for.
+    public var pseudocodeForSplit: PseudocodeResponse? {
+        pseudocodeBelongsToListing ? pseudocode : nil
+    }
+
+    /// The target the split decompiles without being asked: the symbol
+    /// of a symbol listing. The server ends the pseudocode of a symbol
+    /// at the end of its function. For an address and for a section it
+    /// decompiles to the end of the section, which is costly, so beside
+    /// those listings the pane keeps its Decompile button.
+    private var splitAutomaticTarget: DisasmTarget? {
+        guard let target = lastDisassemblyRequest?.target, target.kind == .symbol else {
+            return nil
+        }
+        return target
+    }
+
+    /// True when a Decompile from the controls asks for the code of the
+    /// listing on screen. The section control decompiles at the selected
+    /// instruction, which is a row of the listing. A symbol or an
+    /// address control must name the target of the listing itself.
+    private var controlsDecompileTheListing: Bool {
+        guard let listing = lastDisassemblyRequest?.target, let target = functionTarget else {
+            return false
+        }
+        if targetKind == .section {
+            return true
+        }
+        return target.kind == listing.kind && target.value == listing.value
+    }
+
+    /// Decompiles when the split shows without the pseudocode of the
+    /// listing on screen. It sends no request when the split is hidden
+    /// or when that pseudocode is loaded already.
+    public func loadPseudocodeForSplitIfNeeded() async {
+        guard !pseudocodeBelongsToListing else {
+            return
+        }
+        await reloadPseudocodeForSplit()
+    }
+
+    /// Decompiles the symbol of the listing when another listing comes
+    /// on screen, so the pseudocode of the split follows the listing. It
+    /// sends no request when the split is hidden and beside an address
+    /// or a section listing. Pseudocode of another listing stays loaded
+    /// for the Pseudocode surface; the split does not show it. A change
+    /// of the selection inside one listing never calls this.
+    public func reloadPseudocodeForSplit() async {
+        guard isPseudocodeSplitVisible, loadedImage != nil, let target = splitAutomaticTarget else {
+            return
+        }
+        await loadPseudocode(listingTarget: target)
+    }
+
+    /// The pseudocode lines whose source addresses contain the address
+    /// of the selected instruction.
+    public var highlightedPseudocodeLines: [Int] {
+        guard let lines = pseudocodeForSplit?.lines else {
+            return []
+        }
+        return PseudocodeLink.highlightedLines(for: selectedInstructionAddress, in: lines)
+    }
+
+    /// Selects the instruction at the first source address of a
+    /// pseudocode line and brings it into view. A row of the current
+    /// listing is selected in place and is not a Back entry. Any other
+    /// address takes the jump path, which decodes it and records the
+    /// place it left. Returns false for a line without addresses and
+    /// when the jump did not happen.
+    @discardableResult
+    public func selectPseudocodeLine(_ line: PseudocodeLine) async -> Bool {
+        guard let address = PseudocodeLink.firstSourceAddress(of: line) else {
+            return false
+        }
+        if runningDecodeID == nil,
+           let instructions = disassembly?.instructions,
+           let row = PseudocodeLink.instructionRow(for: address, in: instructions) {
+            if !visibleInstructions.contains(where: { $0.address == address }) {
+                // The filter hides the row.
+                clearInstructionFilter()
+            }
+            selectionRevealRequest += 1
+            return selectInstruction(instructions[row])
+        }
+        return await jumpReportingResult(to: address)
+    }
+
+    // MARK: - Bookmarks (MAC-F11)
+
+    /// The bookmark of the selected instruction, nil when it has none.
+    public var selectedBookmark: Bookmark? {
+        guard let instruction = selectedInstruction else {
+            return nil
+        }
+        return bookmarks.bookmark(at: instruction.address)
+    }
+
+    /// Adds a bookmark on the instruction, or removes the one it has.
+    /// A new bookmark takes the symbol of the address as its name, else
+    /// the address. Returns true when the instruction has a bookmark
+    /// afterwards.
+    @discardableResult
+    public func toggleBookmark(on instruction: InstructionRow) -> Bool {
+        let name = BookmarkList.defaultName(
+            for: instruction,
+            blocks: disassembly?.analysis?.basicBlocks ?? []
+        )
+        var updated = bookmarks
+        let added = updated.toggle(address: instruction.address, defaultName: name)
+        bookmarks = updated
+        saveBookmarks()
+        return added
+    }
+
+    /// Toggles the bookmark of the selected instruction. Returns false
+    /// when no instruction is selected and when the bookmark was removed.
+    @discardableResult
+    public func toggleBookmarkOnSelection() -> Bool {
+        guard let instruction = selectedInstruction else {
+            return false
+        }
+        return toggleBookmark(on: instruction)
+    }
+
+    /// Returns true when the bookmark has another name afterwards.
+    @discardableResult
+    public func renameBookmark(at address: UInt64, to name: String) -> Bool {
+        var updated = bookmarks
+        guard updated.rename(address: address, to: name) else {
+            return false
+        }
+        bookmarks = updated
+        saveBookmarks()
+        return true
+    }
+
+    /// Goes to the next or the previous bookmark in address order, seen
+    /// from the selected instruction. The step wraps around at the ends.
+    /// A row of the current listing is selected in place and brought
+    /// into view, and is not a Back entry, as a Find step. Any other
+    /// address takes the jump path, which decodes it and records the
+    /// place it left. Returns false when there is no bookmark or the
+    /// jump did not happen.
+    @discardableResult
+    public func selectBookmark(_ direction: FindDirection) async -> Bool {
+        let current = selectedInstruction?.address
+        let target: Bookmark?
+        switch direction {
+        case .next:
+            target = bookmarks.next(after: current)
+        case .previous:
+            target = bookmarks.previous(before: current)
+        }
+        guard let target else {
+            return false
+        }
+        if runningDecodeID == nil,
+           let row = disassembly?.instructions.first(where: { $0.address == target.address }) {
+            if !visibleInstructions.contains(where: { $0.address == target.address }) {
+                // The filter hides the row.
+                clearInstructionFilter()
+            }
+            selectionRevealRequest += 1
+            return selectInstruction(row)
+        }
+        return await jumpReportingResult(to: target.address)
+    }
+
+    /// Writes the bookmarks of the loaded binary. A failed write keeps
+    /// them in memory and shows no message.
+    private func saveBookmarks() {
+        guard let bookmarkStore, let bookmarkFileKey else {
+            return
+        }
+        bookmarkStore.save(bookmarks, for: bookmarkFileKey)
+    }
+
+    /// Reads the bookmarks the binary had when it was last open, off
+    /// the main actor. They are shown only while the image they were
+    /// read for is still the loaded one.
+    private func restoreBookmarks(
+        for key: BookmarkFileKey,
+        imageId: String,
+        from bookmarkStore: BookmarkStore
+    ) async {
+        let stored = await Self.readBookmarks(for: key, from: bookmarkStore)
+        guard loadedImage?.imageId == imageId, bookmarkFileKey == key else {
+            return
+        }
+        bookmarks = stored
+    }
+
+    /// The key of the binary as it is on disk now.
+    nonisolated private static func readBookmarkFileKey(for url: URL) async -> BookmarkFileKey? {
+        BookmarkFileKey.make(for: url)
+    }
+
+    nonisolated private static func readBookmarks(
+        for key: BookmarkFileKey,
+        from bookmarkStore: BookmarkStore
+    ) async -> BookmarkList {
+        bookmarkStore.load(for: key)
     }
 
     public var disassemblyNeedsRefresh: Bool {
@@ -709,6 +988,16 @@ public final class WorkbenchStore: ObservableObject {
             }
         }
 
+        // The key describes the file that is uploaded, so it is read
+        // before the upload starts.
+        var loadedBookmarkKey: BookmarkFileKey?
+        if bookmarkStore != nil {
+            loadedBookmarkKey = await Self.readBookmarkFileKey(for: url)
+            guard requestID == loadRequestID else {
+                return
+            }
+        }
+
         await bootstrap()
         guard let client else {
             return
@@ -736,6 +1025,13 @@ public final class WorkbenchStore: ObservableObject {
             resetForLoadedImage(upload, url: url)
             recordRecentDocument(url)
             statusText = "\(upload.fileName) · \(upload.architecture) · \(upload.sections.count) sections"
+            if let bookmarkStore, let loadedBookmarkKey {
+                bookmarkFileKey = loadedBookmarkKey
+                await restoreBookmarks(for: loadedBookmarkKey, imageId: upload.imageId, from: bookmarkStore)
+                guard requestID == loadRequestID else {
+                    return
+                }
+            }
             try await runDisassembly()
         } catch {
             guard requestID == loadRequestID else {
@@ -774,9 +1070,30 @@ public final class WorkbenchStore: ObservableObject {
 
     /// Load the pseudocode surface (plan feature 20b).
     public func loadPseudocode() async {
-        await loadFunctionSurface(.pseudocode) { client, imageId, request in
+        await loadPseudocode(listingTarget: nil)
+    }
+
+    /// Decompiles `listingTarget`, the target of the listing on screen,
+    /// or the target of the controls when it is nil. The result is tied
+    /// to the listing that is on screen now only when it was decompiled
+    /// for that listing, so a listing that comes later, or pseudocode of
+    /// another target, never counts as belonging (MAC-F07).
+    private func loadPseudocode(listingTarget: DisasmTarget?) async {
+        let target: (kind: TargetKind, value: String)?
+        let recordedTarget: String?
+        if let listingTarget {
+            target = (kind: listingTarget.kind, value: listingTarget.value)
+            recordedTarget = disassembly?.target
+        } else {
+            target = functionTarget
+            recordedTarget = controlsDecompileTheListing ? disassembly?.target : nil
+        }
+        await loadFunctionSurface(.pseudocode, target: target) { client, imageId, request in
             try await client.decompile(imageId: imageId, request: request)
-        } into: { self.pseudocode = $0 }
+        } into: { payload in
+            self.pseudocode = payload
+            self.pseudocodeListingTarget = recordedTarget
+        }
     }
 
     /// Load the graph surface (plan feature 20c).
@@ -788,6 +1105,7 @@ public final class WorkbenchStore: ObservableObject {
 
     private func loadFunctionSurface<T: Sendable>(
         _ surface: SurfaceMode,
+        target requestedTarget: (kind: TargetKind, value: String)? = nil,
         fetch: @escaping @MainActor (any WorkbenchAPIClient, String, DisasmAPIRequest) async throws -> T,
         into assign: (T) -> Void
     ) async {
@@ -795,7 +1113,7 @@ public final class WorkbenchStore: ObservableObject {
             bannerMessage = "Load a Mach-O first."
             return
         }
-        guard let target = functionTarget else {
+        guard let target = requestedTarget ?? functionTarget else {
             bannerMessage = "Enter a symbol or address target for this surface."
             return
         }
@@ -845,6 +1163,11 @@ public final class WorkbenchStore: ObservableObject {
     ) async {
         await bootstrap()
         guard let client, let imageId = loadedImage?.imageId else { return }
+        // A newer request for a surface replaces the one that still
+        // runs, so the server does not finish work nobody waits for.
+        if let previous = latestSurfaceRequests[surface] {
+            requestCancellers[previous]?()
+        }
         let requestID = beginBusy()
         latestSurfaceRequests[surface] = requestID
         defer { endBusy(requestID) }
@@ -1038,6 +1361,14 @@ public final class WorkbenchStore: ObservableObject {
             return false
         }
         pushAddressRouteForNavigation(from: source, to: address, clearsForward: true)
+        // The filter stays through a decode and can hide the address in
+        // the new listing, as it can in the listing that was there.
+        if let row = disassembly?.instructions.first(where: { $0.address == address }),
+           !visibleInstructions.contains(where: { $0.address == address }) {
+            clearInstructionFilter()
+            selectionRevealRequest += 1
+            selectInstruction(row)
+        }
         return true
     }
 
@@ -1385,6 +1716,7 @@ public final class WorkbenchStore: ObservableObject {
         instructionFilterText = ""
         disassembly = nil
         pseudocode = nil
+        pseudocodeListingTarget = nil
         cfg = nil
         hexData = nil
         hexHighlight = nil
@@ -1396,6 +1728,8 @@ public final class WorkbenchStore: ObservableObject {
         forwardAddressRoutes = []
         activeAddressRoute = nil
         targetPreviews.reset()
+        bookmarks = BookmarkList()
+        bookmarkFileKey = nil
     }
 
     private func recordRecentRoute(for request: DisasmAPIRequest, fallbackAddress: UInt64?) {

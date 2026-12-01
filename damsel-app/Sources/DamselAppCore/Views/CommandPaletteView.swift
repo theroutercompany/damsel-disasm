@@ -20,7 +20,8 @@ struct CommandPaletteView: View {
             recentRoutes: store.recentRoutes,
             sections: store.loadedImage?.sections ?? [],
             instructions: store.visibleInstructions,
-            analysis: store.disassembly?.analysis
+            analysis: store.disassembly?.analysis,
+            bookmarks: store.bookmarks.items
         ) { commandID in
             store.commandAvailability(for: commandID)
         }
@@ -105,6 +106,8 @@ struct CommandPaletteView: View {
             CommandPaletteAddressRow(result: result) { run(entry) }
         case .workbenchRoute(let result):
             CommandPaletteWorkbenchRouteRow(result: result) { run(entry) }
+        case .bookmark(let result):
+            CommandPaletteBookmarkRow(result: result) { run(entry) }
         case .recentRoute(let result):
             CommandPaletteRecentRouteRow(result: result) { run(entry) }
         case .basicBlock(let result):
@@ -132,6 +135,8 @@ struct CommandPaletteView: View {
             jumpToAddress(result.address.rawValue)
         case .workbenchRoute(let result):
             jumpToAddress(result.route.address)
+        case .bookmark(let result):
+            jumpToAddress(result.bookmark.address)
         case .recentRoute(let result):
             jumpToAddress(result.address)
         case .basicBlock(let result):
@@ -305,6 +310,36 @@ private struct CommandPaletteWorkbenchRouteRow: View {
         }
         .buttonStyle(.plain)
         .help(result.route.rawValue)
+    }
+}
+
+private struct CommandPaletteBookmarkRow: View {
+    let result: DamselBookmarkPaletteResult
+    let perform: () -> Void
+
+    var body: some View {
+        Button(action: perform) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Image(systemName: "bookmark.fill")
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(result.title)
+                        .font(.system(.body, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(result.subtitle)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(Color.secondary)
+                }
+
+                Spacer(minLength: 12)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Jump to \(DamselFormat.address(result.bookmark.address))")
     }
 }
 

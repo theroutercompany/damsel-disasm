@@ -16,10 +16,15 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case findPrevious = "navigation.find_previous"
     case followTarget = "navigation.follow_target"
     case showInHex = "navigation.show_in_hex"
+    case toggleBookmark = "navigation.toggle_bookmark"
+    case renameBookmark = "navigation.rename_bookmark"
+    case nextBookmark = "navigation.next_bookmark"
+    case previousBookmark = "navigation.previous_bookmark"
     case showDisassembly = "view.show_disassembly"
     case showPseudocode = "view.show_pseudocode"
     case showGraph = "view.show_graph"
     case showHex = "view.show_hex"
+    case togglePseudocodeSplit = "view.toggle_pseudocode_split"
     case copySelectedAddress = "edit.copy_selected_address"
     case copySelectedInstruction = "edit.copy_selected_instruction"
     case copySelectedRow = "edit.copy_selected_row"
@@ -251,6 +256,32 @@ public enum DamselCommandRegistry {
             menuPath: ["Navigate"],
             shortcut: DamselCommandShortcut("h", modifiers: [.command, .shift])
         ),
+        // Named bookmarks on instructions (MAC-F11).
+        DamselCommandDescriptor(
+            id: .toggleBookmark,
+            title: "Toggle Bookmark",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("d")
+        ),
+        DamselCommandDescriptor(
+            id: .renameBookmark,
+            title: "Rename Bookmark...",
+            menuPath: ["Navigate"]
+        ),
+        // Option makes the Find Next and Find Previous keys step through
+        // the bookmarks.
+        DamselCommandDescriptor(
+            id: .nextBookmark,
+            title: "Next Bookmark",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("g", modifiers: [.command, .option])
+        ),
+        DamselCommandDescriptor(
+            id: .previousBookmark,
+            title: "Previous Bookmark",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("g", modifiers: [.command, .option, .shift])
+        ),
         DamselCommandDescriptor(
             id: .showDisassembly,
             title: "Show Disassembly",
@@ -274,6 +305,13 @@ public enum DamselCommandRegistry {
             title: "Show Hex",
             menuPath: ["View"],
             shortcut: DamselCommandShortcut("4")
+        ),
+        // Shows the pseudocode beside the listing, or hides it (MAC-F07).
+        DamselCommandDescriptor(
+            id: .togglePseudocodeSplit,
+            title: "Split Listing and Pseudocode",
+            menuPath: ["View"],
+            shortcut: DamselCommandShortcut("2", modifiers: [.command, .option])
         ),
         DamselCommandDescriptor(
             id: .copySelectedAddress,

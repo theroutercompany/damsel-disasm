@@ -134,6 +134,8 @@ Current strengths:
 - Analyze menu supports Disassemble, Refresh Disassembly, and Cancel Analysis.
 - Navigate menu supports Find in Instructions, Clear Instruction Filter,
   Find Next, and Find Previous.
+- Navigate menu supports Toggle Bookmark, Rename Bookmark, Next Bookmark,
+  and Previous Bookmark.
 - Help menu supports Copy Diagnostics.
 - Edit menu exposes generic Undo and Redo selectors plus copy commands.
 - Menu validation gates some commands through `WorkbenchStore` state.
@@ -853,6 +855,10 @@ The current app has only a few shortcuts:
 - Command-Shift-F for Clear Instruction Filter
 - Command-G for Find Next
 - Command-Shift-G for Find Previous
+- Command-D for Toggle Bookmark
+- Option-Command-G for Next Bookmark
+- Option-Shift-Command-G for Previous Bookmark
+- Option-Command-2 for Split Listing and Pseudocode
 - Control-Option-Command-D for Copy Diagnostics (Option-Command-D shows and hides the Dock)
 
 This is a reasonable start, but Hopper-class use requires a complete keymap.
