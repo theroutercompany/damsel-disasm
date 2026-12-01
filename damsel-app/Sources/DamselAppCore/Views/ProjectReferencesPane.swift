@@ -15,35 +15,46 @@ struct ProjectReferencesPane: View {
             let shown = store.referenceRowRange
             VStack(alignment: .leading, spacing: 8) {
                 header(references)
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        if let status = ProjectReferenceList.statusText(for: references) {
-                            Text(status)
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                                .padding(.vertical, 5)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            if let status = ProjectReferenceList.statusText(for: references) {
+                                Text(status)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .padding(.vertical, 5)
+                            }
+                            if let before = ProjectReferenceList.hiddenBeforeText(shown.lowerBound) {
+                                hiddenRowsLine(before)
+                            }
+                            ForEach(store.referenceRows) { row in
+                                ProjectReferenceRowView(
+                                    row: row,
+                                    addressText: addressCase.address(row.address),
+                                    isCurrent: references.position == row.index,
+                                    open: {
+                                        Task { await store.openReference(at: row.index) }
+                                    }
+                                )
+                                .id(row.index)
+                            }
+                            if let after = ProjectReferenceList.hiddenAfterText(
+                                references.xrefs.count - shown.upperBound
+                            ) {
+                                hiddenRowsLine(after)
+                            }
                         }
-                        if let before = ProjectReferenceList.hiddenBeforeText(shown.lowerBound) {
-                            hiddenRowsLine(before)
-                        }
-                        ForEach(store.referenceRows) { row in
-                            ProjectReferenceRowView(
-                                row: row,
-                                addressText: addressCase.address(row.address),
-                                isCurrent: references.position == row.index,
-                                open: {
-                                    Task { await store.openReference(at: row.index) }
-                                }
-                            )
-                        }
-                        if let after = ProjectReferenceList.hiddenAfterText(
-                            references.xrefs.count - shown.upperBound
-                        ) {
-                            hiddenRowsLine(after)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    // A step from the keyboard or the header brings its row
+                    // into view. Without an anchor the list moves only as
+                    // far as it must, and not at all when the row shows.
+                    .onChange(of: store.references?.position) { _, position in
+                        if let position {
+                            proxy.scrollTo(position)
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .padding(.horizontal, 18)
