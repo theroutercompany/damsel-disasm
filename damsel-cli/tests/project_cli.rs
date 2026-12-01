@@ -609,6 +609,28 @@ fn decompile_elf_object_file_does_not_read_an_unrelocated_operand() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The same on arm64: `f` reads `g` with `adrp` and `ldr [x8, :lo12:g]`,
+/// neither of which the loader applies. The load does not print the
+/// placeholder offset 0 as the place it reads.
+#[test]
+fn decompile_arm64_elf_object_file_does_not_read_an_unrelocated_operand() {
+    let dir = smoke_dir("decompile-elf-object-unapplied-arm64");
+    let target = dir.join("elf-object-arm64.o");
+    std::fs::copy(repo_root().join("fixtures/bin/elf-object-arm64.o"), &target).unwrap();
+    damsel().arg("analyze").arg(&target).assert().success();
+    let out = damsel()
+        .arg("decompile")
+        .arg(&target)
+        .args(["--function", "f"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.contains("*(uint32_t *)(x8)"), "{text}");
+    assert!(text.contains("unknown: ldr"), "{text}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn decompile_elf_object_file_names_callees() {
     // h calls at 0x1019 and 0x1022 (x86_64), whose zero fields point at
