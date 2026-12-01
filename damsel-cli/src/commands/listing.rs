@@ -34,7 +34,7 @@ fn open_project(project: &Path) -> Result<(PathBuf, damsel_project::StoreHandle)
 /// from, without loading it: the target resolves and, for a file, starts
 /// with the magic of a 64-bit or universal Mach-O; for a shared-cache
 /// image, the cache path exists. A full load can still fail on a file
-/// that passes.
+/// that passes; a target that does not pass cannot be loaded.
 fn target_looks_loadable(project_dir: &Path) -> bool {
     const MAGICS: [[u8; 4]; 4] = [
         [0xcf, 0xfa, 0xed, 0xfe], // 64-bit, little-endian
@@ -146,8 +146,10 @@ pub(crate) fn handle_search(
     let (project_dir, store) = open_project(&project)?;
     // Strings are searched by value, which needs the target binary. A
     // search that does not ask for strings does not load it, and reports
-    // from a look at the file whether strings could be searched.
-    let image = if search.wants("string") {
+    // from a look at the file whether strings could be searched. A target
+    // that fails that look cannot be loaded, so it is not read either.
+    let looks_loadable = target_looks_loadable(&project_dir);
+    let image = if search.wants("string") && looks_loadable {
         load_project_image(&project_dir).ok()
     } else {
         None
@@ -155,7 +157,7 @@ pub(crate) fn handle_search(
     let strings_searchable = if search.wants("string") {
         image.is_some()
     } else {
-        target_looks_loadable(&project_dir)
+        looks_loadable
     };
     let found = listing_source::search(&store, mode, &search, image.as_ref())?;
     let truncated = found.truncated(limit);
