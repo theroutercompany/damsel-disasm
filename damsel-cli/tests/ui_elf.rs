@@ -794,8 +794,7 @@ fn unsupported_elf_is_refused() {
 
 /// `damsel analyze` takes an object file that is not linked (ET_REL), so
 /// the server serves the project made from one: `ui --project` starts, the
-/// image routes list its sections and the project routes answer. Only an
-/// upload of an object file is refused.
+/// image routes list its sections and the project routes answer.
 #[test]
 fn elf_object_file_project_is_served() {
     let mut object_file = shared_object();
@@ -818,12 +817,11 @@ fn elf_object_file_project_is_served() {
     assert_eq!(status, 200, "{functions}");
     let (status, cfg) = server.get(&format!("/api/projects/{id}/cfg/exported_func"));
     assert_eq!(status, 200, "{cfg}");
-
-    // The upload of the same bytes is still refused: a file on its own
-    // names no place to list.
+    // An upload of an object file stays refused (`unsupported_elf_is_refused`);
+    // an upload of these same bytes answers with the bound project's image.
     let (status, body) = server.upload("fake.o", object_file);
-    assert_eq!(status, 400, "{body}");
-    assert_eq!(body["code"], "unsupported_input", "{body}");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["imageId"], image_id, "{body}");
 }
 
 /// Where `elf_with_code` maps its code.

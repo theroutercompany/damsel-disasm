@@ -88,7 +88,7 @@ impl ServedImage {
     /// Load a file's bytes: an ELF by its magic, anything else as a Mach-O.
     pub(super) fn from_bytes(label: String, bytes: Vec<u8>) -> Result<Self, CliRunError> {
         if is_elf(&bytes) {
-            return load_elf(label, bytes).map(|image| Self::Elf(Box::new(image)));
+            return load_elf(label, bytes, Linking::Linked).map(|image| Self::Elf(Box::new(image)));
         }
         damsel_macho::load_bytes(Some(label), bytes)
             .map(|image| Self::MachO(Box::new(image)))
@@ -122,7 +122,11 @@ impl ServedImage {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        load_elf(label, bytes).map(|image| Some(Self::Elf(Box::new(image))))
+        // `damsel analyze` takes an object file, so its project is served
+        // like any other: each section lists from address 0, as `objdump`
+        // shows it.
+        load_elf(label, bytes, Linking::ObjectAllowed)
+            .map(|image| Some(Self::Elf(Box::new(image))))
     }
 
     /// The bytes of the file the image was loaded from.
@@ -308,13 +312,22 @@ pub(super) fn default_upload_name(bytes: &[u8]) -> &'static str {
     }
 }
 
-/// Load an ELF. The server reads linked little-endian ELF64 files for
-/// x86_64 and arm64; a file of another class, byte order, machine or kind
-/// is refused with the reason before the loader sees it:
-/// `unsupported_input` for a 32-bit or big-endian file and for an object
-/// file that is not linked, `unsupported_architecture` for another
+/// Whether `load_elf` takes an object file that is not linked (ET_REL).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Linking {
+    /// An upload: an object file on its own names no place to list.
+    Linked,
+    /// The file of a project, which `damsel analyze` already took.
+    ObjectAllowed,
+}
+
+/// Load an ELF. The server reads little-endian ELF64 files for x86_64 and
+/// arm64; a file of another class, byte order, machine or kind is refused
+/// with the reason before the loader sees it: `unsupported_input` for a
+/// 32-bit or big-endian file and, unless `linking` allows it, for an
+/// object file that is not linked, `unsupported_architecture` for another
 /// machine.
-fn load_elf(label: String, bytes: Vec<u8>) -> Result<ElfImage, CliRunError> {
+fn load_elf(label: String, bytes: Vec<u8>, linking: Linking) -> Result<ElfImage, CliRunError> {
     const EI_CLASS: usize = 4;
     const EI_DATA: usize = 5;
     const E_TYPE: usize = 0x10;
@@ -365,7 +378,7 @@ fn load_elf(label: String, bytes: Vec<u8>) -> Result<ElfImage, CliRunError> {
     }
     // The sections of an object file all have the address 0 until it is
     // linked: there is no place in it that a listing could name.
-    if half(E_TYPE) == Some(ET_REL) {
+    if linking == Linking::Linked && half(E_TYPE) == Some(ET_REL) {
         return Err(unsupported(
             "an ELF object file that is not linked (ET_REL) is not supported; damsel reads \
              executables and shared objects"
