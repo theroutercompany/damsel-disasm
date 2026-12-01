@@ -63,6 +63,7 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
 
     let architecture = map_architecture(header.e_machine(endian))?;
     let is_position_independent = header.e_type(endian) == object::elf::ET_DYN;
+    let entry_address = header.e_entry(endian);
 
     // Hard-stripped binaries (no section headers) take the segment-only
     // PT_DYNAMIC walker (Wave 5B.3) — sections/dynsym tables are absent
@@ -73,6 +74,7 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
             label,
             architecture,
             is_position_independent,
+            entry_address,
             bytes.as_slice(),
             header,
             endian,
@@ -267,6 +269,7 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
         loads,
         architecture,
         is_position_independent,
+        entry_address,
         build_id,
         soname,
         segments,
@@ -313,6 +316,7 @@ fn build_segment_only(
     label: Option<String>,
     architecture: Architecture,
     is_position_independent: bool,
+    entry_address: u64,
     bytes: &[u8],
     header: &Header,
     endian: <Header as FileHeader>::Endian,
@@ -351,6 +355,7 @@ fn build_segment_only(
         loads,
         architecture,
         is_position_independent,
+        entry_address,
         build_id: crate::walker::walk_build_id(bytes, &raw),
         soname,
         segments,
