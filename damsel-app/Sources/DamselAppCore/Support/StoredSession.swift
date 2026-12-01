@@ -44,10 +44,16 @@ public struct StoredSession: Equatable, Sendable {
     public struct Target: Equatable, Sendable {
         public var kind: TargetKind
         public var value: String
+        /// The start address of the function, kept when the surface was
+        /// asked for with it: two functions can have one name, and the
+        /// start tells which one the surface shows (MAC-F08). Nil for a
+        /// surface that was asked for by its target alone.
+        public var functionStart: UInt64?
 
-        public init(kind: TargetKind, value: String) {
+        public init(kind: TargetKind, value: String, functionStart: UInt64? = nil) {
             self.kind = kind
             self.value = value
+            self.functionStart = functionStart
         }
     }
 
@@ -167,7 +173,13 @@ public struct StoredSession: Equatable, Sendable {
             forward: forward.map { Self.addressText($0) },
             hexAddress: hexAddress,
             hexLength: hexLength,
-            surfaceTarget: surfaceTarget.map { WireTarget(kind: $0.kind.rawValue, value: $0.value) }
+            surfaceTarget: surfaceTarget.map { stored in
+                WireTarget(
+                    kind: stored.kind.rawValue,
+                    value: stored.value,
+                    start: stored.functionStart.map { Self.addressText($0) }
+                )
+            }
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -178,9 +190,10 @@ public struct StoredSession: Equatable, Sendable {
     /// not a session of this version, a kind or a target kind this app
     /// does not know, or a path that is not absolute. An address that
     /// is not a number is left out, and so is a From, To, Bytes, Hex
-    /// address or Hex length that is not one, and a surface target this
-    /// app does not know. Data from before these fields were kept reads
-    /// as a session without them.
+    /// address or Hex length that is not one, a surface target this app
+    /// does not know, and a function start of a surface target that is
+    /// not a number. Data from before these fields were kept reads as a
+    /// session without them.
     public static func decode(_ data: Data) -> StoredSession? {
         guard let wire = try? JSONDecoder().decode(Wire.self, from: data),
               wire.version == version,
@@ -266,7 +279,7 @@ public struct StoredSession: Equatable, Sendable {
         guard let kind = TargetKind(rawValue: stored.kind), !stored.value.isEmpty else {
             return nil
         }
-        return Target(kind: kind, value: stored.value)
+        return Target(kind: kind, value: stored.value, functionStart: stored.start.flatMap { Self.address($0) })
     }
 
     /// The JSON form. A field that is missing makes the whole session
@@ -286,9 +299,12 @@ public struct StoredSession: Equatable, Sendable {
         var surfaceTarget: WireTarget?
     }
 
+    /// The start is missing in data from before it was kept, and for a
+    /// target that has none.
     private struct WireTarget: Codable {
         var kind: String
         var value: String
+        var start: String?
     }
 
     private struct WireRoute: Codable {
