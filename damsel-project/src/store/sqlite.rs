@@ -33,6 +33,19 @@ pub fn open(
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            // Reserve the path: of several creators exactly one makes
+            // the file, and only that one may remove it on failure.
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(StoreError::AlreadyExists(path.to_path_buf()));
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
         Create::Existing => {
             if !path.exists() {
@@ -40,7 +53,85 @@ pub fn open(
             }
         }
     }
-    let conn = Connection::open(path)?;
+    if create == Create::Existing
+        && matches!(
+            read_schema(path, "immutable=1", OpenFlags::empty()),
+            Some(Schema::Other)
+        )
+    {
+        // Another program's database. A read-write connection would fold
+        // its write-ahead log into the main file when it closes, so the
+        // file is refused on a look at the main file alone.
+        return Err(StoreError::ProjectNotFound(format!(
+            "{} is not a damsel project",
+            path.display()
+        )));
+    }
+    let conn = match Connection::open(path) {
+        Ok(conn) => conn,
+        Err(error) => {
+            if create == Create::New {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(error.into());
+        }
+    };
+    if create == Create::Existing {
+        // Reads only: a file that is not a damsel project (empty, or a
+        // database some other program owns) is refused before the WAL
+        // switch or the migration can write to it.
+        require_project(&conn, path)?;
+    }
+    let result = init(conn, path, create, meta);
+    if result.is_err() && create == Create::New {
+        // A half-created store would later open as an empty project.
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            let _ = std::fs::remove_file(name);
+        }
+    }
+    result
+}
+
+/// Fails with [`StoreError::ProjectNotFound`] unless `conn` holds a damsel
+/// project: a schema version and a `project_meta` row for `project_id`.
+fn require_project(conn: &Connection, path: &Path) -> Result<(), StoreError> {
+    let not_project = || StoreError::ProjectNotFound(format!("{} is not a damsel project", path.display()));
+    let version: i32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|_| not_project())?;
+    if version < 1 {
+        return Err(not_project());
+    }
+    let has_id: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master
+                            WHERE type = 'table' AND name = 'project_meta')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|_| not_project())?;
+    let has_id = has_id
+        && conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM project_meta WHERE key = 'project_id')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|_| not_project())?;
+    if !has_id {
+        return Err(not_project());
+    }
+    Ok(())
+}
+
+fn init(
+    conn: Connection,
+    path: &Path,
+    create: Create,
+    meta: &AnalysisProjectMeta,
+) -> Result<SqliteStore, StoreError> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     migrations::migrate(&conn, path)?;
@@ -215,12 +306,24 @@ impl SqliteStore {
         let existing: Option<i64> = self
             .conn
             .query_row(
-                "SELECT source_id FROM objects WHERE kind = ?1 AND key = ?2 LIMIT 1",
+                "SELECT source_id FROM objects WHERE kind = ?1 AND key = ?2
+                 ORDER BY source_id LIMIT 1",
                 rusqlite::params![object_id.kind(), object_id.key()],
                 |r| r.get(0),
             )
             .optional()?;
         Ok(existing)
+    }
+
+    /// Every source that owns an interned object, lowest first.
+    pub(crate) fn sources_for_object(&self, object_id: &ObjectId) -> Result<Vec<i64>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT source_id FROM objects WHERE kind = ?1 AND key = ?2 ORDER BY source_id",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![object_id.kind(), object_id.key()], |r| {
+            r.get(0)
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Delete all annotation facts of one kind for an object (rename
@@ -251,31 +354,77 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Delete the exact annotation fact for `(object, kind, value)`.
+    /// Delete the exact annotation fact for `(object, kind, value)` written
+    /// by `actor`; returns the number of facts removed (0 or 1).
     pub(crate) fn delete_annotation_fact_exact(
         &mut self,
         source_id: i64,
         object_id: &ObjectId,
         kind: crate::annotations::AnnotationKind,
         value: &str,
-    ) -> Result<(), StoreError> {
-        self.conn.execute(
+        actor: &str,
+    ) -> Result<usize, StoreError> {
+        let removed = self.conn.execute(
             "DELETE FROM facts
              WHERE source_id = ?1
                AND object_id = (SELECT object_id FROM objects
                                 WHERE source_id = ?1 AND kind = ?2 AND key = ?3)
                AND kind = ?4
                AND confidence = 'user_asserted'
-               AND payload = ?5",
+               AND payload = ?5
+               AND provenance_pass = ?6
+               AND analyzer_version = ?7",
             rusqlite::params![
                 source_id,
                 object_id.kind(),
                 object_id.key(),
                 crate::annotations::ANNOTATION_FACT_KIND,
                 crate::annotations::payload_for(kind, value),
+                crate::annotations::ANNOTATION_PASS,
+                actor,
             ],
         )?;
-        Ok(())
+        Ok(removed)
+    }
+
+    /// Run `body` as one atomic unit: `BEGIN IMMEDIATE` when no transaction
+    /// is open, a savepoint inside a caller's batch. On error every write of
+    /// `body` is rolled back and the caller's batch stays open.
+    pub(crate) fn atomically<T>(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let outer = self.conn.is_autocommit();
+        if outer {
+            self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        } else {
+            self.conn.execute_batch("SAVEPOINT damsel_atomic")?;
+        }
+        match body(self) {
+            Ok(value) => {
+                if outer {
+                    if let Err(error) = self.conn.execute_batch("COMMIT") {
+                        // A failed commit can leave the transaction open.
+                        let _ = self.conn.execute_batch("ROLLBACK");
+                        return Err(error.into());
+                    }
+                } else {
+                    self.conn.execute_batch("RELEASE damsel_atomic")?;
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                let undo = if outer {
+                    "ROLLBACK"
+                } else {
+                    "ROLLBACK TO damsel_atomic; RELEASE damsel_atomic"
+                };
+                // The body's error is the one to report; a failed rollback
+                // leaves SQLite to roll back when the connection closes.
+                let _ = self.conn.execute_batch(undo);
+                Err(error)
+            }
+        }
     }
 
     /// Append an annotation audit event; returns its seq.
@@ -387,6 +536,64 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Retire `actor`'s active `annotation_added` events for one
+    /// `(object, kind, value)`, so undo never returns a removed annotation.
+    pub(crate) fn retire_annotation_events_for(
+        &self,
+        actor: &str,
+        object_id: &ObjectId,
+        kind: crate::annotations::AnnotationKind,
+        value: &str,
+    ) -> Result<(), StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, kind, payload FROM events
+             WHERE (kind = 'annotation_added' AND actor = ?1)
+                OR kind = 'annotation_undone'
+             ORDER BY seq",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![actor], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut added: Vec<(i64, serde_json::Value)> = Vec::new();
+        let mut undone = std::collections::BTreeSet::new();
+        for (seq, event_kind, payload) in rows {
+            let Ok(json) = serde_json::from_str::<serde_json::Value>(&payload) else {
+                continue;
+            };
+            if event_kind == "annotation_added" {
+                added.push((seq, json));
+            } else if let Some(seq) = json.get("added_seq").and_then(|v| v.as_i64()) {
+                undone.insert(seq);
+            }
+        }
+        for (seq, json) in added {
+            let same = json.get("object").and_then(|v| v.as_str()) == Some(object_id.as_str())
+                && json.get("kind").and_then(|v| v.as_str()) == Some(kind.as_str())
+                && json.get("value").and_then(|v| v.as_str()) == Some(value);
+            if !same || undone.contains(&seq) {
+                continue;
+            }
+            self.log_annotation_event(
+                actor,
+                "annotation_undone",
+                &serde_json::json!({
+                    "added_seq": seq,
+                    "object": object_id.as_str(),
+                    "kind": kind.as_str(),
+                    "value": value,
+                })
+                .to_string(),
+            )?;
+        }
+        Ok(())
+    }
+
     fn intern_object(&mut self, source_id: i64, object_id: &ObjectId) -> Result<i64, StoreError> {
         let existing: Option<i64> = self
             .conn
@@ -483,7 +690,7 @@ impl ProjectStore for SqliteStore {
             "SELECT f.source_id, o.kind, o.key, f.kind, f.payload, f.confidence,
                     f.provenance_pass, f.analyzer_version
              FROM facts f LEFT JOIN objects o ON o.object_id = f.object_id
-             ORDER BY f.source_id, o.kind, o.key, f.kind, f.payload",
+             ORDER BY f.source_id, o.kind, o.key, f.kind, f.payload, f.analyzer_version",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -531,6 +738,20 @@ impl ProjectStore for SqliteStore {
 
 impl TypedStore for SqliteStore {
     fn add_source(&mut self, record: SourceRecord) -> Result<i64, StoreError> {
+        self.atomically(|store| store.add_source_rows(&record))
+    }
+
+    fn put_fact(&mut self, fact: AnalysisFact) -> Result<(), StoreError> {
+        self.put_fact_row(fact)
+    }
+
+    fn facts_for_source(&self, source_id: i64) -> Result<Vec<AnalysisFact>, StoreError> {
+        self.facts_for_source_rows(source_id)
+    }
+}
+
+impl SqliteStore {
+    fn add_source_rows(&mut self, record: &SourceRecord) -> Result<i64, StoreError> {
         self.conn.execute(
             "INSERT INTO sources (kind, label, content_hash, parent_source_id)
              VALUES (?1, ?2, ?3, ?4)",
@@ -553,7 +774,9 @@ impl TypedStore for SqliteStore {
         Ok(id)
     }
 
-    fn put_fact(&mut self, fact: AnalysisFact) -> Result<(), StoreError> {
+    fn put_fact_row(&mut self, fact: AnalysisFact) -> Result<(), StoreError> {
+        // Insert-only: a fact that matches an identity index is kept as it
+        // is (no update, so the event seq stays the only change marker).
         // Source must exist (FK enforced, but fail with our typed error).
         let exists: bool = self
             .conn
@@ -574,7 +797,7 @@ impl TypedStore for SqliteStore {
             "INSERT INTO facts (source_id, object_id, kind, payload, confidence,
                                 provenance_pass, analyzer_version)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT (source_id, object_id, kind, payload) DO NOTHING",
+             ON CONFLICT DO NOTHING",
             rusqlite::params![
                 fact.source_id,
                 object_row,
@@ -588,7 +811,7 @@ impl TypedStore for SqliteStore {
         Ok(())
     }
 
-    fn facts_for_source(&self, source_id: i64) -> Result<Vec<AnalysisFact>, StoreError> {
+    fn facts_for_source_rows(&self, source_id: i64) -> Result<Vec<AnalysisFact>, StoreError> {
         Ok(self
             .facts()?
             .into_iter()

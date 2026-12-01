@@ -57,27 +57,25 @@ struct InstructionSurfaceView: View {
 
     private var navigationStrip: some View {
         HStack(spacing: 6) {
-            Button {
-                Task { await store.navigateBack() }
-            } label: {
-                Image(systemName: "chevron.left")
-            }
-            .buttonStyle(.borderless)
-            .frame(width: 24, height: 22)
-            .disabled(!store.canNavigateBack)
-            .help("Navigate to the previous address route")
-            .accessibilityLabel("Back")
+            stackButton(
+                title: "Back",
+                systemImage: "chevron.left",
+                help: "Navigate to the previous address route. Hold or right-click to choose one.",
+                isEnabled: store.canNavigateBack,
+                entries: store.backStackEntries,
+                step: { Task { await store.navigateBack() } },
+                choose: { index in Task { await store.navigateBack(toStackIndex: index) } }
+            )
 
-            Button {
-                Task { await store.navigateForward() }
-            } label: {
-                Image(systemName: "chevron.right")
-            }
-            .buttonStyle(.borderless)
-            .frame(width: 24, height: 22)
-            .disabled(!store.canNavigateForward)
-            .help("Navigate to the next address route")
-            .accessibilityLabel("Forward")
+            stackButton(
+                title: "Forward",
+                systemImage: "chevron.right",
+                help: "Navigate to the next address route. Hold or right-click to choose one.",
+                isEnabled: store.canNavigateForward,
+                entries: store.forwardStackEntries,
+                step: { Task { await store.navigateForward() } },
+                choose: { index in Task { await store.navigateForward(toStackIndex: index) } }
+            )
 
             Text(store.selectedRouteLabel ?? "No route")
                 .font(.system(.caption, design: .monospaced))
@@ -88,6 +86,51 @@ struct InstructionSurfaceView: View {
                 .help(store.selectedRouteClipboardText ?? "Run disassembly or select an instruction to create a route")
         }
     }
+
+    /// A Back or Forward button. A click moves one step. A long press or
+    /// a right-click lists the stack, nearest entry first (MAC-F05).
+    private func stackButton(
+        title: String,
+        systemImage: String,
+        help: String,
+        isEnabled: Bool,
+        entries: [NavigationStackEntry],
+        step: @escaping () -> Void,
+        choose: @escaping (Int) -> Void
+    ) -> some View {
+        Menu {
+            stackItems(entries, choose: choose)
+        } label: {
+            Image(systemName: systemImage)
+        } primaryAction: {
+            step()
+        }
+        .menuStyle(.button)
+        .buttonStyle(.borderless)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .frame(width: 24, height: 22)
+        .disabled(!isEnabled)
+        .help(help)
+        .accessibilityLabel(title)
+        .contextMenu {
+            stackItems(entries, choose: choose)
+        }
+    }
+
+    private func stackItems(
+        _ entries: [NavigationStackEntry],
+        choose: @escaping (Int) -> Void
+    ) -> some View {
+        // A long stack would not fit a menu; the nearest entries matter.
+        ForEach(Array(entries.prefix(Self.maxStackMenuEntries))) { entry in
+            Button(entry.title) {
+                choose(entry.index)
+            }
+        }
+    }
+
+    private static let maxStackMenuEntries = 20
 
     private var instructionFilterControls: some View {
         HStack(spacing: 8) {
@@ -124,12 +167,23 @@ struct InstructionSurfaceView: View {
         if !instructions.isEmpty {
             VirtualizedInstructionTable(
                 instructions: instructions,
-                selectedAddress: store.selectedInstructionAddress
-            ) { instruction in
-                store.selectInstruction(instruction)
-            } routeForInstruction: { instruction in
-                store.route(for: instruction)
-            }
+                selectedAddress: store.selectedInstructionAddress,
+                onSelect: { instruction in
+                    store.selectInstruction(instruction)
+                },
+                routeForInstruction: { instruction in
+                    store.route(for: instruction)
+                },
+                onFollow: { instruction in
+                    Task { _ = await store.followTarget(of: instruction) }
+                },
+                onShowInHex: { instruction in
+                    Task { await store.showInHex(instruction) }
+                },
+                onShowTargetInHex: { instruction in
+                    Task { _ = await store.showTargetInHex(of: instruction) }
+                }
+            )
         } else if store.disassembly?.instructions.isEmpty == false {
             EmptyInstructionView(
                 systemImage: "line.3.horizontal.decrease.circle",

@@ -14,7 +14,8 @@ use damsel_core::{
     Reference, Relocation, Section, StubEntry, StubHelperEntry, Symbol, SymbolKind,
     TableSlotEncoding,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::OnceLock;
 
 pub fn disassemble_v2(
     image: &BinaryImage,
@@ -60,7 +61,7 @@ fn analyze_disassembly_impl(
     instructions: &[DecodedInstruction],
 ) -> DisassemblyAnalysis {
     let basic_blocks = build_basic_blocks(image, instructions);
-    let mut edges = Vec::new();
+    let mut edges = EdgeList::default();
     let mut direct_calls = Vec::new();
     let mut branch_targets = Vec::new();
     let mut data_references = Vec::new();
@@ -300,6 +301,7 @@ fn analyze_disassembly_impl(
     }
 
     add_fallthrough_edges(instructions, &basic_blocks, &mut edges);
+    let edges = edges.into_edges();
     let mut incoming_blocks = BTreeSet::new();
     let mut outgoing_blocks = BTreeSet::new();
     let mut intra_window_edge_count = 0;
@@ -758,13 +760,21 @@ fn disassemble_impl(
     disassemble_impl_with_index(image, &index, request)
 }
 
-/// Disassemble with a prebuilt annotation index (analysis passes that walk
-/// many windows over one image build the index once).
-pub(crate) fn disassemble_v2_with_index(
+/// Disassemble with a prebuilt annotation index. A caller that disassembles
+/// many windows of one image builds the index once with
+/// [`AnnotationIndex::build`] and passes it to every call; the result is the
+/// same as [`disassemble_v2`] gives for each window.
+///
+/// `index` must come from `image`. An index built from another image is not
+/// used: the call then builds its own, as [`disassemble_v2`] does.
+pub fn disassemble_v2_with_index(
     image: &BinaryImage,
     index: &AnnotationIndex<'_>,
     request: &DisassemblyRequestV2,
 ) -> Result<DisassemblyResultV2> {
+    if !std::ptr::eq(index.image, image) {
+        return disassemble_v2(image, request);
+    }
     Ok(disassemble_impl_with_index(image, index, request)?.into_v2())
 }
 
@@ -792,7 +802,12 @@ fn disassemble_impl_with_index(
         }
     }
     if include_value_flow {
-        synthesize_analysis_references(image, &mut instructions, include_annotations);
+        synthesize_analysis_references_indexed(
+            image,
+            index.value_classes(),
+            &mut instructions,
+            include_annotations,
+        );
     }
     annotate_instructions(index, image, &mut instructions, include_annotations);
     let decoded_bytes = instructions
@@ -1275,17 +1290,34 @@ fn block_id_for_address(blocks: &[BasicBlock], address: u64) -> Option<usize> {
 fn add_fallthrough_edges(
     instructions: &[DecodedInstruction],
     blocks: &[BasicBlock],
-    edges: &mut Vec<ControlFlowEdge>,
+    edges: &mut EdgeList,
 ) {
+    // The first block that starts at each address, as a scan of `blocks`
+    // would find it.
+    let mut block_by_start = HashMap::with_capacity(blocks.len());
     for block in blocks {
-        let Some(last) = instructions
-            .iter()
-            .filter(|instruction| {
+        block_by_start.entry(block.start_address).or_insert(block);
+    }
+    let address_ordered = instructions.is_sorted_by_key(|instruction| instruction.address);
+
+    for block in blocks {
+        let last = if address_ordered {
+            // In address order the instructions below the block end form a
+            // prefix, and its last member is the last instruction of the
+            // block when the block holds any instruction.
+            let below_end =
+                instructions.partition_point(|instruction| instruction.address < block.end_address);
+            below_end
+                .checked_sub(1)
+                .map(|index| &instructions[index])
+                .filter(|instruction| instruction.address >= block.start_address)
+        } else {
+            instructions.iter().rfind(|instruction| {
                 instruction.address >= block.start_address
                     && instruction.address < block.end_address
             })
-            .last()
-        else {
+        };
+        let Some(last) = last else {
             continue;
         };
         let lower = last.mnemonic.to_ascii_lowercase();
@@ -1296,10 +1328,7 @@ fn add_fallthrough_edges(
             continue;
         }
         let next_address = last.address.saturating_add(u64::from(last.size));
-        if let Some(target_block) = blocks
-            .iter()
-            .find(|candidate| candidate.start_address == next_address)
-        {
+        if let Some(target_block) = block_by_start.get(&next_address) {
             push_edge(
                 edges,
                 ControlFlowEdge {
@@ -1315,9 +1344,50 @@ fn add_fallthrough_edges(
     }
 }
 
-fn push_edge(target: &mut Vec<ControlFlowEdge>, edge: ControlFlowEdge) {
-    if !target.contains(&edge) {
-        target.push(edge);
+/// Every field of a `ControlFlowEdge`, as a hashable value.
+type EdgeKey = (
+    usize,
+    Option<usize>,
+    u64,
+    Option<u64>,
+    ControlFlowEdgeKind,
+    Option<String>,
+);
+
+/// Control-flow edges in insertion order, without duplicates.
+#[derive(Default)]
+struct EdgeList {
+    edges: Vec<ControlFlowEdge>,
+    seen: HashSet<EdgeKey>,
+}
+
+impl EdgeList {
+    fn into_edges(self) -> Vec<ControlFlowEdge> {
+        self.edges
+    }
+}
+
+fn push_edge(target: &mut EdgeList, edge: ControlFlowEdge) {
+    // Every field is part of the key, so the key is equal exactly when the
+    // edges are equal.
+    let ControlFlowEdge {
+        from_block,
+        to_block,
+        source_address,
+        target_address,
+        kind,
+        via,
+    } = &edge;
+    let key: EdgeKey = (
+        *from_block,
+        *to_block,
+        *source_address,
+        *target_address,
+        *kind,
+        via.clone(),
+    );
+    if target.seen.insert(key) {
+        target.edges.push(edge);
     }
 }
 
@@ -1548,7 +1618,10 @@ fn non_default_return_register(instruction: &DecodedInstruction) -> Option<Strin
 /// Prebuilt lookup tables for instruction annotation. Building them is
 /// O(symbols + imports + stubs + bindings); callers that disassemble many
 /// windows over one image build this once instead of per window.
-pub(crate) struct AnnotationIndex<'a> {
+pub struct AnnotationIndex<'a> {
+    image: &'a BinaryImage,
+    /// Built by the first window that asks for value flow.
+    value_classes: OnceLock<ValueClassIndex>,
     symbols_by_address: BTreeMap<u64, Vec<&'a Symbol>>,
     imports_by_address: BTreeMap<u64, Vec<&'a Import>>,
     imports_by_name: BTreeMap<String, Vec<&'a Import>>,
@@ -1558,7 +1631,9 @@ pub(crate) struct AnnotationIndex<'a> {
 }
 
 impl<'a> AnnotationIndex<'a> {
-    pub(crate) fn build(image: &'a BinaryImage) -> Self {
+    /// Builds the index for `image`. Pass it, with the same image, to
+    /// [`disassemble_v2_with_index`].
+    pub fn build(image: &'a BinaryImage) -> Self {
         let symbols_by_address = image
             .symbols()
             .iter()
@@ -1608,6 +1683,8 @@ impl<'a> AnnotationIndex<'a> {
             },
         );
         Self {
+            image,
+            value_classes: OnceLock::new(),
             symbols_by_address,
             imports_by_address,
             imports_by_name,
@@ -1615,6 +1692,202 @@ impl<'a> AnnotationIndex<'a> {
             helpers_by_address,
             bindings_by_address,
         }
+    }
+
+    fn value_classes(&self) -> &ValueClassIndex {
+        self.value_classes
+            .get_or_init(|| ValueClassIndex::build(self.image))
+    }
+}
+
+/// What the image metadata records at each address, for the lookups that
+/// value flow repeats for every recovered value. One pass over the metadata
+/// builds it; every query is then one map lookup.
+///
+/// Each query gives the answer of the linear `BinaryImage` lookup named in
+/// its comment. Where that lookup takes the first record that matches an
+/// address and then reads the record's name, the index keeps only the
+/// first record's answer, so a later record at the same address does not
+/// change the result.
+struct ValueClassIndex {
+    facts_by_address: HashMap<u64, u16>,
+    /// The union of all section ranges: sorted, disjoint, half-open.
+    section_ranges: Vec<(u64, u64)>,
+}
+
+impl ValueClassIndex {
+    /// `DyldMetadata::bindings_at_address` finds a binding.
+    const BINDING: u16 = 1 << 0;
+    /// One of those bindings names an imported ObjC class or metaclass
+    /// (`BinaryImage::objc_imported_class_binding_at_address`).
+    const IMPORTED_CLASS_BINDING: u16 = 1 << 1;
+    /// `DyldMetadata::stub_for_address` finds a stub.
+    const STUB: u16 = 1 << 2;
+    /// `DyldMetadata::helper_for_address` finds a stub helper.
+    const HELPER: u16 = 1 << 3;
+    /// `DyldMetadata::export_by_address` finds an export.
+    const EXPORT: u16 = 1 << 4;
+    /// A text symbol has this address.
+    const TEXT_SYMBOL: u16 = 1 << 5;
+    /// `BinaryImage::objc_selector_ref_at_address` finds a reference, and
+    /// that reference has a resolved name.
+    const SELECTOR_REF: u16 = 1 << 6;
+    const SELECTOR_REF_NAMED: u16 = 1 << 7;
+    /// `BinaryImage::objc_class_ref_at_address`, likewise.
+    const CLASS_REF: u16 = 1 << 8;
+    const CLASS_REF_NAMED: u16 = 1 << 9;
+    /// The first class record whose class or metaclass pointer is this
+    /// address, and whether it has a name.
+    const CLASS: u16 = 1 << 10;
+    const CLASS_NAMED: u16 = 1 << 11;
+    /// The first class record that owns a method, protocol, property or
+    /// ivar list at this address, and whether it has a name
+    /// (`BinaryImage::objc_method_list_owner_at_address`).
+    const LIST_OWNER: u16 = 1 << 12;
+    const LIST_OWNER_NAMED: u16 = 1 << 13;
+
+    fn build(image: &BinaryImage) -> Self {
+        fn mark(facts: &mut HashMap<u64, u16>, address: u64, bits: u16) {
+            *facts.entry(address).or_default() |= bits;
+        }
+        // Records the first record seen at `address` and whether it is
+        // named. Later records at the same address change nothing.
+        fn mark_first(
+            facts: &mut HashMap<u64, u16>,
+            address: u64,
+            seen: u16,
+            named: u16,
+            is_named: bool,
+        ) {
+            let entry = facts.entry(address).or_default();
+            if *entry & seen == 0 {
+                *entry |= if is_named { seen | named } else { seen };
+            }
+        }
+
+        let mut facts = HashMap::new();
+        let dyld = image.dyld();
+        for binding in &dyld.import_bindings {
+            let Some(address) = binding.address else {
+                continue;
+            };
+            let imported_class = binding.name.starts_with("_OBJC_CLASS_$_")
+                || binding.name.starts_with("_OBJC_METACLASS_$_");
+            let bits = if imported_class {
+                Self::BINDING | Self::IMPORTED_CLASS_BINDING
+            } else {
+                Self::BINDING
+            };
+            mark(&mut facts, address, bits);
+        }
+        for stub in &dyld.stubs {
+            mark(&mut facts, stub.stub_address, Self::STUB);
+        }
+        for helper in &dyld.stub_helpers {
+            mark(&mut facts, helper.helper_address, Self::HELPER);
+        }
+        for export in &dyld.exported_symbols {
+            if let Some(address) = export.address {
+                mark(&mut facts, address, Self::EXPORT);
+            }
+        }
+        for symbol in image.symbols() {
+            if matches!(symbol.kind, SymbolKind::Text) {
+                mark(&mut facts, symbol.address, Self::TEXT_SYMBOL);
+            }
+        }
+        for entry in &image.objc().pointer_refs {
+            let (seen, named) = match entry.kind {
+                damsel_core::ObjcPointerKind::SelRef => {
+                    (Self::SELECTOR_REF, Self::SELECTOR_REF_NAMED)
+                }
+                damsel_core::ObjcPointerKind::ClassRef
+                | damsel_core::ObjcPointerKind::ClassList => {
+                    (Self::CLASS_REF, Self::CLASS_REF_NAMED)
+                }
+            };
+            let is_named = entry.resolved_name.is_some();
+            mark_first(&mut facts, entry.table_address, seen, named, is_named);
+            if let Some(address) = entry.resolved_address {
+                mark_first(&mut facts, address, seen, named, is_named);
+            }
+        }
+        for record in &image.objc().classes {
+            let is_named = record.name.is_some();
+            for address in [Some(record.class_pointer), record.metaclass_pointer]
+                .into_iter()
+                .flatten()
+            {
+                mark_first(
+                    &mut facts,
+                    address,
+                    Self::CLASS,
+                    Self::CLASS_NAMED,
+                    is_named,
+                );
+            }
+            for address in [
+                record.method_list_pointer,
+                record.protocol_list_pointer,
+                record.property_list_pointer,
+                record.ivar_list_pointer,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                mark_first(
+                    &mut facts,
+                    address,
+                    Self::LIST_OWNER,
+                    Self::LIST_OWNER_NAMED,
+                    is_named,
+                );
+            }
+        }
+
+        let mut ranges = image
+            .sections()
+            .iter()
+            .map(|section| {
+                (
+                    section.address,
+                    section.address.saturating_add(section.size),
+                )
+            })
+            .filter(|(start, end)| start < end)
+            .collect::<Vec<_>>();
+        ranges.sort_unstable();
+        let mut section_ranges = Vec::<(u64, u64)>::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            match section_ranges.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => section_ranges.push((start, end)),
+            }
+        }
+
+        Self {
+            facts_by_address: facts,
+            section_ranges,
+        }
+    }
+
+    fn facts(&self, address: u64) -> u16 {
+        self.facts_by_address.get(&address).copied().unwrap_or(0)
+    }
+
+    /// `BinaryImage::containing_section` finds a section.
+    fn in_section(&self, address: u64) -> bool {
+        let after = self
+            .section_ranges
+            .partition_point(|(start, _)| *start <= address);
+        after
+            .checked_sub(1)
+            .is_some_and(|index| address < self.section_ranges[index].1)
+    }
+
+    /// `DyldMetadata::export_by_address` finds an export.
+    fn has_export_at(&self, address: u64) -> bool {
+        self.facts(address) & Self::EXPORT != 0
     }
 }
 
@@ -1878,7 +2151,7 @@ fn annotate_instructions(
             }
         }
 
-        for relocation in overlapping_relocations(image.relocations(), instruction) {
+        for relocation in overlapping_relocations(image, instruction) {
             if include_annotations {
                 push_derived(
                     &mut derived,
@@ -1933,8 +2206,24 @@ fn annotate_instructions(
     }
 }
 
+/// Value flow with a classification index built for this call.
+#[cfg(test)]
 fn synthesize_analysis_references(
     image: &BinaryImage,
+    instructions: &mut [DecodedInstruction],
+    include_annotations: bool,
+) {
+    synthesize_analysis_references_indexed(
+        image,
+        &ValueClassIndex::build(image),
+        instructions,
+        include_annotations,
+    );
+}
+
+fn synthesize_analysis_references_indexed(
+    image: &BinaryImage,
+    classes: &ValueClassIndex,
     instructions: &mut [DecodedInstruction],
     include_annotations: bool,
 ) {
@@ -1976,7 +2265,12 @@ fn synthesize_analysis_references(
                 let recovered = RecoveredValue {
                     register: register.clone(),
                     value: target,
-                    kind: classify_recovered_value(image, target, RecoveredValueKind::Address),
+                    kind: classify_recovered_value(
+                        image,
+                        classes,
+                        target,
+                        RecoveredValueKind::Address,
+                    ),
                     source: RecoveredValueSource::Adr,
                 };
                 store_known_value_replacing_derived_state(
@@ -2001,7 +2295,7 @@ fn synthesize_analysis_references(
             let recovered = RecoveredValue {
                 register: register.clone(),
                 value,
-                kind: classify_recovered_value(image, value, RecoveredValueKind::Literal),
+                kind: classify_recovered_value(image, classes, value, RecoveredValueKind::Literal),
                 source: RecoveredValueSource::MoveWide,
             };
             store_known_value_replacing_derived_state(
@@ -2021,7 +2315,7 @@ fn synthesize_analysis_references(
             let recovered = RecoveredValue {
                 register: register.clone(),
                 value,
-                kind: classify_recovered_value(image, value, RecoveredValueKind::Literal),
+                kind: classify_recovered_value(image, classes, value, RecoveredValueKind::Literal),
                 source,
             };
             store_known_value_replacing_derived_state(
@@ -2045,6 +2339,7 @@ fn synthesize_analysis_references(
                             value: target,
                             kind: classify_recovered_value(
                                 image,
+                                classes,
                                 target,
                                 RecoveredValueKind::Address,
                             ),
@@ -2076,9 +2371,13 @@ fn synthesize_analysis_references(
             }
         }
 
-        if let Some((recovered, slot_evidence)) =
-            synthesize_register_add_value(image, instruction, &known_values, &relative_slot_loads)
-        {
+        if let Some((recovered, slot_evidence)) = synthesize_register_add_value(
+            image,
+            classes,
+            instruction,
+            &known_values,
+            &relative_slot_loads,
+        ) {
             store_known_value_replacing_derived_state(
                 &mut known_values,
                 &mut jump_table_sources,
@@ -2103,7 +2402,9 @@ fn synthesize_analysis_references(
             remove_table_slot_evidence(&mut relative_slot_loads, &recovered.register);
         }
 
-        if let Some((target, recovered)) = synthesize_literal_load(image, instruction, &lower) {
+        if let Some((target, recovered)) =
+            synthesize_literal_load(image, classes, instruction, &lower)
+        {
             push_reference_if_missing(&mut instruction.references, Reference::Data { target });
             push_recovered_value(&mut instruction.recovered_values, recovered.clone());
             store_known_value_replacing_derived_state(
@@ -2116,7 +2417,7 @@ fn synthesize_analysis_references(
         }
 
         if let Some((first_slot, second_slot, first_value, second_value)) =
-            synthesize_pair_load_values(image, instruction, &lower, &known_values)
+            synthesize_pair_load_values(image, classes, instruction, &lower, &known_values)
         {
             push_reference_if_missing(
                 &mut instruction.references,
@@ -2215,6 +2516,7 @@ fn synthesize_analysis_references(
                             let resolved_slot = effective_target.and_then(|slot_address| {
                                 resolve_table_slot_at_address(
                                     image,
+                                    classes,
                                     base_target,
                                     slot_address,
                                     element_size,
@@ -2264,7 +2566,7 @@ fn synthesize_analysis_references(
                                     destination_updated = true;
                                 } else if let Some(value) = effective_target
                                     && let Some(recovered) = synthesize_scalar_memory_load_value(
-                                        image, &lower, dest, value,
+                                        image, classes, &lower, dest, value,
                                     )
                                 {
                                     if canonical_state_key(dest) == jump_table_source_key {
@@ -2336,7 +2638,7 @@ fn synthesize_analysis_references(
                                 } else {
                                     if let Some(value) = effective_target
                                         && let Some(recovered) = synthesize_scalar_memory_load_value(
-                                            image, &lower, dest, value,
+                                            image, classes, &lower, dest, value,
                                         )
                                     {
                                         if canonical_state_key(dest) == jump_table_source_key {
@@ -2361,7 +2663,7 @@ fn synthesize_analysis_references(
                                     } else if let Some(value) = effective_target
                                         && dest.to_ascii_lowercase().starts_with('x')
                                         && let Some(kind) =
-                                            unresolved_load_reference_kind(image, value)
+                                            unresolved_load_reference_kind(image, classes, value)
                                     {
                                         push_recovered_value(
                                             &mut instruction.recovered_values,
@@ -2413,7 +2715,7 @@ fn synthesize_analysis_references(
                 .and_then(|key| jump_table_sources.get(&key).cloned());
             let mut resolved_target =
                 read_known_value(&known_values, register.as_str()).and_then(|value| {
-                    let reason = indirect_target_reason(image, value.value);
+                    let reason = indirect_target_reason(classes, value.value);
                     should_resolve_indirect_target(image, value.value, reason)
                         .then_some((value.value, reason))
                 });
@@ -2425,6 +2727,7 @@ fn synthesize_analysis_references(
                 {
                     if let Some((slot_address, target, resolved_slot)) = resolve_table_slot_target(
                         image,
+                        classes,
                         jump_table_source.table_base,
                         index_value,
                         jump_table_source.element_size,
@@ -2544,7 +2847,7 @@ fn basic_block_join_addresses(instructions: &[DecodedInstruction]) -> BTreeSet<u
         return BTreeSet::new();
     }
 
-    let mut edges = Vec::new();
+    let mut edges = EdgeList::default();
     let instruction_addresses = instructions
         .iter()
         .map(|instruction| instruction.address)
@@ -2576,7 +2879,7 @@ fn basic_block_join_addresses(instructions: &[DecodedInstruction]) -> BTreeSet<u
     add_fallthrough_edges(instructions, &blocks, &mut edges);
 
     let mut incoming_counts = BTreeMap::<u64, usize>::new();
-    for edge in edges {
+    for edge in edges.into_edges() {
         if let Some(target_address) = edge.target_address {
             *incoming_counts.entry(target_address).or_default() += 1;
         }
@@ -2904,6 +3207,7 @@ fn add_immediate_inputs(instruction: &DecodedInstruction) -> Option<(Option<Stri
 
 fn synthesize_pair_load_values(
     image: &BinaryImage,
+    classes: &ValueClassIndex,
     instruction: &DecodedInstruction,
     lower: &str,
     known_values: &BTreeMap<String, RecoveredValue>,
@@ -2929,8 +3233,8 @@ fn synthesize_pair_load_values(
     let base = read_known_value(known_values, &base_register)?.value;
     let first_slot = add_signed(base, displacement)?;
     let second_slot = first_slot.checked_add(u64::try_from(first_width).ok()?)?;
-    recoverable_memory_load_range(image, first_slot, first_width)?;
-    recoverable_memory_load_range(image, second_slot, second_width)?;
+    recoverable_memory_load_range(image, classes, first_slot, first_width)?;
+    recoverable_memory_load_range(image, classes, second_slot, second_width)?;
     let first_value = read_memory_value(image, first_slot, first_width, first_signed)?;
     let second_value = read_memory_value(image, second_slot, second_width, second_signed)?;
 
@@ -2940,13 +3244,23 @@ fn synthesize_pair_load_values(
         RecoveredValue {
             register: first_register,
             value: first_value,
-            kind: classify_recovered_value(image, first_value, RecoveredValueKind::Literal),
+            kind: classify_recovered_value(
+                image,
+                classes,
+                first_value,
+                RecoveredValueKind::Literal,
+            ),
             source: RecoveredValueSource::AdrpLoad,
         },
         RecoveredValue {
             register: second_register,
             value: second_value,
-            kind: classify_recovered_value(image, second_value, RecoveredValueKind::Literal),
+            kind: classify_recovered_value(
+                image,
+                classes,
+                second_value,
+                RecoveredValueKind::Literal,
+            ),
             source: RecoveredValueSource::AdrpLoad,
         },
     ))
@@ -2967,6 +3281,7 @@ fn pair_load_width(register: &str, mnemonic: &str) -> Option<(usize, bool)> {
 
 fn synthesize_register_add_value(
     image: &BinaryImage,
+    classes: &ValueClassIndex,
     instruction: &DecodedInstruction,
     known_values: &BTreeMap<String, RecoveredValue>,
     relative_slot_loads: &BTreeMap<String, TableSlotEvidence>,
@@ -2996,7 +3311,12 @@ fn synthesize_register_add_value(
     let recovered = RecoveredValue {
         register: destination,
         value: slot_evidence.target,
-        kind: classify_recovered_value(image, slot_evidence.target, RecoveredValueKind::Address),
+        kind: classify_recovered_value(
+            image,
+            classes,
+            slot_evidence.target,
+            RecoveredValueKind::Address,
+        ),
         source: RecoveredValueSource::RelativeTableLoad,
     };
     Some((recovered, slot_evidence))
@@ -3077,27 +3397,33 @@ fn load_reads_relative_table_offset(mnemonic: &str) -> bool {
 
 fn synthesize_scalar_memory_load_value(
     image: &BinaryImage,
+    classes: &ValueClassIndex,
     lower: &str,
     register: &str,
     address: u64,
 ) -> Option<RecoveredValue> {
     let (width, signed) = scalar_memory_load_width(register, lower)?;
-    recoverable_memory_load_range(image, address, width)?;
+    recoverable_memory_load_range(image, classes, address, width)?;
     let value = read_memory_value(image, address, width, signed)?;
     Some(RecoveredValue {
         register: register.to_string(),
         value: normalize_value_for_write(register, value),
-        kind: classify_recovered_value(image, value, RecoveredValueKind::Literal),
+        kind: classify_recovered_value(image, classes, value, RecoveredValueKind::Literal),
         source: RecoveredValueSource::AdrpLoad,
     })
 }
 
-fn recoverable_memory_load_range(image: &BinaryImage, address: u64, width: usize) -> Option<()> {
+fn recoverable_memory_load_range(
+    image: &BinaryImage,
+    classes: &ValueClassIndex,
+    address: u64,
+    width: usize,
+) -> Option<()> {
     let (section, _) = image.bytes_for_virtual_range(address, width)?;
     if section.executable {
         return None;
     }
-    if unresolved_load_reference_kind(image, address).is_some() {
+    if unresolved_load_reference_kind(image, classes, address).is_some() {
         return None;
     }
     Some(())
@@ -4910,6 +5236,7 @@ enum TableSlotResolution {
 
 fn resolve_table_slot_at_address(
     image: &BinaryImage,
+    classes: &ValueClassIndex,
     table_base: u64,
     slot_address: u64,
     element_size: u8,
@@ -4926,7 +5253,7 @@ fn resolve_table_slot_at_address(
             Endianness::Little => u64::from_le_bytes(raw_bytes),
             Endianness::Big => u64::from_be_bytes(raw_bytes),
         };
-        let kind = classify_recovered_value(image, raw, RecoveredValueKind::Address);
+        let kind = classify_recovered_value(image, classes, raw, RecoveredValueKind::Address);
         if raw != 0
             && (is_executable_target(image, raw)
                 || !matches!(
@@ -4938,7 +5265,7 @@ fn resolve_table_slot_at_address(
                 slot_address,
                 target: raw,
                 kind,
-                reason: indirect_target_reason(image, raw),
+                reason: indirect_target_reason(classes, raw),
                 encoding: TableSlotEncoding::Absolute64,
             });
         }
@@ -4952,14 +5279,17 @@ fn resolve_table_slot_at_address(
             Endianness::Big => i32::from_be_bytes(raw_bytes),
         } as i64;
         let relative_target = add_signed(table_base, relative)?;
-        if is_executable_target(image, relative_target)
-            || image.dyld().export_by_address(relative_target).is_some()
-        {
+        if is_executable_target(image, relative_target) || classes.has_export_at(relative_target) {
             return Some(ResolvedTableSlot {
                 slot_address,
                 target: relative_target,
-                kind: classify_recovered_value(image, relative_target, RecoveredValueKind::Address),
-                reason: indirect_target_reason(image, relative_target),
+                kind: classify_recovered_value(
+                    image,
+                    classes,
+                    relative_target,
+                    RecoveredValueKind::Address,
+                ),
+                reason: indirect_target_reason(classes, relative_target),
                 encoding: TableSlotEncoding::Relative32,
             });
         }
@@ -4971,7 +5301,7 @@ fn resolve_table_slot_at_address(
         Endianness::Big => u32::from_be_bytes(raw_bytes),
     };
     let absolute = u64::from(raw_u32);
-    let kind = classify_recovered_value(image, absolute, RecoveredValueKind::Address);
+    let kind = classify_recovered_value(image, classes, absolute, RecoveredValueKind::Address);
     if absolute != 0
         && (is_executable_target(image, absolute)
             || !matches!(
@@ -4983,7 +5313,7 @@ fn resolve_table_slot_at_address(
             slot_address,
             target: absolute,
             kind,
-            reason: indirect_target_reason(image, absolute),
+            reason: indirect_target_reason(classes, absolute),
             encoding: TableSlotEncoding::Absolute32,
         });
     }
@@ -4993,6 +5323,7 @@ fn resolve_table_slot_at_address(
 
 fn synthesize_literal_load(
     image: &BinaryImage,
+    classes: &ValueClassIndex,
     instruction: &DecodedInstruction,
     lower: &str,
 ) -> Option<(u64, RecoveredValue)> {
@@ -5014,7 +5345,7 @@ fn synthesize_literal_load(
         RecoveredValue {
             register,
             value,
-            kind: classify_recovered_value(image, value, RecoveredValueKind::Literal),
+            kind: classify_recovered_value(image, classes, value, RecoveredValueKind::Literal),
             source: RecoveredValueSource::LiteralLoad,
         },
     ))
@@ -5091,52 +5422,59 @@ fn literal_load_width(register: &str, mnemonic: &str) -> Option<(usize, bool)> {
 
 fn classify_recovered_value(
     image: &BinaryImage,
+    classes: &ValueClassIndex,
     value: u64,
     fallback: RecoveredValueKind,
 ) -> RecoveredValueKind {
-    if image.dyld().bindings_at_address(value).next().is_some() {
+    let facts = classes.facts(value);
+    if facts & ValueClassIndex::BINDING != 0 {
         return RecoveredValueKind::ImportPointer;
     }
-    if image.dyld().stub_for_address(value).is_some() {
+    if facts & ValueClassIndex::STUB != 0 {
         return RecoveredValueKind::StubAddress;
     }
-    if image.dyld().export_by_address(value).is_some() {
+    if facts & ValueClassIndex::EXPORT != 0 {
         return RecoveredValueKind::ExportAddress;
     }
-    if image.symbols().iter().any(|symbol| {
-        symbol.address == value && matches!(symbol.kind, damsel_core::SymbolKind::Text)
-    }) {
+    if facts & ValueClassIndex::TEXT_SYMBOL != 0 {
         return RecoveredValueKind::FunctionPointer;
     }
-    if image.objc_selector_name_at_address(value).is_some() {
+    if facts & ValueClassIndex::SELECTOR_REF_NAMED != 0 {
         return RecoveredValueKind::ObjcSelector;
     }
-    if image.objc_class_name_at_address(value).is_some() {
+    // A named class record, or failing that a named class reference.
+    if facts & (ValueClassIndex::CLASS_NAMED | ValueClassIndex::CLASS_REF_NAMED) != 0 {
         return RecoveredValueKind::ObjcClass;
     }
-    if image.objc_method_list_owner_at_address(value).is_some() {
+    if facts & ValueClassIndex::LIST_OWNER_NAMED != 0 {
         return RecoveredValueKind::ObjcMethodList;
+    }
+    // Outside every section a value is neither a C string nor an address.
+    if !classes.in_section(value) {
+        return fallback;
     }
     if image.read_c_string_at_address(value, 128).is_some() {
         return RecoveredValueKind::CString;
     }
-    if image.containing_section(value).is_some() {
-        return RecoveredValueKind::Address;
-    }
-    fallback
+    RecoveredValueKind::Address
 }
 
-fn unresolved_load_reference_kind(image: &BinaryImage, address: u64) -> Option<RecoveredValueKind> {
-    let kind = classify_recovered_value(image, address, RecoveredValueKind::Address);
+fn unresolved_load_reference_kind(
+    image: &BinaryImage,
+    classes: &ValueClassIndex,
+    address: u64,
+) -> Option<RecoveredValueKind> {
+    let kind = classify_recovered_value(image, classes, address, RecoveredValueKind::Address);
+    let objc_reference = ValueClassIndex::SELECTOR_REF
+        | ValueClassIndex::CLASS_REF
+        | ValueClassIndex::IMPORTED_CLASS_BINDING
+        | ValueClassIndex::LIST_OWNER_NAMED;
     if matches!(
         kind,
         RecoveredValueKind::ObjcSelector
             | RecoveredValueKind::ObjcClass
             | RecoveredValueKind::ObjcMethodList
-    ) || image.objc_selector_ref_at_address(address).is_some()
-        || image.objc_class_ref_at_address(address).is_some()
-        || image.objc_imported_class_name_at_address(address).is_some()
-        || image.objc_method_list_owner_at_address(address).is_some()
+    ) || classes.facts(address) & objc_reference != 0
     {
         Some(kind)
     } else {
@@ -5144,18 +5482,17 @@ fn unresolved_load_reference_kind(image: &BinaryImage, address: u64) -> Option<R
     }
 }
 
-fn indirect_target_reason(image: &BinaryImage, target: u64) -> IndirectTargetReason {
-    if image.dyld().helper_for_address(target).is_some() {
+fn indirect_target_reason(classes: &ValueClassIndex, target: u64) -> IndirectTargetReason {
+    let facts = classes.facts(target);
+    if facts & ValueClassIndex::HELPER != 0 {
         IndirectTargetReason::HelperTarget
-    } else if image.dyld().stub_for_address(target).is_some() {
+    } else if facts & ValueClassIndex::STUB != 0 {
         IndirectTargetReason::StubTarget
-    } else if image.dyld().export_by_address(target).is_some() {
+    } else if facts & ValueClassIndex::EXPORT != 0 {
         IndirectTargetReason::ExportAddress
-    } else if image.dyld().bindings_at_address(target).next().is_some() {
+    } else if facts & ValueClassIndex::BINDING != 0 {
         IndirectTargetReason::ImportPointer
-    } else if image.symbols().iter().any(|symbol| {
-        symbol.address == target && matches!(symbol.kind, damsel_core::SymbolKind::Text)
-    }) {
+    } else if facts & ValueClassIndex::TEXT_SYMBOL != 0 {
         IndirectTargetReason::FunctionPointer
     } else {
         IndirectTargetReason::RegisterState
@@ -5194,6 +5531,7 @@ fn is_executable_target(image: &BinaryImage, target: u64) -> bool {
 
 fn resolve_table_slot_target(
     image: &BinaryImage,
+    classes: &ValueClassIndex,
     base: u64,
     index_value: u64,
     element_size: u8,
@@ -5207,7 +5545,14 @@ fn resolve_table_slot_target(
         return None;
     }
     let slot_address = index_transform.apply(base, index_value)?;
-    let slot = resolve_table_slot_at_address(image, base, slot_address, element_size, resolution)?;
+    let slot = resolve_table_slot_at_address(
+        image,
+        classes,
+        base,
+        slot_address,
+        element_size,
+        resolution,
+    )?;
     Some((
         slot.slot_address,
         slot.target,
@@ -5583,17 +5928,33 @@ fn resolve_helper_binding<'a>(
     }
 }
 
+/// The relocations inside the instruction, in the order of
+/// `image.relocations()`.
 fn overlapping_relocations<'a>(
-    relocations: &'a [Relocation],
+    image: &'a BinaryImage,
     instruction: &DecodedInstruction,
-) -> impl Iterator<Item = &'a Relocation> {
+) -> Vec<&'a Relocation> {
+    let relocations = image.relocations();
+    if relocations.is_empty() {
+        return Vec::new();
+    }
     let start = instruction.address;
     let end = instruction
         .address
         .saturating_add(u64::from(instruction.size));
-    relocations
-        .iter()
-        .filter(move |relocation| relocation.address >= start && relocation.address < end)
+    // The address index lists positions in ascending order for each
+    // address; sorting the positions of the whole range restores the order
+    // of the relocation list.
+    let mut positions = image
+        .relocation_address_index_cached()
+        .range(start..end)
+        .flat_map(|(_, positions)| positions.iter().copied())
+        .collect::<Vec<_>>();
+    positions.sort_unstable();
+    positions
+        .into_iter()
+        .map(|position| &relocations[position])
+        .collect()
 }
 
 fn normalize_import_name(name: &str) -> String {
@@ -5693,6 +6054,9 @@ impl DerivedAnnotation {
         }
     }
 }
+
+#[cfg(test)]
+mod equivalence_tests;
 
 #[cfg(test)]
 mod tests {
