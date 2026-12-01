@@ -464,6 +464,20 @@ pub(crate) fn handle_trace(
             "this strace was built without stack support, so calls have no callers".to_string(),
         );
     }
+    if info.mode == "run" {
+        // strace writes a line for the end of every thread it traced
+        // to its end.
+        let open = report
+            .threads
+            .iter()
+            .filter(|thread| thread.end.is_none())
+            .count();
+        if open > 0 {
+            report.notes.push(format!(
+                "{open} threads have no end in the logs: strace stopped before the program did, so the trace ends early and the exit status is strace's own (strace 6.8 stops this way when a thread that is not the first runs `execve` with stacks on)"
+            ));
+        }
+    }
     if info.unwinder == Some("libdw") {
         report.notes.push(
             "this strace unwinds stacks with libdw; the placing of frames was checked against libunwind builds only, so check a frame against the file before relying on its address".to_string(),
