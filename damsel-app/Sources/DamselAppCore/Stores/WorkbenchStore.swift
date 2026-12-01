@@ -3239,12 +3239,16 @@ public final class WorkbenchStore: ObservableObject {
         // selected when the listing holds it, so the jump selects the
         // symbol itself.
         if let first = disassembly?.instructions.first {
-            if !visibleInstructions.contains(where: { $0.address == first.address }) {
+            let hidden = !visibleInstructions.contains(where: { $0.address == first.address })
+            if hidden {
                 // The filter stays through a decode and hides the
                 // symbol in the new listing.
                 clearInstructionFilter()
             }
-            if selectedInstructionAddress != first.address {
+            // Clearing the filter can select the first row by itself.
+            // That selection is not a place yet, so the row is selected
+            // here again and the jump has a destination for Back.
+            if hidden || selectedInstructionAddress != first.address {
                 selectionRevealRequest += 1
                 selectInstruction(first)
             }

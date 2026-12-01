@@ -281,6 +281,13 @@ final class PaletteSymbolTests: XCTestCase {
         XCTAssertEqual(store.instructionFilterText, "")
         XCTAssertEqual(store.visibleInstructions.first?.address, 0x2000)
         XCTAssertEqual(store.selectedInstructionAddress, 0x2000)
+        XCTAssertEqual(store.backStackEntries.map(\.address), [0x1000])
+        XCTAssertEqual(store.forwardStackEntries.map(\.address), [])
+
+        await store.navigateBack()
+
+        XCTAssertEqual(store.disassembly?.instructions.first?.address, 0x1000)
+        XCTAssertEqual(store.forwardStackEntries.map(\.address), [0x2000])
     }
 
     /// A symbol that does not decode leaves the listing, the controls
