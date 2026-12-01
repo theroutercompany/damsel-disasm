@@ -3,7 +3,19 @@ use super::common::{
     resolve_project_dir,
 };
 use crate::output;
+use clap::Args;
 use std::path::PathBuf;
+
+#[derive(Debug, Args)]
+#[group(id = "Summary")]
+#[command(about = "D0 function summary: calls, imports, strings, problems (Wave 6)")]
+pub(crate) struct SummaryArgs {
+    pub(crate) project: PathBuf,
+    #[arg(long, help = "Function name or 0x address")]
+    pub(crate) function: String,
+    #[arg(long, help = "Output Markdown report")]
+    pub(crate) markdown: bool,
+}
 
 pub(crate) fn handle_summary(
     project: PathBuf,

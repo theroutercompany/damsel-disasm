@@ -3,7 +3,15 @@ use super::common::{
     project_json, resolve_project_dir,
 };
 use crate::output;
+use clap::Args;
 use std::path::PathBuf;
+
+#[derive(Debug, Args)]
+#[group(id = "Recon")]
+#[command(about = "First-touch triage: stripped-ness, entropy, packers, anti-analysis (Wave 7)")]
+pub(crate) struct ReconArgs {
+    pub(crate) path: PathBuf,
+}
 
 pub(crate) fn handle_recon(
     path: PathBuf,
@@ -127,6 +135,16 @@ pub(crate) fn handle_recon(
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Args)]
+#[group(id = "Identify")]
+pub(crate) struct IdentifyArgs {
+    pub(crate) project: PathBuf,
+    #[arg(long, help = "Minimum match score (0.0-1.0)")]
+    pub(crate) threshold: Option<f64>,
+    #[arg(long, help = "Corpus file (JSON) to match against")]
+    pub(crate) corpus: Option<PathBuf>,
 }
 
 pub(crate) fn handle_identify(
@@ -433,6 +451,16 @@ fn strings_per_function(
         strings.dedup();
     }
     result
+}
+
+#[derive(Debug, Args)]
+#[group(id = "CorpusExport")]
+pub(crate) struct CorpusExportArgs {
+    pub(crate) project: PathBuf,
+    #[arg(long, help = "Output corpus file (JSON)")]
+    pub(crate) out: PathBuf,
+    #[arg(long, help = "Library label for the corpus (e.g. glibc)")]
+    pub(crate) library: String,
 }
 
 pub(crate) fn handle_corpus_export(

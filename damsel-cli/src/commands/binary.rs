@@ -1,6 +1,19 @@
 use super::common::{CliRunError, load_image, map_cache_error, project_json};
 use crate::output;
+use clap::Args;
 use std::path::PathBuf;
+
+#[derive(Debug, Args)]
+#[group(id = "Kernelcache")]
+#[command(
+    about = "Kernelcache (MH_FILESET) inventory and entry projection",
+    long_about = "Kernelcache (MH_FILESET) inventory and entry projection.\n\nLists the LC_FILESET_ENTRY images (kernel + KEXTs) of an Apple kernel collection, or with --entry projects one embedded image through the full analysis pipeline (sections, symbols, imports, ObjC). KEXT typing (OSMetaClass, kalloc_type) builds on this in later units."
+)]
+pub(crate) struct KernelcacheArgs {
+    pub(crate) path: PathBuf,
+    #[arg(long, help = "Project one entry (exact id, or unique substring)")]
+    pub(crate) entry: Option<String>,
+}
 
 pub(crate) fn handle_kernelcache(
     path: PathBuf,
@@ -66,6 +79,16 @@ pub(crate) fn handle_kernelcache(
         );
     }
     Ok(())
+}
+
+#[derive(Debug, Args)]
+#[group(id = "Codesign")]
+#[command(
+    about = "Inspect the code signature: entitlements, TeamID, hardened runtime",
+    long_about = "Inspect LC_CODE_SIGNATURE.\n\nReconstructs the signing summary codesign(1) gives: identifier, TeamID, entitlements (XML plist decoded), hardened-runtime and library-validation flags, adhoc detection, CMS presence. Read-only; flag decoding names only well-attested bits and always ships the raw word."
+)]
+pub(crate) struct CodesignArgs {
+    pub(crate) path: PathBuf,
 }
 
 pub(crate) fn handle_codesign(
@@ -138,6 +161,16 @@ pub(crate) fn handle_codesign(
     Ok(())
 }
 
+#[derive(Debug, Args)]
+#[group(id = "Headers")]
+#[command(
+    about = "Reconstruct interface headers from runtime metadata",
+    long_about = "Reconstruct interface headers from runtime metadata.\n\nObjective-C today (classes with superclasses, adopted protocols, method signatures decoded from type encodings, properties, ivars, categories, protocols — the class-dump successor, provenance-carrying). Swift interface output arrives with the Swift type layer."
+)]
+pub(crate) struct HeadersArgs {
+    pub(crate) path: PathBuf,
+}
+
 pub(crate) fn handle_headers(
     path: PathBuf,
     output_settings: &output::OutputSettings,
@@ -158,6 +191,18 @@ pub(crate) fn handle_headers(
     }
     print!("{header}");
     Ok(())
+}
+
+#[derive(Debug, Args)]
+#[group(id = "Swift")]
+#[command(
+    about = "Swift semantic surface: symbols, protocols, types, conformances, fields",
+    long_about = "Swift semantic surface.\n\nDemangles Swift symbols and reconstructs the reflection metadata: protocols (__swift5_protocols/__swift5_protos), type descriptors (__swift5_types), protocol conformances (__swift5_proto) with names resolved through descriptor joins, and field descriptors (__swift5_fieldmd + __swift5_reflstr)."
+)]
+pub(crate) struct SwiftArgs {
+    pub(crate) path: PathBuf,
+    #[arg(long, help = "Filter symbols/protocols/types by name substring")]
+    pub(crate) name: Option<String>,
 }
 
 pub(crate) fn handle_swift(
