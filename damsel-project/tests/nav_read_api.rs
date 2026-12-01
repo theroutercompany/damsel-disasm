@@ -489,3 +489,115 @@ fn open_fresh_leaves_a_write_ahead_log_alone() {
         "the write-ahead log changed or is gone"
     );
 }
+
+/// Makes the index stale by hand and returns the key it had.
+fn make_stale(nav_file: &Path) -> String {
+    let conn = rusqlite::Connection::open(nav_file).unwrap();
+    let key: String = conn
+        .query_row("SELECT value FROM nav_meta WHERE key = 'key'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    conn.execute(
+        "UPDATE nav_meta SET value = 'another state' WHERE key = 'key'",
+        [],
+    )
+    .unwrap();
+    key
+}
+
+#[test]
+fn open_within_builds_and_opens_like_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, store) = project(dir.path());
+    let budget = Duration::from_secs(2);
+    // Missing: built.
+    let built = nav::open_within(&store, budget).unwrap().expect("built");
+    assert_eq!(built.string_count(None).unwrap(), 300);
+    let key = built.state_key().unwrap();
+    drop(built);
+    // Fresh: opened, not built again.
+    let fresh = nav::open_within(&store, budget).unwrap().expect("fresh");
+    assert_eq!(fresh.state_key().unwrap(), key);
+    drop(fresh);
+    // Stale and free: built again.
+    make_stale(&db.parent().unwrap().join(nav::NAV_FILE));
+    let rebuilt = nav::open_within(&store, budget).unwrap().expect("rebuilt");
+    assert_ne!(rebuilt.state_key().unwrap(), key);
+    // A zero budget still builds when nothing holds the file.
+    drop(rebuilt);
+    make_stale(&db.parent().unwrap().join(nav::NAV_FILE));
+    assert!(nav::open_within(&store, Duration::ZERO).unwrap().is_ok());
+}
+
+/// A stale index that another connection is writing: the wait ends at
+/// the budget.
+#[test]
+fn open_within_gives_up_at_its_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, store) = project(dir.path());
+    let nav_file = db.parent().unwrap().join(nav::NAV_FILE);
+    nav::open(&store).unwrap();
+    make_stale(&nav_file);
+    let builder = rusqlite::Connection::open(&nav_file).unwrap();
+    builder.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let started = Instant::now();
+    let answer = nav::open_within(&store, Duration::from_millis(400)).unwrap();
+    let waited = started.elapsed();
+    assert_eq!(answer.err(), Some(NotReady::Busy));
+    assert!(waited >= Duration::from_millis(350), "waited {waited:?}");
+    assert!(waited < Duration::from_secs(5), "waited {waited:?}");
+
+    let started = Instant::now();
+    let answer = nav::open_within(&store, Duration::ZERO).unwrap();
+    assert_eq!(answer.err(), Some(NotReady::Busy));
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    // The same on a new file that another connection holds to itself.
+    builder.execute_batch("ROLLBACK").unwrap();
+    drop(builder);
+    for (name, _) in index_files(&db) {
+        std::fs::remove_file(db.parent().unwrap().join(name)).unwrap();
+    }
+    let builder = rusqlite::Connection::open(&nav_file).unwrap();
+    builder
+        .execute_batch("BEGIN EXCLUSIVE; CREATE TABLE held (a);")
+        .unwrap();
+    let started = Instant::now();
+    let answer = nav::open_within(&store, Duration::from_millis(300)).unwrap();
+    assert_eq!(answer.err(), Some(NotReady::Busy));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    builder.execute_batch("ROLLBACK").unwrap();
+}
+
+/// A build by another connection that ends within the budget is waited
+/// for and used: no second build.
+#[test]
+fn open_within_waits_for_a_running_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, store) = project(dir.path());
+    let nav_file = db.parent().unwrap().join(nav::NAV_FILE);
+    let (built, _) = nav::open(&store).unwrap();
+    let state = built.state_key().unwrap();
+    drop(built);
+    let key = make_stale(&nav_file);
+
+    let builder = rusqlite::Connection::open(&nav_file).unwrap();
+    builder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        builder
+            .execute("UPDATE nav_meta SET value = ?1 WHERE key = 'key'", [key])
+            .unwrap();
+        builder.execute_batch("COMMIT").unwrap();
+    });
+    let started = Instant::now();
+    let index = nav::open_within(&store, Duration::from_secs(20))
+        .unwrap()
+        .expect("the other build finished in time");
+    assert!(started.elapsed() >= Duration::from_millis(350));
+    other.join().unwrap();
+    // The build token is the one from before: nothing was built here.
+    assert_eq!(index.state_key().unwrap(), state);
+}
