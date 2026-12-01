@@ -333,7 +333,14 @@ fn render_pseudocode_impl(
                     warnings,
                 });
             }
-            let condition_text = crate::structure::render_condition_text(&diamond.condition);
+            // The same text as the branch has outside an if/else, so
+            // a compare-and-branch keeps its register test.
+            let condition_text = match &block.terminator {
+                IrTerminator::CondBranch { condition, .. } => {
+                    condition_text(function, block.id, condition)
+                }
+                _ => crate::structure::render_condition_text(&diamond.condition),
+            };
             lines.push(PseudocodeLine {
                 indent: 1,
                 text: format!("if ({condition_text}) {{"),
