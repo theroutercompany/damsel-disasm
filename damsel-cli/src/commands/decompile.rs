@@ -230,7 +230,7 @@ pub(crate) fn handle_decompile(
     // v1 lift path: Mach-O arm64 via the engine's symbol/addr windows.
     // Full project-fact-driven lifting (both formats) follows with D2/D4.
     let project_dir = resolve_project_dir(&project)?;
-    // ELF path (Wave 6.5): decode via the x86_64 mapper inside the
+    // ELF path (Wave 6.5): decode with the image's machine inside the
     // function's recovered bound; Mach-O keeps the engine path. ELF
     // projects never carry a cache descriptor.
     if let Some(ProjectImageSource::File(target)) = project_image_source(&project_dir)? {
@@ -423,9 +423,18 @@ fn handle_decompile_elf(
             "function bytes unreadable",
         ));
     };
-    let instructions = damsel_core::decode_x86_64(bytes, bound.0, None)
+    // The decoder and lift of the image's machine; calls to a function
+    // symbol, or to an object file's external slot, are named.
+    let mut instructions = image
+        .decode(bytes, bound.0)
         .map_err(|e| CliRunError::command("engine_error", e.to_string()))?;
-    let function = damsel_decomp::lift_x86_64(&instructions);
+    image.target_names().annotate(&mut instructions);
+    let function = match image.architecture {
+        damsel_core::Architecture::X86_64 => damsel_decomp::lift_x86_64(&instructions),
+        damsel_core::Architecture::Arm64 | damsel_core::Architecture::Arm64e => {
+            damsel_decomp::lift_arm64(&instructions)
+        }
+    };
     let pseudocode = damsel_decomp::render_pseudocode(&function, Some(selector));
 
     if output_settings.format == output::OutputFormat::Json {

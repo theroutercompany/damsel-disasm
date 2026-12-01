@@ -127,6 +127,33 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
+- ELF object files (ET_REL, the output of `cc -c`, not linked) give a
+  usable project: every defined function is a function, and its code
+  lists, decompiles and serves. The loader lays the allocated sections
+  out as a linker would: one after another in section header order,
+  each aligned to its `sh_addralign`, from 0x1000 (a `.bss` gets
+  addresses and no bytes; a section that is not allocated keeps address
+  0). A defined symbol is at its section's address plus its value. Each
+  undefined symbol that a relocation names gets an 8-byte slot after the
+  last section (from the next multiple of 16) and is an import
+  (`dylib=<external>|...|address=<slot>`); a common symbol gets a slot
+  of its size. The call, branch and PC-relative relocations
+  (`R_X86_64_PC32`, `R_X86_64_PLT32`, `R_AARCH64_PREL32`,
+  `R_AARCH64_CALL26`, `R_AARCH64_JUMP26`, `R_AARCH64_CONDBR19`,
+  `R_AARCH64_TSTBR14`) are applied to the bytes the analysis reads, so a
+  call goes to its callee or to its external slot and `.eh_frame`
+  describes the real functions; the file on disk and its content hash
+  are unchanged. Other relocations leave their placeholder field, and
+  an instruction that holds one has no call, branch or data reference
+  (a load problem `relocations_unapplied|count=<n>` says how many): a
+  call there names no callee, never the instruction its placeholder
+  points at.
+  `analyze` prints `(ELF, object file)` for one.
+- ELF pseudocode (`decompile`, `decompile --all`, the server's
+  decompile route) names a callee that is a function symbol of the file
+  or an object file's external, as `f();`, where it printed
+  `sub_<address>();`. `decompile` of a function of an arm64 ELF lifts
+  arm64 code; it lifted the bytes as x86_64.
 - ELF loader: the strings copied out of a file (symbol names with
   their versions, relocation names, dynamic strings, section names) are
   each bounded by twice the file size, and the reading to find their

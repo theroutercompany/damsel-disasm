@@ -1,12 +1,20 @@
 //! ELF64 loader (Wave 5B.1): `object` crate typed ELF backend, own model
 //! types. Typed failure taxonomy mirrors the Mach-O loader discipline.
 //!
-//! v1 scope: ELF64 little-endian (ELFDATA2LSB), ET_EXEC/ET_DYN. Big-endian
-//! and ELF32 are typed rejections. The segment-only `PT_DYNAMIC` walker
-//! for section-header-stripped binaries lands with the `elf-nosections`
-//! fixture unit (Research Sources §0 Round 3).
+//! v1 scope: ELF64 little-endian (ELFDATA2LSB), ET_EXEC/ET_DYN, and
+//! ET_REL object files. Big-endian and ELF32 are typed rejections. The
+//! segment-only `PT_DYNAMIC` walker for section-header-stripped binaries
+//! lands with the `elf-nosections` fixture unit (Research Sources §0
+//! Round 3).
+//!
+//! An object file (ET_REL) is not linked, so its sections have no
+//! addresses: the loader lays them out one after another from 0x1000 as a
+//! linker would, gives the undefined symbols its relocations name a slot
+//! after them, and applies the call and PC-relative relocations to the
+//! bytes the analysis reads. `crate::object_file` has the rules.
 
-use crate::image::{ElfDynamicEntry, ElfImage, ElfSection, ElfSegment, ElfSymbol};
+use crate::image::{ElfDynamicEntry, ElfExternal, ElfImage, ElfSection, ElfSegment, ElfSymbol};
+use crate::object_file::ObjectLayout;
 use damsel_core::Architecture;
 use object::elf::FileHeader64;
 use object::read::elf::{ElfFile, FileHeader, ProgramHeader};
@@ -28,7 +36,7 @@ pub enum ElfError {
     Io(#[from] std::io::Error),
 }
 
-type Header = FileHeader64<Endianness>;
+pub(crate) type Header = FileHeader64<Endianness>;
 
 pub fn load<P: AsRef<Path>>(path: P) -> Result<ElfImage> {
     let bytes = std::fs::read(path.as_ref())?;
@@ -86,6 +94,14 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
         .map_err(|e| ElfError::Malformed(e.to_string()))?;
 
     let mut problems = Vec::new();
+    // An object file's sections are laid out here; a linked file's keep
+    // the addresses in their headers.
+    let relocatable = header.e_type(endian) == object::elf::ET_REL;
+    let layout = relocatable.then(|| ObjectLayout::new(&file, &mut problems));
+    let section_address = |index: object::SectionIndex, address: u64| match &layout {
+        Some(layout) => layout.section_address(index),
+        None => address,
+    };
     let mut sections = Vec::new();
     let mut section_budget = crate::walker::NameBudget::for_file("section_names", bytes.len());
     for section in file.sections() {
@@ -118,7 +134,7 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
         };
         sections.push(ElfSection {
             name,
-            address: section.address(),
+            address: section_address(section.index(), section.address()),
             size: section.size(),
             kind: kind.to_string(),
             executable,
@@ -136,7 +152,10 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
             }
             _ => false,
         })
-        .map(|s| (s.address(), s.address().saturating_add(s.size())))
+        .map(|s| {
+            let address = section_address(s.index(), s.address());
+            (address, address.saturating_add(s.size()))
+        })
         .collect();
 
     // Symbols: dynamic first (linkage truth), then static symtab.
@@ -151,6 +170,8 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
     // `(name, version)` by `.dynsym` index for relocations; the null symbol
     // and entries that are not listed keep their index with an empty name.
     let mut dynsym_by_index: Vec<(String, Option<String>)> = vec![(String::new(), None)];
+    // The undefined symbols of an object file that have a slot.
+    let mut externals = Vec::new();
     problems.extend(section_budget.problem());
     let mut budget = crate::walker::NameBudget::for_file("symbol_names", bytes.len());
     for (table, dynamic) in [(file.dynamic_symbols(), true), (file.symbols(), false)] {
@@ -161,8 +182,17 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
             if dynamic {
                 dynsym_by_index.push((String::new(), None));
             }
-            // A dynamic symbol's name is kept twice (the by-index table).
-            let copies = 1 + usize::from(dynamic);
+            let defined = !symbol.is_undefined();
+            let address = match &layout {
+                Some(layout) => layout.symbol_address(&symbol, !dynamic).unwrap_or(0),
+                None => symbol.address(),
+            };
+            // An undefined symbol of an object file with a slot is an
+            // import of the file.
+            let external = layout.is_some() && !dynamic && !defined && address != 0;
+            // A dynamic symbol's name is kept twice (the by-index table),
+            // an external's twice (the list of externals).
+            let copies = 1 + usize::from(dynamic) + usize::from(external);
             // Relocations against a symbol left out are left out too.
             let left_out = |table: &mut Vec<(String, Option<String>)>| {
                 if dynamic {
@@ -187,8 +217,6 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
                 left_out(&mut dynsym_by_index);
                 continue;
             };
-            let defined = !symbol.is_undefined();
-            let address = symbol.address();
             let exec = exec_ranges
                 .iter()
                 .any(|&(start, end)| start <= address && address < end);
@@ -213,6 +241,13 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
             // STT_NOTYPE included (assembly exports), except marker symbols.
             let marker = symbol.elf_symbol().st_type() == object::elf::STT_NOTYPE
                 && is_marker_symbol(&name);
+            if external {
+                externals.push(ElfExternal {
+                    name: name.clone(),
+                    address,
+                    weak: symbol.is_weak(),
+                });
+            }
             symbols.push(ElfSymbol {
                 name,
                 address,
@@ -314,17 +349,40 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
         .or_else(|| crate::walker::walk_build_id(bytes.as_slice(), &raw_segments));
 
     // PT_LOAD mapping via raw program headers (single source with the
-    // segment-only path).
-    let raw_loads = raw_segments.clone();
-    let loads: Vec<(u64, u64, u64)> = raw_loads
-        .iter()
-        .filter(|s| s.p_type == object::elf::PT_LOAD)
-        .map(|s| (s.p_vaddr, s.p_filesz, s.p_offset))
-        .collect();
+    // segment-only path); an object file maps its laid-out sections, and
+    // the analysis reads its bytes with the relocations applied.
+    let (loads, relocated, unapplied) = match &layout {
+        Some(layout) => {
+            let relocated = layout.relocate(&file, architecture, bytes.as_slice());
+            if !relocated.unapplied.is_empty() {
+                problems.push(format!(
+                    "relocations_unapplied|count={}",
+                    relocated.unapplied.len()
+                ));
+            }
+            (
+                layout.loads.clone(),
+                Some(std::sync::Arc::from(relocated.bytes.into_boxed_slice())),
+                relocated.unapplied,
+            )
+        }
+        None => {
+            let loads = raw_segments
+                .iter()
+                .filter(|s| s.p_type == object::elf::PT_LOAD)
+                .map(|s| (s.p_vaddr, s.p_filesz, s.p_offset))
+                .collect();
+            (loads, None, Vec::new())
+        }
+    };
     Ok(ElfImage {
         label,
         data: std::sync::Arc::from(bytes.into_boxed_slice()),
         loads,
+        relocated,
+        unapplied,
+        is_relocatable: relocatable,
+        externals,
         architecture,
         is_position_independent,
         entry_address,
@@ -413,6 +471,10 @@ fn build_segment_only(
         label,
         data: std::sync::Arc::from(bytes.to_vec().into_boxed_slice()),
         loads,
+        relocated: None,
+        unapplied: Vec::new(),
+        is_relocatable: header.e_type(endian) == object::elf::ET_REL,
+        externals: Vec::new(),
         architecture,
         is_position_independent,
         entry_address,
