@@ -88,8 +88,9 @@ public enum PreferenceKey {
     public static let appearance = "DamselAppearance"
     public static let decodeLimit = "DamselDefaultDecodeLimit"
     public static let addressCase = "DamselAddressCase"
+    public static let reopenLastSession = "DamselReopenLastSession"
 
-    public static let all = [listingFontSize, rowDensity, appearance, decodeLimit, addressCase]
+    public static let all = [listingFontSize, rowDensity, appearance, decodeLimit, addressCase, reopenLastSession]
 }
 
 /// The default of each preference and the range of each number. The
@@ -105,6 +106,8 @@ public enum PreferenceDefaults {
     /// The server decodes at most 4096 instructions for one request.
     public static let decodeLimitRange = 1...4096
     public static let addressCase = AddressCase.lower
+    /// The app reopens what was open when it quit (MAC-F12).
+    public static let reopenLastSession = true
 }
 
 /// How the listing draws its rows: the part of the preferences the
@@ -147,6 +150,7 @@ public final class PreferenceStore: ObservableObject {
     @Published public private(set) var appearance = PreferenceDefaults.appearance
     @Published public private(set) var defaultDecodeLimit = PreferenceDefaults.decodeLimit
     @Published public private(set) var addressCase = PreferenceDefaults.addressCase
+    @Published public private(set) var reopensLastSession = PreferenceDefaults.reopenLastSession
 
     private let defaults: UserDefaults?
 
@@ -173,6 +177,22 @@ public final class PreferenceStore: ObservableObject {
         )
         addressCase = (defaults.object(forKey: PreferenceKey.addressCase) as? String)
             .flatMap(AddressCase.init(rawValue:)) ?? PreferenceDefaults.addressCase
+        reopensLastSession = Self.storedFlag(
+            PreferenceKey.reopenLastSession,
+            in: defaults,
+            fallback: PreferenceDefaults.reopenLastSession
+        )
+    }
+
+    /// A stored flag. Any other stored value, a number or a text too,
+    /// counts as nothing stored.
+    private static func storedFlag(_ key: String, in defaults: UserDefaults, fallback: Bool) -> Bool {
+        guard let number = defaults.object(forKey: key) as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID()
+        else {
+            return fallback
+        }
+        return number.boolValue
     }
 
     /// A stored number. A value that is not a whole number or is outside
@@ -260,6 +280,14 @@ public final class PreferenceStore: ObservableObject {
         defaults?.set(value.rawValue, forKey: PreferenceKey.addressCase)
     }
 
+    public func setReopensLastSession(_ value: Bool) {
+        guard value != reopensLastSession else {
+            return
+        }
+        reopensLastSession = value
+        defaults?.set(value, forKey: PreferenceKey.reopenLastSession)
+    }
+
     /// Puts every preference back to its default and stores nothing.
     public func restoreDefaults() {
         setListingFontSize(PreferenceDefaults.listingFontSize)
@@ -267,6 +295,7 @@ public final class PreferenceStore: ObservableObject {
         setAppearance(PreferenceDefaults.appearance)
         setDefaultDecodeLimit(PreferenceDefaults.decodeLimit)
         setAddressCase(PreferenceDefaults.addressCase)
+        setReopensLastSession(PreferenceDefaults.reopenLastSession)
         for key in PreferenceKey.all {
             defaults?.removeObject(forKey: key)
         }
