@@ -12,6 +12,7 @@
 //! it follows in the file of one thread; and every limit that drops
 //! something counts what it dropped.
 
+use crate::trace::FramePlace;
 use serde::Serialize;
 use std::io::BufRead;
 
@@ -48,22 +49,6 @@ impl Default for ParseLimits {
 const EXAMPLES: usize = 8;
 /// How much of an example line is kept.
 const EXAMPLE_BYTES: usize = 200;
-
-/// One frame of the stack strace printed for a call (`-k`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct RawFrame {
-    /// File the address is in, as strace printed it, `(deleted)` taken
-    /// off. `None` when strace could not tell (`unexpected_backtracing_error`).
-    pub module: Option<String>,
-    /// The file was deleted when strace looked it up.
-    pub deleted: bool,
-    /// Symbol strace named, and the distance from it.
-    pub symbol: Option<String>,
-    pub symbol_offset: Option<u64>,
-    /// The number in brackets: an offset in `module`'s file when there
-    /// is a module, the address itself when there is none.
-    pub value: u64,
-}
 
 /// How a call ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -134,7 +119,7 @@ pub struct TraceEvent {
     #[serde(flatten)]
     pub kind: EventKind,
     /// Innermost first.
-    pub frames: Vec<RawFrame>,
+    pub frames: Vec<FramePlace>,
     /// Frames past the limit.
     pub frames_dropped: u32,
 }
@@ -430,19 +415,13 @@ fn parse_result(text: &str) -> (CallResult, Option<u64>) {
 
 /// ` > PATH(SYMBOL+0xOFF) [0xVALUE]`, ` > PATH() [0xVALUE]`,
 /// ` > unexpected_backtracing_error [0xADDRESS]`.
-fn parse_frame(line: &str) -> Option<RawFrame> {
+fn parse_frame(line: &str) -> Option<FramePlace> {
     let body = line.strip_prefix(" > ")?;
     let open = body.rfind(" [")?;
     let value = number(body[open + 2..].strip_suffix(']')?)?;
     let head = &body[..open];
     if head == "unexpected_backtracing_error" {
-        return Some(RawFrame {
-            module: None,
-            deleted: false,
-            symbol: None,
-            symbol_offset: None,
-            value,
-        });
+        return Some(FramePlace::printed(None, false, None, None, value));
     }
     let (path, symbol_part) = match head.strip_suffix(')') {
         // The symbol is demangled and may hold parentheses, and so may
@@ -477,20 +456,20 @@ fn parse_frame(line: &str) -> Option<RawFrame> {
     let (symbol, symbol_offset) = match symbol_part.filter(|part| !part.is_empty()) {
         Some(part) => match part.rfind("+0x") {
             Some(plus) => match number(&part[plus + 1..]) {
-                Some(offset) => (Some(part[..plus].to_string()), Some(offset)),
-                None => (Some(part.to_string()), None),
+                Some(offset) => (Some(part[..plus].into()), Some(offset)),
+                None => (Some(part.into()), None),
             },
-            None => (Some(part.to_string()), None),
+            None => (Some(part.into()), None),
         },
         None => (None, None),
     };
-    Some(RawFrame {
-        module: Some(path.to_string()),
+    Some(FramePlace::printed(
+        Some(path.into()),
         deleted,
         symbol,
         symbol_offset,
         value,
-    })
+    ))
 }
 
 /// A line that is not a stack frame, before the threads are known.
@@ -674,6 +653,9 @@ pub struct StraceReader {
     exec_halves_held: usize,
     next_half: u64,
     exec_claims: Vec<ExecClaim>,
+    /// The paths of modules in stack lines, each held once: a path can
+    /// be as long as a line, and every frame of a module names it.
+    modules: std::collections::HashSet<std::sync::Arc<str>>,
 }
 
 /// Calls that change memory or start a program. A line that names one
@@ -707,6 +689,7 @@ impl StraceReader {
             exec_halves_held: 0,
             next_half: 0,
             exec_claims: Vec::new(),
+            modules: std::collections::HashSet::new(),
         }
     }
 
@@ -836,9 +819,18 @@ impl StraceReader {
             }
             if line.starts_with(" > ") {
                 match (parse_frame(line), last_call) {
-                    (Some(frame), Attach::Event(index)) => {
+                    (Some(mut frame), Attach::Event(index)) => {
                         let event = &mut self.log.events[index];
                         if event.frames.len() < self.limits.frames {
+                            if let Some(module) = frame.module.take() {
+                                frame.module = Some(match self.modules.get(&module) {
+                                    Some(held) => held.clone(),
+                                    None => {
+                                        self.modules.insert(module.clone());
+                                        module
+                                    }
+                                });
+                            }
                             event.frames.push(frame);
                         } else {
                             event.frames_dropped += 1;

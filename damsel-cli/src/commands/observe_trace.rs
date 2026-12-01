@@ -7,7 +7,7 @@
 //! This module adds what belongs to the command line: projects, the
 //! text output, and where the logs go.
 
-use super::common::{CliRunError, project_json, resolve_project_dir};
+use super::common::{CliRunError, resolve_project_dir};
 use super::observe::{
     FunctionSource, IDENTITY_UNVERIFIED, NameBudget, OpenedProject, beside_project, function_text,
     open_project, owned_by, shown, trusted_dir,
@@ -53,6 +53,9 @@ struct RunInfo {
     /// `-e trace=` set; `None` for every call.
     syscalls: Option<String>,
     stacks: bool,
+    /// What this strace unwinds stacks with, for a run: `libunwind` or
+    /// `libdw`.
+    unwinder: Option<&'static str>,
     /// Exit status strace returned: the program's.
     exit_status: Option<i32>,
     /// Where the logs are, when they were kept or imported.
@@ -183,6 +186,9 @@ fn run_strace(
             .collect(),
         syscalls: set,
         stacks,
+        unwinder: ["libunwind", "libdw"]
+            .into_iter()
+            .find(|unwinder| version_text.contains(&format!("stack-trace={unwinder}"))),
         exit_status: status.code(),
         logs: dir.keep.then(|| dir.path.display().to_string()),
     };
@@ -277,20 +283,6 @@ fn add_trace_project_names(
         .collect::<Result<Vec<_>, CliRunError>>()?;
     let own_uid = KernelSettings::read().effective_uid;
 
-    // Frames by module, so that a project is opened once.
-    let mut frames_of: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
-    for (event_index, event) in report.events.iter().enumerate() {
-        for (frame_index, frame) in event.frames.iter().enumerate() {
-            if let (Some(module), Some(_)) = (&frame.module, frame.static_address) {
-                frames_of
-                    .entry(module.clone())
-                    .or_default()
-                    .push((event_index, frame_index));
-            }
-        }
-    }
-    let mut opened: HashMap<String, Result<OpenedProject<damsel_project::nav::Nav>, String>> =
-        HashMap::new();
     let TraceReport {
         modules,
         events,
@@ -299,32 +291,62 @@ fn add_trace_project_names(
         ..
     } = report;
     let name_budget = *name_budget;
-    let (held, left_out) = frame_names(events);
-    let mut names = NameBudget::holding(name_budget, held, left_out);
-    for module in modules.iter_mut() {
+
+    // The project of each module that has one to use, opened once.
+    let mut opened: Vec<Result<OpenedProject<damsel_project::nav::Nav>, String>> = Vec::new();
+    let mut opened_at: HashMap<String, usize> = HashMap::new();
+    // module path -> (its place in `modules`, its project in `opened`)
+    let mut project_of: HashMap<String, (usize, usize)> = HashMap::new();
+    for (at, module) in modules.iter_mut().enumerate() {
         let Some(mut project) = trace_project_of(module, &mut given, own_uid) else {
             continue;
         };
         if project.used {
-            let opened = opened
-                .entry(project.path.clone())
-                .or_insert_with(|| open_project(Path::new(&project.path)));
-            let named = match opened {
-                Ok(opened) => frames_of
-                    .get(&module.path)
-                    .map_or(&[][..], Vec::as_slice)
-                    .iter()
-                    .try_for_each(|(event, frame)| {
-                        name_frame(opened, &mut events[*event].frames[*frame], &mut names)
-                    }),
-                Err(error) => Err(error.clone()),
-            };
-            if let Err(error) = named {
-                project.used = false;
-                project.detail = Some(format!("the project could not be read: {error}"));
+            let index = *opened_at.entry(project.path.clone()).or_insert_with(|| {
+                opened.push(open_project(Path::new(&project.path)));
+                opened.len() - 1
+            });
+            match &opened[index] {
+                Ok(_) => {
+                    project_of.insert(module.path.clone(), (at, index));
+                }
+                Err(error) => {
+                    project.used = false;
+                    project.detail = Some(format!("the project could not be read: {error}"));
+                }
             }
         }
         module.project = Some(project);
+    }
+
+    // One pass over the frames: each is named by the project of its
+    // module, and a project that fails is given up for that module.
+    let (held, left_out) = frame_names(events);
+    let mut names = NameBudget::holding(name_budget, held, left_out);
+    if !project_of.is_empty() {
+        for frame in events.iter_mut().flat_map(|event| event.frames.iter_mut()) {
+            let Some(path) = frame.module.as_deref() else {
+                continue;
+            };
+            if frame.static_address.is_none() {
+                continue;
+            }
+            let Some((at, index)) = project_of.get(path).copied() else {
+                continue;
+            };
+            let Ok(project) = &mut opened[index] else {
+                continue;
+            };
+            if let Err(error) = name_frame(project, frame, &mut names) {
+                if let Some(path) = frame.module.as_deref() {
+                    project_of.remove(path);
+                }
+                if let Some(project) = modules[at].project.as_mut() {
+                    project.used = false;
+                    project.detail = Some(format!("the project could not be read: {error}"));
+                }
+            }
+        }
     }
     let (_, left_out) = frame_names(events);
     names.finish_with(notes, left_out, |count| {
@@ -385,7 +407,7 @@ fn name_frame<S: FunctionSource>(
         .and_then(|function| function.name.as_ref())
         .map_or(0, |name| name.len() as u64);
     if let Some(function) = project.function_of(address, held, names)? {
-        frame.function = Some(function);
+        frame.function = Some(Box::new(function));
     }
     Ok(())
 }
@@ -417,6 +439,7 @@ pub(crate) fn handle_trace(
                 program: Vec::new(),
                 syscalls: None,
                 stacks: log.events.iter().any(|event| !event.frames.is_empty()),
+                unwinder: None,
                 exit_status: None,
                 logs: Some(path.display().to_string()),
             };
@@ -441,21 +464,58 @@ pub(crate) fn handle_trace(
             "this strace was built without stack support, so calls have no callers".to_string(),
         );
     }
-
-    if json {
-        let mut value = serde_json::to_value(&report).unwrap_or_default();
-        if let Some(object) = value.as_object_mut() {
-            object.insert("command".to_string(), "observe trace".into());
-            object.insert(
-                "run".to_string(),
-                serde_json::to_value(&info).unwrap_or_default(),
-            );
-        }
-        println!("{}", project_json(value));
-    } else {
-        print!("{}", trace_text(&report, &info, request.timeline));
+    if info.unwinder == Some("libdw") {
+        report.notes.push(
+            "this strace unwinds stacks with libdw; the placing of frames was checked against libunwind builds only, so check a frame against the file before relying on its address".to_string(),
+        );
     }
-    Ok(())
+
+    let written = if json {
+        write_json(&report, &info, std::io::stdout().lock())
+    } else {
+        use std::io::Write;
+        std::io::stdout()
+            .lock()
+            .write_all(trace_text(&report, &info, request.timeline).as_bytes())
+    };
+    match written {
+        // The reader went away: nothing more to say to it.
+        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => Err(CliRunError::command(
+            "output_failed",
+            format!("cannot write the report: {error}"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The report as one JSON object, written as it is made: a trace at
+/// its limits is far larger as JSON than in memory, and no copy of the
+/// whole is ever held.
+fn write_json(
+    report: &TraceReport,
+    info: &RunInfo,
+    out: impl std::io::Write,
+) -> std::io::Result<()> {
+    #[derive(Serialize)]
+    struct Whole<'a> {
+        command: &'static str,
+        run: &'a RunInfo,
+        #[serde(flatten)]
+        report: &'a TraceReport,
+    }
+    use std::io::Write;
+    let mut out = std::io::BufWriter::new(out);
+    serde_json::to_writer(
+        &mut out,
+        &Whole {
+            command: "observe trace",
+            run: info,
+            report,
+        },
+    )
+    .map_err(std::io::Error::from)?;
+    out.write_all(b"\n")?;
+    out.flush()
 }
 
 /// `+1.234567` seconds after the first event.
@@ -469,7 +529,14 @@ fn time_text(time: Option<u64>, started: Option<u64>) -> String {
     }
 }
 
-fn frame_text(frame: &FramePlace) -> String {
+/// What stands behind memory, in at most 200 characters: a path can be
+/// as long as a line of the log, and the text shows it for every alarm
+/// and frame in that memory.
+fn backing_text(report: &TraceReport, backing: usize) -> String {
+    shorten(&report.backing(backing).text(), 200)
+}
+
+fn frame_text(report: &TraceReport, frame: &FramePlace) -> String {
     if let Some(memory) = &frame.memory {
         let mapped = memory
             .mapped_by
@@ -477,7 +544,7 @@ fn frame_text(frame: &FramePlace) -> String {
         return format!(
             "{:#x} in {} memory at {:#x} ({}{}){mapped}",
             frame.value,
-            memory.backing.text(),
+            backing_text(report, memory.backing),
             memory.start,
             memory.protection.text(),
             if memory.were_writable {
@@ -495,16 +562,24 @@ fn frame_text(frame: &FramePlace) -> String {
             || "?".to_string(),
             |name| name.to_string_lossy().into_owned(),
         );
+    // Where strace named a symbol the file does not have, both names
+    // are shown: the file may not be the one that ran.
+    let strace_named = match frame.tool_symbol() {
+        Some(symbol) if frame.tool_symbol_absent => {
+            format!("; strace named {symbol}, which this file does not have")
+        }
+        _ => String::new(),
+    };
     match (&frame.function, frame.static_address) {
         (Some(function), Some(address)) => format!(
-            "{} in {module} ({address:#x}) [{}]",
+            "{} in {module} ({address:#x}) [{}{strace_named}]",
             function_text(function),
             match function.source {
                 NameSource::ElfSymbols => "elf symbols",
                 NameSource::Project => "project",
             }
         ),
-        (None, Some(address)) => format!("{address:#x} in {module} [no name]"),
+        (None, Some(address)) => format!("{address:#x} in {module} [no name{strace_named}]"),
         _ => match &frame.unresolved {
             Some(unresolved) => format!(
                 "{module} offset {:#x} [not placed: {}]",
@@ -515,11 +590,11 @@ fn frame_text(frame: &FramePlace) -> String {
     }
 }
 
-fn caller_text(event: &EventReport) -> Option<String> {
+fn caller_text(report: &TraceReport, event: &EventReport) -> Option<String> {
     event
         .caller
         .and_then(|index| event.frames.get(index))
-        .map(frame_text)
+        .map(|frame| frame_text(report, frame))
 }
 
 fn result_text(result: &CallResult) -> String {
@@ -562,27 +637,27 @@ fn event_line(index: usize, event: &EventReport, started: Option<u64>) -> String
     }
 }
 
-/// The text report. Every line goes through `shown`: names, paths,
-/// arguments and signal texts come from the traced program and its logs.
-fn trace_text(report: &TraceReport, info: &RunInfo, timeline: usize) -> String {
-    let text = trace_text_raw(report, info, timeline);
-    let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        let (body, end) = line
-            .strip_suffix('\n')
-            .map_or((line, ""), |body| (body, "\n"));
-        out.push_str(&shown(body));
-        out.push_str(end);
+/// The lines of the text report. Each line is made safe for a terminal
+/// as a whole when it is added (`shown`): names, paths, arguments and
+/// signal texts come from the traced program and its logs, and a
+/// newline inside one of them must not start a line of the report.
+#[derive(Default)]
+struct Lines(String);
+
+impl Lines {
+    fn add(&mut self, line: std::fmt::Arguments<'_>) {
+        self.0.push_str(&shown(&line.to_string()));
+        self.0.push('\n');
     }
-    out
 }
 
-fn trace_text_raw(report: &TraceReport, info: &RunInfo, timeline: usize) -> String {
+/// The text report.
+fn trace_text(report: &TraceReport, info: &RunInfo, timeline: usize) -> String {
     let started = report.started_us;
-    let mut out = String::new();
+    let mut out = Lines::default();
     match info.mode {
-        "run" => out.push_str(&format!(
-            "trace of {} (strace {}; {})\n",
+        "run" => out.add(format_args!(
+            "trace of {} (strace {}; {})",
             info.program.join(" "),
             info.tool_version.as_deref().unwrap_or("?"),
             info.exit_status.map_or_else(
@@ -590,21 +665,30 @@ fn trace_text_raw(report: &TraceReport, info: &RunInfo, timeline: usize) -> Stri
                 |code| format!("exit status {code}")
             )
         )),
-        _ => out.push_str(&format!(
-            "trace from {}\n",
+        _ => out.add(format_args!(
+            "trace from {}",
             info.logs.as_deref().unwrap_or("?")
         )),
     }
     if let Some(logs) = info.logs.as_deref().filter(|_| info.mode == "run") {
-        out.push_str(&format!("  logs kept in {logs}\n"));
+        out.add(format_args!("  logs kept in {logs}"));
     }
-    out.push_str(&format!(
-        "  {} events in {} threads\n",
+    out.add(format_args!(
+        "  {} events in {} threads",
         report.events.len(),
         report.threads.len()
     ));
+    if report
+        .modules
+        .iter()
+        .any(|module| module.identity.is_some())
+    {
+        out.add(format_args!(
+            "  frames are placed by path, in the files as they are now: nothing in a trace proves they are the files that ran"
+        ));
+    }
 
-    out.push_str(&format!("alarms: {}\n", report.alarms.len()));
+    out.add(format_args!("alarms: {}", report.alarms.len()));
     for alarm in &report.alarms {
         let kinds: Vec<&str> = alarm
             .kinds
@@ -615,15 +699,15 @@ fn trace_text_raw(report: &TraceReport, info: &RunInfo, timeline: usize) -> Stri
                 damsel_observe::AlarmKind::ExecutableWithoutFile => "executable_without_file",
             })
             .collect();
-        out.push_str(&format!(
-            "  {}  event {}  {}  thread {}\n",
+        out.add(format_args!(
+            "  {}  event {}  {}  thread {}",
             kinds.join(", "),
             alarm.event,
             time_text(alarm.time_us, started),
             alarm.tid
         ));
-        out.push_str(&format!(
-            "    {:#x}-{:#x}  {}{}  {}\n",
+        out.add(format_args!(
+            "    {:#x}-{:#x}  {}{}  {}",
             alarm.start,
             alarm.start.saturating_add(alarm.length),
             alarm.protection.text(),
@@ -631,40 +715,44 @@ fn trace_text_raw(report: &TraceReport, info: &RunInfo, timeline: usize) -> Stri
                 .before
                 .as_deref()
                 .map_or_else(String::new, |before| format!(" (was {before})")),
-            alarm.backing.text()
+            backing_text(report, alarm.backing)
         ));
         if let Some(mapped_by) = alarm.mapped_by.filter(|mapped| *mapped != alarm.event) {
-            out.push_str(&format!("    mapped by event {mapped_by}\n"));
+            out.add(format_args!("    mapped by event {mapped_by}"));
         }
-        if let Some(caller) = report.events.get(alarm.event).and_then(caller_text) {
-            out.push_str(&format!("    by {caller}\n"));
+        if let Some(caller) = report
+            .events
+            .get(alarm.event)
+            .and_then(|event| caller_text(report, event))
+        {
+            out.add(format_args!("    by {caller}"));
         }
     }
 
     if !report.files.is_empty() {
-        out.push_str(&format!("files opened: {}\n", report.files.len()));
+        out.add(format_args!("files opened: {}", report.files.len()));
         for file in &report.files {
             let failed = if file.failed > 0 {
                 format!(", {} failed", file.failed)
             } else {
                 String::new()
             };
-            out.push_str(&format!(
-                "  {}  ({} opened{failed}; first at event {})\n",
+            out.add(format_args!(
+                "  {}  ({} opened{failed}; first at event {})",
                 file.path, file.opened, file.first_event
             ));
         }
     }
     if !report.endpoints.is_empty() {
-        out.push_str(&format!("network: {}\n", report.endpoints.len()));
+        out.add(format_args!("network: {}", report.endpoints.len()));
         for endpoint in &report.endpoints {
             let failed = if endpoint.failed > 0 {
                 format!(", {} failed", endpoint.failed)
             } else {
                 String::new()
             };
-            out.push_str(&format!(
-                "  {} {}  ({} times{failed}; first at event {})\n",
+            out.add(format_args!(
+                "  {} {}  ({} times{failed}; first at event {})",
                 endpoint.call, endpoint.endpoint, endpoint.count, endpoint.first_event
             ));
         }
@@ -675,17 +763,16 @@ fn trace_text_raw(report: &TraceReport, info: &RunInfo, timeline: usize) -> Stri
     } else {
         timeline.min(report.events.len())
     };
-    out.push_str(&format!("timeline: {} events\n", report.events.len()));
+    out.add(format_args!("timeline: {} events", report.events.len()));
     for (index, event) in report.events.iter().enumerate().take(listed) {
-        out.push_str(&event_line(index, event, started));
-        out.push('\n');
-        if let Some(caller) = caller_text(event) {
-            out.push_str(&format!("           from {caller}\n"));
+        out.add(format_args!("{}", event_line(index, event, started)));
+        if let Some(caller) = caller_text(report, event) {
+            out.add(format_args!("           from {caller}"));
         }
     }
     if listed < report.events.len() {
-        out.push_str(&format!(
-            "  ... {} more events; `--timeline 0` shows all, `--json` gives every event and frame\n",
+        out.add(format_args!(
+            "  ... {} more events; `--timeline 0` shows all, `--format json` gives every event and frame",
             report.events.len() - listed
         ));
     }
@@ -693,7 +780,7 @@ fn trace_text_raw(report: &TraceReport, info: &RunInfo, timeline: usize) -> Stri
     let unplaced: Vec<&TraceModule> = report
         .modules
         .iter()
-        .filter(|module| module.state != "read")
+        .filter(|module| module.state != "read" || module.tool_symbols_absent > 0)
         .collect();
     let with_project: Vec<&TraceModule> = report
         .modules
@@ -701,11 +788,13 @@ fn trace_text_raw(report: &TraceReport, info: &RunInfo, timeline: usize) -> Stri
         .filter(|module| module.project.is_some())
         .collect();
     if !unplaced.is_empty() || !with_project.is_empty() {
-        out.push_str("modules:\n");
+        out.add(format_args!("modules:"));
         for module in &with_project {
-            let project = module.project.as_ref().expect("project");
-            out.push_str(&format!(
-                "  {}  project {} ({})\n",
+            let Some(project) = module.project.as_ref() else {
+                continue;
+            };
+            out.add(format_args!(
+                "  {}  project {} ({})",
                 module.path,
                 project.path,
                 if project.used {
@@ -716,8 +805,8 @@ fn trace_text_raw(report: &TraceReport, info: &RunInfo, timeline: usize) -> Stri
             ));
         }
         for module in unplaced {
-            out.push_str(&format!(
-                "  {}  {}: {}\n",
+            out.add(format_args!(
+                "  {}  {}: {}",
                 module.path,
                 module.state,
                 module.detail.as_deref().unwrap_or("")
@@ -725,9 +814,9 @@ fn trace_text_raw(report: &TraceReport, info: &RunInfo, timeline: usize) -> Stri
         }
     }
     for note in &report.notes {
-        out.push_str(&format!("note: {note}\n"));
+        out.add(format_args!("note: {note}"));
     }
-    out
+    out.0
 }
 
 #[cfg(test)]
@@ -777,17 +866,20 @@ mod tests {
                     time_us: Some(u64::from(index)),
                     kind: EventKind::Exited { code: 0 },
                     frames: vec![FramePlace {
-                        module: Some("/opt/app".to_string()),
-                        tool_symbol: None,
+                        module: Some("/opt/app".into()),
+                        symbol: None,
+                        symbol_offset: None,
                         value: 0x1000 + offset,
+                        deleted: false,
                         static_address: Some(0x1000 + offset),
-                        function: Some(FunctionName {
+                        function: Some(Box::new(FunctionName {
                             name: (index < named).then(|| symbol.to_string()),
                             address: 0x1000,
                             offset,
                             source: NameSource::ElfSymbols,
                             name_left_out: index >= named,
-                        }),
+                        })),
+                        tool_symbol_absent: false,
                         memory: None,
                         unresolved: None,
                     }],

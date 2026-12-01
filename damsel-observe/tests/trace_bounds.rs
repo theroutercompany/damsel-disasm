@@ -326,7 +326,7 @@ fn the_program_after_an_execve_of_another_thread_does_not_inherit_the_memory_bef
     assert_eq!(kinds(&report), Vec::<Vec<&str>>::new());
 }
 
-fn frames_of<'a>(report: &'a Value, event: usize) -> &'a Vec<Value> {
+fn frames_of(report: &Value, event: usize) -> &Vec<Value> {
     report["events"][event]["frames"]
         .as_array()
         .expect("frames")

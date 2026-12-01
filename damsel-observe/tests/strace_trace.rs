@@ -315,12 +315,23 @@ fn a_file_changed_after_a_call_does_not_place_that_calls_frames() {
         .find(|event| matches!(&event.kind, EventKind::Call(call) if call.name == "mprotect"))
         .and_then(|event| event.time_us)
         .expect("time");
+    let munmap_time = log
+        .events
+        .iter()
+        .rev()
+        .find(|event| matches!(&event.kind, EventKind::Call(call) if call.name == "munmap"))
+        .and_then(|event| event.time_us)
+        .expect("time");
+    assert!(mprotect_time < munmap_time && munmap_time - mprotect_time < 10_000);
     let mut files = Files::default();
-    // Changed just after the mprotect: the calls after it are placed,
-    // the mprotect and the calls before it are not.
+    // Changed one tick of the kernel's clock (10 ms) before the munmap:
+    // that call and the calls after it are placed. The mprotect, made a
+    // millisecond earlier, is within a tick of the change, and a change
+    // time can be up to a tick early: it is not placed, and neither are
+    // the calls before it.
     files.images.insert(
         "/work/flip".to_string(),
-        (flip_image(), Some(mprotect_time + 1)),
+        (flip_image(), Some(munmap_time - 10_000)),
     );
     let report = build_trace_report(log, &mut files);
     let alarm = &report.alarms[0];
@@ -355,7 +366,10 @@ fn code_in_anonymous_memory_and_in_a_memfd_raise_alarms_and_are_tied_to_their_ma
             &vec![AlarmKind::ExecutableWithoutFile],
         ]
     );
-    assert_eq!(report.alarms[1].backing.text(), "memfd:stage2");
+    assert_eq!(
+        report.backing(report.alarms[1].backing).text(),
+        "memfd:stage2"
+    );
 
     let getpid = report
         .events
@@ -521,7 +535,8 @@ fn what_is_past_a_limit_is_counted() {
 
 #[test]
 fn events_are_kept_from_a_bounded_part_of_the_log() {
-    // Ten lines of 22 bytes; events are kept from the first 100 bytes.
+    // Ten calls with one stack line each, 60 bytes the pair; reading
+    // stops once 150 bytes are read.
     let mut text = String::new();
     for index in 0..10 {
         text.push_str(&format!("{index}.000000 getpid() = 1\n"));
@@ -536,25 +551,25 @@ fn events_are_kept_from_a_bounded_part_of_the_log() {
         },
     )
     .expect("log");
-    assert_eq!(log.bytes, 10 * line);
-    // Two calls with their stacks, and the third call, whose stack is
-    // past the limit.
+    // Three calls with their stacks: the line that crosses the limit is
+    // read whole, and nothing after it is read or counted as left out.
+    assert_eq!(log.bytes, 3 * line);
     assert_eq!(log.events.len(), 3);
     assert_eq!(
         log.events
             .iter()
             .map(|event| event.frames.len())
             .collect::<Vec<_>>(),
-        [1, 1, 0]
+        [1, 1, 1]
     );
-    assert_eq!((log.dropped_events, log.dropped_frames), (7, 1));
+    assert_eq!((log.dropped_events, log.dropped_frames), (0, 0));
     assert_eq!(log.text_limit_reached, Some(2 * line + 30));
     let report = build_trace_report(log, &mut Files::default());
     assert!(
         report
             .notes
             .iter()
-            .any(|note| note.contains("of the log; what came after is counted")),
+            .any(|note| note.contains("reading stopped at the limit")),
         "{:?}",
         report.notes
     );
@@ -644,19 +659,32 @@ fn the_function_names_of_one_trace_are_limited_by_the_size_of_the_log() {
 }
 
 #[test]
-fn strace_s_own_name_is_checked_against_the_one_symbol_of_that_name() {
+fn strace_s_own_name_is_checked_against_every_symbol_of_that_name() {
     let symbols = SymbolIndex::from_entries(
         [
             (0x1000, 0x10, "once".to_string()),
             (0x2000, 0x10, "twice".to_string()),
             (0x3000, 0x10, "twice".to_string()),
+            // A second name of the function at 0x1000, and the same
+            // name once more, as a file lists it in two tables.
+            (0x1000, 0x10, "__once".to_string()),
+            (0x1000, 0x10, "once".to_string()),
         ],
         [(0x1000, 0x4000)],
     );
-    assert_eq!(symbols.address_of_unique_name("once"), Some(0x1000));
-    assert_eq!(symbols.address_of_unique_name("twice"), None);
-    assert_eq!(symbols.address_of_unique_name("never"), None);
-    assert_eq!(SymbolIndex::default().address_of_unique_name("once"), None);
+    assert_eq!(symbols.name_starts_at("once", 0x1000), Some(true));
+    assert_eq!(symbols.name_starts_at("__once", 0x1000), Some(true));
+    assert_eq!(symbols.name_starts_at("once", 0x2000), Some(false));
+    assert_eq!(symbols.name_starts_at("twice", 0x2000), Some(true));
+    assert_eq!(symbols.name_starts_at("twice", 0x3000), Some(true));
+    assert_eq!(symbols.name_starts_at("twice", 0x1000), Some(false));
+    assert_eq!(symbols.name_starts_at("never", 0x1000), None);
+    assert_eq!(SymbolIndex::default().name_starts_at("once", 0x1000), None);
+    // The address lookup still gives one name for an address.
+    assert_eq!(
+        symbols.lookup(0x1004).map(|hit| hit.name),
+        Some("__once".to_string())
+    );
 }
 
 #[cfg(target_os = "linux")]

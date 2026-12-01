@@ -6,22 +6,16 @@
 //! anything and reads no file itself: module files come through a
 //! [`TraceFileLoader`].
 
-use crate::report::{FunctionName, ModuleImage, NameSource, ProjectUse, Unresolved};
+use crate::report::{FunctionName, ModuleImage, NameSource, ProjectUse};
 use crate::strace::{
     Call, CallResult, EventKind, StraceLog, TraceEvent, split_top_level, unescape,
 };
 use serde::{Serialize, Serializer};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 fn hex<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_str(&format_args!("{value:#x}"))
-}
-
-fn optional_hex<S: Serializer>(value: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error> {
-    match value {
-        Some(value) => serializer.collect_str(&format_args!("{value:#x}")),
-        None => serializer.serialize_none(),
-    }
 }
 
 /// The page size protections are kept at. 4 KiB on x86_64 and on most
@@ -34,10 +28,25 @@ const PAGE: u64 = 4096;
 /// cannot be compared with when a file changed.
 const EPOCH_TIMES: u64 = 1_000_000_000 * 1_000_000;
 
-/// How many separate ranges one address space keeps before new ones are
-/// left out. A process may map at most `vm.max_map_count` (65530 by
-/// default) areas at once.
-const MAX_RANGES: usize = 1 << 17;
+/// How many ranges the replay keeps at one time, all address spaces
+/// together, before new ones are left out. A process may map at most
+/// `vm.max_map_count` (65530 by default) areas at once; a `fork` copies
+/// them, so a trace of many processes holds many times that.
+const MAX_LIVE_RANGES: usize = 1 << 20;
+
+/// The work the replay may do for one trace, in ranges visited: this
+/// many for each byte of log, and [`MIN_REPLAY_WORK`] at least. A call
+/// over many ranges costs the kernel time too, so a real program stays
+/// far below it; a written log could otherwise make one short line cost
+/// as much as everything before it.
+const REPLAY_WORK_PER_BYTE: u64 = 2;
+const MIN_REPLAY_WORK: u64 = 1 << 23;
+
+/// The kernel stamps a file's change time from a clock it moves once a
+/// tick (10 ms at the slowest), so a file put in place just after a
+/// call can carry a time just before it. A file that changed within a
+/// tick before a call counts as changed after it.
+const TICK_US: u64 = 10_000;
 
 /// Protection of a range of pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -48,21 +57,15 @@ pub struct Protection {
 }
 
 impl Protection {
-    /// `PROT_READ|PROT_WRITE`, `PROT_NONE`, or a number.
+    /// `PROT_READ|PROT_WRITE`, `PROT_NONE`, a number, or names and
+    /// numbers together: strace prints the bits it has no name for as
+    /// a number (`PROT_READ|PROT_EXEC|0x100`), and the kernel ignores
+    /// them.
     pub fn parse(text: &str) -> Option<Self> {
-        let text = text.trim();
-        if text.starts_with(|character: char| character.is_ascii_digit())
-            && let Some(bits) = number(text)
-        {
-            return Some(Self {
-                read: bits & 1 != 0,
-                write: bits & 2 != 0,
-                execute: bits & 4 != 0,
-            });
-        }
         let mut protection = Self::default();
         for flag in text.split('|') {
-            match flag.trim() {
+            let flag = flag.trim();
+            match flag {
                 "PROT_NONE" => {}
                 "PROT_READ" => protection.read = true,
                 "PROT_WRITE" => protection.write = true,
@@ -70,6 +73,12 @@ impl Protection {
                 // PROT_GROWSDOWN, PROT_SEM, PROT_BTI, PROT_MTE: not about
                 // reading, writing or running.
                 other if other.starts_with("PROT_") => {}
+                other if other.starts_with(|character: char| character.is_ascii_digit()) => {
+                    let bits = number(other)?;
+                    protection.read |= bits & 1 != 0;
+                    protection.write |= bits & 2 != 0;
+                    protection.execute |= bits & 4 != 0;
+                }
                 _ => return None,
             }
         }
@@ -94,7 +103,7 @@ impl Serialize for Protection {
 }
 
 /// What stands behind a range of memory.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(tag = "kind", content = "name", rename_all = "snake_case")]
 pub enum MemoryBacking {
     Anonymous,
@@ -130,15 +139,57 @@ impl MemoryBacking {
 }
 
 /// A range of pages whose protection a traced call set.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Range {
     end: u64,
     protection: Protection,
-    backing: MemoryBacking,
+    /// Index in the backings of the replay.
+    backing: u32,
     /// The pages were writable at some time since they were mapped.
     were_writable: bool,
     /// Event that mapped the range, when it was traced.
-    mapped_by: Option<usize>,
+    mapped_by: Option<u32>,
+}
+
+impl Range {
+    /// Equal in everything but where it ends: two such ranges that
+    /// touch are one range.
+    fn same_kind(&self, other: &Range) -> bool {
+        self.protection == other.protection
+            && self.backing == other.backing
+            && self.were_writable == other.were_writable
+            && self.mapped_by == other.mapped_by
+    }
+}
+
+/// What the replay may still do and hold: see [`MAX_LIVE_RANGES`] and
+/// [`REPLAY_WORK_PER_BYTE`].
+#[derive(Debug)]
+struct Budget {
+    work_left: u64,
+    /// The work ran out: nothing is replayed any more.
+    exhausted: bool,
+    /// Ranges held now, all address spaces together.
+    live: usize,
+    max_live: usize,
+    /// Ranges left out at the limit.
+    dropped: u64,
+}
+
+impl Budget {
+    /// Take `units` of work. False once the work has run out.
+    fn work(&mut self, units: u64) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        if self.work_left < units {
+            self.work_left = 0;
+            self.exhausted = true;
+            return false;
+        }
+        self.work_left -= units;
+        true
+    }
 }
 
 /// The pages of one address space, as far as the traced calls tell.
@@ -148,47 +199,99 @@ struct Space {
     /// Start of the heap, from the first `brk(NULL)`.
     heap_start: Option<u64>,
     heap_end: Option<u64>,
-    /// Ranges left out at the limit.
-    dropped: u64,
+    /// Event of the first `brk` that grew the heap.
+    heap_event: Option<u32>,
+    /// Threads that run in this space.
+    threads: u32,
 }
 
 impl Space {
     /// Cut the ranges so that none crosses `at`.
-    fn split_at(&mut self, at: u64) {
+    fn split_at(&mut self, at: u64, budget: &mut Budget) {
         let Some((&start, range)) = self.ranges.range(..at).next_back() else {
             return;
         };
         if range.end > at {
             // The upper part keeps the end; the lower part ends at `at`.
-            let upper = range.clone();
-            self.ranges.get_mut(&start).expect("range").end = at;
+            let upper = *range;
+            if let Some(lower) = self.ranges.get_mut(&start) {
+                lower.end = at;
+            }
             self.ranges.insert(at, upper);
+            budget.live += 1;
         }
     }
 
-    /// The ranges inside `[start, end)`, cut at its edges.
-    fn cut(&mut self, start: u64, end: u64) -> Vec<u64> {
-        self.split_at(start);
-        self.split_at(end);
-        self.ranges
+    /// The ranges inside `[start, end)`, cut at its edges. `None` when
+    /// the work for them ran out.
+    fn cut(&mut self, start: u64, end: u64, budget: &mut Budget) -> Option<Vec<u64>> {
+        self.split_at(start, budget);
+        self.split_at(end, budget);
+        let keys: Vec<u64> = self
+            .ranges
             .range(start..end)
             .map(|(start, _)| *start)
-            .collect()
+            .collect();
+        budget.work(keys.len() as u64 + 1).then_some(keys)
     }
 
-    fn unmap(&mut self, start: u64, end: u64) {
-        for key in self.cut(start, end) {
-            self.ranges.remove(&key);
+    fn unmap(&mut self, start: u64, end: u64, budget: &mut Budget) {
+        let Some(keys) = self.cut(start, end, budget) else {
+            return;
+        };
+        for key in keys {
+            if self.ranges.remove(&key).is_some() {
+                budget.live = budget.live.saturating_sub(1);
+            }
         }
     }
 
-    fn map(&mut self, start: u64, end: u64, range: Range) {
-        self.unmap(start, end);
-        if self.ranges.len() >= MAX_RANGES {
-            self.dropped += 1;
+    fn map(&mut self, start: u64, end: u64, range: Range, budget: &mut Budget) {
+        self.unmap(start, end, budget);
+        if budget.exhausted {
+            return;
+        }
+        if budget.live >= budget.max_live {
+            budget.dropped += 1;
             return;
         }
         self.ranges.insert(start, Range { end, ..range });
+        budget.live += 1;
+        self.join(start, end, budget);
+    }
+
+    /// Make one range of the ranges from the one before `start` to the
+    /// one at `end` that touch and are of the same kind, as the kernel
+    /// does with its areas. A range cut in two and set back is then one
+    /// range again, and the count of ranges follows what the program
+    /// has, not how many calls it made.
+    fn join(&mut self, start: u64, end: u64, budget: &mut Budget) {
+        let from = self
+            .ranges
+            .range(..start)
+            .next_back()
+            .map_or(start, |(key, _)| *key);
+        let run: Vec<(u64, Range)> = self
+            .ranges
+            .range(from..=end)
+            .map(|(key, range)| (*key, *range))
+            .collect();
+        let mut kept: Option<(u64, Range)> = None;
+        for (key, range) in run {
+            match &mut kept {
+                Some((kept_key, kept_range))
+                    if kept_range.end == key && kept_range.same_kind(&range) =>
+                {
+                    kept_range.end = range.end;
+                    self.ranges.remove(&key);
+                    budget.live = budget.live.saturating_sub(1);
+                    if let Some(first) = self.ranges.get_mut(kept_key) {
+                        first.end = range.end;
+                    }
+                }
+                _ => kept = Some((key, range)),
+            }
+        }
     }
 
     fn find(&self, address: u64) -> Option<(u64, &Range)> {
@@ -225,7 +328,9 @@ pub struct Alarm {
     pub protection: Protection,
     /// Protection of the pages before, where a traced call set it.
     pub before: Option<String>,
-    pub backing: MemoryBacking,
+    /// What stands behind the pages: an index in
+    /// [`TraceReport::backings`].
+    pub backing: usize,
     /// Event that mapped the pages, when it was traced.
     pub mapped_by: Option<usize>,
 }
@@ -239,27 +344,168 @@ pub struct MemoryEffect {
     pub start: u64,
     pub length: u64,
     pub protection: Option<Protection>,
-    pub backing: Option<MemoryBacking>,
+    /// Index in [`TraceReport::backings`].
+    pub backing: Option<usize>,
 }
 
-/// Where a stack frame lies.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Why a frame has no static address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameUnresolved {
+    /// `no_file`, `file_deleted`, `file_changed`, `file_over_limit`,
+    /// `not_an_image`, `file_unreadable`, `file_mismatch`,
+    /// `path_ambiguous`, `outside_segments`, `ambiguous_offset`.
+    pub reason: &'static str,
+}
+
+impl FrameUnresolved {
+    /// The reason in a sentence. What is particular to the file is in
+    /// the `detail` of its module.
+    pub fn detail(self) -> &'static str {
+        match self.reason {
+            "no_file" => "the address is in memory with no file on disk behind it",
+            "file_deleted" => "the file was deleted",
+            "file_changed" => {
+                "the file changed after this call was made, so it may not be the file that was traced"
+            }
+            "file_over_limit" => "the file is past the limits for reading module files",
+            "not_an_image" => "the file is not an ELF image",
+            "file_mismatch" => "the file at this path is not the file that was traced",
+            "path_ambiguous" => {
+                "the path holds `\\012`, which the kernel also writes for a newline, so the file cannot be told from another"
+            }
+            "outside_segments" => "the file offset is in no loadable segment",
+            "ambiguous_offset" => "the file offset is in more than one loadable segment",
+            _ => "the file could not be read",
+        }
+    }
+}
+
+impl Serialize for FrameUnresolved {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut out = serializer.serialize_struct("FrameUnresolved", 2)?;
+        out.serialize_field("reason", self.reason)?;
+        out.serialize_field("detail", self.detail())?;
+        out.end()
+    }
+}
+
+/// One frame of the stack strace printed for a call (`-k`), and where
+/// it lies.
+///
+/// A trace holds up to 64 of these for each of its calls, so there is
+/// one type for the frame as it was read and as it is reported, filled
+/// in where it stands, and it is kept small: the path is shared with
+/// the other frames in the file, and what most frames lack is behind a
+/// pointer.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FramePlace {
-    /// File, as strace printed it.
-    pub module: Option<String>,
-    /// What strace named: `symbol+0xoffset`.
-    pub tool_symbol: Option<String>,
-    /// The number strace printed: a file offset, or the address itself
-    /// for a frame with no file.
-    #[serde(serialize_with = "hex")]
+    /// File the address is in, as strace printed it, `(deleted)` taken
+    /// off. `None` when strace could not tell
+    /// (`unexpected_backtracing_error`).
+    pub module: Option<Arc<str>>,
+    /// The symbol strace named, and the distance from it.
+    pub symbol: Option<Box<str>>,
+    pub symbol_offset: Option<u64>,
+    /// The number in brackets: an offset in `module`'s file when there
+    /// is a module, the address itself when there is none.
     pub value: u64,
-    #[serde(serialize_with = "optional_hex")]
+    /// The file was deleted when strace looked it up.
+    pub deleted: bool,
     pub static_address: Option<u64>,
-    pub function: Option<FunctionName>,
+    pub function: Option<Box<FunctionName>>,
+    /// strace named a symbol the file does not have, where the file has
+    /// another one: the file may not be the one that ran.
+    pub tool_symbol_absent: bool,
     /// For a frame in memory with no file: the traced mapping that
     /// holds it.
-    pub memory: Option<FrameMemory>,
-    pub unresolved: Option<Unresolved>,
+    pub memory: Option<Box<FrameMemory>>,
+    pub unresolved: Option<FrameUnresolved>,
+}
+
+impl FramePlace {
+    /// A frame as strace printed it, not placed yet.
+    pub fn printed(
+        module: Option<Arc<str>>,
+        deleted: bool,
+        symbol: Option<Box<str>>,
+        symbol_offset: Option<u64>,
+        value: u64,
+    ) -> Self {
+        Self {
+            module,
+            symbol,
+            symbol_offset,
+            value,
+            deleted,
+            static_address: None,
+            function: None,
+            tool_symbol_absent: false,
+            memory: None,
+            unresolved: None,
+        }
+    }
+}
+
+/// What strace named: `symbol+0xoffset`.
+struct ToolSymbol<'a>(&'a str, Option<u64>);
+
+impl std::fmt::Display for ToolSymbol<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.1 {
+            Some(offset) => write!(formatter, "{}+{offset:#x}", self.0),
+            None => formatter.write_str(self.0),
+        }
+    }
+}
+
+impl Serialize for ToolSymbol<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl FramePlace {
+    /// What strace named, as it printed it: `symbol+0xoffset`.
+    pub fn tool_symbol(&self) -> Option<String> {
+        self.symbol
+            .as_deref()
+            .map(|symbol| ToolSymbol(symbol, self.symbol_offset).to_string())
+    }
+}
+
+struct Hex(u64);
+
+impl Serialize for Hex {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        hex(&self.0, serializer)
+    }
+}
+
+impl Serialize for FramePlace {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut out = serializer.serialize_struct("FramePlace", 8)?;
+        out.serialize_field("module", &self.module.as_deref())?;
+        out.serialize_field(
+            "tool_symbol",
+            &self
+                .symbol
+                .as_deref()
+                .map(|symbol| ToolSymbol(symbol, self.symbol_offset)),
+        )?;
+        out.serialize_field("value", &Hex(self.value))?;
+        out.serialize_field("static_address", &self.static_address.map(Hex))?;
+        out.serialize_field("function", &self.function)?;
+        if self.tool_symbol_absent {
+            out.serialize_field("tool_symbol_absent", &true)?;
+        } else {
+            out.skip_field("tool_symbol_absent")?;
+        }
+        out.serialize_field("memory", &self.memory)?;
+        out.serialize_field("unresolved", &self.unresolved)?;
+        out.end()
+    }
 }
 
 /// The traced mapping a frame with no file runs in.
@@ -268,7 +514,8 @@ pub struct FrameMemory {
     #[serde(serialize_with = "hex")]
     pub start: u64,
     pub protection: Protection,
-    pub backing: MemoryBacking,
+    /// Index in [`TraceReport::backings`].
+    pub backing: usize,
     pub were_writable: bool,
     /// Event that mapped it.
     pub mapped_by: Option<usize>,
@@ -296,13 +543,22 @@ pub struct EventReport {
 pub struct TraceModule {
     pub path: String,
     /// `read`, `changed`, `deleted`, `unreadable`, `over_limit`,
-    /// `not_an_image`, `mismatch`, `no_file`.
+    /// `not_an_image`, `mismatch`, `path_ambiguous`.
     pub state: &'static str,
+    /// `unverified` for a file that was read. The file is found by its
+    /// path after the calls were made: nothing in a trace ties the path
+    /// to the file that ran, so a file put at the path since then is
+    /// read in its place. The time the file changed and the names
+    /// strace printed are checked, and neither proves the file.
+    pub identity: Option<&'static str>,
     pub detail: Option<String>,
     pub build_id: Option<String>,
     pub symbols: usize,
     /// Frames in this file.
     pub frames: u64,
+    /// Frames for which strace named a symbol this file does not have,
+    /// where the file has another one.
+    pub tool_symbols_absent: u64,
     pub project: Option<ProjectUse>,
 }
 
@@ -346,6 +602,9 @@ pub struct TraceReport {
     pub threads: Vec<ThreadSummary>,
     pub events: Vec<EventReport>,
     pub alarms: Vec<Alarm>,
+    /// What stands behind the memory that events, alarms and frames
+    /// refer to by index. Each is held once, however many refer to it.
+    pub backings: Vec<MemoryBacking>,
     pub files: Vec<FileUse>,
     pub endpoints: Vec<EndpointUse>,
     pub modules: Vec<TraceModule>,
@@ -357,6 +616,14 @@ pub struct TraceReport {
     /// `trace_name_budget`.
     #[serde(skip)]
     pub name_budget: u64,
+}
+
+impl TraceReport {
+    /// What stands behind the memory an event, an alarm or a frame
+    /// refers to by `index`.
+    pub fn backing(&self, index: usize) -> &MemoryBacking {
+        self.backings.get(index).unwrap_or(&MemoryBacking::Unknown)
+    }
 }
 
 /// The bytes of function names the report of a log of `log_bytes` bytes
@@ -461,77 +728,258 @@ fn clone_flags(arguments: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
+/// The calls that change what is mapped, or who shares it.
+fn changes_memory(name: &str) -> bool {
+    matches!(
+        name,
+        "mmap"
+            | "mmap2"
+            | "mprotect"
+            | "pkey_mprotect"
+            | "munmap"
+            | "mremap"
+            | "brk"
+            | "shmat"
+            | "execve"
+            | "execveat"
+            | "clone"
+            | "clone3"
+            | "fork"
+            | "vfork"
+    )
+}
+
+/// Whether the flags of an `mmap` say there is no file: by name, or by
+/// the bit (0x20 on x86_64 and arm64) when strace printed a number.
+fn anonymous(flags: &str) -> bool {
+    flags.split('|').any(|flag| {
+        let flag = flag.trim();
+        flag == "MAP_ANONYMOUS"
+            || (flag.starts_with(|character: char| character.is_ascii_digit())
+                && number(flag).is_some_and(|bits| bits & 0x20 != 0))
+    })
+}
+
 /// The replay of the memory changes over all threads.
 struct Replay {
     spaces: Vec<Space>,
+    /// Places in `spaces` that no thread runs in any more.
+    free: Vec<usize>,
     space_of: HashMap<u32, usize>,
+    backings: Vec<MemoryBacking>,
+    backing_index: HashMap<MemoryBacking, u32>,
+    budget: Budget,
+    /// Event at which the work ran out.
+    stopped_at: Option<usize>,
+    /// Address spaces that started with nothing known at the limit of
+    /// ranges, where a `fork` should have copied its parent's.
+    copies_left_out: u64,
+    /// Calls that change memory and were not understood, and the first.
+    not_followed: u64,
+    first_not_followed: Option<usize>,
 }
 
 impl Replay {
+    fn new(log_bytes: u64) -> Self {
+        Self {
+            spaces: Vec::new(),
+            free: Vec::new(),
+            space_of: HashMap::new(),
+            backings: Vec::new(),
+            backing_index: HashMap::new(),
+            budget: Budget {
+                work_left: log_bytes
+                    .saturating_mul(REPLAY_WORK_PER_BYTE)
+                    .max(MIN_REPLAY_WORK),
+                exhausted: false,
+                live: 0,
+                max_live: MAX_LIVE_RANGES,
+                dropped: 0,
+            },
+            stopped_at: None,
+            copies_left_out: 0,
+            not_followed: 0,
+            first_not_followed: None,
+        }
+    }
+
+    /// The index of `backing`, held once.
+    fn backing(&mut self, backing: MemoryBacking) -> u32 {
+        if let Some(index) = self.backing_index.get(&backing) {
+            return *index;
+        }
+        let index = u32::try_from(self.backings.len()).unwrap_or(u32::MAX);
+        self.backings.push(backing.clone());
+        self.backing_index.insert(backing, index);
+        index
+    }
+
+    fn without_file(&self, backing: u32) -> bool {
+        self.backings
+            .get(backing as usize)
+            .is_some_and(MemoryBacking::without_file)
+    }
+
+    /// A place for a new address space.
+    fn new_space(&mut self, space: Space) -> usize {
+        match self.free.pop() {
+            Some(index) => {
+                self.spaces[index] = space;
+                index
+            }
+            None => {
+                self.spaces.push(space);
+                self.spaces.len() - 1
+            }
+        }
+    }
+
+    /// Thread `tid` runs in `space` from now on.
+    fn enter(&mut self, tid: u32, space: usize) {
+        self.spaces[space].threads = self.spaces[space].threads.saturating_add(1);
+        if let Some(old) = self.space_of.insert(tid, space) {
+            self.left(old);
+        }
+    }
+
+    /// One thread fewer runs in `space`. A space no thread runs in is
+    /// forgotten: nothing can change it or ask about it again.
+    fn left(&mut self, space: usize) {
+        let threads = &mut self.spaces[space].threads;
+        *threads = threads.saturating_sub(1);
+        if *threads == 0 {
+            let ranges = self.spaces[space].ranges.len();
+            self.budget.live = self.budget.live.saturating_sub(ranges);
+            self.spaces[space] = Space::default();
+            self.free.push(space);
+        }
+    }
+
+    /// Thread `tid` ended.
+    fn ended(&mut self, tid: u32) {
+        if let Some(space) = self.space_of.remove(&tid) {
+            self.left(space);
+        }
+    }
+
+    /// Thread `by` ran `execve` and took over the id `tid` of its
+    /// process: a new program runs under `tid`, in a new address space
+    /// with nothing known, and the id `by` is gone. The line that says
+    /// so is enough: the `execve` itself is in two halves in two logs
+    /// and may not be read.
+    fn superseded(&mut self, tid: u32, by: u32) {
+        let space = self.new_space(Space::default());
+        self.enter(tid, space);
+        if by != tid {
+            self.ended(by);
+        }
+    }
+
     fn space(&mut self, tid: u32) -> usize {
         if let Some(space) = self.space_of.get(&tid) {
             return *space;
         }
-        self.spaces.push(Space::default());
-        let space = self.spaces.len() - 1;
-        self.space_of.insert(tid, space);
+        let space = self.new_space(Space::default());
+        self.enter(tid, space);
         space
     }
 
     /// A new thread or process: `clone`, `clone3`, `fork`, `vfork`.
-    fn created(&mut self, parent: u32, call: &Call) {
-        let Some(child) = returned(call).filter(|child| *child > 0 && *child <= u32::MAX as u64)
-        else {
-            return;
-        };
+    fn created(&mut self, parent: u32, call: &Call) -> Option<()> {
+        let child = returned(call).filter(|child| *child > 0 && *child <= u32::MAX as u64)?;
         let child = child as u32;
         let shares = match call.name.as_str() {
             "vfork" => true,
             "fork" => false,
-            _ => clone_flags(&call.arguments)
-                .is_some_and(|flags| flags.split('|').any(|flag| flag.trim() == "CLONE_VM")),
+            _ => clone_flags(&call.arguments)?
+                .split('|')
+                .any(|flag| flag.trim() == "CLONE_VM"),
         };
         let parent_space = self.space(parent);
         let space = if shares {
             parent_space
         } else {
-            let copy = self.spaces[parent_space].clone();
-            self.spaces.push(copy);
-            self.spaces.len() - 1
+            let ranges = self.spaces[parent_space].ranges.len();
+            if !self.budget.work(ranges as u64 + 1) {
+                return Some(());
+            }
+            let copy = if self.budget.live.saturating_add(ranges) > self.budget.max_live {
+                self.copies_left_out += 1;
+                Space::default()
+            } else {
+                self.budget.live += ranges;
+                Space {
+                    threads: 0,
+                    ..self.spaces[parent_space].clone()
+                }
+            };
+            self.new_space(copy)
         };
-        self.space_of.insert(child, space);
+        self.enter(child, space);
+        Some(())
     }
 
     /// The memory effect of `call` and the alarms it raises.
     fn apply(
         &mut self,
         index: usize,
-        event: &TraceEvent,
+        tid: u32,
+        time_us: Option<u64>,
         call: &Call,
         alarms: &mut Vec<Alarm>,
     ) -> Option<MemoryEffect> {
+        if self.budget.exhausted || !changes_memory(&call.name) {
+            return None;
+        }
+        if !matches!(call.result, CallResult::Value { .. }) {
+            // The call failed, or did not return: nothing changed.
+            return None;
+        }
+        let before = alarms.len();
+        let effect = self.apply_call(index, tid, time_us, call, alarms);
+        if self.budget.exhausted {
+            // The call was not followed to its end: what it found is
+            // not the whole of it.
+            alarms.truncate(before);
+            self.stopped_at = Some(index);
+            return None;
+        }
+        match effect {
+            Some(effect) => effect,
+            None => {
+                self.not_followed += 1;
+                self.first_not_followed.get_or_insert(index);
+                None
+            }
+        }
+    }
+
+    /// `None` when the call was not understood; `Some(None)` when it
+    /// was and has no effect on the pages to show.
+    fn apply_call(
+        &mut self,
+        index: usize,
+        tid: u32,
+        time_us: Option<u64>,
+        call: &Call,
+        alarms: &mut Vec<Alarm>,
+    ) -> Option<Option<MemoryEffect>> {
         let arguments = split_top_level(&call.arguments);
-        let succeeded = matches!(call.result, CallResult::Value { .. });
+        let by = u32::try_from(index).ok();
         match call.name.as_str() {
-            "execve" | "execveat" if succeeded => {
+            "execve" | "execveat" => {
                 // A new program: a new address space with nothing known.
-                self.spaces.push(Space::default());
-                let space = self.spaces.len() - 1;
-                self.space_of.insert(event.tid, space);
-                None
+                let space = self.new_space(Space::default());
+                self.enter(tid, space);
+                Some(None)
             }
-            "clone" | "clone3" | "fork" | "vfork" => {
-                if succeeded {
-                    self.created(event.tid, call);
-                }
-                None
-            }
-            "mmap" | "mmap2" if succeeded => {
+            "clone" | "clone3" | "fork" | "vfork" => self.created(tid, call).map(|()| None),
+            "mmap" | "mmap2" => {
                 let start = returned(call)?;
                 let length = number(arguments.get(1)?)?;
                 let protection = Protection::parse(arguments.get(2)?)?;
                 let flags = arguments.get(3)?;
-                let backing = if flags.contains("MAP_ANONYMOUS") {
+                let backing = if anonymous(flags) {
                     MemoryBacking::Anonymous
                 } else {
                     arguments
@@ -540,25 +988,27 @@ impl Replay {
                         .unwrap_or(MemoryBacking::Unknown)
                 };
                 let (first, end) = pages(start, length)?;
-                let space = self.space(event.tid);
+                let without_file = backing.without_file();
+                let backing = self.backing(backing);
+                let space = self.space(tid);
                 let mut kinds = Vec::new();
                 if protection.execute && protection.write {
                     kinds.push(AlarmKind::WritableAndExecutable);
                 }
-                if protection.execute && backing.without_file() {
+                if protection.execute && without_file {
                     kinds.push(AlarmKind::ExecutableWithoutFile);
                 }
                 if !kinds.is_empty() {
                     alarms.push(Alarm {
                         kinds,
                         event: index,
-                        tid: event.tid,
-                        time_us: event.time_us,
+                        tid,
+                        time_us,
                         start: first,
                         length: end - first,
                         protection,
                         before: None,
-                        backing: backing.clone(),
+                        backing: backing as usize,
                         mapped_by: Some(index),
                     });
                 }
@@ -568,92 +1018,82 @@ impl Replay {
                     Range {
                         end,
                         protection,
-                        backing: backing.clone(),
+                        backing,
                         were_writable: protection.write,
-                        mapped_by: Some(index),
+                        mapped_by: by,
                     },
+                    &mut self.budget,
                 );
-                Some(MemoryEffect {
+                Some(Some(MemoryEffect {
                     operation: "map",
                     start: first,
                     length: end - first,
                     protection: Some(protection),
-                    backing: Some(backing),
-                })
+                    backing: Some(backing as usize),
+                }))
             }
-            "mprotect" | "pkey_mprotect" if succeeded => {
+            "mprotect" | "pkey_mprotect" => {
                 let start = number(arguments.first()?)?;
                 let length = number(arguments.get(1)?)?;
                 let protection = Protection::parse(arguments.get(2)?)?;
                 let (first, end) = pages(start, length)?;
-                let space_index = self.space(event.tid);
-                let space = &mut self.spaces[space_index];
-                let keys = space.cut(first, end);
+                let unknown = self.backing(MemoryBacking::Unknown);
+                let heap = self.backing(MemoryBacking::Heap);
+                let space_index = self.space(tid);
+                let Some(keys) = self.spaces[space_index].cut(first, end, &mut self.budget) else {
+                    return Some(None);
+                };
 
                 let mut kinds = Vec::new();
-                let mut before = Vec::new();
-                let mut backing = None;
-                let mut mapped_by = None;
                 if protection.execute && protection.write {
                     kinds.push(AlarmKind::WritableAndExecutable);
                 }
-                for key in &keys {
-                    let range = &space.ranges[key];
-                    let text = range.protection.text();
-                    if !before.contains(&text) {
-                        before.push(text);
-                    }
-                    if protection.execute
-                        && !range.protection.execute
-                        && range.were_writable
-                        && !kinds.contains(&AlarmKind::WritableToExecutable)
-                    {
-                        kinds.push(AlarmKind::WritableToExecutable);
-                    }
-                    if protection.execute
-                        && range.backing.without_file()
-                        && !kinds.contains(&AlarmKind::ExecutableWithoutFile)
-                    {
-                        kinds.push(AlarmKind::ExecutableWithoutFile);
-                    }
-                    backing.get_or_insert_with(|| range.backing.clone());
-                    if mapped_by.is_none() {
-                        mapped_by = range.mapped_by;
-                    }
-                }
-                // Pages no traced call mapped: known from now on, with
-                // what they held before unknown.
-                let mut cursor = first;
+                // One pass over the ranges the call covers: what they
+                // were, and the pages between them that no traced call
+                // mapped.
+                let mut before: Vec<Protection> = Vec::new();
+                let mut first_range: Option<Range> = None;
+                let mut were_writable = false;
+                let mut no_file = false;
                 let mut gaps = Vec::new();
+                let mut cursor = first;
                 for key in &keys {
+                    let Some(range) = self.spaces[space_index].ranges.get_mut(key) else {
+                        continue;
+                    };
+                    if !before.contains(&range.protection) {
+                        before.push(range.protection);
+                    }
+                    were_writable |= !range.protection.execute && range.were_writable;
+                    first_range.get_or_insert(*range);
                     if *key > cursor {
                         gaps.push((cursor, *key));
                     }
-                    cursor = space.ranges[key].end;
+                    cursor = range.end;
+                    range.protection = protection;
+                    range.were_writable |= protection.write;
+                    let backing = range.backing;
+                    no_file |= self.without_file(backing);
                 }
                 if cursor < end {
                     gaps.push((cursor, end));
                 }
-                for key in &keys {
-                    let range = space.ranges.get_mut(key).expect("range");
-                    range.protection = protection;
-                    range.were_writable |= protection.write;
+                if protection.execute && were_writable {
+                    kinds.push(AlarmKind::WritableToExecutable);
                 }
+                // Pages no traced call mapped: known from now on, with
+                // what they held before unknown.
+                let space = &mut self.spaces[space_index];
                 for (gap_start, gap_end) in gaps {
                     let backing = match (space.heap_start, space.heap_end) {
                         (Some(heap_start), Some(heap_end))
                             if gap_start >= heap_start && gap_end <= heap_end =>
                         {
-                            MemoryBacking::Heap
+                            no_file = true;
+                            heap
                         }
-                        _ => MemoryBacking::Unknown,
+                        _ => unknown,
                     };
-                    if protection.execute
-                        && backing.without_file()
-                        && !kinds.contains(&AlarmKind::ExecutableWithoutFile)
-                    {
-                        kinds.push(AlarmKind::ExecutableWithoutFile);
-                    }
                     space.map(
                         gap_start,
                         gap_end,
@@ -664,55 +1104,69 @@ impl Replay {
                             were_writable: protection.write,
                             mapped_by: None,
                         },
+                        &mut self.budget,
                     );
                 }
+                space.join(first, end, &mut self.budget);
+                if protection.execute && no_file {
+                    kinds.push(AlarmKind::ExecutableWithoutFile);
+                }
+                let backing = first_range.map(|range| range.backing as usize);
                 if !kinds.is_empty() {
                     alarms.push(Alarm {
                         kinds,
                         event: index,
-                        tid: event.tid,
-                        time_us: event.time_us,
+                        tid,
+                        time_us,
                         start: first,
                         length: end - first,
                         protection,
-                        before: (!before.is_empty()).then(|| before.join(",")),
-                        backing: backing.clone().unwrap_or(MemoryBacking::Unknown),
-                        mapped_by,
+                        before: (!before.is_empty()).then(|| {
+                            before
+                                .iter()
+                                .map(|protection| protection.text())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        }),
+                        backing: backing.unwrap_or(unknown as usize),
+                        mapped_by: first_range
+                            .and_then(|range| range.mapped_by)
+                            .map(|event| event as usize),
                     });
                 }
-                Some(MemoryEffect {
+                Some(Some(MemoryEffect {
                     operation: "protect",
                     start: first,
                     length: end - first,
                     protection: Some(protection),
                     backing,
-                })
+                }))
             }
-            "munmap" if succeeded => {
+            "munmap" => {
                 let start = number(arguments.first()?)?;
                 let length = number(arguments.get(1)?)?;
                 let (first, end) = pages(start, length)?;
-                let space = self.space(event.tid);
-                self.spaces[space].unmap(first, end);
-                Some(MemoryEffect {
+                let space = self.space(tid);
+                self.spaces[space].unmap(first, end, &mut self.budget);
+                Some(Some(MemoryEffect {
                     operation: "unmap",
                     start: first,
                     length: end - first,
                     protection: None,
                     backing: None,
-                })
+                }))
             }
-            "mremap" if succeeded => {
+            "mremap" => {
                 let old = number(arguments.first()?)?;
                 let old_length = number(arguments.get(1)?)?;
                 let new_length = number(arguments.get(2)?)?;
                 let new = returned(call)?;
                 let (old_first, old_end) = pages(old, old_length.max(1))?;
                 let (new_first, new_end) = pages(new, new_length)?;
-                let space_index = self.space(event.tid);
+                let space_index = self.space(tid);
                 let space = &mut self.spaces[space_index];
-                let moved = space.find(old_first).map(|(_, range)| range.clone());
-                space.unmap(old_first, old_end);
+                let moved = space.find(old_first).map(|(_, range)| *range);
+                space.unmap(old_first, old_end, &mut self.budget);
                 if let Some(range) = moved {
                     space.map(
                         new_first,
@@ -721,21 +1175,23 @@ impl Replay {
                             end: new_end,
                             ..range
                         },
+                        &mut self.budget,
                     );
                 } else {
-                    space.unmap(new_first, new_end);
+                    space.unmap(new_first, new_end, &mut self.budget);
                 }
-                Some(MemoryEffect {
+                Some(Some(MemoryEffect {
                     operation: "move",
                     start: new_first,
                     length: new_end - new_first,
                     protection: None,
                     backing: None,
-                })
+                }))
             }
-            "brk" if succeeded => {
+            "brk" => {
                 let now = returned(call)?;
-                let space_index = self.space(event.tid);
+                let heap = self.backing(MemoryBacking::Heap);
+                let space_index = self.space(tid);
                 let space = &mut self.spaces[space_index];
                 let heap_start = *space.heap_start.get_or_insert(now);
                 let old_end = space.heap_end.unwrap_or(heap_start);
@@ -747,45 +1203,55 @@ impl Replay {
                         write: true,
                         execute: false,
                     };
+                    // The heap is one mapping that grows: its pages are
+                    // tied to the first call that grew it.
+                    let mapped_by = space.heap_event.or(by);
+                    space.heap_event = mapped_by;
                     space.map(
                         first,
                         end,
                         Range {
                             end,
                             protection,
-                            backing: MemoryBacking::Heap,
+                            backing: heap,
                             were_writable: true,
-                            mapped_by: Some(index),
+                            mapped_by,
                         },
+                        &mut self.budget,
                     );
-                    return Some(MemoryEffect {
+                    return Some(Some(MemoryEffect {
                         operation: "heap",
                         start: first,
                         length: end - first,
                         protection: Some(protection),
-                        backing: Some(MemoryBacking::Heap),
-                    });
+                        backing: Some(heap as usize),
+                    }));
                 }
                 let (kept_end, old_page_end) = (round_up(now)?, round_up(old_end)?);
                 if kept_end < old_page_end {
-                    space.unmap(kept_end, old_page_end);
+                    space.unmap(kept_end, old_page_end, &mut self.budget);
                 }
-                None
+                Some(None)
             }
+            // `shmat` and anything else that maps memory in a way this
+            // replay does not follow.
             _ => None,
         }
     }
 
     /// The traced mapping that holds `address` in the space of `tid`.
     fn memory_at(&self, tid: u32, address: u64) -> Option<FrameMemory> {
+        if self.budget.exhausted {
+            return None;
+        }
         let space = self.space_of.get(&tid)?;
         let (start, range) = self.spaces[*space].find(address)?;
         Some(FrameMemory {
             start,
             protection: range.protection,
-            backing: range.backing.clone(),
+            backing: range.backing as usize,
             were_writable: range.were_writable,
-            mapped_by: range.mapped_by,
+            mapped_by: range.mapped_by.map(|event| event as usize),
         })
     }
 }
@@ -817,10 +1283,68 @@ struct Loaded {
     disagreements: u64,
     agreements: u64,
     first_disagreement: Option<String>,
+    /// Frames whose strace name the file does not have.
+    absent: u64,
+    first_absent: Option<String>,
 }
 
-fn unresolved(reason: &'static str, detail: String) -> Unresolved {
-    Unresolved { reason, detail }
+/// A name as a C compiler leaves it in a symbol table: one that strace
+/// prints as it is, and that this file would hold as it is.
+fn plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with("_Z")
+        && !name.starts_with("_R")
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'$' | b'@'))
+}
+
+/// Whether the kernel's spelling of a newline, `\012`, is in `path`. A
+/// memory map writes a newline in a path that way, and a file can be
+/// named with those four characters: the two cannot be told apart.
+fn ambiguous_path(path: &str) -> bool {
+    path.contains("\\012")
+}
+
+/// How the name strace printed for an address compares with the file.
+enum NameCheck {
+    Agrees,
+    Disagrees(String),
+    /// The file has no symbol of that name, and another one there.
+    Absent(String),
+    /// Nothing to compare.
+    Unchecked,
+}
+
+fn check_name(
+    image: &ModuleImage,
+    symbol: &str,
+    offset: u64,
+    value: u64,
+    address: u64,
+) -> NameCheck {
+    // strace named the place with the file it found on the traced
+    // machine. Where its name is a symbol of this file, the symbol must
+    // start where strace says.
+    let start = address.checked_sub(offset);
+    match start.map(|start| image.symbols.name_starts_at(symbol, start)) {
+        Some(Some(true)) => NameCheck::Agrees,
+        Some(Some(false)) | None => NameCheck::Disagrees(format!(
+            "strace placed file offset {value:#x} at {symbol}+{offset:#x}, and this file has no {symbol} that starts {offset:#x} before {address:#x}"
+        )),
+        Some(None) => match image.symbols.lookup_name(address) {
+            // The file does not have the name at all. strace can know
+            // names this reader does not (separate debug files), and
+            // prints C++ and Rust names demangled, so this alone does
+            // not prove another file: it is counted and shown.
+            Some((here, _, here_offset)) if plain_name(symbol) && plain_name(here) => {
+                NameCheck::Absent(format!(
+                    "strace named {symbol}+{offset:#x} where this file has {here}+{here_offset:#x}"
+                ))
+            }
+            _ => NameCheck::Unchecked,
+        },
+    }
 }
 
 /// Turn a parsed log into a report: memory replayed, alarms raised,
@@ -838,21 +1362,20 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         bytes,
         text_limit_reached,
         dropped_logs,
-        unread_logs: _unread_logs,
-        unread_bytes: _unread_bytes,
-        unknown_memory_lines: _unknown_memory_lines,
+        unread_logs,
+        unread_bytes,
+        unknown_memory_lines,
     } = log;
     let name_budget = trace_name_budget(bytes);
     let mut names_left = name_budget;
     let mut names_left_out = 0usize;
 
-    let mut replay = Replay {
-        spaces: Vec::new(),
-        space_of: HashMap::new(),
-    };
+    let mut replay = Replay::new(bytes);
     let mut alarms = Vec::new();
-    let mut loaded: HashMap<String, Loaded> = HashMap::new();
-    let mut module_order: Vec<String> = Vec::new();
+    let mut loaded: HashMap<Arc<str>, Loaded> = HashMap::new();
+    let mut module_order: Vec<Arc<str>> = Vec::new();
+    let mut ambiguous: HashMap<Arc<str>, u64> = HashMap::new();
+    let mut ambiguous_order: Vec<Arc<str>> = Vec::new();
     let mut files: Vec<FileUse> = Vec::new();
     let mut file_index: HashMap<String, usize> = HashMap::new();
     let mut endpoints: Vec<EndpointUse> = Vec::new();
@@ -862,136 +1385,101 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
 
     let mut reports = Vec::with_capacity(events.len());
     for (index, event) in events.into_iter().enumerate() {
-        let summary = threads.entry(event.tid).or_insert(ThreadSummary {
-            tid: event.tid,
+        let TraceEvent {
+            tid,
+            time_us,
+            kind,
+            mut frames,
+            frames_dropped,
+        } = event;
+        let summary = threads.entry(tid).or_insert(ThreadSummary {
+            tid,
             events: 0,
             end: None,
         });
         summary.events += 1;
-        match &event.kind {
+        match &kind {
             EventKind::Exited { code } => summary.end = Some(format!("exited with {code}")),
             EventKind::Killed { signal } => summary.end = Some(format!("killed by {signal}")),
             _ => {}
         }
 
         // Frames are placed against the memory as it was when the call
-        // was made.
-        let mut frames = Vec::with_capacity(event.frames.len());
-        for raw in &event.frames {
-            let tool_symbol = raw.symbol.as_ref().map(|symbol| match raw.symbol_offset {
-                Some(offset) => format!("{symbol}+{offset:#x}"),
-                None => symbol.clone(),
-            });
-            let mut place = FramePlace {
-                module: raw.module.clone(),
-                tool_symbol,
-                value: raw.value,
-                static_address: None,
-                function: None,
-                memory: None,
-                unresolved: None,
-            };
-            match &raw.module {
+        // was made, where they stand: no second copy of them is made.
+        for place in &mut frames {
+            let unresolved = |reason: &'static str| Some(FrameUnresolved { reason });
+            match &place.module {
                 None => {
-                    place.memory = replay.memory_at(event.tid, raw.value);
-                    place.unresolved = Some(unresolved(
-                        "no_file",
-                        format!("{:#x} is in memory with no file behind it", raw.value),
-                    ));
+                    place.memory = replay.memory_at(tid, place.value).map(Box::new);
+                    place.unresolved = unresolved("no_file");
                 }
                 Some(path) if path.starts_with("/memfd:") => {
-                    place.unresolved = Some(unresolved(
-                        "no_file",
-                        format!("{path} is a file in memory only"),
-                    ));
+                    place.unresolved = unresolved("no_file");
                 }
-                Some(path) if raw.deleted => {
-                    place.unresolved = Some(unresolved(
-                        "file_deleted",
-                        format!("{path} was deleted when the call was traced"),
-                    ));
+                Some(_) if place.deleted => {
+                    place.unresolved = unresolved("file_deleted");
+                }
+                Some(path) if ambiguous_path(path) => {
+                    *ambiguous.entry(Arc::clone(path)).or_insert_with(|| {
+                        ambiguous_order.push(Arc::clone(path));
+                        0
+                    }) += 1;
+                    place.unresolved = unresolved("path_ambiguous");
                 }
                 Some(path) => {
-                    let module = loaded.entry(path.clone()).or_insert_with(|| {
-                        module_order.push(path.clone());
-                        let file = loader.load(path);
+                    let module = loaded.entry(Arc::clone(path)).or_insert_with(|| {
+                        module_order.push(Arc::clone(path));
                         Loaded {
-                            file,
+                            file: loader.load(path),
                             frames: 0,
                             changed_frames: 0,
                             disagreements: 0,
                             agreements: 0,
                             first_disagreement: None,
+                            absent: 0,
+                            first_absent: None,
                         }
                     });
                     module.frames += 1;
                     match &module.file.image {
                         None => {
-                            place.unresolved = Some(unresolved(
-                                match module.file.state {
-                                    "changed" => "file_changed",
-                                    "deleted" => "file_deleted",
-                                    "over_limit" => "file_over_limit",
-                                    "not_an_image" => "not_an_image",
-                                    _ => "file_unreadable",
-                                },
-                                module
-                                    .file
-                                    .detail
-                                    .clone()
-                                    .unwrap_or_else(|| format!("{path} was not read")),
-                            ))
+                            place.unresolved = unresolved(match module.file.state {
+                                "changed" => "file_changed",
+                                "deleted" => "file_deleted",
+                                "over_limit" => "file_over_limit",
+                                "not_an_image" => "not_an_image",
+                                _ => "file_unreadable",
+                            });
                         }
                         Some(_)
-                            if event.time_us.is_some_and(|time| {
+                            if time_us.is_some_and(|time| {
                                 time >= EPOCH_TIMES
-                                    && module.file.changed_us.is_some_and(|changed| changed > time)
+                                    && module.file.changed_us.is_some_and(|changed| {
+                                        changed.saturating_add(TICK_US) > time
+                                    })
                             }) =>
                         {
                             module.changed_frames += 1;
-                            place.unresolved = Some(unresolved(
-                                "file_changed",
-                                format!(
-                                    "{path} changed after this call was made, so it may not be the file that was traced"
-                                ),
-                            ));
+                            place.unresolved = unresolved("file_changed");
                         }
-                        Some(image) => match static_address_of_offset(image, raw.value) {
-                            Err(reason) => {
-                                place.unresolved = Some(unresolved(
-                                    reason,
-                                    format!(
-                                        "file offset {:#x} of {path} is {}",
-                                        raw.value,
-                                        if reason == "ambiguous_offset" {
-                                            "in more than one loadable segment"
-                                        } else {
-                                            "in no loadable segment"
-                                        }
-                                    ),
-                                ));
-                            }
+                        Some(image) => match static_address_of_offset(image, place.value) {
+                            Err(reason) => place.unresolved = unresolved(reason),
                             Ok(address) => {
-                                // strace named the place with the file it
-                                // found on the traced machine. Where its
-                                // name is a unique symbol of this file, the
-                                // two must agree.
                                 if let (Some(symbol), Some(offset)) =
-                                    (&raw.symbol, raw.symbol_offset)
-                                    && let Some(symbol_address) =
-                                        image.symbols.address_of_unique_name(symbol)
+                                    (&place.symbol, place.symbol_offset)
                                 {
-                                    if symbol_address.checked_add(offset) == Some(address) {
-                                        module.agreements += 1;
-                                    } else {
-                                        module.disagreements += 1;
-                                        module.first_disagreement.get_or_insert_with(|| {
-                                            format!(
-                                                "strace placed file offset {:#x} at {symbol}+{offset:#x}, this file has {symbol} at {symbol_address:#x}, which puts it at {:#x}, not {address:#x}",
-                                                raw.value,
-                                                symbol_address + offset
-                                            )
-                                        });
+                                    match check_name(image, symbol, offset, place.value, address) {
+                                        NameCheck::Agrees => module.agreements += 1,
+                                        NameCheck::Disagrees(how) => {
+                                            module.disagreements += 1;
+                                            module.first_disagreement.get_or_insert(how);
+                                        }
+                                        NameCheck::Absent(how) => {
+                                            module.absent += 1;
+                                            module.first_absent.get_or_insert(how);
+                                            place.tool_symbol_absent = true;
+                                        }
+                                        NameCheck::Unchecked => {}
                                     }
                                 }
                                 place.static_address = Some(address);
@@ -1004,13 +1492,13 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
                                         } else {
                                             names_left_out += 1;
                                         }
-                                        FunctionName {
+                                        Box::new(FunctionName {
                                             name: fits.then(|| name.to_string()),
                                             address,
                                             offset,
                                             source: NameSource::ElfSymbols,
                                             name_left_out: !fits,
-                                        }
+                                        })
                                     },
                                 );
                             }
@@ -1018,27 +1506,26 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
                     }
                 }
             }
-            frames.push(place);
         }
 
         let mut memory = None;
-        if let EventKind::Superseded { by } = &event.kind {
+        match &kind {
             // Another thread of this process ran `execve`; it goes on
-            // under this thread's id, in the new address space.
-            if let Some(space) = replay.space_of.get(by).copied() {
-                replay.space_of.insert(event.tid, space);
+            // under this thread's id.
+            EventKind::Superseded { by } => replay.superseded(tid, *by),
+            EventKind::Exited { .. } | EventKind::Killed { .. } => replay.ended(tid),
+            EventKind::Call(call) => {
+                memory = replay.apply(index, tid, time_us, call, &mut alarms);
+                record_uses(
+                    index,
+                    call,
+                    &mut files,
+                    &mut file_index,
+                    &mut endpoints,
+                    &mut endpoint_index,
+                );
             }
-        }
-        if let EventKind::Call(call) = &event.kind {
-            memory = replay.apply(index, &event, call, &mut alarms);
-            record_uses(
-                index,
-                call,
-                &mut files,
-                &mut file_index,
-                &mut endpoints,
-                &mut endpoint_index,
-            );
+            EventKind::Signal { .. } => {}
         }
 
         // The innermost frame is the system call wrapper of a library,
@@ -1047,7 +1534,6 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         let caller = frames.first().map(|innermost| {
             if innermost
                 .unresolved
-                .as_ref()
                 .is_some_and(|why| why.reason == "no_file")
             {
                 return 0;
@@ -1058,11 +1544,11 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
                 .unwrap_or(0)
         });
         reports.push(EventReport {
-            tid: event.tid,
-            time_us: event.time_us,
-            kind: event.kind,
+            tid,
+            time_us,
+            kind,
             frames,
-            frames_dropped: event.frames_dropped,
+            frames_dropped,
             caller,
             memory,
         });
@@ -1070,71 +1556,109 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
 
     // A file whose names disagree with strace's is not the traced file:
     // take back everything placed in it.
-    let mut mismatched = Vec::new();
-    for (path, module) in &loaded {
-        if module.disagreements > 0 {
-            mismatched.push(path.clone());
-        }
-    }
-    if !mismatched.is_empty() {
+    if loaded.values().any(|module| module.disagreements > 0) {
         for report in &mut reports {
             for frame in &mut report.frames {
                 if let Some(module) = &frame.module
-                    && let Some(entry) = loaded.get(module)
-                    && entry.disagreements > 0
+                    && frame.static_address.is_some()
+                    && loaded
+                        .get(module)
+                        .is_some_and(|entry| entry.disagreements > 0)
                 {
                     frame.static_address = None;
                     frame.function = None;
-                    frame.unresolved = Some(unresolved(
-                        "file_mismatch",
-                        format!("{module} is not the file that was traced"),
-                    ));
+                    frame.tool_symbol_absent = false;
+                    frame.unresolved = Some(FrameUnresolved {
+                        reason: "file_mismatch",
+                    });
                 }
             }
         }
     }
 
-    let modules = module_order
-        .into_iter()
-        .map(|path| {
-            let module = loaded.remove(&path).expect("loaded module");
-            let image = module.file.image.as_ref();
-            let (state, detail) = if module.disagreements > 0 {
-                (
-                    "mismatch",
-                    Some(format!(
-                        "this file is not the one that was traced: {} of {} frames named by strace disagree with its symbol table; {}",
-                        module.disagreements,
-                        module.disagreements + module.agreements,
-                        module.first_disagreement.unwrap_or_default()
-                    )),
-                )
-            } else if module.changed_frames > 0 {
-                (
-                    if module.changed_frames == module.frames {
-                        "changed"
-                    } else {
-                        module.file.state
-                    },
-                    Some(format!(
-                        "the file changed after {} of the {} calls with a frame in it were made; those frames are not placed",
-                        module.changed_frames, module.frames
-                    )),
-                )
-            } else {
-                (module.file.state, module.file.detail)
-            };
-            TraceModule {
-                path,
-                state,
-                detail,
-                build_id: image.and_then(|image| image.build_id.clone()),
-                symbols: image.map_or(0, |image| image.symbols.len()),
-                frames: module.frames,
-                project: None,
+    let mut tool_symbols_absent = 0u64;
+    let mut first_absent = None;
+    let mut modules: Vec<TraceModule> = Vec::with_capacity(module_order.len());
+    for path in module_order {
+        let Some(module) = loaded.remove(&path) else {
+            continue;
+        };
+        let image = module.file.image.as_ref();
+        let mismatch = module.disagreements > 0;
+        let (state, detail) = if mismatch {
+            (
+                "mismatch",
+                Some(format!(
+                    "this file is not the one that was traced: {} of {} frames named by strace disagree with its symbol table; {}",
+                    module.disagreements,
+                    module.disagreements + module.agreements,
+                    module.first_disagreement.unwrap_or_default()
+                )),
+            )
+        } else if module.changed_frames > 0 {
+            (
+                if module.changed_frames == module.frames {
+                    "changed"
+                } else {
+                    module.file.state
+                },
+                Some(format!(
+                    "the file changed after {} of the {} calls with a frame in it were made, or within {} ms before them; those frames are not placed",
+                    module.changed_frames,
+                    module.frames,
+                    TICK_US / 1000
+                )),
+            )
+        } else if module.absent > 0 {
+            (
+                module.file.state,
+                Some(format!(
+                    "strace named {} of the frames in this file with symbols it does not have, so it may not be the file that ran; the first: {}",
+                    module.absent,
+                    module.first_absent.clone().unwrap_or_default()
+                )),
+            )
+        } else {
+            (module.file.state, module.file.detail)
+        };
+        let absent = if mismatch { 0 } else { module.absent };
+        if absent > 0 {
+            tool_symbols_absent += absent;
+            if first_absent.is_none() {
+                first_absent = module.first_absent.map(|how| format!("in {path}, {how}"));
             }
-        })
-        .collect();
+        }
+        modules.push(TraceModule {
+            identity: (state == "read").then_some("unverified"),
+            path: path.to_string(),
+            state,
+            detail,
+            build_id: image.and_then(|image| image.build_id.clone()),
+            symbols: image.map_or(0, |image| image.symbols.len()),
+            frames: module.frames,
+            tool_symbols_absent: absent,
+            project: None,
+        });
+    }
+    for path in ambiguous_order {
+        modules.push(TraceModule {
+            identity: None,
+            frames: ambiguous.get(&path).copied().unwrap_or(0),
+            path: path.to_string(),
+            state: "path_ambiguous",
+            detail: Some(
+                FrameUnresolved {
+                    reason: "path_ambiguous",
+                }
+                .detail()
+                .to_string(),
+            ),
+            build_id: None,
+            symbols: 0,
+            tool_symbols_absent: 0,
+            project: None,
+        });
+    }
 
     let mut notes = Vec::new();
     if started_us.is_some_and(|time| time < EPOCH_TIMES) || started_us.is_none() {
@@ -1154,7 +1678,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
     }
     if let Some(limit) = text_limit_reached {
         notes.push(format!(
-            "events and stack frames are kept from the first {} MiB of the log; what came after is counted with the events and frames left out",
+            "reading stopped at the limit of {} MiB of log: {unread_logs} logs were not read, or not to their end, about {unread_bytes} bytes by the sizes of the files; the trace is of what was read, lowest thread ids first",
             limit >> 20
         ));
     }
@@ -1183,13 +1707,42 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
             "{unknown_lines} lines were not understood and were left out (examples in `unknown_examples`)"
         ));
     }
+    if unknown_memory_lines > 0 {
+        notes.push(format!(
+            "{unknown_memory_lines} of the lines not understood name a call that changes memory or starts a program; the alarms may be incomplete"
+        ));
+    }
     if names_left_out > 0 {
         notes.push(frame_names_left_out_note(names_left_out, name_budget));
     }
-    let dropped_ranges: u64 = replay.spaces.iter().map(|space| space.dropped).sum();
-    if dropped_ranges > 0 {
+    if let Some(event) = replay.stopped_at {
         notes.push(format!(
-            "{dropped_ranges} memory changes past {MAX_RANGES} ranges in one address space were not tracked"
+            "the memory changes are followed up to event {event} only: the calls of this trace cover more ranges of memory than are followed for a log of its size, so alarms after that event are missing and frames after it are not tied to a mapping"
+        ));
+    }
+    if replay.budget.dropped > 0 {
+        notes.push(format!(
+            "{} memory changes were not tracked: more than {MAX_LIVE_RANGES} ranges of memory were mapped at one time, all processes together",
+            replay.budget.dropped
+        ));
+    }
+    if replay.copies_left_out > 0 {
+        notes.push(format!(
+            "{} forked processes start with no memory known: more than {MAX_LIVE_RANGES} ranges of memory were mapped at one time, all processes together; what such a process does to memory it had from its parent raises no alarm",
+            replay.copies_left_out
+        ));
+    }
+    if replay.not_followed > 0 {
+        notes.push(format!(
+            "{} calls that change memory were not followed (the first is event {}): `shmat`, or arguments that were not understood; the alarms may be incomplete",
+            replay.not_followed,
+            replay.first_not_followed.unwrap_or(0)
+        ));
+    }
+    if tool_symbols_absent > 0 {
+        notes.push(format!(
+            "strace named {tool_symbols_absent} frames with symbols their files do not have: {}; those files may not be the ones that ran",
+            first_absent.unwrap_or_default()
         ));
     }
 
@@ -1198,6 +1751,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         threads: threads.into_values().collect(),
         events: reports,
         alarms,
+        backings: replay.backings,
         files,
         endpoints,
         modules,

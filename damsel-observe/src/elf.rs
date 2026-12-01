@@ -250,18 +250,24 @@ pub struct SymbolHit {
 pub struct SymbolIndex {
     /// (address, size, name), sorted by address, one per address.
     symbols: Vec<(u64, u64, String)>,
+    /// (address, name) of the other names at an address that `symbols`
+    /// holds under one name: a function often has several (`mprotect`
+    /// and `__mprotect`). Looked up by name only.
+    aliases: Vec<(u64, String)>,
     /// (start, end) of the ranges that hold code, sorted by start.
     code_ranges: Vec<(u64, u64)>,
     /// The symbols by name, made when a name is first asked for.
     by_name: std::sync::OnceLock<ByName>,
 }
 
-/// The symbols of an index in order of a hash of their names: 16 bytes
-/// for each symbol and no copy of a name, however long the names are.
+/// The names of an index in order of a hash: 16 bytes for each name
+/// and no copy of one, however long the names are.
 #[derive(Debug, Clone, Default)]
 struct ByName {
     hasher: std::collections::hash_map::RandomState,
-    /// (hash of the name, position in `symbols`), sorted.
+    /// (hash of the name, position), sorted. A position below the
+    /// length of `symbols` is one of them; the others count on into
+    /// `aliases`.
     order: Vec<(u64, u32)>,
 }
 
@@ -302,28 +308,63 @@ impl SymbolIndex {
         let mut symbols: Vec<(u64, u64, String)> = entries.into_iter().collect();
         // One entry per address: the widest symbol, then the first name.
         symbols.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
-        symbols.dedup_by_key(|symbol| symbol.0);
+        let mut aliases: Vec<(u64, String)> = Vec::new();
+        let mut kept: Vec<(u64, u64, String)> = Vec::with_capacity(symbols.len());
+        for symbol in symbols {
+            match kept.last() {
+                Some(last) if last.0 == symbol.0 => {
+                    if last.2 != symbol.2 {
+                        aliases.push((symbol.0, symbol.2));
+                    }
+                }
+                _ => kept.push(symbol),
+            }
+        }
+        // A file lists a symbol in its dynamic table and in its full
+        // table: the same name at the same address is one name.
+        aliases.sort();
+        aliases.dedup();
+        aliases.shrink_to_fit();
+        kept.shrink_to_fit();
         let mut code_ranges: Vec<(u64, u64)> = code_ranges.into_iter().collect();
         code_ranges.sort_unstable();
         Self {
-            symbols,
+            symbols: kept,
+            aliases,
             code_ranges,
             by_name: std::sync::OnceLock::new(),
         }
     }
 
-    /// The address of the symbol called `name`, when exactly one
-    /// symbol of this index has that name.
-    pub fn address_of_unique_name(&self, name: &str) -> Option<u64> {
+    /// The name at `position` of the by-name order, and its address.
+    fn named(&self, position: u32) -> Option<(u64, &str)> {
+        let position = position as usize;
+        match self.symbols.get(position) {
+            Some((address, _, name)) => Some((*address, name.as_str())),
+            None => self
+                .aliases
+                .get(position - self.symbols.len())
+                .map(|(address, name)| (*address, name.as_str())),
+        }
+    }
+
+    /// Whether a symbol called `name` starts at `start`: `None` when
+    /// the index has no symbol of that name at all, `Some(false)` when
+    /// it has one or more and none of them starts there. Every name of
+    /// an address counts, not only the one `lookup` gives.
+    pub fn name_starts_at(&self, name: &str, start: u64) -> Option<bool> {
         use std::hash::BuildHasher;
         let by_name = self.by_name.get_or_init(|| {
             let hasher = std::collections::hash_map::RandomState::new();
-            let mut order: Vec<(u64, u32)> = self
+            let names = self
                 .symbols
                 .iter()
+                .map(|(_, _, name)| name.as_str())
+                .chain(self.aliases.iter().map(|(_, name)| name.as_str()));
+            let mut order: Vec<(u64, u32)> = names
                 .take(u32::MAX as usize)
                 .enumerate()
-                .map(|(position, (_, _, name))| (hasher.hash_one(name.as_str()), position as u32))
+                .map(|(position, name)| (hasher.hash_one(name), position as u32))
                 .collect();
             order.sort_unstable();
             ByName { hasher, order }
@@ -335,12 +376,14 @@ impl SymbolIndex {
             .iter()
             .take_while(|(other, _)| *other == hash)
         {
-            let (address, _, other) = &self.symbols[*position as usize];
+            let Some((address, other)) = self.named(*position) else {
+                continue;
+            };
             if other == name {
-                if found.is_some() {
-                    return None;
+                if address == start {
+                    return Some(true);
                 }
-                found = Some(*address);
+                found = Some(false);
             }
         }
         found
