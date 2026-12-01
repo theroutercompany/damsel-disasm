@@ -962,8 +962,16 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let odd = std::ffi::OsStr::from_bytes(b"\xff");
         let odd_dir = base.join("odd");
-        std::fs::create_dir_all(odd_dir.join(std::ffi::OsStr::from_bytes(b"\xff.damsel")))
-            .expect("create");
+        // A file system that takes only UTF-8 names (APFS) refuses the
+        // name, and then no such path can exist there.
+        if let Err(error) =
+            std::fs::create_dir_all(odd_dir.join(std::ffi::OsStr::from_bytes(b"\xff.damsel")))
+        {
+            assert_eq!(error.raw_os_error(), Some(libc_eilseq()), "{error}");
+            eprintln!("skipped the non-UTF-8 case: {error}");
+            std::fs::remove_dir_all(&base).expect("remove");
+            return;
+        }
         std::fs::write(
             odd_dir
                 .join(std::ffi::OsStr::from_bytes(b"\xff.damsel"))
@@ -981,6 +989,11 @@ mod tests {
         std::fs::write(other.join("lib2.so"), b"").expect("file");
         assert!(beside_project(&other.join("lib2.so")).is_none());
         std::fs::remove_dir_all(&base).expect("remove");
+    }
+
+    /// EILSEQ, "illegal byte sequence": 84 on Linux, 92 on macOS.
+    fn libc_eilseq() -> i32 {
+        if cfg!(target_os = "macos") { 92 } else { 84 }
     }
 
     #[test]
