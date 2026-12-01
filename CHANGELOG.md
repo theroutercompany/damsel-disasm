@@ -10,6 +10,26 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- ELF function recovery from the entry point: the entry point of an
+  ELF file is a function seed (`entry_point`) when no symbol or
+  `.eh_frame` entry names it, and the target of a direct call from a
+  recovered function is a function seed (`call_target`) when nothing
+  else covers it. A program with no symbol table and no `.eh_frame`,
+  with or without section headers, now gets functions and bounds.
+- Pseudocode labels: a `goto` that stays inside the function reads
+  `goto L_<address>;` and the listing has one `L_<address>:` line where
+  that block starts. A `goto` that still reads `sub_<address>` goes to
+  an address that is not the start of a block in the listing: out of
+  the function, or into the middle of one of its blocks.
+- A project records which bytes it was made from: `analyze` of an ELF
+  file or a Mach-O file stores `sha256:<hex>` in the source's
+  `content_hash` (the whole ELF file; the analyzed slice of a Mach-O
+  file, which is the whole file when it is thin). It shows in
+  canonical exports (`project export`).
+  `damsel_elf::elf_content_identity` and
+  `damsel_macho::macho_content_identity` compute the same string for a
+  loaded image, so a reader can check a file against a project. Stores
+  made earlier have no identity and count as unknown.
 - MCP server-side caches (stores, project images, shared-cache sessions)
   and in-process `damsel_decompile` that resolves project names — renames
   included — to addresses; repeated agent decompiles on a cache project
@@ -100,6 +120,14 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
+- Pseudocode if/else: the statements of the block that holds the
+  condition are printed before the `if`, in the order the code runs
+  (they were printed after the closing brace). When the two arms meet
+  at a block that is not the next one in the listing, a `goto` to that
+  block follows the if/else.
+- Pseudocode: a conditional branch whose two targets are the same
+  block is no longer printed as an if/else with two `else` parts; the
+  block is printed once.
 - Mach-O indirect-symbol attribution now treats library ordinals as one-based,
   handles self-prefixed library lists, and tolerates duplicate same-dylib import
   rows in projected dyld-cache images.

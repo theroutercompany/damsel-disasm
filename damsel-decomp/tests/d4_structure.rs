@@ -223,7 +223,9 @@ fn back_edges_are_detected_and_annotated() {
     // Rendering annotates the back-edge goto.
     let pseudocode = render_pseudocode(&function, Some("loop"));
     let texts: Vec<&str> = pseudocode.lines.iter().map(|l| l.text.as_str()).collect();
-    assert!(texts.iter().any(|t| t.contains("goto sub_10; /* loop back */")), "got: {texts:?}");
+    assert!(texts.iter().any(|t| t.contains("goto L_10; /* loop back */")), "got: {texts:?}");
+    // The loop header carries the label the back edge names.
+    assert_eq!(texts.iter().filter(|t| **t == "L_10:").count(), 1, "got: {texts:?}");
 }
 
 #[test]

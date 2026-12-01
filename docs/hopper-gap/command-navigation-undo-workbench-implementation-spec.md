@@ -130,10 +130,16 @@ Current strengths:
 
 - AppKit entry point creates a real macOS app shell.
 - Main menu already includes File, Edit, Analyze, Navigate, Window, and Help.
-- File menu supports Open Binary and Open Recent.
+- File menu supports Open Binary, Open Project, and Open Recent. Open
+  Project opens the folder of an analysed project and lists its functions.
 - Analyze menu supports Disassemble, Refresh Disassembly, and Cancel Analysis.
 - Navigate menu supports Find in Instructions, Clear Instruction Filter,
   Find Next, and Find Previous.
+- Navigate menu supports Toggle Bookmark, Rename Bookmark, Next Bookmark,
+  and Previous Bookmark.
+- View menu supports Split Listing and Pseudocode and Show Symbol Labels.
+  Show Symbol Labels shows or hides the label lines of the listing and has
+  no shortcut.
 - Help menu supports Copy Diagnostics.
 - Edit menu exposes generic Undo and Redo selectors plus copy commands.
 - Menu validation gates some commands through `WorkbenchStore` state.
@@ -846,6 +852,7 @@ Damsel needs keyboard behavior that is predictable across:
 The current app has only a few shortcuts:
 
 - Command-O for Open Binary
+- Shift-Command-O for Open Project
 - Command-Return for Disassemble
 - Command-R for Refresh Disassembly
 - Command-period for Cancel Analysis
@@ -853,6 +860,9 @@ The current app has only a few shortcuts:
 - Command-Shift-F for Clear Instruction Filter
 - Command-G for Find Next
 - Command-Shift-G for Find Previous
+- Command-D for Toggle Bookmark
+- Option-Command-G for Next Bookmark
+- Option-Shift-Command-G for Previous Bookmark
 - Option-Command-2 for Split Listing and Pseudocode
 - Control-Option-Command-D for Copy Diagnostics (Option-Command-D shows and hides the Dock)
 

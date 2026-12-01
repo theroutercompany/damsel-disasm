@@ -165,7 +165,7 @@ pub fn render_pseudocode_with_loops(
 ) -> Pseudocode {
     let loops = crate::structure::find_loops(function);
     let natural = crate::structure::find_natural_loops(function);
-    let mut pseudocode = render_pseudocode_impl(function, name, diamonds);
+    let (mut pseudocode, block_starts) = render_pseudocode_impl(function, name, diamonds);
 
     // do-while: a natural loop whose back edge is the header's own
     // CondBranch renders `} while (cond);`. Other back edges get their
@@ -200,7 +200,73 @@ pub fn render_pseudocode_with_loops(
             );
         }
     }
+    label_goto_targets(&mut pseudocode, &block_starts);
     pseudocode
+}
+
+/// Every address that follows `goto sub_` in `text`.
+fn goto_addresses(text: &str) -> impl Iterator<Item = u64> + '_ {
+    text.split("goto sub_").skip(1).filter_map(|part| {
+        let hex: String = part.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+        u64::from_str_radix(&hex, 16).ok()
+    })
+}
+
+/// Give every `goto` that stays in the function a label to go to:
+/// `goto sub_X;` becomes `goto L_X;` and one `L_X:` line goes in where
+/// the block at X starts. `block_starts` is (block address, index of the
+/// first line of the block) in rendering order.
+///
+/// A `goto` to an address that is not the start of a rendered block (a
+/// jump out of the function, or into the middle of a block) keeps its
+/// `sub_` form, so no `goto` names a label the listing does not have.
+/// A block no `goto` goes to gets no label.
+fn label_goto_targets(pseudocode: &mut Pseudocode, block_starts: &[(u64, usize)]) {
+    let targets: std::collections::BTreeSet<u64> = pseudocode
+        .lines
+        .iter()
+        .flat_map(|line| goto_addresses(&line.text))
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    // One label per address: the first place a block with it starts.
+    let mut labelled: std::collections::BTreeMap<u64, usize> = Default::default();
+    for (address, index) in block_starts {
+        if targets.contains(address) {
+            labelled.entry(*address).or_insert(*index);
+        }
+    }
+    for line in &mut pseudocode.lines {
+        if !line.text.contains("goto sub_") {
+            continue;
+        }
+        for address in goto_addresses(&line.text).collect::<Vec<_>>() {
+            if labelled.contains_key(&address) {
+                line.text = line.text.replace(
+                    &format!("goto sub_{address:x};"),
+                    &format!("goto L_{address:x};"),
+                );
+            }
+        }
+    }
+    // Insert from the end so the earlier indices stay valid.
+    let mut inserts: Vec<(usize, u64)> = labelled
+        .into_iter()
+        .map(|(address, index)| (index, address))
+        .collect();
+    inserts.sort_unstable_by(|a, b| b.cmp(a));
+    for (index, address) in inserts {
+        pseudocode.lines.insert(
+            index,
+            PseudocodeLine {
+                indent: 0,
+                text: format!("L_{address:x}:"),
+                source_addresses: vec![address],
+                warnings: Vec::new(),
+            },
+        );
+    }
 }
 
 fn parse_goto_branch(text: &str) -> Option<(u64, u64)> {
@@ -229,7 +295,9 @@ fn render_pseudocode_impl(
     function: &IrFunction,
     name: Option<&str>,
     diamonds: &[crate::structure::Diamond],
-) -> Pseudocode {
+) -> (Pseudocode, Vec<(u64, usize)>) {
+    // (block address, index of the first line the block renders).
+    let mut block_starts: Vec<(u64, usize)> = Vec::new();
     let mut lines = vec![PseudocodeLine {
         indent: 0,
         text: format!(
@@ -247,9 +315,24 @@ fn render_pseudocode_impl(
         rendered_blocks.insert(diamond.else_block);
     }
 
-    for block in &function.blocks {
+    for (position, block) in function.blocks.iter().enumerate() {
         // Diamond cond block: structured if/else with arm bodies.
         if let Some(diamond) = diamonds.iter().find(|d| d.cond_block == block.id) {
+            block_starts.push((block.start_address, lines.len()));
+            // The block's own statements run before its branch, so
+            // they come before the `if`.
+            for statement in &block.statements {
+                if crate::ir::elided_instruction(statement).is_some() {
+                    continue;
+                }
+                let (text, warnings) = render_statement(statement);
+                lines.push(PseudocodeLine {
+                    indent: 1,
+                    text,
+                    source_addresses: vec![block.start_address],
+                    warnings,
+                });
+            }
             let condition_text = crate::structure::render_condition_text(&diamond.condition);
             lines.push(PseudocodeLine {
                 indent: 1,
@@ -268,6 +351,7 @@ fn render_pseudocode_impl(
                     });
                 }
                 if let Some(arm) = function.blocks.iter().find(|b| b.id == arm_id) {
+                    block_starts.push((arm.start_address, lines.len()));
                     for statement in &arm.statements {
                         if crate::ir::elided_instruction(statement).is_some() {
                             continue;
@@ -295,18 +379,19 @@ fn render_pseudocode_impl(
                 source_addresses: vec![block.start_address],
                 warnings: Vec::new(),
             });
-            // The cond block's own statements rendered below continue
-            // through the normal path; skip re-rendering its goto line.
-            for statement in &block.statements {
-                if crate::ir::elided_instruction(statement).is_some() {
-                    continue;
-                }
-                let (text, warnings) = render_statement(statement);
+            // Both arms end in a jump to the merge block. When that
+            // block is the next one in the listing the code falls
+            // into it; when another block comes first, say the jump.
+            let next_in_listing = function.blocks[position + 1..]
+                .iter()
+                .find(|later| !rendered_blocks.contains(&later.id))
+                .map(|later| later.start_address);
+            if next_in_listing != Some(diamond.merge_address) {
                 lines.push(PseudocodeLine {
                     indent: 1,
-                    text,
+                    text: format!("goto sub_{:x};", diamond.merge_address),
                     source_addresses: vec![block.start_address],
-                    warnings,
+                    warnings: Vec::new(),
                 });
             }
             continue;
@@ -314,6 +399,7 @@ fn render_pseudocode_impl(
         if rendered_blocks.contains(&block.id) {
             continue;
         }
+        block_starts.push((block.start_address, lines.len()));
         for statement in &block.statements {
             if crate::ir::elided_instruction(statement).is_some() {
                 continue;
@@ -351,12 +437,13 @@ fn render_pseudocode_impl(
         warnings: Vec::new(),
     });
 
-    Pseudocode {
+    let pseudocode = Pseudocode {
         function: format!("{:#x}", function.entry_address),
         name: name.map(str::to_string),
         lines,
         elided: elided_instructions(function),
-    }
+    };
+    (pseudocode, block_starts)
 }
 
 impl IrFunction {

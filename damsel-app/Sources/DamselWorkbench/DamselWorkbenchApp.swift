@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import DamselAppCore
 import SwiftUI
 
@@ -12,6 +13,9 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     })
     private let openRecentMenu = NSMenu(title: "Open Recent")
     private var mainWindowController: NSWindowController?
+    /// The one Settings window (MAC-F21). It is made when first shown.
+    private var settingsWindowController: NSWindowController?
+    private var appearanceObservation: AnyCancellable?
     private var openedLaunchFile = false
     private var navigationGestureMonitor: Any?
 
@@ -25,9 +29,16 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         application.run()
     }
 
+    /// The appearance is set before a file that launched the app opens
+    /// the first window (MAC-F21).
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        followAppearancePreference()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
         installNavigationGestureMonitor()
+        followAppearancePreference()
         DispatchQueue.main.async { [weak self] in
             guard let self else {
                 return
@@ -82,6 +93,9 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         if commandID == .togglePseudocodeSplit {
             menuItem.state = store.showsPseudocodeBesideListing ? .on : .off
         }
+        if commandID == .toggleSymbolLabels {
+            menuItem.state = store.showsSymbolLabels ? .on : .off
+        }
         menuItem.toolTip = availability.disabledReason
         return availability.isEnabled
     }
@@ -89,6 +103,11 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     @objc private func openBinary(_ sender: Any?) {
         openMainWindow()
         NotificationCenter.default.post(name: .damselOpenBinaryCommand, object: nil)
+    }
+
+    @objc private func openProject(_ sender: Any?) {
+        openMainWindow()
+        NotificationCenter.default.post(name: .damselOpenProjectCommand, object: nil)
     }
 
     @objc private func showCommandPalette(_ sender: Any?) {
@@ -174,6 +193,11 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         store.togglePseudocodeSplit()
     }
 
+    @objc private func toggleSymbolLabels(_ sender: Any?) {
+        openMainWindow()
+        store.toggleSymbolLabels()
+    }
+
     /// Mouse buttons 4 and 5 and the swipe gesture go back and forward
     /// in the main window (MAC-F05).
     private func installNavigationGestureMonitor() {
@@ -247,6 +271,38 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         store.selectFindMatch(.previous)
     }
 
+    @objc private func toggleBookmark(_ sender: Any?) {
+        guard store.commandAvailability(for: .toggleBookmark).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        store.toggleBookmarkOnSelection()
+    }
+
+    @objc private func renameBookmark(_ sender: Any?) {
+        guard store.commandAvailability(for: .renameBookmark).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        BookmarkRenamePrompt.renameSelectedBookmark(in: store)
+    }
+
+    @objc private func nextBookmark(_ sender: Any?) {
+        guard store.commandAvailability(for: .nextBookmark).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.selectBookmark(.next) }
+    }
+
+    @objc private func previousBookmark(_ sender: Any?) {
+        guard store.commandAvailability(for: .previousBookmark).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.selectBookmark(.previous) }
+    }
+
     @objc private func revealLoadedBinary(_ sender: Any?) {
         guard let url = store.selectedFileURL else {
             NSSound.beep()
@@ -283,6 +339,53 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         NSApp.orderFrontStandardAboutPanel(sender)
     }
 
+    /// Shows the Settings window (MAC-F21). A second call brings the
+    /// same window to the front.
+    @objc private func showSettings(_ sender: Any?) {
+        let controller: NSWindowController
+        if let existingController = settingsWindowController {
+            controller = existingController
+        } else {
+            controller = makeSettingsWindowController()
+            settingsWindowController = controller
+        }
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func makeSettingsWindowController() -> NSWindowController {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 470),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Settings"
+        window.isReleasedWhenClosed = false
+        // The window takes the size of its content.
+        window.contentViewController = NSHostingController(
+            rootView: SettingsView(preferences: store.preferences)
+        )
+        window.center()
+        return NSWindowController(window: window)
+    }
+
+    /// The app has the appearance of the preferences, now and after
+    /// each change (MAC-F21). Nil follows the system.
+    private func followAppearancePreference() {
+        guard appearanceObservation == nil else {
+            return
+        }
+        // The publisher sends the stored choice at once, then each new one.
+        appearanceObservation = store.preferences.$appearance.sink { appearance in
+            // A preference changes on the main thread.
+            MainActor.assumeIsolated {
+                NSApp.appearance = appearance.nsAppearance
+            }
+        }
+    }
+
     @objc private func copyDiagnostics(_ sender: Any?) {
         copyToPasteboard(store.diagnosticsReport)
     }
@@ -315,6 +418,10 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(withTitle: "About Damsel Workbench", action: #selector(showAboutPanel(_:)), keyEquivalent: "")
             .target = self
         menu.addItem(.separator())
+        let settings = menu.addItem(withTitle: "Settings...", action: #selector(showSettings(_:)), keyEquivalent: ",")
+        settings.keyEquivalentModifierMask = [.command]
+        settings.target = self
+        menu.addItem(.separator())
         let services = NSMenu(title: "Services")
         let servicesItem = menu.addItem(withTitle: "Services", action: nil, keyEquivalent: "")
         servicesItem.submenu = services
@@ -334,6 +441,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     private func fileMenu() -> NSMenu {
         let menu = NSMenu(title: "File")
         menu.addItem(commandMenuItem(.openBinary, action: #selector(openBinary(_:))))
+        menu.addItem(commandMenuItem(.openProject, action: #selector(openProject(_:))))
         let openRecent = menu.addItem(withTitle: "Open Recent", action: nil, keyEquivalent: "")
         openRecentMenu.delegate = self
         openRecent.submenu = openRecentMenu
@@ -406,6 +514,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         }
         menu.addItem(.separator())
         menu.addItem(commandMenuItem(.togglePseudocodeSplit, action: #selector(togglePseudocodeSplit(_:))))
+        menu.addItem(commandMenuItem(.toggleSymbolLabels, action: #selector(toggleSymbolLabels(_:))))
         return menu
     }
 
@@ -431,6 +540,11 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(commandMenuItem(.clearInstructionFilter, action: #selector(clearInstructionFilter(_:))))
         menu.addItem(commandMenuItem(.findNext, action: #selector(findNext(_:))))
         menu.addItem(commandMenuItem(.findPrevious, action: #selector(findPrevious(_:))))
+        menu.addItem(.separator())
+        menu.addItem(commandMenuItem(.toggleBookmark, action: #selector(toggleBookmark(_:))))
+        menu.addItem(commandMenuItem(.renameBookmark, action: #selector(renameBookmark(_:))))
+        menu.addItem(commandMenuItem(.nextBookmark, action: #selector(nextBookmark(_:))))
+        menu.addItem(commandMenuItem(.previousBookmark, action: #selector(previousBookmark(_:))))
         return menu
     }
 
@@ -495,9 +609,9 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     private func makeMainWindowController() -> NSWindowController {
+        // The appearance comes from the preferences (MAC-F21).
         let rootView = ContentView(store: store)
             .frame(minWidth: 1_100, minHeight: 680)
-            .preferredColorScheme(.dark)
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1_100, height: 732),

@@ -2,6 +2,7 @@ import Foundation
 
 public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case openBinary = "app.open_binary"
+    case openProject = "app.open_project"
     case showCommandPalette = "app.show_command_palette"
     case revealBinary = "app.reveal_binary"
     case copyBinaryPath = "app.copy_binary_path"
@@ -16,11 +17,16 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case findPrevious = "navigation.find_previous"
     case followTarget = "navigation.follow_target"
     case showInHex = "navigation.show_in_hex"
+    case toggleBookmark = "navigation.toggle_bookmark"
+    case renameBookmark = "navigation.rename_bookmark"
+    case nextBookmark = "navigation.next_bookmark"
+    case previousBookmark = "navigation.previous_bookmark"
     case showDisassembly = "view.show_disassembly"
     case showPseudocode = "view.show_pseudocode"
     case showGraph = "view.show_graph"
     case showHex = "view.show_hex"
     case togglePseudocodeSplit = "view.toggle_pseudocode_split"
+    case toggleSymbolLabels = "view.toggle_symbol_labels"
     case copySelectedAddress = "edit.copy_selected_address"
     case copySelectedInstruction = "edit.copy_selected_instruction"
     case copySelectedRow = "edit.copy_selected_row"
@@ -164,6 +170,15 @@ public enum DamselCommandRegistry {
             shortcut: DamselCommandShortcut("o"),
             notificationName: .damselOpenBinaryCommand
         ),
+        // Opens the folder of an analysed project, which `damsel analyze`
+        // writes. The image and the functions come from the project.
+        DamselCommandDescriptor(
+            id: .openProject,
+            title: "Open Project...",
+            menuPath: ["File"],
+            shortcut: DamselCommandShortcut("o", modifiers: [.command, .shift]),
+            notificationName: .damselOpenProjectCommand
+        ),
         DamselCommandDescriptor(
             id: .showCommandPalette,
             title: "Show Command Palette",
@@ -252,6 +267,32 @@ public enum DamselCommandRegistry {
             menuPath: ["Navigate"],
             shortcut: DamselCommandShortcut("h", modifiers: [.command, .shift])
         ),
+        // Named bookmarks on instructions (MAC-F11).
+        DamselCommandDescriptor(
+            id: .toggleBookmark,
+            title: "Toggle Bookmark",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("d")
+        ),
+        DamselCommandDescriptor(
+            id: .renameBookmark,
+            title: "Rename Bookmark...",
+            menuPath: ["Navigate"]
+        ),
+        // Option makes the Find Next and Find Previous keys step through
+        // the bookmarks.
+        DamselCommandDescriptor(
+            id: .nextBookmark,
+            title: "Next Bookmark",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("g", modifiers: [.command, .option])
+        ),
+        DamselCommandDescriptor(
+            id: .previousBookmark,
+            title: "Previous Bookmark",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("g", modifiers: [.command, .option, .shift])
+        ),
         DamselCommandDescriptor(
             id: .showDisassembly,
             title: "Show Disassembly",
@@ -282,6 +323,12 @@ public enum DamselCommandRegistry {
             title: "Split Listing and Pseudocode",
             menuPath: ["View"],
             shortcut: DamselCommandShortcut("2", modifiers: [.command, .option])
+        ),
+        // Shows the label lines of the listing, or hides them (MAC-F13).
+        DamselCommandDescriptor(
+            id: .toggleSymbolLabels,
+            title: "Show Symbol Labels",
+            menuPath: ["View"]
         ),
         DamselCommandDescriptor(
             id: .copySelectedAddress,
@@ -354,6 +401,7 @@ public enum NavigationGesture {
 
 public extension Notification.Name {
     static let damselOpenBinaryCommand = Notification.Name("DamselOpenBinaryCommand")
+    static let damselOpenProjectCommand = Notification.Name("DamselOpenProjectCommand")
     static let damselShowCommandPaletteCommand = Notification.Name("DamselShowCommandPaletteCommand")
     static let damselRunDisassemblyCommand = Notification.Name("DamselRunDisassemblyCommand")
     static let damselFocusInstructionFilterCommand = Notification.Name("DamselFocusInstructionFilterCommand")
