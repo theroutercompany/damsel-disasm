@@ -5254,9 +5254,15 @@ function callTreeKey(rows, at, key, { shift = false } = {}) {
   const row = rows[from];
   switch (key) {
     case "ArrowDown":
-      return { move: from < 0 ? stops[0] : (stops.find((index) => index > from) ?? from) };
+      // From a row that is no stop (one being read): the nearest stop on
+      // that side.
+      return {
+        move: at < 0 ? stops[0] : (stops.find((index) => index > at) ?? (from < 0 ? stops.at(-1) : from)),
+      };
     case "ArrowUp":
-      return { move: from < 0 ? stops[0] : (stops.findLast((index) => index < from) ?? from) };
+      return {
+        move: at < 0 ? stops[0] : (stops.findLast((index) => index < at) ?? (from < 0 ? stops[0] : from)),
+      };
     case "Home":
       return { move: stops[0] };
     case "End":
@@ -5312,13 +5318,20 @@ function callTabKey(key, { alt = false, ctrl = false, meta = false } = {}) {
 // while `rows` still has it as a row to stop at. Else the row at the place
 // `active` had in `before`, or the nearest one to stop at above it, so that
 // after Load more or a read that worked the keys go on from the first new
-// row. With no such row, the first one to stop at; null for none.
+// row. With no such row, the first one to stop at; null for none. A
+// Reading row at the place is the one row that is kept without being a
+// stop.
 function callActiveRow(before, rows, active) {
   const usable = (row) => ["edge", "more", "error"].includes(row?.kind);
   if (rows.some((row) => usable(row) && row.id === active)) {
     return active;
   }
   const place = active === null ? -1 : before.findIndex((row) => row.id === active);
+  if (place >= 0 && rows[place]?.kind === "loading") {
+    // The row is being read again: the Reading row holds the place until
+    // the rows that are read, or the error row, take it over.
+    return rows[place].id;
+  }
   for (let index = Math.min(place, rows.length - 1); index >= 0; index -= 1) {
     if (usable(rows[index])) {
       return rows[index].id;
