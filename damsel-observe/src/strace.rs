@@ -163,6 +163,17 @@ pub struct StraceLog {
     pub text_limit_reached: Option<u64>,
     /// Logs of threads past the limit on logs for one trace; not read.
     pub dropped_logs: u64,
+    /// Logs not opened, or not read to their end, because reading
+    /// stopped at the limit on bytes of log; the log it stopped in counts.
+    pub unread_logs: u64,
+    /// Bytes of those logs that were not read (file sizes, so a sparse
+    /// file counts as large as it says).
+    pub unread_bytes: u64,
+    /// Lines that were not understood and that name a call which
+    /// changes memory or starts a program (`mmap`, `mprotect`,
+    /// `execve`, `clone` and the like): the alarms may be incomplete.
+    /// They are counted in `unknown_lines` too.
+    pub unknown_memory_lines: u64,
 }
 
 /// Why a log was refused as a whole.
@@ -612,7 +623,7 @@ impl StraceReader {
         &mut self,
         tid: Option<u32>,
         mut reader: impl BufRead,
-    ) -> Result<(), StraceError> {
+    ) -> Result<bool, StraceError> {
         let mut file_tid = tid;
         let mut pending: Option<Pending> = None;
         // The event the next stack lines belong to: the last call of
@@ -759,7 +770,7 @@ impl StraceReader {
         if let Some(previous) = pending.take() {
             self.unfinished(previous);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn attach(&mut self, event: TraceEvent) -> Attach {

@@ -838,6 +838,9 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         bytes,
         text_limit_reached,
         dropped_logs,
+        unread_logs: _unread_logs,
+        unread_bytes: _unread_bytes,
+        unknown_memory_lines: _unknown_memory_lines,
     } = log;
     let name_budget = trace_name_budget(bytes);
     let mut names_left = name_budget;

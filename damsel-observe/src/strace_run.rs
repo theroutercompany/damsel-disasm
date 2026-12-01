@@ -255,7 +255,7 @@ pub fn read_logs(path: &Path, limits: ParseLimits) -> Result<StraceLog, TraceErr
             path: log.display().to_string(),
             detail,
         })?;
-        reader
+        let _stopped = reader
             .read_thread_log(tid, std::io::BufReader::new(file))
             .map_err(|source| TraceError::Log {
                 path: log.display().to_string(),
