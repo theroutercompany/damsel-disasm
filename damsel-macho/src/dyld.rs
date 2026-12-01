@@ -356,6 +356,9 @@ fn platform_name(platform: u32) -> &'static str {
         load_command::PLATFORM_IOS => "ios",
         load_command::PLATFORM_TVOS => "tvos",
         load_command::PLATFORM_WATCHOS => "watchos",
+        load_command::PLATFORM_IOSSIMULATOR => "ios-simulator",
+        load_command::PLATFORM_TVOSSIMULATOR => "tvos-simulator",
+        load_command::PLATFORM_WATCHOSSIMULATOR => "watchos-simulator",
         load_command::PLATFORM_MACCATALYST => "maccatalyst",
         load_command::PLATFORM_DRIVERKIT => "driverkit",
         load_command::PLATFORM_VISIONOS => "visionos",
@@ -968,11 +971,15 @@ fn pointer_width(pointer_format: u16) -> Option<usize> {
     }
 }
 
+/// Library name of an import that is looked up in the flat namespace:
+/// it names no library.
+pub(crate) const FLAT_LOOKUP_DYLIB: &str = "flat-lookup";
+
 fn resolve_chained_dylib_name(libs: &[&str], ordinal: i32) -> String {
     match ordinal {
         0 => "self".to_string(),
         -1 => "main-executable".to_string(),
-        -2 => "flat-lookup".to_string(),
+        -2 => FLAT_LOOKUP_DYLIB.to_string(),
         -3 => "weak-lookup".to_string(),
         value if value > 0 => libs
             .get(value as usize)
