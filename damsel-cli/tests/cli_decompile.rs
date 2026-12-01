@@ -416,3 +416,64 @@ fn addresses_prefix() {
     assert!(!text.contains(','), "first address only: {text}");
     assert_address_column(&text);
 }
+
+// ---------------------------------------------------------------------------
+// CLI-D46: the window extends from the bound to the next function start
+// ---------------------------------------------------------------------------
+
+/// `swift-sample`: the recovered bounds end at the last `ret`; the
+/// overflow traps that branches reach sit after it, before the next
+/// function. (name, start, trap addresses, next function start)
+const SWIFT_TRAPS: [(&str, &str, &[u64], u64); 2] = [
+    (
+        "_$s17DamselSwiftSample9publicAddyS2iF",
+        "0x100000840",
+        &[0x1_0000_086c],
+        0x1_0000_0870,
+    ),
+    (
+        "_$s17DamselSwiftSample11chooseValueyS2iF",
+        "0x100000908",
+        &[0x1_0000_09e4, 0x1_0000_09e8],
+        0x1_0000_09ec,
+    ),
+];
+
+#[test]
+fn name_window_keeps_trailing_trap_blocks() {
+    let target = analyzed_fixture("swift-sample", "traps-name");
+    for (name, _, traps, next) in SWIFT_TRAPS {
+        let body = decompile_json(&target, &["--function", name]);
+        let addresses = source_addresses(&body);
+        for trap in traps {
+            assert!(
+                addresses.contains(trap),
+                "{name}: trap block {trap:#x} missing: {addresses:x?}"
+            );
+        }
+        assert!(
+            addresses.iter().all(|a| *a < next),
+            "{name}: a line of the next function: {addresses:x?}"
+        );
+    }
+}
+
+/// Lines of a decompile body without the header (it names the selector).
+fn body_lines(body: &Value) -> Vec<Value> {
+    lines(body).iter().skip(1).cloned().collect()
+}
+
+#[test]
+fn address_window_matches_name_window() {
+    let target = analyzed_fixture("swift-sample", "traps-address");
+    for (name, address, _, _) in SWIFT_TRAPS {
+        let by_name = decompile_json(&target, &["--function", name]);
+        let by_address = decompile_json(&target, &["--function", address]);
+        assert_eq!(
+            body_lines(&by_name),
+            body_lines(&by_address),
+            "{name} vs {address}"
+        );
+        assert_eq!(by_name["frame"], by_address["frame"], "{name}");
+    }
+}
