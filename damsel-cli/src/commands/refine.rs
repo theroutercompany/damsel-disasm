@@ -3,7 +3,25 @@ use super::common::{
     resolve_project_dir,
 };
 use crate::output;
+use clap::Args;
 use std::path::PathBuf;
+
+#[derive(Debug, Args)]
+#[group(id = "Refine")]
+#[command(
+    about = "Model-refine function names from context (provenance-tagged, undoable)",
+    long_about = "Model refinement pass (plan feature 17).\n\nProposes renames for stripped functions from decompiler context (imports called, string references). Dry-run by default; --apply writes through the annotation layer with actor `model:heuristic-v1` — provenance-tagged, reviewable via `annotate --list`, undoable via `annotate --undo`."
+)]
+pub(crate) struct RefineArgs {
+    pub(crate) project: PathBuf,
+    #[arg(long, help = "Apply proposals (default: dry-run)")]
+    pub(crate) apply: bool,
+    #[arg(
+        long,
+        help = "Use the external-LLM refiner (env: DAMSEL_LLM_PROVIDER/API_KEY/MODEL/BASE_URL)"
+    )]
+    pub(crate) llm: bool,
+}
 
 pub(crate) fn handle_refine(
     project: PathBuf,

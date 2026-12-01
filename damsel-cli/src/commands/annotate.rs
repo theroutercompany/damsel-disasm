@@ -3,10 +3,37 @@ use super::common::{
     project_json, resolve_function_object, resolve_project_dir,
 };
 use crate::output;
+use clap::Args;
 use std::path::PathBuf;
 
 pub(crate) fn annotation_actor() -> String {
     std::env::var("DAMSEL_ACTOR").unwrap_or_else(|_| "cli".to_string())
+}
+
+#[derive(Debug, Args)]
+#[group(id = "Annotate")]
+#[command(
+    about = "Add, list, or undo user annotations (renames, comments, tags)",
+    long_about = "Add, list, or undo user annotations.\n\nAnnotations are user_asserted facts with a full audit trail and appear in canonical exports. Renames immediately replace the displayed function name in `functions`, `search`, and exports. Undo pops the newest annotation for the acting user (set DAMSEL_ACTOR to attribute writes)."
+)]
+pub(crate) struct AnnotateArgs {
+    pub(crate) project: PathBuf,
+    #[arg(
+        long,
+        value_name = "TARGET",
+        help = "Target function (0xADDR or current name)"
+    )]
+    pub(crate) function: Option<String>,
+    #[arg(long, help = "Rename the target function (replaces any prior rename)")]
+    pub(crate) rename: Option<String>,
+    #[arg(long, help = "Attach a comment to the target")]
+    pub(crate) comment: Option<String>,
+    #[arg(long, help = "Attach a tag to the target")]
+    pub(crate) tag: Option<String>,
+    #[arg(long, help = "List all annotations")]
+    pub(crate) list: bool,
+    #[arg(long, help = "Undo the newest annotation for the acting user")]
+    pub(crate) undo: bool,
 }
 
 #[allow(clippy::too_many_arguments)]

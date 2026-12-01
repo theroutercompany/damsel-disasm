@@ -1,5 +1,5 @@
-use crate::cli::{ImportSortArg, SectionSortArg, SymbolSortArg};
 use crate::output;
+use clap::ValueEnum;
 use damsel_core::{BinaryImage, Import, Section, Symbol};
 use damsel_macho::{inspect_shared_cache, load};
 use std::error::Error;
@@ -49,6 +49,12 @@ impl fmt::Display for CliRunError {
 }
 
 impl Error for CliRunError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CliRunOutcome {
+    Success,
+    DoctorCheckFailed,
+}
 
 pub(crate) fn analyzer_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -505,6 +511,27 @@ pub(crate) fn contains_case_insensitive(value: &str, needle: &str) -> bool {
     value
         .to_ascii_lowercase()
         .contains(&needle.to_ascii_lowercase())
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum SectionSortArg {
+    Address,
+    Name,
+    Size,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum SymbolSortArg {
+    Address,
+    Name,
+    Size,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum ImportSortArg {
+    Address,
+    Dylib,
+    Name,
 }
 
 pub(crate) fn sort_sections(sections: &mut [Section], sort: SectionSortArg) {

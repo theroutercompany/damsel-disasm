@@ -3,7 +3,33 @@ use super::common::{
     project_json, resolve_project_dir,
 };
 use crate::output;
+use clap::Args;
 use std::path::PathBuf;
+
+#[derive(Debug, Args)]
+#[group(id = "Match")]
+#[command(
+    about = "Match functions across two analyzed projects and transfer annotations",
+    long_about = "Match functions across two analyzed projects.\n\nTier 1: exact shape signatures (masked mnemonic/operand-kind sequences — constants and addresses never enter the hash, WARP-style). Matched pairs can transfer user renames from the left project into the right through the annotation layer (provenance, undoable)."
+)]
+pub(crate) struct MatchArgs {
+    pub(crate) left: PathBuf,
+    pub(crate) right: PathBuf,
+    #[arg(
+        long,
+        help = "Transfer user renames from left onto matched functions in right"
+    )]
+    pub(crate) transfer: bool,
+    #[arg(
+        long,
+        help = "Add the fuzzy tier (LCS token-similarity) over shape-exact leftovers"
+    )]
+    pub(crate) fuzzy: bool,
+    #[arg(long, default_value_t = 0.7, help = "Fuzzy threshold (0.0-1.0)")]
+    pub(crate) threshold: f64,
+    #[arg(long, help = "Actor for transferred annotations (default: match)")]
+    pub(crate) actor: Option<String>,
+}
 
 pub(crate) fn handle_match(
     left: PathBuf,
@@ -98,6 +124,17 @@ pub(crate) fn handle_match(
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Args)]
+#[group(id = "Timeline")]
+#[command(
+    about = "Version timeline: chain diffs across N analyzed builds",
+    long_about = "Version timelines (plan feature 16).\\n\\nDiffs consecutive builds (symbol + address + shape tiers, pseudocode deltas) and chains the pairwise results into per-function histories: which functions were born, changed, moved, or died in each interval — the OS-update archaeology view."
+)]
+pub(crate) struct TimelineArgs {
+    /// Two or more analyzed project paths, oldest first.
+    pub(crate) projects: Vec<PathBuf>,
 }
 
 pub(crate) fn handle_timeline(
@@ -212,6 +249,28 @@ pub(crate) fn handle_timeline(
         println!("  {}  {}", history.timeline_text(), name);
     }
     Ok(())
+}
+
+#[derive(Debug, Args)]
+#[group(id = "Diff")]
+#[command(about = "Diff two analyzed projects (function-level, Wave 7)")]
+pub(crate) struct DiffArgs {
+    pub(crate) left: PathBuf,
+    pub(crate) right: PathBuf,
+    #[arg(long, help = "Output Markdown report instead of text/JSON")]
+    pub(crate) markdown: bool,
+    #[arg(long, help = "Output self-contained HTML report")]
+    pub(crate) html: bool,
+    #[arg(
+        long,
+        help = "Port user renames from left onto matched functions in right (annotation layer)"
+    )]
+    pub(crate) port: bool,
+    #[arg(
+        long,
+        help = "Diff pseudocode for matched pairs (LCS line diff; needs both images)"
+    )]
+    pub(crate) pseudocode: bool,
 }
 
 pub(crate) fn handle_diff(
