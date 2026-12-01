@@ -230,17 +230,22 @@ fn lift_instruction(
                 // Read-modify-write: add [rax], 5 → load, then store the sum.
                 let address = memory_address(instruction, first?)?;
                 let temp = "_mem";
+                // The register operand gives the width; an immediate
+                // operand does not, so that form stays unknown.
+                let access = second
+                    .and_then(register_of)
+                    .map_or(MemAccess::UNKNOWN, |src| register_access(&src));
                 (
                     vec![
                         IrStatement::Load {
                             destination: temp.to_string(),
                             address: address.clone(),
-                            access: MemAccess::UNKNOWN,
+                            access,
                         },
                         IrStatement::Store {
                             address,
                             value: bin(bin_op, reg(temp), value),
-                            access: MemAccess::UNKNOWN,
+                            access,
                         },
                     ],
                     Flags::Written {
@@ -703,8 +708,6 @@ fn memory_address(instruction: &DecodedInstruction, operand: &Operand) -> Option
     memory_expr_from(operand)
 }
 
-/// Bit width of a general-purpose register name; `None` for any other
-/// register. [`STACK_POINTER`] is the 64-bit stack pointer here.
 /// Access width of a `mov` between memory and the general register `name`.
 fn register_access(name: &str) -> MemAccess {
     register_width(name).map_or(MemAccess::UNKNOWN, |bits| MemAccess::unsigned((bits / 8) as u8))
@@ -720,6 +723,8 @@ fn vector_access(name: &str) -> MemAccess {
     }
 }
 
+/// Bit width of a general-purpose register name; `None` for any other
+/// register. [`STACK_POINTER`] is the 64-bit stack pointer here.
 fn register_width(name: &str) -> Option<u32> {
     match name {
         STACK_POINTER => Some(64),

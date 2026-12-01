@@ -144,3 +144,31 @@ fn emulator_reads_and_writes_the_access_width() {
         "sign-extended to 64 bits"
     );
 }
+
+#[test]
+fn x86_emulator_matches_store_and_read_modify_write_widths() {
+    // mov [rdi], eax; add [rdi], ecx; mov edx, [rdi]; ret
+    let bytes = [0x89, 0x07, 0x01, 0x0f, 0x8b, 0x17, 0xc3];
+    let instructions = damsel_core::decode_x86_64(&bytes, 0x1000, None).unwrap();
+    assert_eq!(instructions.len(), 4, "{instructions:#?}");
+    let function = lift_x86_64(&instructions);
+    let mut emulator = Emulator::new(100);
+    emulator.set_register("rdi", 0x2000);
+    emulator.set_register("eax", 7);
+    emulator.set_register("ecx", 1);
+    // Only the four bytes the store writes are mapped.
+    let outcome = emulator.run(&function);
+    let EmulationOutcome::Returned { registers, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(registers.get("edx"), Some(&8));
+    assert_eq!(
+        emulator.memory.read_bytes(0x2000, 4),
+        Some(vec![8, 0, 0, 0])
+    );
+    assert_eq!(
+        emulator.memory.read_bytes(0x2004, 1),
+        None,
+        "four bytes stored"
+    );
+}
