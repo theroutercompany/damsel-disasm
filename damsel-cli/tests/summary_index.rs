@@ -227,7 +227,7 @@ fn of_several_bounds_both_answers_report_the_same_one() {
             .expect("a function with a bound");
         // One bound of four bytes and one that is the widest by far.
         let narrow = format!("{address:#x}-{:#x}|stop=test", address + 4);
-        let wide = format!("{address:#x}-0xfffffff0|stop=test");
+        let wide = format!("{address:#x}-{:#x}|stop=test", address + 0x10000);
         for payload in [&wide, &narrow] {
             store
                 .put_fact(AnalysisFact {

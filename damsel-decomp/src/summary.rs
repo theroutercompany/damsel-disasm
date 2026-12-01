@@ -184,8 +184,11 @@ fn bound_window(payload: &str) -> Option<std::ops::Range<u64>> {
 
 /// [`summarize_named`], answered from the navigation index when the
 /// project has a fresh one and a single source, and from the facts
-/// otherwise. The report is the same either way; with the index only the
-/// function's own rows are read.
+/// otherwise. The report is the same either way for the facts the
+/// analyzers write; with the index only the function's own rows are
+/// read. The index is as fresh as [`damsel_project::nav::open_fresh`]
+/// says: facts put after the last build without a rebuild are not in its
+/// rows.
 pub fn summarize_named_indexed(
     store: &damsel_project::StoreHandle,
     source_id: i64,
