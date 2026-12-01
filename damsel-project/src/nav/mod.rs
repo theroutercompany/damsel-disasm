@@ -139,7 +139,7 @@ pub fn open(store: &SqliteStore) -> Result<(Nav, NavStatus), StoreError> {
     ensure(store, false, BUSY_WAIT)
 }
 
-/// Why [`open_fresh`] has no index to give.
+/// Why [`open_fresh`] or [`open_within`] has no index to give.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotReady {
     /// There is no index file (or the store has no file).
@@ -148,10 +148,12 @@ pub enum NotReady {
     /// from an older state, of another layout, or not a database.
     /// [`open`] would build it again.
     Stale,
-    /// Another connection holds the file to itself, as while a new file
-    /// is switched to its journal mode. Rare: during an ordinary build
-    /// the old index stays readable, and the answer is the index or
-    /// [`NotReady::Stale`].
+    /// Another connection holds the file. From [`open_fresh`] this is
+    /// rare: only a file held exclusively, as while a new file is
+    /// switched to its journal mode; during an ordinary build the old
+    /// index stays readable and the answer is the index or
+    /// [`NotReady::Stale`]. From [`open_within`] it is the answer whenever
+    /// another build outlasts the budget.
     Busy,
 }
 
@@ -226,12 +228,16 @@ pub fn open_fresh(store: &SqliteStore) -> Result<Result<Nav, NotReady>, StoreErr
 /// [`NotReady::Busy`]. A build that another connection finishes within
 /// the budget is used, not repeated. The budget bounds waiting only:
 /// when nothing holds the file and the index is missing or stale, this
-/// call builds it, however long that takes.
+/// call builds it, however long that takes. A budget above the wait of
+/// [`open`] (600 s) counts as that wait. A project store that stays
+/// locked past its own timeout is also answered with
+/// [`NotReady::Busy`].
 pub fn open_within(
     store: &SqliteStore,
     budget: Duration,
 ) -> Result<Result<Nav, NotReady>, StoreError> {
-    match ensure(store, false, budget) {
+    // No budget is longer than the wait of `open`.
+    match ensure(store, false, budget.min(BUSY_WAIT)) {
         Ok((nav, _)) => Ok(Ok(nav)),
         Err(StoreError::Sqlite(error))
             if matches!(
