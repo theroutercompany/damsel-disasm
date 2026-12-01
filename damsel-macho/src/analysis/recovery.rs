@@ -15,6 +15,7 @@
 //! - `seed` on new rank-6 functions → `call_target`.
 //! - `function_problem` → `overlap|<other function id>|<range>`.
 
+pub(crate) use super::xrefs::Tuning;
 use super::xrefs::{self, XrefError, XrefOutcome};
 use crate::MachoError;
 use crate::disasm::{AnnotationIndex, disassemble_v2_with_index};
@@ -55,7 +56,7 @@ const PASS: &str = "recovery_v1";
 /// many bytes (same batching rationale as the xref pass).
 const MAX_CHUNK_BYTES: u64 = 256 * 1024;
 
-fn recovery_request(start: u64, end: u64) -> DisassemblyRequestV2 {
+pub(crate) fn recovery_request(start: u64, end: u64) -> DisassemblyRequestV2 {
     DisassemblyRequestV2 {
         target: DisassemblyTarget::Address(start),
         range: Some(start..end),
@@ -69,7 +70,7 @@ fn recovery_request(start: u64, end: u64) -> DisassemblyRequestV2 {
 
 /// First hard terminator within `[start, window_end)` ends the function
 /// (v1 policy); otherwise the seed boundary or section end wins.
-fn recover_bound(
+pub(crate) fn recover_bound(
     instructions: &[DecodedInstruction],
     start: u64,
     window_end: u64,
@@ -128,9 +129,35 @@ pub fn recover_functions(
     seed_addresses: &[u64],
     analyzer_version: &str,
 ) -> Result<RecoveryOutcome, RecoveryError> {
+    recover_functions_tuned(
+        store,
+        image,
+        source_id,
+        seed_addresses,
+        analyzer_version,
+        recovery_tuning(),
+    )
+}
+
+/// The xref pass and this pass keep their own chunk caps.
+fn recovery_tuning() -> Tuning {
+    Tuning {
+        chunk_bytes: MAX_CHUNK_BYTES,
+        ..Tuning::default()
+    }
+}
+
+pub(crate) fn recover_functions_tuned(
+    store: &mut impl TypedStore,
+    image: &damsel_core::BinaryImage,
+    source_id: i64,
+    seed_addresses: &[u64],
+    analyzer_version: &str,
+    tuning: Tuning,
+) -> Result<RecoveryOutcome, RecoveryError> {
     let call_targets = stored_call_targets(store, source_id)?;
     let annotation_index = AnnotationIndex::build(image);
-    let plan = RecoveryPlan::new(image, seed_addresses, call_targets);
+    let plan = RecoveryPlan::new(image, seed_addresses, call_targets, tuning.chunk_bytes);
     let bounds = plan.decode_bounds(image, &annotation_index);
     persist_bounds(store, source_id, analyzer_version, &bounds)
 }
@@ -150,6 +177,25 @@ pub fn harvest_xrefs_and_recover(
     seed_addresses: &[u64],
     analyzer_version: &str,
 ) -> Result<(XrefOutcome, RecoveryOutcome), CodePassError> {
+    harvest_xrefs_and_recover_tuned(
+        store,
+        image,
+        source_id,
+        seed_addresses,
+        analyzer_version,
+        Tuning::default(),
+    )
+}
+
+/// `tuning.chunk_bytes` caps the chunks of both passes.
+pub(crate) fn harvest_xrefs_and_recover_tuned(
+    store: &mut impl TypedStore,
+    image: &damsel_core::BinaryImage,
+    source_id: i64,
+    seed_addresses: &[u64],
+    analyzer_version: &str,
+    tuning: Tuning,
+) -> Result<(XrefOutcome, RecoveryOutcome), CodePassError> {
     enum Step {
         Xrefs(Result<xrefs::DecodedGroup, MachoError>),
         Bounds(Vec<FunctionBound>),
@@ -159,41 +205,44 @@ pub fn harvest_xrefs_and_recover(
     // the ones stored before this run and the ones this run writes.
     let stored = stored_call_targets(store, source_id).map_err(RecoveryError::from)?;
     let annotation_index = AnnotationIndex::build(image);
-    let chunks = xrefs::plan_chunks(image, seed_addresses);
+    let chunks = xrefs::plan_chunks(image, seed_addresses, tuning.chunk_bytes);
     let mut writer = xrefs::XrefWriter::new(source_id, analyzer_version);
     let mut bounds = Vec::new();
-    std::thread::scope(|scope| {
-        let (sender, receiver) = std::sync::mpsc::sync_channel(0);
-        let (chunks, annotation_index) = (&chunks, &annotation_index);
-        scope.spawn(move || {
+    xrefs::pipeline(
+        |deliver| {
             let mut call_targets = stored;
             let mut complete = true;
-            xrefs::decode_groups(image, annotation_index, chunks, |group| {
-                match &group {
-                    Ok(group) => xrefs::call_targets(group, &mut call_targets),
-                    Err(_) => complete = false,
-                }
-                let delivered = sender.send(Step::Xrefs(group)).is_ok();
-                complete &= delivered;
-                delivered
-            });
+            xrefs::decode_groups(
+                image,
+                &annotation_index,
+                &chunks,
+                tuning.group_size,
+                &mut |group| {
+                    match &group {
+                        Ok(group) => xrefs::call_targets(group, &mut call_targets),
+                        Err(_) => complete = false,
+                    }
+                    let delivered = deliver(Step::Xrefs(group));
+                    complete &= delivered;
+                    delivered
+                },
+            );
             if complete {
-                let plan = RecoveryPlan::new(image, seed_addresses, call_targets);
-                let _ = sender.send(Step::Bounds(plan.decode_bounds(image, annotation_index)));
+                let plan =
+                    RecoveryPlan::new(image, seed_addresses, call_targets, tuning.chunk_bytes);
+                deliver(Step::Bounds(plan.decode_bounds(image, &annotation_index)));
             }
-        });
-        // Leaving the loop early drops the receiver, which stops the
-        // decoder at its next send.
-        for step in receiver {
+        },
+        |step| {
             match step {
                 Step::Xrefs(group) => writer
                     .write_group(store, group.map_err(XrefError::from)?)
                     .map_err(XrefError::from)?,
                 Step::Bounds(decoded) => bounds = decoded,
             }
-        }
-        Ok::<_, CodePassError>(())
-    })?;
+            Ok::<_, CodePassError>(())
+        },
+    )?;
     let recovery = persist_bounds(store, source_id, analyzer_version, &bounds)?;
     Ok((writer.outcome, recovery))
 }
@@ -228,6 +277,7 @@ impl RecoveryPlan {
         image: &damsel_core::BinaryImage,
         seed_addresses: &[u64],
         mut call_targets: Vec<u64>,
+        chunk_bytes: u64,
     ) -> Self {
         let mut seeds: Vec<u64> = seed_addresses.to_vec();
         seeds.sort_unstable();
@@ -290,7 +340,7 @@ impl RecoveryPlan {
                 if candidate <= address || candidate > hard_end {
                     break;
                 }
-                if candidate - address > MAX_CHUNK_BYTES {
+                if candidate - address > chunk_bytes {
                     break;
                 }
                 next += 1;

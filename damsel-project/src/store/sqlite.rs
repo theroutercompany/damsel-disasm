@@ -100,8 +100,7 @@ pub fn open(
 /// Fails with [`StoreError::ProjectNotFound`] unless `conn` holds a damsel
 /// project: a schema version and a `project_meta` row for `project_id`.
 fn require_project(conn: &Connection, path: &Path) -> Result<(), StoreError> {
-    let not_project =
-        || StoreError::ProjectNotFound(format!("{} is not a damsel project", path.display()));
+    let not_project = || StoreError::ProjectNotFound(format!("{} is not a damsel project", path.display()));
     let version: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|_| not_project())?;
@@ -625,11 +624,7 @@ impl SqliteStore {
         }
         self.conn
             .prepare_cached("INSERT INTO objects (source_id, kind, key) VALUES (?1, ?2, ?3)")?
-            .execute(rusqlite::params![
-                source_id,
-                object_id.kind(),
-                object_id.key()
-            ])?;
+            .execute(rusqlite::params![source_id, object_id.kind(), object_id.key()])?;
         Ok(self.conn.last_insert_rowid())
     }
 
@@ -748,17 +743,19 @@ impl TypedStore for SqliteStore {
         kind: &str,
         payload_prefix: &str,
     ) -> Result<Vec<String>, StoreError> {
-        // `substr` compares characters, with no pattern syntax to escape.
+        // Bytes against bytes: no pattern syntax to escape, and a NUL in
+        // the text is a byte like any other.
         let mut stmt = self.conn.prepare_cached(
             "SELECT payload FROM facts
-             WHERE source_id = ?1 AND kind = ?2 AND substr(payload, 1, ?3) = ?4",
+             WHERE source_id = ?1 AND kind = ?2
+               AND substr(CAST(payload AS BLOB), 1, ?3) = ?4",
         )?;
         let rows = stmt.query_map(
             rusqlite::params![
                 source_id,
                 kind,
-                payload_prefix.chars().count() as i64,
-                payload_prefix
+                payload_prefix.len() as i64,
+                payload_prefix.as_bytes()
             ],
             |r| r.get::<_, String>(0),
         )?;

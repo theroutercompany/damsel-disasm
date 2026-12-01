@@ -61,25 +61,107 @@ pub fn harvest_xrefs(
     function_addresses: &[u64],
     analyzer_version: &str,
 ) -> Result<XrefOutcome, XrefError> {
+    harvest_xrefs_tuned(
+        store,
+        image,
+        source_id,
+        function_addresses,
+        analyzer_version,
+        Tuning::default(),
+    )
+}
+
+/// Sizes of the decode work. The stored facts do not depend on
+/// `group_size`; they depend on `chunk_bytes` only through where a chunk
+/// decode starts.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Tuning {
+    /// Cap on the bytes of one decode chunk.
+    pub(crate) chunk_bytes: u64,
+    /// Chunks decoded in parallel and handed over together.
+    pub(crate) group_size: usize,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            chunk_bytes: MAX_CHUNK_BYTES,
+            group_size: rayon::current_num_threads().max(1),
+        }
+    }
+}
+
+pub(crate) fn harvest_xrefs_tuned(
+    store: &mut impl TypedStore,
+    image: &damsel_core::BinaryImage,
+    source_id: i64,
+    function_addresses: &[u64],
+    analyzer_version: &str,
+    tuning: Tuning,
+) -> Result<XrefOutcome, XrefError> {
     let annotation_index = AnnotationIndex::build(image);
-    let chunks = plan_chunks(image, function_addresses);
+    let chunks = plan_chunks(image, function_addresses, tuning.chunk_bytes);
     let mut writer = XrefWriter::new(source_id, analyzer_version);
+    pipeline(
+        |deliver| {
+            decode_groups(
+                image,
+                &annotation_index,
+                &chunks,
+                tuning.group_size,
+                deliver,
+            )
+        },
+        |group: Result<DecodedGroup, MachoError>| {
+            writer.write_group(store, group?)?;
+            Ok::<_, XrefError>(())
+        },
+    )?;
+    Ok(writer.outcome)
+}
+
+/// Run `produce` on a second thread and `consume` on this one, handing
+/// items over one at a time: the producer works on its next item while
+/// the consumer handles the current one, and is never more than one item
+/// ahead. `produce` gets a `deliver` function that returns false once the
+/// consumer has failed; it should stop then. A panic in `produce` is
+/// raised again here.
+///
+/// On a rayon worker thread both run on this thread, one item at a time:
+/// a worker that waits for another thread which needs the same pool can
+/// wait forever.
+pub(crate) fn pipeline<T: Send, E>(
+    produce: impl FnOnce(&mut dyn FnMut(T) -> bool) + Send,
+    mut consume: impl FnMut(T) -> Result<(), E>,
+) -> Result<(), E> {
+    if rayon::current_thread_index().is_some() {
+        let mut failure = None;
+        produce(&mut |item| match consume(item) {
+            Ok(()) => true,
+            Err(error) => {
+                failure = Some(error);
+                false
+            }
+        });
+        return failure.map_or(Ok(()), Err);
+    }
     std::thread::scope(|scope| {
         let (sender, receiver) = std::sync::mpsc::sync_channel(0);
-        let (chunks, annotation_index) = (&chunks, &annotation_index);
-        scope.spawn(move || {
-            decode_groups(image, annotation_index, chunks, |group| {
-                sender.send(group).is_ok()
-            });
-        });
-        // Leaving the loop early drops the receiver, which stops the
-        // decoder at its next send.
-        for group in receiver {
-            writer.write_group(store, group?)?;
+        let producer = scope.spawn(move || produce(&mut |item| sender.send(item).is_ok()));
+        let mut result = Ok(());
+        // Leaving the loop drops the receiver, which fails the producer's
+        // next send.
+        for item in receiver {
+            if let Err(error) = consume(item) {
+                result = Err(error);
+                break;
+            }
         }
-        Ok::<_, XrefError>(())
-    })?;
-    Ok(writer.outcome)
+        if let Err(panic) = producer.join() {
+            std::panic::resume_unwind(panic);
+        }
+        result
+    })
 }
 
 /// One decode chunk: `(start, end, function windows merged into it)`.
@@ -91,10 +173,11 @@ pub(crate) type DecodedGroup = Vec<(XrefChunk, damsel_core::DisassemblyResultV2)
 /// Plan the decode chunks of the xref pass: every seed inside an
 /// executable section starts a window that runs to the next seed or the
 /// end of the section, and consecutive windows merge into one chunk up to
-/// [`MAX_CHUNK_BYTES`].
+/// `chunk_bytes`.
 pub(crate) fn plan_chunks(
     image: &damsel_core::BinaryImage,
     function_addresses: &[u64],
+    chunk_bytes: u64,
 ) -> Vec<XrefChunk> {
     let mut addresses: Vec<u64> = function_addresses.to_vec();
     addresses.sort_unstable();
@@ -128,7 +211,7 @@ pub(crate) fn plan_chunks(
             if candidate <= address || candidate > section_end {
                 break;
             }
-            if candidate - address > MAX_CHUNK_BYTES {
+            if candidate - address > chunk_bytes {
                 break;
             }
             next += 1;
@@ -144,17 +227,18 @@ pub(crate) fn plan_chunks(
     chunks
 }
 
-/// Decode `chunks` in groups of one chunk per worker thread, each group
-/// in parallel, and hand every group to `deliver` in chunk order. Stops
+/// Decode `chunks` in groups of `group_size`, each group in parallel, and
+/// hand every group to `deliver` in chunk order. Stops
 /// after the first group that fails to decode (delivered as the error) or
 /// when `deliver` returns false.
 pub(crate) fn decode_groups(
     image: &damsel_core::BinaryImage,
     annotation_index: &AnnotationIndex,
     chunks: &[XrefChunk],
-    mut deliver: impl FnMut(Result<DecodedGroup, MachoError>) -> bool,
+    group_size: usize,
+    deliver: &mut dyn FnMut(Result<DecodedGroup, MachoError>) -> bool,
 ) {
-    for group in chunks.chunks(rayon::current_num_threads().max(1)) {
+    for group in chunks.chunks(group_size.max(1)) {
         let decoded: Result<DecodedGroup, MachoError> = group
             .par_iter()
             .map(|&chunk| {
@@ -248,7 +332,7 @@ impl XrefWriter {
 /// Map engine references onto the canonical (kind, target-object-id)
 /// vocabulary. `None` skips reference classes without a durable target
 /// object yet (strings arrive with the strings pass).
-fn classify_reference(reference: &Reference) -> Option<(&'static str, String)> {
+pub(crate) fn classify_reference(reference: &Reference) -> Option<(&'static str, String)> {
     match reference {
         Reference::Call { target } => Some(("call", format!("function:{target:#x}"))),
         Reference::Branch { target } => Some(("branch", format!("function:{target:#x}"))),
