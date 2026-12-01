@@ -10,6 +10,12 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- ELF function recovery from the entry point: the entry point of an
+  ELF file is a function seed (`entry_point`) when no symbol or
+  `.eh_frame` entry names it, and the target of a direct call from a
+  recovered function is a function seed (`call_target`) when nothing
+  else covers it. A program with no symbol table and no `.eh_frame`,
+  with or without section headers, now gets functions and bounds.
 - Pseudocode labels: a `goto` that stays inside the function reads
   `goto L_<address>;` and the listing has one `L_<address>:` line where
   that block starts. A `goto` that still reads `sub_<address>` goes to
@@ -129,6 +135,9 @@ GitHub prerelease conventions:
   (they were printed after the closing brace). When the two arms meet
   at a block that is not the next one in the listing, a `goto` to that
   block follows the if/else.
+- Pseudocode: a conditional branch whose two targets are the same
+  block is no longer printed as an if/else with two `else` parts; the
+  block is printed once.
 - Mach-O indirect-symbol attribution now treats library ordinals as one-based,
   handles self-prefixed library lists, and tolerates duplicate same-dylib import
   rows in projected dyld-cache images.
