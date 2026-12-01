@@ -458,6 +458,9 @@ fn real_index_bytes(name: &str) -> Vec<u8> {
     bytes
 }
 
+/// Names and bytes of files to write.
+type Files<'a> = Vec<(&'a str, &'a [u8])>;
+
 /// A project directory built by hand beside a copy of the fixture: no
 /// `analyze` has run in it.
 fn hand_built_project(name: &str, files: &[(&str, &[u8])]) -> (ScratchDir, PathBuf, PathBuf) {
@@ -599,7 +602,7 @@ fn refresh_refuses_a_foreign_index_file() {
     };
     assert!(store_bytes.starts_with(b"SQLite format 3\0"));
     let garbage = [0xAAu8; 8192];
-    let foreign: [(&str, Vec<(&str, &[u8])>); 5] = [
+    let foreign: [(&str, Files); 5] = [
         ("a few other bytes", vec![("nav.db", b"index")]),
         ("two pages of other bytes", vec![("nav.db", &garbage)]),
         ("another database", vec![("nav.db", &store_bytes)]),
@@ -623,33 +626,40 @@ fn refresh_refuses_a_foreign_index_file() {
     }
 }
 
-/// A `nav.db` that is a link is never read through or deleted here, even
-/// when it points at a real index.
+/// An index file that is a link is never read through or deleted here:
+/// not a `nav.db` that points at a real index, and not a side file beside
+/// a real index.
 #[cfg(unix)]
 #[test]
-fn refresh_refuses_a_linked_index_without_a_store() {
+fn refresh_refuses_linked_index_files_without_a_store() {
     let index = real_index_bytes("orphan-link-src");
-    for store in [None, Some(&b""[..])] {
-        let files: Vec<(&str, &[u8])> = store
-            .map(|bytes| ("project.db", bytes))
-            .into_iter()
-            .collect();
-        let (dir, target, project) = hand_built_project("orphan-link", &files);
-        let elsewhere = dir.join("elsewhere.db");
-        std::fs::write(&elsewhere, &index).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, project.join("nav.db")).unwrap();
-        assert_refresh_refuses(
-            &target,
-            &project,
-            &format!("linked index, store: {store:?}"),
-        );
-        assert!(
-            std::fs::symlink_metadata(project.join("nav.db"))
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert_eq!(std::fs::read(&elsewhere).unwrap(), index);
+    for linked in ["nav.db", "nav.db-wal"] {
+        for store in [None, Some(&b""[..])] {
+            let state = format!("linked {linked}, store: {store:?}");
+            let mut files: Files = store
+                .map(|bytes| ("project.db", bytes))
+                .into_iter()
+                .collect();
+            let pointee: &[u8] = if linked == "nav.db" {
+                &index
+            } else {
+                files.push(("nav.db", &index));
+                b""
+            };
+            let (dir, target, project) = hand_built_project("orphan-link", &files);
+            let elsewhere = dir.join("elsewhere");
+            std::fs::write(&elsewhere, pointee).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, project.join(linked)).unwrap();
+            assert_refresh_refuses(&target, &project, &state);
+            assert!(
+                std::fs::symlink_metadata(project.join(linked))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "{state}"
+            );
+            assert_eq!(std::fs::read(&elsewhere).unwrap(), pointee, "{state}");
+        }
     }
 }
 
@@ -681,8 +691,9 @@ fn refresh_refuses_an_index_beside_an_empty_store() {
 
 /// A read command on a directory that holds no project fails with
 /// `project_not_found` and creates nothing there: not an empty
-/// `project.db`, and no index beside one. Run on an empty directory and on
-/// one whose `project.db` has no bytes.
+/// `project.db`, and no index beside one. Run on an empty directory, on
+/// one whose `project.db` has no bytes, and on that one with another
+/// program's `nav.db`, which no command may take for an index to remove.
 #[test]
 fn read_commands_leave_a_directory_without_a_project_alone() {
     let commands: [&[&str]; 9] = [
@@ -696,7 +707,12 @@ fn read_commands_leave_a_directory_without_a_project_alone() {
         &["functions", "<dir>", "--format", "json"],
         &["index", "<dir>", "--format", "json"],
     ];
-    for files in [&[][..], &[("project.db", &b""[..])]] {
+    let states: [&[(&str, &[u8])]; 3] = [
+        &[],
+        &[("project.db", b"")],
+        &[("project.db", b""), ("nav.db", b"mine")],
+    ];
+    for files in states {
         let (_dir, _target, project) = hand_built_project("no-project", files);
         let before = dir_listing(&project);
         for command in commands {
@@ -840,9 +856,11 @@ fn index_leaves_nothing_when_the_store_goes_away() {
 /// What it tolerates, because readers can cause it and the next refresh
 /// recovers: a refusal before anything is deleted (`not_a_project`, when the
 /// store check catches a reader's change), and a failure to create the new
-/// store after the old project was deleted (`project_exists`, when a reader
-/// opened the path first and left an empty `project.db`; `store io error`).
-/// In those two cases the old facts are gone.
+/// store after the old project was deleted (`project_exists`,
+/// `store io error`). In those two cases the old facts are gone. A reader
+/// no longer leaves an empty `project.db` where it found the store
+/// deleted, which was how `project_exists` came about; the tolerance
+/// stays, since it hides nothing the final refresh would not catch.
 ///
 /// Bounded in time: at most 60 rounds or 8 seconds.
 #[test]

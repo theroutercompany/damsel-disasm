@@ -78,11 +78,14 @@ pub(crate) fn project_dir_for(target: &Path) -> PathBuf {
 /// that `analyze` writes or Finder's `.DS_Store`, as a regular file or a
 /// symlink to one (deleting a symlink removes the link only). The
 /// navigation index (`nav.db` and its side files) counts as such a file
-/// only beside a non-empty `project.db`: no index is built from a store
-/// without a header.
+/// beside a non-empty `project.db`.
 /// Without a `project.db`, only SQLite's side files of a deleted store may
 /// remain: `project.db-shm` (a rebuildable index), and a zero-length
 /// `project.db-wal` or `project.db-journal`. An empty directory counts.
+/// Beside no `project.db`, or one without a byte, the index files count
+/// only when they are shown to be an index build's own
+/// ([`foreign_index_file`]): a reader of a project that a refresh replaced
+/// can leave them there.
 /// Anything else, such as a user directory that shares the `<binary>.damsel`
 /// name, notes saved inside a project, or a FIFO, fails with `not_a_project`
 /// before anything is deleted.
@@ -176,14 +179,14 @@ pub(crate) fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> 
         let has_target = files
             .iter()
             .any(|(name, _)| name == damsel_project::TARGET_FILE);
-        if empty_store
-            && let Some((name, _)) = files
-                .iter()
-                .find(|(name, _)| NAV_FILES.iter().any(|nav| name == *nav))
-        {
+        // No index is built from an empty store, but a reader that held
+        // the project a refresh replaced can write its index beside the
+        // empty file that a failed analysis, or a crash, left. Such an
+        // index is deleted with the directory; a file under its name that
+        // is not shown to be one is not damsel's, and stops the deletion.
+        if empty_store && let Some(name) = foreign_index_file(&files) {
             return Err(refuse(format!(
-                "`{}` sits beside an empty {DB}",
-                name.to_string_lossy()
+                "`{name}` sits beside an empty {DB} and is not shown to be part of a damsel navigation index"
             )));
         }
         if has_target
@@ -200,15 +203,22 @@ pub(crate) fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> 
         }
     } else {
         // What an `analyze` or a deletion interrupted around the store
-        // leaves: nothing, or side files with no data of their own.
+        // leaves: nothing, or side files with no data of their own. A
+        // reader that held the deleted project can also leave its index.
         let leftover = |(name, path): &(std::ffi::OsString, PathBuf)| {
             let empty = std::fs::metadata(path).is_ok_and(|meta| meta.len() == 0);
             name == FINDER
                 || name == "project.db-shm"
                 || (empty && SIDE_FILES.iter().any(|side| name == *side))
+                || NAV_FILES.iter().any(|nav| name == *nav)
         };
         if !files.iter().all(leftover) {
             return Err(refuse(format!("it holds no damsel {DB}")));
+        }
+        if let Some(name) = foreign_index_file(&files) {
+            return Err(refuse(format!(
+                "it holds no damsel {DB}, and `{name}` is not shown to be part of a damsel navigation index"
+            )));
         }
     }
 
@@ -227,6 +237,56 @@ const DB: &str = "project.db";
 const SIDE_FILES: [&str; 3] = ["project.db-wal", "project.db-shm", "project.db-journal"];
 // The navigation index is derived from the store and rebuilt on use.
 const NAV_FILES: [&str; 4] = ["nav.db", "nav.db-wal", "nav.db-shm", "nav.db-journal"];
+
+/// The first of the listed index files that is not shown to be an index
+/// build's own, for a directory with no store or an empty one, where no
+/// store vouches for them. `None` when there is no such file.
+///
+/// `nav.db` must be a navigation index or hold nothing
+/// (`damsel_project::nav::file_kind`, a read-only look at that file
+/// alone). Beside an index, its side files are taken as they are. Beside
+/// a `nav.db` that holds nothing, or beside none, only side files without
+/// data of their own are taken, as for the store: `nav.db-shm`, and an
+/// empty `nav.db-wal` or `nav.db-journal`. Every one of them must be a
+/// regular file itself, not a link to one. A file that went away since
+/// the listing is not held against the directory.
+fn foreign_index_file(files: &[(std::ffi::OsString, PathBuf)]) -> Option<String> {
+    use damsel_project::nav::{NAV_FILE, NavFileKind, file_kind};
+
+    // Length of a regular file; `Ok(None)` for a file that is gone.
+    let regular_len = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(meta.len())),
+        Ok(_) => Err(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    };
+    let index = files.iter().find(|(name, _)| name == NAV_FILE);
+    let kind = match index {
+        Some((_, path)) if regular_len(path) != Ok(None) => file_kind(path),
+        _ => NavFileKind::Empty,
+    };
+    let foreign = |(name, path): &&(std::ffi::OsString, PathBuf)| {
+        if !NAV_FILES.iter().any(|nav| name == *nav) {
+            return false;
+        }
+        let Ok(len) = regular_len(path) else {
+            return true;
+        };
+        if name == NAV_FILE {
+            return kind == NavFileKind::Other && len.is_some();
+        }
+        match kind {
+            NavFileKind::Index => false,
+            NavFileKind::Empty => name != "nav.db-shm" && len.is_some_and(|len| len > 0),
+            // Reported under `nav.db` itself.
+            NavFileKind::Other => false,
+        }
+    };
+    files
+        .iter()
+        .find(foreign)
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+}
 
 /// Removes a project directory whose checked files are gone. A concurrent
 /// reader may have created derived files in it since the check: the index,
@@ -292,11 +352,7 @@ fn remove_emptied_dir(project_dir: &Path) -> Result<(), CliRunError> {
 /// directory. Only regular files with the index's names; nothing beside a
 /// store with content.
 pub(crate) fn remove_orphan_index(project_dir: &Path) {
-    let no_store = match std::fs::symlink_metadata(project_dir.join(DB)) {
-        Ok(meta) => meta.is_file() && meta.len() == 0,
-        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-    };
-    if !no_store {
+    if !holds_no_store(project_dir) {
         return;
     }
     for name in NAV_FILES {
@@ -304,6 +360,15 @@ pub(crate) fn remove_orphan_index(project_dir: &Path) {
         if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
             let _ = std::fs::remove_file(&path);
         }
+    }
+}
+
+/// True when `project_dir` holds no `project.db`, or a regular one without
+/// a byte: no project that an index could belong to.
+pub(crate) fn holds_no_store(project_dir: &Path) -> bool {
+    match std::fs::symlink_metadata(project_dir.join(DB)) {
+        Ok(meta) => meta.is_file() && meta.len() == 0,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     }
 }
 
@@ -320,6 +385,19 @@ impl<'a> OrphanIndexCleanup<'a> {
             project_dir,
             committed: false,
         }
+    }
+
+    /// A guard that does nothing until [`Self::arm`]: for a command that
+    /// must declare it before the connections it has to outlive.
+    pub(crate) fn idle(project_dir: &'a Path) -> Self {
+        Self {
+            project_dir,
+            committed: true,
+        }
+    }
+
+    pub(crate) fn arm(&mut self) {
+        self.committed = false;
     }
 
     pub(crate) fn committed(&mut self) {

@@ -47,11 +47,8 @@ pub fn open(
                 Err(error) => return Err(error.into()),
             }
         }
-        Create::Existing => {
-            if !path.exists() {
-                return Err(StoreError::ProjectNotFound(path.display().to_string()));
-            }
-        }
+        // Whether the file exists is answered by the open below.
+        Create::Existing => {}
     }
     if create == Create::Existing
         && matches!(
@@ -67,11 +64,20 @@ pub fn open(
             path.display()
         )));
     }
-    let conn = match Connection::open(path) {
+    let flags = match create {
+        Create::New => OpenFlags::default(),
+        // Without the create flag. With it, a store that is deleted while
+        // it is opened (a refresh beside a reader) comes back as an empty
+        // file, which the next `analyze` takes for an existing project.
+        Create::Existing => OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE),
+    };
+    let conn = match Connection::open_with_flags(path, flags) {
         Ok(conn) => conn,
         Err(error) => {
             if create == Create::New {
                 let _ = std::fs::remove_file(path);
+            } else if !path.exists() {
+                return Err(StoreError::ProjectNotFound(path.display().to_string()));
             }
             return Err(error.into());
         }
