@@ -425,6 +425,12 @@ test("callers_panel_keys_and_names", async () => {
     { kind: "more", id: "m:", parent: "", depth: 1, address: "0x1000" },
   ];
   assert.deepEqual(callTreeKey(rows, -1, "ArrowDown"), { move: 0 });
+  // From a row that is no stop (one being read), the arrows go to the
+  // nearest stop on that side, not to the top.
+  assert.deepEqual(callTreeKey(rows, 3, "ArrowDown"), { move: 4 });
+  assert.deepEqual(callTreeKey(rows, 3, "ArrowUp"), { move: 2 });
+  assert.equal(callTreeKey(rows, 3, "Enter"), null);
+  assert.equal(callTreeKey(rows, 3, "ArrowRight"), null);
   assert.deepEqual(callTreeKey(rows, 2, "ArrowDown"), { move: 4 });
   assert.deepEqual(callTreeKey(rows, 4, "ArrowUp"), { move: 2 });
   assert.deepEqual(callTreeKey(rows, 2, "Home"), { move: 0 });
@@ -525,6 +531,16 @@ test("callers_panel_active_row_stays_in_place", async () => {
   // An error row deep in the tree that reads well: the first row read.
   const error = { kind: "error", id: "x:a" };
   assert.equal(callActiveRow([e("a"), error, e("b")], [e("a"), e("a/c"), e("a/d"), e("b")], "x:a"), "e:a/c");
+
+  // While the row is read again a Reading row holds its place, and the
+  // rows that then come take it over; so does the error row of a read
+  // that failed again.
+  const reading = { kind: "loading", id: "l:a" };
+  assert.equal(callActiveRow([e("a"), error, e("b")], [e("a"), reading, e("b")], "x:a"), "l:a");
+  assert.equal(callActiveRow([e("a"), reading, e("b")], [e("a"), e("a/c"), e("b")], "l:a"), "e:a/c");
+  assert.equal(callActiveRow([e("a"), reading, e("b")], [e("a"), error, e("b")], "l:a"), "x:a");
+  // A Reading row that was never the place of the active row takes nothing.
+  assert.equal(callActiveRow([e("a"), e("b")], [e("a"), reading, e("b")], "e:z"), "e:a");
 
   // No row above the place: the first stop. No row was active, or the row
   // was never drawn: the first stop too. No stop at all: null.
