@@ -163,19 +163,30 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
             }
             // A dynamic symbol's name is kept twice (the by-index table).
             let copies = 1 + usize::from(dynamic);
+            // Relocations against a symbol left out are left out too.
+            let left_out = |table: &mut Vec<(String, Option<String>)>| {
+                if dynamic {
+                    table[symbol_index].0 = crate::walker::NAME_LEFT_OUT.to_string();
+                }
+            };
             if budget.scan_spent() {
                 budget.skip();
+                left_out(&mut dynsym_by_index);
                 continue;
             }
             let Ok(name_bytes) = symbol.name_bytes() else {
                 budget.scan_failed();
+                left_out(&mut dynsym_by_index);
                 continue;
             };
             budget.scanned(name_bytes.len() + 1);
             if name_bytes.is_empty() {
                 continue;
             }
-            let Some(name) = budget.text(name_bytes, copies) else { continue };
+            let Some(name) = budget.text(name_bytes, copies) else {
+                left_out(&mut dynsym_by_index);
+                continue;
+            };
             let defined = !symbol.is_undefined();
             let address = symbol.address();
             let exec = exec_ranges

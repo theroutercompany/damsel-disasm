@@ -119,6 +119,10 @@ fn read_strtab_bytes<'a>(bytes: &'a [u8], segments: &[RawSegment], strtab: u64, 
 /// where those strings end. Many entries can name one long string, so
 /// the copies and the reading can cost far more than the file holds;
 /// honest files stay well below the file's own size.
+/// Stands in the by-index table for a dynamic symbol whose name was
+/// left out. No name read from a file holds a NUL, so it cannot clash.
+pub(crate) const NAME_LEFT_OUT: &str = "\0";
+
 pub(crate) struct NameBudget {
     kind: &'static str,
     limit: usize,
@@ -424,7 +428,10 @@ pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnly
                     continue; // null symbol
                 }
                 // The name and the version are each kept twice.
-                let Some(name) = budget.string_at(strtab, name_off, 2) else { continue };
+                let Some(name) = budget.string_at(strtab, name_off, 2) else {
+                    dynsym_by_index[index].0 = NAME_LEFT_OUT.to_string();
+                    continue;
+                };
                 if name.is_empty() {
                     continue;
                 }
@@ -628,9 +635,14 @@ pub fn walk_relocations(
                 .then(|| dynsym.get(sym_index))
                 .flatten()
                 .filter(|(name, _)| !name.is_empty());
-            // A relocation whose name does not fit is left out whole:
-            // without the name it would read as one that has no symbol.
+            // A relocation whose name does not fit, or whose symbol was
+            // left out, is left out whole: without the name it would
+            // read as one that has no symbol.
             if let Some((name, version)) = named {
+                if name == NAME_LEFT_OUT {
+                    budget.skip();
+                    continue;
+                }
                 let cost = name.len() + version.as_ref().map_or(0, String::len);
                 if !budget.take(cost) {
                     continue;
