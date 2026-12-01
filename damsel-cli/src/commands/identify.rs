@@ -320,23 +320,29 @@ fn decode_for_fingerprint(
     let bytes = image.read_at_vaddr(start, length)?;
     // The image picks the decoder of the file's architecture.
     let instructions = image.decode(bytes, start).ok()?;
-    Some(
-        instructions
-            .iter()
-            .map(|inst| {
-                let immediates: Vec<u64> = inst
-                    .operands
-                    .iter()
-                    .filter_map(|op| match op {
-                        damsel_core::Operand::ImmediateUnsigned(v) => Some(*v),
-                        damsel_core::Operand::ImmediateSigned(v) => Some(v.unsigned_abs()),
-                        _ => None,
-                    })
-                    .collect();
-                (inst.mnemonic.to_string(), immediates)
-            })
-            .collect(),
-    )
+    Some(fingerprint_instructions(image.architecture, &instructions))
+}
+
+/// The (mnemonic, [immediates]) pairs of decoded instructions.
+fn fingerprint_instructions(
+    _architecture: damsel_core::Architecture,
+    instructions: &[damsel_core::DecodedInstruction],
+) -> Vec<(String, Vec<u64>)> {
+    instructions
+        .iter()
+        .map(|inst| {
+            let immediates: Vec<u64> = inst
+                .operands
+                .iter()
+                .filter_map(|op| match op {
+                    damsel_core::Operand::ImmediateUnsigned(v) => Some(*v),
+                    damsel_core::Operand::ImmediateSigned(v) => Some(v.unsigned_abs()),
+                    _ => None,
+                })
+                .collect();
+            (inst.mnemonic.to_string(), immediates)
+        })
+        .collect()
 }
 
 /// Join string facts to functions: for each xref whose target is a
