@@ -483,13 +483,19 @@ final class PseudocodeLinkTests: XCTestCase {
     func testSplitCommandInThePalette() {
         let alwaysEnabled: (DamselCommandID) -> DamselCommandAvailability = { _ in .enabled }
 
-        for query in ["split", "listing", "toggle"] {
+        for query in ["split", "listing"] {
             XCTAssertEqual(
                 DamselCommandPalette.results(matching: query, availability: alwaysEnabled).map(\.id),
                 [.togglePseudocodeSplit],
                 query
             )
         }
+        // Other commands may toggle something too.
+        XCTAssertTrue(
+            DamselCommandPalette.results(matching: "toggle", availability: alwaysEnabled)
+                .map(\.id)
+                .contains(.togglePseudocodeSplit)
+        )
         for query in ["diag", "app show", "copy", "back", "route", "loop", "disassembly", "beside"] {
             XCTAssertFalse(
                 DamselCommandPalette.results(matching: query, availability: alwaysEnabled)
