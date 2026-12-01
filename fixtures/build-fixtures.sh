@@ -443,6 +443,14 @@ build_fixtures() {
     -arch arm64 \
     -isysroot "$SDKROOT" \
     -mmacosx-version-min=13.0 \
+    -Wl,-no_fixup_chains \
+    "$SRC/lazy-got-sample.c" \
+    -o "$BIN/lazy-got-sample"
+
+  "$CLANG" \
+    -arch arm64 \
+    -isysroot "$SDKROOT" \
+    -mmacosx-version-min=13.0 \
     -O2 \
     "$SRC/export-kinds.c" \
     "$SRC/export-absolute.s" \
