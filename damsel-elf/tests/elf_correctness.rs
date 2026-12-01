@@ -198,7 +198,8 @@ fn non_alloc_sections_skipped() {
 #[test]
 fn aarch64_harvest_uses_arm64_decoder() {
     // Control: the x86_64 fixture still decodes as x86_64 (call to the
-    // helper at 0xf7, bound ends at `ret`).
+    // helper at 0xf7; the bound is the symbol's 15 bytes, which take in
+    // the padding after the `ret`).
     let (_image, facts, _) = analyze(synth::shared_object());
     let xrefs = fact_lines(&facts, "xref");
     assert!(
@@ -208,7 +209,7 @@ fn aarch64_harvest_uses_arm64_decoder() {
     assert!(
         fact_lines(&facts, "function_bound")
             .iter()
-            .any(|line| line.starts_with("function:0xe8 0xe8-") && line.ends_with("|stop=return")),
+            .any(|line| line == "function:0xe8 0xe8-0xf7|stop=extent"),
         "x86_64 bound"
     );
 

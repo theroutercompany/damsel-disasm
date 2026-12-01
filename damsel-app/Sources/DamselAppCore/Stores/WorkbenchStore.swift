@@ -134,8 +134,39 @@ public final class WorkbenchStore: ObservableObject {
     @Published public private(set) var recentAddressRoutes: [UInt64] = []
     @Published public private(set) var backAddressRoutes: [UInt64] = []
     @Published public private(set) var forwardAddressRoutes: [UInt64] = []
+    /// The analysed project that is open. Nil when a binary was opened
+    /// on its own.
+    @Published public private(set) var project: ProjectSession?
+    /// The rows of the Functions list of the open project: the pages
+    /// the server was asked for so far, in address order.
+    @Published public private(set) var projectFunctions: [ProjectFunction] = []
+    /// True when the server may have more functions than the list shows.
+    @Published public private(set) var projectFunctionsHaveMore = false
+    /// The text of the filter field of the Functions list. The server
+    /// applies it, see `ProjectFunctionList.query`.
+    @Published public var functionFilterText = ""
+    /// How far the first page of the Functions list is. The list says
+    /// so while it has no rows.
+    @Published public private(set) var projectFunctionsLoad: ProjectFunctionsLoad = .loaded
 
-    private let serverProcess: any DamselServerStarting
+    /// The server the client talks to. Another binding needs another
+    /// server process, so this changes when a project is opened and
+    /// when a binary is opened after a project.
+    private var serverProcess: any DamselServerStarting
+    /// The project directory the server was started with, nil for a
+    /// server without a project.
+    private var serverProjectDirectory: URL?
+    private let makeServerProcess: () -> any DamselServerStarting
+    private let makeClient: (URL) -> any WorkbenchAPIClient
+    /// Counts the requests for the first page of the Functions list. An
+    /// answer for an older request is dropped.
+    private var projectFunctionsGeneration = 0
+    /// Counts the project opens. A newer open ends an older one that
+    /// still waits for its server.
+    private var projectOpenID = 0
+    /// The folder of the last project open, also of one that failed. Its
+    /// path stays out of the diagnostics report.
+    private var lastProjectDirectory: URL?
     private var client: (any WorkbenchAPIClient)?
     private var bootstrapTask: Task<URL, Error>?
     /// The server exited while `bootstrap` was still finishing its start.
@@ -190,6 +221,8 @@ public final class WorkbenchStore: ObservableObject {
         bookmarkStore: BookmarkStore? = BookmarkStore.standard
     ) {
         self.serverProcess = serverProcess
+        makeServerProcess = { DamselServerProcess() }
+        makeClient = { DamselAPIClient(baseURL: $0) }
         validatesLocalFiles = true
         self.recordRecentDocument = recordRecentDocument
         self.defaults = defaults
@@ -207,9 +240,13 @@ public final class WorkbenchStore: ObservableObject {
         validatesLocalFiles: Bool = false,
         recordRecentDocument: @escaping (URL) -> Void = { _ in },
         defaults: UserDefaults? = nil,
-        bookmarkStore: BookmarkStore? = nil
+        bookmarkStore: BookmarkStore? = nil,
+        makeServerProcess: @escaping () -> any DamselServerStarting = { DamselServerProcess() },
+        makeClient: @escaping (URL) -> any WorkbenchAPIClient = { DamselAPIClient(baseURL: $0) }
     ) {
         self.serverProcess = serverProcess
+        self.makeServerProcess = makeServerProcess
+        self.makeClient = makeClient
         self.client = client
         self.loadedImage = loadedImage
         self.validatesLocalFiles = validatesLocalFiles
@@ -559,7 +596,7 @@ public final class WorkbenchStore: ObservableObject {
 
     public func commandAvailability(for commandID: DamselCommandID) -> DamselCommandAvailability {
         switch commandID {
-        case .openBinary, .showCommandPalette, .copyDiagnostics:
+        case .openBinary, .openProject, .showCommandPalette, .copyDiagnostics:
             return .enabled
         case .revealBinary, .copyBinaryPath:
             guard selectedFileURL != nil else {
@@ -958,37 +995,310 @@ public final class WorkbenchStore: ObservableObject {
         // The handler is in place before the server starts, so an exit
         // right after the ready line is not missed.
         serverExitedDuringBootstrap = false
-        serverProcess.onUnexpectedExit = { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.serverDidExit()
-            }
-        }
-        let bootstrapTask = Task { @MainActor [serverProcess] in
-            try await serverProcess.start()
+        observeUnexpectedExit(of: serverProcess)
+        // A server that died is started again with the binding it had.
+        let bootstrapTask = Task { @MainActor [serverProcess, serverProjectDirectory] in
+            try await serverProcess.start(project: serverProjectDirectory)
         }
         self.bootstrapTask = bootstrapTask
         await finishBootstrap(bootstrapTask)
     }
 
     private func finishBootstrap(_ task: Task<URL, Error>) async {
-        do {
-            let url = try await task.value
+        let result = await task.result
+        guard bootstrapTask == task else {
+            // Another caller finished this start already, or another
+            // server took the place of the one that was starting.
+            return
+        }
+        switch result {
+        case let .success(url):
             if serverExitedDuringBootstrap {
                 // The server died between its ready line and this point.
                 serverState = .failed(Self.serverStoppedMessage)
                 bannerMessage = Self.serverStoppedMessage
                 statusText = "Server stopped"
             } else {
-                client = DamselAPIClient(baseURL: url)
+                client = makeClient(url)
                 serverState = .ready(url)
                 statusText = loadedImage == nil ? "Awaiting local binary" : "Ready"
             }
-        } catch {
+        case let .failure(error):
             serverState = .failed(error.localizedDescription)
             bannerMessage = error.localizedDescription
             statusText = "Server unavailable"
         }
         bootstrapTask = nil
+    }
+
+    /// Reports an exit of `process` after its ready line. The exit of
+    /// the server in use drops its client. The exit of a server that
+    /// was started beside it is noted in `flag`, so that server never
+    /// takes the place of the one in use.
+    private func observeUnexpectedExit(of process: any DamselServerStarting, noting flag: ServerExitFlag? = nil) {
+        process.onUnexpectedExit = { [weak self, weak process, weak flag] _ in
+            Task { @MainActor [weak self, weak process, weak flag] in
+                guard let self, let process else {
+                    return
+                }
+                if process === self.serverProcess {
+                    self.serverDidExit()
+                } else {
+                    flag?.exited = true
+                }
+            }
+        }
+    }
+
+    /// Starts a server with the wanted binding beside the server in
+    /// use, which keeps serving until `adoptPendingServer` replaces it.
+    /// So a start that fails, for example for a directory that is not an
+    /// analysed project, leaves the loaded binary and its server as
+    /// they were.
+    ///
+    /// The start belongs to the running operation `operationID`: Cancel
+    /// stops the server that is starting, which ends its start with an
+    /// error.
+    private func startPendingServer(
+        project directory: URL?,
+        operationID: Int
+    ) async throws -> PendingServer {
+        let process = makeServerProcess()
+        let exitFlag = ServerExitFlag()
+        // In place before the start, so an exit right after the ready
+        // line is not missed.
+        observeUnexpectedExit(of: process, noting: exitFlag)
+        requestCancellers[operationID] = { process.stop() }
+        defer { requestCancellers[operationID] = nil }
+        do {
+            let url = try await process.start(project: directory)
+            return PendingServer(process: process, url: url, client: makeClient(url), exitFlag: exitFlag)
+        } catch {
+            process.onUnexpectedExit = nil
+            process.stop()
+            throw error
+        }
+    }
+
+    /// Makes a server that was started beside the server in use the one
+    /// in use, and stops the other one.
+    private func adoptPendingServer(_ pending: PendingServer, project directory: URL?) throws {
+        guard !pending.exitFlag.exited else {
+            throw WorkbenchValidationError(Self.serverStoppedMessage)
+        }
+        let previous = serverProcess
+        // A start of the previous server that still runs reports nothing.
+        bootstrapTask?.cancel()
+        bootstrapTask = nil
+        serverExitedDuringBootstrap = false
+        serverProcess = pending.process
+        serverProjectDirectory = directory
+        client = pending.client
+        serverState = .ready(pending.url)
+        previous.onUnexpectedExit = nil
+        previous.stop()
+    }
+
+    private func discardPendingServer(_ pending: PendingServer) {
+        pending.process.onUnexpectedExit = nil
+        pending.process.stop()
+    }
+
+    // MARK: - Projects
+
+    /// Opens the analysed project in `directory`, the `.damsel` folder
+    /// that `damsel analyze` writes. A server is started bound to the
+    /// project, and the image of the project is loaded from the session
+    /// of that server, without an upload.
+    ///
+    /// The server refuses a directory that is not an analysed project.
+    /// Then the banner says so, and the loaded binary and its server
+    /// stay as they were.
+    public func openProject(_ directory: URL) async {
+        // An open that fails leaves the loaded binary as it was, with a
+        // load or a decode of it that still runs. So this open takes the
+        // place of those requests only when its server is in use.
+        projectOpenID += 1
+        let openID = projectOpenID
+        let loadsAtStart = loadRequestID
+        lastProjectDirectory = directory
+        let name = directory.lastPathComponent
+
+        let busyID = beginBusy()
+        bannerMessage = nil
+        statusText = "Opening \(name)"
+        beginProgress("Opening \(name)", operationID: busyID)
+        defer { endBusy(busyID) }
+        var pendingServer: PendingServer?
+        defer {
+            if let pendingServer {
+                discardPendingServer(pendingServer)
+            }
+        }
+
+        let opened: ProjectSession
+        do {
+            let pending = try await startPendingServer(project: directory, operationID: busyID)
+            pendingServer = pending
+            guard isCurrentProjectOpen(openID, startedAtLoad: loadsAtStart) else {
+                return
+            }
+            let session = try await cancellableRequest(busyID) {
+                try await pending.client.serverSession()
+            }
+            guard isCurrentProjectOpen(openID, startedAtLoad: loadsAtStart) else {
+                return
+            }
+            guard let bound = session.project else {
+                throw WorkbenchValidationError("The Damsel server did not bind the project.")
+            }
+            try adoptPendingServer(pending, project: directory)
+            pendingServer = nil
+            opened = bound
+        } catch {
+            // Cancel and a newer request end this open without a word.
+            guard isCurrentProjectOpen(openID, startedAtLoad: loadsAtStart) else {
+                return
+            }
+            bannerMessage = Self.projectOpenFailureMessage(error, directory: directory)
+            statusText = "Open failed"
+            return
+        }
+
+        // The project is in use and replaces what was loaded. A load
+        // that still runs is dropped, and the decode below takes the
+        // place of a decode that still runs.
+        loadRequestID += 1
+        let requestID = loadRequestID
+        resetForLoadedImage(opened.image, url: nil, project: opened)
+        statusText = "\(opened.image.fileName) · \(opened.image.architecture) · \(opened.image.sections.count) sections"
+        do {
+            try await runDisassembly()
+        } catch {
+            if requestID == loadRequestID {
+                bannerMessage = error.localizedDescription
+                statusText = "Decode failed"
+            }
+        }
+        // The functions belong to the project, however its first decode
+        // ended. A cancelled decode leaves the project open.
+        if project?.id == opened.id {
+            await loadProjectFunctions()
+        }
+    }
+
+    /// False when a newer project open, a newer load or Cancel took the
+    /// place of the project open `openID`, which started when
+    /// `loadRequestID` was `loads`.
+    private func isCurrentProjectOpen(_ openID: Int, startedAtLoad loads: Int) -> Bool {
+        openID == projectOpenID && loads == loadRequestID
+    }
+
+    /// The banner text for a project that could not be opened. The
+    /// server ends a start with `--project` before its ready line and
+    /// writes `error [project_not_found]: ...` to stderr when the
+    /// directory is not an analysed project. The text names the folder
+    /// and leaves its path out.
+    static func projectOpenFailureMessage(_ error: Error, directory: URL) -> String {
+        let name = directory.lastPathComponent
+        if let serverError = error as? DamselServerError,
+           case let .terminatedBeforeReady(output) = serverError,
+           output.contains("[project_not_found]") {
+            return "\(name) is not an analysed project. Run `damsel analyze` on the binary, "
+                + "then open the .damsel folder that it writes."
+        }
+        var text = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        for path in [directory.path, directory.resolvingSymlinksInPath().path] where path.count > 1 {
+            text = text.replacingOccurrences(of: path, with: name)
+        }
+        return "Could not open \(name) as a project. \(text)"
+    }
+
+    /// Asks the server for the first page of the Functions list, for
+    /// the text of the filter field. Without an open project the list
+    /// is empty.
+    public func loadProjectFunctions() async {
+        projectFunctionsGeneration += 1
+        let generation = projectFunctionsGeneration
+        guard let opened = project else {
+            projectFunctions = []
+            projectFunctionsHaveMore = false
+            projectFunctionsLoad = .loaded
+            return
+        }
+        projectFunctionsLoad = .loading
+        await bootstrap()
+        guard let client else {
+            // The server did not start, and `bootstrap` said why.
+            if generation == projectFunctionsGeneration, project?.id == opened.id {
+                projectFunctions = []
+                projectFunctionsHaveMore = false
+                projectFunctionsLoad = .failed
+            }
+            return
+        }
+        let query = ProjectFunctionList.query(filter: functionFilterText)
+        do {
+            let answer = try await client.projectFunctions(projectId: opened.id, query: query)
+            // A newer request owns the list and its state.
+            guard generation == projectFunctionsGeneration, project?.id == opened.id else {
+                return
+            }
+            let page = ProjectFunctionList.page(from: answer, for: query)
+            projectFunctions = page.functions
+            projectFunctionsHaveMore = page.hasMore
+            projectFunctionsLoad = .loaded
+        } catch {
+            guard generation == projectFunctionsGeneration, project?.id == opened.id else {
+                return
+            }
+            projectFunctions = []
+            projectFunctionsHaveMore = false
+            projectFunctionsLoad = .failed
+            bannerMessage = error.localizedDescription
+        }
+    }
+
+    /// Adds the next page of the Functions list: the functions after
+    /// the last one listed that match the filter.
+    public func loadMoreProjectFunctions() async {
+        guard projectFunctionsHaveMore,
+              let opened = project,
+              let client,
+              let last = projectFunctions.last?.address
+        else {
+            return
+        }
+        let generation = projectFunctionsGeneration
+        let query = ProjectFunctionList.query(filter: functionFilterText, after: last)
+        do {
+            let answer = try await client.projectFunctions(projectId: opened.id, query: query)
+            // Dropped when the filter, the project or the list changed
+            // while the request ran.
+            guard generation == projectFunctionsGeneration,
+                  project?.id == opened.id,
+                  projectFunctions.last?.address == last
+            else {
+                return
+            }
+            let page = ProjectFunctionList.page(from: answer, for: query, after: last)
+            projectFunctions += page.functions
+            projectFunctionsHaveMore = page.hasMore
+        } catch {
+            guard generation == projectFunctionsGeneration, project?.id == opened.id else {
+                return
+            }
+            bannerMessage = error.localizedDescription
+        }
+    }
+
+    /// Goes to the start of a function of the Functions list on the
+    /// jump path: a row of the listing is selected in place, any other
+    /// address is decoded, and the place it left becomes a Back entry.
+    /// Returns false when the jump did not happen.
+    @discardableResult
+    public func openProjectFunction(_ function: ProjectFunction) async -> Bool {
+        await jumpReportingResult(to: function.address)
     }
 
     public func loadFile(_ url: URL) async {
@@ -1023,8 +1333,19 @@ public final class WorkbenchStore: ObservableObject {
             }
         }
 
-        await bootstrap()
-        guard let client else {
+        // A server that is bound to a project serves that project. A
+        // binary gets a server without a project, started beside the
+        // bound one, which serves the project until the upload is done.
+        let replacesProjectServer = serverProjectDirectory != nil
+        if !replacesProjectServer {
+            await bootstrap()
+            guard requestID == loadRequestID else {
+                // A newer load, or a project with its own server, took
+                // the place of this one while the server started.
+                return
+            }
+        }
+        guard replacesProjectServer || client != nil else {
             return
         }
 
@@ -1033,8 +1354,27 @@ public final class WorkbenchStore: ObservableObject {
         statusText = "Loading \(url.lastPathComponent)"
         beginProgress("Uploading \(url.lastPathComponent)", operationID: busyID)
         defer { endBusy(busyID) }
+        var pendingServer: PendingServer?
+        defer {
+            if let pendingServer {
+                discardPendingServer(pendingServer)
+            }
+        }
 
         do {
+            let uploadClient: any WorkbenchAPIClient
+            if replacesProjectServer {
+                let pending = try await startPendingServer(project: nil, operationID: busyID)
+                pendingServer = pending
+                guard requestID == loadRequestID else {
+                    return
+                }
+                uploadClient = pending.client
+            } else if let client {
+                uploadClient = client
+            } else {
+                return
+            }
             // The URL session reports progress off the main actor.
             let onProgress: UploadProgressHandler = { [weak self] sent, total in
                 Task { @MainActor [weak self] in
@@ -1042,10 +1382,14 @@ public final class WorkbenchStore: ObservableObject {
                 }
             }
             let upload = try await cancellableRequest(busyID) {
-                try await client.uploadImage(fileURL: url, onProgress: onProgress)
+                try await uploadClient.uploadImage(fileURL: url, onProgress: onProgress)
             }
             guard requestID == loadRequestID else {
                 return
+            }
+            if let pending = pendingServer {
+                try adoptPendingServer(pending, project: nil)
+                pendingServer = nil
             }
             resetForLoadedImage(upload, url: url)
             recordRecentDocument(url)
@@ -1726,9 +2070,19 @@ public final class WorkbenchStore: ObservableObject {
         statusText = "Server stopped"
     }
 
-    private func resetForLoadedImage(_ upload: ImageUploadResponse, url: URL) {
+    /// Shows a newly loaded image: an uploaded binary with the file it
+    /// was read from, or the image of `project`, which has no file of
+    /// its own here.
+    private func resetForLoadedImage(_ upload: ImageUploadResponse, url: URL?, project: ProjectSession? = nil) {
         selectedFileURL = url
         loadedImage = upload
+        self.project = project
+        functionFilterText = ""
+        projectFunctions = []
+        projectFunctionsHaveMore = false
+        // The list of a project is asked for right after this.
+        projectFunctionsLoad = project == nil ? .loaded : .loading
+        projectFunctionsGeneration += 1
         targetKind = .section
         selectedSection = upload.defaultSection ?? upload.sections.first?.name ?? ""
         symbolText = ""
@@ -1859,17 +2213,35 @@ public final class WorkbenchStore: ObservableObject {
         return redacted.isEmpty ? "none" : redacted
     }
 
+    /// The paths that the report leaves out, the longest first: the
+    /// loaded binary, the folder of the project the server is bound to,
+    /// the folder of the last project open, also of one that the server
+    /// refused, and the id of the open project, which is the full path
+    /// of its folder as the server resolved it. Each with the folder
+    /// that holds it.
     private var diagnosticsPathRedactions: [String] {
-        guard let selectedFileURL else {
-            return []
+        var locations: [URL] = []
+        if let selectedFileURL {
+            locations.append(selectedFileURL)
         }
-
-        return [
-            selectedFileURL.path,
-            selectedFileURL.deletingLastPathComponent().path,
-        ]
-        .filter { !$0.isEmpty && $0 != "/" }
-        .sorted { $0.count > $1.count }
+        for directory in [serverProjectDirectory, lastProjectDirectory] {
+            if let directory {
+                locations.append(directory)
+                locations.append(directory.resolvingSymlinksInPath())
+            }
+        }
+        var paths: [String] = []
+        if let id = project?.id {
+            paths.append(id)
+            locations.append(URL(fileURLWithPath: id))
+        }
+        for location in locations {
+            paths.append(location.path)
+            paths.append(location.deletingLastPathComponent().path)
+        }
+        return paths
+            .filter { !$0.isEmpty && $0 != "/" }
+            .sorted { $0.count > $1.count }
     }
 
     private func diagnosticFlag(_ value: Bool) -> String {
@@ -2041,6 +2413,22 @@ public final class WorkbenchStore: ObservableObject {
             return startAddress <= address && address < endAddress
         }
     }
+}
+
+/// A server that was started beside the server in use, with its client,
+/// until it takes the place of that server or is stopped.
+private struct PendingServer {
+    let process: any DamselServerStarting
+    let url: URL
+    let client: any WorkbenchAPIClient
+    let exitFlag: ServerExitFlag
+}
+
+/// Set when a server exits after its ready line while it is not yet the
+/// server in use.
+@MainActor
+private final class ServerExitFlag {
+    var exited = false
 }
 
 /// The checks on a file the user chose, before it is uploaded. They read
