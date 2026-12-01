@@ -34,6 +34,8 @@ impl UiServer {
     fn spawn() -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
             .args(["ui", "--no-open", "--port", "0"])
+            // Annotation writes are attributed to this variable's value.
+            .env_remove("DAMSEL_ACTOR")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -870,4 +872,187 @@ fn base64_decode(text: &str) -> Vec<u8> {
         out.extend_from_slice(&bytes[1..filled]);
     }
     out
+}
+
+/// Annotations written through the server: add, list, remove, undo. The
+/// CLI reads the same store and sees the same annotations.
+#[test]
+fn annotation_round_trip_and_undo() {
+    let server = UiServer::spawn();
+    let client = server.client();
+    let dir = std::env::temp_dir().join(format!("damsel-ui-annotate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+    let project = analyze_fixture(&dir, "arm64-symbolized");
+    let project_id = encode_segment(&project.display().to_string());
+    let url = format!("{}/api/projects/{project_id}/annotations", server.base_url);
+    let list = || parse_json(client.get(&url).send().expect("list"));
+    let send = |request: reqwest::blocking::RequestBuilder, body: Value| {
+        let response = request.json(&body).send().expect("annotation request");
+        (response.status(), parse_json(response))
+    };
+    let add = |function: &str, kind: &str, value: &str| {
+        send(
+            client.post(&url),
+            serde_json::json!({ "function": function, "kind": kind, "value": value }),
+        )
+    };
+    let entry = |kind: &str, value: &str| {
+        serde_json::json!({
+            "object": "function:0x1000004b8",
+            "address": "0x1000004b8",
+            "kind": kind,
+            "value": value,
+            "actor": "ui",
+        })
+    };
+
+    assert_eq!(
+        list(),
+        serde_json::json!({ "count": 0, "annotations": [] })
+    );
+
+    // A rename by current name, then a comment and a tag by address.
+    let (status, added) = add("_main", "rename", "entry");
+    assert_eq!(status, reqwest::StatusCode::OK, "{added}");
+    assert_eq!(added["annotation"], entry("rename", "entry"));
+    assert!(added["eventSeq"].is_i64());
+    assert!(add("0x1000004b8", "comment", "parses the arguments | first").0.is_success());
+    assert!(add("entry", "tag", "reviewed").0.is_success());
+    let listed = list();
+    assert_eq!(listed["count"], 3);
+    let annotations = listed["annotations"].as_array().expect("annotations");
+    for expected in [
+        entry("rename", "entry"),
+        entry("comment", "parses the arguments | first"),
+        entry("tag", "reviewed"),
+    ] {
+        assert!(annotations.contains(&expected), "{expected} in {listed}");
+    }
+
+    // The rename is the function's name on the other routes.
+    let functions = parse_json(
+        client
+            .get(format!(
+                "{}/api/projects/{project_id}/functions?name=entry",
+                server.base_url
+            ))
+            .send()
+            .expect("functions"),
+    );
+    assert_eq!(functions["functions"][0]["address"], "0x1000004b8");
+
+    // A second rename replaces the first.
+    assert!(add("entry", "rename", "start").0.is_success());
+    let listed = list();
+    assert_eq!(listed["count"], 3);
+    assert!(listed["annotations"].as_array().unwrap().contains(&entry("rename", "start")));
+
+    // Remove one annotation; removing it again finds nothing.
+    let remove = |kind: &str, value: &str| {
+        send(
+            client.delete(&url),
+            serde_json::json!({ "function": "0x1000004b8", "kind": kind, "value": value }),
+        )
+    };
+    let (status, removed) = remove("tag", "reviewed");
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(removed, serde_json::json!({ "removed": true }));
+    let (status, missing) = remove("tag", "reviewed");
+    assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(missing["code"], "annotation_not_found");
+
+    // Undo pops the newest annotation, the second rename, then the comment.
+    let undo = || {
+        let response = client.post(format!("{url}/undo")).send().expect("undo");
+        assert!(response.status().is_success());
+        parse_json(response)
+    };
+    assert_eq!(undo()["annotation"], entry("rename", "start"));
+    assert_eq!(
+        undo()["annotation"],
+        entry("comment", "parses the arguments | first")
+    );
+    assert_eq!(undo(), serde_json::json!({ "annotation": null }));
+    assert_eq!(list()["count"], 0);
+
+    // What the server wrote is what the CLI reads.
+    assert!(add("_main", "comment", "kept").0.is_success());
+    let cli = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+        .env_remove("DAMSEL_ACTOR")
+        .args(["--format", "json", "annotate"])
+        .arg(&project)
+        .arg("--list")
+        .output()
+        .expect("run annotate --list");
+    let cli: Value = serde_json::from_slice(&cli.stdout).expect("cli json");
+    assert_eq!(cli["count"], 1);
+    assert_eq!(cli["annotations"][0]["value"], "kept");
+    assert_eq!(cli["annotations"][0]["actor"], "ui");
+
+    // Requests the server refuses, each with its own code and no write.
+    for (function, kind, value, status, code) in [
+        ("_main", "note", "x", 400, "invalid_args"),
+        ("_main", "comment", "", 400, "invalid_args"),
+        ("_main", "rename", "two\nlines", 400, "invalid_args"),
+        ("_nope", "comment", "x", 404, "function_not_found"),
+        ("0xzz", "comment", "x", 400, "invalid_args"),
+        ("0x+1000004b8", "comment", "x", 400, "invalid_args"),
+        // No function starts here.
+        ("0x1000004bc", "comment", "x", 404, "function_not_found"),
+        ("_main", "tag", " padded ", 400, "invalid_args"),
+        ("_main", "tag", "a\u{202e}b", 400, "invalid_args"),
+        ("_main", "tag", "\u{200b}", 400, "invalid_args"),
+        ("_main", "rename", "0x100000460", 400, "invalid_args"),
+    ] {
+        let (got, body) = add(function, kind, value);
+        assert_eq!(got.as_u16(), status, "{function} {kind}: {body}");
+        assert_eq!(body["code"], code, "{function} {kind}: {body}");
+    }
+    let (status, body) = add("_main", "comment", &"c".repeat(4097));
+    assert_eq!(status.as_u16(), 400, "{body}");
+    assert_eq!(list()["count"], 1);
+
+    // An annotation the CLI wrote in a form the server would not write can
+    // still be removed through the server.
+    let wrote = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+        .env("DAMSEL_ACTOR", "ui")
+        .arg("annotate")
+        .arg(&project)
+        .args(["--function", "_main", "--tag", "two\nlines "])
+        .output()
+        .expect("run annotate --tag");
+    assert!(wrote.status.success());
+    assert_eq!(list()["count"], 2);
+    let (status, removed) = send(
+        client.delete(&url),
+        serde_json::json!({ "function": "_main", "kind": "tag", "value": "two\nlines " }),
+    );
+    assert_eq!(status, reqwest::StatusCode::OK, "{removed}");
+    assert_eq!(list()["count"], 1);
+
+    // Not a project: the one answer every project route gives.
+    let nowhere = format!(
+        "{}/api/projects/{}/annotations",
+        server.base_url,
+        encode_segment(&dir.join("nothing.damsel").display().to_string())
+    );
+    let response = client.get(&nowhere).send().expect("unknown project");
+    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(parse_json(response)["code"], "project_not_found");
+    // No token, no write.
+    let anonymous = http_client()
+        .post(&url)
+        .json(&serde_json::json!({ "function": "_main", "kind": "tag", "value": "x" }))
+        .send()
+        .expect("anonymous");
+    assert!(!anonymous.status().is_success());
+    assert_eq!(list()["count"], 1);
 }

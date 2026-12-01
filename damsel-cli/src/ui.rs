@@ -590,6 +590,17 @@ async fn run_async(
             get(project_decompile),
         )
         .route("/api/projects/{project_id}/search", get(project_search))
+        .route(
+            "/api/projects/{project_id}/annotations",
+            get(list_annotations)
+                .post(add_annotation)
+                .delete(remove_annotation)
+                .layer(DefaultBodyLimit::max(MAX_ANNOTATION_BODY_BYTES)),
+        )
+        .route(
+            "/api/projects/{project_id}/annotations/undo",
+            post(undo_annotation),
+        )
         .route("/api/projects/{project_id}/strings", get(project_strings))
         .route(
             "/api/projects/{project_id}/summary/{function}",
@@ -1246,6 +1257,223 @@ fn open_meta() -> damsel_project::AnalysisProjectMeta {
         name: String::new(),
         analyzer_version: env!("CARGO_PKG_VERSION").to_string(),
     }
+}
+
+/// The longest annotation value the server stores, in bytes.
+const MAX_ANNOTATION_BYTES: usize = 4096;
+
+/// The largest annotation request body: a value at its limit, JSON-escaped,
+/// with room for the other fields.
+const MAX_ANNOTATION_BODY_BYTES: usize = 32 * 1024;
+
+/// Who the server's annotation writes are attributed to.
+fn annotation_actor() -> String {
+    std::env::var("DAMSEL_ACTOR")
+        .ok()
+        .filter(|actor| !actor.is_empty())
+        .unwrap_or_else(|| "ui".to_string())
+}
+
+#[derive(Debug, Deserialize)]
+struct AnnotationRequest {
+    /// The function: `0xADDR` or its current name (a rename included).
+    function: String,
+    kind: String,
+    value: String,
+}
+
+fn project_store(project_id: &str) -> Result<damsel_project::StoreHandle, ApiError> {
+    let db = project_db(project_id)?;
+    damsel_project::open_store(&db, damsel_project::Create::Existing, &open_meta())
+        .map_err(|_| unknown_project())
+}
+
+fn store_failure(error: damsel_project::StoreError) -> ApiError {
+    let status = match &error {
+        damsel_project::StoreError::ProjectNotFound(_) => StatusCode::NOT_FOUND,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    ApiError {
+        status,
+        error: crate::commands::common::map_store_error(error).to_error_response(),
+    }
+}
+
+/// An annotation as the server's clients read it. `address` is set for an
+/// object that is an address (`function:0x...`).
+fn annotation_entry(
+    object: &damsel_project::ObjectId,
+    kind: damsel_project::AnnotationKind,
+    value: &str,
+    actor: &str,
+) -> serde_json::Value {
+    let address = object
+        .key()
+        .strip_prefix("0x")
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .map(|address| format!("{address:#x}"));
+    json!({
+        "object": object.as_str(),
+        "address": address,
+        "kind": kind.as_str(),
+        "value": value,
+        "actor": actor,
+    })
+}
+
+/// The function and kind an annotation request names. The function is
+/// `0x` and hex digits, or the current name of exactly one function.
+fn annotation_target(
+    store: &damsel_project::StoreHandle,
+    request: &AnnotationRequest,
+) -> Result<(damsel_project::ObjectId, damsel_project::AnnotationKind), ApiError> {
+    let kind = damsel_project::AnnotationKind::from_str(&request.kind).ok_or_else(|| {
+        ApiError::from(CliRunError::invalid_args(
+            "`kind` must be rename, comment or tag",
+        ))
+    })?;
+    let function = request.function.trim();
+    if let Some(hex) = function.strip_prefix("0x")
+        && !(hex.len() <= 16 && !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(CliRunError::invalid_args(format!("bad address: {function}")).into());
+    }
+    let object =
+        crate::commands::common::resolve_function_object(store, function).map_err(|error| {
+            let status = if error.code == "function_not_found" {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            ApiError {
+                status,
+                error: error.to_error_response(),
+            }
+        })?;
+    Ok((object, kind))
+}
+
+/// Refuse a value the server will not write: empty or padded with white
+/// space, over the size limit, or holding characters that do not show or
+/// that reorder text. A comment may have line breaks and tabs; a rename or
+/// tag is one line. A rename may not look like an address, which would hide
+/// the function behind another one's address.
+fn check_annotation_value(
+    kind: damsel_project::AnnotationKind,
+    value: &str,
+) -> Result<(), ApiError> {
+    let comment = matches!(kind, damsel_project::AnnotationKind::Comment);
+    let hidden = |c: char| {
+        (c.is_control() && !(comment && matches!(c, '\n' | '\t')))
+            || matches!(
+                c,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+    };
+    let address_like = matches!(kind, damsel_project::AnnotationKind::Rename)
+        && (value.starts_with("0x") || value.starts_with("0X"));
+    if value.is_empty()
+        || value.trim() != value
+        || value.len() > MAX_ANNOTATION_BYTES
+        || value.chars().any(hidden)
+        || address_like
+    {
+        return Err(CliRunError::invalid_args(format!(
+            "`value` must be 1 to {MAX_ANNOTATION_BYTES} bytes of visible text with no white \
+             space around it; a rename may not start with 0x"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+async fn list_annotations(
+    Path(project_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let store = project_store(&project_id)?;
+    let annotations = damsel_project::list_annotations(&store).map_err(store_failure)?;
+    let entries: Vec<_> = annotations
+        .iter()
+        .map(|record| {
+            annotation_entry(
+                &record.object_id,
+                record.kind,
+                &record.value,
+                &record.actor,
+            )
+        })
+        .collect();
+    Ok(Json(
+        json!({ "count": entries.len(), "annotations": entries }),
+    ))
+}
+
+async fn add_annotation(
+    Path(project_id): Path<String>,
+    Json(request): Json<AnnotationRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut store = project_store(&project_id)?;
+    let (object, kind) = annotation_target(&store, &request)?;
+    check_annotation_value(kind, &request.value)?;
+    // An address must be a function the project knows: a note on any
+    // other address would show nowhere.
+    let known = damsel_project::function_summaries(&store)
+        .map_err(store_failure)?
+        .iter()
+        .any(|function| format!("function:{:#x}", function.address) == object.as_str());
+    if !known {
+        return Err(ApiError::not_found(
+            "function_not_found",
+            format!("no function at `{}`", request.function.trim()),
+        ));
+    }
+    let actor = annotation_actor();
+    let stored = damsel_project::put_annotation(&mut store, &object, kind, &request.value, &actor)
+        .map_err(store_failure)?;
+    Ok(Json(json!({
+        "annotation": annotation_entry(&object, kind, &request.value, &actor),
+        "eventSeq": stored.event_seq,
+    })))
+}
+
+async fn remove_annotation(
+    Path(project_id): Path<String>,
+    Json(request): Json<AnnotationRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut store = project_store(&project_id)?;
+    // The value is matched as it is stored, whatever wrote it.
+    let (object, kind) = annotation_target(&store, &request)?;
+    let removed = damsel_project::remove_annotation(
+        &mut store,
+        &object,
+        kind,
+        &request.value,
+        &annotation_actor(),
+    )
+    .map_err(store_failure)?;
+    if !removed {
+        return Err(ApiError::not_found(
+            "annotation_not_found",
+            "this actor wrote no such annotation",
+        ));
+    }
+    Ok(Json(json!({ "removed": true })))
+}
+
+async fn undo_annotation(
+    Path(project_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut store = project_store(&project_id)?;
+    let undone = damsel_project::undo_last_annotation(&mut store, &annotation_actor())
+        .map_err(store_failure)?;
+    Ok(Json(json!({
+        "annotation": undone.as_ref().map(|record| {
+            annotation_entry(&record.object_id, record.kind, &record.value, &record.actor)
+        }),
+    })))
 }
 
 /// The `project.db` of the project at `project_id` (a `.damsel`
