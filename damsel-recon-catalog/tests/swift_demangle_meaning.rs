@@ -208,3 +208,13 @@ fn hidden_markers_are_not_plain_declarations() {
     }
     check(&[("_$s4main3fooyyFTm", Some("merged main.foo() -> ()"))]);
 }
+
+/// Operators whose names hold `<` are read, and stay labelled.
+#[test]
+fn angle_bracket_operators_are_read_and_labelled() {
+    for mangled in ["$s6Review2lloiyS2i_SitF", "$s4main3VecV1loiySbAC_ACtFZ"] {
+        let read = swift::demangle(mangled).unwrap_or_else(|| panic!("{mangled}"));
+        assert!(read.is_thunk, "{mangled}: {}", read.display);
+        assert!(read.display.contains('<'), "{mangled}: {}", read.display);
+    }
+}
