@@ -431,7 +431,14 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                 "blr" | "blraa" | "blraaz" | "blrab" | "blrabz"
             );
         if !is_boundary {
+            let first_statement = current.statements.len();
             statement_for(instruction, &mut current.statements, &mut unknown_count);
+            mark_unmodelled_effects(
+                instruction,
+                &lower,
+                &mut current.statements,
+                first_statement,
+            );
             continue;
         }
         // Boundary instruction: close the block with a terminator.
@@ -518,6 +525,165 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
         instruction_count: instructions.len(),
         unknown_count,
     }
+}
+
+/// What an instruction overwrote without a lifted model is unknown in what
+/// follows: the registers of an instruction lifted as `Unknown` (DECOMP-D27),
+/// and the flags of an NZCV writer that did not assign `flags` (DECOMP-D24),
+/// so a later conditional never reads a stale compare. `first_statement`
+/// indexes the instruction's first statement.
+fn mark_unmodelled_effects(
+    instruction: &DecodedInstruction,
+    lower: &str,
+    statements: &mut Vec<IrStatement>,
+    first_statement: usize,
+) {
+    let unknown = || IrExpr::Value(IrValue::Unknown(lower.to_string()));
+    let lifted = &statements[first_statement..];
+    let unlifted = lifted
+        .iter()
+        .any(|statement| matches!(statement, IrStatement::Unknown { .. }));
+    let assigns_flags = lifted.iter().any(|statement| {
+        matches!(statement, IrStatement::Assign { destination, .. } if destination == "flags")
+    });
+    if unlifted {
+        for register in unlifted_written_registers(instruction, lower) {
+            statements.push(IrStatement::Assign {
+                destination: register,
+                expression: unknown(),
+            });
+        }
+    }
+    if !assigns_flags && instruction_updates_condition_flags(lower) {
+        statements.push(IrStatement::Assign {
+            destination: "flags".to_string(),
+            expression: unknown(),
+        });
+    }
+}
+
+/// Registers that an instruction without a lifted model may write: the
+/// engine's destination model, every register of a structure load, and
+/// writeback bases. When operand 0 of a writing instruction is no register, the written
+/// operand is not known, so every register operand counts. Compare-only flag
+/// writers write no register; system and zero registers are no variables.
+fn unlifted_written_registers(instruction: &DecodedInstruction, lower: &str) -> Vec<String> {
+    let compare_only = matches!(
+        lower,
+        "fcmp"
+            | "fcmpe"
+            | "fccmp"
+            | "fccmpe"
+            | "rmif"
+            | "setf8"
+            | "setf16"
+            | "ptest"
+            | "ctermeq"
+            | "ctermne"
+    );
+    let structure_load = matches!(
+        lower,
+        "ld1" | "ld2" | "ld3" | "ld4" | "ld1r" | "ld2r" | "ld3r" | "ld4r"
+    );
+    let mut written = Vec::new();
+    if structure_load {
+        // The decoder lists each vector register of `{ v0, v1, .. }` as its
+        // own operand before the address; every one is loaded.
+        written.extend(
+            instruction
+                .operands
+                .iter()
+                .take_while(|operand| !matches!(operand, Operand::Memory { .. }))
+                .filter_map(register_of),
+        );
+    } else if !compare_only && damsel_core::semantics_arm64::instruction_writes_destination(lower) {
+        written = damsel_core::semantics_arm64::written_destination_registers(instruction, lower);
+        if !matches!(
+            instruction.operands.first(),
+            Some(
+                Operand::Register(_)
+                    | Operand::QualifiedRegister { .. }
+                    | Operand::SystemRegister(_)
+            )
+        ) {
+            written.extend(instruction.operands.iter().filter_map(register_of));
+        }
+    }
+    written.extend(
+        instruction
+            .operands
+            .iter()
+            .filter_map(|operand| match operand {
+                Operand::Memory {
+                    base,
+                    writeback: Some(_),
+                    ..
+                } => Some(base.clone()),
+                _ => None,
+            }),
+    );
+    written.retain(|register| {
+        !matches!(register.as_str(), "xzr" | "wzr")
+            && !instruction
+                .operands
+                .iter()
+                .any(|operand| matches!(operand, Operand::SystemRegister(name) if name == register))
+    });
+    written.dedup();
+    written
+}
+
+// The NZCV-writer predicate below is a verbatim copy, doc comments included,
+// of the one in damsel-macho/src/disasm.rs (B01b; checked against the
+// `Defs = [NZCV]` instructions of LLVM 19.1 AArch64 TableGen), so "does not
+// model" refers to the disassembler's value flow. The two copies must stay
+// equal until both call one predicate in damsel-core (CORE-I01).
+// tests/arm64_flag_writers.rs compares their behaviour on a sample.
+
+/// NZCV writers that `synthesize_condition_flags` does not model, so the
+/// flags are unknown after them. Source: the `Defs = [NZCV]` instructions
+/// of LLVM's AArch64 TableGen files (LLVM 19.1), plus `msr nzcv` and
+/// `svc`/`hvc`/`smc`, whose exception return restores NZCV from SPSR
+/// (Darwin syscalls report errors in C). Every `msr`/`mrs` counts: the
+/// decoder does not render the system register reliably, and `mrs` of
+/// RNDR/RNDRRS writes NZCV.
+const UNMODELLED_NZCV_WRITERS: &[&str] = &[
+    // Base A64.
+    "fcmp", "fcmpe", "fccmp", "fccmpe", "fjcvtzs", "rmif", "setf8", "setf16", "cfinv", "axflag",
+    "xaflag", "subps", "cmpp", "msr", "mrs", "smstart", "smstop", "svc", "hvc", "smc",
+    // SVE predicate-setting forms (`ands`/`bics` share the modelled
+    // mnemonics and yield `None` for predicate registers).
+    "ptest", "ptrues", "pfirst", "pnext", "rdffrs", "ctermeq", "ctermne", "match", "nmatch",
+    "brkas", "brkbs", "brkns", "brkpas", "brkpbs", "eors", "nands", "nors", "orns", "orrs", "movs",
+    "nots", "cmpeq", "cmpne", "cmpge", "cmpgt", "cmphi", "cmphs", "cmple", "cmplt", "cmplo",
+    "cmpls",
+];
+
+/// Mnemonic families that write NZCV: SVE `while*`, the MOPS prologues
+/// (`cpyfp*`, `cpyp*`, `setp*`, `setgp*`) and the FEAT_THE `rcw*` atomics.
+const UNMODELLED_NZCV_WRITER_PREFIXES: &[&str] =
+    &["while", "cpyfp", "cpyp", "setp", "setgp", "rcw"];
+
+fn instruction_updates_condition_flags(mnemonic: &str) -> bool {
+    matches!(
+        mnemonic,
+        "adds"
+            | "adcs"
+            | "cmn"
+            | "subs"
+            | "sbcs"
+            | "cmp"
+            | "negs"
+            | "ngcs"
+            | "ands"
+            | "bics"
+            | "tst"
+            | "ccmp"
+            | "ccmn"
+    ) || UNMODELLED_NZCV_WRITERS.contains(&mnemonic)
+        || UNMODELLED_NZCV_WRITER_PREFIXES
+            .iter()
+            .any(|prefix| mnemonic.starts_with(prefix))
 }
 
 /// Register name of an operand (registers and qualified registers).

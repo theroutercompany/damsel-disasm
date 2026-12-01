@@ -89,6 +89,16 @@ impl TaintState {
         }
     }
 
+    /// `destination = expression`. A bare unknown value (an unlifted op's
+    /// result) may still derive from the old value, so the destination
+    /// keeps its taint.
+    fn assign(&mut self, destination: &str, expression: &IrExpr) {
+        if !matches!(expression, IrExpr::Value(IrValue::Unknown(_))) {
+            let tainted = self.expression_tainted(expression);
+            self.set_register(destination, tainted);
+        }
+    }
+
     fn expression_tainted(&self, expression: &IrExpr) -> bool {
         match expression {
             IrExpr::Value(IrValue::Const(_)) => false,
@@ -181,8 +191,7 @@ fn walk(function: &IrFunction, seed_slots: u8) -> TaintState {
                         destination,
                         expression,
                     } => {
-                        let tainted = state.expression_tainted(expression);
-                        state.set_register(destination, tainted);
+                        state.assign(destination, expression);
                     }
                     IrStatement::Load {
                         destination,
@@ -257,8 +266,7 @@ pub fn summarize(function: &IrFunction) -> IntraSummary {
                         if let Some(slot) = arg_slot(destination) {
                             mentioned |= 1 << slot;
                         }
-                        let tainted = state.expression_tainted(expression);
-                        state.set_register(destination, tainted);
+                        state.assign(destination, expression);
                     }
                     IrStatement::Load {
                         destination,
