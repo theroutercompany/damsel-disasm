@@ -209,3 +209,52 @@ fn all_file_names_unique_and_bounded() {
     }
     assert!(stdout(&output).contains("decompiled 3 functions"));
 }
+
+#[test]
+fn all_json_records_carry_stats() {
+    let scratch = Scratch::new("stats");
+    let project = analyze_fixture(scratch.path(), "arm64-symbolized");
+    let output = damsel(&[
+        "decompile",
+        project.to_str().unwrap(),
+        "--all",
+        "--format",
+        "json",
+    ]);
+    let records = json_lines(&output);
+    let main = records
+        .iter()
+        .find(|record| record["function"] == "_main")
+        .expect("_main");
+    let stats = &main["stats"];
+    // _main: 15 instructions and two calls (puts and _exported_sum).
+    assert_eq!(stats["instructions"], 15);
+    assert_eq!(stats["calls"], 2);
+    assert_eq!(stats["calls_resolved"], 2);
+    assert_eq!(stats["calls_rendered"], 2);
+    assert_eq!(stats["goto_lines"], 0);
+    assert_eq!(stats["lines"], main["line_count"]);
+    assert_eq!(stats["unknowns"], main["unknown_count"]);
+}
+
+#[test]
+fn all_out_with_json_prints_a_summary() {
+    let scratch = Scratch::new("out-json");
+    let project = analyze_fixture(scratch.path(), "arm64-symbolized");
+    let out = scratch.path().join("out");
+    let output = damsel(&[
+        "decompile",
+        project.to_str().unwrap(),
+        "--all",
+        "--out",
+        out.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert!(output.status.success());
+    let summary: Value = serde_json::from_str(&stdout(&output)).expect("one JSON document");
+    assert_eq!(summary["command"], "decompile");
+    assert_eq!(summary["count"], 3);
+    assert_eq!(summary["failures"], serde_json::json!([]));
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 3);
+}

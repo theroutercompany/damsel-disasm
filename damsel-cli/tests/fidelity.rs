@@ -42,17 +42,28 @@ struct FunctionRow {
     lines: usize,
     unknowns: usize,
     has_goto: bool,
+    calls: usize,
+    calls_rendered: usize,
 }
 
+/// Makes the scratch directory of each run its own.
+static RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn decompile_fixture(fixture_rel: &str) -> Vec<FunctionRow> {
+    decompile_fixture_output(fixture_rel).0
+}
+
+/// The function rows of a fixture and the raw `decompile --all` output.
+fn decompile_fixture_output(fixture_rel: &str) -> (Vec<FunctionRow>, String) {
     let target = repo_root().join("fixtures/bin").join(fixture_rel);
     if !target.is_file() {
-        return Vec::new();
+        return (Vec::new(), String::new());
     }
     // Reuse the committed CLI surface: analyze, then decompile --all (JSONL).
     let tmp = std::env::temp_dir().join(format!(
-        "damsel-fidelity-{}-{:?}",
+        "damsel-fidelity-{}-{}-{:?}",
         std::process::id(),
+        RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         fixture_rel.replace('/', "_")
     ));
     std::fs::create_dir_all(&tmp).unwrap();
@@ -89,22 +100,26 @@ fn decompile_fixture(fixture_rel: &str) -> Vec<FunctionRow> {
         let Ok(record) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        let lines = record["lines"].as_array().cloned().unwrap_or_default();
-        let text: Vec<&str> = lines.iter().filter_map(|l| l.as_str()).collect();
-        let unknowns = text
-            .iter()
-            .filter(|line| line.contains("/* unknown"))
-            .count();
+        // The counts come from the `stats` object of each record, not
+        // from matching text in the rendered lines.
+        let stats = &record["stats"];
+        if !stats.is_object() {
+            continue;
+        }
+        let count = |key: &str| stats[key].as_u64().unwrap_or(0) as usize;
         rows.push(FunctionRow {
             fixture: fixture_rel.to_string(),
             name: record["function"].as_str().unwrap_or("?").to_string(),
-            instructions: record["line_count"].as_u64().unwrap_or(0) as usize,
-            lines: lines.len(),
-            unknowns,
-            has_goto: text.iter().any(|line| line.contains("goto ")),
+            instructions: count("instructions"),
+            lines: count("lines"),
+            unknowns: count("unknowns"),
+            has_goto: count("goto_lines") > 0,
+            calls: count("calls"),
+            calls_rendered: count("calls_rendered"),
         });
     }
-    rows
+    let _ = std::fs::remove_dir_all(&tmp);
+    (rows, stdout.into_owned())
 }
 
 #[test]
@@ -192,5 +207,110 @@ fn decompiler_fidelity_scoreboard_and_gate() {
                 row.fixture, row.name, row.unknowns, row.lines
             );
         }
+    }
+}
+
+/// Fixtures of the scorecard baseline.
+const SCORECARD_FIXTURES: &[&str] = &[
+    "arm64-symbolized",
+    "arm64-stripped",
+    "objc-sample",
+    "swift-sample",
+    "export-kinds",
+    "import-rich",
+    "import-lazy",
+    "arm64e-sample",
+    "semantic-switch",
+    "indirect-dispatch",
+    "relative-dispatch",
+    "adversarial/swift-rich-arm64",
+];
+
+const SCORECARD_BASELINE: &str = "tests/fixtures/decompile_scorecard_baseline.json";
+
+/// The scorecard of one fixture: sums over its functions.
+fn scorecard(rows: &[FunctionRow]) -> Value {
+    let sum = |field: fn(&FunctionRow) -> usize| rows.iter().map(field).sum::<usize>();
+    serde_json::json!({
+        "functions": rows.len(),
+        "instructions": sum(|row| row.instructions),
+        "unknowns": sum(|row| row.unknowns),
+        "goto_functions": rows.iter().filter(|row| row.has_goto).count(),
+        "calls": sum(|row| row.calls),
+        "calls_rendered": sum(|row| row.calls_rendered),
+    })
+}
+
+/// The scorecard is a ratchet: a change may improve a number, never make
+/// it worse. Per fixture, against the stored baseline:
+/// - `functions` and `instructions` may not fall (coverage),
+/// - `unknowns` and `goto_functions` may not rise,
+/// - every lifted call has a pseudocode line (`calls_rendered == calls`),
+/// - two runs print the same bytes.
+///
+/// When a change moves a number on purpose, regenerate the baseline with
+/// `DAMSEL_UPDATE_SCORECARD=1 cargo test -p damsel-cli --test fidelity`
+/// and say why in the pull request.
+#[test]
+fn scorecard_ratchet() {
+    let mut current = serde_json::Map::new();
+    for fixture in SCORECARD_FIXTURES {
+        let (rows, first) = decompile_fixture_output(fixture);
+        assert!(!rows.is_empty(), "{fixture}: no function decompiled");
+        let (_, second) = decompile_fixture_output(fixture);
+        assert_eq!(first, second, "{fixture}: two runs differ");
+        current.insert((*fixture).to_string(), scorecard(&rows));
+    }
+    let current = Value::Object(current);
+
+    let baseline_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(SCORECARD_BASELINE);
+    if std::env::var_os("DAMSEL_UPDATE_SCORECARD").is_some() {
+        let mut text = serde_json::to_string_pretty(&current).unwrap();
+        text.push(char::from(10));
+        std::fs::write(&baseline_path, text).unwrap();
+        return;
+    }
+    let baseline: Value =
+        serde_json::from_str(&std::fs::read_to_string(&baseline_path).expect("stored baseline"))
+            .expect("baseline is JSON");
+
+    let mut regressions = Vec::new();
+    for fixture in SCORECARD_FIXTURES {
+        let (now, then) = (&current[*fixture], &baseline[*fixture]);
+        assert!(then.is_object(), "{fixture}: not in the baseline");
+        let value = |card: &Value, key: &str| card[key].as_u64().unwrap_or(0);
+        for key in ["functions", "instructions"] {
+            if value(now, key) < value(then, key) {
+                regressions.push(format!(
+                    "{fixture}: {key} fell from {} to {}",
+                    value(then, key),
+                    value(now, key)
+                ));
+            }
+        }
+        for key in ["unknowns", "goto_functions"] {
+            if value(now, key) > value(then, key) {
+                regressions.push(format!(
+                    "{fixture}: {key} rose from {} to {}",
+                    value(then, key),
+                    value(now, key)
+                ));
+            }
+        }
+        if value(now, "calls_rendered") != value(now, "calls") {
+            regressions.push(format!(
+                "{fixture}: {} calls lifted, {} rendered",
+                value(now, "calls"),
+                value(now, "calls_rendered")
+            ));
+        }
+    }
+    assert!(
+        regressions.is_empty(),
+        "scorecard regressions:\n{}",
+        regressions.join("\n")
+    );
+    if current != baseline {
+        println!("scorecard improved; regenerate the baseline with DAMSEL_UPDATE_SCORECARD=1");
     }
 }
