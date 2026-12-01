@@ -43,15 +43,20 @@ const SESSION_TOKEN_HEADER: &str = "x-damsel-token";
 /// The page and its assets carry no secret, so they load without a token.
 const PAGE_ASSET_PATHS: [&str; 4] = ["/", "/app.js", "/styles.css", "/favicon.ico"];
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct UiConfig {
     pub(crate) port: u16,
     pub(crate) open_browser: bool,
+    /// An analysed project to bind for the life of the server.
+    pub(crate) project: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone)]
 struct AppState {
     store: Arc<ImageStore>,
+    /// The `project` member of the session answer: the project the server
+    /// was started with, or null.
+    project: Arc<serde_json::Value>,
 }
 
 /// Uploaded images, bounded by count and bytes (WEB-D17). The same bytes
@@ -67,6 +72,8 @@ struct StoreInner {
     images: HashMap<String, StoredImage>,
     clock: u64,
     total_bytes: usize,
+    /// The bound project's image: never evicted.
+    pinned: Option<String>,
 }
 
 struct StoredImage {
@@ -395,7 +402,7 @@ impl ImageStore {
             let Some(oldest) = inner
                 .images
                 .iter()
-                .filter(|(id, _)| **id != image_id)
+                .filter(|(id, _)| **id != image_id && inner.pinned.as_ref() != Some(*id))
                 .min_by_key(|(_, stored)| stored.last_used)
                 .map(|(id, _)| id.clone())
             else {
@@ -405,6 +412,16 @@ impl ImageStore {
                 inner.total_bytes -= evicted.len;
             }
         }
+        (image_id, handle)
+    }
+
+    /// Store the image of the project the server is bound to. It stays
+    /// for the life of the server, whatever is uploaded later.
+    fn insert_pinned(&self, image: BinaryImage) -> (String, StoredImageHandle) {
+        let digest = self.digest(image.file_bytes());
+        let len = image.file_bytes().len();
+        let (image_id, handle) = self.insert(image, digest, len);
+        self.inner.lock().expect("image store lock").pinned = Some(image_id.clone());
         (image_id, handle)
     }
 
@@ -451,7 +468,82 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Check the project the server is asked to bind and load its binary, once.
+/// The answer is the `project` member of `GET /api/session`.
+fn bind_project(
+    store: &ImageStore,
+    project_dir: &std::path::Path,
+) -> Result<serde_json::Value, CliRunError> {
+    let not_found = || {
+        CliRunError::command(
+            "project_not_found",
+            format!(
+                "`{}` is not an analysed project; run `damsel analyze` first",
+                project_dir.display()
+            ),
+        )
+    };
+    let db = project_dir.join("project.db");
+    if !db.is_file() {
+        return Err(not_found());
+    }
+    let project = damsel_project::open_store(&db, damsel_project::Create::Existing, &open_meta())
+        .map_err(|_| not_found())?;
+    let meta = damsel_project::ProjectStore::meta(&project).map_err(crate::commands::common::map_store_error)?;
+    let sources = damsel_project::ProjectStore::sources(&project).map_err(crate::commands::common::map_store_error)?;
+    let image = crate::load_project_image(project_dir)?;
+    let directory_name = project_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let file_name = sources
+        .iter()
+        .find_map(|source| source.label.clone())
+        .unwrap_or_else(|| {
+            directory_name
+                .strip_suffix(".damsel")
+                .unwrap_or(&directory_name)
+                .to_string()
+        });
+    let name = if meta.name.is_empty() {
+        file_name.clone()
+    } else {
+        meta.name
+    };
+    let (image_id, stored) = store.insert_pinned(image);
+    Ok(json!({
+        "id": project_dir.to_string_lossy(),
+        "name": name,
+        "sources": sources
+            .iter()
+            .map(|source| {
+                json!({
+                    "id": source.source_id,
+                    "kind": source.kind.as_str(),
+                    "label": source.label,
+                })
+            })
+            .collect::<Vec<_>>(),
+        "image": image_payload(&image_id, &file_name, &stored.image),
+    }))
+}
+
+async fn session(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(json!({ "project": *state.project }))
+}
+
 pub(crate) fn run(config: UiConfig) -> Result<(), CliRunError> {
+    // A project that cannot be served ends the command before anything
+    // listens or prints a URL.
+    let store = ImageStore::new();
+    let project = match &config.project {
+        Some(project_dir) => bind_project(&store, project_dir)?,
+        None => serde_json::Value::Null,
+    };
+    let state = AppState {
+        store: Arc::new(store),
+        project: Arc::new(project),
+    };
     // The watcher starts here, outside any runtime and before the URL is
     // printed, so a signal sent as soon as the URL appears is handled.
     let exit_on_stdin_eof =
@@ -463,21 +555,20 @@ pub(crate) fn run(config: UiConfig) -> Result<(), CliRunError> {
         .enable_all()
         .build()
         .map_err(|error| CliRunError::command("ui_runtime_error", error.to_string()))?
-        .block_on(run_async(config, stop_rx))
+        .block_on(run_async(config, state, stop_rx))
 }
 
 async fn run_async(
     config: UiConfig,
+    state: AppState,
     stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), CliRunError> {
-    let state = AppState {
-        store: Arc::new(ImageStore::new()),
-    };
     let app = Router::new()
         .route("/", get(index))
         .route("/app.js", get(app_js))
         .route("/styles.css", get(styles))
         .route("/favicon.ico", get(favicon))
+        .route("/api/session", get(session))
         .route("/api/images", post(upload_image))
         .route("/api/images/{image_id}/symbols", get(symbol_suggestions))
         .route("/api/images/{image_id}/disasm", post(disassemble_image))
@@ -1255,7 +1346,12 @@ async fn upload_image(
             state.store.insert(image, digest, len)
         }
     };
-    let image = &stored.image;
+    Ok(Json(image_payload(&image_id, &file_name, &stored.image)))
+}
+
+/// What a client needs to start working with a stored image: the answer to
+/// an upload, and the `image` of a bound project.
+fn image_payload(image_id: &str, file_name: &str, image: &BinaryImage) -> serde_json::Value {
     let default_section = choose_default_section(image.sections());
     let sections = image
         .sections()
@@ -1273,15 +1369,14 @@ async fn upload_image(
             })
         })
         .collect::<Vec<_>>();
-
-    Ok(Json(json!({
+    json!({
         "imageId": image_id,
         "fileName": file_name,
-        "architecture": stored.image.architecture().to_string(),
-        "entryPoint": stored.image.entry_point().map(|address| format!("{address:#x}")),
+        "architecture": image.architecture().to_string(),
+        "entryPoint": image.entry_point().map(|address| format!("{address:#x}")),
         "sections": sections,
         "defaultSection": default_section,
-    })))
+    })
 }
 
 async fn symbol_suggestions(
