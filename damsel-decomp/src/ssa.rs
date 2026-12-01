@@ -82,6 +82,9 @@ pub fn build_ssa(function: &IrFunction) -> SsaReport {
         }
 
         for statement in &block.statements {
+            if crate::ir::elided_instruction(statement).is_some() {
+                continue;
+            }
             match statement {
                 IrStatement::Assign {
                     destination,
@@ -123,7 +126,7 @@ pub fn build_ssa(function: &IrFunction) -> SsaReport {
         if *def_count < 2 {
             continue;
         }
-        for block in &use_blocks[register] {
+        for block in use_blocks.get(register).into_iter().flatten() {
             if predecessors.get(block).is_some_and(|v| v.len() > 1) {
                 phi_candidates.push(PhiCandidate {
                     block: *block,
@@ -208,6 +211,9 @@ fn rename_statement(
     versions: &mut std::collections::BTreeMap<String, usize>,
 ) -> crate::ir::IrStatement {
     use crate::ir::IrStatement;
+    if crate::ir::elided_instruction(statement).is_some() {
+        return statement.clone();
+    }
     match statement {
         IrStatement::Assign {
             destination,
@@ -456,6 +462,9 @@ pub fn build_phi_nodes(
     for block in &function.blocks {
         let mut defs: std::collections::BTreeSet<String> = Default::default();
         for statement in &block.statements {
+            if crate::ir::elided_instruction(statement).is_some() {
+                continue;
+            }
             match statement {
                 crate::ir::IrStatement::Assign { destination, .. } => {
                     defs.insert(destination.clone());

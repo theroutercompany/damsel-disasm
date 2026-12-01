@@ -836,3 +836,144 @@ code,
     width: auto;
   }
 }
+
+/* Recent places of the loaded file. */
+.recent-list {
+  display: grid;
+  gap: 2px;
+  max-height: 220px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.recent-item {
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+  width: 100%;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  text-transform: none;
+  letter-spacing: 0;
+  cursor: pointer;
+}
+
+.recent-item:hover {
+  background: var(--interactive-softer);
+}
+
+.recent-item:focus-visible {
+  outline: none;
+  box-shadow: var(--focus);
+}
+
+.recent-time {
+  margin-left: auto;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.recent-label {
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Copy menu of a row. */
+.copy-menu {
+  position: fixed;
+  z-index: 30;
+  display: grid;
+  min-width: 180px;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--background-weaker);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.copy-menu[hidden],
+.shortcut-overlay[hidden] {
+  display: none;
+}
+
+.copy-menu-item {
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-strong);
+  text-align: left;
+  cursor: pointer;
+}
+
+.copy-menu-item:hover,
+.copy-menu-item:focus-visible {
+  outline: none;
+  background: var(--interactive-soft);
+}
+
+/* Keyboard-shortcut list. */
+.shortcut-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  place-items: center;
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.shortcut-panel {
+  width: min(520px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  padding: 20px 24px;
+  overflow-y: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--background-weak);
+  color: var(--text);
+}
+
+.shortcut-panel h2 {
+  margin: 0 0 12px;
+  color: var(--text-strong);
+}
+
+.shortcut-panel dl {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+}
+
+.shortcut-row {
+  display: grid;
+  grid-template-columns: 110px 1fr;
+  gap: 12px;
+  align-items: baseline;
+}
+
+.shortcut-row dd {
+  margin: 0;
+}
+
+.shortcut-panel kbd {
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--background-weaker);
+  color: var(--text-strong);
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+}
+
+.shortcut-hint {
+  margin: 14px 0 0;
+  color: var(--text-muted);
+}

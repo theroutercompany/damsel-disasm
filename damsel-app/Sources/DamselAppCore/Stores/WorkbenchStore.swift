@@ -81,6 +81,10 @@ public final class WorkbenchStore: ObservableObject {
         }
     }
     @Published public private(set) var selectedInstructionAddress: UInt64?
+    /// Counts the jumps that selected a row of the current listing. The
+    /// table brings the selected row into view when this changes, also
+    /// when the row was selected already (MAC-D11, MAC-D22).
+    @Published public private(set) var selectionRevealRequest = 0
     @Published public private(set) var recentAddressRoutes: [UInt64] = []
     @Published public private(set) var backAddressRoutes: [UInt64] = []
     @Published public private(set) var forwardAddressRoutes: [UInt64] = []
@@ -92,6 +96,9 @@ public final class WorkbenchStore: ObservableObject {
     private var serverExitedDuringBootstrap = false
     private var loadRequestID = 0
     private var disassemblyRequestID = 0
+    /// The newest decode while it runs, from its first line to its return.
+    /// Other busy work (upload, pseudocode, graph, hex) does not set it.
+    private var runningDecodeID: Int?
     private var symbolSuggestionGeneration = 0
     /// Each running operation holds an ID in `busyOperations` until it ends,
     /// so one operation cannot clear another's busy state.
@@ -624,10 +631,21 @@ public final class WorkbenchStore: ObservableObject {
         disassemblyRequestID += 1
         let requestID = loadRequestID
 
-        if let validationMessage = localFileValidationMessage(for: url) {
-            bannerMessage = validationMessage
-            statusText = "Load failed"
-            return
+        if validatesLocalFiles {
+            // The checks read the disk, so they run off the main actor
+            // (MAC-D24).
+            let validationMessage = await Task.detached(priority: .userInitiated) {
+                LocalFileValidator.message(for: url)
+            }.value
+            guard requestID == loadRequestID else {
+                // A newer load replaced this one while the checks ran.
+                return
+            }
+            if let validationMessage {
+                bannerMessage = validationMessage
+                statusText = "Load failed"
+                return
+            }
         }
 
         await bootstrap()
@@ -789,6 +807,12 @@ public final class WorkbenchStore: ObservableObject {
     public func runDisassembly() async throws -> Bool {
         disassemblyRequestID += 1
         let requestID = disassemblyRequestID
+        runningDecodeID = requestID
+        defer {
+            if runningDecodeID == requestID {
+                runningDecodeID = nil
+            }
+        }
 
         guard loadedImage != nil else {
             bannerMessage = "Load a Mach-O before requesting disassembly."
@@ -936,6 +960,18 @@ public final class WorkbenchStore: ObservableObject {
 
     @discardableResult
     private func jumpReportingResult(to address: UInt64) async -> Bool {
+        // MAC-D22: the listing already shows the address. Selecting the
+        // row keeps the rows before it and needs no request. While a
+        // decode runs the jump decodes instead, so it replaces that
+        // decode and the newest navigation wins.
+        if runningDecodeID == nil, let row = disassembly?.instructions.first(where: { $0.address == address }) {
+            if !visibleInstructions.contains(where: { $0.address == address }) {
+                // The filter hides the row.
+                clearInstructionFilter()
+            }
+            selectionRevealRequest += 1
+            return selectInstruction(row, recordsNavigation: true)
+        }
         let source = activeAddressRoute
         guard await decodeAddressRoute(address) else {
             return false
@@ -955,14 +991,8 @@ public final class WorkbenchStore: ObservableObject {
         else {
             return false
         }
-        if let targetRow = disassembly?.instructions.first(where: { $0.address == target }) {
-            if !visibleInstructions.contains(where: { $0.address == target }) {
-                // The filter hides the target row.
-                clearInstructionFilter()
-            }
-            return selectInstruction(targetRow, recordsNavigation: true)
-        }
-        guard !isBusy else {
+        let isListed = disassembly?.instructions.contains(where: { $0.address == target }) == true
+        guard isListed || !isBusy else {
             return false
         }
         return await jumpReportingResult(to: target)
@@ -1355,61 +1385,8 @@ public final class WorkbenchStore: ObservableObject {
         value ? "yes" : "no"
     }
 
-    private func localFileValidationMessage(for url: URL) -> String? {
-        guard validatesLocalFiles else {
-            return nil
-        }
-
-        let path = url.path
-        let fileManager = FileManager.default
-        var isDirectory: ObjCBool = false
-        guard fileManager.fileExists(atPath: path, isDirectory: &isDirectory) else {
-            return "Selected file does not exist: \(url.lastPathComponent)"
-        }
-        if isDirectory.boolValue {
-            return "Choose a Mach-O file, not a folder: \(url.lastPathComponent)"
-        }
-        guard fileManager.isReadableFile(atPath: path) else {
-            return "Selected file is not readable: \(url.lastPathComponent)"
-        }
-        if let attributes = try? fileManager.attributesOfItem(atPath: path),
-           let size = attributes[.size] as? NSNumber,
-           size.uint64Value == 0 {
-            return "Selected file is empty: \(url.lastPathComponent)"
-        }
-        guard isSupportedBinaryHeader(url) else {
-            return "Selected file is not a Mach-O or universal binary: \(url.lastPathComponent)"
-        }
-        return nil
-    }
-
-    private func isSupportedBinaryHeader(_ url: URL) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
-            return false
-        }
-        defer {
-            try? handle.close()
-        }
-
-        guard let header = try? handle.read(upToCount: 4), header.count == 4 else {
-            return false
-        }
-        return Self.supportedBinaryMagics.contains([UInt8](header))
-    }
-
     private static let maxRecentAddressRoutes = 20
     private static let maxNavigationAddressRoutes = 100
-
-    private static let supportedBinaryMagics: Set<[UInt8]> = [
-        [0xFE, 0xED, 0xFA, 0xCE],
-        [0xCE, 0xFA, 0xED, 0xFE],
-        [0xFE, 0xED, 0xFA, 0xCF],
-        [0xCF, 0xFA, 0xED, 0xFE],
-        [0xCA, 0xFE, 0xBA, 0xBE],
-        [0xBE, 0xBA, 0xFE, 0xCA],
-        [0xCA, 0xFE, 0xBA, 0xBF],
-        [0xBF, 0xBA, 0xFE, 0xCA],
-    ]
 
     private func buildRequest() throws -> DisasmAPIRequest {
         guard loadedImage != nil else {
@@ -1550,6 +1527,75 @@ public final class WorkbenchStore: ObservableObject {
             return startAddress <= address && address < endAddress
         }
     }
+}
+
+/// The checks on a file the user chose, before it is uploaded. They read
+/// the disk, so they are not tied to the main actor and `loadFile` awaits
+/// them on another thread (MAC-D24).
+enum LocalFileValidator {
+    /// The server refuses a request body above this size
+    /// (`MAX_UPLOAD_BYTES` in the server).
+    static let maxUploadBytes: UInt64 = 128 * 1024 * 1024
+
+    /// The largest file the app sends (MAC-D08). The limit applies to the
+    /// whole request, so room is left for the multipart framing around
+    /// the file. A larger file is refused before it is read.
+    static let maxFileBytes: UInt64 = maxUploadBytes - 64 * 1024
+
+    /// The reason the file cannot be loaded, nil when it can.
+    static func message(for url: URL) -> String? {
+        let path = url.path
+        let fileManager = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: path, isDirectory: &isDirectory) else {
+            return "Selected file does not exist: \(url.lastPathComponent)"
+        }
+        if isDirectory.boolValue {
+            return "Choose a Mach-O file, not a folder: \(url.lastPathComponent)"
+        }
+        guard fileManager.isReadableFile(atPath: path) else {
+            return "Selected file is not readable: \(url.lastPathComponent)"
+        }
+        if let attributes = try? fileManager.attributesOfItem(atPath: path),
+           let size = attributes[.size] as? NSNumber {
+            if size.uint64Value == 0 {
+                return "Selected file is empty: \(url.lastPathComponent)"
+            }
+            if size.uint64Value > maxFileBytes {
+                let limit = maxUploadBytes / (1024 * 1024)
+                return "Selected file is too large for the \(limit) MiB upload limit: \(url.lastPathComponent)"
+            }
+        }
+        guard isSupportedBinaryHeader(url) else {
+            return "Selected file is not a Mach-O or universal binary: \(url.lastPathComponent)"
+        }
+        return nil
+    }
+
+    private static func isSupportedBinaryHeader(_ url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return false
+        }
+        defer {
+            try? handle.close()
+        }
+
+        guard let header = try? handle.read(upToCount: 4), header.count == 4 else {
+            return false
+        }
+        return supportedBinaryMagics.contains([UInt8](header))
+    }
+
+    private static let supportedBinaryMagics: Set<[UInt8]> = [
+        [0xFE, 0xED, 0xFA, 0xCE],
+        [0xCE, 0xFA, 0xED, 0xFE],
+        [0xFE, 0xED, 0xFA, 0xCF],
+        [0xCF, 0xFA, 0xED, 0xFE],
+        [0xCA, 0xFE, 0xBA, 0xBE],
+        [0xBE, 0xBA, 0xFE, 0xCA],
+        [0xCA, 0xFE, 0xBA, 0xBF],
+        [0xBF, 0xBA, 0xFE, 0xCA],
+    ]
 }
 
 /// One entry of the Back or Forward stack as a menu shows it. `index` is

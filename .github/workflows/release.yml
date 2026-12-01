@@ -122,9 +122,16 @@ jobs:
             --run-date-utc "${{ needs.resolve-channel.outputs.run_date_utc }}" \
             --signing-state "unsigned"
           test -s /tmp/release-notes.md
+      # cli_bridges runs the generated agent under Node, and fails without
+      # it when CI is set.
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - name: Focused release verification
         run: |
           set -euo pipefail
+          node --version
           cargo test -p damsel-cli
           cargo test -p damsel-core
           cargo test -p damsel-macho --tests

@@ -159,6 +159,34 @@ pub struct IrFunction {
     pub unknown_count: usize,
 }
 
+/// Destination prefix of the statement that stands for an instruction
+/// without effect on the modelled body (pointer authentication, branch
+/// target markers, no-ops).
+const ELIDED_PREFIX: &str = "_elided:";
+
+/// The statement for such an instruction: an assignment of the
+/// instruction's address to a name no register has. Passes treat it as a
+/// write to an unused name; the renderer leaves it out of the body and
+/// lists the instruction as elided.
+fn elided_marker(mnemonic: &str, site: u64) -> IrStatement {
+    IrStatement::Assign {
+        destination: format!("{ELIDED_PREFIX}{mnemonic}"),
+        expression: IrExpr::Value(IrValue::Const(site)),
+    }
+}
+
+/// Mnemonic and address of the instruction an [`elided_marker`]
+/// statement stands for; `None` for every other statement.
+pub(crate) fn elided_instruction(statement: &IrStatement) -> Option<(&str, u64)> {
+    match statement {
+        IrStatement::Assign {
+            destination,
+            expression: IrExpr::Value(IrValue::Const(site)),
+        } => Some((destination.strip_prefix(ELIDED_PREFIX)?, *site)),
+        _ => None,
+    }
+}
+
 fn register_of(operand: &Operand) -> Option<String> {
     match operand {
         Operand::Register(register) => Some(register.clone()),
@@ -175,7 +203,12 @@ fn operand_expr(operand: Option<&Operand>) -> IrExpr {
         Some(Operand::ImmediateSigned(value)) => IrExpr::Value(IrValue::Const(*value as u64)),
         Some(Operand::ImmediateUnsigned(value)) => IrExpr::Value(IrValue::Const(*value)),
         Some(Operand::Label(target)) => IrExpr::Value(IrValue::Const(*target)),
-        _ => IrExpr::Value(IrValue::Unknown("operand".to_string())),
+        // An operand form without modelled semantics (a shifted or
+        // extended register, a memory operand of an arithmetic
+        // instruction). Its text is kept so that two different unmodelled
+        // operands do not compare equal.
+        Some(other) => IrExpr::Value(IrValue::Unknown(other.to_string())),
+        None => IrExpr::Value(IrValue::Unknown("operand".to_string())),
     }
 }
 

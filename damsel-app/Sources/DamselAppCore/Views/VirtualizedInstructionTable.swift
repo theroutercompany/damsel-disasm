@@ -4,6 +4,8 @@ import SwiftUI
 struct VirtualizedInstructionTable: NSViewRepresentable {
     var instructions: [InstructionRow]
     var selectedAddress: UInt64?
+    /// Changes when the selected row must come into view again.
+    var revealRequest: Int
     var onSelect: (InstructionRow) -> Void
     var routeForInstruction: (InstructionRow) -> WorkbenchRoute
     var onFollow: (InstructionRow) -> Void
@@ -122,6 +124,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         context.coordinator.tableView = tableView
         context.coordinator.instructions = instructions
         context.coordinator.selectedAddress = selectedAddress
+        context.coordinator.revealRequest = revealRequest
         tableView.reloadData()
         context.coordinator.syncSelection(animated: false)
 
@@ -134,6 +137,17 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         }
 
         let dataChanged = context.coordinator.instructions != instructions
+        // A table that was just created shows its selection once: the
+        // surface is rebuilt each time the user returns to it.
+        let scrollsToSelection = context.coordinator.needsInitialScroll
+            || InstructionTableScroll.shouldScrollToSelection(
+                previousSelection: context.coordinator.selectedAddress,
+                selection: selectedAddress,
+                rowsChanged: dataChanged,
+                revealRequested: context.coordinator.revealRequest != revealRequest
+            )
+        context.coordinator.needsInitialScroll = false
+        context.coordinator.revealRequest = revealRequest
         context.coordinator.instructions = instructions
         context.coordinator.selectedAddress = selectedAddress
         context.coordinator.onSelect = onSelect
@@ -146,7 +160,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             tableView.reloadData()
         }
 
-        context.coordinator.syncSelection(animated: true)
+        context.coordinator.syncSelection(animated: scrollsToSelection)
     }
 
     private func addColumn(
@@ -173,6 +187,9 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         var onShowInHex: (InstructionRow) -> Void
         var onShowTargetInHex: (InstructionRow) -> Void
         weak var tableView: NSTableView?
+        /// True until the first update after the table was created.
+        var needsInitialScroll = true
+        var revealRequest = 0
 
         private var suppressSelectionCallback = false
         private let rowFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
@@ -419,6 +436,23 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             textField.toolTip = textField.stringValue
             cell.toolTip = textField.stringValue
         }
+    }
+}
+
+/// When an update of the table scrolls to the selected row (MAC-D11).
+/// The store publishes for many reasons; only a new selection or new rows
+/// may move the view, or the table would pull the user back each time.
+enum InstructionTableScroll {
+    static func shouldScrollToSelection(
+        previousSelection: UInt64?,
+        selection: UInt64?,
+        rowsChanged: Bool,
+        revealRequested: Bool = false
+    ) -> Bool {
+        guard selection != nil else {
+            return false
+        }
+        return rowsChanged || revealRequested || previousSelection != selection
     }
 }
 

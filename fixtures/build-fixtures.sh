@@ -62,6 +62,9 @@ b200d6d6587af820c258aad12eed1b482d335a8f92f44972e08b0c4f1277d072 x86_64-only-hel
 bec5bb22e25742ac9368876de4a94575d14e91232fbdd3a1ba655d29cb9b550b import-rich
 b34622e74db24f3829cb2bda8040e80c02eff8fe479339bd654be438a7a701bc import-lazy
 4cece37e15eaed6ebbc8a8961f8d2e000e0eadf3aa43fc5c9b6ebf3aad259f7f semantic-switch
+c1a8b6ac3a6cdb4991aa0b57370d638618786657b250538f0f993d61c75a895a bss-flat-sample
+6a7a9c21ccb7d9e98cb95bdf7b84211b983f9c6c88ad6e1f06edd96eb7b1175f lazy-got-sample
+d6ba5e205c017acef04a888ad14fc5abdaacf3b30b10ee56adfcf7f19c8c827f entitled-sample
 678eb57e8b45c8be5904a2c1301fa2b6315252e68a7fe579ada23ffcfdb0ec1e export-kinds
 5c459bac25fae382836bee6ff5a0ecde1de8f9594dc7fa7d7be65cef3ff58fc8 indirect-dispatch
 06664157d92032c782a70335800dd6bdf49d9919b05696538eebd95b36b03ffb relative-dispatch
@@ -429,6 +432,35 @@ build_fixtures() {
     -O2 \
     "$SRC/semantic-switch.c" \
     -o "$BIN/semantic-switch"
+
+  "$CLANG" \
+    -arch arm64 \
+    -isysroot "$SDKROOT" \
+    -mmacosx-version-min=13.0 \
+    -fcommon \
+    -Wl,-flat_namespace \
+    "$SRC/bss-flat-sample.c" \
+    -o "$BIN/bss-flat-sample"
+
+  "$CLANG" \
+    -arch arm64 \
+    -isysroot "$SDKROOT" \
+    -mmacosx-version-min=13.0 \
+    -Wl,-no_fixup_chains \
+    "$SRC/lazy-got-sample.c" \
+    -o "$BIN/lazy-got-sample"
+
+  # Ad-hoc signed with an entitlements file that nests a dictionary and an
+  # array, for the entitlement reader.
+  "$CLANG" \
+    -arch arm64 \
+    -isysroot "$SDKROOT" \
+    -mmacosx-version-min=13.0 \
+    "$SRC/hello.c" \
+    -o "$BIN/entitled-sample"
+  /usr/bin/codesign --force --sign - \
+    --entitlements "$SRC/entitled-sample.entitlements" \
+    "$BIN/entitled-sample"
 
   "$CLANG" \
     -arch arm64 \

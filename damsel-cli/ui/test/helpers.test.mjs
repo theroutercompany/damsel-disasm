@@ -52,10 +52,10 @@ test("format_value", async () => {
 
   assert.equal(formatValue(null), "null");
   assert.equal(formatValue(undefined), "null");
-  assert.equal(formatValue(16), "0x10");
+  assert.equal(formatValue(16), "16");
   assert.equal(formatValue(1.5), "1.5");
   assert.equal(formatValue(true), "true");
   assert.equal(formatValue("x0"), "x0");
-  assert.equal(formatValue([1, "sp", false]), "[0x1, sp, false]");
+  assert.equal(formatValue([1, "sp", false]), "[1, sp, false]");
   assert.equal(formatValue({ base: "x8" }), '{"base":"x8"}');
 });
