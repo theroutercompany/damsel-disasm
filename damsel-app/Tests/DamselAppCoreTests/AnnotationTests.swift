@@ -948,6 +948,31 @@ final class AnnotationTests: XCTestCase {
     }
 
     /// A comment change adds the new text and then removes the old one.
+    /// A read of the annotations that started before an edit can answer
+    /// after the read that follows the edit. Its older answer is dropped.
+    @MainActor
+    func testOlderReadDoesNotReplaceTheStateAfterAnEdit() async throws {
+        let servers = NoteServers()
+        let (store, client) = try await openedStore(servers)
+
+        await client.holdNextList()
+        let early = Task { await store.loadProjectAnnotations() }
+        let waits = await noteWaitUntil { await client.isListWaiting }
+        XCTAssertTrue(waits, "the early read must wait with its answer")
+
+        let changed = await store.setComment("written after the early read", on: Self.unnamed)
+        XCTAssertTrue(changed)
+        XCTAssertEqual(store.projectAnnotations[Self.unnamed]?.commentText, "written after the early read")
+
+        await client.releaseList()
+        await early.value
+        XCTAssertEqual(
+            store.projectAnnotations[Self.unnamed]?.commentText,
+            "written after the early read",
+            "the early read has no such comment and must not be shown"
+        )
+    }
+
     /// When the removal fails, the server has both texts. The list
     /// shows both, and the banner says why.
     @MainActor
@@ -1617,6 +1642,9 @@ private actor NoteClient: WorkbenchAPIClient {
     private var addFailure: DamselClientError?
     private var removeFailure: DamselClientError?
     private(set) var listRequests = 0
+    private var holdsNextList = false
+    private var heldList = false
+    private var waitingLists = 0
     private(set) var adds: [ProjectAnnotationRequest] = []
     private(set) var removes: [ProjectAnnotationRequest] = []
     private(set) var undoRequests = 0
@@ -1632,6 +1660,20 @@ private actor NoteClient: WorkbenchAPIClient {
 
     func holdAdds() {
         holdsAdds = true
+    }
+
+    /// The next list request reads the annotations and then waits with
+    /// its answer until `releaseList`.
+    func holdNextList() {
+        holdsNextList = true
+    }
+
+    func releaseList() {
+        heldList = false
+    }
+
+    var isListWaiting: Bool {
+        waitingLists > 0
     }
 
     func releaseAdds() {
@@ -1743,7 +1785,19 @@ private actor NoteClient: WorkbenchAPIClient {
         listRequests += 1
         try checkProject(projectId)
         // The order of the server: by object, kind and value.
-        return annotations.sorted { ($0.object, $0.kind, $0.value) < ($1.object, $1.kind, $1.value) }
+        let answer = annotations.sorted { ($0.object, $0.kind, $0.value) < ($1.object, $1.kind, $1.value) }
+        if holdsNextList {
+            holdsNextList = false
+            heldList = true
+            waitingLists += 1
+            defer { waitingLists -= 1 }
+            var polls = 0
+            while heldList, polls < 5000 {
+                polls += 1
+                try await Task.sleep(nanoseconds: 1_000_000)
+            }
+        }
+        return answer
     }
 
     func addProjectAnnotation(

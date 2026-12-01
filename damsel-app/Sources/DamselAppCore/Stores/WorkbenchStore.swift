@@ -191,6 +191,8 @@ public final class WorkbenchStore: ObservableObject {
     /// Counts the images and projects that were shown. The answer to an
     /// annotation request of an earlier one is dropped.
     private var annotationEpoch = 0
+    /// Counts the reads of the annotations, so an older answer is dropped.
+    private var annotationReadID = 0
     /// The annotation edit that was asked for last. The next edit waits
     /// for it, so the edits reach the server one at a time, in the order
     /// they were asked for.
@@ -1492,9 +1494,16 @@ public final class WorkbenchStore: ObservableObject {
     }
 
     private func reloadProjectAnnotations(in context: AnnotationContext) async {
-        guard isCurrent(context),
-              let annotations = try? await context.client.projectAnnotations(projectId: context.projectId),
-              isCurrent(context)
+        guard isCurrent(context) else {
+            return
+        }
+        // Only the newest read is shown. An older read, such as the one of
+        // the project open, can answer after the read that follows an edit.
+        annotationReadID += 1
+        let readID = annotationReadID
+        guard let annotations = try? await context.client.projectAnnotations(projectId: context.projectId),
+              isCurrent(context),
+              readID == annotationReadID
         else {
             return
         }
