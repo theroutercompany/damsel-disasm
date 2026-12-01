@@ -187,13 +187,22 @@ pub fn render_condition_text(condition: &ResolvedCondition) -> String {
             // A bare relation reads as signed (unsigned ones carry the
             // casts above), so a constant prints as the signed value of
             // the compare's width, never as a wide unsigned literal.
+            // Equality at 32 or 64 bits (or unknown width) does not
+            // depend on signedness: there the constant stays hex,
+            // truncated to the width, so magic numbers stay readable.
             None => {
                 let bits = compare_width(lhs, rhs);
-                format!(
-                    "{} {op} {}",
-                    signed_operand(lhs, bits),
-                    signed_operand(rhs, bits)
-                )
+                let hex_equality =
+                    matches!(op.as_str(), "==" | "!=") && !matches!(bits, Some(8 | 16));
+                let side = |operand: &str| {
+                    if hex_equality {
+                        truncated_constant(operand, bits.unwrap_or(64))
+                            .unwrap_or_else(|| operand.to_string())
+                    } else {
+                        signed_operand(operand, bits)
+                    }
+                };
+                format!("{} {op} {}", side(lhs), side(rhs))
             }
         },
         ResolvedCondition::Mask { lhs, rhs, nonzero } => {
@@ -249,25 +258,28 @@ fn register_width(operand: &str) -> Option<u32> {
     }
 }
 
-/// Width of an unsigned compare from its operands.
+/// Width of a compare from its operands.
 fn compare_width(lhs: &str, rhs: &str) -> Option<u32> {
     register_width(lhs).or_else(|| register_width(rhs))
 }
 
 fn unsigned_operand(operand: &str, bits: u32) -> String {
-    if let Some(value) = operand
-        .strip_prefix("0x")
-        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-    {
-        let mask = if bits >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << bits) - 1
-        };
-        return format!("{:#x}", value & mask);
+    if let Some(constant) = truncated_constant(operand, bits) {
+        return constant;
     }
     let bits = register_width(operand).unwrap_or(bits);
     format!("(uint{bits}_t){operand}")
+}
+
+/// A hex constant operand truncated to `bits`; `None` for a register.
+fn truncated_constant(operand: &str, bits: u32) -> Option<String> {
+    let value = u64::from_str_radix(operand.strip_prefix("0x")?, 16).ok()?;
+    let mask = if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
+    Some(format!("{:#x}", value & mask))
 }
 
 /// One side of a signed or equality relation. A constant is read as a
