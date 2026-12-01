@@ -1,0 +1,883 @@
+//! Where the four listings (`functions`, `xrefs`, `strings`, `search`) get
+//! their rows: the navigation index (`nav.db`) or the project's facts.
+//!
+//! The index answers from indexed tables; the facts are the fallback and the
+//! reference. Both sources of a listing return the same rows and the same
+//! exact total, and the matching, sorting and printing after them is shared,
+//! so both print the same bytes. `DAMSEL_NAV_INDEX` picks the source: `auto`
+//! (the default) reads the index and reads the facts when the index cannot
+//! be opened or built or a read of it fails; `off` reads the facts only;
+//! `require` reads the index only and reports a failure as `store_error`.
+//! Each call returns its whole result before the caller prints anything, so
+//! a fallback never mixes the two sources.
+//!
+//! The entry point takes an open project store and gives typed rows, so the
+//! UI server and the MCP tools can use it as well.
+
+use super::common::{CliRunError, ProjectImageSource, map_store_error, project_image_source};
+use super::name_filter::NameMatcher;
+use damsel_core::BinaryImage;
+use damsel_project::nav::{self, NameKind, Nav, NavFunction, NavXref, XrefTarget};
+use damsel_project::{ProjectStore, StoreError, StoreHandle, function_summaries};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+/// The environment variable that picks the source of the listings.
+pub(crate) const NAV_INDEX_ENV: &str = "DAMSEL_NAV_INDEX";
+
+/// Rows read from the index per call where a listing scans a table.
+const PAGE: usize = 4096;
+
+/// Which source the listings read, from `DAMSEL_NAV_INDEX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexMode {
+    /// The index, else the facts.
+    Auto,
+    /// The facts only.
+    Off,
+    /// The index only; a failure is an error.
+    Require,
+}
+
+impl IndexMode {
+    /// The mode `DAMSEL_NAV_INDEX` names: unset or empty is `auto`, and any
+    /// other value than `auto`, `off` and `require` is an invalid argument.
+    pub(crate) fn from_env() -> Result<Self, CliRunError> {
+        let Some(value) = std::env::var_os(NAV_INDEX_ENV) else {
+            return Ok(Self::Auto);
+        };
+        match value.to_str() {
+            Some("" | "auto") => Ok(Self::Auto),
+            Some("off") => Ok(Self::Off),
+            Some("require") => Ok(Self::Require),
+            _ => Err(CliRunError::invalid_args(format!(
+                "{NAV_INDEX_ENV} must be auto, off or require, got `{}`",
+                value.to_string_lossy()
+            ))),
+        }
+    }
+}
+
+/// A page of rows and the number of all matching rows.
+pub(crate) struct Page<T> {
+    pub(crate) rows: Vec<T>,
+    pub(crate) total: usize,
+}
+
+/// The source of one listing call.
+pub(crate) struct ListingSource<'a> {
+    store: &'a StoreHandle,
+    index: Option<Nav>,
+    mode: IndexMode,
+}
+
+impl<'a> ListingSource<'a> {
+    /// Opens the index of `store`'s project as `mode` says. A missing or
+    /// stale index is built first (`nav::open`); in `auto` an index that
+    /// cannot be opened or built leaves the facts as the source.
+    pub(crate) fn open(store: &'a StoreHandle, mode: IndexMode) -> Result<Self, CliRunError> {
+        let index = match mode {
+            IndexMode::Off => None,
+            IndexMode::Auto => nav::open(store).ok().map(|(index, _)| index),
+            IndexMode::Require => Some(nav::open(store).map_err(map_store_error)?.0),
+        };
+        Ok(Self { store, index, mode })
+    }
+
+    /// The answer of `from_index` when there is an index, else (and in
+    /// `auto` when it fails) the answer of `from_facts`.
+    fn read<T>(
+        &self,
+        from_index: impl FnOnce(&Nav) -> Result<T, StoreError>,
+        from_facts: impl FnOnce(&StoreHandle) -> Result<T, CliRunError>,
+    ) -> Result<T, CliRunError> {
+        if let Some(index) = &self.index {
+            match from_index(index) {
+                Ok(rows) => return Ok(rows),
+                Err(error) if self.mode == IndexMode::Require => {
+                    return Err(map_store_error(error));
+                }
+                Err(_) => {}
+            }
+        }
+        from_facts(self.store)
+    }
+
+    pub(crate) fn functions(
+        &self,
+        query: &FunctionQuery<'_>,
+    ) -> Result<Page<FunctionRow>, CliRunError> {
+        self.read(
+            |index| functions_from_index(index, query),
+            |store| functions_from_facts(store, query),
+        )
+    }
+
+    pub(crate) fn xrefs(&self, query: &XrefQuery<'_>) -> Result<Page<XrefRow>, CliRunError> {
+        self.read(
+            |index| xrefs_from_index(index, query),
+            |store| xrefs_from_facts(store, query),
+        )
+    }
+
+    pub(crate) fn strings(&self, query: &StringQuery<'_>) -> Result<Page<StringRow>, CliRunError> {
+        self.read(
+            |index| strings_from_index(index, query),
+            |store| strings_from_facts(store, query),
+        )
+    }
+
+    pub(crate) fn search(&self, query: &SearchQuery<'_>) -> Result<Vec<Candidate>, CliRunError> {
+        self.read(
+            |index| search_from_index(index, query),
+            |store| search_from_facts(store, query),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------
+// functions
+// ---------------------------------------------------------------------
+
+/// What `functions` lists.
+pub(crate) struct FunctionQuery<'a> {
+    /// The `--name` filter on the raw name; unnamed functions never match.
+    pub(crate) filter: Option<&'a NameMatcher>,
+    /// The filter's pattern when it is a non-empty, case-sensitive literal:
+    /// the index answers it directly.
+    pub(crate) literal: Option<&'a str>,
+    pub(crate) limit: Option<usize>,
+}
+
+/// One function: address order, then source.
+pub(crate) struct FunctionRow {
+    pub(crate) address: u64,
+    pub(crate) name: Option<String>,
+    pub(crate) seeds: Vec<String>,
+    pub(crate) bound: Option<String>,
+}
+
+fn function_row(function: NavFunction) -> FunctionRow {
+    FunctionRow {
+        address: function.address,
+        name: function.name,
+        seeds: function.seeds,
+        bound: function.bound,
+    }
+}
+
+fn functions_from_index(
+    index: &Nav,
+    query: &FunctionQuery<'_>,
+) -> Result<Page<FunctionRow>, StoreError> {
+    let limit = query.limit.unwrap_or(usize::MAX);
+    let Some(matcher) = query.filter.filter(|_| query.literal.is_none()) else {
+        let rows = index.functions(None, query.literal, limit)?;
+        return Ok(Page {
+            rows: rows.into_iter().map(function_row).collect(),
+            total: index.function_count(query.literal)? as usize,
+        });
+    };
+    // Case folding, a regex or an empty pattern: every function is read
+    // once, because the total counts every match.
+    let mut rows = Vec::new();
+    let mut total = 0;
+    let mut after = None;
+    loop {
+        let page = index.functions(after, None, PAGE)?;
+        let last_page = page.len() < PAGE;
+        after = page.last().map(NavFunction::cursor);
+        for function in page {
+            if function
+                .name
+                .as_deref()
+                .is_some_and(|name| matcher.is_match(name))
+            {
+                total += 1;
+                if rows.len() < limit {
+                    rows.push(function_row(function));
+                }
+            }
+        }
+        if last_page {
+            break;
+        }
+    }
+    Ok(Page { rows, total })
+}
+
+fn functions_from_facts(
+    store: &StoreHandle,
+    query: &FunctionQuery<'_>,
+) -> Result<Page<FunctionRow>, CliRunError> {
+    let mut summaries = function_summaries(store).map_err(map_store_error)?;
+    if let Some(matcher) = query.filter {
+        summaries.retain(|f| f.name.as_deref().is_some_and(|n| matcher.is_match(n)));
+    }
+    let total = summaries.len();
+    if let Some(limit) = query.limit {
+        summaries.truncate(limit);
+    }
+
+    // Join stored bounds (recovery_v1) onto summaries by address.
+    let bound_by_address: BTreeMap<u64, String> = store
+        .facts()
+        .map_err(map_store_error)?
+        .iter()
+        .filter_map(|fact| {
+            if fact.kind.as_str() != "function_bound" {
+                return None;
+            }
+            let object = fact.object_id.as_ref()?;
+            let address = u64::from_str_radix(object.key().trim_start_matches("0x"), 16).ok()?;
+            Some((address, fact.payload.clone()))
+        })
+        .collect();
+    let rows = summaries
+        .into_iter()
+        .map(|f| FunctionRow {
+            address: f.address,
+            bound: bound_by_address.get(&f.address).cloned(),
+            name: f.name,
+            seeds: f.seeds,
+        })
+        .collect();
+    Ok(Page { rows, total })
+}
+
+// ---------------------------------------------------------------------
+// xrefs
+// ---------------------------------------------------------------------
+
+/// What `xrefs` lists: references to `to`, from `from`, or both.
+pub(crate) struct XrefQuery<'a> {
+    pub(crate) to: Option<u64>,
+    pub(crate) from: Option<u64>,
+    /// `--kind`: keep only these kinds.
+    pub(crate) keep: Option<&'a [String]>,
+    /// `--exclude-kind`: drop these kinds.
+    pub(crate) drop: &'a [String],
+    pub(crate) limit: Option<usize>,
+    /// Fill `from_function` (JSON only).
+    pub(crate) from_functions: bool,
+}
+
+impl XrefQuery<'_> {
+    fn wants(&self, kind: &str) -> bool {
+        self.keep
+            .is_none_or(|keep| keep.iter().any(|want| want == kind))
+            && !self.drop.iter().any(|drop| drop == kind)
+    }
+}
+
+/// One reference, ordered by instruction, kind, target.
+pub(crate) struct XrefRow {
+    pub(crate) from: u64,
+    pub(crate) kind: String,
+    pub(crate) target: String,
+    /// The nearest named function at or below `from`, when asked for.
+    pub(crate) from_function: Option<String>,
+}
+
+/// The fact path's test of a reference target against `--to`: the key
+/// after the object kind, read as hexadecimal with or without `0x`.
+fn target_is_address(target: &str, address: u64) -> bool {
+    let Some((_, key)) = target.split_once(':') else {
+        return false;
+    };
+    u64::from_str_radix(key.trim_start_matches("0x"), 16) == Ok(address)
+}
+
+fn xrefs_from_index(index: &Nav, query: &XrefQuery<'_>) -> Result<Page<XrefRow>, StoreError> {
+    let limit = query.limit.unwrap_or(usize::MAX);
+    let (rows, total): (Vec<NavXref>, usize) = match (query.to, query.from) {
+        (_, Some(from)) => {
+            // The references of one instruction: few, all read.
+            let mut rows: Vec<NavXref> = index
+                .xrefs_from(from, from, None, usize::MAX)?
+                .into_iter()
+                .filter(|xref| query.wants(&xref.kind))
+                .filter(|xref| {
+                    query
+                        .to
+                        .is_none_or(|to| target_is_address(&xref.target, to))
+                })
+                .collect();
+            let total = rows.len();
+            rows.truncate(limit);
+            (rows, total)
+        }
+        (Some(to), None) => {
+            let target = XrefTarget::Address(to);
+            let keep: Option<BTreeSet<&str>> = query
+                .keep
+                .map(|keep| keep.iter().map(String::as_str).collect());
+            let drop: BTreeSet<&str> = query.drop.iter().map(String::as_str).collect();
+            let one_kind = match &keep {
+                None if drop.is_empty() => Some(None),
+                Some(keep) if drop.is_empty() && keep.len() == 1 => {
+                    Some(keep.iter().next().copied())
+                }
+                _ => None,
+            };
+            match one_kind {
+                Some(kind) => (
+                    index.xrefs_to(&target, kind, None, limit)?,
+                    index.xrefs_to_count(&target, kind)? as usize,
+                ),
+                None => {
+                    // Kinds split the references, so the total is a sum of
+                    // per-kind counts.
+                    let mut total: u64 = match &keep {
+                        Some(keep) => {
+                            let mut sum = 0;
+                            for kind in keep.difference(&drop) {
+                                sum += index.xrefs_to_count(&target, Some(kind))?;
+                            }
+                            sum
+                        }
+                        None => index.xrefs_to_count(&target, None)?,
+                    };
+                    if keep.is_none() {
+                        for kind in &drop {
+                            let dropped = index.xrefs_to_count(&target, Some(kind))?;
+                            total = total.saturating_sub(dropped);
+                        }
+                    }
+                    let mut rows = Vec::new();
+                    let mut after = None;
+                    while total > 0 && rows.len() < limit {
+                        let page = index.xrefs_to(&target, None, after, PAGE)?;
+                        let last_page = page.len() < PAGE;
+                        after = page.last().map(|xref| xref.cursor);
+                        rows.extend(
+                            page.into_iter()
+                                .filter(|xref| query.wants(&xref.kind))
+                                .take(limit - rows.len()),
+                        );
+                        if last_page {
+                            break;
+                        }
+                    }
+                    (rows, total as usize)
+                }
+            }
+        }
+        (None, None) => (Vec::new(), 0),
+    };
+
+    // Today's rule for `from_function`: the nearest named function at or
+    // below the instruction; of several at one address, the highest source.
+    let names: BTreeMap<u64, (i64, String)> = if query.from_functions && !rows.is_empty() {
+        let mut names = BTreeMap::new();
+        for function in index.functions_by_name(None, usize::MAX)? {
+            let Some(name) = function.name else { continue };
+            let entry = names
+                .entry(function.address)
+                .or_insert((function.source_id, name.clone()));
+            if function.source_id > entry.0 {
+                *entry = (function.source_id, name);
+            }
+        }
+        names
+    } else {
+        BTreeMap::new()
+    };
+    let rows = rows
+        .into_iter()
+        .map(|xref| XrefRow {
+            from_function: names
+                .range(..=xref.from)
+                .next_back()
+                .map(|(_, (_, name))| name.clone()),
+            from: xref.from,
+            kind: xref.kind,
+            target: xref.target,
+        })
+        .collect();
+    Ok(Page { rows, total })
+}
+
+fn xrefs_from_facts(
+    store: &StoreHandle,
+    query: &XrefQuery<'_>,
+) -> Result<Page<XrefRow>, CliRunError> {
+    let names: BTreeMap<u64, String> = if query.from_functions {
+        function_summaries(store)
+            .map_err(map_store_error)?
+            .into_iter()
+            .filter_map(|f| f.name.map(|n| (f.address, n)))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+
+    let facts = store.facts().map_err(map_store_error)?;
+    let mut rows: Vec<(u64, String, String)> = Vec::new(); // (from_addr, kind, to_object)
+    for fact in &facts {
+        if fact.kind.as_str() != "xref" {
+            continue;
+        }
+        let Some(object) = &fact.object_id else {
+            continue;
+        };
+        if object.kind() != "instruction" {
+            continue;
+        }
+        let Some(from_addr) = u64::from_str_radix(object.key().trim_start_matches("0x"), 16).ok()
+        else {
+            continue;
+        };
+        let Some((kind, target)) = fact.payload.split_once("|to=") else {
+            continue;
+        };
+        if query.from.is_some_and(|want| from_addr != want) {
+            continue;
+        }
+        // Match any target object whose address component equals the
+        // requested address (function/data/stub objects).
+        if query
+            .to
+            .is_some_and(|want| !target_is_address(target, want))
+        {
+            continue;
+        }
+        if !query.wants(kind) {
+            continue;
+        }
+        rows.push((from_addr, kind.to_string(), target.to_string()));
+    }
+    rows.sort();
+    rows.dedup();
+    let total = rows.len();
+    if let Some(limit) = query.limit {
+        rows.truncate(limit);
+    }
+    let rows = rows
+        .into_iter()
+        .map(|(from, kind, target)| XrefRow {
+            // v1 attribution: nearest seeded function at or below the
+            // call site (true containment lands with recovery bounds).
+            from_function: names.range(..=from).next_back().map(|(_, n)| n.clone()),
+            from,
+            kind,
+            target,
+        })
+        .collect();
+    Ok(Page { rows, total })
+}
+
+// ---------------------------------------------------------------------
+// strings
+// ---------------------------------------------------------------------
+
+/// What `strings` lists.
+pub(crate) struct StringQuery<'a> {
+    pub(crate) class: Option<&'a str>,
+    pub(crate) limit: Option<usize>,
+    /// A filter on the values follows: give every row of the class, and
+    /// their number as the total.
+    pub(crate) all: bool,
+}
+
+/// One string, in address order. The value is not stored in the project.
+pub(crate) struct StringRow {
+    pub(crate) address: u64,
+    pub(crate) encoding: String,
+    pub(crate) len: usize,
+    pub(crate) class: Option<String>,
+}
+
+fn strings_from_index(index: &Nav, query: &StringQuery<'_>) -> Result<Page<StringRow>, StoreError> {
+    let limit = if query.all {
+        usize::MAX
+    } else {
+        query.limit.unwrap_or(usize::MAX)
+    };
+    let rows: Vec<StringRow> = index
+        .strings(None, query.class, limit)?
+        .into_iter()
+        .map(|string| StringRow {
+            address: string.address,
+            encoding: string.encoding,
+            len: string.len as usize,
+            class: string.class,
+        })
+        .collect();
+    let total = if query.all {
+        rows.len()
+    } else {
+        index.string_count(query.class)? as usize
+    };
+    Ok(Page { rows, total })
+}
+
+fn strings_from_facts(
+    store: &StoreHandle,
+    query: &StringQuery<'_>,
+) -> Result<Page<StringRow>, CliRunError> {
+    let facts = store.facts().map_err(map_store_error)?;
+
+    // String facts: object `string:<addr>`, payload `utf8|len=N`.
+    // Class facts attach to the same objects.
+    let mut classes: BTreeMap<String, String> = Default::default();
+    for fact in &facts {
+        if fact.kind.as_str() == "string_class"
+            && let Some(object) = &fact.object_id
+        {
+            classes.insert(object.as_str().to_string(), fact.payload.clone());
+        }
+    }
+    let mut rows: Vec<(u64, &str, usize, Option<&str>)> = Vec::new();
+    for fact in &facts {
+        if fact.kind.as_str() != "string" {
+            continue;
+        }
+        let Some(object) = &fact.object_id else {
+            continue;
+        };
+        let Ok(address) = u64::from_str_radix(object.key().trim_start_matches("0x"), 16) else {
+            continue;
+        };
+        let (encoding, len_part) = fact.payload.split_once("|len=").unwrap_or(("utf8", "0"));
+        let byte_len: usize = len_part.parse().unwrap_or(0);
+        let class = classes.get(object.as_str()).map(String::as_str);
+        if query.class.is_some_and(|want| class != Some(want)) {
+            continue;
+        }
+        rows.push((address, encoding, byte_len, class));
+    }
+    rows.sort();
+    let total = rows.len();
+    if !query.all
+        && let Some(limit) = query.limit
+    {
+        rows.truncate(limit);
+    }
+    let rows = rows
+        .into_iter()
+        .map(|(address, encoding, len, class)| StringRow {
+            address,
+            encoding: encoding.to_string(),
+            len,
+            class: class.map(str::to_string),
+        })
+        .collect();
+    Ok(Page { rows, total })
+}
+
+// ---------------------------------------------------------------------
+// search
+// ---------------------------------------------------------------------
+
+/// The kinds a search looks at.
+pub(crate) struct SearchKinds {
+    pub(crate) function: bool,
+    pub(crate) symbol: bool,
+    pub(crate) import: bool,
+    pub(crate) section: bool,
+    pub(crate) string: bool,
+    pub(crate) comment: bool,
+    pub(crate) tag: bool,
+}
+
+/// What `search` looks at. The caller ranks every candidate against the
+/// query by its raw and its readable name; a source may give more
+/// candidates than match, never fewer.
+pub(crate) struct SearchQuery<'a> {
+    /// The query when it is a non-empty, case-sensitive literal: the index
+    /// then gives only the names that contain it, plus every name a
+    /// readable form can change.
+    pub(crate) literal: Option<&'a str>,
+    pub(crate) raw_names: bool,
+    pub(crate) kinds: SearchKinds,
+    /// The target image, for string values; `None` searches no strings.
+    pub(crate) image: Option<&'a BinaryImage>,
+}
+
+/// One named object a search may list.
+pub(crate) struct Candidate {
+    pub(crate) kind_priority: u8,
+    pub(crate) kind: &'static str,
+    pub(crate) name: String,
+    pub(crate) object: String,
+    pub(crate) address: Option<u64>,
+}
+
+fn name_candidate(kind: NameKind, name: String, address: Option<u64>) -> Candidate {
+    let (kind_priority, kind) = match kind {
+        NameKind::Function => (0, "function"),
+        NameKind::Symbol => (1, "symbol"),
+        NameKind::Import => (2, "import"),
+        NameKind::Section => (3, "section"),
+    };
+    let object = match address {
+        Some(address) if kind == "function" => format!("function:{address:#x}"),
+        _ => format!("{kind}:{name}"),
+    };
+    Candidate {
+        kind_priority,
+        kind,
+        name,
+        object,
+        address: address.filter(|_| kind == "function"),
+    }
+}
+
+/// The comment or tag rows of the wanted kinds; the annotation text is the
+/// name.
+fn annotation_candidate(
+    kinds: &SearchKinds,
+    kind: &str,
+    object: &str,
+    value: &str,
+) -> Option<Candidate> {
+    let (kind, kind_priority) = match kind {
+        "comment" if kinds.comment => ("comment", 5),
+        "tag" if kinds.tag => ("tag", 6),
+        _ => return None,
+    };
+    let address = object
+        .split_once(':')
+        .and_then(|(_, key)| key.strip_prefix("0x"))
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok());
+    Some(Candidate {
+        kind_priority,
+        kind,
+        name: value.to_string(),
+        object: object.to_string(),
+        address,
+    })
+}
+
+fn search_from_index(index: &Nav, query: &SearchQuery<'_>) -> Result<Vec<Candidate>, StoreError> {
+    let kinds = &query.kinds;
+    let name_kinds: Vec<NameKind> = [
+        (NameKind::Function, kinds.function),
+        (NameKind::Symbol, kinds.symbol),
+        (NameKind::Import, kinds.import),
+        (NameKind::Section, kinds.section),
+    ]
+    .into_iter()
+    .filter_map(|(kind, wanted)| wanted.then_some(kind))
+    .collect();
+    // One call for all kinds, else one per wanted kind.
+    let per_kind: Vec<Option<NameKind>> = if name_kinds.len() == 4 {
+        vec![None]
+    } else {
+        name_kinds.iter().copied().map(Some).collect()
+    };
+    let mut candidates = Vec::new();
+    match query.literal {
+        Some(literal) => {
+            for kind in &per_kind {
+                for hit in index.search_names_raw(literal, *kind, usize::MAX)? {
+                    candidates.push(name_candidate(hit.kind, hit.name, hit.address));
+                }
+            }
+            // A readable name differs from the raw one only for a Swift
+            // name (`$s` or `_$s` first), so these are all the names that
+            // can match by their readable form alone.
+            if !query.raw_names {
+                for kind in [NameKind::Function, NameKind::Symbol, NameKind::Import] {
+                    if !name_kinds.contains(&kind) {
+                        continue;
+                    }
+                    for hit in index.search_names_raw("$s", Some(kind), usize::MAX)? {
+                        if !hit.name.contains(literal) {
+                            candidates.push(name_candidate(hit.kind, hit.name, hit.address));
+                        }
+                    }
+                }
+            }
+        }
+        None => {
+            // Case folding, a regex or an empty query: every name.
+            for kind in &per_kind {
+                let mut after = None;
+                loop {
+                    let page = index.names(*kind, after, PAGE)?;
+                    let last_page = page.len() < PAGE;
+                    after = page.last().map(|row| row.id);
+                    for row in page {
+                        candidates.push(name_candidate(row.kind, row.name, row.address));
+                    }
+                    if last_page {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if kinds.string
+        && let Some(image) = query.image
+    {
+        for string in index.strings(None, None, usize::MAX)? {
+            let len = string.len as usize;
+            if let Some(value) =
+                image.read_c_string_at_address(string.address, len.saturating_add(1))
+            {
+                candidates.push(Candidate {
+                    kind_priority: 4,
+                    kind: "string",
+                    name: value,
+                    object: format!("string:{:#x}", string.address),
+                    address: Some(string.address),
+                });
+            }
+        }
+    }
+    if kinds.comment || kinds.tag {
+        for annotation in index.annotations()? {
+            candidates.extend(annotation_candidate(
+                kinds,
+                &annotation.kind,
+                &annotation.object,
+                &annotation.value,
+            ));
+        }
+    }
+    Ok(candidates)
+}
+
+fn search_from_facts(
+    store: &StoreHandle,
+    query: &SearchQuery<'_>,
+) -> Result<Vec<Candidate>, CliRunError> {
+    let facts = store.facts().map_err(map_store_error)?;
+    let mut candidates = Vec::new();
+    let mut push = |kind_priority: u8,
+                    kind: &'static str,
+                    name: &str,
+                    object: String,
+                    address: Option<u64>| {
+        candidates.push(Candidate {
+            kind_priority,
+            kind,
+            name: name.to_string(),
+            object,
+            address,
+        });
+    };
+
+    // Functions (kind priority 0) from seed summaries.
+    for f in function_summaries(store).map_err(map_store_error)? {
+        if let Some(name) = &f.name {
+            push(
+                0,
+                "function",
+                name,
+                format!("function:{:#x}", f.address),
+                Some(f.address),
+            );
+        }
+    }
+    // Symbols (1), imports (2), sections (3) from fact objects.
+    for fact in &facts {
+        let Some(object) = &fact.object_id else {
+            continue;
+        };
+        match object.kind() {
+            "symbol" if fact.kind.as_str() == "symbol" => {
+                push(1, "symbol", object.key(), object.as_str().to_string(), None);
+            }
+            "import" if fact.kind.as_str() == "import" => {
+                push(2, "import", object.key(), object.as_str().to_string(), None);
+            }
+            "section" if fact.kind.as_str() == "byte_class" => {
+                push(
+                    3,
+                    "section",
+                    object.key(),
+                    object.as_str().to_string(),
+                    None,
+                );
+            }
+            _ => {}
+        }
+    }
+    // Strings (4): searchable by value when the target image is resolvable.
+    if let Some(image) = query.image {
+        for fact in &facts {
+            if fact.kind.as_str() != "string" {
+                continue;
+            }
+            let Some(object) = &fact.object_id else {
+                continue;
+            };
+            let Ok(address) = u64::from_str_radix(object.key().trim_start_matches("0x"), 16) else {
+                continue;
+            };
+            let (_, len_part) = fact.payload.split_once("|len=").unwrap_or(("utf8", "0"));
+            let len: usize = len_part.parse().unwrap_or(0);
+            if let Some(value) = image.read_c_string_at_address(address, len.saturating_add(1)) {
+                push(
+                    4,
+                    "string",
+                    &value,
+                    object.as_str().to_string(),
+                    Some(address),
+                );
+            }
+        }
+    }
+
+    // Comments (5) and tags (6).
+    if query.kinds.comment || query.kinds.tag {
+        for record in damsel_project::list_annotations(store).map_err(map_store_error)? {
+            candidates.extend(annotation_candidate(
+                &query.kinds,
+                record.kind.as_str(),
+                record.object_id.as_str(),
+                &record.value,
+            ));
+        }
+    }
+    Ok(candidates)
+}
+
+/// Whether the project's target could be loaded for string values, without
+/// loading it: the target resolves and the file starts with a Mach-O header
+/// that has an arm64 image (the loader's rule), or, for an image from a
+/// shared cache, the cache file exists. The answer differs from a load only
+/// when such a file no longer parses.
+pub(crate) fn target_looks_loadable(project_dir: &Path) -> bool {
+    match project_image_source(project_dir) {
+        Ok(Some(ProjectImageSource::File(path))) => has_arm64_macho_header(&path),
+        Ok(Some(ProjectImageSource::SharedCache { cache, .. })) => cache.is_file(),
+        _ => false,
+    }
+}
+
+fn has_arm64_macho_header(path: &Path) -> bool {
+    use std::io::Read;
+
+    const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+    let mut head = Vec::new();
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    if file.take(4096).read_to_end(&mut head).is_err() {
+        return false;
+    }
+    let word = |at: usize, big_endian: bool| -> Option<u32> {
+        let bytes: [u8; 4] = head.get(at..at + 4)?.try_into().ok()?;
+        Some(if big_endian {
+            u32::from_be_bytes(bytes)
+        } else {
+            u32::from_le_bytes(bytes)
+        })
+    };
+    match head.get(..4) {
+        Some([0xcf, 0xfa, 0xed, 0xfe]) => word(4, false) == Some(CPU_TYPE_ARM64),
+        Some([0xfe, 0xed, 0xfa, 0xcf]) => word(4, true) == Some(CPU_TYPE_ARM64),
+        Some([0xca, 0xfe, 0xba, magic @ (0xbe | 0xbf)]) => {
+            // fat_arch is 20 bytes, fat_arch_64 32; the CPU type comes first.
+            let entry = if *magic == 0xbe { 20 } else { 32 };
+            let count = word(4, true).unwrap_or(0) as usize;
+            (0..count.min(head.len() / entry))
+                .any(|slot| word(8 + slot * entry, true) == Some(CPU_TYPE_ARM64))
+        }
+        _ => false,
+    }
+}
