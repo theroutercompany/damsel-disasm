@@ -48,6 +48,7 @@ Commands:
   strings        List strings harvested from an analyzed project
   xrefs          Query stored cross-references by direction
   cache          
+  observe        Observe a running process (Linux)
   help           Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1243,3 +1244,81 @@ Options:
       --show-values                          
       --analysis                             
   -h, --help                                 Print help
+===== damsel-cli observe --help
+Observe a running process in the terms of the static analysis.
+
+`observe snapshot <PID>` reads the memory map and the threads of a process once and places every waiting thread in a module and a function. `observe check` reports which tracing tools are installed and what the kernel settings allow this user to observe.
+
+Linux only. Nothing is changed in the observed process, and no kernel setting is changed.
+
+Usage: damsel-cli observe [OPTIONS] <COMMAND>
+
+Commands:
+  snapshot  One snapshot of a running process: modules, threads, memory
+  check     Report the tracing tools installed and what the kernel allows
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --pretty
+          
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli observe snapshot --help
+One snapshot of a running process: its modules, its threads, and a summary of its memory.
+
+Every mapped file is listed as a module with its extent, its load bias, and whether the file now at that path is the file that is mapped. A file that was deleted or replaced on disk is listed with that reason, and nothing is placed in it.
+
+Every thread is listed with its state and CPU time. For a thread that waits in a system call the output gives the call number and the place it was called from: module, static address, and function. The function name comes from the project beside the module (`<file>.damsel`) or from a project given with `--project`, and otherwise from the symbol table of the file. The output says which.
+
+The memory summary lists the mappings that can be written and executed, and the executable mappings with no file on disk behind them.
+
+Reads `/proc/<PID>` only: the process is not stopped and no tracer is attached. Where the kernel hides thread positions from this user, `observe check` says why.
+
+Exit codes:
+  0 => success
+  1 => typed command error (`process_not_found`, `permission_denied`, `unsupported_platform`, `project_not_found`)
+  2 => argument parsing failure
+
+Usage: damsel-cli observe snapshot [OPTIONS] <PID>
+
+Arguments:
+  <PID>
+          Process id
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --project <PROJECT>
+          Project to take function names from, for the module with the project's file name; may be given more than once
+
+      --pretty
+          
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli observe check --help
+Report what this machine allows for observation.
+
+Lists the tracing tools found on `PATH` with their versions (strace, perf, bpftrace, gdb, lldb, frida, valgrind, rr, uftrace), the kernel settings `kernel.perf_event_paranoid` and `kernel.yama.ptrace_scope`, the rights of this user, and from those what may be observed and the command that allows what is refused.
+
+Runs nothing but each tool with its version flag. Changes no setting. Exits with 0 whatever it finds.
+
+Usage: damsel-cli observe check [OPTIONS]
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --pretty
+          
+
+  -h, --help
+          Print help (see a summary with '-h')

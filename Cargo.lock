@@ -438,6 +438,7 @@ dependencies = [
  "damsel-decomp",
  "damsel-elf",
  "damsel-macho",
+ "damsel-observe",
  "damsel-project",
  "damsel-recon-catalog",
  "insta",
@@ -508,7 +509,6 @@ name = "damsel-observe"
 version = "0.1.0"
 dependencies = [
  "damsel-elf",
- "object",
  "serde",
  "serde_json",
  "tempfile",

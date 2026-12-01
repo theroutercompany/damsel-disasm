@@ -8,7 +8,10 @@ use crate::error::ObserveError;
 use crate::model::{ProcessSnapshot, ThreadActivity, ThreadSnapshot};
 use crate::model::MemoryRegion;
 use crate::procfs::{parse_context_switches, parse_maps, parse_syscall, parse_thread_stat};
-use crate::report::{FileState, ModuleFile, ModuleLoader};
+use crate::elf::{SymbolIndex, module_layout};
+use crate::report::{
+    FileState, ModuleFile, ModuleImage, ModuleLoader, ProcessReport, build_report,
+};
 use std::io::ErrorKind;
 
 /// `ESRCH`: the task went away between opening and reading its file.
@@ -141,15 +144,130 @@ impl ProcessFiles {
     }
 }
 
+/// `O_NONBLOCK` on x86_64 and arm64: an open that never waits, for the
+/// case that the path became a pipe after it was looked at.
+const NO_WAIT: i32 = 0o4000;
+
+/// First bytes of an ELF file.
+const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
+
+/// Read `file` as an image when it starts like one. A mapped file can
+/// be data of any size: only an image is read whole.
+fn read_image(mut file: std::fs::File, path: &str) -> Result<ModuleImage, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let read = file
+        .by_ref()
+        .take(ELF_MAGIC.len() as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read the file: {error}"))?;
+    if read < ELF_MAGIC.len() || bytes != ELF_MAGIC {
+        return Err("not an ELF file".to_string());
+    }
+    file.read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read the file: {error}"))?;
+    let image = damsel_elf::load_bytes(Some(path.to_string()), bytes)
+        .map_err(|error| format!("not an ELF file this build reads: {error}"))?;
+    Ok(ModuleImage {
+        layout: module_layout(&image),
+        symbols: SymbolIndex::from_elf(&image),
+        build_id: image.build_id.clone(),
+    })
+}
+
 impl ModuleLoader for ProcessFiles {
+    /// The file is the mapped one when its inode number is the one the
+    /// memory map gives. The device is not compared: for a file on
+    /// btrfs or an overlay the memory map and `stat` name different
+    /// devices for one file. An unrelated file with the same inode
+    /// number on another file system would pass; its segment table
+    /// then has to fit the mappings as well before anything is placed
+    /// in it.
     fn load(&mut self, path: &str, region: &MemoryRegion) -> ModuleFile {
-        let _ = (&self.views, path, region);
-        ModuleFile {
-            state: FileState::Unreadable,
-            detail: None,
-            image: None,
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let mut other_inode = None;
+        let mut failure = None;
+        for view in &self.views {
+            let candidate = format!("{view}{path}");
+            // Look before opening: the path can name a device or a
+            // pipe, and opening one of those can block or have effects.
+            let named = match std::fs::metadata(&candidate) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    failure.get_or_insert(format!("cannot read {candidate}: {error}"));
+                    continue;
+                }
+            };
+            if named.ino() != region.inode {
+                other_inode.get_or_insert(named.ino());
+                continue;
+            }
+            if !named.is_file() {
+                return ModuleFile {
+                    state: FileState::Same,
+                    opened_at: None,
+                    detail: Some("not a regular file".to_string()),
+                    image: None,
+                };
+            }
+            // Then one open, and everything through the handle: the
+            // path may have changed its meaning since the look.
+            let opened = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(NO_WAIT)
+                .open(&candidate)
+                .and_then(|file| file.metadata().map(|metadata| (file, metadata)));
+            let (file, metadata) = match opened {
+                Ok(opened) => opened,
+                Err(error) => {
+                    failure.get_or_insert(format!("cannot open {candidate}: {error}"));
+                    continue;
+                }
+            };
+            if metadata.ino() != region.inode || !metadata.is_file() {
+                other_inode.get_or_insert(metadata.ino());
+                continue;
+            }
+            let (image, detail) = match read_image(file, path) {
+                Ok(image) => (Some(image), None),
+                Err(detail) => (None, Some(detail)),
+            };
+            return ModuleFile {
+                state: FileState::Same,
+                opened_at: Some(candidate),
+                detail,
+                image,
+            };
+        }
+        match other_inode {
+            Some(inode) => ModuleFile {
+                state: FileState::Replaced,
+                opened_at: None,
+                detail: Some(format!(
+                    "the path names the file with inode {inode}, the mapping is of inode {}",
+                    region.inode
+                )),
+                image: None,
+            },
+            None => ModuleFile {
+                state: FileState::Unreadable,
+                opened_at: None,
+                detail: failure.or_else(|| Some("no path to look the file up under".to_string())),
+                image: None,
+            },
         }
     }
+}
+
+/// The report of process `pid`: one snapshot, with the module files
+/// opened as the process sees them.
+pub(crate) fn report(pid: u32) -> Result<ProcessReport, ObserveError> {
+    let taken = snapshot(pid)?;
+    let mut report = build_report(&taken, &mut ProcessFiles::of(pid));
+    report.executable = std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned());
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -255,6 +373,19 @@ mod file_tests {
         assert_eq!(file.state, FileState::Same);
         assert!(file.image.is_none());
         assert!(file.detail.expect("says why").contains("ELF"));
+    }
+
+    #[test]
+    fn a_device_is_not_opened() {
+        // `/dev/null` under the root view: the mapped file, and nothing
+        // to read.
+        let inode = fs::metadata("/dev/null").expect("metadata").ino();
+        let mut files = ProcessFiles::under(vec![String::new()]);
+        let file = files.load("/dev/null", &mapping("/dev/null", inode));
+        assert_eq!(file.state, FileState::Same);
+        assert!(file.image.is_none());
+        assert_eq!(file.opened_at, None);
+        assert_eq!(file.detail.as_deref(), Some("not a regular file"));
     }
 
     #[test]

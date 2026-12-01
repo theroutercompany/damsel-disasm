@@ -114,23 +114,27 @@ impl ModuleLoader for Files {
         match path {
             SLEEP => ModuleFile {
                 state: FileState::Same,
+                opened_at: Some(format!("/proc/4272/root{path}")),
                 detail: None,
                 image: Some(sleep_image()),
             },
             LIBC => match self.libc.unwrap_or(FileState::Same) {
                 FileState::Same => ModuleFile {
                     state: FileState::Same,
+                    opened_at: Some(path.to_string()),
                     detail: None,
                     image: Some(libc_image()),
                 },
                 state => ModuleFile {
                     state,
+                    opened_at: None,
                     detail: Some("inode 7 at the path, inode 201390 mapped".to_string()),
                     image: None,
                 },
             },
             LOADER => ModuleFile {
                 state: FileState::Unreadable,
+                opened_at: None,
                 detail: Some("permission denied".to_string()),
                 image: None,
             },
@@ -160,7 +164,11 @@ fn waiting_thread(tid: u32, program_counter: u64) -> ThreadSnapshot {
 }
 
 fn with_generated_code() -> String {
-    MAPS.replacen("7f50fd800000-", &format!("{GENERATED_CODE}7f50fd800000-"), 1)
+    MAPS.replacen(
+        "7f50fd800000-",
+        &format!("{GENERATED_CODE}7f50fd800000-"),
+        1,
+    )
 }
 
 fn taken(maps: &str, threads: Vec<ThreadSnapshot>) -> ProcessSnapshot {
@@ -182,7 +190,10 @@ fn module<'a>(report: &'a ProcessReport, path: &str) -> &'a damsel_observe::Modu
 #[test]
 fn a_waiting_thread_is_placed_in_its_module_and_symbol() {
     let mut files = Files::default();
-    let report = build_report(&taken(MAPS, vec![waiting_thread(4272, WAITING_AT)]), &mut files);
+    let report = build_report(
+        &taken(MAPS, vec![waiting_thread(4272, WAITING_AT)]),
+        &mut files,
+    );
 
     assert_eq!(report.pid, 4272);
     assert_eq!(report.name, "sleep");
@@ -208,11 +219,18 @@ fn a_waiting_thread_is_placed_in_its_module_and_symbol() {
 #[test]
 fn every_mapped_file_is_a_module_with_its_extent_and_load_bias() {
     let mut files = Files::default();
-    let report = build_report(&taken(MAPS, vec![waiting_thread(4272, WAITING_AT)]), &mut files);
+    let report = build_report(
+        &taken(MAPS, vec![waiting_thread(4272, WAITING_AT)]),
+        &mut files,
+    );
 
     // In address order, each file asked for once.
     assert_eq!(
-        report.modules.iter().map(|module| module.path.as_str()).collect::<Vec<_>>(),
+        report
+            .modules
+            .iter()
+            .map(|module| module.path.as_str())
+            .collect::<Vec<_>>(),
         [SLEEP, LIBC, LOADER]
     );
     assert_eq!(files.asked, [SLEEP, LIBC, LOADER]);
@@ -234,6 +252,11 @@ fn every_mapped_file_is_a_module_with_its_extent_and_load_bias() {
     let sleep = module(&report, SLEEP);
     assert_eq!(sleep.load_biases, [0x55e0_e117_6000]);
     assert_eq!(sleep.mappings, 5);
+    assert_eq!(
+        sleep.opened_at.as_deref(),
+        Some("/proc/4272/root/usr/bin/sleep")
+    );
+    assert_eq!(libc.opened_at.as_deref(), Some(LIBC));
     assert_eq!(sleep.symbols, 0);
 
     let loader = module(&report, LOADER);
@@ -249,7 +272,10 @@ fn a_thread_in_a_file_that_was_replaced_is_not_placed_in_the_new_file() {
         libc: Some(FileState::Replaced),
         ..Files::default()
     };
-    let report = build_report(&taken(MAPS, vec![waiting_thread(4272, WAITING_AT)]), &mut files);
+    let report = build_report(
+        &taken(MAPS, vec![waiting_thread(4272, WAITING_AT)]),
+        &mut files,
+    );
 
     let libc = module(&report, LIBC);
     assert_eq!(libc.file, FileState::Replaced);
@@ -259,14 +285,20 @@ fn a_thread_in_a_file_that_was_replaced_is_not_placed_in_the_new_file() {
     assert_eq!(place.module.as_deref(), Some(LIBC));
     assert_eq!(place.static_address, None);
     assert_eq!(place.function, None);
-    assert_eq!(place.unresolved.as_ref().expect("reason").reason, "file_replaced");
+    assert_eq!(
+        place.unresolved.as_ref().expect("reason").reason,
+        "file_replaced"
+    );
 }
 
 #[test]
 fn a_deleted_file_is_never_opened() {
     let deleted = MAPS.replace("libc.so.6\n", "libc.so.6 (deleted)\n");
     let mut files = Files::default();
-    let report = build_report(&taken(&deleted, vec![waiting_thread(4272, WAITING_AT)]), &mut files);
+    let report = build_report(
+        &taken(&deleted, vec![waiting_thread(4272, WAITING_AT)]),
+        &mut files,
+    );
 
     assert_eq!(files.asked, [SLEEP, LOADER]);
     let libc = module(&report, LIBC);
@@ -274,7 +306,10 @@ fn a_deleted_file_is_never_opened() {
     assert!(!libc.image);
     let place = report.threads[0].place.as_ref().expect("place");
     assert_eq!(place.static_address, None);
-    assert_eq!(place.unresolved.as_ref().expect("reason").reason, "file_deleted");
+    assert_eq!(
+        place.unresolved.as_ref().expect("reason").reason,
+        "file_deleted"
+    );
 }
 
 #[test]
@@ -313,7 +348,15 @@ fn threads_outside_any_readable_image_say_why() {
     assert_eq!(report.threads[0].place.as_ref().unwrap().module, None);
     assert_eq!(reason(1), "no_file");
     assert!(
-        report.threads[1].place.as_ref().unwrap().unresolved.as_ref().unwrap().detail.contains("[vdso]")
+        report.threads[1]
+            .place
+            .as_ref()
+            .unwrap()
+            .unresolved
+            .as_ref()
+            .unwrap()
+            .detail
+            .contains("[vdso]")
     );
     assert_eq!(reason(2), "not_mapped");
 
@@ -336,14 +379,20 @@ fn threads_outside_any_readable_image_say_why() {
 
     assert_eq!(reason(6), "file_unreadable");
     assert_eq!(reason(7), "outside_segments");
-    assert_eq!(report.threads[7].place.as_ref().unwrap().module.as_deref(), Some(SLEEP));
+    assert_eq!(
+        report.threads[7].place.as_ref().unwrap().module.as_deref(),
+        Some(SLEEP)
+    );
 }
 
 #[test]
 fn memory_is_summed_by_kind_and_the_mappings_that_matter_are_listed() {
     let maps = with_generated_code();
     let mut files = Files::default();
-    let report = build_report(&taken(&maps, vec![waiting_thread(4272, WAITING_AT)]), &mut files);
+    let report = build_report(
+        &taken(&maps, vec![waiting_thread(4272, WAITING_AT)]),
+        &mut files,
+    );
     let memory = &report.memory;
 
     assert_eq!(memory.heap_bytes, 0x2_1000);
@@ -352,7 +401,10 @@ fn memory_is_summed_by_kind_and_the_mappings_that_matter_are_listed() {
     // it as a path.
     assert_eq!(memory.file_bytes, 0x9000 + 0x20_6000 + 0x3_a000 + 0x2000);
     // Three unnamed mappings of the program and two of the edit.
-    assert_eq!(memory.anonymous_bytes, 0xd000 + 0x3000 + 0x2000 + 0x1_0000 + 0x1000);
+    assert_eq!(
+        memory.anonymous_bytes,
+        0xd000 + 0x3000 + 0x2000 + 0x1_0000 + 0x1000
+    );
     // vvar, vvar_vclock, vdso, vsyscall.
     assert_eq!(memory.kernel_bytes, 0x4000 + 0x2000 + 0x2000 + 0x1000);
     assert_eq!(memory.other_bytes, 0);
@@ -367,16 +419,25 @@ fn memory_is_summed_by_kind_and_the_mappings_that_matter_are_listed() {
     );
 
     let spans = |notes: &[damsel_observe::RegionNote]| {
-        notes.iter().map(|note| (note.start, note.end)).collect::<Vec<_>>()
+        notes
+            .iter()
+            .map(|note| (note.start, note.end))
+            .collect::<Vec<_>>()
     };
     assert_eq!(
         spans(&memory.writable_executable),
-        [(0x7f50_fc00_0000, 0x7f50_fc01_0000), (0x7f50_fc03_0000, 0x7f50_fc03_2000)]
+        [
+            (0x7f50_fc00_0000, 0x7f50_fc01_0000),
+            (0x7f50_fc03_0000, 0x7f50_fc03_2000)
+        ]
     );
     assert_eq!(memory.writable_executable[0].permissions, "rwxp");
     assert_eq!(memory.writable_executable[0].backing, "anonymous");
     assert_eq!(memory.writable_executable[1].permissions, "rwxs");
-    assert_eq!(memory.writable_executable[1].backing, "/memfd:code (deleted)");
+    assert_eq!(
+        memory.writable_executable[1].backing,
+        "/memfd:code (deleted)"
+    );
     // Code with no file on disk behind it: unnamed memory, and a file
     // that is gone. The kernel's own executable pages are left out.
     assert_eq!(
@@ -395,7 +456,10 @@ fn memory_is_summed_by_kind_and_the_mappings_that_matter_are_listed() {
 #[test]
 fn the_plain_program_has_no_mapping_worth_a_note() {
     let mut files = Files::default();
-    let report = build_report(&taken(MAPS, vec![waiting_thread(4272, WAITING_AT)]), &mut files);
+    let report = build_report(
+        &taken(MAPS, vec![waiting_thread(4272, WAITING_AT)]),
+        &mut files,
+    );
     assert!(report.memory.writable_executable.is_empty());
     assert!(report.memory.executable_without_file.is_empty());
 }

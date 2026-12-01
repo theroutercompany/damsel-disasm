@@ -10,6 +10,14 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- Live observation, first commands (Linux): `damsel observe snapshot <pid>`
+  lists the modules, threads and memory of a running process and places
+  every waiting thread in a module and a function, named by the project
+  beside the module (`<file>.damsel`, or `--project`) and otherwise by the
+  file's ELF symbols. A file that was deleted or replaced on disk is
+  reported and nothing is placed in it. `damsel observe check` reports the
+  tracing tools on `PATH`, the kernel settings that limit an unprivileged
+  user, and what they allow.
 - MCP server-side caches (stores, project images, shared-cache sessions)
   and in-process `damsel_decompile` that resolves project names — renames
   included — to addresses; repeated agent decompiles on a cache project

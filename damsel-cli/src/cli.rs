@@ -32,6 +32,7 @@ use crate::commands::listing::{
     FunctionsArgs, SearchArgs, StringsArgs, XrefsArgs, handle_functions, handle_search,
     handle_strings, handle_xrefs,
 };
+use crate::commands::observe::{ObserveArgs, handle_observe};
 use crate::commands::refine::{RefineArgs, handle_refine};
 use crate::commands::serve::{ServeArgs, UiArgs, handle_serve, handle_ui};
 use crate::commands::summary::{SummaryArgs, handle_summary};
@@ -107,6 +108,7 @@ enum Command {
     Strings(StringsArgs),
     Xrefs(XrefsArgs),
     Cache(CacheArgs),
+    Observe(ObserveArgs),
 }
 
 pub fn main() {
@@ -432,6 +434,7 @@ fn run(cli: Cli, output_settings: output::OutputSettings) -> Result<CliRunOutcom
         }
         Command::Serve(args) => handle_serve(args)?,
         Command::Cache(CacheArgs { command }) => handle_cache_command(command, &output_settings)?,
+        Command::Observe(ObserveArgs { command }) => handle_observe(command, &output_settings)?,
     }
 
     Ok(CliRunOutcome::Success)

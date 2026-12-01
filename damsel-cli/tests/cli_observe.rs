@@ -14,9 +14,22 @@ use assert_cmd::Command;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// One test at a time. Each test writes a program or a script and runs
+/// it at once. A process started by another thread in between inherits
+/// the descriptor the file is written through, and the kernel refuses
+/// to run a file that is open for writing ("text file busy").
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn alone() -> MutexGuard<'static, ()> {
+    ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// A new directory, by its real path: the kernel reports mapped files by
 /// real path.
@@ -183,7 +196,7 @@ mod snapshot {
         let mut file = vec![0u8; TEXT as usize];
         file.extend_from_slice(&start);
         file.extend_from_slice(&park);
-        while file.len() % 8 != 0 {
+        while !file.len().is_multiple_of(8) {
             file.push(0);
         }
         let symtab_at = file.len() as u64;
@@ -192,13 +205,14 @@ mod snapshot {
         file.extend_from_slice(&strtab);
         let shstrtab_at = file.len() as u64;
         file.extend_from_slice(shstrtab);
-        while file.len() % 8 != 0 {
+        while !file.len().is_multiple_of(8) {
             file.push(0);
         }
         let sections_at = file.len() as u64;
 
         // (name, type, flags, address, offset, size, link, info, align, entry size)
-        let sections: [(u32, u32, u64, u64, u64, u64, u32, u32, u64, u64); 5] = [
+        type Section = (u32, u32, u64, u64, u64, u64, u32, u32, u64, u64);
+        let sections: [Section; 5] = [
             (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
             (1, 1, 6, TEXT, TEXT, code_len, 0, 0, 16, 0), // PROGBITS, alloc + exec
             (7, 2, 0, 0, symtab_at, symtab.len() as u64, 3, 1, 8, 24), // SYMTAB
@@ -353,7 +367,9 @@ mod snapshot {
     }
 
     fn number(value: &Value) -> u64 {
-        let text = value.as_str().unwrap_or_else(|| panic!("not a hex string: {value}"));
+        let text = value
+            .as_str()
+            .unwrap_or_else(|| panic!("not a hex string: {value}"));
         u64::from_str_radix(text.trim_start_matches("0x"), 16).expect("hex number")
     }
 
@@ -372,6 +388,7 @@ mod snapshot {
 
     #[test]
     fn a_waiting_thread_is_named_by_the_symbol_table_of_its_file() {
+        let _alone = alone();
         if !positions_are_readable() {
             return;
         }
@@ -432,6 +449,7 @@ mod snapshot {
 
     #[test]
     fn the_text_output_says_where_each_thread_waits_and_whose_name_that_is() {
+        let _alone = alone();
         if !positions_are_readable() {
             return;
         }
@@ -464,6 +482,7 @@ mod snapshot {
 
     #[test]
     fn a_project_beside_the_module_gives_the_name_the_analyst_chose() {
+        let _alone = alone();
         if !positions_are_readable() {
             return;
         }
@@ -493,6 +512,7 @@ mod snapshot {
 
     #[test]
     fn a_project_given_on_the_command_line_names_the_module_with_its_file_name() {
+        let _alone = alone();
         if !positions_are_readable() {
             return;
         }
@@ -510,12 +530,12 @@ mod snapshot {
         let parked = Parked::start(&path);
 
         let without = snapshot_when_parked(parked.pid(), &[]);
-        assert_eq!(without["threads"][0]["place"]["function"]["source"], "elf_symbols");
-
-        let with = snapshot_when_parked(
-            parked.pid(),
-            &["--project".as_ref(), project.as_os_str()],
+        assert_eq!(
+            without["threads"][0]["place"]["function"]["source"],
+            "elf_symbols"
         );
+
+        let with = snapshot_when_parked(parked.pid(), &["--project".as_ref(), project.as_os_str()]);
         let function = &with["threads"][0]["place"]["function"];
         assert_eq!(function["name"], "idle_loop");
         assert_eq!(function["source"], "project");
@@ -537,7 +557,10 @@ mod snapshot {
                 other.join("unrelated.damsel").as_os_str(),
             ],
         );
-        assert_eq!(taken["threads"][0]["place"]["function"]["name"], "park_here");
+        assert_eq!(
+            taken["threads"][0]["place"]["function"]["name"],
+            "park_here"
+        );
         assert_eq!(taken["modules"][0]["project"], Value::Null);
         assert!(
             taken["notes"]
@@ -550,7 +573,55 @@ mod snapshot {
     }
 
     #[test]
+    fn a_project_of_another_user_is_not_taken_without_being_named() {
+        let _alone = alone();
+        if status_field("Uid:") != Some(0) {
+            eprintln!("skipped: only root can give a project to another user");
+            return;
+        }
+        if !positions_are_readable() {
+            return;
+        }
+        let dir = work_dir("owner");
+        let path = dir.join("parker");
+        write_program(&path, "park_here");
+        analyze(&path);
+        rename(&path, "park_here", "name_from_another_user");
+        // Whoever runs a program can put a project beside it.
+        let project = dir.join("parker.damsel");
+        std::os::unix::fs::chown(&project, Some(65534), Some(65534)).expect("chown");
+        for entry in std::fs::read_dir(&project).expect("list") {
+            std::os::unix::fs::chown(entry.expect("entry").path(), Some(65534), Some(65534))
+                .expect("chown");
+        }
+
+        let parked = Parked::start(&path);
+        let taken = snapshot_when_parked(parked.pid(), &[]);
+        let function = &taken["threads"][0]["place"]["function"];
+        assert_eq!(function["name"], "park_here");
+        assert_eq!(function["source"], "elf_symbols");
+        let found = &taken["modules"][0]["project"];
+        assert_eq!(found["used"], false);
+        assert!(
+            found["detail"]
+                .as_str()
+                .expect("detail")
+                .contains("another user"),
+            "{found}"
+        );
+
+        // Named on the command line it is the user's own choice.
+        let taken =
+            snapshot_when_parked(parked.pid(), &["--project".as_ref(), project.as_os_str()]);
+        assert_eq!(
+            taken["threads"][0]["place"]["function"]["name"],
+            "name_from_another_user"
+        );
+    }
+
+    #[test]
     fn a_project_older_than_the_file_is_not_used() {
+        let _alone = alone();
         if !positions_are_readable() {
             return;
         }
@@ -575,13 +646,17 @@ mod snapshot {
         let project = &taken["modules"][0]["project"];
         assert_eq!(project["used"], false);
         assert!(
-            project["detail"].as_str().expect("detail").contains("older"),
+            project["detail"]
+                .as_str()
+                .expect("detail")
+                .contains("older"),
             "{project}"
         );
     }
 
     #[test]
     fn a_file_replaced_on_disk_while_the_program_runs_is_not_read() {
+        let _alone = alone();
         if !positions_are_readable() {
             return;
         }
@@ -622,6 +697,7 @@ mod snapshot {
 
     #[test]
     fn a_deleted_file_is_reported_as_deleted() {
+        let _alone = alone();
         if !positions_are_readable() {
             return;
         }
@@ -649,7 +725,32 @@ mod snapshot {
     }
 
     #[test]
+    fn a_process_of_another_user_is_a_typed_error() {
+        let _alone = alone();
+        use std::os::unix::fs::MetadataExt;
+        // Process 1 belongs to root on an ordinary system.
+        let own = status_field("Uid:");
+        let owner = std::fs::metadata("/proc/1").map(|metadata| u64::from(metadata.uid()));
+        if own == Some(0) || owner.as_ref().ok() == own.as_ref() || owner.is_err() {
+            eprintln!("skipped: this user may read the memory map of process 1");
+            return;
+        }
+        let output = damsel()
+            .args(["observe", "snapshot", "1", "--format", "json"])
+            .output()
+            .expect("run damsel-cli");
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&output.stderr).expect("JSON on stderr");
+        assert_eq!(error["data"]["code"], "permission_denied");
+        let message = error["data"]["message"].as_str().expect("message");
+        assert!(message.contains("/proc/1/maps"), "{message}");
+        assert!(message.contains("observe check"), "{message}");
+    }
+
+    #[test]
     fn a_process_that_does_not_exist_is_a_typed_error() {
+        let _alone = alone();
         // The process id of a program that has ended and was waited for.
         let dir = work_dir("gone");
         let path = dir.join("parker");
@@ -688,6 +789,7 @@ mod snapshot {
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn a_snapshot_outside_linux_is_a_typed_error() {
+    let _alone = alone();
     damsel()
         .args(["observe", "snapshot"])
         .arg(std::process::id().to_string())
@@ -726,6 +828,7 @@ const TOOLS: [&str; 9] = [
 
 #[test]
 fn check_reads_the_version_each_tool_on_the_path_prints() {
+    let _alone = alone();
     let dir = work_dir("tools");
     let strace = stand_in(
         &dir,
@@ -787,7 +890,10 @@ fn check_reads_the_version_each_tool_on_the_path_prints() {
     assert_eq!(wrapper["state"], "unusable");
     assert_eq!(wrapper["version"], Value::Null);
     assert_eq!(wrapper["path"], perf.to_str().expect("utf-8 path"));
-    assert_eq!(wrapper["detail"], "WARNING: perf not found for kernel 6.8.0-99");
+    assert_eq!(
+        wrapper["detail"],
+        "WARNING: perf not found for kernel 6.8.0-99"
+    );
     assert!(!wrapper["install_hint"].as_str().expect("hint").is_empty());
 
     for name in ["bpftrace", "lldb", "rr", "uftrace"] {
@@ -800,6 +906,7 @@ fn check_reads_the_version_each_tool_on_the_path_prints() {
 
 #[test]
 fn check_with_no_tool_installed_gives_an_install_hint_for_each() {
+    let _alone = alone();
     let dir = work_dir("no-tools");
     for path in [dir.as_os_str(), "".as_ref()] {
         let check = json_of(
@@ -821,6 +928,7 @@ fn check_with_no_tool_installed_gives_an_install_hint_for_each() {
 
 #[test]
 fn check_reports_the_kernel_settings_and_what_they_allow() {
+    let _alone = alone();
     let dir = work_dir("settings");
     let check = json_of(
         damsel()
@@ -883,6 +991,7 @@ fn check_reports_the_kernel_settings_and_what_they_allow() {
 
 #[test]
 fn check_prints_a_line_for_each_tool_and_each_ability() {
+    let _alone = alone();
     let dir = work_dir("check-text");
     stand_in(&dir, "strace", &["strace -- version 6.8"]);
     let output = damsel()
@@ -907,10 +1016,7 @@ fn check_prints_a_line_for_each_tool_and_each_ability() {
     assert!(text.contains("tier:"), "{text}");
     assert!(text.contains("kernel.perf_event_paranoid"), "{text}");
     assert!(text.contains("kernel.yama.ptrace_scope"), "{text}");
-    for ability in [
-        "memory map and thread list",
-        "full system call stream",
-    ] {
+    for ability in ["memory map and thread list", "full system call stream"] {
         assert!(text.contains(ability), "{ability} in:\n{text}");
     }
 }

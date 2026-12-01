@@ -2,40 +2,24 @@
 
 use crate::resolve::{LoadSegment, ModuleLayout};
 use damsel_elf::ElfImage;
-use object::Endianness;
-use object::elf::{FileHeader64, PF_X, PT_LOAD};
-use object::read::elf::{FileHeader, ProgramHeader};
 use serde::Serialize;
 
-/// The `PT_LOAD` segments of an ELF image, read from its program
-/// header table.
-///
-/// `ElfImage::segments` is not used: its `size` is the size in memory
-/// for a file with section headers, and the resolver needs the size in
-/// the file. An image whose program headers do not parse gives an empty
-/// table.
+/// The `PT_LOAD` segments of an ELF image, with their sizes in the
+/// file.
 pub fn module_layout(image: &ElfImage) -> ModuleLayout {
     ModuleLayout {
-        segments: load_segments(image.slice_bytes()).unwrap_or_default(),
+        segments: image
+            .segments
+            .iter()
+            .filter(|segment| segment.kind == "load")
+            .map(|segment| LoadSegment {
+                address: segment.address,
+                file_offset: segment.file_offset,
+                file_size: segment.file_size,
+                executable: segment.executable,
+            })
+            .collect(),
     }
-}
-
-fn load_segments(data: &[u8]) -> Option<Vec<LoadSegment>> {
-    let header = FileHeader64::<Endianness>::parse(data).ok()?;
-    let endian = header.endian().ok()?;
-    let segments = header
-        .program_headers(endian, data)
-        .ok()?
-        .iter()
-        .filter(|program| program.p_type(endian) == PT_LOAD)
-        .map(|program| LoadSegment {
-            address: program.p_vaddr(endian),
-            file_offset: program.p_offset(endian),
-            file_size: program.p_filesz(endian),
-            executable: program.p_flags(endian) & PF_X != 0,
-        })
-        .collect();
-    Some(segments)
 }
 
 /// The code symbol a static address falls in.

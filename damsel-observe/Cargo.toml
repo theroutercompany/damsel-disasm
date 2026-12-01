@@ -10,7 +10,6 @@ publish = false
 
 [dependencies]
 damsel-elf = { path = "../damsel-elf" }
-object.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

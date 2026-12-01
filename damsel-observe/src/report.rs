@@ -3,8 +3,10 @@
 //! its memory.
 
 use crate::elf::SymbolIndex;
-use crate::model::{MemoryRegion, ProcessSnapshot, ThreadState};
-use crate::resolve::ModuleLayout;
+use crate::model::{Backing, MemoryRegion, ProcessSnapshot, ThreadActivity, ThreadState};
+use crate::resolve::{
+    ModuleLayout, ResolveError, load_biases, region_containing, resolve, same_file,
+};
 use serde::{Serialize, Serializer};
 
 fn hex<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
@@ -48,6 +50,8 @@ pub struct ModuleImage {
 #[derive(Debug, Clone)]
 pub struct ModuleFile {
     pub state: FileState,
+    /// The path the file was opened at, when it is the mapped one.
+    pub opened_at: Option<String>,
     /// Why the file is unreadable, or why it is no image.
     pub detail: Option<String>,
     /// `None` for a file that is not the mapped one, or not an image
@@ -151,6 +155,10 @@ pub struct ModuleReport {
     pub mapped_bytes: u64,
     pub mappings: usize,
     pub file: FileState,
+    /// The path the file was read at: the path as this process sees it,
+    /// which goes through the root directory of the observed process
+    /// when that is where the mapped file was found.
+    pub opened_at: Option<String>,
     /// The file was read as an image with a segment table.
     pub image: bool,
     /// Load bias of every loaded instance of the image, ascending.
@@ -209,17 +217,290 @@ pub struct ProcessReport {
     pub notes: Vec<String>,
 }
 
+/// A mapped file while the report is built.
+struct Module<'a> {
+    /// The file's first mapping.
+    first: &'a MemoryRegion,
+    path: &'a str,
+    file: ModuleFile,
+}
+
+fn unresolved(module: Option<&str>, reason: &'static str, detail: String) -> Place {
+    Place {
+        module: module.map(str::to_string),
+        static_address: None,
+        function: None,
+        unresolved: Some(Unresolved { reason, detail }),
+    }
+}
+
+fn reason_of(error: &ResolveError) -> &'static str {
+    match error {
+        ResolveError::NotMapped { .. } => "not_mapped",
+        ResolveError::NoFile { .. } => "no_file",
+        ResolveError::NoLoadSegments => "no_load_segments",
+        ResolveError::LayoutMismatch { .. } => "layout_mismatch",
+        ResolveError::FileDeleted { .. } => "file_deleted",
+        ResolveError::OutsideSegments { .. } => "outside_segments",
+        ResolveError::AmbiguousLayout { .. } => "ambiguous_layout",
+        ResolveError::TooManySegments { .. } => "too_many_segments",
+    }
+}
+
+/// What the kernel prints for the backing of a region.
+fn backing_text(region: &MemoryRegion) -> String {
+    match &region.backing {
+        Backing::File(path) if region.deleted => format!("{path} (deleted)"),
+        Backing::File(path) => path.clone(),
+        Backing::Heap => "[heap]".to_string(),
+        Backing::Stack => "[stack]".to_string(),
+        Backing::Kernel(name) | Backing::Named(name) => name.clone(),
+        Backing::Anonymous => "anonymous".to_string(),
+    }
+}
+
+fn permissions_text(region: &MemoryRegion) -> String {
+    let permissions = &region.permissions;
+    [
+        if permissions.read { 'r' } else { '-' },
+        if permissions.write { 'w' } else { '-' },
+        if permissions.execute { 'x' } else { '-' },
+        if permissions.shared { 's' } else { 'p' },
+    ]
+    .iter()
+    .collect()
+}
+
+fn place(regions: &[MemoryRegion], modules: &[Module<'_>], address: u64) -> Place {
+    let Some(region) = region_containing(regions, address) else {
+        return unresolved(
+            None,
+            "not_mapped",
+            format!("nothing is mapped at {address:#x}"),
+        );
+    };
+    let Some(path) = region.file_path() else {
+        return unresolved(
+            None,
+            "no_file",
+            format!("memory with no file behind it: {}", backing_text(region)),
+        );
+    };
+    let Some(module) = modules
+        .iter()
+        .find(|module| same_file(module.first, region))
+    else {
+        // Every file mapping has a module: not reached.
+        return unresolved(
+            Some(path),
+            "file_unreadable",
+            "the file was not looked at".to_string(),
+        );
+    };
+    let detail = |fallback: &str| {
+        module
+            .file
+            .detail
+            .clone()
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    let image = match (module.file.state, &module.file.image) {
+        (FileState::Deleted, _) => {
+            return unresolved(
+                Some(path),
+                "file_deleted",
+                detail("the mapped file has no path any more"),
+            );
+        }
+        (FileState::Replaced, _) => {
+            return unresolved(
+                Some(path),
+                "file_replaced",
+                detail("the path names another file"),
+            );
+        }
+        (FileState::Unreadable, _) => {
+            return unresolved(
+                Some(path),
+                "file_unreadable",
+                detail("the file could not be read"),
+            );
+        }
+        (FileState::Same, None) => {
+            return unresolved(
+                Some(path),
+                "not_an_image",
+                detail("the file is not an image this build reads"),
+            );
+        }
+        (FileState::Same, Some(image)) => image,
+    };
+    match resolve(regions, address, &image.layout) {
+        Ok(location) => Place {
+            module: Some(location.path),
+            static_address: Some(location.static_address),
+            function: image
+                .symbols
+                .lookup(location.static_address)
+                .map(|hit| FunctionName {
+                    name: Some(hit.name),
+                    address: hit.address,
+                    offset: hit.offset,
+                    source: NameSource::ElfSymbols,
+                }),
+            unresolved: None,
+        },
+        Err(error) => unresolved(Some(path), reason_of(&error), error.to_string()),
+    }
+}
+
+fn memory_summary(regions: &[MemoryRegion]) -> MemorySummary {
+    let mut memory = MemorySummary::default();
+    for region in regions {
+        let bytes = region.len();
+        memory.total_bytes += bytes;
+        match &region.backing {
+            Backing::File(_) => memory.file_bytes += bytes,
+            Backing::Heap => memory.heap_bytes += bytes,
+            Backing::Stack => memory.stack_bytes += bytes,
+            Backing::Anonymous => memory.anonymous_bytes += bytes,
+            Backing::Kernel(_) => memory.kernel_bytes += bytes,
+            Backing::Named(_) => memory.other_bytes += bytes,
+        }
+        let note = || RegionNote {
+            start: region.start,
+            end: region.end,
+            permissions: permissions_text(region),
+            backing: backing_text(region),
+        };
+        if region.permissions.write && region.permissions.execute {
+            memory.writable_executable.push(note());
+        }
+        let on_disk = matches!(region.backing, Backing::File(_)) && !region.deleted;
+        let of_the_kernel = matches!(region.backing, Backing::Kernel(_));
+        if region.permissions.execute && !on_disk && !of_the_kernel {
+            memory.executable_without_file.push(note());
+        }
+    }
+    memory
+}
+
 /// Build the report of `snapshot`, opening module files through
 /// `loader`.
+///
+/// Every mapped file is a module, in the order of its lowest mapping.
+/// A file whose mapping the kernel marks as deleted is never opened.
+/// A thread is placed only in a file that is the mapped one and was
+/// read as an image: for every other file the place says why not, and
+/// carries no static address and no name.
 pub fn build_report(snapshot: &ProcessSnapshot, loader: &mut dyn ModuleLoader) -> ProcessReport {
-    let _ = loader;
+    let regions = &snapshot.regions;
+    let mut modules: Vec<Module<'_>> = Vec::new();
+    for region in regions {
+        let Some(path) = region.file_path() else {
+            continue;
+        };
+        if modules.iter().any(|module| same_file(module.first, region)) {
+            continue;
+        }
+        let file = if region.deleted {
+            ModuleFile {
+                state: FileState::Deleted,
+                opened_at: None,
+                detail: Some(
+                    "the mapped file has no path any more: it was deleted, or replaced on disk"
+                        .to_string(),
+                ),
+                image: None,
+            }
+        } else {
+            loader.load(path, region)
+        };
+        modules.push(Module {
+            first: region,
+            path,
+            file,
+        });
+    }
+
+    let threads: Vec<ThreadReport> = snapshot
+        .threads
+        .iter()
+        .map(|thread| {
+            let (activity, syscall) = match &thread.activity {
+                ThreadActivity::Running => ("running", None),
+                ThreadActivity::InSyscall(call) => ("in_syscall", Some(call.number)),
+                ThreadActivity::OutsideSyscall { .. } => ("outside_syscall", None),
+                ThreadActivity::Unknown => ("unknown", None),
+            };
+            let program_counter = thread.activity.program_counter();
+            ThreadReport {
+                tid: thread.tid,
+                name: thread.name.clone(),
+                state: thread.state,
+                user_ticks: thread.user_ticks,
+                system_ticks: thread.system_ticks,
+                activity,
+                syscall,
+                program_counter,
+                place: program_counter.map(|address| place(regions, &modules, address)),
+            }
+        })
+        .collect();
+
+    let mut notes = Vec::new();
+    let hidden = threads
+        .iter()
+        .filter(|thread| thread.activity == "unknown")
+        .count();
+    if hidden > 0 {
+        notes.push(format!(
+            "the kernel did not show where {hidden} of {} threads are; `damsel observe check` reports what this user may read",
+            threads.len()
+        ));
+    }
+
+    let module_reports = modules
+        .iter()
+        .map(|module| {
+            let own: Vec<&MemoryRegion> = regions
+                .iter()
+                .filter(|region| same_file(module.first, region))
+                .collect();
+            let image = module.file.image.as_ref();
+            ModuleReport {
+                path: module.path.to_string(),
+                start: own.iter().map(|region| region.start).min().unwrap_or(0),
+                end: own.iter().map(|region| region.end).max().unwrap_or(0),
+                mapped_bytes: own.iter().map(|region| region.len()).sum(),
+                mappings: own.len(),
+                file: module.file.state,
+                opened_at: module.file.opened_at.clone(),
+                image: image.is_some(),
+                load_biases: image
+                    .map(|image| load_biases(regions, module.first, &image.layout))
+                    .unwrap_or_default(),
+                build_id: image.and_then(|image| image.build_id.clone()),
+                symbols: image.map_or(0, |image| image.symbols.len()),
+                detail: module.file.detail.clone(),
+                project: None,
+            }
+        })
+        .collect();
+
     ProcessReport {
         pid: snapshot.pid,
-        name: String::new(),
+        name: snapshot
+            .threads
+            .iter()
+            .find(|thread| thread.tid == snapshot.pid)
+            .or(snapshot.threads.first())
+            .map(|thread| thread.name.clone())
+            .unwrap_or_default(),
         executable: None,
-        threads: Vec::new(),
-        modules: Vec::new(),
-        memory: MemorySummary::default(),
-        notes: Vec::new(),
+        threads,
+        modules: module_reports,
+        memory: memory_summary(regions),
+        notes,
     }
 }
