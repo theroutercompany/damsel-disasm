@@ -32,6 +32,10 @@ public enum InstructionComment {
             if let kind = string(fields["kind"]) {
                 return string(fields["via"]).map { "\(kind) via \($0)" } ?? kind
             }
+        case "note":
+            if let note = string(fields["value"]) {
+                return note
+            }
         default:
             break
         }

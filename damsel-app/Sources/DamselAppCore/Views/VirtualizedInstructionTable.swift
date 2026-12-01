@@ -285,11 +285,9 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
                 return
             }
             operandKeysAddress = instruction?.address
-            let keys = instruction.map(OperandHighlight.keys(for:)) ?? []
-            guard keys != selectedOperandKeys else {
-                return
-            }
-            selectedOperandKeys = keys
+            // The selected row itself is never tinted, so a new selection
+            // needs a redraw even when it uses the same operands.
+            selectedOperandKeys = instruction.map(OperandHighlight.keys(for:)) ?? []
             guard let tableView, tableView.numberOfColumns > 0 else {
                 return
             }

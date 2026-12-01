@@ -69,6 +69,14 @@ final class MacListingToolsTests: XCTestCase {
         )
     }
 
+    /// A note carries its text in `value` and has no `kind`.
+    func testCommentShowsTheTextOfANote() {
+        XCTAssertEqual(
+            InstructionComment.text(for: .object(["type": .string("note"), "value": .string("control-flow target unresolved")])),
+            "control-flow target unresolved"
+        )
+    }
+
     // MARK: - Operand highlight (MAC-F18)
 
     func testRowsThatShareARegisterMatch() throws {
@@ -92,6 +100,8 @@ final class MacListingToolsTests: XCTestCase {
         XCTAssertNil(OperandHighlight.registerKey("xzr"))
         XCTAssertEqual(OperandHighlight.registerKey("W30"), "reg:x30")
         XCTAssertEqual(OperandHighlight.registerKey("xmm0"), "reg:xmm0")
+        XCTAssertEqual(OperandHighlight.registerKey("fp"), "reg:x29")
+        XCTAssertEqual(OperandHighlight.registerKey("LR"), OperandHighlight.registerKey("w30"))
     }
 
     // MARK: - Fixtures

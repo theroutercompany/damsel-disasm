@@ -36,6 +36,13 @@ public enum OperandHighlight {
         if ["sp", "wsp", "xzr", "wzr"].contains(lowered) {
             return nil
         }
+        // The frame pointer and the link register are also printed by name.
+        if lowered == "fp" {
+            return "reg:x29"
+        }
+        if lowered == "lr" {
+            return "reg:x30"
+        }
         if let first = lowered.first, first == "w" || first == "x",
            let number = Int(lowered.dropFirst()), (0...30).contains(number) {
             return "reg:x\(number)"
