@@ -1,11 +1,10 @@
 //! ELF string harvesting (`strings_v1`, Wave 5B.4b): zero-terminated
 //! runs of text (`damsel_core::reader_string`) over read-only data
-//! sections, same fact vocabulary as the Mach-O pass. Values stay out of the project (privacy design).
+//! sections, same fact vocabulary as the Mach-O pass. Values stay out
+//! of the project (privacy design).
 
 use crate::image::ElfImage;
-use damsel_project::{
-    AnalysisFact, Confidence, FactKind, FactProvenance, ObjectId, TypedStore,
-};
+use damsel_project::{AnalysisFact, Confidence, FactKind, FactProvenance, ObjectId, TypedStore};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -50,12 +49,17 @@ pub fn harvest_elf_strings(
                 .unwrap_or(bytes.len());
             let run = &bytes[start..end];
             cursor = (end + 1).min(bytes.len());
+            // The minimum counts characters, as the Mach-O pass does; a
+            // string is at least as many bytes as characters.
             if run.len() < MIN_LEN {
                 continue;
             }
             let Some(value) = damsel_core::reader_string(run) else {
                 continue;
             };
+            if value.chars().count() < MIN_LEN {
+                continue;
+            }
             let address = section.address + start as u64;
             let object = ObjectId::new("string", format!("{address:#x}"));
             store.put_fact(AnalysisFact {
@@ -80,5 +84,6 @@ pub fn read_elf_c_string(image: &ElfImage, vaddr: u64, max_len: usize) -> Option
     if end == 0 {
         return None;
     }
-    damsel_core::reader_string(&bytes[..end]).map(str::to_string)
+    // A string cut off by `max_len` can end inside a character.
+    damsel_core::reader_string_cut(&bytes[..end], end == bytes.len()).map(str::to_string)
 }

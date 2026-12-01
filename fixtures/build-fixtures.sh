@@ -258,8 +258,9 @@ check_fixtures() {
 }
 
 # ELF64 fixtures (elf-aarch64-sample, elf-x86_64-sample) from
-# src/elf-sample.c, and elf-x86_64-strings from src/elf-strings.c: freestanding, no C library, statically linked by lld,
-# no build id, no compiler ident, frame information (.eh_frame) kept.
+# src/elf-sample.c, and elf-x86_64-strings from src/elf-strings.c:
+# freestanding, no C library, statically linked by lld, no build id,
+# no compiler ident, frame information (.eh_frame) kept.
 # The source is compiled from inside src/ so the symbol table names the
 # file without a directory.
 #

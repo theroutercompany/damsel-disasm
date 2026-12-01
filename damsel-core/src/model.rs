@@ -4085,14 +4085,7 @@ impl BinaryImage {
         }
         // A string cut off by `max_len` can end inside a character:
         // the whole characters before the cut are its text.
-        let text = match std::str::from_utf8(&data[..length]) {
-            Ok(text) => text,
-            Err(error) if error.error_len().is_none() && length == data.len() => {
-                std::str::from_utf8(&data[..error.valid_up_to()]).ok()?
-            }
-            Err(_) => return None,
-        };
-        crate::is_reader_string(text).then(|| text.to_string())
+        crate::reader_string_cut(&data[..length], length == data.len()).map(str::to_string)
     }
 
     pub fn objc_selector_ref_at_address(&self, address: u64) -> Option<&ObjcPointerRef> {

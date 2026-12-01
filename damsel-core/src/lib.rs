@@ -6,7 +6,7 @@ mod text;
 pub use decode::DecodeError;
 pub use decode::{decode_aarch64_v2, decode_x86_64, decode_x86_64_with_limit};
 pub use semantics::ControlFlowClass;
-pub use text::{escape_string_line, is_reader_string, reader_string};
+pub use text::{escape_string_line, is_reader_string, reader_string, reader_string_cut};
 pub use semantics::arm64 as semantics_arm64;
 pub use semantics::x86_64 as semantics_x86_64;
 pub use decode::decode_aarch64_with_limit;
