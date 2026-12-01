@@ -12,6 +12,9 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         NSDocumentController.shared.noteNewRecentDocumentURL(url)
     })
     private let openRecentMenu = NSMenu(title: "Open Recent")
+    private let editCommandsMenu = NSMenu(title: "Edit")
+    private var undoMenuItem: NSMenuItem?
+    private var redoMenuItem: NSMenuItem?
     private var mainWindowController: NSWindowController?
     /// The one Settings window (MAC-F21). It is made when first shown.
     private var settingsWindowController: NSWindowController?
@@ -73,10 +76,11 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        guard menu === openRecentMenu else {
-            return
+        if menu === openRecentMenu {
+            rebuildOpenRecentMenu()
+        } else if menu === editCommandsMenu {
+            updateUndoMenuItems()
         }
-        rebuildOpenRecentMenu()
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
@@ -96,8 +100,105 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         if commandID == .toggleSymbolLabels {
             menuItem.state = store.showsSymbolLabels ? .on : .off
         }
+        if let editor = activeTextEditor, commandID == .undoAnnotation || commandID == .redoAnnotation {
+            // The item acts on the text that is being typed.
+            menuItem.toolTip = nil
+            let undoManager = editor.undoManager
+            return (commandID == .undoAnnotation ? undoManager?.canUndo : undoManager?.canRedo) ?? false
+        }
         menuItem.toolTip = availability.disabledReason
         return availability.isEnabled
+    }
+
+    /// The text view that takes the typing in the key window, nil when
+    /// none does. A text field is edited through such a view, its field
+    /// editor.
+    private var activeTextEditor: NSText? {
+        guard let editor = NSApp.keyWindow?.firstResponder as? NSText, editor.isEditable else {
+            return nil
+        }
+        return editor
+    }
+
+    /// Wires Undo and Redo for what has the keyboard (MAC-F14).
+    ///
+    /// While text is typed, the items are what AppKit expects: `undo:`
+    /// and `redo:` without a target. They go up the responder chain and
+    /// the window validates them, so a text field keeps its own undo,
+    /// also in a dialog. At any other time the items undo and redo the
+    /// renames and comments of the open project.
+    ///
+    /// AppKit asks for this before it shows the Edit menu and before it
+    /// looks for a key equivalent in it.
+    private func updateUndoMenuItems() {
+        let editsText = activeTextEditor != nil
+        wire(undoMenuItem, for: .undoAnnotation, textAction: Selector(("undo:")), editsText: editsText)
+        wire(redoMenuItem, for: .redoAnnotation, textAction: Selector(("redo:")), editsText: editsText)
+    }
+
+    private func wire(
+        _ item: NSMenuItem?,
+        for commandID: DamselCommandID,
+        textAction: Selector,
+        editsText: Bool
+    ) {
+        guard let item else {
+            return
+        }
+        if editsText {
+            item.action = textAction
+            item.target = nil
+            item.representedObject = nil
+            item.toolTip = nil
+        } else {
+            item.title = DamselCommandRegistry.descriptor(for: commandID).title
+            item.action = commandID == .undoAnnotation
+                ? #selector(undoAnnotation(_:))
+                : #selector(redoAnnotation(_:))
+            item.target = self
+            item.representedObject = commandID.rawValue
+        }
+    }
+
+    @objc private func undoAnnotation(_ sender: Any?) {
+        if let editor = activeTextEditor {
+            // The text got the keyboard after the item was wired.
+            editor.undoManager?.undo()
+            return
+        }
+        guard store.commandAvailability(for: .undoAnnotation).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.undoAnnotation() }
+    }
+
+    @objc private func redoAnnotation(_ sender: Any?) {
+        if let editor = activeTextEditor {
+            editor.undoManager?.redo()
+            return
+        }
+        guard store.commandAvailability(for: .redoAnnotation).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.redoAnnotation() }
+    }
+
+    @objc private func renameFunction(_ sender: Any?) {
+        guard store.commandAvailability(for: .renameFunction).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        FunctionNotePrompt.renameFunctionOfSelection(in: store)
+    }
+
+    @objc private func editFunctionComment(_ sender: Any?) {
+        guard store.commandAvailability(for: .editFunctionComment).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        FunctionNotePrompt.editCommentOfSelection(in: store)
     }
 
     @objc private func openBinary(_ sender: Any?) {
@@ -484,11 +585,14 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     private func editMenu() -> NSMenu {
-        let menu = NSMenu(title: "Edit")
-        menu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
-            .keyEquivalentModifierMask = [.command]
-        menu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
-            .keyEquivalentModifierMask = [.command, .shift]
+        let menu = editCommandsMenu
+        menu.delegate = self
+        let undo = commandMenuItem(.undoAnnotation, action: #selector(undoAnnotation(_:)))
+        let redo = commandMenuItem(.redoAnnotation, action: #selector(redoAnnotation(_:)))
+        undoMenuItem = undo
+        redoMenuItem = redo
+        menu.addItem(undo)
+        menu.addItem(redo)
         menu.addItem(.separator())
         menu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
             .keyEquivalentModifierMask = [.command]
@@ -504,6 +608,9 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(commandMenuItem(.copySelectedInstruction, action: #selector(copySelectedInstructionText(_:))))
         menu.addItem(commandMenuItem(.copySelectedRow, action: #selector(copySelectedInstructionRow(_:))))
         menu.addItem(commandMenuItem(.copySelectedRoute, action: #selector(copySelectedRoute(_:))))
+        menu.addItem(.separator())
+        menu.addItem(commandMenuItem(.renameFunction, action: #selector(renameFunction(_:))))
+        menu.addItem(commandMenuItem(.editFunctionComment, action: #selector(editFunctionComment(_:))))
         return menu
     }
 

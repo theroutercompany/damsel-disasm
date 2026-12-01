@@ -65,3 +65,91 @@ public struct ProjectFunctionsQuery: Equatable, Sendable {
         self.limit = limit
     }
 }
+
+/// The kinds of annotation the server stores, by the text of `kind` on
+/// the annotation routes. The app writes renames and comments.
+public enum ProjectAnnotationKind: String, Sendable {
+    case rename
+    case comment
+    case tag
+}
+
+/// One rename, comment or tag of a project, as the annotation routes
+/// answer it. `object` names what it is on, for example
+/// `function:0x1000004b8`. `address` is the address of that object as an
+/// exact hex string, null for an object that is no address. `actor` is who
+/// wrote it.
+public struct ProjectAnnotation: Decodable, Equatable, Sendable {
+    public let object: String
+    public let address: UInt64?
+    public let kind: String
+    public let value: String
+    public let actor: String
+}
+
+/// The answer of `GET /api/projects/{id}/annotations`.
+public struct ProjectAnnotationsResponse: Decodable, Equatable, Sendable {
+    public let count: Int
+    public let annotations: [ProjectAnnotation]
+}
+
+/// The answer of `POST /api/projects/{id}/annotations`: what was stored
+/// and the number of its row in the audit log.
+public struct ProjectAnnotationAddResponse: Decodable, Equatable, Sendable {
+    public let annotation: ProjectAnnotation
+    public let eventSeq: Int64
+}
+
+/// The answer of `POST /api/projects/{id}/annotations/undo`: what was
+/// taken back, null when this actor has nothing to undo.
+public struct ProjectAnnotationUndoResponse: Decodable, Equatable, Sendable {
+    public let annotation: ProjectAnnotation?
+}
+
+/// The answer of `DELETE /api/projects/{id}/annotations`.
+struct ProjectAnnotationRemoveResponse: Decodable, Equatable, Sendable {
+    let removed: Bool
+}
+
+/// The body of a request to add or to remove one annotation. `function`
+/// is `0x` and the hex start address of the function, or its current
+/// name.
+public struct ProjectAnnotationRequest: Encodable, Equatable, Sendable {
+    public let function: String
+    public let kind: String
+    public let value: String
+
+    public init(function: String, kind: String, value: String) {
+        self.function = function
+        self.kind = kind
+        self.value = value
+    }
+
+    /// The request for the function that starts at `address`.
+    public init(address: UInt64, kind: ProjectAnnotationKind, value: String) {
+        self.init(function: AddressValue(address).requestString, kind: kind.rawValue, value: value)
+    }
+}
+
+/// What a project says about one function: the name a rename gave it,
+/// and its comments in the order of the annotations answer.
+public struct ProjectFunctionNotes: Equatable, Sendable {
+    public var rename: String?
+    public var comments: [ProjectAnnotation]
+
+    public init(rename: String? = nil, comments: [ProjectAnnotation] = []) {
+        self.rename = rename
+        self.comments = comments
+    }
+
+    /// The comments as one text, one comment after the other, nil
+    /// without a comment.
+    public var commentText: String? {
+        comments.isEmpty ? nil : comments.map(\.value).joined(separator: "\n")
+    }
+
+    /// The texts of the comments that the actor `writer` wrote.
+    public func comments(by writer: String) -> [String] {
+        comments.filter { $0.actor == writer }.map(\.value)
+    }
+}
