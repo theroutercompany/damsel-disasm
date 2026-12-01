@@ -54,13 +54,21 @@ optional layer over the static model.
 ## Build versus reuse
 
 The rule: use an existing tool, or its output, wherever it does the job.
-Build natively only where a concrete gain can be stated.
+Decades of work are in those tools, and `damsel` does not set out to
+rebuild them. Depending on an installed tool is acceptable: "it would
+remove a dependency" is not a reason to build. Build natively only where
+a feature needs something no existing tool provides, and say what.
+
+The work that belongs to `damsel` is what makes a program easier to
+understand: joining what happens at run time to the static analysis, and
+the views on that join.
 
 | Need | Choice | Reason |
 |---|---|---|
-| Memory map and thread state | Read `/proc` directly | It is the kernel's own interface: three small text formats. Any tool would be a wrapper around the same text. No new dependency |
+| Memory map and thread state | Read `/proc` directly | It is the kernel's own interface: three small text formats. Any tool would be a wrapper around the same text |
 | System calls, with the caller's stack | Run the target under `strace` and read its output, when `strace` is installed | `strace` decodes every call and argument, and with `-k` prints a caller stack with module-relative addresses. That replaces a tracer, a decoder table per architecture and a stack unwinder. With a kernel-side filter it stops the target only on the selected calls |
-| CPU samples, scheduler events, the full low-overhead system call stream | Decide per slice between reading `perf` output and calling `perf_event_open` | `perf` does all of it, but it is often not installed or does not match the running kernel. The native call needs no installed tool. The choice is made with a measurement when that slice starts |
+| CPU samples, scheduler events, the full low-overhead system call stream | Read the output of `perf` (and `bpftrace` where it fits) | They do all of it, with the kernel's own maintainers behind them. A missing or mismatched tool is a typed error with the install hint |
+| Acting at the moment of an event, for example saving a memory region when it turns from writable to executable | First through the tools that can already stop a process and read it: the existing `frida` bridge, or `lldb` and `gdb` scripting | They attach, intercept and read memory today. See the conditions below for when that is not enough |
 | A timeline of threads and events | Export to a format that Perfetto opens | A mature viewer at the cost of one exporter |
 | Runtime address to static address, to function, name and annotation | Build | This is what no other tool has |
 | Views for reverse engineering: memory that turns from writable to executable, executable memory with no file, coverage of the static listing by real execution, the address space drawn as a map | Build | No existing viewer shows these against a static analysis |
@@ -74,18 +82,20 @@ call; with only the memory-mapping calls selected (25 stops) the run was
 as fast as untraced. The filtered mode is therefore no reason to write a
 tracer.
 
-A native collector is justified only by one of these, and only when a
-feature needs it:
+A native collector is justified only when a feature needs something the
+tools above cannot do, shown on a concrete case. The cases known today:
 
-1. **Acting at the stop.** A logger records the call. It cannot read the
-   target's memory at that instant, for example to save a region at the
-   moment it turns from writable to executable. A process can have only
-   one `ptrace` tracer, so a session that needs this cannot also run
-   `strace`.
-2. **The full-rate stream at low overhead** on a machine where `perf` or
-   `bpftrace` is not installed or does not match the kernel.
-3. **Rates at which per-call text and per-call stacks cost too much**,
+1. **Acting at the stop, where the scripting route falls short.** A
+   logger such as `strace` records a call but cannot read the target's
+   memory at that instant. `frida`, `lldb` and `gdb` can, and are tried
+   first. A hook in a library wrapper does not see a system call made
+   directly, and a process can have only one `ptrace` tracer, so a
+   debugger and `strace` cannot share a session. If a feature runs into
+   those limits, that is the concrete reason.
+2. **Rates at which per-call text and per-call stacks cost too much**,
    shown by a measurement.
+
+A tool that is not installed is not such a case.
 
 Costs accepted with reuse: the output of `strace` is text that changes a
 little between versions, so the importer states which versions it was
