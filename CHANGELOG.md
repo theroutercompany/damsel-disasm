@@ -11,11 +11,12 @@ GitHub prerelease conventions:
 
 ### Added
 - Pseudocode prints an Objective-C message send in bracket form:
-  `[x0 title];`, `[x0 setName:x2 age:x3];`. It used to print the stub
-  name with two fixed registers (`objc:_objc_msgSend$title(x0, x1);`).
-  The receiver is `x0` and each colon of the selector takes the next
-  integer register from `x2`; a floating-point or struct argument is
-  passed elsewhere and is not shown. arm64 selector stubs only.
+  `[x0 title];`, `[x0 setName:x2 age:x3]; /* arguments as integer
+  registers */`. It used to print the stub name with two fixed
+  registers (`objc:_objc_msgSend$title(x0, x1);`). The receiver is `x0`
+  and each colon of the selector takes the next integer register from
+  `x2`; a floating-point or struct argument is passed elsewhere, so a
+  send with arguments carries that comment. arm64 selector stubs only.
 - ELF function recovery from the entry point: the entry point of an
   ELF file is a function seed (`entry_point`) when no symbol or
   `.eh_frame` entry names it, and the target of a direct call from a

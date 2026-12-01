@@ -40,7 +40,10 @@ fn objc_sample_message_sends_print_in_bracket_form() {
     );
     // No argument, and one argument in x2.
     assert!(lines.contains(&"[x0 title];"), "{text}");
-    assert!(lines.contains(&"[x0 stringWithFormat:x2];"), "{text}");
+    assert!(
+        lines.contains(&"[x0 stringWithFormat:x2]; /* arguments as integer registers */"),
+        "{text}"
+    );
     // The variant whose receiver is not x0 keeps its form.
     assert!(
         lines.contains(&"objc:_objc_msgSendSuper2(x0, x1);"),

@@ -802,7 +802,7 @@ fn render_statement(statement: &IrStatement) -> (String, Vec<String>) {
 }
 
 /// The message send a call through a selector stub makes, as text:
-/// `[x0 setName:x2 age:x3];`. The stub is `_objc_msgSend$<selector>`;
+/// `[x0 setName:x2 age:x3]; /* arguments as integer registers */`. The stub is `_objc_msgSend$<selector>`;
 /// it loads the selector itself, the receiver is in `x0`, and each
 /// colon of the selector takes one argument, `x2` first. Arguments are
 /// read as integer registers (a floating-point or struct argument is
@@ -833,7 +833,9 @@ fn objc_message_send(via: &str) -> Option<String> {
         };
         send.push_str(&format!(" {keyword}:{argument}"));
     }
-    send.push_str("];");
+    // The registers are right only when every argument is an integer
+    // or a pointer; the line says how they were read.
+    send.push_str("]; /* arguments as integer registers */");
     Some(send)
 }
 

@@ -56,7 +56,10 @@ fn each_colon_takes_one_argument_from_x2_on() {
     let lines = lines(&LOAD_THEN_SEND, 0x1004, "_objc_msgSend$setName:age:");
     // x2 and x3 still hold what the function was called with.
     assert!(
-        has(&lines, "[x0 setName:arg2 age:arg3];"),
+        has(
+            &lines,
+            "[x0 setName:arg2 age:arg3]; /* arguments as integer registers */"
+        ),
         "{}",
         lines.join("\n")
     );
@@ -79,7 +82,7 @@ fn arguments_past_x7_are_marked_as_on_the_stack() {
     assert!(
         has(
             &lines,
-            "[x0 a:arg2 b:arg3 c:arg4 d:arg5 e:arg6 f:arg7 g:/* stack */];"
+            "[x0 a:arg2 b:arg3 c:arg4 d:arg5 e:arg6 f:arg7 g:/* stack */]; /* arguments as integer registers */"
         ),
         "{}",
         lines.join("\n")
@@ -122,7 +125,14 @@ fn selector_that_does_not_print_as_one_keeps_its_form() {
 #[test]
 fn unnamed_keyword_after_the_first_is_kept() {
     let lines = lines(&LOAD_THEN_SEND, 0x1004, "_objc_msgSend$at::");
-    assert!(has(&lines, "[x0 at:arg2 :arg3];"), "{}", lines.join("\n"));
+    assert!(
+        has(
+            &lines,
+            "[x0 at:arg2 :arg3]; /* arguments as integer registers */"
+        ),
+        "{}",
+        lines.join("\n")
+    );
 }
 
 #[rustfmt::skip]
