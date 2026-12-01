@@ -1186,3 +1186,42 @@ fn elf_cut_short_is_listed_to_its_end() {
     assert_eq!(status, 200, "{hex}");
     assert_eq!(base64_decode(hex["data"].as_str().expect("data")), code);
 }
+
+/// The strings of the bound ELF project have their text, read from the
+/// image the server holds: the file can be gone once the server has it.
+#[test]
+fn elf_project_strings_have_text() {
+    let bytes = shared_object();
+    let scratch = Scratch::new("strings");
+    let project = scratch.analyze("fake-shared", &bytes);
+    let server = UiServer::spawn(&["--project".as_ref(), project.as_os_str()]);
+    let id = encode_segment(&project.canonicalize().expect("project path"));
+    std::fs::remove_file(scratch.0.join("fake-shared")).expect("remove the file");
+
+    let (status, strings) = server.get(&format!("/api/projects/{id}/strings?limit=1000"));
+    assert_eq!(status, 200, "{strings}");
+    let entries = strings["strings"].as_array().expect("strings");
+    assert!(entries.len() > 2, "{strings}");
+    assert_eq!(strings["total"], entries.len(), "{strings}");
+    for entry in entries {
+        // The fixture maps each address to the same file offset.
+        let address = usize::from_str_radix(
+            entry["address"]
+                .as_str()
+                .and_then(|a| a.strip_prefix("0x"))
+                .expect("address"),
+            16,
+        )
+        .expect("hex address");
+        let length = entry["length"].as_u64().expect("length") as usize;
+        let text = std::str::from_utf8(&bytes[address..address + length]).expect("utf8");
+        assert_eq!(entry["text"], text, "{entry}");
+        assert!(entry["section"].is_string(), "{entry}");
+    }
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["text"] == "hello from damsel elf" && entry["section"] == ".rodata"),
+        "{strings}"
+    );
+}

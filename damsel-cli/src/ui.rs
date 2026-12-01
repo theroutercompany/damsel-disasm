@@ -1440,8 +1440,40 @@ async fn project_search(
     Json(json!({ "results": results, "count": results.len() })).into_response()
 }
 
+/// The most characters of a string's text the strings route answers.
+const MAX_STRING_TEXT: usize = 1024;
+/// The most strings one page of the strings route holds; a larger
+/// `limit` is cut to it.
+const MAX_STRINGS_PAGE: usize = 1000;
+
+/// GET /api/projects/{id}/strings?after=0x..&class=..&limit=N — the
+/// strings of a project in address order, a page at a time.
+///
+/// `after` starts the page after that address, `class` keeps the strings
+/// of one class, and `limit` (default 100, at most 1000) ends the page.
+/// The answer:
+///
+/// ```json
+/// { "strings": [{ "address": "0x..", "kind": "utf8", "object": "string:0x..",
+///                 "text": "..", "truncated": false, "length": 5,
+///                 "encoding": "utf8", "class": "format", "section": "__TEXT:__cstring" }],
+///   "count": 1, "total": 18, "next": "0x.." }
+/// ```
+///
+/// `kind` is the encoding (`utf8` or `utf16le`) and `length` the length
+/// the analysis recorded: bytes of UTF-8, 16-bit units of UTF-16. `text`
+/// is read from the image at the address, at most 1024 characters, with
+/// bytes that do not decode as U+FFFD; `truncated` says it is shorter
+/// than the string. `text` is null when the image cannot be read there,
+/// `class` and `section` are null when there is none. `total` counts the
+/// strings of the class, every page; `next` is the address to pass as
+/// `after` for the next page, null on the last one.
+///
+/// The navigation index answers when it matches the project, like the
+/// cross-reference route: this route never builds or rebuilds it, and the
+/// facts give the same answer without it.
 async fn project_strings(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Path(project_id): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
@@ -1453,28 +1485,200 @@ async fn project_strings(
     let Ok(store) = damsel_project::open_store(&db, damsel_project::Create::Existing, &meta) else {
         return unknown_project().into_response();
     };
-    let Ok(facts) = damsel_project::ProjectStore::facts_of_kinds(&store, &["string"]) else {
-        return internal_error("store_error", "failed to read facts");
+    let after = match query.get("after").map(|text| parse_address(text)) {
+        None => None,
+        Some(Ok(after)) => Some(after),
+        Some(Err(_)) => return bad_request("invalid_args", "invalid `after` address"),
     };
-    let strings: Vec<_> = facts
-        .iter()
-        .filter_map(|f| {
-            let object = f.object_id.as_ref()?;
-            let address = u64::from_str_radix(object.key().trim_start_matches("0x"), 16).ok()?;
-            Some(json!({
-                "address": format!("{address:#x}"),
-                "kind": f.payload.split('|').next().unwrap_or(""),
-                "object": object.as_str(),
-            }))
+    let class = query.get("class").map(String::as_str);
+    let limit = query
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(100)
+        .min(MAX_STRINGS_PAGE);
+    // One more than the page tells whether another page follows.
+    let indexed = match damsel_project::nav::open_fresh(&store) {
+        Ok(Ok(nav)) => indexed_strings(&nav, after, class, limit + 1).ok(),
+        Ok(Err(_)) | Err(_) => None,
+    };
+    let (mut page, total) = match indexed {
+        Some(found) => found,
+        None => match scanned_strings(&store, after, class, limit + 1) {
+            Ok(found) => found,
+            Err(_) => return internal_error("store_error", "failed to read facts"),
+        },
+    };
+    let next = if page.len() > limit {
+        limit
+            .checked_sub(1)
+            .and_then(|last| page.get(last))
+            .map(|last| format!("{:#x}", last.address))
+    } else {
+        None
+    };
+    page.truncate(limit);
+    // The bound project's image, else the project's file. Without one
+    // the strings are listed with no text.
+    let image = if page.is_empty() {
+        None
+    } else {
+        bound_image(&state, &project_id).or_else(|| {
+            ServedImage::from_project(std::path::Path::new(&project_id))
+                .ok()
+                .map(Arc::new)
         })
-        .take(
-            query
-                .get("limit")
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(100),
-        )
+    };
+    let strings: Vec<_> = page
+        .iter()
+        .map(|string| string_entry(string, image.as_deref()))
         .collect();
-    Json(json!({ "strings": strings, "count": strings.len() })).into_response()
+    Json(json!({
+        "strings": strings,
+        "count": strings.len(),
+        "total": total,
+        "next": next,
+    }))
+    .into_response()
+}
+
+/// A string of a project, as its facts or the navigation index record it.
+struct ProjectString {
+    address: u64,
+    encoding: String,
+    length: u64,
+    class: Option<String>,
+}
+
+/// Up to `limit` strings after `after` of class `class` (any class when
+/// `None`) in address order, and the count of all strings of that class,
+/// from the navigation index.
+fn indexed_strings(
+    nav: &damsel_project::nav::Nav,
+    after: Option<u64>,
+    class: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<ProjectString>, u64), damsel_project::StoreError> {
+    let page = nav
+        .strings(after, class, limit)?
+        .into_iter()
+        .map(|string| ProjectString {
+            address: string.address,
+            encoding: string.encoding,
+            length: string.len,
+            class: string.class,
+        })
+        .collect();
+    Ok((page, nav.string_count(class)?))
+}
+
+/// The same answer as [`indexed_strings`], from the `string` and
+/// `string_class` facts, read as the index reads them.
+fn scanned_strings(
+    store: &damsel_project::StoreHandle,
+    after: Option<u64>,
+    class: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<ProjectString>, u64), damsel_project::StoreError> {
+    let facts = damsel_project::ProjectStore::facts_of_kinds(store, &["string", "string_class"])?;
+    let mut strings: std::collections::BTreeMap<u64, (String, u64)> = Default::default();
+    let mut classes: HashMap<u64, String> = HashMap::new();
+    for fact in &facts {
+        let Some(address) = fact.object_id.as_ref().and_then(|object| {
+            let key = object.key();
+            u64::from_str_radix(key.strip_prefix("0x").unwrap_or(key), 16).ok()
+        }) else {
+            continue;
+        };
+        match fact.kind.as_str() {
+            "string" => {
+                let (encoding, length) = fact.payload.split_once("|len=").unwrap_or(("utf8", "0"));
+                strings.insert(address, (encoding.to_string(), length.parse().unwrap_or(0)));
+            }
+            "string_class" => {
+                classes.insert(address, fact.payload.clone());
+            }
+            _ => {}
+        }
+    }
+    let mut total = 0u64;
+    let mut page = Vec::new();
+    for (address, (encoding, length)) in strings {
+        let string_class = classes.remove(&address);
+        if class.is_some_and(|class| string_class.as_deref() != Some(class)) {
+            continue;
+        }
+        total += 1;
+        if after.is_none_or(|after| address > after) && page.len() < limit {
+            page.push(ProjectString {
+                address,
+                encoding,
+                length,
+                class: string_class,
+            });
+        }
+    }
+    Ok((page, total))
+}
+
+/// One entry of the strings route; `image` gives the text and section.
+fn string_entry(string: &ProjectString, image: Option<&ServedImage>) -> serde_json::Value {
+    let address = format!("{:#x}", string.address);
+    let (text, truncated) = match image.and_then(|image| string_text(image, string)) {
+        Some((text, truncated)) => (Some(text), truncated),
+        None => (None, false),
+    };
+    json!({
+        "object": damsel_project::ObjectId::new("string", address.clone()).as_str(),
+        "address": address,
+        "kind": string.encoding,
+        "text": text,
+        "truncated": truncated,
+        "length": string.length,
+        "encoding": string.encoding,
+        "class": string.class,
+        "section": image
+            .and_then(|image| image.section(string.address))
+            .map(|section| section.name),
+    })
+}
+
+/// The text of a string, decoded from the image's bytes at its address:
+/// at most [`MAX_STRING_TEXT`] characters, and whether it is shorter than
+/// the string (cut at the bound, or where the image's bytes end). Bytes
+/// that do not decode become U+FFFD. `None` when the image has no bytes
+/// at the address.
+fn string_text(image: &ServedImage, string: &ProjectString) -> Option<(String, bool)> {
+    let utf16 = string.encoding == "utf16le";
+    let wanted = string.length.saturating_mul(if utf16 { 2 } else { 1 });
+    // A character takes at most four bytes of UTF-8 or two 16-bit
+    // units, so this many bytes hold the characters the bound keeps.
+    let cap = (MAX_STRING_TEXT * 4) as u64;
+    let read = usize::try_from(wanted.min(cap)).unwrap_or(usize::MAX);
+    let bytes = image.bytes_at(string.address, read);
+    if bytes.is_empty() && read > 0 {
+        return None;
+    }
+    let decoded = if utf16 {
+        char::decode_utf16(
+            bytes
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
+        )
+        .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    let cut = decoded
+        .char_indices()
+        .nth(MAX_STRING_TEXT)
+        .map(|(at, _)| at);
+    let truncated = cut.is_some() || (bytes.len() as u64) < wanted;
+    let text = match cut {
+        Some(at) => decoded[..at].to_string(),
+        None => decoded,
+    };
+    Some((text, truncated))
 }
 
 async fn project_summary(

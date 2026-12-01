@@ -137,6 +137,28 @@ impl ServedImage {
         }
     }
 
+    /// The file bytes of the image from `address`, at most `length` of
+    /// them: fewer where the file bytes of the section (Mach-O) or of the
+    /// `PT_LOAD` segment (ELF) that holds the address end, and none where
+    /// nothing maps it.
+    pub(super) fn bytes_at(&self, address: u64, length: usize) -> &[u8] {
+        match self {
+            Self::MachO(image) => {
+                let Some(section) = image.containing_section(address) else {
+                    return &[];
+                };
+                let end = section
+                    .address
+                    .saturating_add(section.size.min(section.file_size));
+                let available = usize::try_from(end.saturating_sub(address)).unwrap_or(usize::MAX);
+                image
+                    .bytes_for_virtual_range(address, length.min(available))
+                    .map_or(&[], |(_, bytes)| bytes)
+            }
+            Self::Elf(image) => elf_bytes(image, address, length),
+        }
+    }
+
     /// What a client needs to start working with the image: the answer to
     /// an upload, and the `image` of a bound project.
     pub(super) fn payload(&self, image_id: &str, file_name: &str) -> serde_json::Value {
