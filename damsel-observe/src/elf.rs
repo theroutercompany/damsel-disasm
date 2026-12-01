@@ -1,7 +1,11 @@
-//! Adapter for `damsel-elf`: segment table and code symbols of an image.
+//! Segment table and code symbols of an ELF file: from an image the
+//! analysis loader (`damsel-elf`) read, and from the bytes of a file
+//! that an observed process chose.
 
 use crate::resolve::{LoadSegment, ModuleLayout};
 use damsel_elf::ElfImage;
+use object::read::elf::{ElfFile64, FileHeader, NoteIterator, ProgramHeader, SectionHeader};
+use object::{Endianness, Object, ObjectSection, ObjectSymbol, SectionFlags, elf};
 use serde::Serialize;
 
 /// The `PT_LOAD` segments of an ELF image, with their sizes in the
@@ -34,20 +38,201 @@ pub(crate) struct ModuleParts {
     pub(crate) index_bytes: u64,
 }
 
+/// Bytes one entry of the symbol index takes besides its name.
+const INDEX_ENTRY_BYTES: u64 = 40;
+
+/// The longest build id that is taken for one. The linkers write 8 to
+/// 32 bytes.
+const MAX_BUILD_ID_BYTES: usize = 64;
+
+/// How many notes are looked at for the build id. A file has a handful.
+const MAX_NOTES: usize = 4096;
+
+/// How many executable sections a file may have and still give
+/// symbols. A linked file has a handful.
+const MAX_CODE_SECTIONS: usize = 4096;
+
 /// Read the segment table, the build id and the code symbols from the
 /// bytes of a file that the observed process chose.
 ///
-/// `index_budget` is the most the symbol index may take, in bytes.
+/// This is not the analysis loader (`damsel_elf::load_bytes`). That one
+/// builds the whole model of a file for analysis, with a string of its
+/// own for every symbol name, version and relocation: what it builds
+/// is not bounded by the size of the file. Here the file comes from
+/// another user and is read with the rights of this one, so everything
+/// that is kept is counted:
+///
+/// - The names that are looked at are at most as long together as the
+///   file. Many symbols can name one long string, and the names of an
+///   honest file cannot be longer than the string tables they sit in.
+/// - The symbol index, 40 bytes for an entry and its name, takes at
+///   most `index_budget` bytes.
+/// - A file past either limit gives no symbols at all. Part of an
+///   index would name the wrong function for an address.
+///
+/// A file without section headers gives its segments and no symbols.
 pub(crate) fn read_module(bytes: &[u8], index_budget: u64) -> Result<ModuleParts, String> {
-    let _ = index_budget;
-    let image = damsel_elf::load_bytes(None, bytes.to_vec()).map_err(|error| error.to_string())?;
+    let file = ElfFile64::<Endianness>::parse(bytes).map_err(|error| error.to_string())?;
+    let endian = file.endian();
+    if endian != Endianness::Little {
+        return Err("only little-endian ELF64 is supported".to_string());
+    }
+    let machine = file.elf_header().e_machine(endian);
+    if machine != elf::EM_X86_64 && machine != elf::EM_AARCH64 {
+        return Err(format!("unsupported ELF machine type {machine}"));
+    }
+
+    let layout = ModuleLayout {
+        segments: file
+            .elf_program_headers()
+            .iter()
+            .filter(|segment| segment.p_type(endian) == elf::PT_LOAD)
+            .map(|segment| LoadSegment {
+                address: segment.p_vaddr(endian),
+                file_offset: segment.p_offset(endian),
+                file_size: segment.p_filesz(endian),
+                executable: segment.p_flags(endian) & elf::PF_X != 0,
+            })
+            .collect(),
+    };
+    let (symbols, note, index_bytes) = match code_symbols(&file, bytes.len() as u64, index_budget) {
+        Ok((symbols, index_bytes)) => (symbols, None, index_bytes),
+        Err(why) => (
+            SymbolIndex::default(),
+            Some(format!("no function names from this file: {why}")),
+            0,
+        ),
+    };
     Ok(ModuleParts {
-        layout: module_layout(&image),
-        symbols: SymbolIndex::from_elf(&image),
-        build_id: image.build_id.clone(),
-        note: None,
-        index_bytes: 0,
+        layout,
+        symbols,
+        build_id: build_id(&file, bytes),
+        note,
+        index_bytes,
     })
+}
+
+/// The GNU build id as hexadecimal text: from the note sections, and
+/// from the note segments of a file that has it in neither a section.
+fn build_id(file: &ElfFile64<'_, Endianness>, bytes: &[u8]) -> Option<String> {
+    let endian = file.endian();
+    let mut left = MAX_NOTES;
+    let mut find = |mut notes: NoteIterator<'_, elf::FileHeader64<Endianness>>| {
+        while left > 0 {
+            left -= 1;
+            let note = notes.next().ok()??;
+            if note.name() == elf::ELF_NOTE_GNU && note.n_type(endian) == elf::NT_GNU_BUILD_ID {
+                return Some(note.desc().to_vec());
+            }
+        }
+        None
+    };
+    let mut id = None;
+    for section in file.elf_section_table().iter() {
+        if id.is_none()
+            && let Ok(Some(notes)) = section.notes(endian, bytes)
+        {
+            id = find(notes);
+        }
+    }
+    for segment in file.elf_program_headers() {
+        if id.is_none()
+            && let Ok(Some(notes)) = segment.notes(endian, bytes)
+        {
+            id = find(notes);
+        }
+    }
+    id.filter(|id| id.len() <= MAX_BUILD_ID_BYTES)
+        .map(|id| id.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Toolchain symbols that label a position, not a function: the arm64
+/// mapping symbols `$x` and `$d`, with or without a suffix. The same
+/// rule as the analysis loader's.
+fn is_marker(name: &[u8]) -> bool {
+    [b"$x", b"$d"].iter().any(|prefix| {
+        name.strip_prefix(prefix.as_slice())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"."))
+    })
+}
+
+/// The index of the defined symbols inside executable sections, and
+/// the bytes it takes. `Err` says why the file gives none.
+fn code_symbols(
+    file: &ElfFile64<'_, Endianness>,
+    file_size: u64,
+    budget: u64,
+) -> Result<(SymbolIndex, u64), String> {
+    let mut code_ranges = Vec::new();
+    for section in file.sections() {
+        let SectionFlags::Elf { sh_flags } = section.flags() else {
+            continue;
+        };
+        if sh_flags & u64::from(elf::SHF_EXECINSTR) == 0 {
+            continue;
+        }
+        if code_ranges.len() == MAX_CODE_SECTIONS {
+            return Err(format!(
+                "it has more than {MAX_CODE_SECTIONS} executable sections"
+            ));
+        }
+        let start = section.address();
+        code_ranges.push((start, start.saturating_add(section.size())));
+    }
+    // The same ranges without overlap, to search for an address.
+    let mut code: Vec<(u64, u64)> = Vec::new();
+    let mut sorted = code_ranges.clone();
+    sorted.sort_unstable();
+    for (start, end) in sorted {
+        match code.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => code.push((start, end)),
+        }
+    }
+    let in_code = |address: u64| {
+        code.partition_point(|range| range.0 <= address)
+            .checked_sub(1)
+            .is_some_and(|index| address < code[index].1)
+    };
+
+    let mut scanned = 0_u64;
+    let mut kept = 0_u64;
+    let mut entries = Vec::new();
+    for symbol in file.dynamic_symbols().chain(file.symbols()) {
+        let Ok(name) = symbol.name_bytes() else {
+            continue;
+        };
+        scanned = scanned.saturating_add(name.len() as u64);
+        if scanned > file_size {
+            return Err("its symbol names are longer together than the file".to_string());
+        }
+        let address = symbol.address();
+        if name.is_empty() || symbol.is_undefined() || !in_code(address) {
+            continue;
+        }
+        if symbol.elf_symbol().st_type() == elf::STT_NOTYPE && is_marker(name) {
+            continue;
+        }
+        // Bytes that are not UTF-8 are replaced by a character of three
+        // bytes each.
+        let text_bytes = match std::str::from_utf8(name) {
+            Ok(_) => name.len() as u64,
+            Err(_) => (name.len() as u64).saturating_mul(3),
+        };
+        if kept
+            .saturating_add(INDEX_ENTRY_BYTES)
+            .saturating_add(text_bytes)
+            > budget
+        {
+            return Err(
+                "its symbol index takes more than is left of what one snapshot keeps".to_string(),
+            );
+        }
+        let name = String::from_utf8_lossy(name).into_owned();
+        kept += INDEX_ENTRY_BYTES + name.len() as u64;
+        entries.push((address, symbol.size(), name));
+    }
+    Ok((SymbolIndex::from_entries(entries, code_ranges), kept))
 }
 
 /// The code symbol a static address falls in.
@@ -86,7 +271,12 @@ impl SymbolIndex {
                 .sections
                 .iter()
                 .filter(|section| section.executable)
-                .map(|section| (section.address, section.address.saturating_add(section.size))),
+                .map(|section| {
+                    (
+                        section.address,
+                        section.address.saturating_add(section.size),
+                    )
+                }),
         )
     }
 
@@ -167,6 +357,10 @@ pub(crate) mod test_files {
 
     pub(crate) const CODE_ADDRESS: u64 = 0x1000;
 
+    /// One section header: name, type, flags, address, offset, size,
+    /// link, info, alignment, entry size.
+    type SectionRow = (u32, u32, u64, u64, usize, usize, u32, u32, u64, u64);
+
     /// A little-endian ELF64 shared object for x86_64 with one
     /// executable segment of `code_size` bytes at `CODE_ADDRESS`, and,
     /// with `sections`, a `.text` section over it and a symbol table of
@@ -202,11 +396,20 @@ pub(crate) mod test_files {
         }
 
         let headers_offset = file.len();
-        // name, type, flags, address, offset, size, link, info, align,
-        // entry size
-        let table: [(u32, u32, u64, u64, usize, usize, u32, u32, u64, u64); 5] = [
+        let table: [SectionRow; 5] = [
             (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-            (1, 1, 6, CODE_ADDRESS, code_offset, code_size as usize, 0, 0, 16, 0),
+            (
+                1,
+                1,
+                6,
+                CODE_ADDRESS,
+                code_offset,
+                code_size as usize,
+                0,
+                0,
+                16,
+                0,
+            ),
             (7, 2, 0, 0, symbols_offset, symbols_size, 3, 1, 8, 24),
             (15, 3, 0, 0, strings_offset, strings.len(), 0, 0, 1, 0),
             (23, 3, 0, 0, names_offset, names.len(), 0, 0, 1, 0),
@@ -277,7 +480,9 @@ pub(crate) mod test_files {
         let mut strings = vec![0_u8];
         strings.extend(std::iter::repeat_n(b'a', name_size));
         strings.push(0);
-        let symbols: Vec<Symbol> = (0..count).map(|index| (1, CODE_ADDRESS + index, 1)).collect();
+        let symbols: Vec<Symbol> = (0..count)
+            .map(|index| (1, CODE_ADDRESS + index, 1))
+            .collect();
         shared_object(count, &strings, &symbols, true)
     }
 }
@@ -294,11 +499,23 @@ mod tests {
         assert_eq!(parts.layout.segments.len(), 1);
         let segment = parts.layout.segments[0];
         assert_eq!(
-            (segment.address, segment.file_offset, segment.file_size, segment.executable),
+            (
+                segment.address,
+                segment.file_offset,
+                segment.file_size,
+                segment.executable
+            ),
             (CODE_ADDRESS, 0x1000, 100, true)
         );
         assert_eq!(parts.symbols.len(), 100);
-        assert_eq!(parts.symbols.lookup(CODE_ADDRESS + 42).expect("a symbol").name, "f42");
+        assert_eq!(
+            parts
+                .symbols
+                .lookup(CODE_ADDRESS + 42)
+                .expect("a symbol")
+                .name,
+            "f42"
+        );
         assert_eq!(parts.note, None);
         // 40 bytes for each entry, and its name.
         assert_eq!(parts.index_bytes, 100 * 40 + names);
@@ -308,14 +525,21 @@ mod tests {
     fn symbols_that_take_more_than_the_budget_are_left_out_whole() {
         let (file, names) = with_functions(100);
         let cost = 100 * 40 + names;
-        assert_eq!(read_module(&file, cost).expect("an image").symbols.len(), 100);
+        assert_eq!(
+            read_module(&file, cost).expect("an image").symbols.len(),
+            100
+        );
 
         // Half an index would name the wrong function for an address:
         // there is none then.
         let parts = read_module(&file, cost - 1).expect("an image");
         assert!(parts.symbols.is_empty());
         assert_eq!(parts.index_bytes, 0);
-        assert_eq!(parts.layout.segments.len(), 1, "the segment table is still read");
+        assert_eq!(
+            parts.layout.segments.len(),
+            1,
+            "the segment table is still read"
+        );
         let note = parts.note.expect("says why");
         assert!(note.contains("one snapshot"), "{note}");
     }
@@ -358,28 +582,57 @@ mod tests {
         assert!(read_module(b"\x7fELF", u64::MAX).is_err());
     }
 
-    /// The reader agrees with the analysis loader on a real file: this
-    /// test program.
+    /// The reader agrees with the analysis loader on real files: this
+    /// test program, and the C library and the loader it runs with
+    /// (dynamic symbols with versions, and no other symbol table when
+    /// the system strips them).
     #[cfg(target_os = "linux")]
     #[test]
     fn a_real_file_reads_as_the_analysis_loader_reads_it() {
-        let path = std::env::current_exe().expect("test program");
-        let bytes = std::fs::read(&path).expect("read");
-        let parts = read_module(&bytes, u64::MAX).expect("an image");
-        let image = damsel_elf::load(path.to_str().expect("utf-8 path")).expect("loads");
+        let own = std::env::current_exe().expect("test program");
+        let own = own.to_str().expect("utf-8 path").to_string();
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("own memory map");
+        let mut paths = vec![own.clone()];
+        for line in maps.lines() {
+            let Some(path) = line.split_whitespace().nth(5) else {
+                continue;
+            };
+            let name = path.rsplit('/').next().unwrap_or(path);
+            if path.starts_with('/')
+                && (name.starts_with("libc.so") || name.starts_with("ld-linux"))
+                && !paths.iter().any(|known| known == path)
+            {
+                paths.push(path.to_string());
+            }
+        }
+        assert!(paths.len() >= 2, "no C library in {maps}");
 
-        assert_eq!(parts.layout, module_layout(&image));
-        assert_eq!(parts.build_id, image.build_id);
-        let index = SymbolIndex::from_elf(&image);
-        assert_eq!(parts.symbols.len(), index.len());
-        assert!(parts.symbols.len() > 1000, "{}", parts.symbols.len());
-        for symbol in image.text_symbols() {
-            for address in [symbol.address, symbol.address + symbol.size.saturating_sub(1)] {
-                assert_eq!(
-                    parts.symbols.lookup(address),
-                    index.lookup(address),
-                    "{address:#x}"
-                );
+        for path in paths {
+            let bytes = std::fs::read(&path).expect("read");
+            let parts =
+                read_module(&bytes, u64::MAX).unwrap_or_else(|error| panic!("{path}: {error}"));
+            let image = damsel_elf::load(&path).expect("loads");
+
+            assert_eq!(parts.layout, module_layout(&image), "{path}");
+            assert_eq!(parts.build_id, image.build_id, "{path}");
+            assert_eq!(parts.note, None, "{path}");
+            let index = SymbolIndex::from_elf(&image);
+            assert_eq!(parts.symbols.len(), index.len(), "{path}");
+            assert!(parts.symbols.len() > 10, "{path}: {}", parts.symbols.len());
+            if path == own {
+                assert!(parts.symbols.len() > 1000, "{}", parts.symbols.len());
+            }
+            for symbol in image.text_symbols() {
+                for address in [
+                    symbol.address,
+                    symbol.address + symbol.size.saturating_sub(1),
+                ] {
+                    assert_eq!(
+                        parts.symbols.lookup(address),
+                        index.lookup(address),
+                        "{path} at {address:#x}"
+                    );
+                }
             }
         }
     }

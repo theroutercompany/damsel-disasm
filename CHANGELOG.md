@@ -16,7 +16,8 @@ GitHub prerelease conventions:
   beside the module (`<file>.damsel`, or `--project`) and otherwise by the
   file's ELF symbols. A file that was deleted or replaced on disk is
   reported and nothing is placed in it; a module file over 1 GiB (or past
-  4 GiB for one snapshot) is reported as over the limit and not read.
+  4 GiB for one snapshot) is reported as over the limit and not read,
+  and the symbol tables kept for one snapshot stay within 1 GiB.
   `damsel observe check` reports the tracing tools on `PATH`, the kernel
   settings that limit an unprivileged user, and what they allow; inside a
   user namespace it counts capabilities for that namespace only.
