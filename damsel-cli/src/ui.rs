@@ -43,15 +43,20 @@ const SESSION_TOKEN_HEADER: &str = "x-damsel-token";
 /// The page and its assets carry no secret, so they load without a token.
 const PAGE_ASSET_PATHS: [&str; 4] = ["/", "/app.js", "/styles.css", "/favicon.ico"];
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct UiConfig {
     pub(crate) port: u16,
     pub(crate) open_browser: bool,
+    /// An analysed project to bind for the life of the server.
+    pub(crate) project: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone)]
 struct AppState {
     store: Arc<ImageStore>,
+    /// The `project` member of the session answer: the project the server
+    /// was started with, or null.
+    project: Arc<serde_json::Value>,
 }
 
 /// Uploaded images, bounded by count and bytes (WEB-D17). The same bytes
@@ -67,6 +72,8 @@ struct StoreInner {
     images: HashMap<String, StoredImage>,
     clock: u64,
     total_bytes: usize,
+    /// The bound project's image: never evicted.
+    pinned: Option<String>,
 }
 
 struct StoredImage {
@@ -146,8 +153,31 @@ async fn project_functions(
         .get("limit")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(100);
+    // `from` and `to` ask for the functions of an address window: those
+    // that start in it, and the one that starts at or before `from`, which
+    // is the function `from` itself is in.
+    let window = match (query.get("from"), query.get("to")) {
+        (None, None) => None,
+        (from, to) => {
+            let parsed = |value: Option<&String>, default: u64| match value {
+                Some(text) => parse_address(text).ok(),
+                None => Some(default),
+            };
+            let (Some(from), Some(to)) = (parsed(from, 0), parsed(to, u64::MAX)) else {
+                return bad_request("invalid_args", "invalid `from` or `to` address");
+            };
+            let first = functions
+                .iter()
+                .map(|f| f.address)
+                .filter(|address| *address <= from)
+                .max()
+                .unwrap_or(from);
+            Some(first..=to)
+        }
+    };
     let filtered: Vec<_> = functions
         .into_iter()
+        .filter(|f| window.as_ref().is_none_or(|window| window.contains(&f.address)))
         .filter(|f| {
             query
                 .get("name")
@@ -395,7 +425,7 @@ impl ImageStore {
             let Some(oldest) = inner
                 .images
                 .iter()
-                .filter(|(id, _)| **id != image_id)
+                .filter(|(id, _)| **id != image_id && inner.pinned.as_ref() != Some(*id))
                 .min_by_key(|(_, stored)| stored.last_used)
                 .map(|(id, _)| id.clone())
             else {
@@ -405,6 +435,16 @@ impl ImageStore {
                 inner.total_bytes -= evicted.len;
             }
         }
+        (image_id, handle)
+    }
+
+    /// Store the image of the project the server is bound to. It stays
+    /// for the life of the server, whatever is uploaded later.
+    fn insert_pinned(&self, image: BinaryImage) -> (String, StoredImageHandle) {
+        let digest = self.digest(image.file_bytes());
+        let len = image.file_bytes().len();
+        let (image_id, handle) = self.insert(image, digest, len);
+        self.inner.lock().expect("image store lock").pinned = Some(image_id.clone());
         (image_id, handle)
     }
 
@@ -451,7 +491,88 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Check the project the server is asked to bind and load its binary, once.
+/// The answer is the `project` member of `GET /api/session`.
+fn bind_project(
+    store: &ImageStore,
+    project_dir: &std::path::Path,
+) -> Result<serde_json::Value, CliRunError> {
+    let not_found = || {
+        CliRunError::command(
+            "project_not_found",
+            format!(
+                "`{}` is not an analysed project; run `damsel analyze` first",
+                project_dir.display()
+            ),
+        )
+    };
+    // The full path: the id works on the project routes whatever directory
+    // the server was started in, and `--project .` names the project.
+    let Ok(project_dir) = project_dir.canonicalize() else {
+        return Err(not_found());
+    };
+    let project_dir = project_dir.as_path();
+    let db = project_dir.join("project.db");
+    if !db.is_file() || !damsel_project::is_project_store(&db) {
+        return Err(not_found());
+    }
+    let project = damsel_project::open_store(&db, damsel_project::Create::Existing, &open_meta())
+        .map_err(crate::commands::common::map_store_error)?;
+    let meta = damsel_project::ProjectStore::meta(&project).map_err(crate::commands::common::map_store_error)?;
+    let sources = damsel_project::ProjectStore::sources(&project).map_err(crate::commands::common::map_store_error)?;
+    let image = crate::load_project_image(project_dir)?;
+    let directory_name = project_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let file_name = sources
+        .iter()
+        .find_map(|source| source.label.clone())
+        .unwrap_or_else(|| {
+            directory_name
+                .strip_suffix(".damsel")
+                .unwrap_or(&directory_name)
+                .to_string()
+        });
+    let name = if meta.name.is_empty() {
+        file_name.clone()
+    } else {
+        meta.name
+    };
+    let (image_id, stored) = store.insert_pinned(image);
+    Ok(json!({
+        "id": project_dir.to_string_lossy(),
+        "name": name,
+        "sources": sources
+            .iter()
+            .map(|source| {
+                json!({
+                    "id": source.source_id,
+                    "kind": source.kind.as_str(),
+                    "label": source.label,
+                })
+            })
+            .collect::<Vec<_>>(),
+        "image": image_payload(&image_id, &file_name, &stored.image),
+    }))
+}
+
+async fn session(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(json!({ "project": *state.project }))
+}
+
 pub(crate) fn run(config: UiConfig) -> Result<(), CliRunError> {
+    // A project that cannot be served ends the command before anything
+    // listens or prints a URL.
+    let store = ImageStore::new();
+    let project = match &config.project {
+        Some(project_dir) => bind_project(&store, project_dir)?,
+        None => serde_json::Value::Null,
+    };
+    let state = AppState {
+        store: Arc::new(store),
+        project: Arc::new(project),
+    };
     // The watcher starts here, outside any runtime and before the URL is
     // printed, so a signal sent as soon as the URL appears is handled.
     let exit_on_stdin_eof =
@@ -463,21 +584,20 @@ pub(crate) fn run(config: UiConfig) -> Result<(), CliRunError> {
         .enable_all()
         .build()
         .map_err(|error| CliRunError::command("ui_runtime_error", error.to_string()))?
-        .block_on(run_async(config, stop_rx))
+        .block_on(run_async(config, state, stop_rx))
 }
 
 async fn run_async(
     config: UiConfig,
+    state: AppState,
     stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), CliRunError> {
-    let state = AppState {
-        store: Arc::new(ImageStore::new()),
-    };
     let app = Router::new()
         .route("/", get(index))
         .route("/app.js", get(app_js))
         .route("/styles.css", get(styles))
         .route("/favicon.ico", get(favicon))
+        .route("/api/session", get(session))
         .route("/api/images", post(upload_image))
         .route("/api/images/{image_id}/symbols", get(symbol_suggestions))
         .route("/api/images/{image_id}/disasm", post(disassemble_image))
@@ -493,7 +613,19 @@ async fn run_async(
             get(project_decompile),
         )
         .route("/api/projects/{project_id}/search", get(project_search))
+        .route(
+            "/api/projects/{project_id}/annotations",
+            get(list_annotations)
+                .post(add_annotation)
+                .delete(remove_annotation)
+                .layer(DefaultBodyLimit::max(MAX_ANNOTATION_BODY_BYTES)),
+        )
+        .route(
+            "/api/projects/{project_id}/annotations/undo",
+            post(undo_annotation),
+        )
         .route("/api/projects/{project_id}/strings", get(project_strings))
+        .route("/api/projects/{project_id}/resolve", get(project_resolve))
         .route(
             "/api/projects/{project_id}/summary/{function}",
             get(project_summary),
@@ -1143,12 +1275,679 @@ async fn project_summary(
     }
 }
 
+/// The longest `expr` the resolve route reads, in bytes.
+const MAX_RESOLVE_EXPR_BYTES: usize = 1024;
+
+/// GET /api/projects/{id}/resolve?address=0x.. or ?expr=.. — where an
+/// address is: the function that holds it, the offset into the function,
+/// the segment and the section.
+///
+/// `expr` is an address, a name, or one of them and `+` or `-` an offset.
+/// Addresses and offsets are `0x` hex or decimal. A name is the current
+/// name of a function (a rename included), else the symbol name of a
+/// renamed function, else a defined symbol of the image.
+///
+/// The answer:
+///
+/// ```json
+/// { "address": "0x..",
+///   "function": { "address": "0x..", "name": ..|null, "rename": ..|null,
+///                 "offset": "0x.." } | null,
+///   "segment": ..|null, "section": ..|null }
+/// ```
+///
+/// `name` is the symbol table's name and `rename` the project's rename,
+/// each null when there is none. `section` is the section's full name, as
+/// in the image payload (`__TEXT:__text`; `.text` in an ELF image). An ELF
+/// segment has no name: `segment` is `load` inside a `PT_LOAD` segment. An
+/// address in a segment but in no function or no section answers 200 with
+/// those members null. An address outside every segment and section of
+/// the image is a 404 `address_unmapped`: there is nothing to show at it.
+///
+/// Cost: one read of the seed and annotation facts (the same read as the
+/// functions route), and the image for the segments and sections, which
+/// the store does not hold in a form that needs no scan of all facts. The
+/// bound project's image is already loaded; any other project's binary is
+/// loaded for the request, like the pseudocode route does. The route
+/// writes nothing and does not open the navigation index.
+async fn project_resolve(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    // The parameters are checked before anything is read.
+    let invalid = |message: String| ApiError::from(CliRunError::invalid_args(message));
+    let (address, expr) = match (query.get("address"), query.get("expr")) {
+        (Some(text), None) | (None, Some(text)) if text.len() > MAX_RESOLVE_EXPR_BYTES => {
+            return Err(invalid(format!(
+                "the parameter is longer than {MAX_RESOLVE_EXPR_BYTES} bytes"
+            )));
+        }
+        (Some(address), None) => (Some(address), None),
+        (None, Some(expr)) if expr.trim().is_empty() => {
+            return Err(invalid("`expr` is empty".into()));
+        }
+        (None, Some(expr)) => (None, Some(expr)),
+        _ => return Err(invalid("pass exactly one of `address` and `expr`".into())),
+    };
+    let address = match address {
+        Some(text) => Some(resolve_number(text).ok_or_else(|| {
+            invalid("`address` must be 0x and hex digits, or decimal digits".into())
+        })?),
+        None => None,
+    };
+
+    let store = project_store(&project_id)?;
+    let mut functions = damsel_project::function_summaries(&store).map_err(store_failure)?;
+    // Sorted by address, then source: of two sources with a function at
+    // one address, the lowest source's function answers.
+    functions.dedup_by_key(|function| function.address);
+    let image = resolve_image(&state, &project_id)?;
+
+    let address = match (address, expr) {
+        (Some(address), _) => address,
+        (None, Some(expr)) => resolve_expr(expr, &|name| resolve_name(&functions, &image, name))?,
+        (None, None) => unreachable!("one of the two parameters is set"),
+    };
+
+    let section = image.section(address);
+    let segment = image
+        .segment(address)
+        .or_else(|| section.as_ref().and_then(|section| section.segment.clone()))
+        .filter(|name| !name.is_empty());
+    if segment.is_none() && section.is_none() {
+        return Err(ApiError::not_found(
+            "address_unmapped",
+            format!("{address:#x} is not inside any segment"),
+        ));
+    }
+
+    // The function that starts last at or before the address. Where the
+    // image has a size for the symbol at the start (ELF), the function
+    // ends at start + size. Otherwise it is taken to reach the next
+    // function start or the end of the section its start is in, whichever
+    // comes first. The stored bounds (`function_bound`) are not used: a
+    // bound ends at the first terminator, so the code of the function
+    // after its first return lies past it.
+    let index = functions.partition_point(|function| function.address <= address);
+    let function = index
+        .checked_sub(1)
+        .map(|index| &functions[index])
+        .filter(|function| {
+            let start = function.address;
+            match image.symbol_size(start) {
+                0 => {
+                    start == address
+                        || section
+                            .as_ref()
+                            .is_some_and(|section| section.range.contains(&start))
+                }
+                size => address - start < size,
+            }
+        });
+
+    Ok(Json(json!({
+        "address": format!("{address:#x}"),
+        "function": function.map(|function| {
+            // A rename that repeats the symbol's name reads as no rename.
+            let rename = function
+                .name
+                .as_ref()
+                .filter(|name| function.symbol_name.as_ref() != Some(name));
+            json!({
+                "address": format!("{:#x}", function.address),
+                "name": function.symbol_name,
+                "rename": rename,
+                "offset": format!("{:#x}", address - function.address),
+            })
+        }),
+        "segment": segment,
+        "section": section.map(|section| section.name),
+    })))
+}
+
+/// A number of the resolve route: `0x` and hex digits, or decimal digits,
+/// with no sign.
+fn resolve_number(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let (digits, radix) = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => (hex, 16),
+        None => (text, 10),
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(digits, radix).ok()
+}
+
+/// The image a resolve request reads segments, sections and symbols from.
+/// Local to the resolve route: the other project routes load Mach-O only.
+enum ResolveImage {
+    MachO(Arc<BinaryImage>),
+    Elf(Box<damsel_elf::ElfImage>),
+}
+
+/// The section that holds an address.
+struct ResolveSection {
+    /// The full name: `__TEXT:__text`, or `.text` in an ELF image.
+    name: String,
+    /// The segment the section names (Mach-O).
+    segment: Option<String>,
+    range: std::ops::Range<u64>,
+}
+
+impl ResolveImage {
+    fn section(&self, address: u64) -> Option<ResolveSection> {
+        match self {
+            Self::MachO(image) => image
+                .containing_section(address)
+                .map(|section| ResolveSection {
+                    name: section.full_name(),
+                    segment: Some(section.segment_name.clone()),
+                    range: section.address..section.address.saturating_add(section.size),
+                }),
+            // ELF sections can share an address: `.tbss` takes no bytes
+            // of the image's memory and lies over the section after it
+            // (`.init_array`), and a section that is not allocated has
+            // no address at all. Only allocated sections count; of two
+            // that hold the address, `.tbss` comes last, and a section
+            // with a known content kind comes before one without. The
+            // ELF image has no flag for TLS or no-bits sections, so the
+            // name stands in for it.
+            Self::Elf(image) => image
+                .sections
+                .iter()
+                .filter(|section| section.allocated)
+                .map(|section| {
+                    (
+                        section,
+                        section.address..section.address.saturating_add(section.size),
+                    )
+                })
+                .filter(|(_, range)| range.contains(&address))
+                .min_by_key(|(section, _)| {
+                    (
+                        section.name == ".tbss" || section.name.starts_with(".tbss."),
+                        section.kind == "other",
+                    )
+                })
+                .map(|(section, range)| ResolveSection {
+                    name: section.name.clone(),
+                    segment: None,
+                    range,
+                }),
+        }
+    }
+
+    /// The name of the segment that holds an address. An ELF segment has
+    /// no name: its kind is the answer, and only `load` segments map
+    /// addresses.
+    fn segment(&self, address: u64) -> Option<String> {
+        let holds = |start: u64, size: u64| (start..start.saturating_add(size)).contains(&address);
+        match self {
+            Self::MachO(image) => image
+                .segments()
+                .iter()
+                .find(|segment| holds(segment.address, segment.size))
+                .map(|segment| segment.name.clone()),
+            Self::Elf(image) => image
+                .segments
+                .iter()
+                .find(|segment| segment.kind == "load" && holds(segment.address, segment.size))
+                .map(|segment| segment.kind.clone()),
+        }
+    }
+
+    /// The largest size the image has for a defined symbol at `address`;
+    /// 0 when it has none (Mach-O symbols have no size).
+    fn symbol_size(&self, address: u64) -> u64 {
+        let sizes: Box<dyn Iterator<Item = u64> + '_> = match self {
+            Self::MachO(image) => Box::new(
+                image
+                    .symbols()
+                    .iter()
+                    .filter(move |symbol| symbol.defined && symbol.address == address)
+                    .map(|symbol| symbol.size),
+            ),
+            Self::Elf(image) => Box::new(
+                image
+                    .symbols
+                    .iter()
+                    .filter(move |symbol| symbol.defined && symbol.address == address)
+                    .map(|symbol| symbol.size),
+            ),
+        };
+        sizes.max().unwrap_or(0)
+    }
+
+    /// The addresses of the defined symbols with this name. An ELF symbol
+    /// counts only when its address lies in an allocated section: the
+    /// value of a TLS symbol is an offset into the TLS block and that of
+    /// an absolute symbol is no address.
+    fn symbol_addresses(&self, name: &str) -> Vec<u64> {
+        match self {
+            Self::MachO(image) => image
+                .symbols()
+                .iter()
+                .filter(|symbol| symbol.defined && symbol.name == name)
+                .map(|symbol| symbol.address)
+                .collect(),
+            Self::Elf(image) => image
+                .symbols
+                .iter()
+                .filter(|symbol| symbol.defined && symbol.name == name)
+                .map(|symbol| symbol.address)
+                .filter(|address| {
+                    image.sections.iter().any(|section| {
+                        section.allocated
+                            && (section.address..section.address.saturating_add(section.size))
+                                .contains(address)
+                    })
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The image of a project for the resolve route: the bound project's
+/// image, which the server holds, or the project's binary loaded now.
+fn resolve_image(state: &AppState, project_id: &str) -> Result<ResolveImage, ApiError> {
+    if state.project["id"].as_str() == Some(project_id)
+        && let Some(image_id) = state.project["image"]["imageId"].as_str()
+        && let Some(stored) = state.store.get(image_id)
+    {
+        return Ok(ResolveImage::MachO(stored.image));
+    }
+    // The store opened but its binary cannot be read.
+    let failure = |error: CliRunError| {
+        let status = if error.code == "project_not_found" {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        ApiError {
+            status,
+            error: error.to_error_response(),
+        }
+    };
+    let project_dir = std::path::Path::new(project_id);
+    if let Some(crate::ProjectImageSource::File(target)) =
+        crate::project_image_source(project_dir).map_err(failure)?
+        && crate::is_elf_file(&target)
+    {
+        return damsel_elf::load(&target)
+            .map(|image| ResolveImage::Elf(Box::new(image)))
+            .map_err(|error| {
+                failure(CliRunError::command("unsupported_input", error.to_string()))
+            });
+    }
+    crate::load_project_image(project_dir)
+        .map(|image| ResolveImage::MachO(Arc::new(image)))
+        .map_err(failure)
+}
+
+/// The address a name stands for, or `None` for a name the project does
+/// not know. The current names of the functions come first (a rename is
+/// the current name), then the symbol names of renamed functions, then
+/// the defined symbols of the image. Like the annotation routes, a name
+/// that several addresses share in the first group that has it is refused
+/// (`ambiguous_function`) and not guessed.
+fn resolve_name(
+    functions: &[damsel_project::FunctionSummary],
+    image: &ResolveImage,
+    name: &str,
+) -> Result<Option<u64>, ApiError> {
+    // The one address of a group of candidates; none; or the refusal.
+    let one = |mut addresses: Vec<u64>| -> Result<Option<u64>, ApiError> {
+        addresses.sort_unstable();
+        addresses.dedup();
+        match addresses.as_slice() {
+            [] => Ok(None),
+            [address] => Ok(Some(*address)),
+            many => {
+                let shown: Vec<String> = many
+                    .iter()
+                    .take(8)
+                    .map(|address| format!("{address:#x}"))
+                    .collect();
+                Err(ApiError {
+                    status: StatusCode::BAD_REQUEST,
+                    error: output::ErrorResponse {
+                        code: "ambiguous_function",
+                        message: format!(
+                            "the name is at {} addresses; pass one of them",
+                            many.len()
+                        ),
+                        details: Some(shown.join(", ")),
+                    },
+                })
+            }
+        }
+    };
+    let functions_named = |name_of: fn(&damsel_project::FunctionSummary) -> Option<&str>| {
+        functions
+            .iter()
+            .filter(|function| name_of(function) == Some(name))
+            .map(|function| function.address)
+            .collect::<Vec<_>>()
+    };
+    if let Some(address) = one(functions_named(|function| function.name.as_deref()))? {
+        return Ok(Some(address));
+    }
+    if let Some(address) = one(functions_named(|function| function.symbol_name.as_deref()))? {
+        return Ok(Some(address));
+    }
+    one(image.symbol_addresses(name))
+}
+
+/// The address of a resolve expression. `name` answers a name's address.
+fn resolve_expr(
+    expr: &str,
+    name: &dyn Fn(&str) -> Result<Option<u64>, ApiError>,
+) -> Result<u64, ApiError> {
+    let invalid = |message: &str| ApiError::from(CliRunError::invalid_args(message));
+    let unknown = || ApiError::not_found("symbol_not_found", "the project has no such name");
+    // A number: `0x` and hex digits, or decimal digits. A rename may not
+    // start with `0x`, so that form is never a name.
+    let hex_led = |text: &str| text.starts_with("0x") || text.starts_with("0X");
+    let number_led = |text: &str| {
+        hex_led(text) || (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    let number =
+        |text: &str| resolve_number(text).ok_or_else(|| invalid("invalid number in `expr`"));
+
+    let expr = expr.trim();
+    if expr.is_empty() {
+        return Err(invalid("`expr` is empty"));
+    }
+    // A name can hold `+`, `-` and spaces (`-[Foo bar]`, `operator+`), so
+    // the whole text is tried as a name before it is split.
+    if !number_led(expr)
+        && let Some(address) = name(expr)?
+    {
+        return Ok(address);
+    }
+    // A sign and a number is not an address.
+    if let Some(rest) = expr.strip_prefix(['+', '-'])
+        && number_led(rest.trim())
+    {
+        return Err(invalid("`expr` starts with an operator"));
+    }
+    // The offset follows the last `+` or `-`. A `+` that the client did
+    // not percent-encode arrives as a space, so white space before a
+    // number reads as `+`. The answer is the base, the offset and whether
+    // the operator is `-`.
+    let offset_led = |text: &str| text.trim_start().starts_with(|c: char| c.is_ascii_digit());
+    let split = |text: &'_ str| -> Result<Option<(usize, usize, bool)>, ApiError> {
+        let operator = text
+            .char_indices()
+            .rev()
+            .find(|(index, c)| *index > 0 && matches!(c, '+' | '-'));
+        Ok(match operator {
+            Some((index, _)) if text[index + 1..].trim().is_empty() => {
+                return Err(invalid("`expr` ends with an operator"));
+            }
+            Some((index, c)) if offset_led(&text[index + 1..]) => {
+                Some((index, index + 1, c == '-'))
+            }
+            _ => text
+                .char_indices()
+                .rev()
+                .find(|(_, c)| c.is_whitespace())
+                .filter(|(index, _)| offset_led(&text[*index..]))
+                .map(|(index, _)| (index, index, false)),
+        })
+    };
+    let Some((base_end, offset_start, minus)) = split(expr)? else {
+        return if number_led(expr) {
+            number(expr)
+        } else {
+            Err(unknown())
+        };
+    };
+    let (base, offset) = (expr[..base_end].trim(), number(&expr[offset_start..])?);
+    let base = if number_led(base) {
+        number(base)?
+    } else if let Some(address) = name(base)? {
+        address
+    } else if base.ends_with(['+', '-']) || split(base)?.is_some() {
+        // `_main+-4`, `_main++4`, `_main+4+4`: one operator and one
+        // offset, no more.
+        return Err(invalid("`expr` takes one offset"));
+    } else {
+        return Err(unknown());
+    };
+    let address = if minus {
+        base.checked_sub(offset)
+    } else {
+        base.checked_add(offset)
+    };
+    address.ok_or_else(|| invalid("`expr` leaves the 64-bit address space"))
+}
+
 fn open_meta() -> damsel_project::AnalysisProjectMeta {
     damsel_project::AnalysisProjectMeta {
         project_id: damsel_project::ProjectId::new("ui"),
         name: String::new(),
         analyzer_version: env!("CARGO_PKG_VERSION").to_string(),
     }
+}
+
+/// The longest annotation value the server stores, in bytes.
+const MAX_ANNOTATION_BYTES: usize = 4096;
+
+/// The largest annotation request body: a value at its limit, JSON-escaped,
+/// with room for the other fields.
+const MAX_ANNOTATION_BODY_BYTES: usize = 32 * 1024;
+
+/// Who the server's annotation writes are attributed to.
+fn annotation_actor() -> String {
+    std::env::var("DAMSEL_ACTOR")
+        .ok()
+        .filter(|actor| !actor.is_empty())
+        .unwrap_or_else(|| "ui".to_string())
+}
+
+#[derive(Debug, Deserialize)]
+struct AnnotationRequest {
+    /// The function: `0xADDR` or its current name (a rename included).
+    function: String,
+    kind: String,
+    value: String,
+}
+
+fn project_store(project_id: &str) -> Result<damsel_project::StoreHandle, ApiError> {
+    let db = project_db(project_id)?;
+    damsel_project::open_store(&db, damsel_project::Create::Existing, &open_meta())
+        .map_err(|_| unknown_project())
+}
+
+fn store_failure(error: damsel_project::StoreError) -> ApiError {
+    let status = match &error {
+        damsel_project::StoreError::ProjectNotFound(_) => StatusCode::NOT_FOUND,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    ApiError {
+        status,
+        error: crate::commands::common::map_store_error(error).to_error_response(),
+    }
+}
+
+/// An annotation as the server's clients read it. `address` is set for an
+/// object that is an address (`function:0x...`).
+fn annotation_entry(
+    object: &damsel_project::ObjectId,
+    kind: damsel_project::AnnotationKind,
+    value: &str,
+    actor: &str,
+) -> serde_json::Value {
+    let address = object
+        .key()
+        .strip_prefix("0x")
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .map(|address| format!("{address:#x}"));
+    json!({
+        "object": object.as_str(),
+        "address": address,
+        "kind": kind.as_str(),
+        "value": value,
+        "actor": actor,
+    })
+}
+
+/// The function and kind an annotation request names. The function is
+/// `0x` and hex digits, or the current name of exactly one function.
+fn annotation_target(
+    store: &damsel_project::StoreHandle,
+    request: &AnnotationRequest,
+) -> Result<(damsel_project::ObjectId, damsel_project::AnnotationKind), ApiError> {
+    let kind = damsel_project::AnnotationKind::from_str(&request.kind).ok_or_else(|| {
+        ApiError::from(CliRunError::invalid_args(
+            "`kind` must be rename, comment or tag",
+        ))
+    })?;
+    let function = request.function.trim();
+    if let Some(hex) = function.strip_prefix("0x")
+        && !(hex.len() <= 16 && !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(CliRunError::invalid_args(format!("bad address: {function}")).into());
+    }
+    let object =
+        crate::commands::common::resolve_function_object(store, function).map_err(|error| {
+            let status = if error.code == "function_not_found" {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            ApiError {
+                status,
+                error: error.to_error_response(),
+            }
+        })?;
+    Ok((object, kind))
+}
+
+/// Refuse a value the server will not write: empty or padded with white
+/// space, over the size limit, or holding characters that do not show or
+/// that reorder text. A comment may have line breaks and tabs; a rename or
+/// tag is one line. A rename may not look like an address, which would hide
+/// the function behind another one's address.
+fn check_annotation_value(
+    kind: damsel_project::AnnotationKind,
+    value: &str,
+) -> Result<(), ApiError> {
+    let comment = matches!(kind, damsel_project::AnnotationKind::Comment);
+    let hidden = |c: char| {
+        (c.is_control() && !(comment && matches!(c, '\n' | '\t')))
+            || matches!(
+                c,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+    };
+    let address_like = matches!(kind, damsel_project::AnnotationKind::Rename)
+        && (value.starts_with("0x") || value.starts_with("0X"));
+    if value.is_empty()
+        || value.trim() != value
+        || value.len() > MAX_ANNOTATION_BYTES
+        || value.chars().any(hidden)
+        || address_like
+    {
+        return Err(CliRunError::invalid_args(format!(
+            "`value` must be 1 to {MAX_ANNOTATION_BYTES} bytes of visible text with no white \
+             space around it; a rename may not start with 0x"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+async fn list_annotations(
+    Path(project_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let store = project_store(&project_id)?;
+    let annotations = damsel_project::list_annotations(&store).map_err(store_failure)?;
+    let entries: Vec<_> = annotations
+        .iter()
+        .map(|record| {
+            annotation_entry(
+                &record.object_id,
+                record.kind,
+                &record.value,
+                &record.actor,
+            )
+        })
+        .collect();
+    Ok(Json(
+        json!({ "count": entries.len(), "annotations": entries }),
+    ))
+}
+
+async fn add_annotation(
+    Path(project_id): Path<String>,
+    Json(request): Json<AnnotationRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut store = project_store(&project_id)?;
+    let (object, kind) = annotation_target(&store, &request)?;
+    check_annotation_value(kind, &request.value)?;
+    // An address must be a function the project knows: a note on any
+    // other address would show nowhere.
+    let known = damsel_project::function_summaries(&store)
+        .map_err(store_failure)?
+        .iter()
+        .any(|function| format!("function:{:#x}", function.address) == object.as_str());
+    if !known {
+        return Err(ApiError::not_found(
+            "function_not_found",
+            format!("no function at `{}`", request.function.trim()),
+        ));
+    }
+    let actor = annotation_actor();
+    let stored = damsel_project::put_annotation(&mut store, &object, kind, &request.value, &actor)
+        .map_err(store_failure)?;
+    Ok(Json(json!({
+        "annotation": annotation_entry(&object, kind, &request.value, &actor),
+        "eventSeq": stored.event_seq,
+    })))
+}
+
+async fn remove_annotation(
+    Path(project_id): Path<String>,
+    Json(request): Json<AnnotationRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut store = project_store(&project_id)?;
+    // The value is matched as it is stored, whatever wrote it.
+    let (object, kind) = annotation_target(&store, &request)?;
+    let removed = damsel_project::remove_annotation(
+        &mut store,
+        &object,
+        kind,
+        &request.value,
+        &annotation_actor(),
+    )
+    .map_err(store_failure)?;
+    if !removed {
+        return Err(ApiError::not_found(
+            "annotation_not_found",
+            "this actor wrote no such annotation",
+        ));
+    }
+    Ok(Json(json!({ "removed": true })))
+}
+
+async fn undo_annotation(
+    Path(project_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut store = project_store(&project_id)?;
+    let undone = damsel_project::undo_last_annotation(&mut store, &annotation_actor())
+        .map_err(store_failure)?;
+    Ok(Json(json!({
+        "annotation": undone.as_ref().map(|record| {
+            annotation_entry(&record.object_id, record.kind, &record.value, &record.actor)
+        }),
+    })))
 }
 
 /// The `project.db` of the project at `project_id` (a `.damsel`
@@ -1255,7 +2054,12 @@ async fn upload_image(
             state.store.insert(image, digest, len)
         }
     };
-    let image = &stored.image;
+    Ok(Json(image_payload(&image_id, &file_name, &stored.image)))
+}
+
+/// What a client needs to start working with a stored image: the answer to
+/// an upload, and the `image` of a bound project.
+fn image_payload(image_id: &str, file_name: &str, image: &BinaryImage) -> serde_json::Value {
     let default_section = choose_default_section(image.sections());
     let sections = image
         .sections()
@@ -1273,15 +2077,14 @@ async fn upload_image(
             })
         })
         .collect::<Vec<_>>();
-
-    Ok(Json(json!({
+    json!({
         "imageId": image_id,
         "fileName": file_name,
-        "architecture": stored.image.architecture().to_string(),
-        "entryPoint": stored.image.entry_point().map(|address| format!("{address:#x}")),
+        "architecture": image.architecture().to_string(),
+        "entryPoint": image.entry_point().map(|address| format!("{address:#x}")),
         "sections": sections,
         "defaultSection": default_section,
-    })))
+    })
 }
 
 async fn symbol_suggestions(

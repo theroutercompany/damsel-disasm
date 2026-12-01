@@ -93,10 +93,6 @@ pub(crate) fn project_dir_for(target: &Path) -> PathBuf {
 /// not be empty at the end. Such derived files are deleted again, a bounded
 /// number of times; any other entry that appears stops the deletion.
 pub(crate) fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> {
-    const DB: &str = "project.db";
-    const SIDE_FILES: [&str; 3] = ["project.db-wal", "project.db-shm", "project.db-journal"];
-    // The navigation index is derived from the store and rebuilt on use.
-    const NAV_FILES: [&str; 4] = ["nav.db", "nav.db-wal", "nav.db-shm", "nav.db-journal"];
     // Finder view settings, written into any folder a user opens.
     const FINDER: &str = ".DS_Store";
     let refuse = |reason: String| {
@@ -152,14 +148,17 @@ pub(crate) fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> 
                 name.to_string_lossy()
             )));
         }
-        // A side file that a reader closed since the listing is gone.
-        if std::fs::symlink_metadata(entry.path())
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        // `metadata` follows a symlink and opens nothing.
+        let regular = std::fs::metadata(entry.path()).is_ok_and(|meta| meta.is_file());
+        // A side file that a reader closed since the listing is gone; a
+        // dangling symlink is still there and is refused.
+        if !regular
+            && std::fs::symlink_metadata(entry.path())
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         {
             continue;
         }
-        // `metadata` follows a symlink and opens nothing.
-        if !std::fs::metadata(entry.path()).is_ok_and(|meta| meta.is_file()) {
+        if !regular {
             return Err(refuse(format!(
                 "`{}` is not a regular file",
                 name.to_string_lossy()
@@ -220,9 +219,22 @@ pub(crate) fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> 
         remove_if_present(&path).map_err(io_error)?;
     }
 
-    // What a concurrent reader may have created since the listing: the
-    // index, the store's side files, or an empty store (opening a store
-    // that has just gone creates a zero-byte file). Only regular files.
+    remove_emptied_dir(project_dir)
+}
+
+/// The store, its SQLite side files and the navigation index files.
+const DB: &str = "project.db";
+const SIDE_FILES: [&str; 3] = ["project.db-wal", "project.db-shm", "project.db-journal"];
+// The navigation index is derived from the store and rebuilt on use.
+const NAV_FILES: [&str; 4] = ["nav.db", "nav.db-wal", "nav.db-shm", "nav.db-journal"];
+
+/// Removes a project directory whose checked files are gone. A concurrent
+/// reader may have created derived files in it since the check: the index,
+/// the store's side files, or an empty store (opening a store that has just
+/// gone creates a zero-byte file). Those regular files are deleted and the
+/// removal is tried again, a bounded number of times, while the directory
+/// is not empty. Any other entry stops it with nothing more deleted.
+fn remove_emptied_dir(project_dir: &Path) -> Result<(), CliRunError> {
     let derived = |entry: &std::fs::DirEntry| {
         let name = entry.file_name();
         let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
@@ -232,6 +244,20 @@ pub(crate) fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> 
             && (NAV_FILES.iter().any(|nav| name == *nav)
                 || SIDE_FILES.iter().any(|side| name == *side)
                 || (name == DB && meta.len() == 0))
+    };
+    let failed = |error: &dyn std::fmt::Display, entries: &[std::fs::DirEntry]| {
+        let left: Vec<String> = entries
+            .iter()
+            .map(|entry| format!("`{}`", entry.file_name().to_string_lossy()))
+            .collect();
+        CliRunError::command(
+            "store_error",
+            format!(
+                "failed to remove {}: {error}; it now holds {}",
+                project_dir.display(),
+                left.join(", ")
+            ),
+        )
     };
     const ATTEMPTS: u32 = 10;
     let mut attempt = 0;
@@ -246,24 +272,66 @@ pub(crate) fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> 
             .flatten()
             .collect();
         attempt += 1;
-        if entries.is_empty() || attempt > ATTEMPTS || !entries.iter().all(derived) {
-            let left: Vec<String> = entries
-                .iter()
-                .map(|entry| format!("`{}`", entry.file_name().to_string_lossy()))
-                .collect();
-            return Err(CliRunError::command(
-                "store_error",
-                format!(
-                    "failed to remove {}: {error}; it now holds {}",
-                    project_dir.display(),
-                    left.join(", ")
-                ),
-            ));
+        if error.kind() != std::io::ErrorKind::DirectoryNotEmpty
+            || attempt > ATTEMPTS
+            || !entries.iter().all(derived)
+        {
+            return Err(failed(&error, &entries));
         }
-        for entry in entries {
-            remove_if_present(&entry.path()).map_err(io_error)?;
+        for entry in &entries {
+            remove_if_present(&entry.path()).map_err(|e| failed(&e, &entries))?;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Removes the navigation index files of a project directory that holds no
+/// store or a zero-byte one: what a reader of the old project may have
+/// written into the directory after it was deleted, when the new analysis
+/// then failed. Left there, they would make every later refresh refuse the
+/// directory. Only regular files with the index's names; nothing beside a
+/// store with content.
+pub(crate) fn remove_orphan_index(project_dir: &Path) {
+    let no_store = match std::fs::symlink_metadata(project_dir.join(DB)) {
+        Ok(meta) => meta.is_file() && meta.len() == 0,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    if !no_store {
+        return;
+    }
+    for name in NAV_FILES {
+        let path = project_dir.join(name);
+        if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Calls [`remove_orphan_index`] when dropped before [`Self::committed`]:
+/// on every way out of an analysis that did not commit its facts.
+pub(crate) struct OrphanIndexCleanup<'a> {
+    project_dir: &'a Path,
+    committed: bool,
+}
+
+impl<'a> OrphanIndexCleanup<'a> {
+    pub(crate) fn new(project_dir: &'a Path) -> Self {
+        Self {
+            project_dir,
+            committed: false,
+        }
+    }
+
+    pub(crate) fn committed(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for OrphanIndexCleanup<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            remove_orphan_index(self.project_dir);
+        }
     }
 }
 
@@ -281,10 +349,23 @@ fn remove_if_present(path: &Path) -> std::io::Result<()> {
 /// stderr, naming the project, and the next use builds it.
 pub(crate) fn rebuild_nav_index(store: &damsel_project::StoreHandle, project_dir: &Path) {
     if let Err(error) = damsel_project::nav::rebuild(store) {
-        let error = error.to_string().replace('\n', " ");
+        // One line, whatever the directory name or the error holds.
+        let one_line = |text: String| -> String {
+            text.chars()
+                .flat_map(|ch| {
+                    let escaped: Vec<char> = if ch.is_control() {
+                        ch.escape_default().collect()
+                    } else {
+                        vec![ch]
+                    };
+                    escaped
+                })
+                .collect()
+        };
         eprintln!(
-            "warning: navigation index not built for {}: {error}",
-            project_dir.display()
+            "warning: navigation index not built for {}: {}",
+            one_line(project_dir.display().to_string()),
+            one_line(error.to_string())
         );
     }
 }
@@ -657,5 +738,109 @@ mod tests {
     #[test]
     fn parse_address_accepts_uppercase_hex_prefix() {
         assert_eq!(parse_address("0X1000004b0"), Ok(0x1000004b0));
+    }
+
+    fn temp_project(name: &str, files: &[(&str, &[u8])]) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("damsel-common-{name}-{nanos}.damsel"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, bytes) in files {
+            std::fs::write(dir.join(file), bytes).unwrap();
+        }
+        dir
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    const INDEX: [&str; 4] = ["nav.db", "nav.db-wal", "nav.db-shm", "nav.db-journal"];
+
+    #[test]
+    fn orphan_index_is_removed_beside_no_store_or_an_empty_one() {
+        for store in [None, Some(&b""[..])] {
+            let mut files: Vec<(&str, &[u8])> =
+                INDEX.iter().map(|name| (*name, &b"index"[..])).collect();
+            files.push(("notes.txt", b"mine"));
+            if let Some(bytes) = store {
+                files.push(("project.db", bytes));
+            }
+            let dir = temp_project("orphan", &files);
+            std::fs::create_dir(dir.join("nav.db-wal.d")).unwrap();
+            remove_orphan_index(&dir);
+            let mut expected = vec!["nav.db-wal.d".to_string(), "notes.txt".to_string()];
+            if store.is_some() {
+                expected.push("project.db".to_string());
+            }
+            expected.sort();
+            assert_eq!(names(&dir), expected);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn index_beside_a_store_is_kept() {
+        let dir = temp_project("kept", &[("project.db", b"SQLite"), ("nav.db", b"index")]);
+        remove_orphan_index(&dir);
+        assert_eq!(names(&dir), ["nav.db", "project.db"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_index_that_is_not_a_regular_file_is_kept() {
+        let dir = temp_project("not-regular", &[]);
+        std::fs::create_dir(dir.join("nav.db")).unwrap();
+        remove_orphan_index(&dir);
+        assert_eq!(names(&dir), ["nav.db"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emptied_directory_removal_deletes_only_derived_files() {
+        let dir = temp_project(
+            "derived",
+            &[
+                ("nav.db", b"index"),
+                ("nav.db-journal", b"j"),
+                ("project.db", b""),
+                ("project.db-wal", b"w"),
+            ],
+        );
+        remove_emptied_dir(&dir).unwrap();
+        assert!(!dir.exists());
+
+        for (unknown, bytes) in [("notes.txt", &b"mine"[..]), ("project.db", b"facts")] {
+            let dir = temp_project("unknown", &[("nav.db", b"index"), (unknown, bytes)]);
+            let error = remove_emptied_dir(&dir).unwrap_err();
+            assert_eq!(error.code, "store_error");
+            assert!(error.message.contains(unknown), "{}", error.message);
+            assert!(dir.join(unknown).exists(), "{unknown} was deleted");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_in_a_project_is_refused() {
+        let dir = temp_project("dangling", &[]);
+        std::os::unix::fs::symlink(dir.join("gone"), dir.join("nav.db-wal")).unwrap();
+        let error = remove_project_dir(&dir).unwrap_err();
+        assert_eq!(error.code, "not_a_project");
+        assert!(
+            error.message.contains("not a regular file"),
+            "{}",
+            error.message
+        );
+        assert!(std::fs::symlink_metadata(dir.join("nav.db-wal")).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

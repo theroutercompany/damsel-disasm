@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct InspectorPane: View {
@@ -23,6 +24,7 @@ struct InspectorPane: View {
                             values: instruction.structuredOperands ?? [],
                             describe: OperandText.description(of:)
                         )
+                        numberFormsSection(instruction)
                         payloadSection("Annotations", values: instruction.annotations)
                         recoveredValueSection(
                             instruction,
@@ -40,6 +42,14 @@ struct InspectorPane: View {
             }
         }
         .background(Color(nsColor: .underPageBackgroundColor))
+        // The jump buttons read the store for their target previews.
+        .environmentObject(store)
+        // The rows show their addresses in the chosen case (MAC-F21).
+        .environment(\.addressCase, addressCase)
+    }
+
+    private var addressCase: AddressCase {
+        store.preferences.addressCase
     }
 
     private var header: some View {
@@ -48,7 +58,7 @@ struct InspectorPane: View {
                 .font(.system(.caption, design: .monospaced).weight(.semibold))
                 .textCase(.uppercase)
                 .foregroundStyle(.secondary)
-            Text(store.selectedInstruction.map { "\($0.mnemonic) · \(DamselFormat.address($0.address))" } ?? "No selection")
+            Text(store.selectedInstruction.map { "\($0.mnemonic) · \(addressCase.address($0.address))" } ?? "No selection")
                 .font(.system(.headline, design: .monospaced))
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -85,7 +95,7 @@ struct InspectorPane: View {
 
     private func instructionSection(_ instruction: InstructionRow) -> some View {
         InspectorSection(title: "Instruction") {
-            DetailRow("Address", DamselFormat.address(instruction.address))
+            DetailRow("Address", addressCase.address(instruction.address))
             DetailRow("Opcode", DamselFormat.address(instruction.opcode))
             DetailRow("Rendered", instruction.rendered)
         }
@@ -286,6 +296,19 @@ struct InspectorPane: View {
         }
     }
 
+    /// MAC-F29: each immediate and target in its other forms.
+    @ViewBuilder
+    private func numberFormsSection(_ instruction: InstructionRow) -> some View {
+        let subjects = NumberFormats.subjects(for: instruction)
+        if !subjects.isEmpty {
+            InspectorSection(title: "Number Forms") {
+                ForEach(Array(subjects.enumerated()), id: \.offset) { _, subject in
+                    NumberFormsRow(subject: subject)
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     private func analysisSection(_ analysis: AnalysisPayload?) -> some View {
         if let analysis {
@@ -418,6 +441,7 @@ private struct InspectorEmptyState: View {
 }
 
 private struct ReferenceRow: View {
+    @Environment(\.addressCase) private var addressCase
     let reference: InstructionReference
     let jump: (UInt64) -> Void
 
@@ -428,11 +452,12 @@ private struct ReferenceRow: View {
                 .foregroundStyle(.secondary)
 
             if let target = reference.target {
-                Button(DamselFormat.address(target)) {
+                Button(addressCase.address(target)) {
                     jump(target)
                 }
                 .font(.system(.caption, design: .monospaced))
                 .buttonStyle(.borderless)
+                .targetPreview(target)
             }
 
             if let symbol = reference.symbol ?? reference.label {
@@ -455,6 +480,7 @@ private struct LabeledTargetUse: Identifiable {
 }
 
 private struct TargetUseRow: View {
+    @Environment(\.addressCase) private var addressCase
     let row: LabeledTargetUse
     let jump: (UInt64) -> Void
 
@@ -464,14 +490,15 @@ private struct TargetUseRow: View {
                 .font(.system(.caption, design: .monospaced).weight(.semibold))
                 .foregroundStyle(.secondary)
 
-            Button(DamselFormat.address(row.use.targetAddress)) {
+            Button(addressCase.address(row.use.targetAddress)) {
                 jump(row.use.targetAddress)
             }
             .font(.system(.caption, design: .monospaced))
             .buttonStyle(.borderless)
-            .help("Jump to \(DamselFormat.address(row.use.targetAddress))")
+            .help("Jump to \(addressCase.address(row.use.targetAddress))")
+            .targetPreview(row.use.targetAddress)
 
-            Text("from \(DamselFormat.address(row.use.instructionAddress))")
+            Text("from \(addressCase.address(row.use.instructionAddress))")
                 .font(.system(.caption2, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -488,6 +515,7 @@ private struct LabeledIndirectControlUse: Identifiable {
 }
 
 private struct IndirectControlRow: View {
+    @Environment(\.addressCase) private var addressCase
     let row: LabeledIndirectControlUse
     let jump: (UInt64) -> Void
 
@@ -498,12 +526,13 @@ private struct IndirectControlRow: View {
                 .foregroundStyle(.secondary)
 
             if let resolvedTarget = row.use.resolvedTarget {
-                Button(DamselFormat.address(resolvedTarget)) {
+                Button(addressCase.address(resolvedTarget)) {
                     jump(resolvedTarget)
                 }
                 .font(.system(.caption, design: .monospaced))
                 .buttonStyle(.borderless)
-                .help("Jump to \(DamselFormat.address(resolvedTarget))")
+                .help("Jump to \(addressCase.address(resolvedTarget))")
+                .targetPreview(resolvedTarget)
             } else {
                 Text("unresolved")
                     .font(.system(.caption, design: .monospaced))
@@ -519,6 +548,7 @@ private struct IndirectControlRow: View {
 }
 
 private struct IncomingXrefRow: View {
+    @Environment(\.addressCase) private var addressCase
     let row: AnalysisXrefUse
     let jump: (UInt64) -> Void
 
@@ -528,14 +558,15 @@ private struct IncomingXrefRow: View {
                 .font(.system(.caption, design: .monospaced).weight(.semibold))
                 .foregroundStyle(.secondary)
 
-            Button(DamselFormat.address(row.sourceAddress)) {
+            Button(addressCase.address(row.sourceAddress)) {
                 jump(row.sourceAddress)
             }
             .font(.system(.caption, design: .monospaced))
             .buttonStyle(.borderless)
-            .help("Jump to source \(DamselFormat.address(row.sourceAddress))")
+            .help("Jump to source \(addressCase.address(row.sourceAddress))")
+            .targetPreview(row.sourceAddress)
 
-            Text("targets \(DamselFormat.address(row.targetAddress))")
+            Text("targets \(addressCase.address(row.targetAddress))")
                 .font(.system(.caption2, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -544,6 +575,7 @@ private struct IncomingXrefRow: View {
 }
 
 private struct ImportUseRow: View {
+    @Environment(\.addressCase) private var addressCase
     let use: AnalysisImportUse
     let jump: (UInt64) -> Void
 
@@ -555,12 +587,13 @@ private struct ImportUseRow: View {
                     .foregroundStyle(.secondary)
 
                 if let address = use.address {
-                    Button(DamselFormat.address(address)) {
+                    Button(addressCase.address(address)) {
                         jump(address)
                     }
                     .font(.system(.caption, design: .monospaced))
                     .buttonStyle(.borderless)
-                    .help("Jump to \(DamselFormat.address(address))")
+                    .help("Jump to \(addressCase.address(address))")
+                    .targetPreview(address)
                 } else {
                     Text("unresolved")
                         .font(.system(.caption, design: .monospaced))
@@ -667,6 +700,7 @@ private struct CacheLinkUseRow: View {
 }
 
 private struct ObjCReferenceRow: View {
+    @Environment(\.addressCase) private var addressCase
     let use: AnalysisObjCReferenceUse
     let jump: (UInt64) -> Void
 
@@ -685,20 +719,22 @@ private struct ObjCReferenceRow: View {
             }
 
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Button("target \(DamselFormat.address(use.targetAddress))") {
+                Button("target \(addressCase.address(use.targetAddress))") {
                     jump(use.targetAddress)
                 }
                 .font(.system(.caption2, design: .monospaced))
                 .buttonStyle(.borderless)
-                .help("Jump to \(DamselFormat.address(use.targetAddress))")
+                .help("Jump to \(addressCase.address(use.targetAddress))")
+                .targetPreview(use.targetAddress)
 
                 if let resolvedAddress = use.resolvedAddress, resolvedAddress != use.targetAddress {
-                    Button("resolved \(DamselFormat.address(resolvedAddress))") {
+                    Button("resolved \(addressCase.address(resolvedAddress))") {
                         jump(resolvedAddress)
                     }
                     .font(.system(.caption2, design: .monospaced))
                     .buttonStyle(.borderless)
-                    .help("Jump to \(DamselFormat.address(resolvedAddress))")
+                    .help("Jump to \(addressCase.address(resolvedAddress))")
+                    .targetPreview(resolvedAddress)
                 }
             }
 
@@ -733,6 +769,7 @@ private struct ObjCReferenceRow: View {
 }
 
 private struct JumpTableRow: View {
+    @Environment(\.addressCase) private var addressCase
     let table: AnalysisJumpTableUse
     let jump: (UInt64) -> Void
 
@@ -743,12 +780,13 @@ private struct JumpTableRow: View {
                     .font(.system(.caption, design: .monospaced).weight(.semibold))
                     .foregroundStyle(.secondary)
 
-                Button(DamselFormat.address(table.tableBase)) {
+                Button(addressCase.address(table.tableBase)) {
                     jump(table.tableBase)
                 }
                 .font(.system(.caption, design: .monospaced))
                 .buttonStyle(.borderless)
-                .help("Jump to \(DamselFormat.address(table.tableBase))")
+                .help("Jump to \(addressCase.address(table.tableBase))")
+                .targetPreview(table.tableBase)
             }
 
             Text("index \(table.indexRegister) · element \(table.elementSize) bytes")
@@ -763,6 +801,7 @@ private struct JumpTableRow: View {
 }
 
 private struct RecoveredValueRow: View {
+    @Environment(\.addressCase) private var addressCase
     let value: AnalysisRecoveredValueUse
 
     var body: some View {
@@ -772,7 +811,7 @@ private struct RecoveredValueRow: View {
                     .font(.system(.caption, design: .monospaced).weight(.semibold))
                     .foregroundStyle(.secondary)
 
-                Text(DamselFormat.address(value.value))
+                Text(addressCase.address(value.value))
                     .font(.system(.caption, design: .monospaced))
                     .textSelection(.enabled)
             }
@@ -789,6 +828,7 @@ private struct RecoveredValueRow: View {
 }
 
 private struct BasicBlockRow: View {
+    @Environment(\.addressCase) private var addressCase
     let block: BasicBlockSummary
     let outgoingEdges: [ControlFlowEdgeSummary]
     let incomingEdges: [ControlFlowEdgeSummary]
@@ -804,12 +844,13 @@ private struct BasicBlockRow: View {
                 Spacer(minLength: 8)
 
                 if let startAddress = block.startAddress {
-                    Button(DamselFormat.address(startAddress)) {
+                    Button(addressCase.address(startAddress)) {
                         jump(startAddress)
                     }
                     .font(.system(.caption, design: .monospaced))
                     .buttonStyle(.borderless)
-                    .help("Jump to \(DamselFormat.address(startAddress))")
+                    .help("Jump to \(addressCase.address(startAddress))")
+                    .targetPreview(startAddress)
                 }
             }
 
@@ -874,7 +915,7 @@ private struct BasicBlockRow: View {
     }
 
     private var blockRangeText: String {
-        let range = "\(DamselFormat.address(block.startAddress))..\(DamselFormat.address(block.endAddress))"
+        let range = "\(addressCase.address(block.startAddress))..\(addressCase.address(block.endAddress))"
         let instructionText = "\(block.instructionCount ?? 0) ins"
         let terminatorText = [block.terminatorMnemonic, block.terminatorKind]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -926,6 +967,7 @@ private struct BasicBlockRow: View {
 }
 
 private struct EdgeRow: View {
+    @Environment(\.addressCase) private var addressCase
     let edge: ControlFlowEdgeSummary
     let jump: (UInt64) -> Void
 
@@ -937,12 +979,13 @@ private struct EdgeRow: View {
                 .lineLimit(1)
 
             if let targetAddress = edge.targetAddress {
-                Button(DamselFormat.address(targetAddress)) {
+                Button(addressCase.address(targetAddress)) {
                     jump(targetAddress)
                 }
                 .font(.system(.caption2, design: .monospaced))
                 .buttonStyle(.borderless)
-                .help("Jump to \(DamselFormat.address(targetAddress))")
+                .help("Jump to \(addressCase.address(targetAddress))")
+                .targetPreview(targetAddress)
             } else {
                 Text("external")
                     .font(.system(.caption2, design: .monospaced))
@@ -955,7 +998,7 @@ private struct EdgeRow: View {
         var values = [
             edge.kind,
             "\(edge.fromBlock)->\(edge.toBlock.map(String.init) ?? "external")",
-            "@\(DamselFormat.address(edge.sourceAddress))",
+            "@\(addressCase.address(edge.sourceAddress))",
         ]
         if let via = edge.via, !via.isEmpty {
             values.append("via \(via)")
@@ -964,5 +1007,168 @@ private struct EdgeRow: View {
             values.append("back")
         }
         return values.joined(separator: " ")
+    }
+}
+
+/// One immediate or target with its forms (MAC-F29). Each form has a copy
+/// button and a Copy item in its context menu.
+private struct NumberFormsRow: View {
+    let subject: NumberSubject
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(subject.title)
+                .font(.system(.caption, design: .monospaced).weight(.semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            ForEach(Array(NumberFormats.forms(of: subject.value).enumerated()), id: \.offset) { _, form in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(form.label)
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 92, alignment: .leading)
+
+                    Text(form.text)
+                        .font(.system(.caption, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        copyToPasteboard(form.text)
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                    }
+                    .font(.system(.caption2))
+                    .buttonStyle(.borderless)
+                    .help("Copy \(form.label)")
+                    .accessibilityLabel("Copy \(form.label)")
+                }
+                .contextMenu {
+                    Button("Copy \(form.label)") {
+                        copyToPasteboard(form.text)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func copyToPasteboard(_ text: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        if !pasteboard.setString(text, forType: .string) {
+            NSSound.beep()
+        }
+    }
+}
+
+private extension View {
+    /// Shows the preview of `address` while the pointer rests on the view
+    /// (MAC-F17).
+    func targetPreview(_ address: UInt64) -> some View {
+        // The identity follows the address, so a row reused for another
+        // target starts without the old target's pending preview.
+        modifier(TargetPreviewHover(address: address)).id(address)
+    }
+}
+
+/// Requests the preview of a jump target after the pointer has rested on
+/// the button for a short time, and shows it in a popover until the
+/// pointer leaves. It selects nothing and records no navigation.
+private struct TargetPreviewHover: ViewModifier {
+    @EnvironmentObject private var store: WorkbenchStore
+    @Environment(\.addressCase) private var addressCase
+    let address: UInt64
+
+    @State private var hoverTask: Task<Void, Never>?
+    @State private var isPresented = false
+    @State private var preview: TargetPreview?
+    @State private var symbol: String?
+
+    func body(content: Content) -> some View {
+        content
+            .onHover { hovering in
+                hoverTask?.cancel()
+                hoverTask = nil
+                if hovering {
+                    hoverTask = Task { @MainActor in
+                        await showPreviewAfterDelay()
+                    }
+                } else {
+                    isPresented = false
+                }
+            }
+            .onDisappear {
+                hoverTask?.cancel()
+                hoverTask = nil
+            }
+            .popover(isPresented: $isPresented, arrowEdge: .leading) {
+                TargetPreviewPopover(address: address, symbol: symbol, preview: preview)
+                    .environment(\.addressCase, addressCase)
+            }
+    }
+
+    @MainActor
+    private func showPreviewAfterDelay() async {
+        try? await Task.sleep(nanoseconds: TargetPreviews.hoverDelayNanoseconds)
+        guard !Task.isCancelled else {
+            return
+        }
+        // Nothing is shown when the preview could not be loaded.
+        guard let loaded = await store.targetPreview(for: address), !Task.isCancelled else {
+            return
+        }
+        preview = loaded
+        symbol = TargetPreviews.symbol(for: address, in: store.disassembly)
+        isPresented = true
+    }
+}
+
+private struct TargetPreviewPopover: View {
+    @Environment(\.addressCase) private var addressCase
+    let address: UInt64
+    let symbol: String?
+    let preview: TargetPreview?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(symbol ?? addressCase.address(address))
+                .font(.system(.caption, design: .monospaced).weight(.semibold))
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            if symbol != nil {
+                Text(addressCase.address(address))
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+
+            Divider()
+
+            if let preview, !preview.instructions.isEmpty {
+                ForEach(preview.instructions) { row in
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text(addressCase.address(row.address))
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        Text(row.rendered)
+                            .font(.system(.caption, design: .monospaced))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+            } else {
+                Text("No instructions to preview at this address.")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .frame(minWidth: 280, maxWidth: 520, alignment: .leading)
     }
 }

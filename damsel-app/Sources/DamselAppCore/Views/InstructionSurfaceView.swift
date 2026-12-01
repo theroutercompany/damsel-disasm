@@ -29,6 +29,7 @@ struct InstructionSurfaceView: View {
                     .font(.system(.caption, design: .monospaced).weight(.semibold))
                     .textCase(.uppercase)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 Text(store.resultTitle)
                     .font(.system(.title3, design: .monospaced).weight(.semibold))
                     .lineLimit(1)
@@ -41,7 +42,11 @@ struct InstructionSurfaceView: View {
 
             Spacer(minLength: 12)
 
+            // The controls take the room first and shrink to their
+            // smallest widths in a narrow pane. The title is cut short
+            // in what is left (MAC-F07).
             headerControls
+                .layoutPriority(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 18)
@@ -82,7 +87,7 @@ struct InstructionSurfaceView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .frame(width: 190, alignment: .trailing)
+                .frame(minWidth: 0, maxWidth: 190, alignment: .trailing)
                 .help(store.selectedRouteClipboardText ?? "Run disassembly or select an instruction to create a route")
         }
     }
@@ -133,28 +138,135 @@ struct InstructionSurfaceView: View {
     private static let maxStackMenuEntries = 20
 
     private var instructionFilterControls: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "line.3.horizontal.decrease.circle")
-                .foregroundStyle(.secondary)
-            TextField("Filter", text: $store.instructionFilterText)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(.caption, design: .monospaced))
-                .frame(width: 180)
-                .focused($focusedField, equals: .filter)
-
-            if !store.instructionFilterText.isEmpty {
-                Button {
-                    store.clearInstructionFilter()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
+        // The match count sits under the field so the title keeps its room
+        // in a narrow window.
+        VStack(alignment: .trailing, spacing: 2) {
+            HStack(spacing: 8) {
+                Picker("Search mode", selection: $store.instructionSearchMode) {
+                    ForEach(InstructionSearchMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .help("Clear instruction filter")
-                .accessibilityLabel("Clear instruction filter")
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .labelsHidden()
+                .fixedSize()
+                .help("Filter hides the rows that do not match. Find keeps every row and marks the matches.")
+
+                savedQueriesMenu
+
+                TextField(store.instructionSearchMode.title, text: $store.instructionFilterText)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.caption, design: .monospaced))
+                    .frame(minWidth: 80, idealWidth: 180, maxWidth: 180)
+                    .focused($focusedField, equals: .filter)
+                    .onSubmit {
+                        submitQuery()
+                    }
+
+                if !store.instructionFilterText.isEmpty {
+                    Button {
+                        store.clearInstructionFilter()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help("Clear instruction filter")
+                    .accessibilityLabel("Clear instruction filter")
+                }
+            }
+
+            if let status = store.findStatusText {
+                Text(status)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .help("Find Next (Cmd-G) and Find Previous (Shift-Cmd-G) step through the matches.")
+                    .accessibilityLabel("Find matches: \(status)")
             }
         }
         .disabled(!hasInstructions)
+    }
+
+    /// Return remembers the query. In Find mode it also goes to the
+    /// next match.
+    private func submitQuery() {
+        store.submitInstructionQuery()
+        if store.instructionSearchMode == .find {
+            store.selectFindMatch(.next)
+        }
+    }
+
+    /// The recent and the pinned queries (MAC-F20).
+    private var savedQueriesMenu: some View {
+        Menu {
+            savedQueryItems
+        } label: {
+            Image(
+                systemName: store.instructionSearchMode == .find
+                    ? "magnifyingglass"
+                    : "line.3.horizontal.decrease.circle"
+            )
+        }
+        .menuStyle(.button)
+        .buttonStyle(.borderless)
+        .fixedSize()
+        .help("Recent and pinned queries")
+        .accessibilityLabel("Recent and pinned queries")
+    }
+
+    @ViewBuilder
+    private var savedQueryItems: some View {
+        let saved = store.savedQueries
+        let recent = saved.unpinnedRecent
+        let current = store.instructionFilterText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !saved.pinned.isEmpty {
+            Section("Pinned") {
+                ForEach(saved.pinned, id: \.self) { query in
+                    Button(query) {
+                        store.applySavedQuery(query)
+                    }
+                }
+            }
+        }
+        if !recent.isEmpty {
+            Section("Recent") {
+                ForEach(recent, id: \.self) { query in
+                    Button(query) {
+                        store.applySavedQuery(query)
+                    }
+                }
+            }
+        }
+        if saved.pinned.isEmpty && recent.isEmpty {
+            Button("No saved queries") {}
+                .disabled(true)
+        }
+
+        Divider()
+
+        if !current.isEmpty && !saved.isPinned(current) {
+            Button {
+                store.pinQuery(current)
+            } label: {
+                Text(verbatim: "Pin \"\(current)\"")
+            }
+        }
+        if !saved.pinned.isEmpty {
+            Menu("Unpin") {
+                ForEach(saved.pinned, id: \.self) { query in
+                    Button(query) {
+                        store.unpinQuery(query)
+                    }
+                }
+            }
+        }
+        Button("Clear Recent Queries") {
+            store.clearRecentQueries()
+        }
+        .disabled(saved.recent.isEmpty)
     }
 
     private var hasInstructions: Bool {
@@ -170,6 +282,10 @@ struct InstructionSurfaceView: View {
                 selectedAddress: store.selectedInstructionAddress,
                 revealRequest: store.selectionRevealRequest,
                 architecture: store.loadedImage?.architecture,
+                findMatches: store.findMatches,
+                bookmarkNames: store.bookmarks.namesByAddress,
+                showsLabels: store.showsSymbolLabels,
+                style: store.preferences.listingStyle,
                 onSelect: { instruction in
                     store.selectInstruction(instruction)
                 },
@@ -184,6 +300,12 @@ struct InstructionSurfaceView: View {
                 },
                 onShowTargetInHex: { instruction in
                     Task { _ = await store.showTargetInHex(of: instruction) }
+                },
+                onToggleBookmark: { instruction in
+                    store.toggleBookmark(on: instruction)
+                },
+                onRenameBookmark: { instruction in
+                    BookmarkRenamePrompt.renameBookmark(at: instruction.address, in: store)
                 }
             )
         } else if store.disassembly?.instructions.isEmpty == false {

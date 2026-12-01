@@ -32,6 +32,9 @@ pub struct FunctionSummary {
     /// Best name: from the lexicographically smallest `symbol_table` seed
     /// payload (deterministic when several symbols share an address).
     pub name: Option<String>,
+    /// The name from the symbol table alone: what `name` is without a
+    /// user rename.
+    pub symbol_name: Option<String>,
     /// Seed sources contributing to this function, sorted, deduplicated.
     pub seeds: Vec<String>,
 }
@@ -85,6 +88,7 @@ pub fn function_summaries(store: &impl ProjectStore) -> Result<Vec<FunctionSumma
                 address,
                 source_id: fact.source_id,
                 name: None,
+                symbol_name: None,
                 seeds: Vec::new(),
             });
         let tag = seed_tag(&fact.payload);
@@ -106,6 +110,7 @@ pub fn function_summaries(store: &impl ProjectStore) -> Result<Vec<FunctionSumma
     for summary in by_key.values_mut() {
         summary.seeds.sort();
         summary.seeds.dedup();
+        summary.symbol_name = summary.name.clone();
     }
 
     // User renames (`user_v1` annotations) override seed names: every

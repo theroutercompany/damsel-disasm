@@ -380,7 +380,7 @@ fn conditions_render_semantically() {
     assert_eq!(result_tests, 4, "resolved relational form: {text:#?}");
     // A tbnz bit test renders the mask.
     assert!(
-        text.iter().any(|l| l.contains("& (1 <<")),
+        text.iter().any(|l| l.starts_with("if ((w8 & 0x1) != 0)")),
         "bit-test form: {text:#?}"
     );
 }

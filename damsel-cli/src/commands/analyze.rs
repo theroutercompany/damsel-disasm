@@ -1,7 +1,7 @@
 use super::common::{
-    AnalysisProjectMetaShim, CliRunError, analyzer_version, load_image, looks_like_shared_cache,
-    map_cache_error, map_store_error, project_dir_for, project_json, rebuild_nav_index,
-    remove_project_dir, resolve_project_dir,
+    AnalysisProjectMetaShim, CliRunError, OrphanIndexCleanup, analyzer_version, load_image,
+    looks_like_shared_cache, map_cache_error, map_store_error, project_dir_for, project_json,
+    rebuild_nav_index, remove_project_dir, resolve_project_dir,
 };
 use crate::output;
 use clap::{Args, Subcommand};
@@ -93,6 +93,7 @@ pub(crate) fn handle_analyze(
         analyzer_version: analyzer_version().to_string(),
     };
     let db_path = project_dir.join("project.db");
+    let mut cleanup = OrphanIndexCleanup::new(&project_dir);
     let mut store =
         open_store(&db_path, damsel_project::Create::New, &meta).map_err(map_store_error)?;
     // One transaction per analysis (see the cache handler for rationale).
@@ -130,6 +131,7 @@ pub(crate) fn handle_analyze(
     let (outcome, xref_outcome, recovery_outcome, strings_outcome) = match analysis {
         Ok(values) => {
             store.commit_batch().map_err(map_store_error)?;
+            cleanup.committed();
             rebuild_nav_index(&store, &project_dir);
             values
         }
@@ -229,6 +231,7 @@ fn handle_analyze_cache_image(
         analyzer_version: analyzer_version().to_string(),
     };
     let db_path = project_dir.join("project.db");
+    let mut cleanup = OrphanIndexCleanup::new(&project_dir);
     let mut store = open_store(&db_path, Create::New, &meta).map_err(map_store_error)?;
     // One transaction for the whole analysis: WAL commits once instead of
     // once per fact. Large cache images emit >10^5 facts, and autocommit
@@ -270,6 +273,7 @@ fn handle_analyze_cache_image(
     let (outcome, xref_outcome, recovery_outcome, strings_outcome) = match analysis {
         Ok(values) => {
             store.commit_batch().map_err(map_store_error)?;
+            cleanup.committed();
             values
         }
         Err(error) => {
@@ -539,6 +543,7 @@ fn run_batch_target(
         analyzer_version: env!("CARGO_PKG_VERSION").to_string(),
     };
     let db_path = project_dir.join("project.db");
+    let mut cleanup = OrphanIndexCleanup::new(&project_dir);
     let Ok(mut store) = damsel_project::open_store(&db_path, damsel_project::Create::New, &meta)
     else {
         return Err(
@@ -575,6 +580,7 @@ fn run_batch_target(
         Ok(counts) => store
             .commit_batch()
             .map(|()| {
+                cleanup.committed();
                 rebuild_nav_index(&store, &project_dir);
                 counts
             })
@@ -637,6 +643,7 @@ fn handle_analyze_elf(
         name,
         analyzer_version: analyzer_version().to_string(),
     };
+    let mut cleanup = OrphanIndexCleanup::new(&project_dir);
     let mut store = open_store(
         &project_dir.join("project.db"),
         damsel_project::Create::New,
@@ -674,6 +681,7 @@ fn handle_analyze_elf(
     let (outcome, engine, strings_outcome) = match analysis {
         Ok(values) => {
             store.commit_batch().map_err(map_store_error)?;
+            cleanup.committed();
             rebuild_nav_index(&store, &project_dir);
             values
         }

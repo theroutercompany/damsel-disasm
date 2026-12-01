@@ -100,7 +100,8 @@ pub fn open(
 /// Fails with [`StoreError::ProjectNotFound`] unless `conn` holds a damsel
 /// project: a schema version and a `project_meta` row for `project_id`.
 fn require_project(conn: &Connection, path: &Path) -> Result<(), StoreError> {
-    let not_project = || StoreError::ProjectNotFound(format!("{} is not a damsel project", path.display()));
+    let not_project =
+        || StoreError::ProjectNotFound(format!("{} is not a damsel project", path.display()));
     let version: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|_| not_project())?;
@@ -609,7 +610,23 @@ impl SqliteStore {
     }
 
     fn intern_object(&mut self, source_id: i64, object_id: &ObjectId) -> Result<i64, StoreError> {
-        let existing: Option<i64> = self
+        // Insert first: an analysis interns millions of objects and nearly
+        // all are new. A row that exists is left as it is and looked up.
+        let added = self
+            .conn
+            .prepare_cached(
+                "INSERT INTO objects (source_id, kind, key) VALUES (?1, ?2, ?3)
+                 ON CONFLICT DO NOTHING",
+            )?
+            .execute(rusqlite::params![
+                source_id,
+                object_id.kind(),
+                object_id.key()
+            ])?;
+        if added == 1 {
+            return Ok(self.conn.last_insert_rowid());
+        }
+        Ok(self
             .conn
             .prepare_cached(
                 "SELECT object_id FROM objects WHERE source_id = ?1 AND kind = ?2 AND key = ?3",
@@ -617,15 +634,7 @@ impl SqliteStore {
             .query_row(
                 rusqlite::params![source_id, object_id.kind(), object_id.key()],
                 |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(id) = existing {
-            return Ok(id);
-        }
-        self.conn
-            .prepare_cached("INSERT INTO objects (source_id, kind, key) VALUES (?1, ?2, ?3)")?
-            .execute(rusqlite::params![source_id, object_id.kind(), object_id.key()])?;
-        Ok(self.conn.last_insert_rowid())
+            )?)
     }
 
     fn record_event(&self, kind: &str, payload: &str) -> Result<(), StoreError> {
@@ -736,6 +745,35 @@ impl TypedStore for SqliteStore {
     fn facts_for_source(&self, source_id: i64) -> Result<Vec<AnalysisFact>, StoreError> {
         self.facts_for_source_rows(source_id)
     }
+
+    fn fact_payloads(
+        &self,
+        source_id: i64,
+        kind: &str,
+        payload_prefix: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        // Bytes against bytes: no pattern syntax to escape, and a NUL in
+        // the text is a byte like any other.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT payload FROM facts
+             WHERE source_id = ?1 AND kind = ?2
+               AND (?3 = 0 OR substr(CAST(payload AS BLOB), 1, ?3) = ?4)",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![
+                source_id,
+                kind,
+                payload_prefix.len() as i64,
+                payload_prefix.as_bytes()
+            ],
+            |r| r.get::<_, String>(0),
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
 }
 
 impl SqliteStore {
@@ -763,22 +801,37 @@ impl SqliteStore {
     }
 
     fn put_fact_row(&mut self, fact: AnalysisFact) -> Result<(), StoreError> {
-        // Insert-only: a fact that matches an identity index is kept as it
-        // is (no update, so the event seq stays the only change marker).
-        // Source must exist (FK enforced, but fail with our typed error).
-        let exists: bool = self
+        let source_id = fact.source_id;
+        match self.insert_fact(fact) {
+            // The schema refuses a row of a source that does not exist.
+            // That check costs nothing on the way in; which rule refused
+            // is asked only now.
+            Err(StoreError::Sqlite(error))
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
+                    && !self.has_source(source_id)? =>
+            {
+                Err(StoreError::SourceNotFound(source_id))
+            }
+            other => other,
+        }
+    }
+
+    fn has_source(&self, source_id: i64) -> Result<bool, StoreError> {
+        Ok(self
             .conn
             .prepare_cached("SELECT COUNT(1) FROM sources WHERE source_id = ?1")?
-            .query_row(rusqlite::params![fact.source_id], |r| r.get::<_, i64>(0))
-            .map(|n| n > 0)?;
-        if !exists {
-            return Err(StoreError::SourceNotFound(fact.source_id));
-        }
+            .query_row(rusqlite::params![source_id], |r| r.get::<_, i64>(0))
+            .map(|n| n > 0)?)
+    }
+
+    fn insert_fact(&mut self, fact: AnalysisFact) -> Result<(), StoreError> {
+        // Insert-only: a fact that matches an identity index is kept as it
+        // is (no update, so the event seq stays the only change marker).
         let object_row = match &fact.object_id {
             Some(oid) => Some(self.intern_object(fact.source_id, oid)?),
             None => None,
         };
-        // One fact is three statements, and an analysis writes millions:
+        // One fact is two statements, and an analysis writes millions:
         // each is compiled once per connection.
         self.conn
             .prepare_cached(
