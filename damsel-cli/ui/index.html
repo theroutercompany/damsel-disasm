@@ -136,6 +136,7 @@
               <select id="filter-saved" aria-label="Saved filters"></select>
               <button class="tool-button" id="filter-remove" type="button" hidden>Delete</button>
               <button class="tool-button" id="hex-button" type="button" aria-pressed="false" aria-controls="hex-pane">Hex</button>
+              <button class="tool-button" id="pseudo-button" type="button" aria-pressed="false" aria-controls="pseudo-pane">Pseudocode</button>
               <button
                 class="tool-button"
                 id="settings-button"
@@ -199,6 +200,11 @@
           </section>
 
           <aside class="pane inspector-pane" data-component="inspector-pane">
+            <section class="pseudo-pane" id="pseudo-pane" aria-label="Pseudocode of the selected row's function" hidden>
+              <p class="micro-label" id="pseudo-title">Pseudocode</p>
+              <p class="pseudo-message" id="pseudo-message" hidden></p>
+              <ol class="pseudo-lines" id="pseudo-lines"></ol>
+            </section>
             <header class="pane-header">
               <div>
                 <p class="micro-label">Inspector</p>

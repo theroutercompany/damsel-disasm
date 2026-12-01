@@ -1078,6 +1078,8 @@ code,
 .settings-popover[hidden],
 .goto-overlay[hidden],
 .hex-pane[hidden],
+.pseudo-pane[hidden],
+.pseudo-message[hidden],
 .hex-message[hidden],
 .preview-popover[hidden] {
   display: none;
@@ -1221,6 +1223,77 @@ body[data-density="compact"] .instruction-target {
   color: var(--warning);
   font-size: 0.82rem;
   overflow-wrap: anywhere;
+}
+
+/* The pseudocode of the selected row's function. On a wide window app.js
+   lays it over the inspector column, so that it stays in view while the
+   page scrolls; the inspector is not shown meanwhile. */
+.pseudo-pane {
+  position: fixed;
+  z-index: 10;
+  box-sizing: border-box;
+  padding: 24px 18px 16px;
+  overflow: auto;
+  background: var(--background-weak);
+  border-left: 1px solid var(--border-weak);
+}
+
+.inspector-pane[data-pseudo="on"] > .pane-header,
+.inspector-pane[data-pseudo="on"] > .inspector-content {
+  visibility: hidden;
+}
+
+.pseudo-message {
+  margin: 12px 0 0;
+  color: var(--text-muted);
+}
+
+.pseudo-lines {
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
+  color: var(--text-strong);
+}
+
+.pseudo-lines li {
+  padding: 1px 8px;
+  border-left: 2px solid transparent;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.pseudo-lines li.has-row {
+  cursor: pointer;
+}
+
+.pseudo-lines li.has-row:hover {
+  background: var(--hover-strong);
+}
+
+.pseudo-lines li.is-block {
+  border-left-color: var(--highlight-edge);
+}
+
+.pseudo-lines li.is-exact,
+.pseudo-lines li.is-exact.has-row:hover {
+  border-left-color: var(--highlight-edge);
+  background: var(--highlight);
+}
+
+@media (max-width: 80rem) {
+  .pseudo-pane {
+    position: static;
+    max-height: 60vh;
+    border-left: 0;
+    border-bottom: 1px solid var(--border-weak);
+  }
+
+  .inspector-pane[data-pseudo="on"] > .pane-header,
+  .inspector-pane[data-pseudo="on"] > .inspector-content {
+    visibility: visible;
+  }
 }
 
 /* The bytes around the selected row. */
