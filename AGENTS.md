@@ -28,3 +28,5 @@ The tracked hook `hooks/pre-push` rejects local pushes to `main`. Install it wit
 ## Product scope
 
 `damsel` analyzes Mach-O (including dyld shared caches) and ELF64 on arm64, arm64e, and x86_64. PE/COFF and 32-bit ELF are out of scope. See `docs/adr/ADR-0003-cross-platform-re-scope.md`.
+
+Observing a running process (`damsel-observe`) is in scope as an optional layer over the static analysis, Linux first. It reuses existing tracing tools for collection where they do the job. See `docs/adr/ADR-0004-live-process-observation.md`.
