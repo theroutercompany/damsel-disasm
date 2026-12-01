@@ -43,15 +43,17 @@ optional layer over the static model.
    elsewhere.
 4. **No answer is better than a wrong one.** A static address is
    returned only when the process's mappings hold every segment of the
-   file where one load bias puts it, each at its own file offset, and
-   the address holds a byte that a segment loads from the file. Memory
-   with no file behind it, a deleted file, a mapping of a file that the
-   loader did not make, page padding, zero-filled memory and a file that
-   does not match its mappings are reported as such. One limit is
-   known: when every segment of a file lies at the same distance from
-   its file offset, a mapping of the whole file as data reads like a
-   loaded image. The address returned is then still the one that the
-   file's bytes at that place have.
+   file where one load bias puts it, each at its own file offset and
+   the code on a mapping that can be executed, and the address holds a
+   byte that a segment loads from the file. Memory with no file behind
+   it, a deleted file, page padding, zero-filled memory, the usual
+   mapping of a file as data and a file that does not match its
+   mappings are reported as such. An answer always means that the byte
+   at the address is the byte the file has at the static address. What
+   the memory map alone cannot prove is that the loader made the
+   mappings: other mappings of the file that hold every segment's bytes
+   at the right spacing, with the code executable, read like a loaded
+   image.
 5. **Starting or attaching is a command-line action.** The local web
    server may serve the data of a session the command line started. It
    gets no route that makes it attach to a process.

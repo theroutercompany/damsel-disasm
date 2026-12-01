@@ -509,9 +509,12 @@ fn two_touching_instances_of_one_file_each_have_their_own_bias() {
 #[test]
 fn fits_that_the_permissions_cannot_tell_apart_are_refused() {
     // The same eight mappings, as they would read if the program had
-    // made every one of them readable and writable only (edited: the
-    // permission column is changed by hand, nothing else).
-    let edited = TWICE_MAPS.replace("r--p", "rw-p").replace("r-xp", "rw-p");
+    // made every one of them readable, writable and executable (edited:
+    // the permission column is changed by hand, nothing else).
+    let edited = TWICE_MAPS
+        .replace("r--p", "rwxp")
+        .replace("r-xp", "rwxp")
+        .replace("rw-p", "rwxp");
     let regions = regions_of(&edited);
     let layout = twice_layout();
     assert_eq!(
@@ -524,7 +527,26 @@ fn fits_that_the_permissions_cannot_tell_apart_are_refused() {
 }
 
 #[test]
-fn one_instance_resolves_whatever_its_permissions_are() {
+fn an_image_whose_code_is_not_executable_does_not_resolve() {
+    // The price of asking for executable code: the same mappings with
+    // the execute permission taken away (edited by hand as above). No
+    // answer, where a single instance could have been placed.
+    let edited = TWICE_MAPS.replace("r-xp", "r--p");
+    let regions = regions_of(&edited);
+    assert_eq!(
+        resolve(&regions, 0x7f58_c3ad_35b0, &twice_layout()),
+        mismatch(0x7f58_c3ad_35b0, TWICE)
+    );
+    let edited = PROBE_MAPS.replace("r-xp 00000000 fe:00 688186", "r--p 00000000 fe:00 688186");
+    let regions = regions_of(&edited);
+    assert_eq!(
+        resolve(&regions, 0x560f_5d6c_a820, &probe_layout()),
+        mismatch(0x560f_5d6c_a820, PROBE)
+    );
+}
+
+#[test]
+fn one_instance_with_writable_code_and_executable_data_resolves() {
     // The probe's map as it would read after the program made its code
     // writable and its data executable (edited: the permission column is
     // changed by hand, nothing else). One fit exists, so it is taken.

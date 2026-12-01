@@ -82,8 +82,9 @@ fn file_byte_at<'a>(
 
 /// Whether `bias` puts every segment on mappings of the file of `like`
 /// that hold the segment's bytes: `None` when a segment's first or last
-/// byte is not mapped there from the right file offset. `Some(true)`
-/// when, in addition, executable segments and only those sit on
+/// byte is not mapped there from the right file offset, or when an
+/// executable segment starts on a mapping that cannot be executed.
+/// `Some(true)` when, in addition, only executable segments sit on
 /// executable mappings.
 fn fit(
     regions: &[MemoryRegion],
@@ -104,10 +105,21 @@ fn fit(
         if Some(offset) != segment.file_offset.checked_add(span) {
             return None;
         }
+        if segment.executable && !region.permissions.execute {
+            // Code has to be executable where it is loaded. A program
+            // may make data executable, so the reverse only breaks ties.
+            return None;
+        }
         permissions_agree &= region.permissions.execute == segment.executable;
     }
     Some(permissions_agree)
 }
+
+/// Most segments with file bytes that a table may have. Real files
+/// have a handful, and the kernel loads no executable with more than
+/// 73 program headers. Placing the segments costs time that grows with
+/// the square of their number, so a crafted table is refused instead.
+const MAX_SEGMENTS: usize = 1024;
 
 /// Static address of `address` in the file mapped there.
 ///
@@ -118,25 +130,32 @@ fn fit(
 /// of the instance. The mapping that holds `address` allows one bias
 /// per segment it could be the mapping of. A bias is accepted only when
 /// it puts every segment that has bytes in the file on a mapping of the
-/// same file, at the file offset of those bytes. This holds for an
-/// image the kernel or the dynamic loader mapped, whatever gaps lie
-/// between its mappings, and fails for a mapping of the file made for
-/// another purpose and for a layout that is not this file's.
+/// same file, at the file offset of those bytes, and every executable
+/// segment on a mapping that can be executed. This holds for an image
+/// the kernel or the dynamic loader mapped, whatever gaps lie between
+/// its mappings. It fails for a layout that is not this file's, and
+/// for the usual mapping of the file as data, which is not executable
+/// or does not hold the segments at their spacing.
 ///
 /// More than one bias can pass when instances of one file touch and
-/// their segments share a file page. Then the one that puts executable
-/// segments, and only those, on executable mappings is taken, and if
-/// that does not single one out the answer is `AmbiguousLayout`.
+/// their segments share a file page. Then the one that also keeps the
+/// other segments off executable mappings is taken, and if that does
+/// not single one out the answer is `AmbiguousLayout`.
 ///
 /// With the bias fixed, `address` must hold a byte that a segment loads
 /// from the file. Page padding and zero-filled memory are
 /// `OutsideSegments`.
 ///
-/// One limit remains. When every segment of a file lies at the same
-/// distance from its file offset, a mapping of the whole file as data
-/// cannot be told from a loaded image by the map alone. The static
-/// address returned is then still the one the file's bytes at that
-/// place have.
+/// What an answer means: the byte at `address` is the byte the file
+/// has at the returned static address. That always holds. What the map
+/// alone cannot prove is that the loader made the mappings: other
+/// mappings of the file that hold every segment's bytes at the right
+/// spacing, with the code executable, read like a loaded image. An
+/// executable copy of a whole file whose segments all lie at the same
+/// distance from their file offsets is the plain case.
+///
+/// An image whose code the program has made non-executable, or has
+/// partly unmapped, does not resolve.
 pub fn resolve(
     regions: &[MemoryRegion],
     address: u64,
@@ -159,6 +178,11 @@ pub fn resolve(
         .collect();
     if segments.is_empty() {
         return Err(ResolveError::NoLoadSegments);
+    }
+    if segments.len() > MAX_SEGMENTS {
+        return Err(ResolveError::TooManySegments {
+            count: segments.len(),
+        });
     }
 
     // Runtime address the start of the file would have if this mapping
