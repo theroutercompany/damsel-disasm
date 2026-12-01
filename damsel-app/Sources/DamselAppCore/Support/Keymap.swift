@@ -28,6 +28,8 @@ public enum KeymapConflict: Equatable, Sendable {
     case plainKey(String)
     /// The shortcut has neither Command nor Control.
     case needsModifier
+    /// The command keeps its default shortcut. The text names it.
+    case fixedCommand(String)
 
     /// True when moving the shortcut resolves the conflict.
     public var canMove: Bool {
@@ -54,6 +56,8 @@ public enum KeymapConflict: Equatable, Sendable {
             return reason
         case .needsModifier:
             return "\(keys) needs Command or Control. Without them the key is typed into the text fields, and the listing uses plain keys such as X."
+        case .fixedCommand(let item):
+            return "\(item) keeps its shortcut: the text fields undo and redo typing with the same keys."
         }
     }
 }
@@ -92,6 +96,9 @@ public enum KeymapRules {
         KeymapReservedShortcut(DamselCommandShortcut("3", modifiers: [.command, .shift]), use: "takes a screenshot"),
         KeymapReservedShortcut(DamselCommandShortcut("4", modifiers: [.command, .shift]), use: "takes a screenshot"),
         KeymapReservedShortcut(DamselCommandShortcut("5", modifiers: [.command, .shift]), use: "takes a screenshot"),
+        KeymapReservedShortcut(DamselCommandShortcut("3", modifiers: [.command, .control, .shift]), use: "copies a screenshot"),
+        KeymapReservedShortcut(DamselCommandShortcut("4", modifiers: [.command, .control, .shift]), use: "copies a screenshot"),
+        KeymapReservedShortcut(DamselCommandShortcut("/", modifiers: [.command, .shift]), use: "opens the search of the Help menu"),
         KeymapReservedShortcut(DamselCommandShortcut("q", modifiers: [.command, .shift]), use: "logs out"),
         KeymapReservedShortcut(DamselCommandShortcut("q", modifiers: [.command, .option, .shift]), use: "logs out"),
         KeymapReservedShortcut(DamselCommandShortcut("\u{1b}", modifiers: [.command, .option]), use: "opens Force Quit"),
@@ -119,6 +126,18 @@ public enum KeymapRules {
         KeymapReservedShortcut(DamselCommandShortcut("v"), use: "Paste in the Edit menu"),
         KeymapReservedShortcut(DamselCommandShortcut("a"), use: "Select All in the Edit menu"),
     ]
+
+    /// The commands whose shortcut cannot change, with their title and
+    /// menu. Undo and Redo also undo and redo the typing of a text field,
+    /// which knows only Cmd-Z and Shift-Cmd-Z.
+    public static let fixedCommands: [DamselCommandID: String] = [
+        .undoAnnotation: "Undo in the Edit menu",
+        .redoAnnotation: "Redo in the Edit menu",
+    ]
+
+    public static func isFixed(_ commandID: DamselCommandID) -> Bool {
+        fixedCommands[commandID] != nil
+    }
 
     /// The conflict of a shortcut with the rules, nil when it follows
     /// them. Other commands are not looked at.
@@ -382,10 +401,16 @@ public struct Keymap: Equatable, Sendable {
 
     /// Why the command cannot have the shortcut, nil when it can.
     public func conflict(for shortcut: DamselCommandShortcut, assigningTo commandID: DamselCommandID) -> KeymapConflict? {
+        if let item = KeymapRules.fixedCommands[commandID] {
+            return shortcut == self.shortcut(for: commandID) ? nil : .fixedCommand(item)
+        }
         if let conflict = KeymapRules.conflict(for: shortcut) {
             return conflict
         }
         if let other = command(using: shortcut, except: commandID) {
+            if let item = KeymapRules.fixedCommands[other] {
+                return .standardMenuItem(item)
+            }
             return .otherCommand(other)
         }
         return nil
@@ -432,6 +457,9 @@ public struct Keymap: Equatable, Sendable {
     }
 
     private mutating func set(_ shortcut: DamselCommandShortcut?, for commandID: DamselCommandID) {
+        guard !KeymapRules.isFixed(commandID) else {
+            return
+        }
         if shortcut == Self.defaultShortcut(for: commandID) {
             overrides[commandID] = nil
         } else if let shortcut {
@@ -467,6 +495,7 @@ public struct Keymap: Equatable, Sendable {
         if let stored = storedValue as? [String: Any] {
             for (rawID, rawValue) in stored {
                 guard let commandID = DamselCommandID(rawValue: rawID),
+                      !KeymapRules.isFixed(commandID),
                       let text = rawValue as? String
                 else {
                     continue

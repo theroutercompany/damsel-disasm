@@ -151,6 +151,57 @@ final class KeymapTests: XCTestCase {
         XCTAssertNil(keymap.shortcut(for: .copySelectedRow))
     }
 
+    /// Copying a screenshot and the search of the Help menu are macOS's.
+    func testScreenshotCopyAndHelpSearchAreReserved() {
+        let keys: [DamselCommandShortcut] = [
+            DamselCommandShortcut("3", modifiers: [.command, .control, .shift]),
+            DamselCommandShortcut("4", modifiers: [.command, .control, .shift]),
+            DamselCommandShortcut("/", modifiers: [.command, .shift]),
+        ]
+        for shortcut in keys {
+            guard case .systemReserved = KeymapRules.conflict(for: shortcut) else {
+                return XCTFail("\(shortcut.displayText) is not refused as reserved")
+            }
+        }
+    }
+
+    /// Undo and Redo keep Cmd-Z and Shift-Cmd-Z, because the text fields
+    /// undo typing with the same keys: no command takes them, they get no
+    /// other key, they cannot be cleared, and a stored entry is ignored.
+    @MainActor
+    func testUndoAndRedoKeepTheirShortcuts() {
+        let cmdZ = DamselCommandShortcut("z")
+        let shiftCmdZ = DamselCommandShortcut("z", modifiers: [.command, .shift])
+        var keymap = Keymap()
+
+        let taken = keymap.assign(cmdZ, to: .toggleBookmark, moving: true)
+        XCTAssertEqual(taken, .standardMenuItem("Undo in the Edit menu"))
+        XCTAssertEqual(taken?.canMove, false)
+        XCTAssertEqual(keymap.assign(shiftCmdZ, to: .toggleBookmark, moving: true), .standardMenuItem("Redo in the Edit menu"))
+
+        let moved = keymap.assign(cmdJ, to: .undoAnnotation, moving: true)
+        XCTAssertEqual(moved, .fixedCommand("Undo in the Edit menu"))
+        XCTAssertEqual(moved?.canMove, false)
+        XCTAssertEqual(
+            moved?.message(for: cmdJ),
+            "Undo in the Edit menu keeps its shortcut: the text fields undo and redo typing with the same keys."
+        )
+        keymap.clear(.redoAnnotation)
+        XCTAssertNil(keymap.reset(.undoAnnotation))
+        XCTAssertEqual(keymap, Keymap())
+        XCTAssertTrue(KeymapRules.isFixed(.undoAnnotation))
+        XCTAssertFalse(KeymapRules.isFixed(.toggleBookmark))
+
+        defaults.set(
+            ["edit.undo": "cmd+j", "edit.redo": "none"] as [String: Any],
+            forKey: KeymapStore.defaultsKey
+        )
+        let store = KeymapStore(defaults: defaults)
+        XCTAssertEqual(store.shortcut(for: .undoAnnotation), cmdZ)
+        XCTAssertEqual(store.shortcut(for: .redoAnnotation), shiftCmdZ)
+        XCTAssertTrue(store.current.overrides.isEmpty)
+    }
+
     /// Return and the arrow keys without Command or Control belong to the
     /// listing and the graph. With Command they can be shortcuts.
     func testKeysTheAppNeedsPlainAreRefused() {

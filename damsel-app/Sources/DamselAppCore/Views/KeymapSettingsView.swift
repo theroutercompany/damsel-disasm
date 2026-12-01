@@ -48,9 +48,12 @@ struct KeymapSettingsView: View {
                 .disabled(keymap.current.overrides.isEmpty)
             }
         }
-        .onDisappear {
-            stopRecording()
-            removeKeyMonitor()
+        // A grouped Form may take its rows off screen one by one while it
+        // scrolls, so the recording ends with its window, not with a row.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+            if let window = note.object as? NSWindow, window.windowNumber == recordingWindowNumber {
+                stopRecording()
+            }
         }
     }
 
@@ -58,7 +61,10 @@ struct KeymapSettingsView: View {
         let commandID = descriptor.id
         let isRecording = recordingID == commandID
         let isCustomized = keymap.current.isCustomized(commandID)
-        let recordHelp: String = isRecording
+        let isFixed = KeymapRules.isFixed(commandID)
+        let recordHelp: String = isFixed
+            ? "Undo and Redo keep their shortcuts: the text fields use the same keys"
+            : isRecording
             ? "Press the new keys, or Escape to end"
             : "Click to record a new shortcut"
         let shortcutName: String = descriptor.shortcut?.spokenText ?? "none"
@@ -87,6 +93,7 @@ struct KeymapSettingsView: View {
                         .fontWeight(isCustomized ? .semibold : .regular)
                         .frame(minWidth: 116)
                 }
+                .disabled(isFixed)
                 .help(recordHelp)
                 .accessibilityLabel(recordLabel)
                 Button {
@@ -97,7 +104,7 @@ struct KeymapSettingsView: View {
                     Image(systemName: "xmark.circle")
                 }
                 .buttonStyle(.borderless)
-                .disabled(descriptor.shortcut == nil)
+                .disabled(descriptor.shortcut == nil || isFixed)
                 .help("Clear the shortcut")
                 .accessibilityLabel("Clear the shortcut of \(descriptor.title)")
                 Button {
@@ -169,10 +176,10 @@ struct KeymapSettingsView: View {
     private func stopRecording() {
         recordingID = nil
         recordingWindowNumber = nil
+        removeKeyMonitor()
     }
 
-    /// The monitor stays while the section is on screen. It takes a key
-    /// only while a command is recorded.
+    /// The monitor is there only while a command is recorded.
     private func installKeyMonitor() {
         guard keyMonitor == nil else {
             return
