@@ -388,9 +388,12 @@ fn ensure_at(
     match result {
         Ok(status) => {
             if status == NavStatus::Rebuilt {
-                // Fold the build into the main file; a busy reader only
-                // delays this.
+                // Fold the build into the main file. This is housekeeping:
+                // with a reader on an older snapshot it is skipped, not
+                // waited for, and a later close or build does it.
+                conn.busy_timeout(Duration::ZERO)?;
                 let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+                conn.busy_timeout(BUSY_WAIT)?;
             }
             Ok((Nav { conn }, status))
         }
