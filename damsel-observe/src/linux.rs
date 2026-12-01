@@ -76,6 +76,11 @@ fn snapshot_in(root: &str, pid: u32) -> Result<ProcessSnapshot, ObserveError> {
             Err(error) => return Err(error),
         }
     }
+    if threads.is_empty() {
+        // A process has at least one thread: this one exited while it
+        // was being read.
+        return Err(ObserveError::ProcessNotFound { pid });
+    }
     Ok(ProcessSnapshot {
         pid,
         regions,
@@ -89,15 +94,15 @@ fn thread_snapshot(root: &str, pid: u32, tid: u32) -> Result<ThreadSnapshot, Obs
     let stat = read(&stat_path).map_err(|error| process_error(pid, stat_path, error))?;
     let stat = parse_thread_stat(&stat)?;
 
-    // Both files are optional detail: a kernel built without them, or a
-    // refused read, must not hide the thread.
+    // Both files are optional detail: a kernel built without them, a
+    // refused read, or a thread that exits right now must not hide a
+    // thread whose `stat` was just read.
     let switches = read(&format!("{base}/status"))
         .map(|text| parse_context_switches(&text))
         .unwrap_or_default();
     let activity = match read(&format!("{base}/syscall")) {
         Ok(text) => parse_syscall(&text)?,
-        Err(ReadError::Gone) => return Err(ObserveError::ProcessNotFound { pid }),
-        Err(ReadError::Denied | ReadError::Other(_)) => ThreadActivity::Unknown,
+        Err(_) => ThreadActivity::Unknown,
     };
     Ok(ThreadSnapshot {
         tid: stat.tid,

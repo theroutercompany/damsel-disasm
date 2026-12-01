@@ -60,12 +60,13 @@ pub struct MemoryRegion {
 }
 
 impl MemoryRegion {
+    /// Size in bytes; 0 for a region whose end is not above its start.
     pub fn len(&self) -> u64 {
-        self.end - self.start
+        self.end.saturating_sub(self.start)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.end == self.start
+        self.end <= self.start
     }
 
     pub fn contains(&self, address: u64) -> bool {

@@ -6,9 +6,10 @@
 //! collectors are platform-specific: [`snapshot`] reads `/proc` on Linux
 //! and returns [`ObserveError::UnsupportedPlatform`] elsewhere.
 //!
-//! Honest by construction: a static address is returned only when the
-//! mapping's own file offset confirms it, and every "no answer" names
-//! its reason.
+//! No answer is better than a wrong one: a static address is returned
+//! only when the process's mappings hold every segment of the file
+//! where one load bias puts it, and the address holds a byte that a
+//! segment loads from the file. Every "no answer" names its reason.
 
 mod elf;
 mod error;

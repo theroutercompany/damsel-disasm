@@ -508,6 +508,7 @@ name = "damsel-observe"
 version = "0.1.0"
 dependencies = [
  "damsel-elf",
+ "object",
  "serde",
  "serde_json",
  "tempfile",
