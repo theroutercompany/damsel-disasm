@@ -1423,9 +1423,11 @@ fn ui_project_resolve_a_data_symbol() {
     );
 }
 
-/// A function ends where its stored bound ends, not at the next function.
+/// A stored bound ends at the first terminator and is not the function's
+/// end: an address past it and before the next function start is still in
+/// the function.
 #[test]
-fn ui_project_resolve_honours_the_stored_function_bound() {
+fn ui_project_resolve_does_not_end_a_function_at_its_stored_bound() {
     let server = UiServer::spawn();
     let client = server.client();
     let dir = ResolveDir::new("bound");
@@ -1433,14 +1435,13 @@ fn ui_project_resolve_honours_the_stored_function_bound() {
     let url = dir.project(&server, "swift-sample", &bytes);
     // The bound of the function at 0x100000840 is 0x100000840-0x10000086c;
     // the next function starts at 0x100000870.
-    let (status, last) = resolve_at(&client, &url, &[("address", "0x100000868")]);
-    assert_eq!(status, 200, "{last}");
-    assert_eq!(last["function"]["address"], "0x100000840");
-    assert_eq!(last["function"]["offset"], "0x28");
-    let (status, past) = resolve_at(&client, &url, &[("address", "0x10000086c")]);
-    assert_eq!(status, 200, "{past}");
-    assert!(past["function"].is_null(), "{past}");
-    assert_eq!(past["section"], "__TEXT:__text");
+    for (address, offset) in [("0x100000868", "0x28"), ("0x10000086c", "0x2c")] {
+        let (status, body) = resolve_at(&client, &url, &[("address", address)]);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["function"]["address"], "0x100000840", "{body}");
+        assert_eq!(body["function"]["offset"], offset, "{body}");
+        assert_eq!(body["section"], "__TEXT:__text");
+    }
     let (status, next) = resolve_at(&client, &url, &[("address", "0x100000870")]);
     assert_eq!(status, 200, "{next}");
     assert_eq!(next["function"]["address"], "0x100000870");
@@ -1455,8 +1456,9 @@ fn ui_project_resolve_elf() {
     let client = server.client();
     let dir = ResolveDir::new("elf");
 
-    // A shared object with a `PT_LOAD` segment: `exported_func` at 0xe8,
-    // stored bound 0xe8-0xf3, `.text` 0xe8-0xf8.
+    // A shared object with a `PT_LOAD` segment: `exported_func` at 0xe8
+    // with size 15, its first `ret` at 0xf2 and its stored bound
+    // 0xe8-0xf3; `.text` is 0xe8-0xf8.
     let shared = dir.project(&server, "libfake.so.1", &damsel_elf::synth::shared_object());
     let (status, body) = resolve_at(&client, &shared, &[("expr", "exported_func+4")]);
     assert_eq!(status, 200, "{body}");
@@ -1476,10 +1478,19 @@ fn ui_project_resolve_elf() {
     );
     let (status, same) = resolve_at(&client, &shared, &[("address", "0xec")]);
     assert_eq!((status, &same), (200, &body));
-    let (status, padding) = resolve_at(&client, &shared, &[("address", "0xf4")]);
-    assert_eq!(status, 200, "{padding}");
-    assert!(padding["function"].is_null(), "{padding}");
-    assert_eq!(padding["section"], ".text");
+    // After the first `ret` and the stored bound, inside the symbol's size.
+    let (status, after_ret) = resolve_at(&client, &shared, &[("address", "0xf4")]);
+    assert_eq!(status, 200, "{after_ret}");
+    assert_eq!(
+        after_ret["function"]["name"], "exported_func",
+        "{after_ret}"
+    );
+    assert_eq!(after_ret["function"]["offset"], "0xc", "{after_ret}");
+    // Past the symbol's size, still in the section.
+    let (status, past) = resolve_at(&client, &shared, &[("address", "0xf7")]);
+    assert_eq!(status, 200, "{past}");
+    assert!(past["function"].is_null(), "{past}");
+    assert_eq!(past["section"], ".text");
     let (status, outside) = resolve_at(&client, &shared, &[("address", "0x100000")]);
     assert_eq!(status, 404, "{outside}");
     assert_eq!(outside["code"], "address_unmapped");
@@ -1514,4 +1525,21 @@ fn ui_project_resolve_elf() {
     assert!(function_at("0x4b").is_null());
     assert!(function_at("0x4e").is_null());
     assert_eq!(function_at("0x4f")["name"], "helper_func");
+    // A symbol whose value lies in no allocated section (as a TLS offset
+    // or an absolute symbol does) is not a name: `helper_func` moved to
+    // 0x4000.
+    let mut bytes = damsel_elf::synth::static_exec();
+    let symbol: Vec<u8> = [0x4fu64, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let at = bytes
+        .windows(symbol.len())
+        .position(|window| window == symbol)
+        .expect("the helper_func symbol");
+    bytes[at..at + 8].copy_from_slice(&0x4000u64.to_le_bytes());
+    let moved = dir.project(&server, "static-moved", &bytes);
+    let (status, body) = resolve_at(&client, &moved, &[("expr", "helper_func")]);
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["code"], "symbol_not_found");
+    let (status, body) = resolve_at(&client, &moved, &[("expr", "main_func")]);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["address"], "0x40");
 }

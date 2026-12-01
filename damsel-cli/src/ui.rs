@@ -1305,12 +1305,11 @@ const MAX_RESOLVE_EXPR_BYTES: usize = 1024;
 /// the image is a 404 `address_unmapped`: there is nothing to show at it.
 ///
 /// Cost: one read of the seed and annotation facts (the same read as the
-/// functions route), one read of the `function_bound` facts, and the
-/// image for the segments and sections, which the store does not hold in
-/// a form that needs no scan of all facts. The bound project's image is
-/// already loaded; any other project's binary is loaded for the request,
-/// like the pseudocode route does. The route writes nothing and does not
-/// open the navigation index.
+/// functions route), and the image for the segments and sections, which
+/// the store does not hold in a form that needs no scan of all facts. The
+/// bound project's image is already loaded; any other project's binary is
+/// loaded for the request, like the pseudocode route does. The route
+/// writes nothing and does not open the navigation index.
 async fn project_resolve(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
@@ -1363,32 +1362,29 @@ async fn project_resolve(
         ));
     }
 
-    // The function that starts last at or before the address. It ends at
-    // the end of its stored bound (`function_bound`, end exclusive) when
-    // the project has one. Without a bound it is taken to reach the next
+    // The function that starts last at or before the address. Where the
+    // image has a size for the symbol at the start (ELF), the function
+    // ends at start + size. Otherwise it is taken to reach the next
     // function start or the end of the section its start is in, whichever
-    // comes first. In both cases, where the image has a size for the
-    // symbol at the start (ELF), an address past that size is in no
-    // function.
+    // comes first. The stored bounds (`function_bound`) are not used: a
+    // bound ends at the first terminator, so the code of the function
+    // after its first return lies past it.
     let index = functions.partition_point(|function| function.address <= address);
-    let function = match index.checked_sub(1).map(|index| &functions[index]) {
-        Some(function) => {
+    let function = index
+        .checked_sub(1)
+        .map(|index| &functions[index])
+        .filter(|function| {
             let start = function.address;
-            let within_bound = match resolve_bound_end(&store, start)? {
-                Some(end) => address < end,
-                None => {
+            match image.symbol_size(start) {
+                0 => {
                     start == address
                         || section
                             .as_ref()
                             .is_some_and(|section| section.range.contains(&start))
                 }
-            };
-            let symbol_size = image.symbol_size(start);
-            let within_symbol = symbol_size == 0 || address - start < symbol_size;
-            (within_bound && within_symbol).then_some(function)
-        }
-        None => None,
-    };
+                size => address - start < size,
+            }
+        });
 
     Ok(Json(json!({
         "address": format!("{address:#x}"),
@@ -1422,27 +1418,6 @@ fn resolve_number(text: &str) -> Option<u64> {
         return None;
     }
     u64::from_str_radix(digits, radix).ok()
-}
-
-/// The exclusive end of the stored bound of the function at `start`, if
-/// the project has one (`0xSTART-0xEND|stop=..`). An empty or reversed
-/// range is no bound. Reads the `function_bound` facts only.
-fn resolve_bound_end(
-    store: &damsel_project::StoreHandle,
-    start: u64,
-) -> Result<Option<u64>, ApiError> {
-    let facts = damsel_project::ProjectStore::facts_of_kinds(store, &["function_bound"])
-        .map_err(store_failure)?;
-    let hex = |text: &str| u64::from_str_radix(text.trim_start_matches("0x"), 16).ok();
-    Ok(facts.iter().find_map(|fact| {
-        let object = fact.object_id.as_ref()?;
-        if hex(object.key())? != start {
-            return None;
-        }
-        let (from, to) = fact.payload.split('|').next()?.split_once('-')?;
-        let (from, to) = (hex(from)?, hex(to)?);
-        (from == start && to > from).then_some(to)
-    }))
 }
 
 /// The image a resolve request reads segments, sections and symbols from.
@@ -1545,7 +1520,10 @@ impl ResolveImage {
         sizes.max().unwrap_or(0)
     }
 
-    /// The addresses of the defined symbols with this name.
+    /// The addresses of the defined symbols with this name. An ELF symbol
+    /// counts only when its address lies in an allocated section: the
+    /// value of a TLS symbol is an offset into the TLS block and that of
+    /// an absolute symbol is no address.
     fn symbol_addresses(&self, name: &str) -> Vec<u64> {
         match self {
             Self::MachO(image) => image
@@ -1559,6 +1537,13 @@ impl ResolveImage {
                 .iter()
                 .filter(|symbol| symbol.defined && symbol.name == name)
                 .map(|symbol| symbol.address)
+                .filter(|address| {
+                    image.sections.iter().any(|section| {
+                        section.allocated
+                            && (section.address..section.address.saturating_add(section.size))
+                                .contains(address)
+                    })
+                })
                 .collect(),
         }
     }
