@@ -524,6 +524,17 @@ fn open_within_builds_and_opens_like_open() {
     make_stale(&db.parent().unwrap().join(nav::NAV_FILE));
     let rebuilt = nav::open_within(&store, budget).unwrap().expect("rebuilt");
     assert_ne!(rebuilt.state_key().unwrap(), key);
+    // The longest budget there is means the wait of `open`.
+    drop(rebuilt);
+    make_stale(&db.parent().unwrap().join(nav::NAV_FILE));
+    let rebuilt = nav::open_within(&store, Duration::MAX)
+        .unwrap()
+        .expect("rebuilt");
+    assert!(
+        nav::open_within(&store, Duration::from_secs(90 * 24 * 3600))
+            .unwrap()
+            .is_ok()
+    );
     // A zero budget still builds when nothing holds the file.
     drop(rebuilt);
     make_stale(&db.parent().unwrap().join(nav::NAV_FILE));
@@ -567,6 +578,7 @@ fn open_within_gives_up_at_its_budget() {
     let started = Instant::now();
     let answer = nav::open_within(&store, Duration::from_millis(300)).unwrap();
     assert_eq!(answer.err(), Some(NotReady::Busy));
+    assert!(started.elapsed() >= Duration::from_millis(250));
     assert!(started.elapsed() < Duration::from_secs(5));
     builder.execute_batch("ROLLBACK").unwrap();
 }
