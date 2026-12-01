@@ -1047,19 +1047,8 @@ async fn project_pseudocode(
         project_function_target(&function),
         Some(&project_id),
     )?;
-    let (sized, decodes) = fit_macho_function(&image, sized)?;
-    let decompiled = match sized.window() {
-        // The function by its start address, rendered as it is by the
-        // name of the symbol that starts there.
-        Some((start, length)) if decodes => crate::decompile_project_window(
-            &image,
-            start,
-            length,
-            sized.symbol.as_deref().unwrap_or(&function),
-        ),
-        _ => crate::decompile_project_function(&image, &function),
-    };
-    let decompiled = decompiled.map_err(|error| {
+    let sized = fit_macho_function(&image, sized)?;
+    let decompiled = sized.decompile(&image, &function).map_err(|error| {
         let status = if matches!(error.code, "function_not_found" | "symbol_not_found") {
             StatusCode::NOT_FOUND
         } else {
@@ -1251,7 +1240,7 @@ async fn project_cfg(
         project_function_target(&function),
         Some(&project_id),
     )?;
-    let (sized, _) = fit_macho_function(&image, sized)?;
+    let sized = fit_macho_function(&image, sized)?;
     let result = damsel_macho::disassemble_v2(&image, &sized.request(None))
         .map_err(|_| ApiError::not_found("function_not_found", function.clone()))?;
     if result.instructions.is_empty() {
@@ -1346,6 +1335,32 @@ impl MachoFunction {
         }
     }
 
+    /// The function decompiled as the decompile command does it: its
+    /// pseudocode, or the error of the command. `selector` is what the
+    /// request names the function with.
+    ///
+    /// A function the server sizes itself is decoded in its window only,
+    /// under the name of its symbol if it has one, also where the window
+    /// does not decode: a window shorter than an instruction is no
+    /// function, by its start address as by its name. The engine's window
+    /// for the address is the rest of the section, which nothing has
+    /// checked against the limits.
+    fn decompile(
+        &self,
+        image: &BinaryImage,
+        selector: &str,
+    ) -> Result<crate::commands::decompile::DecompiledFunction, CliRunError> {
+        match self.window() {
+            Some((start, length)) => crate::decompile_project_window(
+                image,
+                start,
+                length,
+                self.symbol.as_deref().unwrap_or(selector),
+            ),
+            None => crate::decompile_project_function(image, selector),
+        }
+    }
+
     /// The engine request that decodes the function, without annotations;
     /// with `cap`, at most that many instructions of it.
     fn request(&self, cap: Option<usize>) -> damsel_core::DisassemblyRequestV2 {
@@ -1433,21 +1448,22 @@ fn check_macho_function(image: &BinaryImage, function: &MachoFunction) -> Result
 /// `check_macho_function` for a function that is cut at the end of its
 /// stored bound where it is over the limits and the bound ends earlier,
 /// as on ELF: a function that may be cut is better than none. Returns the
-/// function as the route decodes it, and whether it decodes.
+/// function as the route decodes it. A function that does not decode is
+/// returned too: the route answers its own error for it.
 fn fit_macho_function(
     image: &BinaryImage,
     mut function: MachoFunction,
-) -> Result<(MachoFunction, bool), ApiError> {
+) -> Result<MachoFunction, ApiError> {
     match check_macho_function(image, &function) {
         Err(error) if error.error.code == "function_too_large" => {
             let Some(bound_length) = function.bound_length.take() else {
                 return Err(error);
             };
             function.length = Some(bound_length);
-            let decodes = check_macho_function(image, &function)?;
-            Ok((function, decodes))
+            check_macho_function(image, &function)?;
+            Ok(function)
         }
-        checked => checked.map(|decodes| (function, decodes)),
+        checked => checked.map(|_| function),
     }
 }
 
@@ -3102,19 +3118,23 @@ fn lift_image_function(
             .map(damsel_core::DisassemblyTarget::Address),
         None => Some(damsel_core::DisassemblyTarget::Symbol(selector.clone())),
     };
-    let sized = match checked {
+    let checked = match checked {
         Some(target) => Some(MachoFunction::new(image, target, None)?),
         None => None,
     };
-    let decodes = match &sized {
-        Some(sized) => check_macho_function(image, sized)?,
+    let decodes = match &checked {
+        Some(checked) => check_macho_function(image, checked)?,
         None => false,
     };
     if !decodes {
         // The error of the decompile command for this selector. For a
         // function that decodes inside the limits the command would only
         // render pseudocode that both routes drop.
-        crate::decompile_project_function(image, &selector).map_err(lift_failure)?;
+        match &checked {
+            Some(checked) => checked.decompile(image, &selector),
+            None => crate::decompile_project_function(image, &selector),
+        }
+        .map_err(lift_failure)?;
     }
     // Lift for the IR function: the pseudocode and the CFG need blocks.
     let target = match request.target.kind {
@@ -3123,7 +3143,10 @@ fn lift_image_function(
         ),
         _ => damsel_core::DisassemblyTarget::Symbol(request.target.value.clone()),
     };
-    let sized = MachoFunction::new(image, target, None)?;
+    let sized = match checked {
+        Some(checked) if checked.target == target => checked,
+        _ => MachoFunction::new(image, target, None)?,
+    };
     let result = damsel_macho::disassemble_v2(image, &sized.request(None))
         .map_err(|_| ApiError::not_found("function_not_found", request.target.value.clone()))?;
     if result.instructions.is_empty() {
