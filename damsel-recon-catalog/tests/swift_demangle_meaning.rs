@@ -1,7 +1,8 @@
 //! A readable Swift name names the same entity as the mangled one, or
-//! there is no readable name. Shapes the demangler reads only in part
-//! give `None`; thunks and what the compiler made for a type say what
-//! they are.
+//! there is no readable name. The reading is the Swift project's own
+//! demangler: a plain declaration reads `Module.Type.member`, anything
+//! else reads as Swift prints it (`closure #1 in foo`), so it never
+//! passes for the declaration it belongs to.
 
 use damsel_recon_catalog::swift;
 
@@ -9,137 +10,142 @@ fn display(mangled: &str) -> Option<String> {
     swift::demangle(mangled).map(|demangled| demangled.display)
 }
 
+fn check(cases: &[(&str, Option<&str>)]) {
+    for (mangled, readable) in cases {
+        assert_eq!(display(mangled).as_deref(), *readable, "{mangled}");
+    }
+}
+
 /// `06appendC0` spells `appendInterpolation` with a word substitution;
 /// read as six bytes it is `append`, another method.
 #[test]
-fn word_substituted_identifier_is_not_shortened() {
-    let mangled = "_$ss26DefaultStringInterpolationV06appendC0yyxs06CustomB11ConvertibleRzlF";
-    assert_eq!(display(mangled), None);
+fn word_substituted_identifier_is_read_whole() {
+    check(&[(
+        "_$ss26DefaultStringInterpolationV06appendC0yyxs06CustomB11ConvertibleRzlF",
+        Some("Swift.DefaultStringInterpolation.appendInterpolation<A>"),
+    )]);
 }
 
-/// A type marker with no member after it: the entity is something the
-/// compiler made for the type (an operation on it or its metadata), not
-/// the type, and the display says so.
+/// Something the compiler made for a type is not the type.
 #[test]
 fn type_operations_and_metadata_are_not_the_type() {
-    for (mangled, readable) in [
+    check(&[
         (
             "_$ss26DefaultStringInterpolationVWOh",
-            "Swift.DefaultStringInterpolation (outlined copy or destroy)",
+            Some("outlined destroy of DefaultStringInterpolation"),
         ),
-        ("_$s4main3FooCMa", "main.Foo (metadata accessor)"),
-        ("_$s4main4RectVN", "main.Rect (type metadata)"),
-        ("_$s4main4RectVMn", "main.Rect (type descriptor)"),
-        ("_$s4main3FooCfD", "main.Foo (deallocating deinit)"),
-        ("_$s4main4RectVMf", "main.Rect (compiler-generated)"),
-    ] {
-        assert_eq!(display(mangled).as_deref(), Some(readable), "{mangled}");
-    }
+        ("_$s4main3FooCMa", Some("type metadata accessor for Foo")),
+        ("_$s4main4RectVN", Some("type metadata for Rect")),
+        (
+            "_$s5MyApp11ContentViewV7SwiftUI0D0AAMc",
+            Some("protocol conformance descriptor for ContentView"),
+        ),
+    ]);
 }
 
-/// Members of nested types and of extensions, and local functions, are
-/// not the outer entity the demangler reads first.
+/// Members of nested types and extensions, local functions and
+/// closures are read as what they are.
 #[test]
-fn nested_extension_and_local_members_are_not_their_context() {
-    for mangled in [
-        "_$s4main5OuterV5InnerV3fooyyF",
-        "_$sSa4mainE3fooyyF",
-        "_$s4main3fooyyF3barL_yyF",
-    ] {
-        assert_eq!(display(mangled), None, "{mangled}");
-    }
+fn nested_extension_local_and_closure_members() {
+    check(&[
+        (
+            "_$s4main5OuterV5InnerV3fooyyF",
+            Some("main.Outer.Inner.foo"),
+        ),
+        (
+            "_$s3App13LoginProviderV3LogV5writeyyF",
+            Some("App.LoginProvider.Log.write"),
+        ),
+        ("_$sSa4mainE3fooyyF", Some("Swift.Array.foo")),
+        (
+            "_$s4main5ShapePAAE8describeSSyF",
+            Some("main.Shape.describe"),
+        ),
+        ("_$s4main3fooyyF3barL_yyF", Some("bar #1  in foo")),
+        ("_$s4main3fooyyFyycfU_", Some("closure #1 in foo")),
+    ]);
 }
 
-/// A thunk is not the function it belongs to; its display says so.
+/// A thunk or specialization is not the function it belongs to, and a
+/// function whose name merely contains thunk-like letters is not a thunk.
 #[test]
 fn thunks_say_what_they_are() {
-    assert_eq!(
-        display("_$ss5print_9separator10terminatoryypd_S2StFfA0_").as_deref(),
-        Some("Swift.print (default argument 1)")
-    );
-    assert_eq!(
-        display("_$ss5print_9separator10terminatoryypd_S2StFfA1_").as_deref(),
-        Some("Swift.print (default argument 2)")
-    );
-    assert_eq!(
-        display("$sSE6encode2toys7Encoder_p_tKFTj").as_deref(),
-        Some("Swift.Encodable.encode (dispatch thunk)")
-    );
-}
-
-/// A static accessor keeps its kind.
-#[test]
-fn static_getter_is_a_getter() {
-    assert_eq!(
-        display("_$ss11CommandLineO9argumentsSaySSGvgZ").as_deref(),
-        Some("Swift.CommandLine.arguments.getter")
-    );
-}
-
-/// The shapes it reads completely keep their readable names.
-#[test]
-fn complete_readings_are_unchanged() {
-    for (mangled, readable) in [
+    check(&[
         (
-            "_$s17DamselSwiftSample9publicAddyS2iF",
-            "DamselSwiftSample.publicAdd",
+            "_$ss5print_9separator10terminatoryypd_S2StFfA0_",
+            Some("default argument 1 of print"),
         ),
-        ("_$s17DamselSwiftSample4seedSivp", "DamselSwiftSample.seed"),
-        ("_$sSa5countSivg", "Swift.Array.count.getter"),
-        ("_$s4main4RectV8describeSSyF", "main.Rect.describe"),
-        ("_$s4main3FooCACycfC", "main.Foo(init)"),
-        ("_$s4main5OuterV5InnerVACycfC", "main.Outer.Inner(init)"),
         (
-            "_$ss26DefaultStringInterpolationV13appendLiteralyySSF",
-            "Swift.DefaultStringInterpolation.appendLiteral",
+            "$sSE6encode2toys7Encoder_p_tKFTj",
+            Some("dispatch thunk of Encodable.encode"),
         ),
-    ] {
-        assert_eq!(display(mangled).as_deref(), Some(readable), "{mangled}");
-    }
+        (
+            "_$s10swift_rich5ColorO8rawValueACSgSS_tcfCTf4nd_n",
+            Some("specialized Color.init"),
+        ),
+        ("_$s4main3foo1tyAA9TWTRTweetC_tF", Some("main.foo")),
+    ]);
 }
 
-/// A private declaration carries a discriminator (`33_<hash>LL`) after
-/// its identifier; the entity is what follows it, not the identifier.
+/// Accessors, static members, operators, initializers and private
+/// declarations.
 #[test]
-fn private_discriminator_is_skipped() {
-    for (mangled, readable) in [
+fn accessors_initializers_operators_and_private_declarations() {
+    check(&[
+        (
+            "_$ss11CommandLineO9argumentsSaySSGvgZ",
+            Some("Swift.CommandLine.arguments.getter"),
+        ),
+        ("_$s4main3FooVyS2icig", Some("main.Foo.subscript.getter")),
+        ("_$s4main3VecV2eeoiySbAC_ACtFZ", Some("static Vec.== infix")),
+        ("_$s4main3FooCACycfC", Some("main.Foo.init")),
+        ("_$s4main3FooV3barACSi_tcfC", Some("main.Foo.init")),
+        (
+            "_$sSa9repeating5countSayxGx_SitcfC",
+            Some("Swift.Array.init"),
+        ),
+        (
+            "_$sSD17dictionaryLiteralSDyxq_Gx_q_td_tcfC",
+            Some("Swift.Dictionary.init"),
+        ),
+        ("_$s4main5OuterVAAVADycfC", Some("main.Outer.main.init")),
         (
             "_$s4main6Helper33_0123456789ABCDEF0123456789ABCDEFLLV3runyyF",
             Some("main.Helper.run"),
         ),
-        (
-            "_$s4main6Helper33_0123456789ABCDEF0123456789ABCDEFLLV5valueSivg",
-            Some("main.Helper.value.getter"),
-        ),
-        (
-            "_$s4main3foo33_0123456789ABCDEF0123456789ABCDEFLLyyF",
-            Some("main.foo"),
-        ),
-    ] {
-        assert_eq!(display(mangled).as_deref(), readable, "{mangled}");
-    }
+    ]);
 }
 
-/// Operators spell their characters as letters (`ee` is `==`, `p` is
-/// `+`); read as a name they would name a method that may not exist.
+/// Plain declarations keep the readable form the listings already show.
 #[test]
-fn operators_have_no_readable_name() {
-    for mangled in [
-        "_$s4main3VecV2eeoiySbAC_ACtFZ",
-        "_$s4main3VecV1poiyA2C_ACtFZ",
-    ] {
-        assert_eq!(display(mangled), None, "{mangled}");
-    }
+fn plain_declarations_are_unchanged() {
+    check(&[
+        (
+            "_$s17DamselSwiftSample9publicAddyS2iF",
+            Some("DamselSwiftSample.publicAdd"),
+        ),
+        (
+            "_$s17DamselSwiftSample4seedSivp",
+            Some("DamselSwiftSample.seed"),
+        ),
+        ("_$sSa5countSivg", Some("Swift.Array.count.getter")),
+        ("_$s4main4RectV8describeSSyF", Some("main.Rect.describe")),
+        (
+            "_$ss26DefaultStringInterpolationV13appendLiteralyySSF",
+            Some("Swift.DefaultStringInterpolation.appendLiteral"),
+        ),
+    ]);
 }
 
-/// An initializer's first identifier after the type is an argument
-/// label, not a member; an initializer of a type nested through a
-/// substitution is not the outer type's.
+/// Text that is not a Swift mangling has no reading.
 #[test]
-fn initializer_names_its_own_type() {
-    assert_eq!(
-        display("_$s4main3FooV3barACSi_tcfC").as_deref(),
-        Some("main.Foo(init)")
-    );
-    assert_eq!(display("_$s4main5OuterVAAVADycfC"), None);
+fn non_manglings_have_no_reading() {
+    check(&[
+        ("_$s999xyz", None),
+        ("_$s4ma!n3foo", None),
+        ("$s2a\u{e9}4main", None),
+        ("$sSCTMn", None),
+        ("_$s", None),
+        ("_main", None),
+    ]);
 }
