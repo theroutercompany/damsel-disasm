@@ -20,7 +20,22 @@
 //! characters, a name is matched on its first [`MAX_NAME_CHARS`]
 //! characters, and the best placement is searched (`O(query × name)`)
 //! only while that is at most [`MAX_ALIGN_CELLS`] steps; past that a
-//! linear greedy placement is scored instead.
+//! linear greedy placement is scored instead. [`rank`] bounds a whole
+//! list: it reads at most [`RankLimits::names`] names and spends at most
+//! [`RankLimits::cells`] best-placement steps on all of them.
+//!
+//! Positions are counted in Unicode scalar values (Rust `char`s), from
+//! the start of the name: not bytes and not UTF-16 code units. The three
+//! agree on ASCII names; a client that holds the name in another form
+//! converts (in JavaScript `Array.from(name)`, in Swift
+//! `name.unicodeScalars`).
+//!
+//! Why this is written here: the workspace had no name matcher (`compare
+//! --fuzzy` measures instruction sequences), and the only string metric
+//! in the dependency tree, an edit-distance crate behind the argument
+//! parser, neither matches subsequences nor reports positions. A matcher
+//! crate would be a new dependency for some 300 lines, with its own
+//! ranking rules where the ledger fixes these.
 
 /// The longest query, in characters.
 pub const MAX_QUERY_CHARS: usize = 128;
@@ -28,6 +43,12 @@ pub const MAX_QUERY_CHARS: usize = 128;
 pub const MAX_NAME_CHARS: usize = 1024;
 /// The most query-by-name steps of the best-placement search per name.
 pub const MAX_ALIGN_CELLS: usize = 16 * 1024;
+
+/// The most names one [`rank`] call reads by default.
+pub const MAX_RANK_NAMES: usize = 1 << 20;
+/// The most best-placement steps of one [`rank`] call by default, over
+/// all its names.
+pub const MAX_RANK_CELLS: usize = 64 << 20;
 
 /// Added to the score of a name equal to the query.
 pub const EXACT_BONUS: i64 = 20_000;
@@ -44,7 +65,8 @@ const FIRST_CHAR_MULTIPLIER: i32 = 2;
 const NONE: i32 = i32::MIN / 2;
 
 /// One match: its score (higher is better) and the matched characters as
-/// `[start, end)` character indices into the name, merged into runs.
+/// `[start, end)` indices into the name, merged into runs. The indices
+/// count Unicode scalar values (see the module documentation).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuzzyMatch {
     pub score: i64,
@@ -73,6 +95,8 @@ pub struct FuzzyMatcher {
     bonus: Vec<i32>,
     positions: Vec<usize>,
     cells: Vec<Cell>,
+    /// The steps the best-placement search may take for one name.
+    align_cells: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -98,12 +122,32 @@ impl FuzzyMatcher {
             bonus: Vec::new(),
             positions: Vec::new(),
             cells: Vec::new(),
+            align_cells: MAX_ALIGN_CELLS,
         })
     }
 
     /// True for an empty query.
     pub fn is_empty(&self) -> bool {
         self.query.is_empty()
+    }
+
+    /// True when the query is a subsequence of the first
+    /// [`MAX_NAME_CHARS`] characters of `name`: when [`Self::score`]
+    /// answers a score. One pass over the name, no placement.
+    pub fn is_subsequence_of(&self, name: &str) -> bool {
+        let mut wanted = self.query.iter();
+        let Some(mut next) = wanted.next() else {
+            return false;
+        };
+        for c in name.chars().take(MAX_NAME_CHARS) {
+            if fold(c) == *next {
+                match wanted.next() {
+                    Some(following) => next = following,
+                    None => return true,
+                }
+            }
+        }
+        false
     }
 
     /// The score of `name`, or `None` when the query does not match it.
@@ -171,7 +215,7 @@ impl FuzzyMatcher {
         }
 
         let width = last - first + 1;
-        if m.saturating_mul(width) <= MAX_ALIGN_CELLS {
+        if m.saturating_mul(width) <= self.align_cells {
             self.align(first, width);
         } else {
             self.greedy(first);
@@ -329,6 +373,120 @@ impl FuzzyMatcher {
             }
         }
     }
+}
+
+/// The bounds of one [`rank`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RankLimits {
+    /// The most names read. Names after these are not matched, and the
+    /// ranking says so ([`Ranking::truncated`]).
+    pub names: usize,
+    /// The most best-placement steps over all names. Each matching name
+    /// gets an equal share, at most [`MAX_ALIGN_CELLS`]; a name whose
+    /// search would take more gets the linear greedy placement.
+    pub cells: usize,
+    /// The most hits answered.
+    pub results: usize,
+}
+
+impl RankLimits {
+    /// The default bounds, for `results` hits.
+    pub fn new(results: usize) -> Self {
+        Self {
+            names: MAX_RANK_NAMES,
+            cells: MAX_RANK_CELLS,
+            results,
+        }
+    }
+}
+
+/// One ranked name with what the caller attached to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RankedName<'a, T> {
+    pub name: &'a str,
+    pub tag: T,
+    pub score: i64,
+    /// As [`FuzzyMatch::ranges`].
+    pub ranges: Vec<[usize; 2]>,
+}
+
+/// The answer of [`rank`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ranking<'a, T> {
+    /// The best hits, best first, at most [`RankLimits::results`].
+    pub hits: Vec<RankedName<'a, T>>,
+    /// The distinct matches among the names read.
+    pub total: usize,
+    /// True when there were more names than [`RankLimits::names`]: the
+    /// rest were not read.
+    pub truncated: bool,
+}
+
+/// Rank `names` (each with a tag, such as a kind and an address) against
+/// the query of `matcher`.
+///
+/// The order: higher score first, then the name with fewer characters,
+/// then by name, then by tag. It depends on the names alone, not on the
+/// order they come in, while no more than [`RankLimits::names`] come; a
+/// name and tag that come twice count once.
+///
+/// The work is bounded by `limits`: one pass over the first
+/// [`MAX_NAME_CHARS`] characters of at most [`RankLimits::names`] names
+/// to find the matches, a sort of the matches, and at most
+/// [`RankLimits::cells`] best-placement steps (plus a linear pass per
+/// match) to score them.
+pub fn rank<'a, T: Ord + Copy>(
+    matcher: &mut FuzzyMatcher,
+    names: impl IntoIterator<Item = (&'a str, T)>,
+    limits: RankLimits,
+) -> Ranking<'a, T> {
+    let mut ranking = Ranking {
+        hits: Vec::new(),
+        total: 0,
+        truncated: false,
+    };
+    if matcher.is_empty() {
+        return ranking;
+    }
+    let mut matches: Vec<(&'a str, T)> = Vec::new();
+    for (read, entry) in names.into_iter().enumerate() {
+        if read == limits.names {
+            ranking.truncated = true;
+            break;
+        }
+        if matcher.is_subsequence_of(entry.0) {
+            matches.push(entry);
+        }
+    }
+    matches.sort_unstable();
+    matches.dedup();
+    ranking.total = matches.len();
+    // An equal share of the steps for every match: the share, and so
+    // every score, is the same in whatever order the names came.
+    matcher.align_cells = (limits.cells / matches.len().max(1)).min(MAX_ALIGN_CELLS);
+    let mut scored: Vec<(std::cmp::Reverse<i64>, usize, &'a str, T)> = matches
+        .into_iter()
+        .filter_map(|(name, tag)| {
+            let score = matcher.score(name)?;
+            Some((std::cmp::Reverse(score), name.chars().count(), name, tag))
+        })
+        .collect();
+    scored.sort_unstable();
+    scored.truncate(limits.results);
+    ranking.hits = scored
+        .into_iter()
+        .map(|(score, _, name, tag)| RankedName {
+            name,
+            tag,
+            score: score.0,
+            ranges: matcher
+                .matched(name)
+                .map(|found| found.ranges)
+                .unwrap_or_default(),
+        })
+        .collect();
+    matcher.align_cells = MAX_ALIGN_CELLS;
+    ranking
 }
 
 /// The score of the query placed at `positions` (ascending), by the
@@ -512,6 +670,101 @@ mod tests {
                 [0, PREFIX_BONUS, EXACT_BONUS].contains(&tier),
                 "{query} {name}"
             );
+        }
+    }
+
+    #[test]
+    fn rank_orders_and_counts_whatever_the_input_order() {
+        let names = [
+            ("memlocate_cache", 4),
+            ("malloc", 3),
+            ("calloc", 9),
+            ("malloc", 3),
+            ("malloc", 1),
+            ("mlc", 0),
+        ];
+        let mut matcher = FuzzyMatcher::new("mlc").unwrap();
+        let forward = rank(&mut matcher, names, RankLimits::new(3));
+        let listed: Vec<(&str, i32)> = forward.hits.iter().map(|hit| (hit.name, hit.tag)).collect();
+        // Equal names order by tag; the repeated pair counts once.
+        assert_eq!(listed, [("mlc", 0), ("malloc", 1), ("malloc", 3)]);
+        assert_eq!((forward.total, forward.truncated), (4, false));
+        assert_eq!(forward.hits[1].ranges, [[0, 1], [2, 3], [5, 6]]);
+        assert_eq!(forward.hits[1].score, matcher.score("malloc").unwrap());
+        let backward = rank(&mut matcher, names.into_iter().rev(), RankLimits::new(3));
+        assert_eq!(backward, forward);
+        let none = rank(
+            &mut FuzzyMatcher::new("").unwrap(),
+            names,
+            RankLimits::new(3),
+        );
+        assert_eq!((none.hits.len(), none.total, none.truncated), (0, 0, false));
+    }
+
+    #[test]
+    fn rank_reads_a_bounded_number_of_names() {
+        let names = ["mlc_a", "zzz", "mlc_b", "mlc_c"].map(|name| (name, ()));
+        let mut matcher = FuzzyMatcher::new("mlc").unwrap();
+        let limits = |names| RankLimits {
+            names,
+            ..RankLimits::new(10)
+        };
+        let all = rank(&mut matcher, names, limits(4));
+        assert_eq!((all.total, all.truncated), (3, false));
+        let cut = rank(&mut matcher, names, limits(3));
+        assert_eq!((cut.total, cut.truncated), (2, true));
+        let listed: Vec<&str> = cut.hits.iter().map(|hit| hit.name).collect();
+        assert_eq!(listed, ["mlc_a", "mlc_b"]);
+        // The iterator is not read past the bound (one name to see that
+        // there are more).
+        let mut read = 0;
+        let endless = std::iter::repeat(("mlc", ())).inspect(|_| read += 1);
+        let cut = rank(&mut matcher, endless, limits(100));
+        assert_eq!((cut.total, cut.truncated), (1, true));
+        assert_eq!(read, 101);
+    }
+
+    #[test]
+    fn rank_shares_a_bounded_number_of_steps() {
+        // `ab` in `a_xb_b`: the best placement ends at the `b` after the
+        // second `_`; the greedy one takes the first `b`.
+        let names = ["a_xb_b", "a_xb_bb"].map(|name| (name, ()));
+        let mut matcher = FuzzyMatcher::new("ab").unwrap();
+        let limits = |cells| RankLimits {
+            cells,
+            ..RankLimits::new(10)
+        };
+        // 2 × 6 and 2 × 7 steps: 14 each is enough.
+        let best = rank(&mut matcher, names, limits(28));
+        assert_eq!(best.hits[0].ranges, [[0, 1], [5, 6]]);
+        assert_eq!(best.hits[1].ranges, [[0, 1], [5, 6]]);
+        // 13 each: the longer search is over its share.
+        let mixed = rank(&mut matcher, names, limits(27));
+        assert_eq!(mixed.hits[0].ranges, [[0, 1], [5, 6]]);
+        assert_eq!(mixed.hits[1].name, "a_xb_bb");
+        assert_eq!(mixed.hits[1].ranges, [[0, 1], [3, 4]]);
+        assert!(mixed.hits[1].score < best.hits[1].score);
+        let greedy = rank(&mut matcher, names, limits(0));
+        assert_eq!(greedy.hits[0].ranges, [[0, 1], [3, 4]]);
+        assert_eq!(greedy.total, 2);
+        // The share does not outlive the call.
+        assert_eq!(matcher.matched("a_xb_b").unwrap().ranges, [[0, 1], [5, 6]]);
+    }
+
+    #[test]
+    fn subsequence_check_agrees_with_the_score() {
+        for query in ["mlc", "ÉM", "z", "aa"] {
+            let mut matcher = FuzzyMatcher::new(query).unwrap();
+            for name in ["malloc", "café_mlc", "", "a", "MaLLoC", "aXa"] {
+                assert_eq!(
+                    matcher.is_subsequence_of(name),
+                    matcher.score(name).is_some(),
+                    "{query} {name}"
+                );
+            }
+            let long = format!("{}{query}", "x".repeat(MAX_NAME_CHARS));
+            assert!(!matcher.is_subsequence_of(&long));
+            assert!(matcher.score(&long).is_none());
         }
     }
 

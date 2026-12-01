@@ -1,5 +1,5 @@
 use crate::{CliRunError, DisasmFlagArgs, execute_disassembly, output, parse_address};
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, RawQuery, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -404,71 +404,58 @@ fn fuzzy_limit(limit: Option<usize>) -> usize {
         .clamp(1, MAX_FUZZY_RESULTS)
 }
 
-/// One fuzzy hit before its ranges are computed. Hits order by score
-/// (best first), then the shorter name, then by name, kind and address.
-struct FuzzyHit<'a> {
-    score: i64,
-    chars: usize,
-    name: &'a str,
-    kind: Option<damsel_project::nav::NameKind>,
-    address: Option<u64>,
-}
+/// A searchable name's kind and, for a function, address: what a fuzzy
+/// hit carries besides its name, and what orders equal names.
+type NameTag = (Option<damsel_project::nav::NameKind>, Option<u64>);
 
-impl FuzzyHit<'_> {
-    fn key(&self) -> impl Ord + '_ {
-        (
-            std::cmp::Reverse(self.score),
-            self.chars,
-            self.name,
-            self.kind,
-            self.address,
-        )
+/// True when the query string of a request is UTF-8 once its percent
+/// escapes are decoded. The query extractor puts U+FFFD where it is
+/// not; the fuzzy mode refuses such a request.
+fn query_is_utf8(raw: Option<&str>) -> bool {
+    let raw = raw.unwrap_or_default().as_bytes();
+    let hex = |digit: u8| char::from(digit).to_digit(16).map(|value| value as u8);
+    let mut decoded = Vec::with_capacity(raw.len());
+    let mut at = 0;
+    while at < raw.len() {
+        let escaped = match raw[at..] {
+            [b'%', high, low, ..] => hex(high).zip(hex(low)),
+            _ => None,
+        };
+        match escaped {
+            Some((high, low)) => {
+                decoded.push(high << 4 | low);
+                at += 3;
+            }
+            None => {
+                decoded.push(raw[at]);
+                at += 1;
+            }
+        }
     }
+    std::str::from_utf8(&decoded).is_ok()
 }
 
-/// Score `names` (name, kind, address) with `matcher`: the distinct hits
-/// in rank order, cut to `limit`, and the count of all distinct hits.
+/// Rank `names` against the query of `matcher` within the bounds of
+/// [`damsel_project::nav::fuzzy::RankLimits::new`]: at most 2^20 names
+/// read, a fixed number of placement steps shared by the matches, and
+/// `limit` results. The members every fuzzy answer has, without its
+/// list: `mode`, `count`, `total` and `truncated`; and the hits.
 fn fuzzy_rank<'a>(
     matcher: &mut damsel_project::nav::fuzzy::FuzzyMatcher,
-    names: impl Iterator<Item = (&'a str, Option<damsel_project::nav::NameKind>, Option<u64>)>,
+    names: impl Iterator<Item = (&'a str, NameTag)>,
     limit: usize,
-) -> (Vec<FuzzyHit<'a>>, usize) {
-    if matcher.is_empty() {
-        return (Vec::new(), 0);
-    }
-    let mut hits: Vec<FuzzyHit<'a>> = names
-        .filter_map(|(name, kind, address)| {
-            let score = matcher.score(name)?;
-            Some(FuzzyHit {
-                score,
-                chars: name.chars().count(),
-                name,
-                kind,
-                address,
-            })
-        })
-        .collect();
-    hits.sort_unstable_by(|left, right| left.key().cmp(&right.key()));
-    hits.dedup_by(|right, left| left.key().cmp(&right.key()).is_eq());
-    let total = hits.len();
-    hits.truncate(limit);
-    (hits, total)
-}
-
-/// The score and matched ranges of a hit, as a JSON object with `name`.
-fn fuzzy_entry(
-    matcher: &mut damsel_project::nav::fuzzy::FuzzyMatcher,
-    hit: &FuzzyHit<'_>,
-) -> serde_json::Map<String, serde_json::Value> {
-    let ranges = matcher
-        .matched(hit.name)
-        .map(|found| found.ranges)
-        .unwrap_or_default();
-    let mut entry = serde_json::Map::new();
-    entry.insert("name".into(), json!(hit.name));
-    entry.insert("score".into(), json!(hit.score));
-    entry.insert("ranges".into(), json!(ranges));
-    entry
+) -> (
+    serde_json::Map<String, serde_json::Value>,
+    Vec<damsel_project::nav::fuzzy::RankedName<'a, NameTag>>,
+) {
+    use damsel_project::nav::fuzzy::{RankLimits, rank};
+    let ranking = rank(matcher, names, RankLimits::new(limit));
+    let mut answer = serde_json::Map::new();
+    answer.insert("mode".into(), json!("fuzzy"));
+    answer.insert("count".into(), json!(ranking.hits.len()));
+    answer.insert("total".into(), json!(ranking.total));
+    answer.insert("truncated".into(), json!(ranking.truncated));
+    (answer, ranking.hits)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1524,6 +1511,7 @@ async fn project_search(
     State(_state): State<AppState>,
     Path(project_id): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
+    RawQuery(raw_query): RawQuery,
 ) -> Response {
     let db = match project_db(&project_id) {
         Ok(db) => db,
@@ -1531,6 +1519,9 @@ async fn project_search(
     };
     match SearchMode::parse(query.get("mode").map(String::as_str)) {
         Ok(SearchMode::Substring) => {}
+        Ok(SearchMode::Fuzzy) if !query_is_utf8(raw_query.as_deref()) => {
+            return bad_request("invalid_args", "the query is not valid UTF-8");
+        }
         Ok(SearchMode::Fuzzy) => return project_fuzzy_search(&db, &query),
         Err(error) => return error.into_response(),
     }
@@ -1565,11 +1556,20 @@ async fn project_search(
 /// { "mode": "fuzzy",
 ///   "results": [{ "kind": "function", "name": "malloc", "address": "0x..",
 ///                 "score": 56, "ranges": [[0, 1], [2, 3], [5, 6]] }],
-///   "count": 1, "total": 1 }
+///   "count": 1, "total": 1, "truncated": false }
 /// ```
 ///
-/// `ranges` are `[start, end)` character indices into `name`. `total`
-/// counts every match; `limit` (default 50, at most 500) cuts the list.
+/// `ranges` are `[start, end)` positions of the matched characters in
+/// `name`, counted in Unicode scalar values: not bytes, not UTF-16 code
+/// units (see [`damsel_project::nav::fuzzy`]). `total` counts every
+/// match; `limit` (default 50, at most 500) cuts the list. Equal scores
+/// order by the shorter name, the name, the kind, the address.
+///
+/// The work is bounded: the query has at most 128 characters and must be
+/// UTF-8 (else 400), a name is matched on its first 1024 characters, and
+/// at most 2^20 names are matched, the first in kind, name and address
+/// order; `truncated` says that a project has more.
+///
 /// The names come from the navigation index when it matches the project,
 /// else from the facts, with the same answer; this route never builds or
 /// writes the index.
@@ -1603,34 +1603,35 @@ fn project_fuzzy_search(db: &std::path::Path, query: &HashMap<String, String>) -
             },
         }
     };
-    let (hits, total) = fuzzy_rank(
+    // More names than one search reads: the index and the facts list
+    // them in different orders, so a common order decides which are read.
+    let mut names = names;
+    if names.len() > damsel_project::nav::fuzzy::MAX_RANK_NAMES {
+        names.sort_unstable();
+        names.dedup();
+    }
+    let (mut answer, hits) = fuzzy_rank(
         &mut matcher,
         names
             .iter()
-            .map(|(kind, name, address)| (name.as_str(), Some(*kind), *address)),
+            .map(|(kind, name, address)| (name.as_str(), (Some(*kind), *address))),
         fuzzy_limit(limit),
     );
     let results: Vec<_> = hits
-        .iter()
+        .into_iter()
         .map(|hit| {
-            let mut entry = serde_json::Map::new();
-            entry.insert("kind".into(), json!(hit.kind.map(|kind| kind.as_str())));
-            entry.insert("name".into(), json!(hit.name));
-            entry.insert(
-                "address".into(),
-                json!(hit.address.map(|address| format!("{address:#x}"))),
-            );
-            entry.extend(fuzzy_entry(&mut matcher, hit));
-            entry
+            let (kind, address) = hit.tag;
+            json!({
+                "kind": kind.map(|kind| kind.as_str()),
+                "name": hit.name,
+                "address": address.map(|address| format!("{address:#x}")),
+                "score": hit.score,
+                "ranges": hit.ranges,
+            })
         })
         .collect();
-    Json(json!({
-        "mode": "fuzzy",
-        "results": results,
-        "count": results.len(),
-        "total": total,
-    }))
-    .into_response()
+    answer.insert("results".into(), json!(results));
+    Json(answer).into_response()
 }
 
 /// A searchable name of a project: its kind, text and, for a function,
@@ -3064,26 +3065,50 @@ fn image_payload(image_id: &str, file_name: &str, image: &BinaryImage) -> serde_
     })
 }
 
+/// GET /api/images/{id}/symbols?q=&limit=&mode= — the symbol names of an
+/// image that match `q`.
+///
+/// Without `mode` (or with `mode=substring`): the names that contain `q`
+/// without regard to ASCII case, names that start with it first, then in
+/// lower-case order; `limit` is 20 by default, at most 50. The answer is
+/// `{ "symbols": ["name", ..] }`.
+///
+/// With `mode=fuzzy`: the names `q` is a subsequence of, ranked by
+/// [`damsel_project::nav::fuzzy`]; `limit` is 50 by default, at most 500:
+///
+/// ```json
+/// { "mode": "fuzzy",
+///   "symbols": [{ "name": "malloc", "score": 56,
+///                 "ranges": [[0, 1], [2, 3], [5, 6]] }],
+///   "count": 1, "total": 1, "truncated": false }
+/// ```
+///
+/// `ranges` are `[start, end)` positions of the matched characters in
+/// `name`, counted in Unicode scalar values: not bytes, not UTF-16 code
+/// units. Equal scores order by the shorter name, then by name. `total`
+/// counts every distinct match. The work is bounded as for
+/// `project_fuzzy_search`; of more than 2^20 symbols the first in symbol
+/// table order are matched and `truncated` is true.
 async fn symbol_suggestions(
     State(state): State<AppState>,
     Path(image_id): Path<String>,
     Query(query): Query<SymbolQuery>,
+    RawQuery(raw_query): RawQuery,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let stored = lookup_image(&state, &image_id)?;
     if SearchMode::parse(query.mode.as_deref())? == SearchMode::Fuzzy {
+        if !query_is_utf8(raw_query.as_deref()) {
+            return Err(CliRunError::invalid_args("the query is not valid UTF-8").into());
+        }
         let mut matcher = fuzzy_matcher(query.q.as_deref().unwrap_or_default())?;
-        let names = stored.image.symbol_names().map(|name| (name, None, None));
-        let (hits, total) = fuzzy_rank(&mut matcher, names, fuzzy_limit(query.limit));
+        let names = stored.image.symbol_names().map(|name| (name, (None, None)));
+        let (mut answer, hits) = fuzzy_rank(&mut matcher, names, fuzzy_limit(query.limit));
         let symbols: Vec<_> = hits
-            .iter()
-            .map(|hit| fuzzy_entry(&mut matcher, hit))
+            .into_iter()
+            .map(|hit| json!({ "name": hit.name, "score": hit.score, "ranges": hit.ranges }))
             .collect();
-        return Ok(Json(json!({
-            "mode": "fuzzy",
-            "symbols": symbols,
-            "count": symbols.len(),
-            "total": total,
-        })));
+        answer.insert("symbols".into(), json!(symbols));
+        return Ok(Json(answer.into()));
     }
     let needle = query.q.unwrap_or_default().trim().to_string();
     let limit = query.limit.unwrap_or(20).clamp(1, 50);
