@@ -73,6 +73,173 @@ final class PaletteAndGraphTests: XCTestCase {
         }
     }
 
+    // MARK: - Graph loop edges and spoken summaries (MAC-D15, MAC-D18)
+
+    func testLoopClosingEdgesAreReported() {
+        XCTAssertEqual(CfgLayout.backEdgeIDs(for: loopResponse()), ["0xb->0xa"])
+    }
+
+    func testBlockSummaryNamesAddressSizeTerminatorAndSuccessors() {
+        let response = loopResponse()
+
+        XCTAssertEqual(
+            CfgAccessibility.label(for: response.blocks[0], in: response),
+            "Block 0xa, 1 statement, ends in branch, successor 0xb"
+        )
+        XCTAssertEqual(
+            CfgAccessibility.label(for: response.blocks[1], in: response),
+            "Block 0xb, 2 statements, ends in cond branch, successors 0xa (loop), 0xc"
+        )
+        XCTAssertEqual(
+            CfgAccessibility.label(for: response.blocks[2], in: response),
+            "Block 0xc, 3 statements, ends in return, no successors"
+        )
+    }
+
+    // MARK: - Shortcut text (MAC-D19)
+
+    func testShortcutTextNamesSpecialKeys() {
+        XCTAssertEqual(DamselCommandShortcut("\r").displayText, "Cmd-Return")
+        XCTAssertEqual(DamselCommandShortcut(".").displayText, "Cmd-Period")
+        XCTAssertEqual(DamselCommandShortcut("[").displayText, "Cmd-[")
+        XCTAssertEqual(DamselCommandShortcut("o").displayText, "Cmd-O")
+        XCTAssertEqual(DamselCommandShortcut("\r").spokenText, "Command Return")
+    }
+
+    func testShortcutTextUsesTheSystemModifierOrder() {
+        let shortcut = DamselCommandShortcut("d", modifiers: [.command, .shift, .option, .control])
+
+        XCTAssertEqual(shortcut.displayText, "Ctrl-Opt-Shift-Cmd-D")
+        XCTAssertEqual(shortcut.spokenText, "Control Option Shift Command D")
+    }
+
+    // MARK: - Palette default row (MAC-D14)
+
+    func testCommandWordWinsOverRecentRoutes() {
+        let entries = paletteEntries(matching: "route", routes: [WorkbenchRoute(address: 0x1000004b0)])
+
+        XCTAssertTrue(entries.contains { $0.id.hasPrefix("recent:") }, "the recent route is listed")
+        XCTAssertEqual(
+            DamselCommandPalette.defaultEntry(matching: "route", in: entries)?.commandID,
+            .copySelectedRoute
+        )
+    }
+
+    func testCommandTitleWinsOverBackEdgeBlocks() throws {
+        let entries = paletteEntries(matching: "back", blocks: try sampleBlocks())
+
+        XCTAssertTrue(entries.contains { $0.id.hasPrefix("block:") }, "the back-edge block is listed")
+        XCTAssertEqual(
+            DamselCommandPalette.defaultEntry(matching: "back", in: entries)?.commandID,
+            .navigateBack
+        )
+    }
+
+    func testTypedAddressWinsOverCommands() {
+        let entries = paletteEntries(matching: "0x1000004b0")
+
+        XCTAssertEqual(DamselCommandPalette.defaultEntry(matching: "0x1000004b0", in: entries)?.id, "address:0x1000004b0")
+    }
+
+    /// A disabled command cannot be the default row. The first row that
+    /// can run is.
+    func testDisabledCommandIsNotTheDefault() {
+        let entries = paletteEntries(
+            matching: "route",
+            routes: [WorkbenchRoute(address: 0x1000004b0)],
+            availability: { $0 == .copySelectedRoute ? .disabled("No selection.") : .enabled }
+        )
+
+        XCTAssertEqual(
+            DamselCommandPalette.defaultEntry(matching: "route", in: entries)?.id,
+            "recent:\(WorkbenchRoute(address: 0x1000004b0).rawValue)"
+        )
+    }
+
+    /// A query that is no command word leaves the group order in charge:
+    /// `loop` opens the loop block. A short query never selects a command
+    /// over a listing row, because mnemonics are short.
+    func testOtherQueriesKeepTheGroupOrder() throws {
+        let blocks = try sampleBlocks()
+
+        let loop = paletteEntries(matching: "loop", blocks: blocks)
+        XCTAssertEqual(DamselCommandPalette.defaultEntry(matching: "loop", in: loop)?.id, "block:1")
+
+        // `in` is a word of three command titles and part of `_main`.
+        let short = paletteEntries(matching: "in", blocks: blocks)
+        XCTAssertEqual(DamselCommandPalette.defaultEntry(matching: "in", in: short)?.id, "block:0")
+        XCTAssertFalse(DamselCommandPalette.isCommandWordQuery("in", title: "Show in Hex"))
+        XCTAssertFalse(DamselCommandPalette.isCommandWordQuery("add", title: "Copy Selected Address"))
+        XCTAssertTrue(DamselCommandPalette.isCommandWordQuery("address", title: "Copy Selected Address"))
+        XCTAssertTrue(DamselCommandPalette.isCommandWordQuery("disas", title: "Disassemble"))
+        XCTAssertTrue(DamselCommandPalette.isCommandWordQuery("Copy  Route", title: "Copy Selected Route"))
+    }
+
+    // MARK: - Palette keyboard selection (MAC-F03)
+
+    func testArrowKeysMoveTheHighlight() {
+        XCTAssertEqual(PaletteSelection.moveDelta(forKeyCode: 125), 1, "Down")
+        XCTAssertEqual(PaletteSelection.moveDelta(forKeyCode: 126), -1, "Up")
+        XCTAssertNil(PaletteSelection.moveDelta(forKeyCode: 36), "Return is not a move")
+    }
+
+    func testHighlightStartsOnTheDefaultRowAndMoves() {
+        let entries = paletteEntries(matching: "route", routes: [WorkbenchRoute(address: 0x1000004b0)])
+        let defaultEntry = DamselCommandPalette.defaultEntry(matching: "route", in: entries)
+        var selection = PaletteSelection()
+
+        XCTAssertEqual(selection.entry(in: entries, default: defaultEntry)?.commandID, .copySelectedRoute)
+
+        selection.move(by: -1, in: entries, default: defaultEntry)
+        XCTAssertEqual(
+            selection.entry(in: entries, default: defaultEntry)?.id,
+            "recent:\(WorkbenchRoute(address: 0x1000004b0).rawValue)",
+            "Up moves from the command to the row above it"
+        )
+
+        selection.move(by: -1, in: entries, default: defaultEntry)
+        XCTAssertEqual(
+            selection.entry(in: entries, default: defaultEntry)?.id,
+            "recent:\(WorkbenchRoute(address: 0x1000004b0).rawValue)",
+            "the highlight stops at the first row"
+        )
+
+        selection.move(by: 1, in: entries, default: defaultEntry)
+        XCTAssertEqual(selection.entry(in: entries, default: defaultEntry)?.commandID, .copySelectedRoute)
+    }
+
+    func testHighlightSkipsRowsThatCannotRun() {
+        let entries = paletteEntries(
+            matching: "copy selected",
+            availability: { $0 == .copySelectedInstruction ? .disabled("No selection.") : .enabled }
+        )
+        let ids = entries.compactMap(\.commandID)
+        XCTAssertEqual(ids, [.copySelectedAddress, .copySelectedInstruction, .copySelectedRoute, .copySelectedRow])
+        let defaultEntry = DamselCommandPalette.defaultEntry(matching: "copy selected", in: entries)
+        var selection = PaletteSelection()
+
+        XCTAssertEqual(selection.entry(in: entries, default: defaultEntry)?.commandID, .copySelectedAddress)
+        selection.move(by: 1, in: entries, default: defaultEntry)
+        XCTAssertEqual(selection.entry(in: entries, default: defaultEntry)?.commandID, .copySelectedRoute)
+        selection.move(by: 5, in: entries, default: defaultEntry)
+        XCTAssertEqual(selection.entry(in: entries, default: defaultEntry)?.commandID, .copySelectedRow, "stops at the last row")
+    }
+
+    /// When the highlighted row leaves the results, the default row takes
+    /// over again.
+    func testHighlightFallsBackWhenItsRowIsGone() {
+        let wide = paletteEntries(matching: "copy selected")
+        var selection = PaletteSelection()
+        selection.move(by: 1, in: wide, default: wide.first)
+        XCTAssertEqual(selection.entry(in: wide, default: wide.first)?.commandID, .copySelectedInstruction)
+
+        let narrow = paletteEntries(matching: "copy selected row")
+        XCTAssertEqual(selection.entry(in: narrow, default: narrow.first)?.commandID, .copySelectedRow)
+
+        selection.reset()
+        XCTAssertEqual(selection.entry(in: wide, default: wide.first)?.commandID, .copySelectedAddress)
+    }
+
     // MARK: - Fixtures
 
     private func block(_ id: Int, _ address: String, terminator: String = "branch", targets: [String]) -> CfgBlock {
@@ -94,5 +261,45 @@ final class PaletteAndGraphTests: XCTestCase {
                 CfgEdge(from: "0xb", to: "0xc", kind: "fallthrough"),
             ]
         )
+    }
+
+    private func paletteEntries(
+        matching query: String,
+        routes: [WorkbenchRoute] = [],
+        blocks: [BasicBlockSummary] = [],
+        availability: (DamselCommandID) -> DamselCommandAvailability = { _ in .enabled }
+    ) -> [DamselPaletteEntry] {
+        DamselCommandPalette.entries(
+            matching: query,
+            recentRoutes: routes,
+            sections: [],
+            instructions: [],
+            analysis: nil,
+            basicBlocks: blocks,
+            availability: availability
+        )
+    }
+
+    /// Block 0 is the entry. Block 1 is a loop header with a back edge.
+    private func sampleBlocks() throws -> [BasicBlockSummary] {
+        let json = """
+        [
+          {
+            "id": 0, "start_address": 4294968496, "end_address": 4294968528,
+            "symbol_names": ["_main"], "function_start": true, "instruction_count": 8,
+            "terminator_mnemonic": "b.lt", "terminator_kind": "conditional-branch",
+            "entry": true, "exit": false, "primary_entry_reachable": true, "loop_header": false,
+            "predecessors": [], "successors": [1]
+          },
+          {
+            "id": 1, "start_address": 4294968528, "end_address": 4294968560,
+            "symbol_names": [], "function_start": false, "instruction_count": 4,
+            "terminator_mnemonic": "b", "terminator_kind": "branch",
+            "entry": false, "exit": false, "primary_entry_reachable": true, "loop_header": true,
+            "back_edge_predecessors": [1], "predecessors": [0, 1], "successors": [1]
+          }
+        ]
+        """
+        return try JSONDecoder().decode([BasicBlockSummary].self, from: Data(json.utf8))
     }
 }
