@@ -792,6 +792,40 @@ fn unsupported_elf_is_refused() {
     );
 }
 
+/// `damsel analyze` takes an object file that is not linked (ET_REL), so
+/// the server serves the project made from one: `ui --project` starts, the
+/// image routes list its sections and the project routes answer. Only an
+/// upload of an object file is refused.
+#[test]
+fn elf_object_file_project_is_served() {
+    let mut object_file = shared_object();
+    object_file[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
+    let scratch = Scratch::new("object");
+    let project = scratch.analyze("fake.o", &object_file);
+    let server = UiServer::spawn(&["--project".as_ref(), project.as_os_str()]);
+
+    let (status, session) = server.get("/api/session");
+    assert_eq!(status, 200, "{session}");
+    let image = &session["project"]["image"];
+    let image_id = image["imageId"].as_str().expect("image id");
+    let (status, section) = server.listing(image_id, "section", ".text", json!({}));
+    assert_eq!(status, 200, "{section}");
+    assert_eq!(section["target"], ".text");
+    assert_eq!(mnemonics(&section)[0], "push", "{section}");
+
+    let id = encode_segment(&project.canonicalize().expect("project path"));
+    let (status, functions) = server.get(&format!("/api/projects/{id}/functions"));
+    assert_eq!(status, 200, "{functions}");
+    let (status, cfg) = server.get(&format!("/api/projects/{id}/cfg/exported_func"));
+    assert_eq!(status, 200, "{cfg}");
+
+    // The upload of the same bytes is still refused: a file on its own
+    // names no place to list.
+    let (status, body) = server.upload("fake.o", object_file);
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], "unsupported_input", "{body}");
+}
+
 /// Where `elf_with_code` maps its code.
 const CODE_BASE: u64 = 0x10000;
 const EM_X86_64: u16 = 62;
