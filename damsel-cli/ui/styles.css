@@ -1360,3 +1360,45 @@ body[data-density="compact"] .instruction-target {
 body[data-hex="on"] .table-shell {
   padding-bottom: 24rem;
 }
+
+/* The row above an instruction that starts a symbol: its names, and in a
+   project its tags and comments. */
+#instruction-rows .label-row td,
+body[data-density="compact"] #instruction-rows .label-row td {
+  padding: 10px 18px 2px;
+  border-bottom: 0;
+  cursor: default;
+}
+
+#instruction-rows tr.label-row:hover {
+  background: none;
+}
+
+.label-name {
+  margin-right: 12px;
+  color: var(--text-strong, inherit);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.label-name.is-renamed {
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+
+.label-tag {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm, 4px);
+  font-size: 0.72rem;
+  letter-spacing: 0.04em;
+}
+
+.label-comment {
+  margin-top: 2px;
+  opacity: 0.72;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

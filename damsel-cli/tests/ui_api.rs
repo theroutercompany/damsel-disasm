@@ -1056,3 +1056,56 @@ fn annotation_round_trip_and_undo() {
     assert!(!anonymous.status().is_success());
     assert_eq!(list()["count"], 1);
 }
+
+/// The functions of an address window: those that start in it and the one
+/// the window's first address is in.
+#[test]
+fn ui_project_functions_of_a_window() {
+    let server = UiServer::spawn();
+    let client = server.client();
+    let dir = std::env::temp_dir().join(format!("damsel-ui-window-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let project = analyze_fixture(&dir, "arm64-symbolized");
+    let project_id = encode_segment(&project.display().to_string());
+    let starts = |query: &str| -> Vec<String> {
+        let response = client
+            .get(format!(
+                "{}/api/projects/{project_id}/functions?{query}",
+                server.base_url
+            ))
+            .send()
+            .expect("functions request");
+        assert!(response.status().is_success(), "{query}: {response:?}");
+        parse_json(response)["functions"]
+            .as_array()
+            .expect("functions")
+            .iter()
+            .map(|f| f["address"].as_str().expect("address").to_string())
+            .collect()
+    };
+    let all = starts("limit=1000");
+    assert_eq!(
+        all,
+        ["0x100000000", "0x100000460", "0x1000004a0", "0x1000004b8"]
+    );
+    // A window inside the second function up to the start of the third.
+    assert_eq!(
+        starts("from=0x1000004a8&to=0x1000004b8"),
+        ["0x1000004a0", "0x1000004b8"]
+    );
+    // Inside one function only.
+    assert_eq!(starts("from=0x1000004bc&to=0x1000004c0"), ["0x1000004b8"]);
+    // Before the first function: only what starts in the window.
+    assert_eq!(starts("from=0xfff&to=0x100000000"), ["0x100000000"]);
+    assert_eq!(starts("from=0x1000004a0"), ["0x1000004a0", "0x1000004b8"]);
+    let bad = client
+        .get(format!(
+            "{}/api/projects/{project_id}/functions?from=nope",
+            server.base_url
+        ))
+        .send()
+        .expect("bad window");
+    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+    let _ = std::fs::remove_dir_all(&dir);
+}
