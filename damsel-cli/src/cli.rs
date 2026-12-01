@@ -28,6 +28,7 @@ use crate::commands::image::{
     handle_dyld, handle_imports, handle_info, handle_objc, handle_relocs, handle_sections,
     handle_slices, handle_symbols,
 };
+use crate::commands::index::{IndexArgs, handle_index};
 use crate::commands::listing::{
     FunctionsArgs, SearchArgs, StringsArgs, XrefsArgs, handle_functions, handle_search,
     handle_strings, handle_xrefs,
@@ -84,6 +85,7 @@ enum Command {
     Ui(UiArgs),
     Analyze(AnalyzeArgs),
     Project(ProjectArgs),
+    Index(IndexArgs),
     Functions(FunctionsArgs),
     Recon(ReconArgs),
     Identify(IdentifyArgs),
@@ -206,6 +208,7 @@ fn run(cli: Cli, output_settings: output::OutputSettings) -> Result<CliRunOutcom
         Command::Project(ProjectArgs { command }) => {
             handle_project_command(command, &output_settings)?
         }
+        Command::Index(args) => handle_index(args, &output_settings)?,
         Command::Functions(args) => handle_functions(args, &output_settings)?,
         Command::Xrefs(args) => handle_xrefs(args, &output_settings)?,
         Command::Strings(args) => handle_strings(args, &output_settings)?,
