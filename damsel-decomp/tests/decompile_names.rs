@@ -13,6 +13,13 @@ use damsel_decomp::{lift_arm64, lift_x86_64, render_pseudocode};
 
 fn instructions(fixture: &str, symbol: &str) -> Vec<damsel_core::DecodedInstruction> {
     let image = damsel_macho::load(support::fixture(fixture)).unwrap();
+    image_instructions(&image, symbol)
+}
+
+fn image_instructions(
+    image: &damsel_core::BinaryImage,
+    symbol: &str,
+) -> Vec<damsel_core::DecodedInstruction> {
     let request = DisassemblyRequestV2 {
         target: DisassemblyTarget::Symbol(symbol.to_string()),
         range: None,
@@ -22,7 +29,7 @@ fn instructions(fixture: &str, symbol: &str) -> Vec<damsel_core::DecodedInstruct
             include_value_flow: false,
         },
     };
-    damsel_macho::disassemble_v2(&image, &request)
+    damsel_macho::disassemble_v2(image, &request)
         .unwrap()
         .instructions
 }
@@ -144,6 +151,38 @@ fn name_that_is_not_one_identifier_is_not_printed() {
         "call_via_x8",
         "9lives",
     ] {
+        assert_eq!(
+            x86_calls_with_symbol(0x1006, name),
+            ["sub_1006();"],
+            "name {name:?}"
+        );
+    }
+}
+
+#[test]
+fn stub_name_that_contradicts_the_target_symbol_is_not_printed() {
+    // The stub section header of the fixture is moved onto the function
+    // `_exported_sum` (address and file offset, one byte each), so the
+    // stub tables claim that function is the import `_puts`. The call
+    // must not read as a call to `puts`.
+    let mut bytes = std::fs::read(support::fixture("arm64-symbolized")).unwrap();
+    for offset in [288usize, 304] {
+        assert_eq!(bytes[offset], 0xf4, "fixture layout changed");
+        bytes[offset] = 0x60;
+    }
+    let image = damsel_macho::load_bytes(None, bytes).unwrap();
+    let function = lift_arm64(&image_instructions(&image, "_main"));
+    let calls = call_lines(&render_pseudocode(&function, Some("_main")));
+    assert!(!calls.iter().any(|line| line == "puts();"), "{calls:#?}");
+    assert!(
+        calls.iter().any(|line| line == "sub_100000460();"),
+        "the call with two different names keeps its address: {calls:#?}"
+    );
+}
+
+#[test]
+fn callee_name_starts_like_an_identifier_and_is_no_keyword() {
+    for name in ["$", ".", "@plt", "return", "if", "goto", "while"] {
         assert_eq!(
             x86_calls_with_symbol(0x1006, name),
             ["sub_1006();"],
