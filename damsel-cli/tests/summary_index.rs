@@ -240,10 +240,7 @@ fn of_several_bounds_both_answers_report_the_same_one() {
                 })
                 .unwrap();
         }
-        let first = [bound, narrow, wide.clone()]
-            .into_iter()
-            .min()
-            .unwrap();
+        let first = [bound, narrow, wide.clone()].into_iter().min().unwrap();
         assert_ne!(first, wide);
         (address, source, first)
     };

@@ -247,17 +247,21 @@ pub fn summarize_from_index(
     let address = own.address;
     let function_id = format!("function:{address:#x}");
 
+    let object = damsel_project::ObjectId::new("function", format!("{address:#x}"));
     let problems: Vec<String> = store
-        .facts_of_object(
-            source_id,
-            &damsel_project::ObjectId::new("function", format!("{address:#x}")),
-            "function_problem",
-        )?
+        .facts_of_object(source_id, &object, "function_problem")?
         .into_iter()
         .map(|fact| fact.payload)
         .collect();
+    // Of several bounds the function row shows the widest; the summary
+    // reports the first in fact order, as from the facts.
+    let bound = store
+        .facts_of_object(source_id, &object, "function_bound")?
+        .into_iter()
+        .next()
+        .map(|fact| fact.payload);
 
-    let window = match own.bound.as_deref().and_then(bound_window) {
+    let window = match bound.as_deref().and_then(bound_window) {
         Some(window) => window,
         None => {
             // No bound: up to the next function start, as from the facts.
@@ -306,7 +310,7 @@ pub fn summarize_from_index(
     Ok(Some(Ok(FunctionSummaryReport {
         function: function_id,
         name: own.name,
-        bound: own.bound,
+        bound,
         seeds: own.seeds,
         calls,
         imports,
