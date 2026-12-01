@@ -50,6 +50,58 @@ final class SurfaceSyncTests: XCTestCase {
         XCTAssertNil(function(0x100c, listingSymbol: " "), "a blank symbol tells nothing")
     }
 
+    /// Only a symbol listing without a From address is known to start
+    /// at its symbol. With a From address the listing starts there, in
+    /// any function, so the symbol names no row.
+    func testListingSymbolOfARequest() {
+        func request(_ kind: TargetKind, _ value: String, from: String? = nil, limit: String? = nil) -> DisasmAPIRequest {
+            DisasmAPIRequest(
+                target: DisasmTarget(kind: kind, value: value),
+                window: DisasmWindow(from: from, limit: limit),
+                options: DisasmOptions(includeAnnotations: false, includeValueFlow: false, includeAnalysis: false)
+            )
+        }
+
+        XCTAssertEqual(FollowSelection.listingSymbol(of: request(.symbol, "_a")), "_a")
+        XCTAssertEqual(
+            FollowSelection.listingSymbol(of: request(.symbol, "_a", limit: "0x40")),
+            "_a",
+            "a limit moves no start"
+        )
+        XCTAssertNil(FollowSelection.listingSymbol(of: request(.symbol, "_a", from: "0x1008")))
+        XCTAssertNil(FollowSelection.listingSymbol(of: request(.section, "__TEXT:__text")))
+        XCTAssertNil(FollowSelection.listingSymbol(of: request(.address, "0x1000")))
+        XCTAssertNil(FollowSelection.listingSymbol(of: nil))
+    }
+
+    /// A symbol listing with a From address starts where From says. Its
+    /// first row is not taken for the start of the symbol, so a follow
+    /// reload does not load the symbol for a row of another function.
+    @MainActor
+    func testSymbolListingWithFromNamesNoFirstRow() async throws {
+        let client = SyncClient(labelled: false)
+        let store = WorkbenchStore(client: client, loadedImage: syncImage())
+        store.followSelectionDelay = {}
+        store.targetKind = .symbol
+        store.symbolText = "_a"
+        try await store.runDisassembly()
+        store.selectInstruction(try XCTUnwrap(store.disassembly?.instructions[1]))
+        XCTAssertEqual(store.selectionFunction, SelectionFunction(start: 0x1000, symbol: "_a"))
+
+        store.fromText = "0x1008"
+        try await store.runDisassembly()
+        let decodes = await client.disassemblyRequests
+        XCTAssertEqual(decodes.last?.window.from, "0x1008")
+        store.selectInstruction(try XCTUnwrap(store.disassembly?.instructions[1]))
+        XCTAssertNil(store.selectionFunction, "the first row need not be a row of the symbol")
+
+        store.showSurface(.pseudocode)
+        await store.followSelectionNow()
+        let decompiles = await client.decompileRequests
+        XCTAssertEqual(decompiles.count, 0)
+        XCTAssertNil(store.bannerMessage)
+    }
+
     /// The blocks of the analysis that start a function tell a start,
     /// and their symbol names name it.
     func testFunctionOfTheSelectionFromTheAnalysis() throws {
@@ -401,7 +453,8 @@ final class SurfaceSyncTests: XCTestCase {
             try await waitUntil { gate.waitingCount == 1 }
             gate.releaseAll()
             await shown.value
-            let shownTarget = StoredSession.Target(kind: .symbol, value: "_b")
+            // The session keeps the start the follow reload asked for.
+            let shownTarget = StoredSession.Target(kind: .symbol, value: "_b", functionStart: 0x1008)
             XCTAssertEqual(store.currentSession?.surfaceTarget, shownTarget, surface.rawValue)
             XCTAssertEqual(store.statusText, "Loaded _b", surface.rawValue)
 

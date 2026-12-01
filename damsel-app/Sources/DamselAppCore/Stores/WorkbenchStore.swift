@@ -262,7 +262,8 @@ public final class WorkbenchStore: ObservableObject {
     /// screen were asked for, when a follow reload asked for them
     /// (MAC-F08). Two functions can have one name, and the start tells
     /// them apart. Nil for a surface that was asked for by its target
-    /// alone.
+    /// alone. The session keeps it with the target, and a restored
+    /// surface is asked for with it again (MAC-F12).
     private var shownFunctionStarts: [SurfaceMode: UInt64] = [:]
     private var shownHexPlace: (address: String?, length: Int)?
     private var lastDisassemblyRequest: DisasmAPIRequest?
@@ -1108,13 +1109,13 @@ public final class WorkbenchStore: ObservableObject {
         guard let instruction = selectedInstruction, let listing = disassembly else {
             return nil
         }
-        let request = lastDisassemblyRequest?.target
-        let listingSymbol: String? = request?.kind == .symbol ? request?.value : nil
         return FollowSelection.function(
             holding: instruction.address,
             instructions: listing.instructions,
             analysis: listing.analysis,
-            listingSymbol: listingSymbol,
+            // A symbol listing with a From address starts where From
+            // says, so its first row is not named after the symbol.
+            listingSymbol: FollowSelection.listingSymbol(of: lastDisassemblyRequest),
             // With a name filter the list leaves functions out between
             // its rows, and then it does not tell.
             projectFunctions: listedFunctionsNameFilter == nil ? projectFunctions : [],
@@ -2807,24 +2808,31 @@ public final class WorkbenchStore: ObservableObject {
     }
 
     /// Decompiles the function the Pseudocode surface of the restored
-    /// session showed. It belongs to the listing only when the controls
+    /// session showed, with the start of the function when the session
+    /// kept one. It belongs to the listing only when the controls
     /// decompile that same function for the listing.
-    private func loadRestoredPseudocode(_ target: DisasmTarget) async {
+    private func loadRestoredPseudocode(_ target: DisasmTarget, functionStart: UInt64?) async {
         let controls = functionTarget
         let ofListing = controlsDecompileTheListing
             && controls?.kind == target.kind
             && controls?.value == target.value
         await requestPseudocode(
             (kind: target.kind, value: target.value),
-            recordedTarget: ofListing ? disassembly?.target : nil
+            recordedTarget: ofListing ? disassembly?.target : nil,
+            functionStart: functionStart
         )
     }
 
     private func requestPseudocode(
         _ target: (kind: TargetKind, value: String)?,
-        recordedTarget: String?
+        recordedTarget: String?,
+        functionStart: UInt64? = nil
     ) async {
-        await loadFunctionSurface(.pseudocode, target: target) { client, imageId, request in
+        await loadFunctionSurface(
+            .pseudocode,
+            target: target,
+            functionStart: functionStart
+        ) { client, imageId, request in
             try await client.decompile(imageId: imageId, request: request)
         } into: { payload in
             self.pseudocode = payload
@@ -2839,9 +2847,14 @@ public final class WorkbenchStore: ObservableObject {
     }
 
     /// Asks the graph of `target`, or of the target of the controls when
-    /// it is nil.
-    private func loadGraph(target: (kind: TargetKind, value: String)?) async {
-        await loadFunctionSurface(.graph, target: target) { client, imageId, request in
+    /// it is nil. `functionStart` is the start of the function when the
+    /// restored session kept one.
+    private func loadGraph(target: (kind: TargetKind, value: String)?, functionStart: UInt64? = nil) async {
+        await loadFunctionSurface(
+            .graph,
+            target: target,
+            functionStart: functionStart
+        ) { client, imageId, request in
             try await client.cfg(imageId: imageId, request: request)
         } into: { payload in
             self.cfg = payload
@@ -3596,11 +3609,19 @@ public final class WorkbenchStore: ObservableObject {
             break
         case .pseudocode:
             if pseudocode != nil, let target = shownSurfaceTargets[.pseudocode] {
-                surfaceTarget = StoredSession.Target(kind: target.kind, value: target.value)
+                surfaceTarget = StoredSession.Target(
+                    kind: target.kind,
+                    value: target.value,
+                    functionStart: shownFunctionStarts[.pseudocode]
+                )
             }
         case .graph:
             if cfg != nil, let target = shownSurfaceTargets[.graph] {
-                surfaceTarget = StoredSession.Target(kind: target.kind, value: target.value)
+                surfaceTarget = StoredSession.Target(
+                    kind: target.kind,
+                    value: target.value,
+                    functionStart: shownFunctionStarts[.graph]
+                )
             }
         case .hex:
             if hexData != nil, let place = shownHexPlace {
@@ -3764,12 +3785,15 @@ public final class WorkbenchStore: ObservableObject {
             guard let target = session.surfaceTarget else {
                 return
             }
-            await loadRestoredPseudocode(DisasmTarget(kind: target.kind, value: target.value))
+            await loadRestoredPseudocode(
+                DisasmTarget(kind: target.kind, value: target.value),
+                functionStart: target.functionStart
+            )
         case .graph:
             guard let target = session.surfaceTarget else {
                 return
             }
-            await loadGraph(target: (kind: target.kind, value: target.value))
+            await loadGraph(target: (kind: target.kind, value: target.value), functionStart: target.functionStart)
         case .hex:
             guard let length = session.hexLength else {
                 return

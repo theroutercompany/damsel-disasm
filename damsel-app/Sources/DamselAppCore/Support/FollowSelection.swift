@@ -28,9 +28,10 @@ enum FollowSelection {
     /// The function that holds `address`: the one with the greatest known
     /// start at or before it. A start is known from a row with a label, a
     /// block of the analysis that starts a function, the first row of a
-    /// symbol listing (`listingSymbol`), and the Functions list of the
-    /// project. `projectFunctions` must be rows of the list without a
-    /// name filter, in address order. Nil when nothing tells a start.
+    /// symbol listing (`listingSymbol`, see `listingSymbol(of:)`), and
+    /// the Functions list of the project. `projectFunctions` must be rows
+    /// of the list without a name filter, in address order. Nil when
+    /// nothing tells a start.
     static func function(
         holding address: UInt64,
         instructions: [InstructionRow],
@@ -65,6 +66,18 @@ enum FollowSelection {
             start: start,
             symbol: symbol(at: start, instructions: instructions, analysis: analysis, listingSymbol: listingSymbol)
         )
+    }
+
+    /// The symbol that names the first row of the listing of `request`:
+    /// the symbol of a symbol listing that has no From address. With a
+    /// From address the server starts the listing there, so its first row
+    /// need not be the start of the symbol, nor a row of its function.
+    /// Nil for any other listing.
+    static func listingSymbol(of request: DisasmAPIRequest?) -> String? {
+        guard let request, request.target.kind == .symbol, request.window.from == nil else {
+            return nil
+        }
+        return request.target.value
     }
 
     /// The symbol the listing knows at `start`: a label of its row, a
