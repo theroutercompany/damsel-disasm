@@ -127,6 +127,10 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
+- Mach-O loader: a section whose segment holds no file bytes has no
+  file data. A dSYM keeps the program's `__TEXT` and `__DATA` section
+  headers with offset 0, so those sections read the dSYM's own header
+  and load commands as their contents, and `__text` counted as code.
 - ELF loader: the strings copied out of a file (symbol names with
   their versions, relocation names, dynamic strings, section names) are
   each bounded by twice the file size, and the reading to find their
