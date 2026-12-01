@@ -172,12 +172,13 @@ fn parse_entitlements_plist(xml: &[u8]) -> Vec<Entitlement> {
 }
 
 /// The next `<…>` tag of `text`: its inner text and the text after it.
-/// A comment and a CDATA section are text, not tags: they are skipped
-/// whole, so markup characters inside them are never read as tags.
+/// A comment, a CDATA section, a processing instruction and a DOCTYPE
+/// declaration are not tags: they are skipped whole, so markup characters
+/// inside them are never read as tags.
 fn next_plist_tag(mut text: &str) -> Option<(&str, &str)> {
     loop {
         text = &text[text.find('<')?..];
-        let skipped = [("<!--", "-->"), ("<![CDATA[", "]]>")]
+        let skipped = [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")]
             .into_iter()
             .find(|(open, _)| text.starts_with(open));
         if let Some((open, close)) = skipped {
@@ -185,9 +186,32 @@ fn next_plist_tag(mut text: &str) -> Option<(&str, &str)> {
             text = &body[body.find(close)? + close.len()..];
             continue;
         }
+        if text.starts_with("<!DOCTYPE") {
+            text = &text[doctype_end(text)?..];
+            continue;
+        }
         let end = text.find('>')?;
         return Some((text[1..end].trim(), &text[end + 1..]));
     }
+}
+
+/// Byte length of the DOCTYPE declaration at the start of `text`: up to
+/// the first `>` outside quotes and outside the `[ … ]` internal subset.
+fn doctype_end(text: &str) -> Option<usize> {
+    let mut quote = None;
+    let mut in_subset = false;
+    for (index, byte) in text.bytes().enumerate() {
+        match (quote, byte) {
+            (Some(open), _) if byte == open => quote = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'') => quote = Some(byte),
+            (None, b'[') => in_subset = true,
+            (None, b']') => in_subset = false,
+            (None, b'>') if !in_subset => return Some(index + 1),
+            (None, _) => {}
+        }
+    }
+    None
 }
 
 /// Parse a code-signature SuperBlob.
