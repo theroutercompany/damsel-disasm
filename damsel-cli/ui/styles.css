@@ -40,6 +40,47 @@
   --space-8: 2rem;
   --radius-sm: 4px;
   --radius-md: 6px;
+  --surface-head: rgba(14, 14, 16, 0.98);
+  --surface-float: #1d1d1d;
+  --hover: hsla(0, 0%, 100%, 0.03);
+  --hover-strong: hsla(0, 0%, 100%, 0.06);
+  --rule: hsla(0, 4%, 23%, 0.8);
+  --shadow: rgba(0, 0, 0, 0.45);
+  --highlight: rgba(255, 196, 77, 0.28);
+  --highlight-edge: hsl(38 100% 66%);
+  --base-font-size: 15px;
+}
+
+/* The light theme: app.js sets data-theme from the display settings. */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --background: #fbfbfa;
+  --background-weak: #f3f3f1;
+  --background-weaker: #eaeae7;
+  --background-strong: #1c1c1c;
+  --background-strong-hover: #2a2a2a;
+  --interactive: #0b62c4;
+  --interactive-soft: rgba(11, 98, 196, 0.14);
+  --interactive-softer: rgba(11, 98, 196, 0.07);
+  --text: #3a3a3a;
+  --text-strong: #111111;
+  --text-muted: #5c5c5c;
+  --text-dim: #767676;
+  --text-inverted: #ffffff;
+  --border: #cfcfcb;
+  --border-weak: #dededa;
+  --border-strong: #b4b4af;
+  --success: hsl(120 55% 28%);
+  --warning: hsl(32 100% 30%);
+  --danger: hsl(4 75% 42%);
+  --surface-head: rgba(243, 243, 241, 0.98);
+  --surface-float: #f3f3f1;
+  --hover: rgba(0, 0, 0, 0.035);
+  --hover-strong: rgba(0, 0, 0, 0.07);
+  --rule: rgba(0, 0, 0, 0.12);
+  --shadow: rgba(0, 0, 0, 0.18);
+  --highlight: rgba(255, 184, 0, 0.38);
+  --highlight-edge: hsl(32 100% 34%);
 }
 
 * {
@@ -48,6 +89,8 @@
 
 html {
   background: var(--background);
+  /* Sizes in rem follow the font size of the display settings. */
+  font-size: calc(var(--base-font-size) / 15 * 16);
 }
 
 body {
@@ -56,7 +99,7 @@ body {
   background: var(--background);
   color: var(--text);
   font-family: var(--font-mono);
-  font-size: 15px;
+  font-size: var(--base-font-size);
   line-height: 1.45;
 }
 
@@ -204,7 +247,7 @@ h2 {
 }
 
 .banner-action:hover {
-  background: hsla(0, 0%, 100%, 0.06);
+  background: var(--hover-strong);
 }
 
 .banner-action:focus-visible {
@@ -466,7 +509,7 @@ thead th {
   padding: 12px 18px;
   text-align: left;
   border-bottom: 1px solid var(--border);
-  background: rgba(14, 14, 16, 0.98);
+  background: var(--surface-head);
   color: var(--text-muted);
 }
 
@@ -484,7 +527,7 @@ tbody tr {
 }
 
 tbody tr:hover {
-  background: hsla(0, 0%, 100%, 0.03);
+  background: var(--hover);
 }
 
 tbody tr.is-selected {
@@ -583,7 +626,7 @@ code,
   gap: 6px 10px;
   min-height: 32px;
   padding-bottom: 8px;
-  border-bottom: 1px solid hsla(0, 4%, 23%, 0.8);
+  border-bottom: 1px solid var(--rule);
   font-family: var(--font-mono, ui-monospace, monospace);
   font-size: 0.8rem;
 }
@@ -619,7 +662,7 @@ code,
   display: grid;
   gap: 4px;
   padding-bottom: 8px;
-  border-bottom: 1px solid hsla(0, 4%, 23%, 0.8);
+  border-bottom: 1px solid var(--rule);
 }
 
 .detail-row:last-child {
@@ -716,7 +759,7 @@ code,
   width: 100%;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: #1d1d1d;
+  background: var(--surface-float);
   pointer-events: auto;
 }
 
@@ -896,7 +939,7 @@ code,
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
   background: var(--background-weaker);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 8px 24px var(--shadow);
 }
 
 .copy-menu[hidden],
@@ -976,4 +1019,270 @@ code,
 .shortcut-hint {
   margin: 14px 0 0;
   color: var(--text-muted);
+}
+
+/* Tools above the listing: the filter, saved filters, display settings. */
+.listing-tools {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--border-weak);
+}
+
+.listing-tools input,
+.listing-tools select,
+.tool-button {
+  min-height: 34px;
+}
+
+#filter-input {
+  flex: 1 1 10rem;
+  width: auto;
+}
+
+#filter-name {
+  flex: 0 1 7rem;
+  width: auto;
+  min-width: 5rem;
+}
+
+#filter-saved {
+  flex: 0 1 9rem;
+  width: auto;
+  min-width: 6rem;
+}
+
+#settings-button {
+  margin-left: auto;
+}
+
+.filter-count {
+  color: var(--text-muted);
+  font-size: 0.79rem;
+  white-space: nowrap;
+}
+
+.tool-button {
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-strong);
+  cursor: pointer;
+}
+
+.tool-button[hidden],
+.settings-popover[hidden],
+.goto-overlay[hidden],
+.hex-pane[hidden],
+.hex-message[hidden],
+.preview-popover[hidden] {
+  display: none;
+}
+
+.tool-button:hover,
+.tool-button[aria-pressed="true"],
+.tool-button[aria-expanded="true"] {
+  background: var(--hover-strong);
+  border-color: var(--interactive);
+}
+
+.tool-button:focus-visible {
+  outline: none;
+  box-shadow: var(--focus);
+}
+
+.settings-popover {
+  position: absolute;
+  z-index: 25;
+  top: calc(100% + 4px);
+  right: 18px;
+  display: grid;
+  gap: 4px;
+  width: min(16rem, calc(100vw - 32px));
+  padding: 4px 14px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--background-weak);
+  box-shadow: 0 8px 24px var(--shadow);
+}
+
+.settings-popover .field-group {
+  margin-top: 10px;
+}
+
+/* An operand of the listing: a click marks every use of it. */
+.operand {
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.operand:hover {
+  background: var(--hover-strong);
+}
+
+.operand.is-highlighted {
+  background: var(--highlight);
+  box-shadow: 0 0 0 1px var(--highlight-edge);
+}
+
+/* Preview of a jump target. */
+.preview-popover {
+  position: fixed;
+  z-index: 35;
+  max-width: min(44rem, calc(100vw - 8px));
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--background-weaker);
+  box-shadow: 0 8px 24px var(--shadow);
+  color: var(--text-strong);
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  pointer-events: none;
+}
+
+.preview-title {
+  margin: 0 0 6px;
+  color: var(--interactive);
+  overflow-wrap: anywhere;
+}
+
+.preview-empty {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.preview-popover table {
+  width: auto;
+}
+
+.preview-popover td {
+  padding: 1px 14px 1px 0;
+  border: 0;
+  white-space: pre;
+}
+
+.preview-popover .preview-address {
+  color: var(--text-muted);
+}
+
+/* Compact rows: about twice as many instructions on a screen. */
+body[data-density="compact"] thead th {
+  padding-block: 6px;
+}
+
+body[data-density="compact"] #instruction-rows td {
+  padding-block: 2px;
+}
+
+body[data-density="compact"] .instruction-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 12px;
+}
+
+body[data-density="compact"] .instruction-target {
+  min-height: 20px;
+  padding: 0 6px;
+  font-size: 0.76rem;
+}
+
+/* The go-to box. */
+.goto-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  align-items: start;
+  justify-items: center;
+  padding-top: 18vh;
+  background: rgba(0, 0, 0, 0.4);
+}
+
+.goto-panel {
+  display: grid;
+  gap: 8px;
+  width: min(34rem, calc(100vw - 32px));
+  padding: 16px 18px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--background-weak);
+  box-shadow: 0 8px 24px var(--shadow);
+}
+
+.goto-message {
+  min-height: 1.3em;
+  margin: 0;
+  color: var(--warning);
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
+/* The bytes around the selected row. */
+/* It floats at the bottom of the window, so that it stays in view while
+   the listing scrolls. */
+.hex-pane {
+  position: fixed;
+  z-index: 11;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100vw - 32px);
+  padding: 10px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--background-weak);
+  box-shadow: 0 8px 24px var(--shadow);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+}
+
+.hex-pane table {
+  width: auto;
+}
+
+.hex-pane td {
+  padding: 1px 18px 1px 0;
+  border: 0;
+  white-space: pre;
+  color: var(--text-strong);
+}
+
+.hex-pane .hex-address {
+  color: var(--text-muted);
+}
+
+.hex-bytes span {
+  padding: 0 0.3em;
+}
+
+.hex-bytes span:nth-child(8) {
+  margin-right: 0.6em;
+}
+
+.hex-pane span.is-selected {
+  background: var(--highlight);
+  box-shadow: 0 1px 0 0 var(--highlight-edge);
+}
+
+.hex-message {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.hex-pane tbody tr,
+.hex-pane tbody tr:hover {
+  background: none;
+  cursor: default;
+}
+
+/* Room under the last rows, so that the pane never keeps them covered. */
+body[data-hex="on"] .table-shell {
+  padding-bottom: 24rem;
 }

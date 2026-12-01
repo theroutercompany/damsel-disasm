@@ -447,7 +447,7 @@ fn decompile_command_renders_pseudocode_with_provenance() {
     assert_eq!(body["pseudocode"]["name"], "_main");
     let lines = body["pseudocode"]["lines"].as_array().unwrap();
     let texts: Vec<&str> = lines.iter().map(|l| l["text"].as_str().unwrap()).collect();
-    assert!(texts.iter().any(|t| t.contains("sub_100000460(")));
+    assert!(texts.iter().any(|t| t.trim() == "_exported_sum();"));
     assert!(texts.iter().any(|t| *t == "return;"));
     // cset now models as a conditional-set assignment (6.14) — the
     // adrp unknown from earlier versions is also gone.

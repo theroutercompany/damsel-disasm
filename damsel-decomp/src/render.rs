@@ -387,6 +387,7 @@ fn render_statement(statement: &IrStatement) -> (String, Vec<String>) {
         ),
         IrStatement::Call { target, .. } => match target {
             IrCallTarget::Function(address) => (format!("sub_{address:x}();"), Vec::new()),
+            IrCallTarget::Named { name, .. } => (format!("{name}();"), Vec::new()),
             IrCallTarget::Register(register) => (format!("call_via_{register}();"), Vec::new()),
             IrCallTarget::Unknown(via) if via.starts_with("objc:") => {
                 (format!("{via}(x0, x1);"), Vec::new())

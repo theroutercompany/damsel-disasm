@@ -265,6 +265,12 @@ fn read_schema(path: &Path, query: &str, flags: OpenFlags) -> Option<Schema> {
 }
 
 impl SqliteStore {
+    /// The store's connection, for read queries elsewhere in this crate
+    /// (the navigation index build).
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
     /// WAL mode + foreign keys + schema version assertions (test surface).
     pub fn pragmas(&self) -> Result<(String, bool, i32), StoreError> {
         let mode: String = self
@@ -544,7 +550,8 @@ impl SqliteStore {
         object_id: &ObjectId,
         kind: crate::annotations::AnnotationKind,
         value: &str,
-    ) -> Result<(), StoreError> {
+    ) -> Result<usize, StoreError> {
+        let mut retired = 0;
         let mut stmt = self.conn.prepare(
             "SELECT seq, kind, payload FROM events
              WHERE (kind = 'annotation_added' AND actor = ?1)
@@ -590,8 +597,9 @@ impl SqliteStore {
                 })
                 .to_string(),
             )?;
+            retired += 1;
         }
-        Ok(())
+        Ok(retired)
     }
 
     fn intern_object(&mut self, source_id: i64, object_id: &ObjectId) -> Result<i64, StoreError> {

@@ -1,0 +1,568 @@
+use super::common::{
+    AnalysisProjectMetaShim, CliRunError, ProjectImageSource, analyzer_version, load_project_image,
+    map_store_error, parse_address, project_image_source, project_json, resolve_project_dir,
+};
+use crate::output;
+use clap::Args;
+use std::path::PathBuf;
+
+#[derive(Debug, Args)]
+#[group(id = "Search")]
+#[command(about = "Search functions, symbols, imports, sections, and strings")]
+pub(crate) struct SearchArgs {
+    pub(crate) project: PathBuf,
+    pub(crate) query: String,
+    #[arg(
+        long,
+        help = "Restrict to one kind (function, symbol, import, section, string)"
+    )]
+    pub(crate) kind: Option<String>,
+    #[arg(long, help = "Maximum rows to print")]
+    pub(crate) limit: Option<usize>,
+}
+
+pub(crate) fn handle_search(
+    project: PathBuf,
+    query: &str,
+    kind_filter: Option<String>,
+    limit: Option<usize>,
+    output_settings: &output::OutputSettings,
+) -> Result<(), CliRunError> {
+    use damsel_project::{Create, ProjectStore, function_summaries, open_store};
+
+    let project_dir = resolve_project_dir(&project)?;
+    let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
+    let store = open_store(
+        &project_dir.join("project.db"),
+        Create::Existing,
+        &meta_for_open,
+    )
+    .map_err(map_store_error)?;
+    let facts = store.facts().map_err(map_store_error)?;
+
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct Row {
+        rank: u8, // 0 exact, 1 prefix, 2 substring
+        kind_priority: u8,
+        name: String,
+        kind: &'static str,
+        object: String,
+        address: Option<u64>,
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    let mut push = |rank: u8,
+                    kind_priority: u8,
+                    kind: &'static str,
+                    name: &str,
+                    object: String,
+                    address: Option<u64>| {
+        if let Some(want) = &kind_filter {
+            if want != kind {
+                return;
+            }
+        }
+        let rank = if name == query {
+            0
+        } else if name.starts_with(query) {
+            rank.min(1)
+        } else if name.contains(query) {
+            2
+        } else {
+            return;
+        };
+        rows.push(Row {
+            rank,
+            kind_priority,
+            name: name.to_string(),
+            kind,
+            object,
+            address,
+        });
+    };
+
+    // Functions (kind priority 0) from seed summaries.
+    for f in function_summaries(&store).map_err(map_store_error)? {
+        if let Some(name) = &f.name {
+            push(
+                u8::MAX,
+                0,
+                "function",
+                name,
+                format!("function:{:#x}", f.address),
+                Some(f.address),
+            );
+        }
+    }
+    // Symbols (1), imports (2), sections (3) from fact objects.
+    for fact in &facts {
+        let Some(object) = &fact.object_id else {
+            continue;
+        };
+        match object.kind() {
+            "symbol" if fact.kind.as_str() == "symbol" => {
+                push(
+                    u8::MAX,
+                    1,
+                    "symbol",
+                    object.key(),
+                    object.as_str().to_string(),
+                    None,
+                );
+            }
+            "import" if fact.kind.as_str() == "import" => {
+                push(
+                    u8::MAX,
+                    2,
+                    "import",
+                    object.key(),
+                    object.as_str().to_string(),
+                    None,
+                );
+            }
+            "section" if fact.kind.as_str() == "byte_class" => {
+                push(
+                    u8::MAX,
+                    3,
+                    "section",
+                    object.key(),
+                    object.as_str().to_string(),
+                    None,
+                );
+            }
+            _ => {}
+        }
+    }
+    // Strings (4): searchable by value when the target image is resolvable.
+    let image = load_project_image(&project_dir).ok();
+    let strings_searchable = image.is_some();
+    if let Some(image) = &image {
+        for fact in &facts {
+            if fact.kind.as_str() != "string" {
+                continue;
+            }
+            let Some(object) = &fact.object_id else {
+                continue;
+            };
+            let Ok(address) = u64::from_str_radix(object.key().trim_start_matches("0x"), 16) else {
+                continue;
+            };
+            let (_, len_part) = fact.payload.split_once("|len=").unwrap_or(("utf8", "0"));
+            let len: usize = len_part.parse().unwrap_or(0);
+            if let Some(value) = image.read_c_string_at_address(address, len.saturating_add(1)) {
+                push(
+                    u8::MAX,
+                    4,
+                    "string",
+                    &value,
+                    object.as_str().to_string(),
+                    Some(address),
+                );
+            }
+        }
+    }
+
+    rows.sort();
+    rows.dedup_by(|a, b| a.object == b.object && a.rank == b.rank);
+    let total = rows.len();
+    let truncated = limit.is_some_and(|l| rows.len() > l);
+    if let Some(limit) = limit {
+        rows.truncate(limit);
+    }
+
+    if output_settings.format == output::OutputFormat::Json {
+        let value = serde_json::json!({
+            "command": "search",
+            "query": query,
+            "count": total,
+            "truncated": truncated,
+            "strings_searchable": strings_searchable,
+            "results": rows.iter().map(|r| serde_json::json!({
+                "kind": r.kind,
+                "name": r.name,
+                "id": r.object,
+                "address": r.address.map(|a| format!("{a:#x}")),
+            })).collect::<Vec<_>>(),
+        });
+        println!("{}", project_json(value));
+    } else {
+        println!("search `{query}`: {total}");
+        for r in &rows {
+            let address = r
+                .address
+                .map(|a| format!("{a:#010x}"))
+                .unwrap_or_else(|| "          ".to_string());
+            println!("  {address}  {:<8} {}", r.kind, r.name);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Args)]
+#[group(id = "Strings")]
+#[command(about = "List strings harvested from an analyzed project")]
+pub(crate) struct StringsArgs {
+    pub(crate) project: PathBuf,
+    #[arg(
+        long,
+        help = "Filter by value substring (requires the target binary on disk)"
+    )]
+    pub(crate) name: Option<String>,
+    #[arg(long, help = "Filter by class (url, path, format, selector_like)")]
+    pub(crate) class: Option<String>,
+    #[arg(long, help = "Minimum value length in characters")]
+    pub(crate) min_len: Option<usize>,
+    #[arg(long, help = "Maximum rows to print")]
+    pub(crate) limit: Option<usize>,
+}
+
+pub(crate) fn handle_strings(
+    project: PathBuf,
+    name_filter: Option<String>,
+    class_filter: Option<String>,
+    min_len: Option<usize>,
+    limit: Option<usize>,
+    output_settings: &output::OutputSettings,
+) -> Result<(), CliRunError> {
+    use damsel_project::{Create, ProjectStore, open_store};
+
+    let project_dir = resolve_project_dir(&project)?;
+    let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
+    let store = open_store(
+        &project_dir.join("project.db"),
+        Create::Existing,
+        &meta_for_open,
+    )
+    .map_err(map_store_error)?;
+    let facts = store.facts().map_err(map_store_error)?;
+
+    // String facts: object `string:<addr>`, payload `utf8|len=N`.
+    // Class facts attach to the same objects.
+    let mut classes: std::collections::BTreeMap<String, String> = Default::default();
+    for fact in &facts {
+        if fact.kind.as_str() == "string_class" {
+            if let Some(object) = &fact.object_id {
+                classes.insert(object.as_str().to_string(), fact.payload.clone());
+            }
+        }
+    }
+    let mut rows: Vec<(u64, &str, usize, Option<&str>)> = Vec::new();
+    for fact in &facts {
+        if fact.kind.as_str() != "string" {
+            continue;
+        }
+        let Some(object) = &fact.object_id else {
+            continue;
+        };
+        let Ok(address) = u64::from_str_radix(object.key().trim_start_matches("0x"), 16) else {
+            continue;
+        };
+        let (encoding, len_part) = fact.payload.split_once("|len=").unwrap_or(("utf8", "0"));
+        let byte_len: usize = len_part.parse().unwrap_or(0);
+        let class = classes.get(object.as_str()).map(String::as_str);
+        if let Some(want) = &class_filter {
+            if class != Some(want.as_str()) {
+                continue;
+            }
+        }
+        rows.push((address, encoding, byte_len, class));
+    }
+    rows.sort();
+
+    // Value display requires the target image (bytes stay out of the
+    // project by privacy design). Resolve it best-effort: ELF objects keep
+    // their dedicated reader; Mach-O files and cache projections share the
+    // project image loader.
+    let source = project_image_source(&project_dir)?;
+    let elf_image = match &source {
+        Some(ProjectImageSource::File(path)) => damsel_elf::load(path).ok(),
+        _ => None,
+    };
+    let image = if elf_image.is_some() {
+        None
+    } else {
+        load_project_image(&project_dir).ok()
+    };
+
+    let mut display: Vec<(u64, &str, usize, Option<&str>, Option<String>)> = rows
+        .into_iter()
+        .filter_map(|(address, encoding, len, class)| {
+            let value = image
+                .as_ref()
+                .and_then(|img| img.read_c_string_at_address(address, len.saturating_add(1)))
+                .or_else(|| {
+                    elf_image
+                        .as_ref()
+                        .and_then(|img| damsel_elf::read_elf_c_string(img, address, len + 1))
+                });
+            if let Some(min) = min_len {
+                let chars = value.as_deref().map(|v| v.chars().count()).unwrap_or(len);
+                if chars < min {
+                    return None;
+                }
+            }
+            if let Some(pattern) = &name_filter {
+                let Some(v) = &value else { return None };
+                if !v.contains(pattern.as_str()) {
+                    return None;
+                }
+            }
+            Some((address, encoding, len, class, value))
+        })
+        .collect();
+    let total = display.len();
+    let truncated = limit.is_some_and(|l| display.len() > l);
+    if let Some(limit) = limit {
+        display.truncate(limit);
+    }
+
+    if output_settings.format == output::OutputFormat::Json {
+        let value = serde_json::json!({
+            "command": "strings",
+            "count": total,
+            "truncated": truncated,
+            "values_available": image.is_some(),
+            "strings": display.iter().map(|(address, encoding, len, class, value)| {
+                serde_json::json!({
+                    "address": format!("{address:#x}"),
+                    "encoding": encoding,
+                    "bytes": len,
+                    "class": class,
+                    "value": value,
+                })
+            }).collect::<Vec<_>>(),
+        });
+        println!("{}", project_json(value));
+    } else {
+        println!("strings: {total}");
+        for (address, encoding, _len, class, value) in &display {
+            let class_text = class.unwrap_or("");
+            let value_text = value.as_deref().unwrap_or("");
+            println!("  {address:#010x}  {encoding:<8} {class_text:<12} {value_text}");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Args)]
+#[group(id = "Xrefs")]
+#[command(about = "Query stored cross-references by direction")]
+pub(crate) struct XrefsArgs {
+    pub(crate) project: PathBuf,
+    #[arg(long, value_parser = parse_address, help = "Target address (0x…); references TO it")]
+    pub(crate) to: Option<u64>,
+    #[arg(long, value_parser = parse_address, help = "Source address (0x…); references FROM it")]
+    pub(crate) from: Option<u64>,
+    #[arg(long, help = "Filter by xref kind (call, branch, data, import, …)")]
+    pub(crate) kind: Option<String>,
+    #[arg(long, help = "Maximum rows to print")]
+    pub(crate) limit: Option<usize>,
+}
+
+pub(crate) fn handle_xrefs(
+    project: PathBuf,
+    to: Option<u64>,
+    from: Option<u64>,
+    kind_filter: Option<String>,
+    limit: Option<usize>,
+    output_settings: &output::OutputSettings,
+) -> Result<(), CliRunError> {
+    use damsel_project::{Create, ProjectStore, function_summaries, open_store};
+
+    if to.is_none() && from.is_none() {
+        return Err(CliRunError::invalid_args(
+            "xrefs requires --to <addr> or --from <addr>",
+        ));
+    }
+    let project_dir = resolve_project_dir(&project)?;
+    let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
+    let store = open_store(
+        &project_dir.join("project.db"),
+        Create::Existing,
+        &meta_for_open,
+    )
+    .map_err(map_store_error)?;
+
+    let names: std::collections::BTreeMap<u64, String> = function_summaries(&store)
+        .map_err(map_store_error)?
+        .into_iter()
+        .filter_map(|f| f.name.map(|n| (f.address, n)))
+        .collect();
+
+    let facts = store.facts().map_err(map_store_error)?;
+    let mut rows: Vec<(u64, String, String)> = Vec::new(); // (from_addr, kind, to_object)
+    for fact in &facts {
+        if fact.kind.as_str() != "xref" {
+            continue;
+        }
+        let Some(object) = &fact.object_id else {
+            continue;
+        };
+        if object.kind() != "instruction" {
+            continue;
+        }
+        let Some(from_addr) = u64::from_str_radix(object.key().trim_start_matches("0x"), 16).ok()
+        else {
+            continue;
+        };
+        let Some((kind, target)) = fact.payload.split_once("|to=") else {
+            continue;
+        };
+        if let Some(want) = from {
+            if from_addr != want {
+                continue;
+            }
+        }
+        if let Some(want_addr) = to {
+            // Match any target object whose address component equals the
+            // requested address (function/data/stub objects).
+            let Some((_, key)) = target.split_once(':') else {
+                continue;
+            };
+            let Ok(target_addr) = u64::from_str_radix(key.trim_start_matches("0x"), 16) else {
+                continue;
+            };
+            if target_addr != want_addr {
+                continue;
+            }
+        }
+        if let Some(kind_want) = &kind_filter {
+            if kind != kind_want.as_str() {
+                continue;
+            }
+        }
+        rows.push((from_addr, kind.to_string(), target.to_string()));
+    }
+    rows.sort();
+    rows.dedup();
+    let total = rows.len();
+    let truncated = limit.is_some_and(|l| rows.len() > l);
+    if let Some(limit) = limit {
+        rows.truncate(limit);
+    }
+
+    if output_settings.format == output::OutputFormat::Json {
+        let value = serde_json::json!({
+            "command": "xrefs",
+            "count": total,
+            "truncated": truncated,
+            "xrefs": rows.iter().map(|(from, kind, target)| {
+                // v1 attribution: nearest seeded function at or below the
+                // call site (true containment lands with recovery bounds).
+                let from_function = names
+                    .range(..=*from)
+                    .next_back()
+                    .map(|(_, name)| name.clone());
+                serde_json::json!({
+                    "from": format!("{from:#x}"),
+                    "from_function": from_function,
+                    "kind": kind,
+                    "to": target,
+                })
+            }).collect::<Vec<_>>(),
+        });
+        println!("{}", project_json(value));
+    } else {
+        println!("xrefs: {total}");
+        for (from, kind, target) in &rows {
+            println!("  {from:#010x}  {kind:<12} -> {target}");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Args)]
+#[group(id = "Functions")]
+#[command(about = "List functions discovered in an analyzed project")]
+pub(crate) struct FunctionsArgs {
+    pub(crate) project: PathBuf,
+    #[arg(long, help = "Filter by name substring")]
+    pub(crate) name: Option<String>,
+    #[arg(long, help = "Maximum rows to print")]
+    pub(crate) limit: Option<usize>,
+}
+
+pub(crate) fn handle_functions(
+    project: PathBuf,
+    name_filter: Option<String>,
+    limit: Option<usize>,
+    output_settings: &output::OutputSettings,
+) -> Result<(), CliRunError> {
+    use damsel_project::{Create, ProjectStore, function_summaries, open_store};
+
+    let project_dir = resolve_project_dir(&project)?;
+    let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
+    let store = open_store(
+        &project_dir.join("project.db"),
+        Create::Existing,
+        &meta_for_open,
+    )
+    .map_err(map_store_error)?;
+    let mut summaries = function_summaries(&store).map_err(map_store_error)?;
+    if let Some(pattern) = &name_filter {
+        summaries.retain(|f| {
+            f.name
+                .as_deref()
+                .is_some_and(|n| n.contains(pattern.as_str()))
+        });
+    }
+    let total = summaries.len();
+    let truncated = limit.is_some_and(|l| summaries.len() > l);
+    if let Some(limit) = limit {
+        summaries.truncate(limit);
+    }
+
+    // Join stored bounds (recovery_v1) onto summaries by address.
+    let bound_by_address: std::collections::BTreeMap<u64, String> = store
+        .facts()
+        .map_err(map_store_error)?
+        .iter()
+        .filter_map(|fact| {
+            if fact.kind.as_str() != "function_bound" {
+                return None;
+            }
+            let object = fact.object_id.as_ref()?;
+            let address = u64::from_str_radix(object.key().trim_start_matches("0x"), 16).ok()?;
+            Some((address, fact.payload.clone()))
+        })
+        .collect();
+
+    if output_settings.format == output::OutputFormat::Json {
+        let value = serde_json::json!({
+            "command": "functions",
+            "count": total,
+            "truncated": truncated,
+            "functions": summaries.iter().map(|f| serde_json::json!({
+                "address": format!("{:#x}", f.address),
+                "name": f.name,
+                "seeds": f.seeds,
+                "bound": bound_by_address.get(&f.address),
+            })).collect::<Vec<_>>(),
+        });
+        println!("{}", project_json(value));
+    } else {
+        println!("functions: {total}");
+        for f in &summaries {
+            let name = f.name.as_deref().unwrap_or("");
+            // Swift demangling: `_$s...` names show the readable form.
+            let display_name = if name.starts_with("_$s") || name.starts_with("$s") {
+                damsel_recon_catalog::swift::demangle(name)
+                    .map(|d| d.display)
+                    .unwrap_or_else(|| name.to_string())
+            } else {
+                name.to_string()
+            };
+            let bound = bound_by_address
+                .get(&f.address)
+                .map(|b| b.as_str())
+                .unwrap_or("-");
+            println!(
+                "  {:#010x}  {:<40} [{:<28}] {}",
+                f.address,
+                display_name,
+                f.seeds.join(","),
+                bound
+            );
+        }
+    }
+    Ok(())
+}

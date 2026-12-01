@@ -388,7 +388,17 @@ test("restore_state_try_catch", async () => {
 
   // Settings round-trip.
   const storage = fakeStorage();
-  const settings = { annotations: false, valueFlow: true, analysis: true, limit: "500" };
+  const settings = {
+    annotations: false,
+    valueFlow: true,
+    analysis: true,
+    limit: "500",
+    addressMode: "relative",
+    theme: "light",
+    fontSize: 13,
+    density: "compact",
+    hex: true,
+  };
   saveSettings(storage, settings);
   assert.deepEqual(loadSettings(storage), settings);
 
@@ -411,6 +421,26 @@ test("restore_state_try_catch", async () => {
     ),
     { ...DEFAULT_SETTINGS, valueFlow: true },
   );
+  assert.deepEqual(
+    loadSettings(
+      fakeStorage({
+        "damsel-settings": JSON.stringify({
+          addressMode: "upside-down",
+          theme: "pink",
+          fontSize: 40,
+          density: "airy",
+        }),
+      }),
+    ),
+    DEFAULT_SETTINGS,
+  );
+  for (const fontSize of [11, 19, 13.5, "14", null]) {
+    assert.equal(
+      loadSettings(fakeStorage({ "damsel-settings": JSON.stringify({ fontSize }) })).fontSize,
+      DEFAULT_SETTINGS.fontSize,
+      String(fontSize),
+    );
+  }
 
   // The loaded image and the last place come back only for the same server
   // launch: image ids of another launch name other files.
@@ -449,4 +479,121 @@ test("restore_state_try_catch", async () => {
   assert.deepEqual(loadRecent(throwingStorage, "kernel"), []);
   assert.deepEqual(loadRecent(null, "kernel"), []);
   assert.doesNotThrow(() => saveRecent(throwingStorage, "kernel", []));
+});
+
+test("slash_goes_to_the_filter", async () => {
+  const { shortcutAction } = await loadApp();
+
+  assert.deepEqual(shortcutAction("/"), { action: "filter", prefix: null });
+  // In a text field it is a character.
+  assert.deepEqual(shortcutAction("/", { typing: true }), { action: null, prefix: null });
+  assert.deepEqual(shortcutAction("/", { modal: true }), { action: null, prefix: null });
+});
+
+test("address_forms", async () => {
+  const { ADDRESS_MODES, displayAddress } = await loadApp();
+
+  assert.deepEqual(ADDRESS_MODES, ["compact", "fixed", "relative"]);
+  const sections = [
+    { name: "__TEXT:__text", shortName: "__text", address: 0x100000460, size: 0x100 },
+    { name: "__TEXT:__stubs", shortName: "__stubs", address: "0x100000560", size: "0x20" },
+    { name: "__DATA:__bss", shortName: "__bss", address: "0xfffffff007004000", size: 16 },
+  ];
+
+  assert.equal(displayAddress(0x100000460, "compact", sections), "0x100000460");
+  assert.equal(displayAddress("0x100000460", "fixed", sections), "0x0000000100000460");
+  assert.equal(displayAddress("0xfffffff007004004", "fixed", sections), "0xfffffff007004004");
+  assert.equal(displayAddress(0, "fixed", sections), "0x0000000000000000");
+
+  // Relative to the section that holds the address; ends are exclusive.
+  assert.equal(displayAddress(0x100000460, "relative", sections), "__text+0x0");
+  assert.equal(displayAddress("0x1000004a4", "relative", sections), "__text+0x44");
+  assert.equal(displayAddress(0x10000055f, "relative", sections), "__text+0xff");
+  assert.equal(displayAddress(0x100000560, "relative", sections), "__stubs+0x0");
+  assert.equal(displayAddress("0xfffffff00700400f", "relative", sections), "__bss+0xf");
+  // Outside every section the full address is shown.
+  assert.equal(displayAddress("0xfffffff007004010", "relative", sections), "0xfffffff007004010");
+  assert.equal(displayAddress(0x10, "relative", sections), "0x10");
+  assert.equal(displayAddress(0x10, "relative", []), "0x10");
+  assert.equal(displayAddress(0x10, "relative", undefined), "0x10");
+  // A section without a short name uses its full name; a damaged one is skipped.
+  assert.equal(
+    displayAddress(0x20, "relative", [null, { address: "x" }, { name: "seg:sect", address: 0x20, size: 4 }]),
+    "seg:sect+0x0",
+  );
+
+  // No address in any mode; an unknown mode is the compact form.
+  for (const mode of ADDRESS_MODES) {
+    assert.equal(displayAddress("main", mode, sections), "n/a");
+    assert.equal(displayAddress(null, mode, sections), "n/a");
+    assert.equal(displayAddress(-1, mode, sections), "n/a");
+  }
+  assert.equal(displayAddress(0x10, "other", sections), "0x10");
+});
+
+test("goto_parses_forms", async () => {
+  const { parseGoto, gotoSymbolAddress, shortcutAction } = await loadApp();
+
+  const sections = [
+    { name: "__TEXT:__text", shortName: "__text", address: 0x100000460, size: 0x100 },
+    { name: "__DATA:__data", shortName: "__data", address: "0xfffffff007004000", size: 16 },
+  ];
+  const address = (value) => ({ kind: "address", address: value });
+  const symbol = (name, offset = "0x0") => ({ kind: "symbol", name, offset });
+
+  // Hex and decimal addresses.
+  assert.deepEqual(parseGoto("0x1000004A0", sections), address("0x1000004a0"));
+  assert.deepEqual(parseGoto("  4096 ", sections), address("0x1000"));
+  assert.deepEqual(parseGoto("0x1_0000", sections), address("0x10000"));
+  assert.deepEqual(parseGoto("0xffffffffffffffff", sections), address("0xffffffffffffffff"));
+  // Symbols, with and without an offset.
+  assert.deepEqual(parseGoto("_main", sections), symbol("_main"));
+  assert.deepEqual(parseGoto("_main+0x24", sections), symbol("_main", "0x24"));
+  assert.deepEqual(parseGoto("_main + 36", sections), symbol("_main", "0x24"));
+  assert.deepEqual(parseGoto("-[Greeter greet:]", sections), symbol("-[Greeter greet:]"));
+  assert.deepEqual(parseGoto("+[Greeter new]", sections), symbol("+[Greeter new]"));
+  assert.deepEqual(parseGoto("-[Greeter greet:]+8", sections), symbol("-[Greeter greet:]", "0x8"));
+  assert.deepEqual(parseGoto("operator+", sections), symbol("operator+"));
+  // Section and offset, by the short or the full name of the section.
+  assert.deepEqual(parseGoto("__text:0x40", sections), address("0x1000004a0"));
+  assert.deepEqual(parseGoto("__TEXT:__text:64", sections), address("0x1000004a0"));
+  assert.deepEqual(parseGoto("__data : 0xf", sections), address("0xfffffff00700400f"));
+  // A name with a colon that is no section is a symbol.
+  assert.deepEqual(parseGoto("nosuch:0x10", sections), symbol("nosuch:0x10"));
+  assert.deepEqual(parseGoto("__text:0x40", []), symbol("__text:0x40"));
+  assert.deepEqual(parseGoto("__text:0x40", undefined), symbol("__text:0x40"));
+
+  // What cannot be a place says why.
+  for (const text of ["", "   ", null, undefined, 42]) {
+    assert.equal(parseGoto(text, sections).kind, "error", String(text));
+  }
+  assert.match(parseGoto("", sections).message, /address/i);
+  assert.match(parseGoto("0xzz", sections).message, /0xzz/);
+  assert.match(parseGoto("12ab", sections).message, /12ab/);
+  assert.match(parseGoto("0x1ffffffffffffffff", sections).message, /64/);
+  assert.match(parseGoto("__text:0x100", sections).message, /__text/);
+  assert.match(parseGoto("__text:0x100", sections).message, /0x100/);
+
+  assert.match(parseGoto("0x_", sections).message, /not a number/);
+  // An offset that is too large is said to be so; it is not a symbol name.
+  assert.match(parseGoto("_main+0x100000000000000000", sections).message, /offset/i);
+  // A short name that two segments share has to be written in full.
+  const twice = [
+    { name: "__TEXT:__const", shortName: "__const", address: 0x1000, size: 16 },
+    { name: "__DATA:__const", shortName: "__const", address: 0x2000, size: 16 },
+  ];
+  const ambiguous = parseGoto("__const:0x4", twice);
+  assert.equal(ambiguous.kind, "error");
+  assert.match(ambiguous.message, /__TEXT:__const/);
+  assert.match(ambiguous.message, /__DATA:__const/);
+  assert.deepEqual(parseGoto("__DATA:__const:0x4", twice), address("0x2004"));
+
+  // The place of symbol+offset once the symbol is known; none past 64 bits.
+  assert.equal(gotoSymbolAddress("0x1000004a0", "0x24"), "0x1000004c4");
+  assert.equal(gotoSymbolAddress(0x1000, "0x0"), "0x1000");
+  assert.equal(gotoSymbolAddress("0xffffffffffffffff", "0x1"), null);
+  assert.equal(gotoSymbolAddress("main", "0x1"), null);
+
+  assert.deepEqual(shortcutAction("g"), { action: "goto", prefix: null });
+  assert.deepEqual(shortcutAction("g", { typing: true }), { action: null, prefix: null });
 });

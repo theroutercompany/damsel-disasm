@@ -111,7 +111,14 @@ pub fn put_annotation(
     value: &str,
     actor: &str,
 ) -> Result<StoredAnnotation, StoreError> {
-    store.atomically(|store| put_annotation_rows(store, object_id, kind, value, actor))
+    let tracked = crate::nav::tracks(store);
+    let (stored, keys) = store.atomically(|store| {
+        let before = crate::nav::key_in_write(store, tracked);
+        let stored = put_annotation_rows(store, object_id, kind, value, actor)?;
+        Ok((stored, crate::nav::keys_of_write(store, before)))
+    })?;
+    crate::nav::patch_annotation(store, keys, object_id);
+    Ok(stored)
 }
 
 fn put_annotation_rows(
@@ -211,7 +218,16 @@ pub fn undo_last_annotation(
     store: &mut SqliteStore,
     actor: &str,
 ) -> Result<Option<AnnotationRecord>, StoreError> {
-    store.atomically(|store| undo_last_annotation_rows(store, actor))
+    let tracked = crate::nav::tracks(store);
+    let (undone, keys) = store.atomically(|store| {
+        let before = crate::nav::key_in_write(store, tracked);
+        let undone = undo_last_annotation_rows(store, actor)?;
+        Ok((undone, crate::nav::keys_of_write(store, before)))
+    })?;
+    if let Some(record) = &undone {
+        crate::nav::patch_annotation(store, keys, &record.object_id);
+    }
+    Ok(undone)
 }
 
 fn undo_last_annotation_rows(
@@ -255,7 +271,9 @@ pub fn remove_annotation(
     value: &str,
     actor: &str,
 ) -> Result<bool, StoreError> {
-    store.atomically(|store| {
+    let tracked = crate::nav::tracks(store);
+    let (removed, keys) = store.atomically(|store| {
+        let before = crate::nav::key_in_write(store, tracked);
         // The annotation sits on the source that owned the object when
         // it was written, which need not be the lowest owner today.
         let mut removed = 0;
@@ -264,11 +282,29 @@ pub fn remove_annotation(
                 store.delete_annotation_fact_exact(source_id, object_id, kind, value, actor)?;
         }
         if removed == 0 {
-            return Ok(false);
+            return Ok((false, None));
         }
-        store.retire_annotation_events_for(actor, object_id, kind, value)?;
-        Ok(true)
-    })
+        if store.retire_annotation_events_for(actor, object_id, kind, value)? == 0 {
+            // Its event was retired earlier (a later rename replaced it).
+            // Every change to the annotations is in the log, so derived
+            // data can tell that the project changed.
+            store.log_annotation_event(
+                actor,
+                "annotation_removed",
+                &serde_json::json!({
+                    "object": object_id.as_str(),
+                    "kind": kind.as_str(),
+                    "value": value,
+                })
+                .to_string(),
+            )?;
+        }
+        Ok((true, crate::nav::keys_of_write(store, before)))
+    })?;
+    if removed {
+        crate::nav::patch_annotation(store, keys, object_id);
+    }
+    Ok(removed)
 }
 
 /// All annotations in canonical order (by object, kind, value).
