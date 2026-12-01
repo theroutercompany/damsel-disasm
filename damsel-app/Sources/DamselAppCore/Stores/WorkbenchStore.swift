@@ -72,7 +72,16 @@ public final class WorkbenchStore: ObservableObject {
     @Published public var fromText: String = ""
     @Published public var toText: String = ""
     @Published public var bytesText: String = ""
-    @Published public var limitText: String = "1000"
+    /// The limit of the next decode. It shows the default limit of the
+    /// preferences until the user changes it (MAC-F21).
+    @Published public var limitText: String = String(PreferenceDefaults.decodeLimit) {
+        didSet {
+            // The same text again is not an edit.
+            if !isApplyingDefaultLimit, limitText != oldValue {
+                limitFollowsDefault = false
+            }
+        }
+    }
     @Published public var includeAnnotations = true
     @Published public var includeValueFlow = false
     @Published public var includeAnalysis = false
@@ -203,6 +212,15 @@ public final class WorkbenchStore: ObservableObject {
     /// Where the search mode, the saved queries and the view choices
     /// are kept. Nil keeps them in memory only.
     private let defaults: UserDefaults?
+    /// The preferences of the Settings window (MAC-F21). A change of a
+    /// preference is announced as a change of this store, so a view that
+    /// observes the store follows it.
+    public let preferences: PreferenceStore
+    private var preferenceObservations: Set<AnyCancellable> = []
+    /// True while the limit field shows the default limit. An edit of
+    /// the field ends it. A new binary starts it again.
+    private var limitFollowsDefault = true
+    private var isApplyingDefaultLimit = false
     /// The previews of jump targets for the Inspector (MAC-F17), and the
     /// client that fetches them. `TargetPreview.swift` holds the logic.
     let targetPreviews = TargetPreviewCache()
@@ -226,11 +244,13 @@ public final class WorkbenchStore: ObservableObject {
         validatesLocalFiles = true
         self.recordRecentDocument = recordRecentDocument
         self.defaults = defaults
+        preferences = PreferenceStore(defaults: defaults)
         self.bookmarkStore = bookmarkStore
         instructionSearchMode = Self.storedSearchMode(in: defaults)
         savedQueries = SavedQueries(defaults: defaults)
         showsPseudocodeBesideListing = defaults.bool(forKey: PseudocodeLink.splitDefaultsKey)
         showsSymbolLabels = Self.storedShowsSymbolLabels(in: defaults)
+        observePreferences()
     }
 
     init(
@@ -252,6 +272,7 @@ public final class WorkbenchStore: ObservableObject {
         self.validatesLocalFiles = validatesLocalFiles
         self.recordRecentDocument = recordRecentDocument
         self.defaults = defaults
+        preferences = PreferenceStore(defaults: defaults)
         self.bookmarkStore = bookmarkStore
         selectedSection = loadedImage?.defaultSection ?? loadedImage?.sections.first?.name ?? ""
         if let defaults {
@@ -260,6 +281,44 @@ public final class WorkbenchStore: ObservableObject {
             showsPseudocodeBesideListing = defaults.bool(forKey: PseudocodeLink.splitDefaultsKey)
             showsSymbolLabels = Self.storedShowsSymbolLabels(in: defaults)
         }
+        observePreferences()
+    }
+
+    /// Follows the preferences (MAC-F21): announces each change, and
+    /// puts the default limit in a limit field the user has not edited.
+    private func observePreferences() {
+        preferences.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &preferenceObservations)
+        // The publisher sends the stored limit at once, then each new one.
+        preferences.$defaultDecodeLimit
+            .sink { [weak self] limit in
+                guard let self else {
+                    return
+                }
+                // A preference changes on the main actor.
+                MainActor.assumeIsolated {
+                    self.applyDefaultLimit(limit)
+                }
+            }
+            .store(in: &preferenceObservations)
+    }
+
+    /// Shows the default limit in the limit field. Text the user typed
+    /// stays, and so does a limit that Bytes removed.
+    private func applyDefaultLimit(_ limit: Int) {
+        guard limitFollowsDefault else {
+            return
+        }
+        let text = String(limit)
+        guard limitText != text else {
+            return
+        }
+        isApplyingDefaultLimit = true
+        limitText = text
+        isApplyingDefaultLimit = false
     }
 
     private static func storedSearchMode(in defaults: UserDefaults) -> InstructionSearchMode {
@@ -2090,7 +2149,8 @@ public final class WorkbenchStore: ObservableObject {
         fromText = ""
         toText = ""
         bytesText = ""
-        limitText = "1000"
+        limitFollowsDefault = true
+        applyDefaultLimit(preferences.defaultDecodeLimit)
         symbolSuggestions = []
         instructionFilterText = ""
         disassembly = nil

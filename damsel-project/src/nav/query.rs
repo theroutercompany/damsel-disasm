@@ -130,6 +130,8 @@ pub struct NameHit {
     pub name: String,
     /// Set for functions.
     pub address: Option<u64>,
+    /// A readable form of the name, where the index holds one.
+    pub display: Option<String>,
 }
 
 /// One row of the name table, as [`Nav::names`] lists it.
@@ -141,6 +143,8 @@ pub struct NameRow {
     pub name: String,
     /// Set for functions.
     pub address: Option<u64>,
+    /// A readable form of the name, where the index holds one.
+    pub display: Option<String>,
 }
 
 /// A row limit as SQLite takes it. A count above `i64::MAX` would wrap
@@ -584,7 +588,7 @@ impl Nav {
         limit: usize,
     ) -> Result<Vec<NameRow>, StoreError> {
         let mut statement = self.conn.prepare_cached(
-            "SELECT id, kind, name, addr FROM nav_name
+            "SELECT id, kind, name, addr, display FROM nav_name
              WHERE id > ?1 AND (?2 IS NULL OR kind = ?2)
              ORDER BY id LIMIT ?3",
         )?;
@@ -600,31 +604,74 @@ impl Nav {
                     kind: NameKind::from_code(r.get(1)?),
                     name: r.get(2)?,
                     address: r.get::<_, Option<i64>>(3)?.map(address_of),
+                    display: r.get(4)?,
                 })
             },
         )?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Names that contain `query` (case-sensitive), best first: equal,
-    /// then prefix, then substring; then by kind and name. Up to `limit`,
-    /// optionally of one kind.
+    /// Names whose raw text or readable form contains `query`
+    /// (case-sensitive), best first: equal, then prefix, then substring,
+    /// by the better of the two texts; then by kind and name. Up to
+    /// `limit`, optionally of one kind. In an index without readable
+    /// names this is [`Nav::search_names_raw`].
     pub fn search_names(
         &self,
         query: &str,
         kind: Option<NameKind>,
         limit: usize,
     ) -> Result<Vec<NameHit>, StoreError> {
+        self.search(query, kind, limit, true)
+    }
+
+    /// Names whose raw text contains `query` (case-sensitive), ranked
+    /// and ordered as [`Nav::search_names`] does, by the raw text alone.
+    pub fn search_names_raw(
+        &self,
+        query: &str,
+        kind: Option<NameKind>,
+        limit: usize,
+    ) -> Result<Vec<NameHit>, StoreError> {
+        self.search(query, kind, limit, false)
+    }
+
+    fn search(
+        &self,
+        query: &str,
+        kind: Option<NameKind>,
+        limit: usize,
+        display: bool,
+    ) -> Result<Vec<NameHit>, StoreError> {
         if query.is_empty() || has_nul(query) {
             return Ok(Vec::new());
         }
-        let (clause, fts) = contains_clause(query, "n.name", "n.id", 1, 4);
+        // The trigram index covers both texts; the `instr` terms decide.
+        let fts =
+            (query.chars().count() >= 3).then(|| format!("\"{}\"", query.replace('"', "\"\"")));
+        let candidates = if fts.is_some() {
+            "n.id IN (SELECT rowid FROM name_fts WHERE name_fts MATCH ?4) AND "
+        } else {
+            ""
+        };
+        let (equal, prefix, contains) = if display {
+            (
+                "n.name = ?1 OR n.display = ?1",
+                "substr(n.name, 1, length(?1)) = ?1 OR substr(n.display, 1, length(?1)) = ?1",
+                "(instr(n.name, ?1) > 0 OR instr(n.display, ?1) > 0)",
+            )
+        } else {
+            (
+                "n.name = ?1",
+                "substr(n.name, 1, length(?1)) = ?1",
+                "instr(n.name, ?1) > 0",
+            )
+        };
         let sql = format!(
-            "SELECT CASE WHEN n.name = ?1 THEN 0
-                         WHEN substr(n.name, 1, length(?1)) = ?1 THEN 1 ELSE 2 END AS rank,
-                    n.kind, n.name, n.addr
+            "SELECT CASE WHEN {equal} THEN 0 WHEN {prefix} THEN 1 ELSE 2 END AS rank,
+                    n.kind, n.name, n.addr, n.display
              FROM nav_name n
-             WHERE {clause} AND (?2 IS NULL OR n.kind = ?2)
+             WHERE {candidates}{contains} AND (?2 IS NULL OR n.kind = ?2)
              ORDER BY rank, n.kind, n.name, n.addr LIMIT ?3"
         );
         let kind = kind.map(NameKind::code);
@@ -640,6 +687,7 @@ impl Nav {
                 kind: NameKind::from_code(r.get(1)?),
                 name: r.get(2)?,
                 address: r.get::<_, Option<i64>>(3)?.map(address_of),
+                display: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
