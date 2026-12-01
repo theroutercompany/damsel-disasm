@@ -123,6 +123,46 @@ final class PreferenceTests: XCTestCase {
         XCTAssertEqual(preferences.addressCase, .lower)
     }
 
+    /// A stored flag is not a number, though it reads as 0 or 1.
+    @MainActor
+    func testStoredFlagIsNotANumber() {
+        defaults.set(true, forKey: PreferenceKey.decodeLimit)
+        defaults.set(true, forKey: PreferenceKey.listingFontSize)
+        var preferences = PreferenceStore(defaults: defaults)
+        XCTAssertEqual(preferences.defaultDecodeLimit, 1000)
+        XCTAssertEqual(preferences.listingFontSize, 13)
+
+        // The number 1 is a limit.
+        defaults.set(1, forKey: PreferenceKey.decodeLimit)
+        preferences = PreferenceStore(defaults: defaults)
+        XCTAssertEqual(preferences.defaultDecodeLimit, 1)
+    }
+
+    /// A field that shows a typed value outside the range must show the
+    /// current value again, so the store announces a change.
+    @MainActor
+    func testValueClampedToTheCurrentOneIsAnnounced() {
+        let preferences = PreferenceStore(defaults: defaults)
+        preferences.setListingFontSize(20)
+        preferences.setDefaultDecodeLimit(4096)
+        var changes = 0
+        let observation = preferences.objectWillChange.sink { _ in changes += 1 }
+        defer { observation.cancel() }
+
+        preferences.setListingFontSize(64)
+        XCTAssertEqual(preferences.listingFontSize, 20)
+        XCTAssertEqual(changes, 1)
+        preferences.setDefaultDecodeLimit(99_999)
+        XCTAssertEqual(preferences.defaultDecodeLimit, 4096)
+        XCTAssertEqual(changes, 2)
+
+        // The current value itself changes nothing.
+        preferences.setListingFontSize(20)
+        preferences.setDefaultDecodeLimit(4096)
+        preferences.setRowDensity(.regular)
+        XCTAssertEqual(changes, 2)
+    }
+
     // MARK: - Persistence
 
     @MainActor
@@ -269,6 +309,11 @@ final class PreferenceTests: XCTestCase {
 
         store.preferences.restoreDefaults()
         XCTAssertEqual(store.limitText, "1000")
+
+        // The same text again is not an edit.
+        store.limitText = "1000"
+        store.preferences.setDefaultDecodeLimit(300)
+        XCTAssertEqual(store.limitText, "300")
     }
 
     @MainActor

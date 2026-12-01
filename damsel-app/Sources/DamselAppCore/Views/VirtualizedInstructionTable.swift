@@ -209,7 +209,6 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         let rowsChanged = context.coordinator.setListing(instructions, showsLabels: showsLabels)
         // The fonts, the row height and the case of the addresses follow
         // the preferences (MAC-F21).
-        let previousStyle = context.coordinator.style
         let styleChanged = context.coordinator.setStyle(style)
         // A table that was just created shows its selection once: the
         // surface is rebuilt each time the user returns to it.
@@ -236,16 +235,15 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         context.coordinator.onToggleBookmark = onToggleBookmark
         context.coordinator.onRenameBookmark = onRenameBookmark
 
-        if styleChanged {
-            tableView.rowHeight = CGFloat(style.rowHeight)
-        }
         if rowsChanged {
+            // Every row has the height of the style (MAC-F21).
+            tableView.rowHeight = CGFloat(style.rowHeight)
             tableView.reloadData()
             // The old row numbers mean other instructions now.
             tableView.deselectAll(nil)
         } else if styleChanged {
             // The same rows in another style. The selection stays.
-            context.coordinator.restyleRows(heightChanged: previousStyle.rowHeight != style.rowHeight)
+            context.coordinator.restyleRows()
         } else if findMatchesChanged || bookmarksChanged {
             // The rows on screen take or lose their Find mark and their
             // bookmark bar.
@@ -355,16 +353,13 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
 
         /// Shows the rows of the table in the current style. The rows
         /// and the selection stay as they are.
-        func restyleRows(heightChanged: Bool) {
+        func restyleRows() {
             guard let tableView else {
                 return
             }
-            if heightChanged, tableView.numberOfRows > 0 {
-                // Every row changes at once, so the change is not animated.
-                NSAnimationContext.beginGrouping()
-                NSAnimationContext.current.duration = 0
-                tableView.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<tableView.numberOfRows))
-                NSAnimationContext.endGrouping()
+            let height = CGFloat(style.rowHeight)
+            if tableView.rowHeight != height {
+                setRowHeight(height, of: tableView)
             }
             // A label line has no cells, so it takes its font here.
             tableView.enumerateAvailableRowViews { rowView, _ in
@@ -412,10 +407,33 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             layout.rowCount
         }
 
-        /// A label line is as high as an instruction row. The height
-        /// follows the font size and the row density (MAC-F21).
-        func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-            CGFloat(style.rowHeight)
+        /// Gives every row of the table a new height and keeps the row
+        /// at the top of the view in its place, so the same rows show
+        /// (MAC-F21). A label line is as high as an instruction row:
+        /// the table has one height for all its rows.
+        private func setRowHeight(_ height: CGFloat, of tableView: NSTableView) {
+            guard let scrollView = tableView.enclosingScrollView else {
+                tableView.rowHeight = height
+                return
+            }
+            let clipView = scrollView.contentView
+            // The first point of the table under the header.
+            let inset = clipView.contentInsets.top
+            let top = clipView.bounds.minY + inset
+            let topRow = tableView.row(at: NSPoint(x: tableView.bounds.minX, y: top))
+            guard topRow >= 0, tableView.rowHeight > 0 else {
+                tableView.rowHeight = height
+                return
+            }
+            // How far the top row is scrolled out, as a part of a row.
+            let hiddenPart = (top - tableView.rect(ofRow: topRow).minY) / tableView.rowHeight
+
+            tableView.rowHeight = height
+            // The table takes its new size before the view scrolls in it.
+            tableView.tile()
+            let newTop = tableView.rect(ofRow: topRow).minY + hiddenPart * height
+            clipView.scroll(to: NSPoint(x: clipView.bounds.minX, y: newTop - inset))
+            scrollView.reflectScrolledClipView(clipView)
         }
 
         func tableView(

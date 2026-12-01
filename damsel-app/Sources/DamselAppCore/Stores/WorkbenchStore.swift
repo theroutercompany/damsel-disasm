@@ -76,7 +76,8 @@ public final class WorkbenchStore: ObservableObject {
     /// preferences until the user changes it (MAC-F21).
     @Published public var limitText: String = String(PreferenceDefaults.decodeLimit) {
         didSet {
-            if !isApplyingDefaultLimit {
+            // The same text again is not an edit.
+            if !isApplyingDefaultLimit, limitText != oldValue {
                 limitFollowsDefault = false
             }
         }

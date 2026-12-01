@@ -183,7 +183,14 @@ public final class PreferenceStore: ObservableObject {
         range: ClosedRange<Int>,
         fallback: Int
     ) -> Int {
-        guard let value = defaults.object(forKey: key) as? Int, range.contains(value) else {
+        guard let stored = defaults.object(forKey: key) else {
+            return fallback
+        }
+        // A flag reads as 0 or 1, but it is not a number the app stored.
+        if let number = stored as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+            return fallback
+        }
+        guard let value = stored as? Int, range.contains(value) else {
             return fallback
         }
         return value
@@ -191,6 +198,15 @@ public final class PreferenceStore: ObservableObject {
 
     private static func clamp(_ value: Int, to range: ClosedRange<Int>) -> Int {
         min(max(value, range.lowerBound), range.upperBound)
+    }
+
+    /// A value outside its range that became the current value changes
+    /// nothing. The change is announced all the same, so a field that
+    /// shows the typed value shows the current one again.
+    private func announceRejectedValue(_ value: Int, clampedTo clamped: Int) {
+        if value != clamped {
+            objectWillChange.send()
+        }
     }
 
     /// How the listing draws its rows.
@@ -202,6 +218,7 @@ public final class PreferenceStore: ObservableObject {
     public func setListingFontSize(_ value: Int) {
         let size = Self.clamp(value, to: PreferenceDefaults.listingFontSizeRange)
         guard size != listingFontSize else {
+            announceRejectedValue(value, clampedTo: size)
             return
         }
         listingFontSize = size
@@ -228,6 +245,7 @@ public final class PreferenceStore: ObservableObject {
     public func setDefaultDecodeLimit(_ value: Int) {
         let limit = Self.clamp(value, to: PreferenceDefaults.decodeLimitRange)
         guard limit != defaultDecodeLimit else {
+            announceRejectedValue(value, clampedTo: limit)
             return
         }
         defaultDecodeLimit = limit

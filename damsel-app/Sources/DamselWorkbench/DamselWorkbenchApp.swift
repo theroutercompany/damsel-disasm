@@ -29,6 +29,12 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         application.run()
     }
 
+    /// The appearance is set before a file that launched the app opens
+    /// the first window (MAC-F21).
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        followAppearancePreference()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
         installNavigationGestureMonitor()
@@ -368,6 +374,9 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     /// The app has the appearance of the preferences, now and after
     /// each change (MAC-F21). Nil follows the system.
     private func followAppearancePreference() {
+        guard appearanceObservation == nil else {
+            return
+        }
         // The publisher sends the stored choice at once, then each new one.
         appearanceObservation = store.preferences.$appearance.sink { appearance in
             // A preference changes on the main thread.
