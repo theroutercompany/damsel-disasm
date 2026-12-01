@@ -866,6 +866,37 @@ pub(crate) fn handle_decompile(
     Ok(())
 }
 
+/// Whether `selector` can name a function of the ELF project: a defined
+/// symbol of the image has the name, or a rename does. Every project name
+/// is one of these: a seed's name is a defined symbol's name up to its
+/// first `|` (the seed payload's separator), else a rename. Reads only
+/// the annotation facts, and those only when no symbol has the name.
+fn elf_name_may_resolve(
+    store: &damsel_project::StoreHandle,
+    image: &damsel_elf::ElfImage,
+    selector: &str,
+) -> Result<bool, CliRunError> {
+    use damsel_project::ProjectStore;
+    if image
+        .symbols
+        .iter()
+        .any(|symbol| symbol.defined && symbol.name.split('|').next() == Some(selector))
+    {
+        return Ok(true);
+    }
+    let annotations = store
+        .facts_of_kinds(&[damsel_project::ANNOTATION_FACT_KIND])
+        .map_err(map_store_error)?;
+    let annotations = damsel_project::list_annotations(&FactView {
+        store,
+        facts: &annotations,
+    })
+    .map_err(map_store_error)?;
+    Ok(annotations.iter().any(|annotation| {
+        annotation.kind == damsel_project::AnnotationKind::Rename && annotation.value == selector
+    }))
+}
+
 fn handle_decompile_elf(
     project: PathBuf,
     selector: &str,
@@ -900,17 +931,27 @@ fn handle_decompile_elf(
     )
     .map_err(map_store_error)?;
 
+    // A name that cannot resolve is refused before the seeds and bounds
+    // are read and the index is built.
+    let address = parse_selector_address(selector).ok().flatten();
+    if address.is_none() && !elf_name_may_resolve(&store, &image, selector)? {
+        return Err(CliRunError::command(
+            "function_not_found",
+            selector.to_string(),
+        ));
+    }
+
     // Resolve the selector to a function start (by address, by project
     // name, else by symbol name), then take its window.
     let index = FunctionIndex::read(&ReadFacts::read(&store)?)?;
     drop(store);
-    let function = match parse_selector_address(selector) {
-        Ok(Some(address)) => index.at(address).ok_or_else(|| {
+    let function = match address {
+        Some(address) => index.at(address).ok_or_else(|| {
             index.no_function_at(address, |function| {
                 elf_function_window(&image, &index, function).ok()
             })
         })?,
-        _ => index
+        None => index
             .named(selector)
             .first()
             .map(|function| (*function).clone())
