@@ -257,3 +257,30 @@ fn all_out_with_json_prints_a_summary() {
     assert_eq!(summary["failures"], serde_json::json!([]));
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 3);
 }
+
+#[test]
+fn all_reports_a_target_that_is_not_the_analyzed_file() {
+    let scratch = Scratch::new("swapped");
+    let project = analyze_fixture(scratch.path(), "arm64-symbolized");
+    // Another binary under the analyzed name: its code is elsewhere.
+    std::fs::copy(
+        repo_root().join("fixtures/bin/objc-sample"),
+        scratch.path().join("arm64-symbolized"),
+    )
+    .unwrap();
+    let output = damsel(&[
+        "decompile",
+        project.to_str().unwrap(),
+        "--all",
+        "--format",
+        "json",
+    ]);
+    let records = json_lines(&output);
+    assert_eq!(records.len(), 3, "one record per stored function");
+    for record in &records {
+        assert!(
+            record["error"]["code"].is_string() || record["stats"].is_object(),
+            "{record}"
+        );
+    }
+}

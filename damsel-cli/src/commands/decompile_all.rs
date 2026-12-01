@@ -151,6 +151,13 @@ fn decompile_target(
     let function = match image {
         Image::MachO(image) => {
             let Some(section) = image.containing_section(target.address) else {
+                // A stored bound outside every section means the target
+                // is not the file that was analyzed.
+                if target.bound.is_some() {
+                    return Err(map_macho_error(damsel_macho::MachoError::AddressNotMapped(
+                        target.address,
+                    )));
+                }
                 return Ok(None);
             };
             let request = match target.bound {
@@ -192,7 +199,12 @@ fn decompile_target(
                 .map_or(bound_end, |section| {
                     section.address.saturating_add(section.size)
                 });
-            let end = window_end(bound_end, section_end);
+            // Without a next function in the section the bound stands:
+            // a stub table has one start and must not become one function.
+            let end = match next_start {
+                Some(next) if next < section_end => window_end(bound_end, section_end),
+                _ => bound_end,
+            };
             let length = usize::try_from(end - start).map_err(|_| {
                 CliRunError::command("function_not_found", "function bound is too large")
             })?;
