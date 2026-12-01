@@ -114,6 +114,9 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
+- Pseudocode bit tests print the mask as a constant
+  (`(x0 & 0x10000000000) == 0`); `1 << 40` and `1 << 31` shift an `int`
+  too far when read as C.
 - Pseudocode loops: a block that loops on itself is printed as
   `do {` ... `} while (cond);` with the opening line (it was missing),
   the body indented, and the register test of a compare-and-branch as
@@ -123,7 +126,7 @@ GitHub prerelease conventions:
 - Pseudocode if/else on a compare-and-branch (arm64 `cbz`, `cbnz`,
   `tbz`, `tbnz`; x86_64 `jrcxz`, `jecxz`, `loop`, and `dec` followed by
   `jne`): the condition shows the register test (`w0 == 0`,
-  `(w0 & (1 << 3)) != 0`, `rcx == 0`); it read `flags:compare-branch`.
+  `(w0 & 0x8) != 0`, `rcx == 0`); it read `flags:compare-branch`.
 - Pseudocode if/else: the statements of the block that holds the
   condition are printed before the `if`, in the order the code runs
   (they were printed after the closing brace). When the two arms meet

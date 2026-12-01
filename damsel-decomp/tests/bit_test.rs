@@ -38,3 +38,10 @@ fn bit_31_of_a_32_bit_register() {
     let listing = listing(0x37f80040);
     assert!(listing.contains("if ((w0 & 0x80000000) != 0)"), "{listing}");
 }
+
+#[test]
+fn bit_3_of_a_32_bit_register() {
+    // 1000: tbnz w0, #3, 0x1008
+    let listing = listing(0x37180040);
+    assert!(listing.contains("if ((w0 & 0x8) != 0)"), "{listing}");
+}

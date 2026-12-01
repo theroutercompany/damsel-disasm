@@ -647,8 +647,11 @@ fn render_condition(condition: &crate::ir::IrCondition) -> String {
             bit,
         } => match bit {
             None => format!("{register} {} 0", if *nonzero { "!=" } else { "==" }),
+            // The mask as a constant: `1 << bit` read as C shifts an
+            // `int`, which is wrong from bit 31 up.
             Some(bit) => format!(
-                "({register} & (1 << {bit})) {} 0",
+                "({register} & {:#x}) {} 0",
+                1u64.checked_shl(*bit).unwrap_or(0),
                 if *nonzero { "!=" } else { "==" }
             ),
         },

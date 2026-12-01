@@ -48,11 +48,11 @@ fn cbnz_if_else_shows_the_register_test() {
 #[test]
 fn tbnz_if_else_shows_the_bit_test() {
     // 1004: tbnz w0, #3, 0x1010
-    assert_if(&listing(0x37180060), "(w0 & (1 << 3)) != 0");
+    assert_if(&listing(0x37180060), "(w0 & 0x8) != 0");
 }
 
 #[test]
 fn tbz_if_else_shows_the_bit_test() {
     // 1004: tbz w0, #3, 0x1010
-    assert_if(&listing(0x36180060), "(w0 & (1 << 3)) == 0");
+    assert_if(&listing(0x36180060), "(w0 & 0x8) == 0");
 }
