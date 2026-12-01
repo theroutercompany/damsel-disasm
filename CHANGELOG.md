@@ -150,8 +150,8 @@ GitHub prerelease conventions:
   points at, and the pseudocode (x86_64 and arm64) prints the instruction as
   `/* unknown: <mnemonic> */` and no value read from the placeholder
   (the instruction carries a `relocation` annotation of kind
-  `unapplied`). An absolute symbol keeps its value and is no function
-  and no call target. A file with more relocation entries than its size
+  `unapplied`). An absolute symbol has no place in the layout (address
+  0 in the symbol list): it is no function, no label and no call target. A file with more relocation entries than its size
   holds (`relocations_over_budget|budget_entries=<n>`) or with two
   laid-out sections over the same file bytes
   (`object_sections_share_bytes`) has no relocation applied, and every

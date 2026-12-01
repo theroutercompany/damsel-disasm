@@ -39,10 +39,10 @@
 //! placeholder points at, and the instruction carries a `relocation`
 //! annotation of kind `unapplied`, which the pseudocode shows as unknown.
 //!
-//! An absolute symbol (`SHN_ABS`) keeps its value in the symbol list. The
-//! value is a number, not a place in this layout: the symbol is no
-//! function and names no target, and a relocation against it is not
-//! applied.
+//! The value of an absolute symbol (`SHN_ABS`) is a number, not a place
+//! in this layout. The symbol has address 0 in the symbol list, like one
+//! in a section that is not laid out: it is no function, labels nothing
+//! and names no target, and a relocation against it is not applied.
 //!
 //! Two things make the loader apply nothing and treat every instruction
 //! as holding a placeholder: more relocation entries than a file of that

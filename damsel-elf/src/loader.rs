@@ -183,11 +183,10 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
                 dynsym_by_index.push((String::new(), None));
             }
             let defined = !symbol.is_undefined();
-            // An absolute symbol of an object file keeps its value, which
-            // is no address of the layout.
-            let absolute = layout.is_some() && symbol.section() == object::SymbolSection::Absolute;
+            // A symbol of an object file with no place in the layout has
+            // address 0: one in a section that is not laid out, and an
+            // absolute symbol, whose value is a number and no address.
             let address = match &layout {
-                Some(_) if absolute => symbol.address(),
                 Some(layout) => layout.symbol_address(&symbol, !dynamic).unwrap_or(0),
                 None => symbol.address(),
             };
@@ -257,7 +256,7 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
                 address,
                 size: symbol.size(),
                 defined,
-                is_text: defined && exec && !marker && !absolute,
+                is_text: defined && exec && !marker,
                 dynamic,
                 is_import: !defined,
                 version,
