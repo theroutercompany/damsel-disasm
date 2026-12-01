@@ -53,7 +53,7 @@ pub fn demangle(mangled: &str) -> Option<Demangled> {
     // The demangler gives the input back when it cannot read it, reads a
     // cut-off mangling as a bare word, and gives up on deep nesting.
     let unread = |text: &str| {
-        text.is_empty() || text == mangled || text.contains('$') || text.contains("<<")
+        text.is_empty() || text == mangled || text.contains('$') || text.contains("<<too complex>>")
     };
     if unread(&reading) || unread(&full) || !full.contains('.') {
         return None;
@@ -69,14 +69,18 @@ pub fn demangle(mangled: &str) -> Option<Demangled> {
         .filter(|(module, tail)| tail.starts_with(&format!("{module}.")))
         .map_or(qualified.as_str(), |(_, tail)| tail);
     // A space outside a generic parameter list (`foo<A, B>` has one
-    // inside) means Swift's short form names what the symbol is.
+    // inside) means Swift's short form names what the symbol is. A
+    // parameter list follows a name; a `<` after anything else belongs
+    // to an operator (`<< infix`, `Vec.< infix`).
     let mut depth = 0usize;
+    let mut previous = ' ';
     let worded = short.chars().any(|ch| {
         match ch {
-            '<' => depth += 1,
-            '>' => depth = depth.saturating_sub(1),
+            '<' if previous.is_alphanumeric() || previous == '_' || depth > 0 => depth += 1,
+            '>' if depth > 0 => depth -= 1,
             _ => {}
         }
+        previous = ch;
         ch == ' ' && depth == 0
     });
     if worded {
