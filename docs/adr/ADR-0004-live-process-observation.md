@@ -42,9 +42,16 @@ optional layer over the static model.
    collector returns a typed error and can still read a recording made
    elsewhere.
 4. **No answer is better than a wrong one.** A static address is
-   returned only when the mapping's own file offset confirms it. Memory
-   with no file behind it, a deleted file and a file that does not match
-   its mapping are reported as such.
+   returned only when the process's mappings hold every segment of the
+   file where one load bias puts it, each at its own file offset, and
+   the address holds a byte that a segment loads from the file. Memory
+   with no file behind it, a deleted file, a mapping of a file that the
+   loader did not make, page padding, zero-filled memory and a file that
+   does not match its mappings are reported as such. One limit is
+   known: when every segment of a file lies at the same distance from
+   its file offset, a mapping of the whole file as data reads like a
+   loaded image. The address returned is then still the one that the
+   file's bytes at that place have.
 5. **Starting or attaching is a command-line action.** The local web
    server may serve the data of a session the command line started. It
    gets no route that makes it attach to a process.
@@ -72,7 +79,7 @@ analysis, and the views on that join.
 
 | Need | Choice | Reason |
 |---|---|---|
-| Memory map and thread state | Read `/proc` directly | It is the kernel's own interface: three small text formats. Any tool would be a wrapper around the same text |
+| Memory map and thread state | Read `/proc` directly | It is the kernel's own interface: four small text files (`maps`, and per thread `stat`, `status` and `syscall`). Any tool would be a wrapper around the same text |
 | System calls, with the caller's stack | Run the target under `strace` and read its output, when `strace` is installed | `strace` decodes every call and argument, and with `-k` prints a caller stack with module-relative addresses. That replaces a tracer, a decoder table per architecture and a stack unwinder. With a kernel-side filter it stops the target only on the selected calls |
 | CPU samples, scheduler events, the full low-overhead system call stream | Read the output of `perf` (and `bpftrace` where it fits) | They do all of it, with the kernel's own maintainers behind them. A missing or mismatched tool is a typed error with the install hint |
 | Acting at the moment of an event, for example saving a memory region when it turns from writable to executable | First through the tools that can already stop a process and read it: the existing `frida` bridge, or `lldb` and `gdb` scripting | They attach, intercept and read memory today. See the conditions below for when that is not enough |
@@ -125,12 +132,17 @@ Measured on Linux 6.18, x86_64, in a virtual machine:
 
 Two tiers follow:
 
-- **Without privilege**, for a program that `damsel` starts: memory map,
-  thread state, a filtered set of system calls, and CPU samples where
-  the system's `perf_event_paranoid` setting allows them.
+- **Without privilege**: memory map and thread state of any process of
+  the same user, running already or not, since both are read from
+  `/proc`. For a program that `damsel` starts, also a filtered set of
+  system calls, and CPU samples where the system's
+  `perf_event_paranoid` setting allows them.
 - **With root, or the `CAP_PERFMON` and `CAP_SYS_PTRACE` capabilities**:
-  the full system call stream at low overhead, scheduler events, page
-  faults, and attaching to a process that is already running.
+  the full system call stream at low overhead, scheduler events and
+  page faults. Attaching a tracer to a process that is already running
+  belongs here only where the system's Yama `ptrace_scope` setting
+  forbids it to an unprivileged user; with the setting at 0 a user may
+  attach to their own processes.
 
 A check command reports which tier the machine allows and the command
 that unlocks the next one. A tracer based on `ptrace` can be detected by
