@@ -147,12 +147,13 @@ GitHub prerelease conventions:
   an instruction that holds one has no call, branch or data reference
   (a load problem `relocations_unapplied|count=<n>` says how many): a
   call there names no callee, never the instruction its placeholder
-  points at, and the pseudocode (x86_64 and arm64) prints the instruction as
-  `/* unknown: <mnemonic> */` and no value read from the placeholder
-  (the instruction carries a `relocation` annotation of kind
+  points at, and the pseudocode (x86_64 and arm64) prints the
+  instruction as `/* unknown: <mnemonic> */` and no value read from the
+  placeholder (the instruction carries a `relocation` annotation of kind
   `unapplied`). An absolute symbol has no place in the layout (address
-  0 in the symbol list): it is no function, no label and no call target. A file with more relocation entries than its size
-  holds (`relocations_over_budget|budget_entries=<n>`) or with two
+  0 in the symbol list): it is no function, no label and no call
+  target. A file with more relocation entries than its size holds
+  (`relocations_over_budget|budget_entries=<n>`) or with two
   laid-out sections over the same file bytes
   (`object_sections_share_bytes`) has no relocation applied, and every
   instruction of it counts as holding a placeholder.
@@ -162,6 +163,20 @@ GitHub prerelease conventions:
   or an object file's external, as `f();`, where it printed
   `sub_<address>();`. `decompile` of a function of an arm64 ELF lifts
   arm64 code; it lifted the bytes as x86_64.
+- Readable Swift names (the `swift` command, the `functions` listing)
+  are now read by the Swift project's own demangler (vendored by the
+  `symbolic-demangle` crate) and no longer name a different entity. The
+  in-tree reader misread word substitutions (`appendInterpolation` as
+  `append`), nested types, extensions, local functions, operators,
+  metadata and value witnesses (read as the type itself) and private
+  declarations. A plain declaration still reads `Module.Type.member`
+  (`Swift.Array.count.getter`, `main.Foo.init`, generic functions end
+  in `<A>`), but only when Swift's full reading starts with that
+  module; anything else reads as Swift prints it
+  (`type metadata for Rect`, `default argument 1 of print`,
+  `closure #1 in foo`, `merged main.foo() -> ()`,
+  `(extension in MyApp):__C.UIView.shake() -> ()`). A name the
+  demangler cannot read stays mangled.
 - Mach-O loader: a section whose segment holds no file bytes has no
   file data. A dSYM keeps the program's `__TEXT` and `__DATA` section
   headers with offset 0, so those sections read the dSYM's own header
