@@ -262,6 +262,15 @@ final class PaletteSymbolTests: XCTestCase {
         XCTAssertTrue(jumped)
         XCTAssertEqual(store.disassembly?.instructions.first?.address, 0x1000)
         XCTAssertEqual(store.selectedInstructionAddress, 0x1000)
+
+        // The same jump again: the row is selected already, and the
+        // table is still asked to show it.
+        let reveals = store.selectionRevealRequest
+        let again = await store.jumpToSymbol("_start")
+
+        XCTAssertTrue(again)
+        XCTAssertEqual(store.selectedInstructionAddress, 0x1000)
+        XCTAssertEqual(store.selectionRevealRequest, reveals + 1)
     }
 
     /// A filter that hides the first row of the symbol is cleared, so

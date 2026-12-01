@@ -3245,11 +3245,13 @@ public final class WorkbenchStore: ObservableObject {
                 // symbol in the new listing.
                 clearInstructionFilter()
             }
+            // The table shows the row again, also when it was selected
+            // already and the user scrolled away from it.
+            selectionRevealRequest += 1
             // Clearing the filter can select the first row by itself.
             // That selection is not a place yet, so the row is selected
             // here again and the jump has a destination for Back.
             if hidden || selectedInstructionAddress != first.address {
-                selectionRevealRequest += 1
                 selectInstruction(first)
             }
         }
