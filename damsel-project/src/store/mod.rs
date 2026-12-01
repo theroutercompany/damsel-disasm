@@ -56,6 +56,17 @@ pub trait ProjectStore {
     fn sources(&self) -> Result<Vec<SourceRecord>, StoreError>;
     fn facts(&self) -> Result<Vec<AnalysisFact>, StoreError>;
 
+    /// The facts whose kind is one of `kinds`, in the order of
+    /// [`ProjectStore::facts`]. A caller that needs two kinds out of a
+    /// project's millions of facts reads only those.
+    fn facts_of_kinds(&self, kinds: &[&str]) -> Result<Vec<AnalysisFact>, StoreError> {
+        Ok(self
+            .facts()?
+            .into_iter()
+            .filter(|fact| kinds.contains(&fact.kind.as_str()))
+            .collect())
+    }
+
     /// Canonical, byte-deterministic export (the determinism artifact).
     fn export_canonical(&self) -> Result<Vec<u8>, StoreError>;
 }

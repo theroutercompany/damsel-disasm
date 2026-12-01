@@ -32,7 +32,7 @@ pub use annotations::{
     ANNOTATION_FACT_KIND, ANNOTATION_PASS, AnnotationKind, AnnotationRecord, StoredAnnotation,
     list_annotations, put_annotation, remove_annotation, undo_last_annotation,
 };
-pub use callgraph::CallGraph;
+pub use callgraph::{CallGraph, FunctionBounds};
 pub use facts::{AnalysisFact, Confidence, FactKind, FactProvenance};
 pub use functions::{FunctionSummary, function_summaries};
 pub use object::ObjectId;

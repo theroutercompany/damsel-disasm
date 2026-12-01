@@ -85,7 +85,10 @@ pub fn open(
     let result = init(conn, path, create, meta);
     if result.is_err() && create == Create::New {
         // A half-created store would later open as an empty project.
-        for suffix in ["", "-wal", "-shm", "-journal"] {
+        // The main file goes last: while it exists no other creator can
+        // reserve the path, so the side files removed here are this
+        // store's own.
+        for suffix in ["-wal", "-shm", "-journal", ""] {
             let mut name = path.as_os_str().to_owned();
             name.push(suffix);
             let _ = std::fs::remove_file(name);
@@ -133,6 +136,9 @@ fn init(
     meta: &AnalysisProjectMeta,
 ) -> Result<SqliteStore, StoreError> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
+    // In WAL mode NORMAL syncs at checkpoints, not at every commit. A
+    // power loss can drop the last commits; it cannot corrupt the file.
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     migrations::migrate(&conn, path)?;
 
@@ -286,7 +292,7 @@ impl SqliteStore {
     }
 
     /// Begin one write transaction. Analysis passes batch their fact
-    /// writes so a large image commits with a single fsync instead of one
+    /// writes so a large image commits as one transaction instead of one
     /// per fact. Pair with [`Self::commit_batch`] or
     /// [`Self::rollback_batch`]; single-writer discipline means the caller
     /// already owns exclusivity.
@@ -605,8 +611,10 @@ impl SqliteStore {
     fn intern_object(&mut self, source_id: i64, object_id: &ObjectId) -> Result<i64, StoreError> {
         let existing: Option<i64> = self
             .conn
-            .query_row(
+            .prepare_cached(
                 "SELECT object_id FROM objects WHERE source_id = ?1 AND kind = ?2 AND key = ?3",
+            )?
+            .query_row(
                 rusqlite::params![source_id, object_id.kind(), object_id.key()],
                 |r| r.get(0),
             )
@@ -614,10 +622,9 @@ impl SqliteStore {
         if let Some(id) = existing {
             return Ok(id);
         }
-        self.conn.execute(
-            "INSERT INTO objects (source_id, kind, key) VALUES (?1, ?2, ?3)",
-            rusqlite::params![source_id, object_id.kind(), object_id.key()],
-        )?;
+        self.conn
+            .prepare_cached("INSERT INTO objects (source_id, kind, key) VALUES (?1, ?2, ?3)")?
+            .execute(rusqlite::params![source_id, object_id.kind(), object_id.key()])?;
         Ok(self.conn.last_insert_rowid())
     }
 
@@ -671,13 +678,13 @@ impl ProjectStore for SqliteStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::new();
+        let mut spaces_stmt = self.conn.prepare(
+            "SELECT space_name FROM source_address_spaces
+             WHERE source_id = ?1 ORDER BY ordinal",
+        )?;
         for (id, kind, label, hash, parent) in rows {
             let kind =
                 crate::AnalysisSourceKind::from_str(&kind).ok_or(StoreError::SourceNotFound(id))?;
-            let mut spaces_stmt = self.conn.prepare(
-                "SELECT space_name FROM source_address_spaces
-                 WHERE source_id = ?1 ORDER BY ordinal",
-            )?;
             let spaces = spaces_stmt
                 .query_map(rusqlite::params![id], |r| r.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -694,45 +701,18 @@ impl ProjectStore for SqliteStore {
     }
 
     fn facts(&self) -> Result<Vec<AnalysisFact>, StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT f.source_id, o.kind, o.key, f.kind, f.payload, f.confidence,
-                    f.provenance_pass, f.analyzer_version
-             FROM facts f LEFT JOIN objects o ON o.object_id = f.object_id
-             ORDER BY f.source_id, o.kind, o.key, f.kind, f.payload, f.analyzer_version",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut out = Vec::new();
-        for (source, okind, okey, kind, payload, confidence, pass, version) in rows {
-            let object_id = match (okind, okey) {
-                (Some(k), Some(key)) => Some(
-                    ObjectId::parse(&format!("{k}:{key}")).unwrap_or_else(|| ObjectId::new(k, key)),
-                ),
-                _ => None,
-            };
-            out.push(AnalysisFact {
-                source_id: source,
-                object_id,
-                kind: crate::FactKind::new(kind),
-                payload,
-                confidence: crate::Confidence::from_str(&confidence)
-                    .unwrap_or(crate::Confidence::Inferred),
-                provenance: crate::FactProvenance::analyzer(pass, version),
-            });
+        self.read_facts("", [])
+    }
+
+    fn facts_of_kinds(&self, kinds: &[&str]) -> Result<Vec<AnalysisFact>, StoreError> {
+        if kinds.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        let marks = vec!["?"; kinds.len()].join(", ");
+        self.read_facts(
+            &format!("WHERE f.kind IN ({marks})"),
+            rusqlite::params_from_iter(kinds),
+        )
     }
 
     fn export_canonical(&self) -> Result<Vec<u8>, StoreError> {
@@ -788,11 +768,8 @@ impl SqliteStore {
         // Source must exist (FK enforced, but fail with our typed error).
         let exists: bool = self
             .conn
-            .query_row(
-                "SELECT COUNT(1) FROM sources WHERE source_id = ?1",
-                rusqlite::params![fact.source_id],
-                |r| r.get::<_, i64>(0),
-            )
+            .prepare_cached("SELECT COUNT(1) FROM sources WHERE source_id = ?1")?
+            .query_row(rusqlite::params![fact.source_id], |r| r.get::<_, i64>(0))
             .map(|n| n > 0)?;
         if !exists {
             return Err(StoreError::SourceNotFound(fact.source_id));
@@ -801,12 +778,16 @@ impl SqliteStore {
             Some(oid) => Some(self.intern_object(fact.source_id, oid)?),
             None => None,
         };
-        self.conn.execute(
-            "INSERT INTO facts (source_id, object_id, kind, payload, confidence,
-                                provenance_pass, analyzer_version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT DO NOTHING",
-            rusqlite::params![
+        // One fact is three statements, and an analysis writes millions:
+        // each is compiled once per connection.
+        self.conn
+            .prepare_cached(
+                "INSERT INTO facts (source_id, object_id, kind, payload, confidence,
+                                    provenance_pass, analyzer_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT DO NOTHING",
+            )?
+            .execute(rusqlite::params![
                 fact.source_id,
                 object_row,
                 fact.kind.as_str(),
@@ -814,17 +795,53 @@ impl SqliteStore {
                 fact.confidence.as_str(),
                 fact.provenance.pass,
                 fact.provenance.analyzer_version
-            ],
-        )?;
+            ])?;
         Ok(())
     }
 
     fn facts_for_source_rows(&self, source_id: i64) -> Result<Vec<AnalysisFact>, StoreError> {
-        Ok(self
-            .facts()?
-            .into_iter()
-            .filter(|f| f.source_id == source_id)
-            .collect())
+        self.read_facts("WHERE f.source_id = ?1", [source_id])
+    }
+
+    /// Facts in canonical order, restricted by `filter` (a WHERE clause
+    /// on `f`, or empty).
+    fn read_facts(
+        &self,
+        filter: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<AnalysisFact>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT f.source_id, o.kind, o.key, f.kind, f.payload, f.confidence,
+                    f.provenance_pass, f.analyzer_version
+             FROM facts f LEFT JOIN objects o ON o.object_id = f.object_id
+             {filter}
+             ORDER BY f.source_id, o.kind, o.key, f.kind, f.payload, f.analyzer_version"
+        ))?;
+        let mut rows = stmt.query(params)?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let object_id = match (
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ) {
+                (Some(k), Some(key)) => Some(ObjectId::new(k, key)),
+                _ => None,
+            };
+            let confidence: String = r.get(5)?;
+            out.push(AnalysisFact {
+                source_id: r.get(0)?,
+                object_id,
+                kind: crate::FactKind::new(r.get::<_, String>(3)?),
+                payload: r.get(4)?,
+                confidence: crate::Confidence::from_str(&confidence)
+                    .unwrap_or(crate::Confidence::Inferred),
+                provenance: crate::FactProvenance::analyzer(
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                ),
+            });
+        }
+        Ok(out)
     }
 }
 
