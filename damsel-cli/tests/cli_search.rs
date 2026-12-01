@@ -551,6 +551,19 @@ fn pid_alive(pid: &str) -> bool {
         })
 }
 
+/// Whether a process is still running after a short grace period: a
+/// killed process can take a moment to end.
+fn still_running_after_grace(pid: &str) -> bool {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while pid_alive(pid) {
+        if std::time::Instant::now() >= until {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
+}
+
 fn analyzed_copy(fixture: &str, name: &str) -> PathBuf {
     let dir = scratch_dir(name);
     let target = dir.join(fixture);
@@ -1090,23 +1103,39 @@ fn f10_tool_output_size_is_bounded() {
     rename(project, "_helper", "__Z3fooi");
     let baseline = raw_functions_text(project);
 
-    let tools = FakeTools::new("f10-output-bound-tools");
-    // Reads the one name, then answers with a single 32 MiB line.
-    tools.install(
-        "llvm-cxxfilt",
-        "#!/bin/sh\nprintf 'run\\n' >> '@LOG@/runs'\n/bin/cat > /dev/null\n/usr/bin/head -c 33554432 /dev/zero | /usr/bin/tr '\\0' a\necho\n",
-    );
-    let started = std::time::Instant::now();
-    let out = run_with_path(&tools.path, &["functions", project]);
-    assert!(started.elapsed() < std::time::Duration::from_secs(20));
-    assert_eq!(out.status.code(), Some(0));
-    assert!(out.stderr.is_empty());
-    assert_eq!(tools.runs(), 1);
-    assert!(
-        out.stdout == baseline,
-        "raw names expected, got {} bytes of stdout",
-        out.stdout.len()
-    );
+    // One name answered with a single 32 MiB line: the tool exits 0 (it
+    // ignores SIGPIPE, so a closed pipe does not make it fail), or it keeps
+    // its stdout open afterwards. With a long time limit, the run must end
+    // well before it: damsel stops reading at the bound and ends the tool.
+    for (name, linger) in [("exits", ""), ("lingers", "exec /bin/sleep 120\n")] {
+        let tools = FakeTools::new(&format!("f10-output-bound-{name}"));
+        tools.install(
+            "llvm-cxxfilt",
+            &format!(
+                "#!/bin/sh\ntrap '' PIPE\nprintf 'run\\n' >> '@LOG@/runs'\n/bin/cat > /dev/null\n/usr/bin/head -c 33554432 /dev/zero | /usr/bin/tr '\\0' a\necho\n{linger}exit 0\n"
+            ),
+        );
+        let started = std::time::Instant::now();
+        let out = damsel()
+            .env("PATH", &tools.path)
+            .env("DAMSEL_DEMANGLE_TIMEOUT_MS", "60000")
+            .args(["functions", project])
+            .output()
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(30),
+            "{name}: {elapsed:?}"
+        );
+        assert_eq!(out.status.code(), Some(0), "{name}");
+        assert!(out.stderr.is_empty(), "{name}");
+        assert_eq!(tools.runs(), 1, "{name}");
+        assert!(
+            out.stdout == baseline,
+            "{name}: raw names expected, got {} bytes of stdout",
+            out.stdout.len()
+        );
+    }
 }
 
 /// A wrapper-style tool that exits at once while its own child keeps the
@@ -1162,7 +1191,10 @@ fn f10_tool_children_holding_stdin_neither_survive_nor_end_damsel() {
     );
     let pid = pid.trim();
     assert!(!pid.is_empty());
-    assert!(!pid_alive(pid), "the tool's child is still running");
+    assert!(
+        !still_running_after_grace(pid),
+        "the tool's child is still running"
+    );
 }
 
 /// A tool that never answers and leaves a background child: at the time
@@ -1195,7 +1227,7 @@ fn f10_timed_out_tool_and_its_children_are_killed() {
         let pid = std::fs::read_to_string(tools.log.join(file)).unwrap_or_default();
         let pid = pid.trim();
         assert!(!pid.is_empty(), "{file} pid recorded");
-        let alive = pid_alive(pid);
+        let alive = still_running_after_grace(pid);
         if alive {
             let _ = std::process::Command::new("kill")
                 .args(["-9", pid])
