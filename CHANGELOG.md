@@ -100,6 +100,9 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
+- Pseudocode: a conditional branch whose two targets are the same
+  block is no longer printed as an if/else with two `else` parts; the
+  block is printed once.
 - Mach-O indirect-symbol attribution now treats library ordinals as one-based,
   handles self-prefixed library lists, and tolerates duplicate same-dylib import
   rows in projected dyld-cache images.
