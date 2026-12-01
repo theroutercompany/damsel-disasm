@@ -966,6 +966,51 @@ mod tests {
         // Unknown user or group.
         assert!(!private_group(1000, 4242, passwd, group));
         assert!(!private_group(4242, 1000, passwd, group));
+        // A second entry with the same number gives the group members.
+        let doubled = format!("{group}other:x:1000:mal\n");
+        assert!(!private_group(1000, 1000, &passwd_alone, &doubled));
+    }
+
+    #[test]
+    fn a_private_group_helps_a_user_but_not_root_and_not_through_an_acl() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "damsel-observe-group-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let project = base.join("app.damsel");
+        std::fs::create_dir_all(&project).expect("create");
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o775))
+            .expect("chmod");
+        let metadata = std::fs::metadata(&project).expect("metadata");
+        let (own, gid) = (metadata.uid(), metadata.gid());
+        if !trusted_dir(&base, Some(own)) {
+            std::fs::remove_dir_all(&base).expect("remove");
+            return;
+        }
+        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+        let private = private_group(gid, own, &read("/etc/passwd"), &read("/etc/group"));
+        // Root's group is not a private group of a login user: a
+        // group-writable directory of root is one an ACL opened.
+        assert_eq!(
+            trusted_dir(&project, Some(own)),
+            own != 0 && private && cfg!(target_os = "linux")
+        );
+
+        // An ACL shows in the group bits as its mask, and names other
+        // users: the private group says nothing about them.
+        let acl = std::process::Command::new("setfacl")
+            .args(["-m", "u:65534:rwx"])
+            .arg(&project)
+            .status();
+        if acl.is_ok_and(|status| status.success()) {
+            assert!(!trusted_dir(&project, Some(own)));
+        } else {
+            eprintln!("skipped the ACL case: setfacl did not run");
+        }
+        std::fs::remove_dir_all(&base).expect("remove");
     }
     use std::os::unix::fs::MetadataExt;
 

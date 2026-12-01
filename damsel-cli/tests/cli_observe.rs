@@ -44,7 +44,15 @@ fn work_dir(name: &str) -> PathBuf {
         DIR_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).expect("create work dir");
+    // Whatever the umask: a project is taken only from a directory no
+    // one else can write.
+    set_mode(&dir, 0o755);
     dir.canonicalize().expect("real path of the work dir")
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
 }
 
 fn damsel() -> Command {
@@ -379,6 +387,9 @@ mod snapshot {
 
     fn analyze(target: &Path) {
         damsel().arg("analyze").arg(target).assert().success();
+        let mut project = target.as_os_str().to_owned();
+        project.push(".damsel");
+        set_mode(Path::new(&project), 0o755);
     }
 
     fn rename(project: &Path, function: &str, to: &str) {
