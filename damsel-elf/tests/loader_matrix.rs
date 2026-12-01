@@ -309,3 +309,14 @@ fn segments_agree_with_and_without_section_headers() {
     assert_eq!(sectionful.segments[0].file_size, filesz, "file_size is p_filesz");
     assert_eq!(memsz, filesz + 0x300);
 }
+
+/// A file without a program header table (`e_phoff` 0) has no segments,
+/// whatever `e_phnum` says.
+#[test]
+fn missing_program_header_table_gives_no_segments() {
+    let mut bytes = synth::shared_object();
+    bytes[0x20..0x28].fill(0); // e_phoff = 0
+    if let Ok(image) = load_bytes(Some("no-phdr".into()), bytes) {
+        assert!(image.segments.is_empty(), "{:?}", image.segments);
+    }
+}

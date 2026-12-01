@@ -143,7 +143,7 @@ impl ElfImage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElfSegment {
     /// Program header type name: `load`, `dynamic`, `note`, `interp`,
-    /// `eh_frame_hdr`, `phdr`, or `other`.
+    /// `eh_frame_hdr`, `phdr`, `tls`, `gnu_stack`, `gnu_relro`, or `other`.
     pub kind: String,
     pub executable: bool,
     pub writable: bool,

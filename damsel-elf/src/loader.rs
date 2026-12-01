@@ -9,7 +9,7 @@
 use crate::image::{ElfDynamicEntry, ElfImage, ElfSection, ElfSegment, ElfSymbol};
 use damsel_core::Architecture;
 use object::elf::FileHeader64;
-use object::read::elf::{ElfFile, FileHeader};
+use object::read::elf::{ElfFile, FileHeader, ProgramHeader};
 use object::{Endianness, Object, ObjectSection, ObjectSymbol};
 use std::path::Path;
 use thiserror::Error;
@@ -221,7 +221,22 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
         header.e_phnum(endian),
     )
     .unwrap_or_default();
-    let segments = segments_from_program_headers(&raw_segments);
+    // The segment list reads the table through `object`, which resolves
+    // an extended header count (PN_XNUM) and a missing table (e_phoff 0).
+    let table: Vec<crate::walker::RawSegment> = header
+        .program_headers(endian, bytes.as_slice())
+        .map_err(|e| ElfError::Malformed(e.to_string()))?
+        .iter()
+        .map(|ph| crate::walker::RawSegment {
+            p_type: ph.p_type(endian),
+            p_flags: ph.p_flags(endian),
+            p_offset: ph.p_offset(endian),
+            p_vaddr: ph.p_vaddr(endian),
+            p_filesz: ph.p_filesz(endian),
+            p_memsz: ph.p_memsz(endian),
+        })
+        .collect();
+    let segments = segments_from_program_headers(&table);
     let relocations = crate::walker::walk_relocations(
         bytes.as_slice(),
         &raw_segments,
@@ -276,6 +291,9 @@ fn segments_from_program_headers(raw: &[crate::walker::RawSegment]) -> Vec<ElfSe
                 object::elf::PT_INTERP => "interp",
                 object::elf::PT_GNU_EH_FRAME => "eh_frame_hdr",
                 object::elf::PT_PHDR => "phdr",
+                object::elf::PT_TLS => "tls",
+                object::elf::PT_GNU_STACK => "gnu_stack",
+                object::elf::PT_GNU_RELRO => "gnu_relro",
                 _ => "other",
             };
             ElfSegment {
