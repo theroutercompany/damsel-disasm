@@ -437,6 +437,42 @@ mod tests {
     }
 
     #[test]
+    fn store_crossing_the_top_of_the_address_space_records_no_write() {
+        let top = 0xffff_ffff_ffff_fffc_u64;
+        let function = IrFunction {
+            entry_address: 0x1000,
+            blocks: vec![IrBlock {
+                id: 1,
+                start_address: 0x1000,
+                statements: vec![
+                    IrStatement::Assign {
+                        destination: "x0".into(),
+                        expression: IrExpr::Value(IrValue::Const(0x0807_0605_0403_0201)),
+                    },
+                    IrStatement::Store {
+                        address: IrExpr::Value(IrValue::Const(top)),
+                        value: IrExpr::Value(IrValue::Register("x0".into())),
+                        access: Default::default(),
+                    },
+                ],
+                terminator: IrTerminator::Return,
+            }],
+            instruction_count: 2,
+            unknown_count: 0,
+        };
+        let (trace, outcome) = record_trace(&function, &BTreeMap::new(), 100);
+        assert!(
+            matches!(outcome, EmulationOutcome::Unsupported { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(trace.outcome, "unsupported");
+        assert!(trace.steps.iter().all(|step| step.memory_writes.is_empty()));
+        assert!(trace.writes_to(top).is_empty());
+        assert!(trace.writes_to(0).is_empty());
+        assert_eq!(trace.total_writes, 0);
+    }
+
+    #[test]
     fn deterministic_replay_reaches_same_state() {
         let (trace, _) = record_trace(&traced_function(), &BTreeMap::new(), 100);
         // Replay to step 2 and verify x0 is set.
