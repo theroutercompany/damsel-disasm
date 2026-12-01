@@ -192,8 +192,9 @@ public struct BookmarkFileKey: Codable, Equatable, Hashable, Sendable {
 ///
 /// A missing file gives no bookmarks. A file that cannot be decoded is
 /// moved to `bookmarks.json.bak`, so the next save does not destroy it,
-/// and gives no bookmarks. A save that fails reports false and changes
-/// nothing.
+/// and gives no bookmarks. A file that exists and cannot be read gives
+/// no bookmarks and is left alone. A save that fails reports false and
+/// changes nothing.
 public struct BookmarkStore: Sendable {
     public static let fileName = "bookmarks.json"
     /// The file keeps this many binaries. A save over the limit drops
@@ -224,7 +225,7 @@ public struct BookmarkStore: Sendable {
     }
 
     public func load(for key: BookmarkFileKey) -> BookmarkList {
-        guard let entry = readFile().binaries.first(where: { $0.key == key }) else {
+        guard let entry = readFile()?.binaries.first(where: { $0.key == key }) else {
             return BookmarkList()
         }
         return BookmarkList(entry.bookmarks)
@@ -235,7 +236,11 @@ public struct BookmarkStore: Sendable {
     /// An empty list removes the entry of the binary.
     @discardableResult
     public func save(_ list: BookmarkList, for key: BookmarkFileKey) -> Bool {
-        var file = readFile()
+        // A file that is there but cannot be read holds the bookmarks of
+        // other binaries, so it is not replaced.
+        guard var file = readFile() else {
+            return false
+        }
         file.binaries.removeAll { $0.key.path == key.path }
         if !list.isEmpty {
             file.binaries.append(StoredBinary(key: key, bookmarks: list.items))
@@ -256,9 +261,10 @@ public struct BookmarkStore: Sendable {
         }
     }
 
-    private func readFile() -> StoredFile {
+    /// Nil when the file exists and cannot be read.
+    private func readFile() -> StoredFile? {
         guard let data = try? Data(contentsOf: fileURL) else {
-            return StoredFile()
+            return FileManager.default.fileExists(atPath: fileURL.path) ? nil : StoredFile()
         }
         guard let file = try? JSONDecoder().decode(StoredFile.self, from: data) else {
             // The file stays for the user under another name. An older

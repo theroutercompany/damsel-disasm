@@ -285,6 +285,24 @@ final class BookmarkTests: XCTestCase {
     }
 
     /// A directory that cannot be made must not stop the app.
+    /// A file that is there but cannot be read may hold the bookmarks of
+    /// other binaries, so a save leaves it alone.
+    func testFileThatCannotBeReadIsNotReplaced() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = BookmarkStore(directory: directory)
+        let key = BookmarkFileKey(path: "/tmp/a.out", size: 100, modifiedMilliseconds: 1)
+        // A directory under the file's name exists and has no data to read.
+        try FileManager.default.createDirectory(at: store.fileURL, withIntermediateDirectories: true)
+
+        XCTAssertTrue(store.load(for: key).isEmpty)
+        XCTAssertFalse(store.save(BookmarkList([Bookmark(address: Self.b4, name: "kept out")]), for: key))
+        var isDirectory: ObjCBool = false
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.fileURL.path, isDirectory: &isDirectory))
+        XCTAssertTrue(isDirectory.boolValue, "the unreadable item is still there")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.backupURL.path))
+    }
+
     func testFailedSaveReportsFalse() throws {
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -415,6 +433,12 @@ final class BookmarkTests: XCTestCase {
         XCTAssertEqual(bookmarkIDs("  Bookmarks "), all)
         XCTAssertEqual(bookmarkIDs("bookmark"), all)
         XCTAssertEqual(bookmarkIDs("boo"), [], "too short to be the word")
+        // A bookmark whose name has the word comes before the others.
+        let named = bookmarks + [Bookmark(address: 0x1_0000_0600, name: "bookkeeping")]
+        XCTAssertEqual(
+            paletteEntries(matching: "book", bookmarks: named).map(\.id).filter { $0.hasPrefix("bookmark:") },
+            ["bookmark:0x100000600"] + all
+        )
         XCTAssertEqual(bookmarkIDs("mark"), [], "not the start of the word")
         XCTAssertEqual(bookmarkIDs("ok"), [])
         XCTAssertEqual(bookmarkIDs("bookmark loop"), [], "more than the word matches on name and address")

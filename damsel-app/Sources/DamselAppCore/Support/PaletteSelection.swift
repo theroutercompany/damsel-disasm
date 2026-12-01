@@ -117,7 +117,8 @@ public extension DamselCommandPalette {
     /// bookmark that matches the text. Any other query gives at most
     /// `limit` bookmarks, and an empty query gives none. A query that is
     /// a bookmark listing word (`isBookmarkListingWord`) gives the first
-    /// `limit` bookmarks in address order.
+    /// `limit` bookmarks: those that match the word, then the others in
+    /// address order.
     static func bookmarkResults(
         matching query: String,
         bookmarks: [Bookmark],
@@ -130,8 +131,13 @@ public extension DamselCommandPalette {
         guard !normalizedQuery.isEmpty else {
             return []
         }
-        let listed = isBookmarkListingWord(query) ? "" : normalizedQuery
-        return rankedBookmarks(bookmarks, query: listed)
+        var listed = rankedBookmarks(bookmarks, query: normalizedQuery)
+        if isBookmarkListingWord(query) {
+            // The bookmarks that match the word itself stay first.
+            let matched = Set(listed.map(\.address))
+            listed += rankedBookmarks(bookmarks, query: "").filter { !matched.contains($0.address) }
+        }
+        return listed
             .prefix(limit)
             .map { DamselBookmarkPaletteResult(bookmark: $0) }
     }
