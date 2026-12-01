@@ -701,6 +701,8 @@ async function runDisasm() {
   state.disasm = payload;
   if (projectShown()) {
     // The functions around the new listing; it is drawn again with them.
+    // The ones of the listing before say nothing about this one.
+    state.functions = [];
     refreshNotes();
   }
   state.selectedInstructionIndex = 0;
@@ -3561,13 +3563,19 @@ function whereAmI(instructions, index, sections, functions, notes) {
     ? noteTarget(instructions, index, notes, functions)
     : pseudocodeTarget(instructions, index);
   const start = target === null ? null : normalAddress(target.address);
-  if (start === null || BigInt(start) > at) {
+  // A function that starts in another section does not hold the row: the
+  // row is past its end, in stubs or data.
+  const inSection = (address) => {
+    const from = addressBigInt(formatAddress(holder.address));
+    return address >= from && address < from + addressBigInt(formatAddress(holder.size));
+  };
+  if (start === null || BigInt(start) > at || (holder && !inSection(BigInt(start)))) {
     return { name: null, start: null, offset: null, section };
   }
   return { name: target.name, start, offset: `0x${(at - BigInt(start)).toString(16)}`, section };
 }
 
-// The line of the header: "_main+0x24 · __TEXT,__text".
+// The line of the header: "_main+0x24 · __TEXT:__text".
 function whereText(where) {
   if (!where) {
     return "";
@@ -3641,6 +3649,12 @@ function goToFunctionStart() {
     (instruction) => normalAddress(formatAddress(instruction?.address)) === where.start,
   );
   if (row >= 0) {
+    const instructions = state.disasm.instructions;
+    if (!filterInstructions(instructions, state.filter, state.sections).includes(row)) {
+      // The filter hides the start: the place asked for wins.
+      state.filter = "";
+      elements.filterInput.value = "";
+    }
     selectInstruction(row);
     elements.instructionRows.querySelector("tr.is-selected")?.scrollIntoView({ block: "center" });
   } else {

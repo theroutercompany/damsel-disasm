@@ -1448,6 +1448,9 @@ body[data-density="compact"] #instruction-rows .label-row td {
   background: none;
   color: var(--text-muted);
   font-size: 0.82rem;
+  /* Symbols are case-sensitive. */
+  letter-spacing: normal;
+  text-transform: none;
   text-align: left;
   overflow-wrap: anywhere;
   cursor: pointer;

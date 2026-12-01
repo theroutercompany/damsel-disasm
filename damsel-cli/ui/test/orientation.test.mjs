@@ -14,8 +14,8 @@ const instructions = [
   { address: "0x1000004dc" },
 ];
 const sections = [
-  { name: "__TEXT,__text", address: "0x100000460", size: "0xa0" },
-  { name: "__TEXT,__cstring", address: "0x100000500", size: "0x10" },
+  { name: "__TEXT:__text", address: "0x100000460", size: "0xa0" },
+  { name: "__TEXT:__cstring", address: "0x100000500", size: "0x10" },
 ];
 
 test("function_offset_header", async () => {
@@ -27,13 +27,13 @@ test("function_offset_header", async () => {
     name: "_main",
     start: "0x1000004b8",
     offset: "0x24",
-    section: "__TEXT,__text",
+    section: "__TEXT:__text",
   });
   assert.deepEqual(whereAmI(instructions, 0, sections, null, none), {
     name: "_helper",
     start: "0x100000460",
     offset: "0x0",
-    section: "__TEXT,__text",
+    section: "__TEXT:__text",
   });
   // The unnamed function is not known without a project: the label above.
   assert.equal(whereAmI(instructions, 3, sections, null, none).name, "_helper");
@@ -43,7 +43,7 @@ test("function_offset_header", async () => {
     name: null,
     start: null,
     offset: null,
-    section: "__TEXT,__text",
+    section: "__TEXT:__text",
   });
   assert.equal(whereAmI(instructions, 9, sections, null, none), null);
   assert.equal(whereAmI(null, 0, sections, null, none), null);
@@ -62,14 +62,14 @@ test("function_offset_header", async () => {
     name: "sub_1000004a0",
     start: "0x1000004a0",
     offset: "0x4",
-    section: "__TEXT,__text",
+    section: "__TEXT:__text",
   });
   assert.equal(whereAmI(instructions, 5, sections, functions, notes).name, "entry");
   assert.deepEqual(whereAmI(instructions.slice(5), 0, sections, functions, none), {
     name: "_main",
     start: "0x1000004b8",
     offset: "0x24",
-    section: "__TEXT,__text",
+    section: "__TEXT:__text",
   });
   // An address in no section.
   assert.equal(
@@ -79,16 +79,16 @@ test("function_offset_header", async () => {
 
   // The line the header shows.
   assert.equal(
-    whereText({ name: "_main", start: "0x1000004b8", offset: "0x24", section: "__TEXT,__text" }),
-    "_main+0x24 · __TEXT,__text",
+    whereText({ name: "_main", start: "0x1000004b8", offset: "0x24", section: "__TEXT:__text" }),
+    "_main+0x24 · __TEXT:__text",
   );
   assert.equal(
     whereText({ name: "_main", start: "0x1000004b8", offset: "0x0", section: null }),
     "_main",
   );
   assert.equal(
-    whereText({ name: null, start: null, offset: null, section: "__TEXT,__text" }),
-    "__TEXT,__text",
+    whereText({ name: null, start: null, offset: null, section: "__TEXT:__text" }),
+    "__TEXT:__text",
   );
   assert.equal(whereText(null), "");
 
@@ -116,4 +116,22 @@ test("function_keys_wait_for_their_turn", async () => {
     assert.equal(shortcutAction(key, { typing: true }).action, null);
     assert.equal(shortcutAction(key, { modal: true }).action, null);
   }
+});
+
+test("function_of_another_section_is_not_named", async () => {
+  const { whereAmI, functionList } = await loadApp();
+  const functions = functionList({ functions: [{ address: "0x1000004b8", name: "_main" }] });
+  const rows = [{ address: "0x100000504", labels: [] }];
+  // The row is in the strings, past the end of the code: no function.
+  assert.deepEqual(whereAmI(rows, 0, sections, functions, new Map()), {
+    name: null,
+    start: null,
+    offset: null,
+    section: "__TEXT:__cstring",
+  });
+  // The same without a project, for a label of the code above the row.
+  const listing = [{ address: "0x1000004b8", labels: ["_main"] }, ...rows];
+  assert.equal(whereAmI(listing, 1, sections, null, new Map()).name, null);
+  // Without sections there is nothing to bound it with.
+  assert.equal(whereAmI(rows, 0, [], functions, new Map()).name, "_main");
 });
