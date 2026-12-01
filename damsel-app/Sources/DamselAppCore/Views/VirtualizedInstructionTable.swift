@@ -27,8 +27,9 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
     var onShowTargetInHex: (InstructionRow) -> Void
     var onToggleBookmark: (InstructionRow) -> Void
     var onRenameBookmark: (InstructionRow) -> Void
-    /// Lists the references to an instruction (MAC-F10).
-    var onShowReferences: (InstructionRow) -> Void
+    /// Lists the references to an instruction when its second argument
+    /// is true (MAC-F10). Returns false when they cannot be listed.
+    var onShowReferences: (InstructionRow, Bool) -> Bool
 
     func makeCoordinator() -> Coordinator {
         let coordinator = Coordinator(
@@ -69,8 +70,8 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             context.coordinator.followSelectedRow()
         }
         // X lists the references to the selected row (MAC-F10).
-        tableView.showReferencesOfSelection = {
-            context.coordinator.showReferencesOfSelectedRow()
+        tableView.showReferencesOfSelection = { asks in
+            context.coordinator.showReferencesOfSelectedRow(asks: asks)
         }
         // The arrow keys step over the label lines, and a label line has
         // no menu (MAC-F13).
@@ -295,7 +296,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         var onShowTargetInHex: (InstructionRow) -> Void
         var onToggleBookmark: (InstructionRow) -> Void
         var onRenameBookmark: (InstructionRow) -> Void
-        var onShowReferences: (InstructionRow) -> Void = { _ in }
+        var onShowReferences: (InstructionRow, Bool) -> Bool = { _, _ in false }
         weak var tableView: NSTableView?
         /// True until the first update after the table was created.
         var needsInitialScroll = true
@@ -650,13 +651,16 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             onFollow(instruction)
         }
 
-        func showReferencesOfSelectedRow() {
+        /// False when the selected row is no instruction or its
+        /// references cannot be listed. They are asked for when `asks`
+        /// is true.
+        func showReferencesOfSelectedRow(asks: Bool) -> Bool {
             guard let tableView,
                   let instruction = instructionShown(atRow: tableView.selectedRow)
             else {
-                return
+                return false
             }
-            onShowReferences(instruction)
+            return onShowReferences(instruction, asks)
         }
 
         @objc func followTarget(_ sender: Any?) {
@@ -977,8 +981,9 @@ final class ListingLabelRowView: NSTableRowView {
 private final class InstructionNSTableView: NSTableView {
     var copySelection: (() -> Void)?
     var followSelection: (() -> Void)?
-    /// Lists the references to the selected row.
-    var showReferencesOfSelection: (() -> Void)?
+    /// Lists the references to the selected row when its argument is
+    /// true. False leaves the key to the table.
+    var showReferencesOfSelection: ((Bool) -> Bool)?
     /// Moves the selection for an arrow key. False leaves the key to the
     /// table.
     var moveSelection: ((ListingLayout.Step) -> Bool)?
@@ -994,8 +999,11 @@ private final class InstructionNSTableView: NSTableView {
             return
         }
         // X without a modifier lists the references to the selected row.
-        if modifiers.isEmpty, ProjectReferenceList.isListingKey(event.charactersIgnoringModifiers) {
-            showReferencesOfSelection?()
+        // A key that is held down asks once. When nothing can be listed
+        // the key goes on to the table.
+        if modifiers.isEmpty,
+           ProjectReferenceList.isListingKey(event.charactersIgnoringModifiers),
+           showReferencesOfSelection?(!event.isARepeat) == true {
             return
         }
         // Up and Down without a modifier step over the label lines.

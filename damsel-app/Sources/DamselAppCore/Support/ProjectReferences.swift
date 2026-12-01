@@ -61,6 +61,13 @@ enum ProjectReferenceList {
     /// The key that lists the references to the selected row of the
     /// listing, without a modifier.
     static let listingKey = "x"
+    /// How many rows the panel shows at most. A much used address can
+    /// have very many references. Next Reference and Previous Reference
+    /// walk them all.
+    static let rowLimit = 500
+    /// The height of the panel with rows, and with a status line only.
+    static let rowsPanelHeight = 240.0
+    static let statusPanelHeight = 84.0
 
     static let needsProjectReason =
         "Open an analysed project first. References are read from a project."
@@ -107,6 +114,34 @@ enum ProjectReferenceList {
         case .loaded:
             return references.xrefs.isEmpty ? emptyText(for: references.target) : nil
         }
+    }
+
+    /// The rows the panel shows of `count` references: all of them up to
+    /// `limit`. Of more, it shows `limit` rows around `position`, the
+    /// row that was gone to last, and the first ones without a position.
+    static func shownRows(count: Int, position: Int?, limit: Int = rowLimit) -> Range<Int> {
+        guard limit > 0, count > limit else {
+            return 0..<max(count, 0)
+        }
+        let start = min(max((position ?? 0) - limit / 2, 0), count - limit)
+        return start..<(start + limit)
+    }
+
+    /// The line above the rows when the panel leaves out `count`
+    /// references before them, nil when it leaves out none.
+    static func hiddenBeforeText(_ count: Int) -> String? {
+        count > 0 ? "\(count) more before these" : nil
+    }
+
+    /// The line below the rows when the panel leaves out `count`
+    /// references after them, nil when it leaves out none.
+    static func hiddenAfterText(_ count: Int) -> String? {
+        count > 0 ? "and \(count) more" : nil
+    }
+
+    /// The height of the panel: less while it has a status line only.
+    static func panelHeight(for references: ProjectReferences) -> Double {
+        references.xrefs.isEmpty ? statusPanelHeight : rowsPanelHeight
     }
 
     /// How a row names the kind of a reference. The server sends the

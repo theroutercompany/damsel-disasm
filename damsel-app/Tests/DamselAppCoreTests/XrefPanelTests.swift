@@ -233,6 +233,45 @@ final class XrefPanelTests: XCTestCase {
         XCTAssertEqual(ProjectReferenceList.kindText(""), "reference")
     }
 
+    func testPanelShowsAPartOfAVeryLongList() {
+        XCTAssertEqual(ProjectReferenceList.rowLimit, 500)
+        func shown(_ count: Int, at position: Int? = nil) -> Range<Int> {
+            ProjectReferenceList.shownRows(count: count, position: position)
+        }
+
+        // A list up to the limit shows every row.
+        XCTAssertEqual(shown(0), 0..<0)
+        XCTAssertEqual(shown(3), 0..<3)
+        XCTAssertEqual(shown(500, at: 499), 0..<500)
+        // A longer list starts with its first rows.
+        XCTAssertEqual(shown(501), 0..<500)
+        XCTAssertEqual(shown(2000), 0..<500)
+        XCTAssertEqual(shown(2000, at: 0), 0..<500)
+        XCTAssertEqual(shown(2000, at: 250), 0..<500)
+        // Then it shows the rows around the one that was gone to last.
+        XCTAssertEqual(shown(2000, at: 251), 1..<501)
+        XCTAssertEqual(shown(2000, at: 1000), 750..<1250)
+        XCTAssertEqual(shown(2000, at: 1999), 1500..<2000)
+        XCTAssertEqual(ProjectReferenceList.shownRows(count: 10, position: 5, limit: 4), 3..<7)
+
+        // The panel says how many references it leaves out.
+        XCTAssertNil(ProjectReferenceList.hiddenBeforeText(0))
+        XCTAssertNil(ProjectReferenceList.hiddenAfterText(0))
+        XCTAssertEqual(ProjectReferenceList.hiddenBeforeText(750), "750 more before these")
+        XCTAssertEqual(ProjectReferenceList.hiddenAfterText(750), "and 750 more")
+    }
+
+    func testPanelIsLowerWithAStatusLineOnly() {
+        let withRows = ProjectReferences(target: Self.helper, load: .loaded, xrefs: sampleXrefsToHelper())
+        XCTAssertEqual(ProjectReferenceList.panelHeight(for: withRows), 240)
+        for load in [ProjectReferencesLoad.loading, .loaded, .failed(Self.refusedTarget)] {
+            XCTAssertEqual(
+                ProjectReferenceList.panelHeight(for: ProjectReferences(target: Self.helper, load: load)),
+                84
+            )
+        }
+    }
+
     func testListingKeyIsX() {
         XCTAssertEqual(ProjectReferenceList.listingKey, "x")
         XCTAssertTrue(ProjectReferenceList.isListingKey("x"))
@@ -307,7 +346,7 @@ final class XrefPanelTests: XCTestCase {
         let (store, client) = try await openedStore(servers)
         _ = await store.showReferences(to: Self.helper)
         XCTAssertEqual(
-            store.referenceRows.map(\.function?.address),
+            store.referenceRows.map { $0.function?.address },
             [Self.helper, Self.unnamed, Self.main]
         )
 
@@ -323,13 +362,13 @@ final class XrefPanelTests: XCTestCase {
         store.functionFilterText = "0x1000004a0"
         await store.loadProjectFunctions()
         XCTAssertEqual(store.projectFunctions.map(\.address), [Self.unnamed, Self.main])
-        XCTAssertEqual(store.referenceRows.map(\.function?.address), [nil, Self.unnamed, Self.main])
+        XCTAssertEqual(store.referenceRows.map { $0.function?.address }, [nil, Self.unnamed, Self.main])
 
         // Without a filter the list tells again.
         store.functionFilterText = ""
         await store.loadProjectFunctions()
         XCTAssertEqual(
-            store.referenceRows.map(\.function?.address),
+            store.referenceRows.map { $0.function?.address },
             [Self.helper, Self.unnamed, Self.main]
         )
         let xrefRequests = await client.xrefRequests
@@ -501,6 +540,66 @@ final class XrefPanelTests: XCTestCase {
         // The steps ask the server for no list.
         let xrefRequests = await client.xrefRequests
         XCTAssertEqual(xrefRequests, [Self.helper])
+    }
+
+    @MainActor
+    func testStepsPassAReferenceThatCannotBeShown() async throws {
+        let servers = XrefServers()
+        let (store, client) = try await openedStore(servers)
+        _ = await store.showReferencesToSelection()
+        await client.refuseDecode(at: 0x1000004a4)
+
+        let first = await store.selectReference(.next)
+        XCTAssertTrue(first)
+        XCTAssertEqual(store.references?.position, 0)
+
+        // The decode of the second reference fails. The step still
+        // counts, so the next one goes on.
+        let second = await store.selectReference(.next)
+        XCTAssertFalse(second)
+        XCTAssertEqual(store.bannerMessage, "decode_failed: no code at the address")
+        XCTAssertEqual(store.selectedInstruction?.address, 0x100000468, "the listing stays")
+        XCTAssertEqual(store.references?.position, 1)
+        XCTAssertEqual(store.commandAvailability(for: .nextReference), .enabled)
+
+        let third = await store.selectReference(.next)
+        XCTAssertTrue(third)
+        XCTAssertEqual(store.selectedInstruction?.address, 0x1000004c0)
+        XCTAssertEqual(store.references?.position, 2)
+
+        // The same on the way back.
+        let back = await store.selectReference(.previous)
+        XCTAssertFalse(back)
+        XCTAssertEqual(store.references?.position, 1)
+        let start = await store.selectReference(.previous)
+        XCTAssertTrue(start)
+        XCTAssertEqual(store.selectedInstruction?.address, 0x100000468)
+        XCTAssertEqual(store.references?.position, 0)
+    }
+
+    @MainActor
+    func testNextPageWaitsForTheListOfANewNameFilter() async throws {
+        let address: (Int) -> UInt64 = { 0x100000000 + UInt64($0) * 0x10 }
+        let functions = (0..<450).map { ProjectFunction(address: address($0), name: "_fn\($0)") }
+        let servers = XrefServers(functions: functions)
+        let (store, client) = try await openedStore(servers)
+        XCTAssertEqual(store.projectFunctions.count, 200)
+        XCTAssertTrue(store.projectFunctionsHaveMore)
+
+        // The field has a name the list was not asked for yet. A page
+        // for that name would leave functions out between the rows.
+        store.functionFilterText = "_fn1"
+        await store.loadMoreProjectFunctions()
+        XCTAssertEqual(store.projectFunctions.count, 200)
+        var requests = await client.functionRequests
+        XCTAssertEqual(requests, [ProjectFunctionsQuery(limit: 200)])
+
+        // With the text of the list the next page is added.
+        store.functionFilterText = ""
+        await store.loadMoreProjectFunctions()
+        XCTAssertEqual(store.projectFunctions.map(\.address), (0..<400).map(address))
+        requests = await client.functionRequests
+        XCTAssertEqual(requests.last, ProjectFunctionsQuery(from: address(199) + 1, limit: 201))
     }
 
     @MainActor
@@ -871,8 +970,13 @@ private func xrefWaitUntil(_ condition: @MainActor () async -> Bool) async -> Bo
 /// client of a server answers for the project that server was started
 /// with.
 private final class XrefServers {
+    private let functions: [ProjectFunction]
     private(set) var servers: [XrefServer] = []
     private var clients: [String: XrefClient] = [:]
+
+    init(functions: [ProjectFunction] = sampleXrefFunctions()) {
+        self.functions = functions
+    }
 
     func makeServer() -> XrefServer {
         let url = URL(string: "http://127.0.0.1:\(33_000 + servers.count)/")!
@@ -886,7 +990,7 @@ private final class XrefServers {
         if let server = servers.first(where: { $0.url == url }), let last = server.startedProjects.last {
             bound = last
         }
-        let client = XrefClient(projectId: bound)
+        let client = XrefClient(projectId: bound, functions: functions)
         clients[bound ?? ""] = client
         return client
     }
@@ -931,17 +1035,26 @@ private final class XrefServer: DamselServerStarting, @unchecked Sendable {
 /// real server found them, and an empty list for any other address. A
 /// request for one address can be made to wait until it is released, for
 /// about five seconds at most. A refusal that was set is thrown in place
-/// of the answer. Every request is kept.
+/// of the answer. Every request is kept. The decode of one address can
+/// be made to fail.
 private actor XrefClient: WorkbenchAPIClient {
     private let projectId: String?
+    private let functions: [ProjectFunction]
+    private var refusedDecode: UInt64?
     private var heldTarget: UInt64?
     private var waiting = 0
     private var refusal: DamselClientError?
     private(set) var xrefRequests: [UInt64] = []
     private(set) var functionRequests: [ProjectFunctionsQuery] = []
 
-    init(projectId: String?) {
+    init(projectId: String?, functions: [ProjectFunction]) {
         self.projectId = projectId
+        self.functions = functions
+    }
+
+    /// Makes the decode of the address `address` fail.
+    func refuseDecode(at address: UInt64) {
+        refusedDecode = address
     }
 
     /// Makes the requests for the references to `target` wait.
@@ -983,6 +1096,9 @@ private actor XrefClient: WorkbenchAPIClient {
         let rows: [UInt64]
         if payload.target.kind == .address,
            let address = AddressValue(text: payload.target.value)?.rawValue {
+            if address == refusedDecode {
+                throw xrefRefusal(400, "decode_failed", "no code at the address")
+            }
             rows = [address]
         } else {
             rows = [0x100000460, 0x100000464, 0x100000468]
@@ -1020,7 +1136,6 @@ private actor XrefClient: WorkbenchAPIClient {
     func projectFunctions(projectId: String, query: ProjectFunctionsQuery) async throws -> [ProjectFunction] {
         functionRequests.append(query)
         try checkProject(projectId)
-        let functions = sampleXrefFunctions()
         var answer = functions
         if let from = query.from {
             // The window starts at the function that holds `from`.

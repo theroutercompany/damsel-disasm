@@ -11,6 +11,8 @@ struct ProjectReferencesPane: View {
 
     var body: some View {
         if let references = store.references {
+            // A long list shows a part of its rows.
+            let shown = store.referenceRowRange
             VStack(alignment: .leading, spacing: 8) {
                 header(references)
                 ScrollView {
@@ -22,6 +24,9 @@ struct ProjectReferencesPane: View {
                                 .textSelection(.enabled)
                                 .padding(.vertical, 5)
                         }
+                        if let before = ProjectReferenceList.hiddenBeforeText(shown.lowerBound) {
+                            hiddenRowsLine(before)
+                        }
                         ForEach(store.referenceRows) { row in
                             ProjectReferenceRowView(
                                 row: row,
@@ -32,6 +37,11 @@ struct ProjectReferencesPane: View {
                                 }
                             )
                         }
+                        if let after = ProjectReferenceList.hiddenAfterText(
+                            references.xrefs.count - shown.upperBound
+                        ) {
+                            hiddenRowsLine(after)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -39,6 +49,14 @@ struct ProjectReferencesPane: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
         }
+    }
+
+    /// Says how many references the panel leaves out.
+    private func hiddenRowsLine(_ text: String) -> some View {
+        Text(text)
+            .font(.system(.caption2, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .padding(.vertical, 4)
     }
 
     private var addressCase: AddressCase {

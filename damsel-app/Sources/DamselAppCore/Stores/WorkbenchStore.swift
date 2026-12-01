@@ -1452,6 +1452,12 @@ public final class WorkbenchStore: ObservableObject {
         let generation = projectFunctionsGeneration
         let query = ProjectFunctionList.query(filter: functionFilterText, after: last)
         let nameEdits = functionNameEditCount
+        // The filter field can have a text the list was not asked for
+        // yet. A page for another name filter does not belong to the
+        // rows of the list. The list is asked again for the new text.
+        guard query.name == listedFunctionsNameFilter else {
+            return
+        }
         do {
             let answer = try await client.projectFunctions(projectId: opened.id, query: query)
             // Dropped when the filter, the project or the list changed
@@ -2063,17 +2069,30 @@ public final class WorkbenchStore: ObservableObject {
 
     // MARK: - References to an address (MAC-F10)
 
+    /// The places in the list of references that the References panel
+    /// shows. A list of very many references shows a part of them, see
+    /// `ProjectReferenceList.shownRows`.
+    public var referenceRowRange: Range<Int> {
+        guard let references else {
+            return 0..<0
+        }
+        return ProjectReferenceList.shownRows(count: references.xrefs.count, position: references.position)
+    }
+
     /// The rows of the References panel. The function of a row comes
     /// from the rows of the Functions list, so no row needs a request.
     /// It is nil when the list does not tell: with a name filter, or for
-    /// an address outside the pages the list shows.
+    /// an address outside the pages the list shows. The rows are made
+    /// for the shown part of the list only, so a long list costs no
+    /// more than a short one.
     public var referenceRows: [ProjectReferenceRow] {
         guard let references else {
             return []
         }
         let listTells = listedFunctionsNameFilter == nil
-        return references.xrefs.enumerated().map { index, xref in
-            ProjectReferenceRow(
+        return referenceRowRange.map { index in
+            let xref = references.xrefs[index]
+            return ProjectReferenceRow(
                 index: index,
                 kind: xref.kind,
                 address: xref.from,
@@ -2151,28 +2170,29 @@ public final class WorkbenchStore: ObservableObject {
     /// the jump path: a row of the listing is selected in place, any
     /// other address is decoded, and the place it left becomes a Back
     /// entry. The row becomes the place Next Reference and Previous
-    /// Reference step from. Returns false when the jump did not happen.
+    /// Reference step from, also when the jump did not happen, so the
+    /// steps can pass a row that cannot be shown. Returns false when the
+    /// jump did not happen.
     @discardableResult
     public func openReference(at index: Int) async -> Bool {
         guard let listed = references, listed.xrefs.indices.contains(index) else {
             return false
         }
         let requestID = referencesRequestID
-        guard await jumpReportingResult(to: listed.xrefs[index].from) else {
-            return false
-        }
+        let jumped = await jumpReportingResult(to: listed.xrefs[index].from)
         // The panel can have another list after a jump that decoded.
         if requestID == referencesRequestID, references != nil {
             references?.position = index
         }
-        return true
+        return jumped
     }
 
     /// Goes to the reference after or before the one that was gone to
     /// last, in the order of the panel. Without one, Next goes to the
     /// first reference and Previous to the last. A step stops at the
     /// ends of the list. Returns false when there is no such reference
-    /// or the jump did not happen.
+    /// or the jump did not happen. A reference whose jump did not happen
+    /// is still the one the next step starts from.
     @discardableResult
     public func selectReference(_ direction: FindDirection) async -> Bool {
         guard let listed = references,

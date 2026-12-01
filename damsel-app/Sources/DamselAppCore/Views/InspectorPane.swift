@@ -40,12 +40,13 @@ struct InspectorPane: View {
                         .padding(18)
                 }
             }
-            if store.references != nil {
+            if let references = store.references {
                 // The references to an address of the open project
-                // (MAC-F10). They stay while the selection moves.
+                // (MAC-F10). They stay while the selection moves. The
+                // panel is lower while it has a status line only.
                 Divider()
                 ProjectReferencesPane(store: store)
-                    .frame(height: 240)
+                    .frame(height: CGFloat(ProjectReferenceList.panelHeight(for: references)))
             }
         }
         .background(Color(nsColor: .underPageBackgroundColor))
