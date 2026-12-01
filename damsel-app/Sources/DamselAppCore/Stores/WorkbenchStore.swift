@@ -191,6 +191,10 @@ public final class WorkbenchStore: ObservableObject {
     /// Counts the images and projects that were shown. The answer to an
     /// annotation request of an earlier one is dropped.
     private var annotationEpoch = 0
+    /// Counts the renames that reached the rows of the Functions list. A
+    /// list request that ran across a rename is asked again, because its
+    /// answer can hold the name from before.
+    private var functionNameEditCount = 0
     /// Counts the reads of the annotations, so an older answer is dropped.
     private var annotationReadID = 0
     /// The annotation edit that was asked for last. The next edit waits
@@ -1354,6 +1358,7 @@ public final class WorkbenchStore: ObservableObject {
             return
         }
         let query = ProjectFunctionList.query(filter: functionFilterText)
+        let nameEdits = functionNameEditCount
         do {
             let answer = try await client.projectFunctions(projectId: opened.id, query: query)
             // A newer request owns the list and its state.
@@ -1364,6 +1369,10 @@ public final class WorkbenchStore: ObservableObject {
             projectFunctions = page.functions
             projectFunctionsHaveMore = page.hasMore
             projectFunctionsLoad = .loaded
+            if nameEdits != functionNameEditCount {
+                // A function was renamed while the request ran.
+                await loadProjectFunctions()
+            }
         } catch {
             guard generation == projectFunctionsGeneration, project?.id == opened.id else {
                 return
@@ -1387,6 +1396,7 @@ public final class WorkbenchStore: ObservableObject {
         }
         let generation = projectFunctionsGeneration
         let query = ProjectFunctionList.query(filter: functionFilterText, after: last)
+        let nameEdits = functionNameEditCount
         do {
             let answer = try await client.projectFunctions(projectId: opened.id, query: query)
             // Dropped when the filter, the project or the list changed
@@ -1395,6 +1405,12 @@ public final class WorkbenchStore: ObservableObject {
                   project?.id == opened.id,
                   projectFunctions.last?.address == last
             else {
+                return
+            }
+            guard nameEdits == functionNameEditCount else {
+                // A function was renamed while the request ran, so the
+                // page is asked again.
+                await loadMoreProjectFunctions()
                 return
             }
             let page = ProjectFunctionList.page(from: answer, for: query, after: last)
@@ -1515,6 +1531,7 @@ public final class WorkbenchStore: ObservableObject {
     /// filter and the pages of the Functions list stay as they are. A
     /// function that the list does not show needs no request.
     private func refreshProjectFunctionRow(at address: UInt64, in context: AnnotationContext) async {
+        functionNameEditCount += 1
         guard isCurrent(context), projectFunctions.contains(where: { $0.address == address }) else {
             return
         }

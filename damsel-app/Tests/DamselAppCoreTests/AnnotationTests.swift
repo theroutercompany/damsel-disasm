@@ -948,6 +948,29 @@ final class AnnotationTests: XCTestCase {
     }
 
     /// A comment change adds the new text and then removes the old one.
+    /// A read of the Functions list that started before a rename can
+    /// answer after it, with the name from before. The list is read
+    /// again then, so the row keeps the new name.
+    @MainActor
+    func testListReadAcrossARenameKeepsTheNewName() async throws {
+        let servers = NoteServers()
+        let (store, client) = try await openedStore(servers)
+
+        await client.holdNextFunctions()
+        let reload = Task { await store.loadProjectFunctions() }
+        let waits = await noteWaitUntil { await client.isFunctionsWaiting }
+        XCTAssertTrue(waits, "the list read must wait with its answer")
+
+        let renamed = await store.renameFunction(Self.helper, to: "fresh_name")
+        XCTAssertTrue(renamed)
+        XCTAssertEqual(store.projectFunctions[1].name, "fresh_name")
+
+        await client.releaseFunctions()
+        await reload.value
+        XCTAssertEqual(store.projectFunctions[1].name, "fresh_name", "the answer from before the rename must not stay")
+        XCTAssertEqual(store.projectFunctionsLoad, .loaded)
+    }
+
     /// The Edit Comment dialog starts with what the server has. A cache
     /// that is empty because its read failed must not start an empty
     /// editor: saving it would remove a comment the user never saw.
@@ -1673,6 +1696,9 @@ private actor NoteClient: WorkbenchAPIClient {
     private var removeFailure: DamselClientError?
     private(set) var listRequests = 0
     private var listFailure: DamselClientError?
+    private var holdsNextFunctions = false
+    private var heldFunctions = false
+    private var waitingFunctions = 0
     private var holdsNextList = false
     private var heldList = false
     private var waitingLists = 0
@@ -1691,6 +1717,20 @@ private actor NoteClient: WorkbenchAPIClient {
 
     func holdAdds() {
         holdsAdds = true
+    }
+
+    /// The next functions request reads the functions and then waits
+    /// with its answer until `releaseFunctions`.
+    func holdNextFunctions() {
+        holdsNextFunctions = true
+    }
+
+    func releaseFunctions() {
+        heldFunctions = false
+    }
+
+    var isFunctionsWaiting: Bool {
+        waitingFunctions > 0
     }
 
     /// The list requests from now on fail with `error`, until this is
@@ -1814,6 +1854,17 @@ private actor NoteClient: WorkbenchAPIClient {
         }
         if let name = query.name {
             answer = answer.filter { $0.name?.contains(name) == true }
+        }
+        if holdsNextFunctions {
+            holdsNextFunctions = false
+            heldFunctions = true
+            waitingFunctions += 1
+            defer { waitingFunctions -= 1 }
+            var polls = 0
+            while heldFunctions, polls < 5000 {
+                polls += 1
+                try await Task.sleep(nanoseconds: 1_000_000)
+            }
         }
         return Array(answer.prefix(query.limit))
     }
