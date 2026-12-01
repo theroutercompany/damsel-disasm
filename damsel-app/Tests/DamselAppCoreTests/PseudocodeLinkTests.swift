@@ -73,6 +73,50 @@ final class PseudocodeLinkTests: XCTestCase {
         XCTAssertNil(PseudocodeLink.instructionRow(for: 0x1000004b0, in: []))
     }
 
+    // MARK: - Lines as the server writes them
+
+    /// The server puts the start address of the basic block first on
+    /// every statement line of the block. A call line adds its call site.
+    func testBlockShapedLinesMarkTheWholeBlock() {
+        let lines = blockShapedLines()
+
+        XCTAssertEqual(
+            PseudocodeLink.highlightedLines(for: 0x1000004b0, in: lines),
+            [1, 2, 3],
+            "the first instruction of the block marks each line of the block"
+        )
+        XCTAssertEqual(PseudocodeLink.highlightedLines(for: 0x1000004bc, in: lines), [3], "the call site")
+        XCTAssertEqual(PseudocodeLink.highlightedLines(for: 0x1000004b4, in: lines), [], "inside the block")
+        XCTAssertEqual(PseudocodeLink.highlightedLines(for: 0x1000004c0, in: lines), [4], "the next block")
+        XCTAssertEqual(PseudocodeLink.firstSourceAddress(of: lines[2]), 0x1000004b0)
+        XCTAssertEqual(PseudocodeLink.firstSourceAddress(of: lines[3]), 0x1000004b0, "not the call site")
+    }
+
+    /// A click on any line of a block selects the first instruction of
+    /// the block, also on the call line.
+    @MainActor
+    func testClickOnABlockShapedLineSelectsTheBlockStart() async throws {
+        let store = WorkbenchStore(client: LinkClient(), loadedImage: linkSampleImage())
+        try await store.runDisassembly()
+        let rows = try XCTUnwrap(store.disassembly).instructions
+        store.selectInstruction(rows[3])
+        XCTAssertEqual(store.selectedInstructionAddress, 0x1000004bc)
+
+        let selected = await store.selectPseudocodeLine(blockShapedLines()[3])
+
+        XCTAssertTrue(selected)
+        XCTAssertEqual(store.selectedInstructionAddress, 0x1000004b0)
+        XCTAssertEqual(store.backAddressRoutes, [])
+    }
+
+    func testClipboardTextOfLines() {
+        XCTAssertEqual(
+            PseudocodeLink.text(of: blockShapedLines()),
+            "fn _main() {\n    x0 = x1;\n    x0 = *0x100004010;\n    _far();\n    return;\n}"
+        )
+        XCTAssertEqual(PseudocodeLink.text(of: []), "")
+    }
+
     // MARK: - The store
 
     /// A click on a line selects the instruction at its first address and
@@ -211,13 +255,12 @@ final class PseudocodeLinkTests: XCTestCase {
         XCTAssertEqual(store.surfaceMode, .graph)
     }
 
-    /// The split decompiles once when it shows without pseudocode. A
-    /// change of the selection sends no request.
+    /// The split decompiles once when it shows beside a symbol listing.
+    /// A change of the selection sends no request.
     @MainActor
-    func testSplitLoadsPseudocodeOnceWhenShown() async throws {
+    func testSplitLoadsPseudocodeOnceForASymbolListing() async throws {
         let client = LinkClient()
-        let store = WorkbenchStore(client: client, loadedImage: linkSampleImage())
-        try await store.runDisassembly()
+        let store = try await symbolListingStore(client)
         let rows = try XCTUnwrap(store.disassembly).instructions
 
         await store.loadPseudocodeForSplitIfNeeded()
@@ -228,7 +271,8 @@ final class PseudocodeLinkTests: XCTestCase {
         await store.loadPseudocodeForSplitIfNeeded()
         decompiles = await client.decompileRequests
         XCTAssertEqual(decompiles.count, 1)
-        XCTAssertEqual(decompiles.last?.target.value, "0x1000004b0")
+        XCTAssertEqual(decompiles.last?.target.kind, .symbol)
+        XCTAssertEqual(decompiles.last?.target.value, "_main")
         XCTAssertEqual(store.pseudocode?.lines.count, 7)
 
         store.selectInstruction(rows[3])
@@ -237,8 +281,37 @@ final class PseudocodeLinkTests: XCTestCase {
         XCTAssertEqual(decompiles.count, 1, "pseudocode is loaded already")
     }
 
-    /// Another listing brings its own pseudocode. A hidden split sends
-    /// no request.
+    /// Beside a section listing the split does not decompile by itself:
+    /// the pseudocode would run to the end of the section. Decompile
+    /// still loads it, and that pseudocode stays.
+    @MainActor
+    func testSplitDoesNotDecompileASectionListingByItself() async throws {
+        let client = LinkClient()
+        let store = WorkbenchStore(client: client, loadedImage: linkSampleImage())
+        try await store.runDisassembly()
+        XCTAssertEqual(store.targetKind, .section)
+        store.togglePseudocodeSplit()
+
+        await store.loadPseudocodeForSplitIfNeeded()
+        await store.reloadPseudocodeForSplit()
+        var decompiles = await client.decompileRequests
+        XCTAssertEqual(decompiles.count, 0)
+        XCTAssertNil(store.pseudocode)
+        XCTAssertNil(store.bannerMessage)
+
+        await store.loadPseudocode()
+        decompiles = await client.decompileRequests
+        XCTAssertEqual(decompiles.count, 1, "Decompile asks for it")
+        XCTAssertEqual(decompiles.last?.target.value, "0x1000004b0")
+
+        await store.loadPseudocodeForSplitIfNeeded()
+        decompiles = await client.decompileRequests
+        XCTAssertEqual(decompiles.count, 1)
+        XCTAssertEqual(store.pseudocode?.lines.count, 7, "pseudocode asked for beside this listing stays")
+    }
+
+    /// An address listing brings its own pseudocode. A hidden split
+    /// sends no request.
     @MainActor
     func testSplitReloadsPseudocodeForAnotherListing() async throws {
         let client = LinkClient()
@@ -251,14 +324,126 @@ final class PseudocodeLinkTests: XCTestCase {
         XCTAssertEqual(store.disassembly?.target, "0x100000600")
         await store.reloadPseudocodeForSplit()
         var decompiles = await client.decompileRequests
-        XCTAssertEqual(decompiles.count, 2)
+        XCTAssertEqual(decompiles.count, 1)
         XCTAssertEqual(decompiles.last?.target.kind, .address)
         XCTAssertEqual(decompiles.last?.target.value, "0x100000600")
 
         store.togglePseudocodeSplit()
         await store.reloadPseudocodeForSplit()
         decompiles = await client.decompileRequests
-        XCTAssertEqual(decompiles.count, 2, "the split is hidden")
+        XCTAssertEqual(decompiles.count, 1, "the split is hidden")
+    }
+
+    /// The listing changes while another surface shows. Back on the
+    /// split, the pseudocode of the earlier listing marks nothing and is
+    /// replaced.
+    @MainActor
+    func testSplitReplacesPseudocodeOfAnEarlierListing() async throws {
+        let client = LinkClient()
+        let store = try await symbolListingStore(client)
+        let rows = try XCTUnwrap(store.disassembly).instructions
+        store.togglePseudocodeSplit()
+        await store.loadPseudocodeForSplitIfNeeded()
+        store.selectInstruction(rows[1])
+        XCTAssertEqual(store.highlightedPseudocodeLines, [1])
+
+        store.showSurface(.hex)
+        await store.jump(to: 0x100000600)
+        XCTAssertEqual(store.disassembly?.target, "0x100000600")
+        await store.reloadPseudocodeForSplit()
+        var decompiles = await client.decompileRequests
+        XCTAssertEqual(decompiles.count, 1, "the split is hidden")
+        XCTAssertEqual(store.selectedInstructionAddress, 0x1000004b4)
+        XCTAssertEqual(store.highlightedPseudocodeLines, [], "pseudocode of another listing marks nothing")
+        XCTAssertNil(store.pseudocodeForSplit, "and the split does not show it")
+        XCTAssertNotNil(store.pseudocode)
+
+        store.showSurface(.disassembly)
+        await store.loadPseudocodeForSplitIfNeeded()
+        decompiles = await client.decompileRequests
+        XCTAssertEqual(decompiles.count, 2)
+        XCTAssertEqual(decompiles.last?.target.value, "0x100000600")
+        XCTAssertEqual(store.highlightedPseudocodeLines, [1])
+    }
+
+    /// A section listing that follows a symbol listing removes the
+    /// pseudocode of the symbol and asks for none.
+    @MainActor
+    func testSectionListingRemovesEarlierPseudocode() async throws {
+        let client = LinkClient()
+        let store = try await symbolListingStore(client)
+        store.togglePseudocodeSplit()
+        await store.loadPseudocodeForSplitIfNeeded()
+        XCTAssertNotNil(store.pseudocode)
+
+        store.targetKind = .section
+        try await store.runDisassembly()
+        XCTAssertEqual(store.disassembly?.target, "__TEXT:__text")
+        await store.reloadPseudocodeForSplit()
+
+        XCTAssertNil(store.pseudocode)
+        let decompiles = await client.decompileRequests
+        XCTAssertEqual(decompiles.count, 1)
+    }
+
+    /// A reload that fails leaves no pseudocode of the earlier listing,
+    /// and the next time the split shows it asks again.
+    @MainActor
+    func testFailedReloadLeavesNoEarlierPseudocode() async throws {
+        let client = LinkClient()
+        let store = try await symbolListingStore(client)
+        store.togglePseudocodeSplit()
+        await store.loadPseudocodeForSplitIfNeeded()
+        XCTAssertNotNil(store.pseudocode)
+
+        await client.setFailsDecompile(true)
+        await store.jump(to: 0x100000600)
+        await store.reloadPseudocodeForSplit()
+        var decompiles = await client.decompileRequests
+        XCTAssertEqual(decompiles.count, 2)
+        XCTAssertNil(store.pseudocode)
+        XCTAssertNotNil(store.bannerMessage)
+        XCTAssertEqual(store.highlightedPseudocodeLines, [])
+
+        await client.setFailsDecompile(false)
+        await store.loadPseudocodeForSplitIfNeeded()
+        decompiles = await client.decompileRequests
+        XCTAssertEqual(decompiles.count, 3)
+        XCTAssertEqual(store.pseudocode?.function, "0x100000600")
+    }
+
+    /// A newer decompile cancels the one that still runs.
+    @MainActor
+    func testNewerDecompileCancelsTheRunningOne() async throws {
+        let client = LinkClient(holding: ["_f"])
+        let store = WorkbenchStore(client: client, loadedImage: linkSampleImage())
+        store.targetKind = .symbol
+        store.symbolText = "_f"
+        let first = Task { await store.loadPseudocode() }
+        while await !client.isHolding("_f") {
+            await Task.yield()
+        }
+
+        store.symbolText = "_g"
+        await store.loadPseudocode()
+        XCTAssertEqual(store.pseudocode?.function, "_g")
+
+        // The cancelled request ends without a release.
+        var cancelled: [String] = []
+        for _ in 0..<2_000 {
+            cancelled = await client.cancelledDecompiles
+            if !cancelled.isEmpty {
+                break
+            }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        XCTAssertEqual(cancelled, ["_f"])
+        await client.release("_f")
+        await first.value
+
+        XCTAssertEqual(store.pseudocode?.function, "_g")
+        XCTAssertNil(store.bannerMessage, "a replaced request raises no message")
+        XCTAssertFalse(store.isBusy)
     }
 
     /// Without a function target the split shows its empty state and
@@ -282,7 +467,7 @@ final class PseudocodeLinkTests: XCTestCase {
     @MainActor
     func testSplitCommand() {
         let descriptor = DamselCommandRegistry.descriptor(for: .togglePseudocodeSplit)
-        XCTAssertEqual(descriptor.title, "Pseudocode Beside Disassembly")
+        XCTAssertEqual(descriptor.title, "Split Listing and Pseudocode")
         XCTAssertEqual(descriptor.menuPath, ["View"])
         XCTAssertEqual(descriptor.shortcut, DamselCommandShortcut("2", modifiers: [.command, .option]))
         XCTAssertEqual(descriptor.shortcut?.displayText, "Opt-Cmd-2")
@@ -298,16 +483,14 @@ final class PseudocodeLinkTests: XCTestCase {
     func testSplitCommandInThePalette() {
         let alwaysEnabled: (DamselCommandID) -> DamselCommandAvailability = { _ in .enabled }
 
-        XCTAssertEqual(
-            DamselCommandPalette.results(matching: "beside", availability: alwaysEnabled).map(\.id),
-            [.togglePseudocodeSplit]
-        )
-        XCTAssertTrue(
-            DamselCommandPalette.results(matching: "split", availability: alwaysEnabled)
-                .map(\.id)
-                .contains(.togglePseudocodeSplit)
-        )
-        for query in ["diag", "app show", "copy", "back", "route", "in", "loop"] {
+        for query in ["split", "listing", "toggle"] {
+            XCTAssertEqual(
+                DamselCommandPalette.results(matching: query, availability: alwaysEnabled).map(\.id),
+                [.togglePseudocodeSplit],
+                query
+            )
+        }
+        for query in ["diag", "app show", "copy", "back", "route", "loop", "disassembly", "beside"] {
             XCTAssertFalse(
                 DamselCommandPalette.results(matching: query, availability: alwaysEnabled)
                     .map(\.id)
@@ -315,6 +498,41 @@ final class PseudocodeLinkTests: XCTestCase {
                 query
             )
         }
+    }
+
+    /// Return on a surface word still shows that surface. The split is
+    /// the default row only for its own words.
+    func testSplitCommandLeavesTheSurfaceDefaults() {
+        XCTAssertEqual(defaultCommand(matching: "pseudocode"), .showPseudocode)
+        XCTAssertEqual(defaultCommand(matching: "pseudo"), .showPseudocode)
+        XCTAssertEqual(defaultCommand(matching: "split"), .togglePseudocodeSplit)
+        XCTAssertEqual(defaultCommand(matching: "listing"), .togglePseudocodeSplit)
+
+        // Refresh Disassembly sorts before Show Disassembly while it can
+        // run. Without a listing to refresh, Show Disassembly is first.
+        XCTAssertEqual(defaultCommand(matching: "disassembly"), .refreshDisassembly)
+        XCTAssertEqual(
+            defaultCommand(matching: "disassembly") { commandID in
+                commandID == .refreshDisassembly ? .disabled("No listing in test.") : .enabled
+            },
+            .showDisassembly
+        )
+    }
+
+    private func defaultCommand(
+        matching query: String,
+        availability: (DamselCommandID) -> DamselCommandAvailability = { _ in .enabled }
+    ) -> DamselCommandID? {
+        let entries = DamselCommandPalette.entries(
+            matching: query,
+            recentRoutes: [],
+            sections: [],
+            instructions: [],
+            analysis: nil,
+            basicBlocks: [],
+            availability: availability
+        )
+        return DamselCommandPalette.defaultEntry(matching: query, in: entries)?.commandID
     }
 
     // MARK: - Fixtures
@@ -325,6 +543,17 @@ final class PseudocodeLinkTests: XCTestCase {
             preconditionFailure("A test defaults database must open")
         }
         return (defaults, suiteName)
+    }
+
+    /// A store that shows the listing of the symbol `_main`.
+    @MainActor
+    private func symbolListingStore(_ client: LinkClient) async throws -> WorkbenchStore {
+        let store = WorkbenchStore(client: client, loadedImage: linkSampleImage())
+        store.targetKind = .symbol
+        store.symbolText = "_main"
+        try await store.runDisassembly()
+        XCTAssertEqual(store.disassembly?.target, "_main")
+        return store
     }
 
     private func linkSampleRows() throws -> [InstructionRow] {
@@ -341,6 +570,20 @@ private func linkSampleLines() -> [PseudocodeLine] {
         PseudocodeLine(text: "    x0 = *0x100004010;", addresses: ["0x1000004b8", "0x1000004bc"]),
         PseudocodeLine(text: "    x2 = x3;", addresses: ["0x1000004bc"]),
         PseudocodeLine(text: "    _far();", addresses: ["0x100000600"]),
+        PseudocodeLine(text: "    return;", addresses: ["0x1000004c0"]),
+        PseudocodeLine(text: "}", addresses: []),
+    ]
+}
+
+/// Six lines in the shape of the server: the block at 0x1000004b0 has
+/// lines 1 to 3, with a call at 0x1000004bc on line 3. Line 4 is the
+/// block at 0x1000004c0.
+private func blockShapedLines() -> [PseudocodeLine] {
+    [
+        PseudocodeLine(text: "fn _main() {", addresses: []),
+        PseudocodeLine(text: "    x0 = x1;", addresses: ["0x1000004b0"]),
+        PseudocodeLine(text: "    x0 = *0x100004010;", addresses: ["0x1000004b0"]),
+        PseudocodeLine(text: "    _far();", addresses: ["0x1000004b0", "0x1000004bc"]),
         PseudocodeLine(text: "    return;", addresses: ["0x1000004c0"]),
         PseudocodeLine(text: "}", addresses: []),
     ]
@@ -395,10 +638,33 @@ private func linkSampleImage() -> ImageUploadResponse {
 }
 
 /// Answers every decode with the five sample rows and every decompile
-/// with the seven sample lines, and keeps the requests.
+/// with the seven sample lines, and keeps the requests. A decompile can
+/// be made to fail, or to wait until it is released or cancelled.
 private actor LinkClient: WorkbenchAPIClient {
     private(set) var disassemblyRequests: [DisasmAPIRequest] = []
     private(set) var decompileRequests: [DisasmAPIRequest] = []
+    /// The targets of the decompiles that were cancelled while they waited.
+    private(set) var cancelledDecompiles: [String] = []
+    private var failsDecompile = false
+    /// Decompile targets that wait until `release`.
+    private var held: Set<String>
+    private var waiting: Set<String> = []
+
+    init(holding targets: Set<String> = []) {
+        held = targets
+    }
+
+    func setFailsDecompile(_ fails: Bool) {
+        failsDecompile = fails
+    }
+
+    func isHolding(_ target: String) -> Bool {
+        waiting.contains(target)
+    }
+
+    func release(_ target: String) {
+        held.remove(target)
+    }
 
     func uploadImage(fileURL: URL) async throws -> ImageUploadResponse {
         linkSampleImage()
@@ -425,6 +691,23 @@ private actor LinkClient: WorkbenchAPIClient {
 
     func decompile(imageId: String, request payload: DisasmAPIRequest) async throws -> PseudocodeResponse {
         decompileRequests.append(payload)
-        return PseudocodeResponse(function: "_main", unknownCount: 0, lines: linkSampleLines())
+        let target = payload.target.value
+        if failsDecompile {
+            throw DamselClientError.invalidResponse
+        }
+        if held.contains(target) {
+            waiting.insert(target)
+            while held.contains(target) {
+                do {
+                    try await Task.sleep(nanoseconds: 1_000_000)
+                } catch {
+                    waiting.remove(target)
+                    cancelledDecompiles.append(target)
+                    throw error
+                }
+            }
+            waiting.remove(target)
+        }
+        return PseudocodeResponse(function: target, unknownCount: 0, lines: linkSampleLines())
     }
 }

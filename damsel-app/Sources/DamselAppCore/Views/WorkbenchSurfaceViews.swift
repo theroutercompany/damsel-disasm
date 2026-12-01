@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// The pseudocode surface (plan feature 20b): decompiled lines with a
@@ -7,6 +8,10 @@ struct PseudocodePane: View {
     /// True beside the listing (MAC-F07): a click on a line selects its
     /// instruction, and the selected instruction marks its lines.
     var linksSelection = false
+    /// The address a click on a line asked the listing to select. The
+    /// selection change that follows must not scroll this pane: the
+    /// clicked line would move away from the pointer.
+    @State private var clickedAddress: UInt64?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -33,27 +38,40 @@ struct PseudocodePane: View {
             Button {
                 Task { await store.loadPseudocode() }
             } label: {
-                Label("Decompile", systemImage: "play.fill")
+                // Beside the listing the pane is narrow: the button
+                // shows its symbol only.
+                if linksSelection {
+                    Image(systemName: "play.fill")
+                } else {
+                    Label("Decompile", systemImage: "play.fill")
+                }
             }
             .disabled(store.loadedImage == nil)
+            .help("Decompile")
+            .accessibilityLabel("Decompile")
 
             if let pseudocode = store.pseudocode {
                 Text(pseudocode.function)
                     .font(.system(.headline, design: .monospaced))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Spacer()
+                Spacer(minLength: 0)
                 Text("\(pseudocode.lines.count) lines")
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 if pseudocode.unknownCount > 0 {
                     Text("\(pseudocode.unknownCount) unknown")
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize()
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Color.orange.opacity(0.25), in: Capsule())
                 } else {
                     Text("clean")
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize()
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Color.green.opacity(0.2), in: Capsule())
@@ -68,9 +86,9 @@ struct PseudocodePane: View {
 
     @ViewBuilder
     private var content: some View {
-        if let pseudocode = store.pseudocode, linksSelection {
+        if linksSelection, let pseudocode = store.pseudocodeForSplit {
             linkedLines(pseudocode)
-        } else if let pseudocode = store.pseudocode {
+        } else if !linksSelection, let pseudocode = store.pseudocode {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(Array(pseudocode.lines.enumerated()), id: \.offset) { _, line in
@@ -111,13 +129,26 @@ struct PseudocodePane: View {
                 }
                 .padding(14)
             }
-            .onChange(of: store.selectedInstructionAddress) { _, _ in
+            .onChange(of: store.selectedInstructionAddress) { _, selected in
+                let cameFromClick = selected != nil && selected == clickedAddress
+                clickedAddress = nil
+                guard !cameFromClick else {
+                    return
+                }
                 // Without an anchor the view moves only as far as it
                 // must, and not at all when the line shows already.
                 if let first = store.highlightedPseudocodeLines.first {
                     proxy.scrollTo(first)
                 }
             }
+        }
+    }
+
+    private func copyToPasteboard(_ text: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        if !pasteboard.setString(text, forType: .string) {
+            NSSound.beep()
         }
     }
 
@@ -135,12 +166,23 @@ struct PseudocodePane: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(isMarked ? Color.accentColor.opacity(0.28) : Color.clear)
         .contentShape(Rectangle())
+        .contextMenu {
+            // The lines take clicks here, so their text cannot be
+            // selected. The menu copies it.
+            Button("Copy Line") {
+                copyToPasteboard(line.text)
+            }
+            Button("Copy All") {
+                copyToPasteboard(PseudocodeLink.text(of: store.pseudocodeForSplit?.lines ?? []))
+            }
+        }
 
         let traits: AccessibilityTraits = isMarked ? [.isButton, .isSelected] : [.isButton]
 
-        if PseudocodeLink.firstSourceAddress(of: line) != nil {
+        if let address = PseudocodeLink.firstSourceAddress(of: line) {
             row
                 .onTapGesture {
+                    clickedAddress = address
                     Task { _ = await store.selectPseudocodeLine(line) }
                 }
                 .help("Click to select the instruction of this line")

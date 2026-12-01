@@ -279,7 +279,7 @@ public enum DamselCommandRegistry {
         // Shows the pseudocode beside the listing, or hides it (MAC-F07).
         DamselCommandDescriptor(
             id: .togglePseudocodeSplit,
-            title: "Pseudocode Beside Disassembly",
+            title: "Split Listing and Pseudocode",
             menuPath: ["View"],
             shortcut: DamselCommandShortcut("2", modifiers: [.command, .option])
         ),

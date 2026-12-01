@@ -145,6 +145,10 @@ public final class WorkbenchStore: ObservableObject {
     private var progressOperationID: Int?
     /// The newest request per surface; an older surface result is dropped.
     private var latestSurfaceRequests: [SurfaceMode: Int] = [:]
+    /// The target of the listing that was on screen when the pseudocode
+    /// was asked for. The split shows pseudocode only beside that
+    /// listing (MAC-F07).
+    private var pseudocodeListingTarget: String?
     private var lastDisassemblyRequest: DisasmAPIRequest?
     private var activeAddressRoute: UInt64?
     /// The controls a running jump replaced, keyed by the jump's
@@ -649,22 +653,57 @@ public final class WorkbenchStore: ObservableObject {
         }
     }
 
-    /// Decompiles when the split shows and has no pseudocode yet. It
-    /// sends no request when the split is hidden, when pseudocode is
-    /// loaded, or when there is no function target.
+    /// True when the pseudocode on screen was asked for beside the
+    /// listing on screen.
+    private var pseudocodeBelongsToListing: Bool {
+        pseudocode != nil && pseudocodeListingTarget == disassembly?.target
+    }
+
+    /// The pseudocode the split shows: only the one that was asked for
+    /// beside the listing on screen.
+    public var pseudocodeForSplit: PseudocodeResponse? {
+        pseudocodeBelongsToListing ? pseudocode : nil
+    }
+
+    /// True when the split may decompile without being asked. A listing
+    /// of a section is left out: its pseudocode would run from one
+    /// address to the end of the section, which is costly. There the
+    /// pane keeps its Decompile button.
+    private var splitDecompilesWithoutAsking: Bool {
+        guard let listingKind = lastDisassemblyRequest?.target.kind,
+              listingKind != .section,
+              targetKind != .section
+        else {
+            return false
+        }
+        return functionTarget != nil
+    }
+
+    /// Decompiles when the split shows without the pseudocode of the
+    /// listing on screen. It sends no request when the split is hidden
+    /// or when that pseudocode is loaded already.
     public func loadPseudocodeForSplitIfNeeded() async {
-        guard pseudocode == nil else {
+        guard !pseudocodeBelongsToListing else {
             return
         }
         await reloadPseudocodeForSplit()
     }
 
-    /// Decompiles for the split when another listing comes on screen,
-    /// so the pseudocode follows the listing. It sends no request when
-    /// the split is hidden or when there is no function target. A change
-    /// of the selection inside one listing never calls it.
+    /// Makes the pseudocode of the split follow the listing when another
+    /// listing comes on screen. Pseudocode that was asked for beside
+    /// another listing is removed, then the split decompiles for a
+    /// symbol or an address listing. It does nothing when the split is
+    /// hidden. A change of the selection inside one listing never calls
+    /// it.
     public func reloadPseudocodeForSplit() async {
-        guard isPseudocodeSplitVisible, loadedImage != nil, functionTarget != nil else {
+        guard isPseudocodeSplitVisible, loadedImage != nil else {
+            return
+        }
+        if pseudocodeListingTarget != disassembly?.target {
+            pseudocode = nil
+            pseudocodeListingTarget = disassembly?.target
+        }
+        guard splitDecompilesWithoutAsking else {
             return
         }
         await loadPseudocode()
@@ -673,7 +712,7 @@ public final class WorkbenchStore: ObservableObject {
     /// The pseudocode lines whose source addresses contain the address
     /// of the selected instruction.
     public var highlightedPseudocodeLines: [Int] {
-        guard let lines = pseudocode?.lines else {
+        guard let lines = pseudocodeForSplit?.lines else {
             return []
         }
         return PseudocodeLink.highlightedLines(for: selectedInstructionAddress, in: lines)
@@ -857,9 +896,13 @@ public final class WorkbenchStore: ObservableObject {
 
     /// Load the pseudocode surface (plan feature 20b).
     public func loadPseudocode() async {
+        let listingTarget = disassembly?.target
         await loadFunctionSurface(.pseudocode) { client, imageId, request in
             try await client.decompile(imageId: imageId, request: request)
-        } into: { self.pseudocode = $0 }
+        } into: { payload in
+            self.pseudocode = payload
+            self.pseudocodeListingTarget = listingTarget
+        }
     }
 
     /// Load the graph surface (plan feature 20c).
@@ -928,6 +971,11 @@ public final class WorkbenchStore: ObservableObject {
     ) async {
         await bootstrap()
         guard let client, let imageId = loadedImage?.imageId else { return }
+        // A newer request for a surface replaces the one that still
+        // runs, so the server does not finish work nobody waits for.
+        if let previous = latestSurfaceRequests[surface] {
+            requestCancellers[previous]?()
+        }
         let requestID = beginBusy()
         latestSurfaceRequests[surface] = requestID
         defer { endBusy(requestID) }
@@ -1468,6 +1516,7 @@ public final class WorkbenchStore: ObservableObject {
         instructionFilterText = ""
         disassembly = nil
         pseudocode = nil
+        pseudocodeListingTarget = nil
         cfg = nil
         hexData = nil
         hexHighlight = nil

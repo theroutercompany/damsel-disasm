@@ -49,6 +49,11 @@ public enum PseudocodeLink {
         return nil
     }
 
+    /// The text of the lines, one line each, for the clipboard.
+    public static func text(of lines: [PseudocodeLine]) -> String {
+        lines.map(\.text).joined(separator: "\n")
+    }
+
     /// The row of the instruction at `address`. Nil when the listing
     /// has no instruction that starts there.
     public static func instructionRow(for address: UInt64, in instructions: [InstructionRow]) -> Int? {
