@@ -658,4 +658,108 @@ mod tests {
     fn parse_address_accepts_uppercase_hex_prefix() {
         assert_eq!(parse_address("0X1000004b0"), Ok(0x1000004b0));
     }
+
+    fn temp_project(name: &str, files: &[(&str, &[u8])]) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("damsel-common-{name}-{nanos}.damsel"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, bytes) in files {
+            std::fs::write(dir.join(file), bytes).unwrap();
+        }
+        dir
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    const INDEX: [&str; 4] = ["nav.db", "nav.db-wal", "nav.db-shm", "nav.db-journal"];
+
+    #[test]
+    fn orphan_index_is_removed_beside_no_store_or_an_empty_one() {
+        for store in [None, Some(&b""[..])] {
+            let mut files: Vec<(&str, &[u8])> =
+                INDEX.iter().map(|name| (*name, &b"index"[..])).collect();
+            files.push(("notes.txt", b"mine"));
+            if let Some(bytes) = store {
+                files.push(("project.db", bytes));
+            }
+            let dir = temp_project("orphan", &files);
+            std::fs::create_dir(dir.join("nav.db-wal.d")).unwrap();
+            remove_orphan_index(&dir);
+            let mut expected = vec!["nav.db-wal.d".to_string(), "notes.txt".to_string()];
+            if store.is_some() {
+                expected.push("project.db".to_string());
+            }
+            expected.sort();
+            assert_eq!(names(&dir), expected);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn index_beside_a_store_is_kept() {
+        let dir = temp_project("kept", &[("project.db", b"SQLite"), ("nav.db", b"index")]);
+        remove_orphan_index(&dir);
+        assert_eq!(names(&dir), ["nav.db", "project.db"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_index_that_is_not_a_regular_file_is_kept() {
+        let dir = temp_project("not-regular", &[]);
+        std::fs::create_dir(dir.join("nav.db")).unwrap();
+        remove_orphan_index(&dir);
+        assert_eq!(names(&dir), ["nav.db"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emptied_directory_removal_deletes_only_derived_files() {
+        let dir = temp_project(
+            "derived",
+            &[
+                ("nav.db", b"index"),
+                ("nav.db-journal", b"j"),
+                ("project.db", b""),
+                ("project.db-wal", b"w"),
+            ],
+        );
+        remove_emptied_dir(&dir).unwrap();
+        assert!(!dir.exists());
+
+        for (unknown, bytes) in [("notes.txt", &b"mine"[..]), ("project.db", b"facts")] {
+            let dir = temp_project("unknown", &[("nav.db", b"index"), (unknown, bytes)]);
+            let error = remove_emptied_dir(&dir).unwrap_err();
+            assert_eq!(error.code, "store_error");
+            assert!(error.message.contains(unknown), "{}", error.message);
+            assert!(dir.join(unknown).exists(), "{unknown} was deleted");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_in_a_project_is_refused() {
+        let dir = temp_project("dangling", &[]);
+        std::os::unix::fs::symlink(dir.join("gone"), dir.join("nav.db-wal")).unwrap();
+        let error = remove_project_dir(&dir).unwrap_err();
+        assert_eq!(error.code, "not_a_project");
+        assert!(
+            error.message.contains("not a regular file"),
+            "{}",
+            error.message
+        );
+        assert!(std::fs::symlink_metadata(dir.join("nav.db-wal")).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

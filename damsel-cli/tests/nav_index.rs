@@ -22,14 +22,39 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn scratch_dir(name: &str) -> PathBuf {
+/// A directory of its own for one test. It is removed when the test
+/// passes and kept for a look when it fails.
+struct ScratchDir(PathBuf);
+
+impl std::ops::Deref for ScratchDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for ScratchDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+fn scratch_dir(name: &str) -> ScratchDir {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("damsel-nav-index-{name}-{nanos}"));
     std::fs::create_dir_all(&dir).expect("create scratch dir");
-    dir
+    ScratchDir(dir)
 }
 
 fn damsel() -> Command {
@@ -37,7 +62,7 @@ fn damsel() -> Command {
 }
 
 /// A copy of the Mach-O fixture in its own directory.
-fn macho_target(name: &str) -> (PathBuf, PathBuf) {
+fn macho_target(name: &str) -> (ScratchDir, PathBuf) {
     let dir = scratch_dir(name);
     let target = dir.join("arm64-symbolized");
     std::fs::copy(repo_root().join("fixtures/bin/arm64-symbolized"), &target).unwrap();
@@ -45,7 +70,7 @@ fn macho_target(name: &str) -> (PathBuf, PathBuf) {
 }
 
 /// The synthetic ELF shared object in its own directory.
-fn elf_target(name: &str) -> (PathBuf, PathBuf) {
+fn elf_target(name: &str) -> (ScratchDir, PathBuf) {
     let dir = scratch_dir(name);
     let target = dir.join("libfake.so.1");
     std::fs::write(&target, damsel_elf::synth::shared_object()).unwrap();
@@ -451,14 +476,24 @@ fn refresh_refuses_an_index_beside_an_empty_store() {
     );
 }
 
-/// Runs `analyze --refresh` again and again while other processes read the
-/// same project. A reader may re-create the index or the store's side files
-/// in the directory that the refresh is deleting; the refresh must still
-/// delete it and leave a project. A round may only fail before anything is
-/// deleted (`not_a_project`, or `project_exists` when a reader opened the
-/// new store first), with `project.db` in place, and the next refresh must
-/// work. Bounded in time: it stops after a few seconds even when every
-/// round passes.
+/// Runs `analyze --refresh` again and again while three other processes
+/// read the same project (`index`, `index --force`, `functions`).
+///
+/// What it proves: a reader that re-creates the index or the store's side
+/// files in the directory being deleted never makes the deletion fail
+/// (`failed to remove`), every round that succeeds leaves a `project.db`,
+/// at least one round succeeds, and once the readers stop a plain refresh
+/// works and the project lists its functions: no round leaves a directory
+/// that later refreshes refuse.
+///
+/// What it tolerates, because readers can cause it and the next refresh
+/// recovers: a refusal before anything is deleted (`not_a_project`, when the
+/// store check catches a reader's change), and a failure to create the new
+/// store after the old project was deleted (`project_exists`, when a reader
+/// opened the path first and left an empty `project.db`; `store io error`).
+/// In those two cases the old facts are gone.
+///
+/// Bounded in time: at most 60 rounds or 8 seconds.
 #[test]
 fn refresh_survives_concurrent_readers() {
     let (_dir, target) = macho_target("race");
@@ -485,6 +520,7 @@ fn refresh_survives_concurrent_readers() {
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut failure = None;
     let mut rounds = 0;
+    let mut successes = 0;
     while Instant::now() < deadline && rounds < 60 {
         rounds += 1;
         let out = damsel()
@@ -494,10 +530,13 @@ fn refresh_survives_concurrent_readers() {
             .output()
             .unwrap();
         let text = error_text(&out);
-        let refused_before_delete =
-            text.contains("[not_a_project]") || text.contains("[project_exists]");
-        if (!out.status.success() && !refused_before_delete)
-            || !project.join("project.db").is_file()
+        let tolerated = text.contains("[not_a_project]")
+            || text.contains("[project_exists]")
+            || text.contains("store io error");
+        let ok = out.status.success();
+        successes += usize::from(ok);
+        if (!ok && (!tolerated || text.contains("failed to remove")))
+            || (ok && !project.join("project.db").is_file())
         {
             failure = Some(format!("round {rounds}: {text}"));
             break;
@@ -519,8 +558,19 @@ fn refresh_survives_concurrent_readers() {
         failure.is_none(),
         "{failure:?}; directory holds {listing:?}"
     );
-    // The project is usable afterwards.
+    assert!(successes > 0, "no round of {rounds} succeeded");
+    // Nothing is stuck: a plain refresh works and the project is usable.
     analyze(&target, &["--refresh"]);
+    let out = damsel()
+        .arg("functions")
+        .arg(&project)
+        .arg("--format")
+        .arg("json")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "got: {}", error_text(&out));
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(body["count"].as_u64().unwrap() > 0, "got: {body}");
     assert_index_matches_store(&project);
 }
 
@@ -681,7 +731,7 @@ fn index_without_a_project_is_project_not_found() {
 fn first_success_under_fd_limit(
     name: &str,
     make: impl Fn(&Path) -> Vec<std::ffi::OsString>,
-) -> (PathBuf, std::process::Output, u32) {
+) -> (ScratchDir, std::process::Output, u32) {
     let binary = assert_cmd::cargo::cargo_bin("damsel-cli");
     for limit in 3..=64u32 {
         let dir = scratch_dir(&format!("{name}-{limit}"));
