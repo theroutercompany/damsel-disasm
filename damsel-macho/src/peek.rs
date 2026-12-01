@@ -22,10 +22,11 @@ fn read_prefix(path: &Path, buffer: &mut [u8]) -> std::io::Result<usize> {
     Ok(filled)
 }
 
-/// True when the file starts with a magic the Mach-O loader takes: a thin
-/// Mach-O of either word size and byte order, or a fat file. Reads 4
-/// bytes. A file that fails this is refused by [`crate::load`] as
-/// `UnsupportedInputKind`; one that passes can still be malformed.
+/// True when the file starts with a Mach-O magic: a thin Mach-O of
+/// either word size and byte order, or a fat file. Reads 4 bytes. A file
+/// that fails this is refused by [`crate::load`] as
+/// `UnsupportedInputKind`; one that passes can still be refused (a
+/// 32-bit file is) or malformed.
 pub fn looks_like_macho<P: AsRef<Path>>(path: P) -> std::io::Result<bool> {
     let mut magic = [0u8; 4];
     let read = read_prefix(path.as_ref(), &mut magic)?;

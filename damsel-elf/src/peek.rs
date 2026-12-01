@@ -59,8 +59,10 @@ fn read_prefix(file: &mut File, buffer: &mut [u8]) -> std::io::Result<usize> {
 /// [`crate::load`], and its error is returned when that fails.
 ///
 /// What a header-served file does not get is the full loader's checks of
-/// the rest of the file: a file whose sections or symbols are malformed
-/// opens here and fails in [`crate::load`].
+/// anything outside the program header table: a file that is cut short,
+/// or whose section header table is malformed, opens here and fails in
+/// [`crate::load`]. Reads go to the file as it is when they are made; a
+/// file changed after `open` answers with its new bytes.
 pub struct ElfStringReader {
     source: Source,
     /// The file position is shared state: one thread at a time.
@@ -142,9 +144,11 @@ impl ElfStringReader {
         if table_end > MAX_HEADER_PREFIX {
             return Ok(None);
         }
+        // The header is in hand; the file position is just after it.
         let mut prefix = vec![0u8; table_end.max(ELF_HEADER_LEN as u64) as usize];
-        file.seek(SeekFrom::Start(0))?;
-        if read_prefix(&mut file, &mut prefix)? < prefix.len() {
+        prefix[..ELF_HEADER_LEN].copy_from_slice(&header_bytes);
+        let rest = &mut prefix[ELF_HEADER_LEN..];
+        if read_prefix(&mut file, rest)? < rest.len() {
             // The table runs past the end of the file.
             return Ok(None);
         }
@@ -194,6 +198,12 @@ fn read_at_vaddr(
     }
     // The loaded image indexes a slice, so its offsets fit `usize`.
     usize::try_from(offset).ok()?.checked_add(len)?;
+    // A span can claim more than the file holds, and the length asked
+    // for is the caller's: nothing is allocated for bytes that are not
+    // there.
+    if offset.checked_add(len as u64)? > file.metadata().ok()?.len() {
+        return None;
+    }
     let mut bytes = vec![0u8; len];
     file.seek(SeekFrom::Start(offset)).ok()?;
     file.read_exact(&mut bytes).ok()?;
