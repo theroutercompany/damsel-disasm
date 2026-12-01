@@ -309,13 +309,15 @@ pub fn render_pseudocode_with_loops(
 ) -> Pseudocode {
     let (mut pseudocode, mut block_starts) = render_pseudocode_impl(function, name, diamonds);
 
-    // The block that printed line `index`: the last block that starts at
-    // or before it. Returns its position in `block_starts`.
-    let owner_of = |block_starts: &[(u64, usize)], index: usize| {
-        block_starts
-            .iter()
-            .rposition(|(_, first_line)| *first_line <= index)
-    };
+    // The first block at each address, to read its terminator.
+    let mut block_at: std::collections::BTreeMap<u64, usize> = Default::default();
+    for (position, block) in function.blocks.iter().enumerate() {
+        block_at.entry(block.start_address).or_insert(position);
+    }
+    // The block that printed the current line: the last block that
+    // starts at or before it, as a count of the entries of
+    // `block_starts` that do. The lines go in order, so it only grows.
+    let mut started = 0;
 
     // A block whose own conditional branch goes back to its start is a
     // do-while when the code after the loop is the next block in the
@@ -325,7 +327,10 @@ pub fn render_pseudocode_with_loops(
     let mut do_whiles: Vec<(usize, usize, String, u64)> = Vec::new();
     for index in 0..pseudocode.lines.len() {
         let text = &pseudocode.lines[index].text;
-        let Some(owner) = owner_of(&block_starts, index) else {
+        while started < block_starts.len() && block_starts[started].1 <= index {
+            started += 1;
+        }
+        let Some(owner) = started.checked_sub(1) else {
             continue;
         };
         let (block_address, first_line) = block_starts[owner];
@@ -344,14 +349,11 @@ pub fn render_pseudocode_with_loops(
         if taken > block_address {
             continue;
         }
-        let next_in_listing = block_starts
-            .iter()
-            .find(|(_, line)| *line > index)
-            .map(|(address, _)| *address);
-        let own_branch = function
-            .blocks
-            .iter()
-            .find(|block| block.start_address == block_address)
+        // Every entry from `started` on begins after this line.
+        let next_in_listing = block_starts.get(started).map(|(address, _)| *address);
+        let own_branch = block_at
+            .get(&block_address)
+            .map(|position| &function.blocks[*position])
             .and_then(|block| match &block.terminator {
                 IrTerminator::CondBranch {
                     condition,
@@ -374,25 +376,35 @@ pub fn render_pseudocode_with_loops(
             }
         }
     }
-    // Last loop first, so the line numbers of earlier ones stay valid.
-    for (first_line, branch_line, condition, block_address) in do_whiles.into_iter().rev() {
-        pseudocode.lines[branch_line].text = format!("}} while ({condition});");
-        for line in &mut pseudocode.lines[first_line..branch_line] {
-            line.indent += 1;
-        }
-        pseudocode.lines.insert(
-            first_line,
-            PseudocodeLine {
-                indent: 1,
-                text: "do {".to_string(),
-                source_addresses: vec![block_address],
-                warnings: Vec::new(),
-            },
-        );
-        for (_, line) in &mut block_starts {
-            if *line > first_line {
-                *line += 1;
+    if !do_whiles.is_empty() {
+        // Line of each `do {`, in rising order, with the block address.
+        let mut openings: Vec<(usize, u64)> = Vec::with_capacity(do_whiles.len());
+        for (first_line, branch_line, condition, block_address) in do_whiles {
+            pseudocode.lines[branch_line].text = format!("}} while ({condition});");
+            for line in &mut pseudocode.lines[first_line..branch_line] {
+                line.indent += 1;
             }
+            openings.push((first_line, block_address));
+        }
+        // One pass puts every `do {` line in.
+        let old_lines = std::mem::take(&mut pseudocode.lines);
+        let mut lines = Vec::with_capacity(old_lines.len() + openings.len());
+        let mut next_opening = openings.iter().peekable();
+        for (index, line) in old_lines.into_iter().enumerate() {
+            if let Some((_, block_address)) = next_opening.next_if(|(at, _)| *at == index) {
+                lines.push(PseudocodeLine {
+                    indent: 1,
+                    text: "do {".to_string(),
+                    source_addresses: vec![*block_address],
+                    warnings: Vec::new(),
+                });
+            }
+            lines.push(line);
+        }
+        pseudocode.lines = lines;
+        // A block start moves down by the `do {` lines put in above it.
+        for (_, line) in &mut block_starts {
+            *line += openings.partition_point(|(at, _)| *at < *line);
         }
     }
     label_goto_targets(&mut pseudocode, &block_starts);
@@ -445,23 +457,30 @@ fn label_goto_targets(pseudocode: &mut Pseudocode, block_starts: &[(u64, usize)]
             }
         }
     }
-    // Insert from the end so the earlier indices stay valid.
+    // One pass puts every label in, above the line its block starts
+    // at; labels that share a line go in address order.
     let mut inserts: Vec<(usize, u64)> = labelled
         .into_iter()
         .map(|(address, index)| (index, address))
         .collect();
-    inserts.sort_unstable_by(|a, b| b.cmp(a));
-    for (index, address) in inserts {
-        pseudocode.lines.insert(
-            index,
-            PseudocodeLine {
-                indent: 0,
-                text: format!("L_{address:x}:"),
-                source_addresses: vec![address],
-                warnings: Vec::new(),
-            },
-        );
+    inserts.sort_unstable();
+    let label = |address: u64| PseudocodeLine {
+        indent: 0,
+        text: format!("L_{address:x}:"),
+        source_addresses: vec![address],
+        warnings: Vec::new(),
+    };
+    let old_lines = std::mem::take(&mut pseudocode.lines);
+    let mut lines = Vec::with_capacity(old_lines.len() + inserts.len());
+    let mut next_insert = inserts.into_iter().peekable();
+    for (index, line) in old_lines.into_iter().enumerate() {
+        while let Some((_, address)) = next_insert.next_if(|(at, _)| *at <= index) {
+            lines.push(label(address));
+        }
+        lines.push(line);
     }
+    lines.extend(next_insert.map(|(_, address)| label(address)));
+    pseudocode.lines = lines;
 }
 
 fn parse_goto_branch(text: &str) -> Option<(u64, u64)> {
@@ -511,9 +530,16 @@ fn render_pseudocode_impl(
         rendered_blocks.insert(diamond.else_block);
     }
 
+    // The first diamond of each cond block.
+    let mut diamond_of: std::collections::BTreeMap<usize, &crate::structure::Diamond> =
+        Default::default();
+    for diamond in diamonds {
+        diamond_of.entry(diamond.cond_block).or_insert(diamond);
+    }
+
     for (position, block) in function.blocks.iter().enumerate() {
         // Diamond cond block: structured if/else with arm bodies.
-        if let Some(diamond) = diamonds.iter().find(|d| d.cond_block == block.id) {
+        if let Some(diamond) = diamond_of.get(&block.id).copied() {
             block_starts.push((block.start_address, lines.len()));
             // The block's own statements run before its branch, so
             // they come before the `if`.
@@ -556,7 +582,7 @@ fn render_pseudocode_impl(
                         warnings: Vec::new(),
                     });
                 }
-                if let Some(arm) = function.blocks.iter().find(|b| b.id == arm_id) {
+                if let Some(arm) = crate::structure::block_by_id(function, arm_id) {
                     block_starts.push((arm.start_address, lines.len()));
                     let mut stale = stale_at_entry.get(&arm.id).copied().unwrap_or(0);
                     for statement in &arm.statements {
