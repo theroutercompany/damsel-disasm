@@ -220,12 +220,23 @@ fn back_edges_are_detected_and_annotated() {
     assert_eq!(loops[0].from_block, 1);
     assert_eq!(loops[0].to_address, 0x10);
 
-    // Rendering annotates the back-edge goto.
+    // The block loops on itself: a do-while, with the label that the
+    // jump from the first block names before it.
     let pseudocode = render_pseudocode(&function, Some("loop"));
     let texts: Vec<&str> = pseudocode.lines.iter().map(|l| l.text.as_str()).collect();
-    assert!(texts.iter().any(|t| t.contains("goto L_10; /* loop back */")), "got: {texts:?}");
-    // The loop header carries the label the back edge names.
-    assert_eq!(texts.iter().filter(|t| **t == "L_10:").count(), 1, "got: {texts:?}");
+    assert_eq!(
+        texts,
+        [
+            "fn loop() {",
+            "goto L_10;",
+            "L_10:",
+            "do {",
+            "flags = (eax - 0x0);",
+            "} while (eax != 0x0);",
+            "return;",
+            "}",
+        ]
+    );
 }
 
 #[test]

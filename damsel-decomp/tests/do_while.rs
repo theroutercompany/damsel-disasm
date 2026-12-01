@@ -110,3 +110,29 @@ fn a_branch_into_the_loop_from_another_block_does_not_close_it() {
         "{listing}"
     );
 }
+
+#[test]
+fn a_back_edge_from_a_later_block_stays_a_marked_goto() {
+    #[rustfmt::skip]
+    let lines = listing(&[
+        0x11000421, // 1000: add  w1, w1, #0x1
+        0x34000040, // 1004: cbz  w0, 0x100c
+        0x51000400, // 1008: sub  w0, w0, #0x1
+        0x6b00003f, // 100c: cmp  w1, w0
+        0x54ffff8b, // 1010: b.lt 0x1000
+        0xd65f03c0, // 1014: ret
+    ]);
+    let listing = lines.join("\n");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("goto L_1000; /* loop back */")),
+        "{listing}"
+    );
+    assert!(!listing.contains("while ("), "{listing}");
+    // The forward jump of the first block is not a loop back.
+    assert!(
+        lines[..3].iter().all(|line| !line.contains("loop back")),
+        "{listing}"
+    );
+}

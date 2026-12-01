@@ -114,6 +114,12 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
+- Pseudocode loops: a block that loops on itself is printed as
+  `do {` ... `} while (cond);` with the opening line (it was missing),
+  the body indented, and the register test of a compare-and-branch as
+  the condition (it read `flags:compare-branch`). A loop that is
+  entered by a jump is a do-while too, with its label before the `do`.
+  A forward jump to a loop is no longer marked `/* loop back */`.
 - Pseudocode if/else on `cbz`, `cbnz`, `tbz` or `tbnz`: the condition
   shows the register test (`w0 == 0`, `(w0 & (1 << 3)) != 0`); it read
   `flags:compare-branch`.
