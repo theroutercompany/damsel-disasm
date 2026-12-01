@@ -280,7 +280,7 @@ async fn project_decompile(
         }
         .into_response();
     };
-    match damsel_decomp::summarize_named(&store, source.source_id, &function) {
+    match damsel_decomp::summarize_named_indexed(&store, source.source_id, &function) {
         Ok(report) => Json(json!({ "summary": report })).into_response(),
         Err(e) => ApiError {
             status: StatusCode::NOT_FOUND,
@@ -2151,7 +2151,7 @@ async fn project_summary(
     let Some(source) = sources.first() else {
         return not_found("project_not_found", "project has no sources");
     };
-    match damsel_decomp::summarize_named(&store, source.source_id, &function) {
+    match damsel_decomp::summarize_named_indexed(&store, source.source_id, &function) {
         Ok(report) => Json(json!({ "summary": serde_json::to_value(&report).unwrap_or_default() }))
             .into_response(),
         Err(e) => not_found("function_not_found", &e.to_string()),

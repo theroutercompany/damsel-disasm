@@ -112,6 +112,11 @@ GitHub prerelease conventions:
 - Portable self-tests for the real-cache evidence packaging and audit gates.
 
 ### Changed
+- The summary of one function (`damsel summary`, the server's summary
+  routes and the MCP summary tool) is read from the navigation index
+  when the project has a fresh one and a single source, instead of from
+  every fact of the project. The report is the same; without a fresh
+  index it is read from the facts as before.
 - `damsel decompile --all` follows `--format`: the default text format
   prints pseudocode, and JSON lines need `--format json` (before, stdout
   was always JSON lines). It covers functions without a name and ELF
