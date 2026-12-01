@@ -97,3 +97,49 @@ fn complete_readings_are_unchanged() {
         assert_eq!(display(mangled).as_deref(), Some(readable), "{mangled}");
     }
 }
+
+/// A private declaration carries a discriminator (`33_<hash>LL`) after
+/// its identifier; the entity is what follows it, not the identifier.
+#[test]
+fn private_discriminator_is_skipped() {
+    for (mangled, readable) in [
+        (
+            "_$s4main6Helper33_0123456789ABCDEF0123456789ABCDEFLLV3runyyF",
+            Some("main.Helper.run"),
+        ),
+        (
+            "_$s4main6Helper33_0123456789ABCDEF0123456789ABCDEFLLV5valueSivg",
+            Some("main.Helper.value.getter"),
+        ),
+        (
+            "_$s4main3foo33_0123456789ABCDEF0123456789ABCDEFLLyyF",
+            Some("main.foo"),
+        ),
+    ] {
+        assert_eq!(display(mangled).as_deref(), readable, "{mangled}");
+    }
+}
+
+/// Operators spell their characters as letters (`ee` is `==`, `p` is
+/// `+`); read as a name they would name a method that may not exist.
+#[test]
+fn operators_have_no_readable_name() {
+    for mangled in [
+        "_$s4main3VecV2eeoiySbAC_ACtFZ",
+        "_$s4main3VecV1poiyA2C_ACtFZ",
+    ] {
+        assert_eq!(display(mangled), None, "{mangled}");
+    }
+}
+
+/// An initializer's first identifier after the type is an argument
+/// label, not a member; an initializer of a type nested through a
+/// substitution is not the outer type's.
+#[test]
+fn initializer_names_its_own_type() {
+    assert_eq!(
+        display("_$s4main3FooV3barACSi_tcfC").as_deref(),
+        Some("main.Foo(init)")
+    );
+    assert_eq!(display("_$s4main5OuterVAAVADycfC"), None);
+}
