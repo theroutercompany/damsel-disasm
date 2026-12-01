@@ -34,6 +34,11 @@ fn arm64_conditional_branch_at_the_last_address_has_no_wrapped_fallthrough() {
     branch.operands.push(Operand::Label(0x1000));
     branch.references.push(Reference::Branch { target: 0x1000 });
     let function = lift_arm64(&[branch]);
+    assert_eq!(function.blocks.len(), 1);
+    assert!(matches!(
+        &function.blocks[0].terminator,
+        IrTerminator::Unknown { mnemonic } if mnemonic == "b.eq"
+    ));
     for block in &function.blocks {
         assert_ne!(block.start_address, 0);
         assert!(!matches!(
@@ -51,5 +56,19 @@ fn x86_64_return_at_the_last_address_lifts() {
     assert!(matches!(
         function.blocks[0].terminator,
         IrTerminator::Return
+    ));
+}
+
+#[test]
+fn x86_64_conditional_branch_at_the_last_address_has_no_wrapped_fallthrough() {
+    let mut branch = instruction(0xffff_ffff_ffff_fffa, 6, "je");
+    branch.operands.push(Operand::Label(0x1000));
+    branch.references.push(Reference::Branch { target: 0x1000 });
+    let function = lift_x86_64(&[branch]);
+    assert_eq!(function.blocks.len(), 1);
+    assert_eq!(function.blocks[0].start_address, 0xffff_ffff_ffff_fffa);
+    assert!(matches!(
+        &function.blocks[0].terminator,
+        IrTerminator::Unknown { mnemonic } if mnemonic == "je"
     ));
 }
