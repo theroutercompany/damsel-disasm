@@ -141,8 +141,8 @@ extension String {
 }
 
 /// Pure layout math for the CFG canvas: assign each block a column by
-/// its depth from the entry (longest path), spacing fixed. Testable
-/// without a server.
+/// its depth from the entry (longest path), spacing fixed. Edges that
+/// close a loop take no part in the depth. Testable without a server.
 public enum CfgLayout {
     public struct Placement: Equatable, Sendable {
         public var blockAddress: String
@@ -156,44 +156,80 @@ public enum CfgLayout {
     public static let rowSpacing: CGFloat = 26
 
     /// Longest-path layering: the entry block is column 0; every other
-    /// block sits one column past the deepest predecessor. Ties break
-    /// by block order for determinism.
+    /// block sits one column past the deepest predecessor. Edges that
+    /// close a loop are left out (MAC-D15), so a loop does not push its
+    /// blocks to the right. Ties break by block order for determinism.
     public static func placements(for response: CfgResponse) -> [Placement] {
-        let order = response.blocks.map(\.address)
-        let index = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0) })
-        var incoming: [String: [String]] = [:]
-        for edge in response.edges {
-            incoming[edge.to, default: []].append(edge.from)
-        }
-
-        // Depth = 1 + max(depth of predecessors); resolve iteratively
-        // (cycles capped by block count passes).
+        let walk = depthFirstWalk(of: response)
         var depth: [String: Int] = [:]
-        for address in order { depth[address] = 0 }
-        for _ in 0..<max(1, order.count) {
-            var changed = false
-            for edge in response.edges {
-                // Self-loops draw on the node itself and never advance
-                // layering (otherwise each pass pushes depth +1).
-                guard edge.from != edge.to else { continue }
-                guard let fromDepth = depth[edge.from], let toDepth = depth[edge.to] else { continue }
-                let candidate = fromDepth + 1
-                if candidate > toDepth {
-                    depth[edge.to] = candidate
-                    changed = true
-                }
+        // Without the loop-closing edges the graph has no cycle, and the
+        // reverse finish order lists every block before its successors.
+        for address in walk.finishOrder.reversed() {
+            let fromDepth = depth[address, default: 0]
+            for edge in walk.outgoing[address] ?? [] where !walk.backEdgeIDs.contains(edge.id) {
+                depth[edge.to] = max(depth[edge.to, default: 0], fromDepth + 1)
             }
-            if !changed { break }
         }
 
         var perColumn: [Int: Int] = [:]
-        return order.map { address -> Placement in
-            let column = depth[address] ?? 0
+        return response.blocks.map { block -> Placement in
+            let column = depth[block.address] ?? 0
             let row = perColumn[column, default: 0]
             perColumn[column] = row + 1
-            _ = index
-            return Placement(blockAddress: address, column: column, rowInColumn: row)
+            return Placement(blockAddress: block.address, column: column, rowInColumn: row)
         }
+    }
+
+    /// The ids of the edges that close a loop: an edge to a block that
+    /// the depth-first walk from the entry block has entered and not yet
+    /// left. An edge from a block to itself is one of them, and so is
+    /// every edge to the entry block, which stays in the first column.
+    public static func backEdgeIDs(for response: CfgResponse) -> Set<String> {
+        depthFirstWalk(of: response).backEdgeIDs
+    }
+
+    private struct Walk {
+        var outgoing: [String: [CfgEdge]] = [:]
+        var finishOrder: [String] = []
+        var backEdgeIDs: Set<String> = []
+    }
+
+    /// Walks the graph depth first, from the entry block and then from
+    /// every block not reached yet, in block order. It uses its own
+    /// stack, so a long chain of blocks cannot overflow the call stack.
+    private static func depthFirstWalk(of response: CfgResponse) -> Walk {
+        let known = Set(response.blocks.map(\.address))
+        var walk = Walk()
+        for edge in response.edges where known.contains(edge.from) && known.contains(edge.to) {
+            walk.outgoing[edge.from, default: []].append(edge)
+        }
+
+        let entry = response.blocks.first?.address
+        var entered: Set<String> = []
+        var finished: Set<String> = []
+        for root in response.blocks.map(\.address) where !entered.contains(root) {
+            entered.insert(root)
+            // Each frame is a block and the index of its next edge.
+            var stack: [(address: String, next: Int)] = [(address: root, next: 0)]
+            while let frame = stack.last {
+                let edges = walk.outgoing[frame.address] ?? []
+                guard frame.next < edges.count else {
+                    finished.insert(frame.address)
+                    walk.finishOrder.append(frame.address)
+                    stack.removeLast()
+                    continue
+                }
+                stack[stack.count - 1].next += 1
+                let edge = edges[frame.next]
+                if !entered.contains(edge.to) {
+                    entered.insert(edge.to)
+                    stack.append((address: edge.to, next: 0))
+                } else if !finished.contains(edge.to) || edge.to == entry {
+                    walk.backEdgeIDs.insert(edge.id)
+                }
+            }
+        }
+        return walk
     }
 
     /// The canvas size needed for a placement set.
@@ -214,5 +250,42 @@ public enum CfgLayout {
             x: 20 + CGFloat(placement.column) * (blockWidth + columnSpacing),
             y: 20 + CGFloat(placement.rowInColumn) * (blockHeight + rowSpacing)
         )
+    }
+}
+
+/// Spoken summaries for the graph (MAC-D18).
+public enum CfgAccessibility {
+    /// For example "Block 0x1000, 2 statements, ends in cond branch,
+    /// successors 0x1000 (loop), 0x1008".
+    public static func label(for block: CfgBlock, in response: CfgResponse) -> String {
+        label(for: block, edges: response.edges, backEdgeIDs: CfgLayout.backEdgeIDs(for: response))
+    }
+
+    /// The same summary with the loop-closing edges already known, for a
+    /// caller that summarises every block of one graph.
+    public static func label(for block: CfgBlock, edges: [CfgEdge], backEdgeIDs: Set<String>) -> String {
+        var successors: [String] = []
+        for edge in edges where edge.from == block.address {
+            let text = backEdgeIDs.contains(edge.id) ? "\(edge.to) (loop)" : edge.to
+            if !successors.contains(text) {
+                successors.append(text)
+            }
+        }
+        if successors.isEmpty {
+            // A target that is not the start of a drawn block has no edge.
+            successors = block.targets
+        }
+        let statements = block.statements == 1 ? "1 statement" : "\(block.statements) statements"
+        let terminator = block.terminator.replacingOccurrences(of: "_", with: " ")
+        let successorText: String
+        switch successors.count {
+        case 0:
+            successorText = "no successors"
+        case 1:
+            successorText = "successor \(successors[0])"
+        default:
+            successorText = "successors \(successors.joined(separator: ", "))"
+        }
+        return "Block \(block.address), \(statements), ends in \(terminator), \(successorText)"
     }
 }

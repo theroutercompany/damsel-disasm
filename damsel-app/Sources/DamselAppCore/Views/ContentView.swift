@@ -356,6 +356,8 @@ private struct BannerView: View {
                 Image(systemName: "xmark")
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss message")
+            .help("Dismiss message")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
