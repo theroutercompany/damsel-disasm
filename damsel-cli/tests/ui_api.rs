@@ -683,3 +683,84 @@ fn ui_image_decompile_and_cfg_routes() {
     let error: Value = missing.json().expect("error json");
     assert_eq!(error["code"], "symbol_not_found");
 }
+
+/// Send one raw HTTP/1.1 request and return the status line and headers.
+/// A client library cannot send a request with two `Host` headers.
+fn raw_request(server: &UiServer, head: &str) -> String {
+    use std::io::{Read, Write};
+    let address = server
+        .base_url
+        .strip_prefix("http://")
+        .expect("http base url");
+    let mut stream = std::net::TcpStream::connect(address).expect("connect to ui server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    stream.write_all(head.as_bytes()).expect("send request");
+    let mut response = String::new();
+    let _ = stream.read_to_string(&mut response);
+    response
+}
+
+#[test]
+fn page_headers_deny_framing_and_sniffing() {
+    let server = UiServer::spawn();
+    let client = server.client();
+    for path in [
+        "/",
+        "/app.js",
+        "/styles.css",
+        "/api/images/none/symbols?query=a",
+    ] {
+        let response = client
+            .get(format!("{}{path}", server.base_url))
+            .send()
+            .expect("request");
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string)
+        };
+        assert_eq!(
+            header("x-content-type-options").as_deref(),
+            Some("nosniff"),
+            "{path}"
+        );
+        assert_eq!(header("x-frame-options").as_deref(), Some("DENY"), "{path}");
+        assert_eq!(
+            header("content-security-policy").as_deref(),
+            Some("frame-ancestors 'none'"),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn second_host_header_is_refused() {
+    let server = UiServer::spawn();
+    let host = server
+        .base_url
+        .strip_prefix("http://")
+        .expect("http base url");
+    let one = raw_request(
+        &server,
+        &format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+    );
+    assert!(one.starts_with("HTTP/1.1 200"), "{one}");
+    for second in [host, "other.example"] {
+        let two = raw_request(
+            &server,
+            &format!(
+                "GET / HTTP/1.1\r\nHost: {host}\r\nHost: {second}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        let status = two.lines().next().unwrap_or_default();
+        assert!(
+            status.starts_with("HTTP/1.1 403") || status.starts_with("HTTP/1.1 400"),
+            "two Host headers ({second}) got: {status}"
+        );
+        assert!(!two.contains("<html"), "the page was served: {status}");
+    }
+}

@@ -63,18 +63,38 @@ final class JSONValueTests: XCTestCase {
             XCTAssertTrue(InstructionFilter.matches(row, query: "immediate_unsigned"), value)
         }
 
-        let numberRow = try decode(InstructionRow.self, from: """
-        {
-          "address": 4294983488,
-          "mnemonic": "mov",
-          "rendered": "mov x8, #-16",
-          "references": [],
-          "recovered_values": [
-            {"register": "x8", "value": 18446744073709551600, "kind": "Literal", "source": "MoveWide"}
-          ]
+        // The full row the server sends for `mov x8, #-16`, once with numbers
+        // and once with the exact strings of the address wire format.
+        let rows: [(address: String, value: String, query: String)] = [
+            ("4294983488", "18446744073709551600", "18446744073709551600"),
+            ("\"0x100003f40\"", "\"0xfffffffffffffff0\"", "0xfffffffffffffff0"),
+        ]
+        for (address, value, query) in rows {
+            let row = try decode(InstructionRow.self, from: """
+            {
+              "address": \(address),
+              "size": 4,
+              "opcode": 2457862632,
+              "mnemonic": "mov",
+              "operands": ["x8", "#-16"],
+              "structured_operands": [
+                {"type": "register", "display": "x8", "register": "x8"},
+                {"type": "immediate_signed", "display": "#-16", "value": -16}
+              ],
+              "rendered": "mov x8, #-16",
+              "references": [],
+              "annotations": [],
+              "recovered_values": [
+                {"register": "x8", "value": \(value), "kind": "Literal", "source": "MoveWide"}
+              ]
+            }
+            """)
+            XCTAssertEqual(row.address, 0x1_0000_3f40, address)
+            XCTAssertEqual(row.opcode, 0x9280_01e8, address)
+            XCTAssertEqual(row.operands, ["x8", "#-16"], address)
+            XCTAssertEqual(row.structuredOperands?.count, 2, address)
+            XCTAssertTrue(InstructionFilter.matches(row, query: query), address)
         }
-        """)
-        XCTAssertTrue(InstructionFilter.matches(numberRow, query: "18446744073709551600"))
     }
 
     /// Two adjacent u64 values that share one Double. A decoder that goes

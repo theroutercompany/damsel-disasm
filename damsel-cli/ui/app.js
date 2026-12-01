@@ -6,24 +6,50 @@ const inPage = typeof document !== "undefined";
 // `damsel ui` prints and opens its URL with a per-launch session token in
 // the fragment. Keep the token for this tab and take it out of the address
 // bar; every API request sends it back.
-const sessionToken = inPage ? readSessionToken() : null;
+let sessionToken = inPage ? readSessionToken(window) : null;
+if (inPage) {
+  installTokenRefresh(window, (token) => {
+    sessionToken = token;
+  });
+}
 
-function readSessionToken() {
-  const match = /(?:^#|&)token=([0-9a-f]+)/.exec(window.location.hash);
-  if (match) {
-    try {
-      window.sessionStorage.setItem("damsel-token", match[1]);
-    } catch (error) {
-      // Storage can be unavailable; the token still works until reload.
-    }
-    window.history.replaceState(null, "", window.location.pathname + window.location.search);
-    return match[1];
+function readSessionToken(win) {
+  const token = takeFragmentToken(win);
+  if (token !== null) {
+    return token;
   }
   try {
-    return window.sessionStorage.getItem("damsel-token");
+    return win.sessionStorage.getItem("damsel-token");
   } catch (error) {
     return null;
   }
+}
+
+// Takes the token out of the URL fragment, if it holds one: stores it for
+// the tab and clears the fragment from the address bar.
+function takeFragmentToken(win) {
+  const match = /(?:^#|&)token=([0-9a-f]+)(?:&|$)/.exec(win.location.hash);
+  if (!match) {
+    return null;
+  }
+  try {
+    win.sessionStorage.setItem("damsel-token", match[1]);
+  } catch (error) {
+    // Storage can be unavailable; the token still works until reload.
+  }
+  win.history.replaceState(null, "", win.location.pathname + win.location.search);
+  return match[1];
+}
+
+// Pasting the printed URL into a tab that already shows the page changes
+// only the fragment, so the page does not reload. Take the new token then.
+function installTokenRefresh(win, onToken) {
+  win.addEventListener("hashchange", () => {
+    const token = takeFragmentToken(win);
+    if (token !== null) {
+      onToken(token);
+    }
+  });
 }
 
 function apiFetch(url, options = {}) {
@@ -770,7 +796,7 @@ function renderInspector() {
   blocks.push(renderObjectBlock("Operands", structuredOperandEntries(instruction)));
   blocks.push(renderReferenceBlock(instruction.references || []));
   blocks.push(renderObjectBlock("Annotations", instruction.annotations || []));
-  blocks.push(renderObjectBlock("Recovered Values", instruction.recovered_values || []));
+  blocks.push(renderObjectBlock("Recovered Values", instruction.recovered_values || [], ["value"]));
   if (data.analysis) {
     blocks.push(renderAnalysisBlock(data.analysis));
   }
@@ -1450,7 +1476,7 @@ function renderReferenceBlock(references) {
                 return `
                   <div class="detail-row">
                     <span class="detail-key">${escapeHtml(key)}</span>
-                    <span class="mono">${escapeHtml(formatValue(value))}</span>
+                    <span class="mono">${escapeHtml(formatValue(value, key))}</span>
                   </div>
                 `;
               })
@@ -1469,7 +1495,9 @@ function renderReferenceBlock(references) {
   `;
 }
 
-function renderObjectBlock(title, entries) {
+// `hexKeys` names the keys of this block whose numbers are addresses even
+// though the key alone does not say so.
+function renderObjectBlock(title, entries, hexKeys = []) {
   if (!entries.length) {
     return renderEmptyBlock(title, `No ${title.toLowerCase()} for the selected instruction.`);
   }
@@ -1487,7 +1515,7 @@ function renderObjectBlock(title, entries) {
                     ([key, value]) => `
                       <div class="detail-row">
                         <span class="detail-key">${escapeHtml(key)}</span>
-                        <span class="mono">${escapeHtml(formatValue(value))}</span>
+                        <span class="mono">${escapeHtml(formatValue(value, hexKeys.includes(key) ? "address" : key))}</span>
                       </div>
                     `,
                   )
@@ -1529,13 +1557,32 @@ async function jumpToAddress(target) {
   await runDisasm();
 }
 
-function formatValue(value) {
+// Keys whose numeric value is an address. Other integers are counts, sizes
+// or signed values and stay decimal. Exact strings from the server ("0x..."
+// for a 64-bit value) pass through as they are.
+function isAddressKey(key) {
+  return (
+    typeof key === "string" &&
+    (key === "address" ||
+      key === "target" ||
+      key === "table_base" ||
+      key === "base" ||
+      key === "target_stub" ||
+      key === "pointer" ||
+      key.endsWith("_address") ||
+      key.endsWith("_pointer"))
+  );
+}
+
+function formatValue(value, key) {
   if (value === null || value === undefined) {
     return "null";
   }
 
   if (typeof value === "number") {
-    return Number.isInteger(value) ? formatAddress(value) : String(value);
+    return Number.isInteger(value) && value >= 0 && isAddressKey(key)
+      ? formatAddress(value)
+      : String(value);
   }
 
   if (typeof value === "boolean") {
@@ -1543,7 +1590,7 @@ function formatValue(value) {
   }
 
   if (Array.isArray(value)) {
-    return `[${value.map(formatValue).join(", ")}]`;
+    return `[${value.map((item) => formatValue(item, key)).join(", ")}]`;
   }
 
   if (typeof value === "object") {
@@ -1778,7 +1825,10 @@ export {
   escapeHtml,
   formatAddress,
   formatValue,
+  installTokenRefresh,
   isKeyRepeatActivation,
+  readSessionToken,
+  renderObjectBlock,
   runClickAction,
   runControlState,
 };
