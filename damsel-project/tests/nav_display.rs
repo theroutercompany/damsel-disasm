@@ -404,3 +404,43 @@ fn a_damaged_index_is_built_again_with_its_display() {
     assert_eq!(status, NavStatus::Rebuilt);
     assert_eq!(display_of(&index, "_Z3fooi"), Some("foo(int)".to_string()));
 }
+
+/// Lengths of the names the display function below was asked about.
+static ASKED_LENGTHS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+fn readable_whatever(name: &str) -> Option<String> {
+    ASKED_LENGTHS.lock().unwrap().push(name.len());
+    Some(format!("readable {}", name.len()))
+}
+
+#[test]
+fn a_name_over_the_length_bound_is_not_given_to_the_display_function() {
+    const ANY: NameDisplay<'static> = NameDisplay {
+        id: "test-any-1",
+        render: &readable_whatever,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = project(dir.path());
+    let at_bound = format!("_Z{}", "a".repeat(nav::MAX_RENDER_NAME_BYTES - 2));
+    let over_bound = format!("_Z{}", "b".repeat(nav::MAX_RENDER_NAME_BYTES - 1));
+    for name in [&at_bound, &over_bound] {
+        put(
+            &mut store,
+            1,
+            &format!("symbol:{name}"),
+            "symbol",
+            "data|0x9100|size=0",
+        );
+    }
+    let index = nav::rebuild_with(&store, &ANY).unwrap();
+    assert_eq!(
+        display_of(&index, &at_bound),
+        Some(format!("readable {}", nav::MAX_RENDER_NAME_BYTES))
+    );
+    assert_eq!(display_of(&index, &over_bound), None);
+    let asked = ASKED_LENGTHS.lock().unwrap().clone();
+    assert!(asked.contains(&nav::MAX_RENDER_NAME_BYTES));
+    assert!(asked.iter().all(|len| *len <= nav::MAX_RENDER_NAME_BYTES));
+    // The long name is still found by its raw text.
+    assert_eq!(index.search_names(&over_bound, None, 10).unwrap().len(), 1);
+}
