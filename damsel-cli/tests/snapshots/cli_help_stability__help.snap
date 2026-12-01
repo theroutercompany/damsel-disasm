@@ -424,7 +424,7 @@ Bring a project's navigation index up to date.
 
 The index (`nav.db` beside `project.db`) is derived from the project store. `analyze` builds it; a missing, stale or damaged index is built again here. Reports `fresh` when the index already matched the project and `rebuilt` otherwise.
 
-Waits for a running writer of the same project instead of failing.
+Waits for another build of the same index, up to the index's lock timeout. Run while `analyze --refresh` or `batch` replaces the same project, it can fail or index the state before the analysis.
 
 Usage: damsel-cli index [OPTIONS] <PROJECT>
 

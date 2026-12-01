@@ -47,7 +47,7 @@ fn help_output_unchanged() {
     let mut out = String::new();
     let mut count = 0;
     walk(&mut Vec::new(), &mut out, &mut count);
-    // Top level, 40 commands, 2 `project` and 20 `cache` subcommands.
+    // Top level, 41 commands, 2 `project` and 20 `cache` subcommands.
     assert_eq!(count, 64, "help pages walked");
     insta::assert_snapshot!("help", out);
 }

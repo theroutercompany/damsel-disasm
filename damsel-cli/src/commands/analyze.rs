@@ -130,7 +130,7 @@ pub(crate) fn handle_analyze(
     let (outcome, xref_outcome, recovery_outcome, strings_outcome) = match analysis {
         Ok(values) => {
             store.commit_batch().map_err(map_store_error)?;
-            rebuild_nav_index(&store);
+            rebuild_nav_index(&store, &project_dir);
             values
         }
         Err(error) => {
@@ -270,7 +270,6 @@ fn handle_analyze_cache_image(
     let (outcome, xref_outcome, recovery_outcome, strings_outcome) = match analysis {
         Ok(values) => {
             store.commit_batch().map_err(map_store_error)?;
-            rebuild_nav_index(&store);
             values
         }
         Err(error) => {
@@ -281,9 +280,10 @@ fn handle_analyze_cache_image(
 
     let source_count = store.sources().map_err(map_store_error)?.len();
     let store_meta = store.meta().map_err(map_store_error)?;
-    drop(store);
 
-    // Descriptor last: a failed analysis leaves no promise of a usable target.
+    // Descriptor after the commit: a failed analysis leaves no promise of a
+    // usable target. Before the index: an index build that fails or is
+    // stopped must not leave committed facts without their target.
     let descriptor_cache_path =
         std::fs::canonicalize(&cache_path).unwrap_or_else(|_| cache_path.clone());
     write_project_target(
@@ -297,6 +297,8 @@ fn handle_analyze_cache_image(
         ),
     )
     .map_err(|e| CliRunError::command("target_write_error", e.to_string()))?;
+    rebuild_nav_index(&store, &project_dir);
+    drop(store);
 
     let image_json = serde_json::json!({
         "install_name": provenance.install_name,
@@ -573,7 +575,7 @@ fn run_batch_target(
         Ok(counts) => store
             .commit_batch()
             .map(|()| {
-                rebuild_nav_index(&store);
+                rebuild_nav_index(&store, &project_dir);
                 counts
             })
             .map_err(|e| e.to_string()),
@@ -672,7 +674,7 @@ fn handle_analyze_elf(
     let (outcome, engine, strings_outcome) = match analysis {
         Ok(values) => {
             store.commit_batch().map_err(map_store_error)?;
-            rebuild_nav_index(&store);
+            rebuild_nav_index(&store, &project_dir);
             values
         }
         Err(error) => {
