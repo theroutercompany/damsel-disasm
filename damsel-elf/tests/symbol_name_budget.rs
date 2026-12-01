@@ -428,3 +428,16 @@ fn sections_that_share_one_long_name_stay_within_the_budget() {
         SECTIONS - image.sections.len()
     );
 }
+
+/// A string table with no terminator: every name read runs to the end
+/// of the table and fails. The reads are counted, so the loader stops
+/// after a bounded number of them and says so.
+#[test]
+fn names_without_a_terminator_stop_being_read() {
+    let mut strings = vec![0u8];
+    strings.extend(std::iter::repeat_n(b'a', NAME_LEN));
+    let (image, _) = load(with_symbol_section(2, strings));
+    assert!(image.symbols.is_empty());
+    let skipped = skipped(&image, "symbol_names");
+    assert!(skipped > SYMBOLS / 2 && skipped < SYMBOLS, "{skipped}");
+}
