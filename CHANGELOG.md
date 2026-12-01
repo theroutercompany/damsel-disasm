@@ -144,6 +144,10 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
+- Lifting arm64 or x86_64 code that ends at the top of the address space
+  (the last instruction ends at 2^64) no longer panics in a debug build
+  or wraps to address 0 in a release build. The last block ends there
+  and a conditional branch with no address after it is shown as unknown.
 - `damsel identify` and `damsel corpus-export` on arm64: an indirect
   call (`blr` and its authenticated forms) counts as a call, and a
   constant built with `mov`/`movk` pieces counts as the one value it
