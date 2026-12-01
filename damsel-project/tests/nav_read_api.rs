@@ -322,7 +322,11 @@ fn open_fresh_never_builds() {
     let (_, status) = nav::open(&store).unwrap();
     assert_eq!(status, NavStatus::Rebuilt);
     let fresh = nav::open_fresh(&store).unwrap().expect("rebuilt");
-    assert_eq!(fresh.state_key().unwrap(), new_key);
+    // The same project state, another build.
+    let rebuilt_key = fresh.state_key().unwrap();
+    assert_ne!(rebuilt_key, new_key);
+    let project_part = |key: &str| key.split("|built=").next().unwrap().to_string();
+    assert_eq!(project_part(&rebuilt_key), project_part(&new_key));
 }
 
 /// While another connection holds a new index file for its first build,

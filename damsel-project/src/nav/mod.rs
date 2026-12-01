@@ -42,6 +42,7 @@ pub use query::{
 use crate::object::ObjectId;
 use crate::store::StoreError;
 use crate::store::sqlite::SqliteStore;
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -57,10 +58,19 @@ pub struct Nav {
 }
 
 impl Nav {
-    /// The key of the project state this index was built from, or last
-    /// patched to. Two reads that see the same key saw the same rows.
+    /// A key of what this index holds: the project state it was built
+    /// from or last patched to, and which build it is. Two reads that see
+    /// the same key saw the same rows under the same ids; a rebuild
+    /// changes the key even when the project did not change.
     pub fn state_key(&self) -> Result<String, StoreError> {
-        Ok(nav_key(&self.conn)?.unwrap_or_default())
+        let key = nav_key(&self.conn)?.unwrap_or_default();
+        let built: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM nav_meta WHERE key = 'built'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(format!("{key}|built={}", built.unwrap_or_default()))
     }
 }
 
@@ -161,10 +171,18 @@ pub fn open_fresh(store: &SqliteStore) -> Result<Result<Nav, NotReady>, StoreErr
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let mut log = path.as_os_str().to_owned();
+    log.push("-wal");
+    let pending_log = std::fs::metadata(&log).is_ok_and(|log| log.len() > 0);
     let fresh = (|| -> Result<Option<Connection>, rusqlite::Error> {
         let conn = Connection::open_with_flags(&path, flags)?;
         // rusqlite opens with a wait of its own.
         conn.busy_timeout(Duration::ZERO)?;
+        // The last connection to close folds the write-ahead log into
+        // the file and removes it. A probe that refuses must leave a log
+        // it found alone; without one, the usual close removes the empty
+        // log this connection made.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, pending_log)?;
         let has_meta: bool = conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nav_meta')",
             [],
@@ -182,7 +200,8 @@ pub fn open_fresh(store: &SqliteStore) -> Result<Result<Nav, NotReady>, StoreErr
     })();
     match fresh {
         Ok(Some(conn)) => {
-            // Later reads wait like those of any other index connection.
+            // From here on it is an index connection like any other.
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
             conn.busy_timeout(BUSY_WAIT)?;
             Ok(Ok(Nav { conn }))
         }
