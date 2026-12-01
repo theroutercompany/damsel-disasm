@@ -120,6 +120,11 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
+- Pseudocode if/else: the statements of the block that holds the
+  condition are printed before the `if`, in the order the code runs
+  (they were printed after the closing brace). When the two arms meet
+  at a block that is not the next one in the listing, a `goto` to that
+  block follows the if/else.
 - Pseudocode: a conditional branch whose two targets are the same
   block is no longer printed as an if/else with two `else` parts; the
   block is printed once.
