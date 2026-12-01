@@ -360,7 +360,7 @@ final class SurfaceSyncTests: XCTestCase {
     }
 
     /// A follow reload does not mark the store busy: while it waits,
-    /// Back works, and the reload Back brings cancels it.
+    /// Back works, and a newer reload cancels it.
     @MainActor
     func testFollowReloadKeepsBackOpen() async throws {
         let client = SyncClient(holding: ["_b"])
@@ -385,7 +385,11 @@ final class SurfaceSyncTests: XCTestCase {
         let decodes = await client.disassemblyRequests
         XCTAssertEqual(decodes.last?.target.value, "0x1000")
         XCTAssertEqual(store.forwardAddressRoutes, [0x1008])
-        XCTAssertEqual(store.selectedInstructionAddress, 0x1000)
+        // The stand-in answers the same rows for every target, so the
+        // selection stays on its row. Moving it into `_a` starts the
+        // reload that cancels the waiting one.
+        XCTAssertEqual(store.selectedInstructionAddress, 0x1008)
+        store.selectInstruction(try XCTUnwrap(store.disassembly?.instructions.first))
 
         let last = try XCTUnwrap(store.followSelectionTask)
         await last.value
