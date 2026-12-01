@@ -441,3 +441,31 @@ fn names_without_a_terminator_stop_being_read() {
     let skipped = skipped(&image, "symbol_names");
     assert!(skipped > SYMBOLS / 2 && skipped < SYMBOLS, "{skipped}");
 }
+
+/// A relocation against a symbol whose name was left out is left out
+/// too and counted: kept without the name it would read as a
+/// relocation that has no symbol.
+#[test]
+fn relocation_against_a_symbol_left_out_is_not_kept_unnamed() {
+    const RELOCATIONS: usize = 4;
+    let mut rela = Vec::new();
+    for index in 0..RELOCATIONS as u64 {
+        put64(&mut rela, 0x2000 + index * 8);
+        put64(&mut rela, ((SYMBOLS as u64) << 32) | 1026); // the last symbol
+        put64(&mut rela, 0);
+    }
+    let bytes = segment_only(
+        symbol_table(SYMBOLS),
+        string_table(),
+        &[(7, 0, true), (8, rela.len() as u64, false)], // DT_RELA, DT_RELASZ
+        &rela,
+    );
+    let (image, _) = load(bytes);
+    assert!(skipped(&image, "symbol_names") > 0);
+    assert!(
+        image.relocations.iter().all(|r| r.symbol.is_some()),
+        "{:?}",
+        image.relocations
+    );
+    assert_eq!(skipped(&image, "relocation_names"), RELOCATIONS);
+}
