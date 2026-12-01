@@ -28,7 +28,8 @@ pub use model::{
     ThreadSnapshot, ThreadState,
 };
 pub use report::{
-    FileState, FunctionName, MemorySummary, ModuleFile, ModuleImage, ModuleLoader, ModuleReport,
+    FUNCTION_NAME_BUDGET, FileState, FunctionName, MemorySummary, ModuleFile, ModuleImage,
+    ModuleLoader, ModuleReport,
     NameSource, Place, ProcessReport, ProjectUse, RegionNote, ThreadReport, Unresolved,
     build_report,
 };

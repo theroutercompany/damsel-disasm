@@ -421,7 +421,51 @@ fn apply_project_names(
     nav: &damsel_project::nav::Nav,
     placed: &[usize],
     threads: &mut [ThreadReport],
+    names: &mut NameBudget,
 ) -> Result<(), String> {
+    name_threads(placed, threads, names, |address| {
+        let Some(start) = nav
+            .function_containing(address)
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+        let name = nav
+            .function_at(start)
+            .map_err(|error| error.to_string())?
+            .and_then(|function| function.name);
+        Ok(Some((start, name)))
+    })
+}
+
+/// What is left of the bytes of function names one report may hold, and
+/// how many names were left out for it.
+pub(crate) struct NameBudget {
+    left: u64,
+    dropped: usize,
+}
+
+impl NameBudget {
+    /// The budget of a report whose threads already hold the names they
+    /// hold.
+    pub(crate) fn after(threads: &[ThreadReport]) -> Self {
+        let _ = threads;
+        Self {
+            left: u64::MAX,
+            dropped: 0,
+        }
+    }
+}
+
+/// Name the threads at `placed` with the function `function_of` gives
+/// for their static address: its start and its name.
+fn name_threads(
+    placed: &[usize],
+    threads: &mut [ThreadReport],
+    names: &mut NameBudget,
+    mut function_of: impl FnMut(u64) -> Result<Option<(u64, Option<String>)>, String>,
+) -> Result<(), String> {
+    let _ = &names;
     for index in placed {
         let Some(place) = threads[*index].place.as_mut() else {
             continue;
@@ -429,16 +473,9 @@ fn apply_project_names(
         let Some(address) = place.static_address else {
             continue;
         };
-        let Some(start) = nav
-            .function_containing(address)
-            .map_err(|error| error.to_string())?
-        else {
+        let Some((start, name)) = function_of(address)? else {
             continue;
         };
-        let name = nav
-            .function_at(start)
-            .map_err(|error| error.to_string())?
-            .and_then(|function| function.name);
         place.function = Some(FunctionName {
             name,
             address: start,
@@ -483,6 +520,7 @@ fn add_project_names(report: &mut ProcessReport, projects: &[PathBuf]) -> Result
         }
     }
     let mut opened: HashMap<String, Result<damsel_project::nav::Nav, String>> = HashMap::new();
+    let mut names = NameBudget::after(threads);
     for module in modules.iter_mut() {
         let Some(mut project) = project_of(module, &mut given, own_uid) else {
             continue;
@@ -496,6 +534,7 @@ fn add_project_names(report: &mut ProcessReport, projects: &[PathBuf]) -> Result
                     nav,
                     placed.get(&module.path).map_or(&[], Vec::as_slice),
                     threads,
+                    &mut names,
                 ),
                 Err(error) => Err(error.clone()),
             };
@@ -507,6 +546,13 @@ fn add_project_names(report: &mut ProcessReport, projects: &[PathBuf]) -> Result
         module.project = Some(project);
     }
 
+    if names.dropped > 0 {
+        report.notes.push(format!(
+            "{} function names from projects left out: the names of one snapshot are limited to {} MiB in all; those threads show the function's address",
+            names.dropped,
+            damsel_observe::FUNCTION_NAME_BUDGET >> 20
+        ));
+    }
     for project in given.iter().filter(|project| !project.used) {
         report.notes.push(match &project.file_name {
             Some(file_name) => format!(
@@ -994,6 +1040,64 @@ mod tests {
     /// EILSEQ, "illegal byte sequence": 84 on Linux, 92 on macOS.
     fn libc_eilseq() -> i32 {
         if cfg!(target_os = "macos") { 92 } else { 84 }
+    }
+
+    #[test]
+    fn project_names_share_the_budget_of_the_report() {
+        use super::{NameBudget, name_threads};
+        use damsel_observe::{FunctionName, NameSource, Place, ThreadReport};
+        // Threads in one function, named by the symbol table with a
+        // short name, then by a project with a long one.
+        let thread = |tid: u32| ThreadReport {
+            tid,
+            name: "t".to_string(),
+            state: damsel_observe::ThreadState::Sleeping,
+            user_ticks: 0,
+            system_ticks: 0,
+            activity: "in_syscall",
+            syscall: Some(230),
+            program_counter: Some(0x7000),
+            place: Some(Place {
+                module: Some("/opt/app".to_string()),
+                static_address: Some(0x1010),
+                function: Some(FunctionName {
+                    name: Some("short".to_string()),
+                    address: 0x1000,
+                    offset: 0x10,
+                    source: NameSource::ElfSymbols,
+                }),
+                unresolved: None,
+            }),
+        };
+        let mut threads: Vec<ThreadReport> = (0..100).map(thread).collect();
+        let placed: Vec<usize> = (0..100).collect();
+        let mut names = NameBudget::after(&threads);
+        let long = "n".repeat(1 << 20);
+        let mut asked = 0;
+        name_threads(&placed, &mut threads, &mut names, |address| {
+            asked += 1;
+            assert_eq!(address, 0x1010);
+            Ok(Some((0x1000, Some(long.clone()))))
+        })
+        .expect("named");
+        let held: usize = threads
+            .iter()
+            .filter_map(|thread| thread.place.as_ref()?.function.as_ref()?.name.as_ref())
+            .map(String::len)
+            .sum();
+        assert!(
+            held as u64 <= damsel_observe::FUNCTION_NAME_BUDGET,
+            "{held} bytes of names"
+        );
+        assert!(names.dropped > 0);
+        // A thread past the budget keeps the project's function, unnamed.
+        let last = threads[99].place.as_ref().expect("place");
+        let function = last.function.as_ref().expect("function");
+        assert_eq!(function.name, None);
+        assert_eq!(function.source, NameSource::Project);
+        assert_eq!((function.address, function.offset), (0x1000, 0x10));
+        // One question to the project per function, however many threads.
+        assert_eq!(asked, 1);
     }
 
     #[test]

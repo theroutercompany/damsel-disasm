@@ -273,7 +273,7 @@ const PLACING_BUDGET: u64 = 1 << 24;
 /// The bytes of function names one report holds: each thread placed in
 /// a function holds a copy of its name, and a file can give a function
 /// a name as long as the file.
-const NAME_BUDGET: u64 = 64 << 20;
+pub const FUNCTION_NAME_BUDGET: u64 = 64 << 20;
 
 struct Placing {
     left: u64,
@@ -571,7 +571,7 @@ pub fn build_report(snapshot: &ProcessSnapshot, loader: &mut dyn ModuleLoader) -
     let mut placing = Placing {
         left: PLACING_BUDGET,
         stopped: false,
-        names_left: NAME_BUDGET,
+        names_left: FUNCTION_NAME_BUDGET,
         names_dropped: 0,
     };
 
@@ -665,7 +665,7 @@ pub fn build_report(snapshot: &ProcessSnapshot, loader: &mut dyn ModuleLoader) -
         notes.push(format!(
             "{} function names left out: the names of one snapshot are limited to {} MiB in all; those threads show the function's address",
             placing.names_dropped,
-            NAME_BUDGET >> 20
+            FUNCTION_NAME_BUDGET >> 20
         ));
     }
 
