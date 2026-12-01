@@ -341,3 +341,97 @@ fn open_fresh_does_not_wait_for_a_busy_file() {
     assert!(started.elapsed() < Duration::from_secs(5));
     builder.execute_batch("ROLLBACK").unwrap();
 }
+
+/// A rebuild can give the names other ids without any change to the
+/// project's state key (a forced rebuild after a rename of an unnamed
+/// function moves that name from the end of the list to its address
+/// order). The state key must differ, or a cursor would resume in other
+/// rows.
+#[test]
+fn state_key_changes_with_every_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, mut store) = project(dir.path());
+    nav::open(&store).unwrap();
+    // 0x1300 is unnamed: the patch appends its name.
+    put_annotation(
+        &mut store,
+        &ObjectId::parse("function:0x1300").unwrap(),
+        AnnotationKind::Rename,
+        "renamed_by_hand",
+        "tester",
+    )
+    .unwrap();
+    let patched = nav::open_fresh(&store).unwrap().expect("patched");
+    let key = patched.state_key().unwrap();
+    let ids = |index: &nav::Nav| -> Vec<(i64, String)> {
+        index
+            .names(None, None, usize::MAX)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.id, row.name))
+            .collect()
+    };
+    let before = ids(&patched);
+    // The same connection keeps answering with the same key.
+    assert_eq!(patched.state_key().unwrap(), key);
+    drop(patched);
+
+    let rebuilt = nav::rebuild(&store).unwrap();
+    assert_ne!(ids(&rebuilt), before, "the fixture moves a name");
+    assert_ne!(rebuilt.state_key().unwrap(), key);
+    // A build of the same rows is still another state for a cursor.
+    let again_key = rebuilt.state_key().unwrap();
+    drop(rebuilt);
+    let again = nav::rebuild(&store).unwrap();
+    assert_ne!(again.state_key().unwrap(), again_key);
+    // A fresh open is no build.
+    let key = again.state_key().unwrap();
+    drop(again);
+    let (opened, status) = nav::open(&store).unwrap();
+    assert_eq!(status, NavStatus::Fresh);
+    assert_eq!(opened.state_key().unwrap(), key);
+}
+
+/// An index whose last writer died leaves committed pages in the
+/// write-ahead log. A refused `open_fresh` must not fold them into the
+/// index file on its way out.
+#[test]
+fn open_fresh_leaves_a_write_ahead_log_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, store) = project(dir.path());
+    let nav_file = db.parent().unwrap().join(nav::NAV_FILE);
+    let wal_file = db.parent().unwrap().join("nav.db-wal");
+    nav::open(&store).unwrap();
+
+    // A writer makes the index stale and stays open; the files as they
+    // are now are what a writer that died would leave.
+    let writer = rusqlite::Connection::open(&nav_file).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             UPDATE nav_meta SET value = 'another state' WHERE key = 'key';",
+        )
+        .unwrap();
+    let main = std::fs::read(&nav_file).unwrap();
+    let wal = std::fs::read(&wal_file).unwrap();
+    assert!(!wal.is_empty());
+    drop(writer);
+    for (name, _) in index_files(&db) {
+        std::fs::remove_file(db.parent().unwrap().join(name)).unwrap();
+    }
+    std::fs::write(&nav_file, &main).unwrap();
+    std::fs::write(&wal_file, &wal).unwrap();
+
+    assert_eq!(
+        nav::open_fresh(&store).unwrap().err(),
+        Some(NotReady::Stale)
+    );
+    assert!(
+        std::fs::read(&nav_file).unwrap() == main,
+        "the index file changed"
+    );
+    assert!(
+        std::fs::read(&wal_file).is_ok_and(|now| now == wal),
+        "the write-ahead log changed or is gone"
+    );
+}
