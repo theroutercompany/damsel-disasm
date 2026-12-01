@@ -14,7 +14,7 @@
 
 use damsel_observe::procfs::parse_maps;
 use damsel_observe::{
-    Backing, LoadSegment, MemoryRegion, ModuleLayout, Permissions, ResolveError,
+    Backing, LoadSegment, MemoryRegion, ModuleLayout, Permissions, ResolveError, load_biases,
     region_containing, resolve,
 };
 
@@ -754,4 +754,87 @@ fn hand_built_regions_and_tables_do_not_panic() {
     for address in [0x1000_u64, 0x1fff, u64::MAX - 1, u64::MAX - 0xfff, 0, u64::MAX] {
         let _ = resolve(&regions, address, &layout);
     }
+}
+
+// ---------------------------------------------------------------------
+// The load bias of every instance, without an address to start from.
+// ---------------------------------------------------------------------
+
+fn first_mapping_of<'a>(regions: &'a [MemoryRegion], path: &str) -> &'a MemoryRegion {
+    regions
+        .iter()
+        .find(|region| region.file_path() == Some(path))
+        .expect("the file is mapped")
+}
+
+#[test]
+fn a_loaded_image_has_one_bias_whichever_mapping_of_its_file_is_asked() {
+    // The image and a data copy of the same file: the copy adds no bias,
+    // and asking through the copy gives the image's.
+    let regions = regions_of(GNU_MAPS);
+    for region in regions.iter().filter(|region| region.file_path() == Some(GNU)) {
+        assert_eq!(
+            load_biases(&regions, region, &gnu_layout()),
+            [0x5610_0302_e000],
+            "asked through {:#x}",
+            region.start
+        );
+    }
+    let regions = regions_of(LLD_COPY_MAPS);
+    assert_eq!(
+        load_biases(&regions, first_mapping_of(&regions, LLD_COPY), &lld_copy_layout()),
+        [0x563c_6ed2_3000]
+    );
+}
+
+#[test]
+fn two_instances_of_one_file_have_two_biases_in_ascending_order() {
+    let regions = regions_of(TWICE_MAPS);
+    assert_eq!(
+        load_biases(&regions, first_mapping_of(&regions, TWICE), &twice_layout()),
+        [0x7f58_c3ac_e000, 0x7f58_c3ad_2000]
+    );
+    // Where the permissions cannot tell the fits apart (the edited map
+    // of the test above), no bias other than the two real ones comes
+    // out.
+    let edited = TWICE_MAPS
+        .replace("r--p", "rwxp")
+        .replace("r-xp", "rwxp")
+        .replace("rw-p", "rwxp");
+    let regions = regions_of(&edited);
+    for bias in load_biases(&regions, first_mapping_of(&regions, TWICE), &twice_layout()) {
+        assert!(
+            [0x7f58_c3ac_e000, 0x7f58_c3ad_2000].contains(&bias),
+            "{bias:#x}"
+        );
+    }
+}
+
+#[test]
+fn a_file_that_is_not_loaded_as_an_image_has_no_bias() {
+    // A layout that is not the mapped file's.
+    let regions = regions_of(GNU_MAPS);
+    assert!(load_biases(&regions, first_mapping_of(&regions, GNU), &twice_layout()).is_empty());
+    // No segment with bytes in the file.
+    assert!(
+        load_biases(
+            &regions,
+            first_mapping_of(&regions, GNU),
+            &ModuleLayout::default()
+        )
+        .is_empty()
+    );
+    // Memory with no file: a table that would fit the heap gives nothing.
+    let heap = regions
+        .iter()
+        .find(|region| region.backing == Backing::Heap)
+        .expect("the capture has a heap");
+    let fits_the_heap = ModuleLayout {
+        segments: vec![segment(0, 0, 0x100, false)],
+    };
+    assert!(load_biases(&regions, heap, &fits_the_heap).is_empty());
+    // A deleted file.
+    let deleted = GNU_MAPS.replace("/work/gnu-copy\n", "/work/gnu-copy (deleted)\n");
+    let regions = regions_of(&deleted);
+    assert!(load_biases(&regions, first_mapping_of(&regions, GNU), &gnu_layout()).is_empty());
 }
