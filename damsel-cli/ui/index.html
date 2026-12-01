@@ -159,6 +159,15 @@
               <button class="tool-button" id="pseudo-button" type="button" aria-pressed="false" aria-controls="pseudo-pane">Pseudocode</button>
               <button
                 class="tool-button"
+                id="strings-button"
+                type="button"
+                aria-pressed="false"
+                aria-controls="strings-pane"
+                title="The strings of the project (s)"
+                hidden
+              >Strings</button>
+              <button
+                class="tool-button"
                 id="settings-button"
                 type="button"
                 aria-haspopup="dialog"
@@ -224,6 +233,43 @@
               <p class="micro-label" id="pseudo-title">Pseudocode</p>
               <p class="pseudo-message" id="pseudo-message" hidden></p>
               <ol class="pseudo-lines" id="pseudo-lines"></ol>
+            </section>
+            <section class="strings-pane" id="strings-pane" aria-labelledby="strings-title" hidden>
+              <div class="section-head strings-head">
+                <p class="micro-label">Project</p>
+                <h2 id="strings-title">Strings</h2>
+                <button class="bookmark-remove strings-close" id="strings-close" type="button" title="Close the strings (Esc)" aria-label="Close the strings">×</button>
+              </div>
+              <div class="strings-tools">
+                <select id="strings-class" aria-label="Class of the strings; the server is asked again">
+                  <option value="">All classes</option>
+                </select>
+                <input
+                  id="strings-filter"
+                  type="search"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="Filter loaded strings"
+                  title="Keeps the loaded strings that hold every word: text, address, section or class. Strings not loaded yet are not searched."
+                  aria-label="Filter the loaded strings"
+                >
+              </div>
+              <div class="strings-bar">
+                <p class="strings-status" id="strings-status" role="status" aria-live="polite"></p>
+                <button class="tool-button" id="strings-used-by" type="button" title="List the references to the selected string (x)" disabled>Used by</button>
+              </div>
+              <p class="strings-message" id="strings-message" role="alert" hidden></p>
+              <ol
+                class="strings-list"
+                id="strings-list"
+                role="listbox"
+                tabindex="0"
+                aria-labelledby="strings-title"
+              ></ol>
+              <div class="strings-paging">
+                <button class="tool-button" id="strings-first" type="button" hidden>Back to the first</button>
+                <button class="tool-button" id="strings-more" type="button" hidden>Load more</button>
+              </div>
             </section>
             <header class="pane-header">
               <div>

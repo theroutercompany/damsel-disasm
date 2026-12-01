@@ -53,7 +53,7 @@ pub fn demangle(mangled: &str) -> Option<Demangled> {
     // The demangler gives the input back when it cannot read it, reads a
     // cut-off mangling as a bare word, and gives up on deep nesting.
     let unread = |text: &str| {
-        text.is_empty() || text == mangled || text.contains('$') || text.contains("<<")
+        text.is_empty() || text == mangled || text.contains('$') || text.contains("<<too complex>>")
     };
     if unread(&reading) || unread(&full) || !full.contains('.') {
         return None;
@@ -68,7 +68,22 @@ pub fn demangle(mangled: &str) -> Option<Demangled> {
         .and_then(|tail| tail.split_once("):"))
         .filter(|(module, tail)| tail.starts_with(&format!("{module}.")))
         .map_or(qualified.as_str(), |(_, tail)| tail);
-    if short.contains(' ') {
+    // A space outside a generic parameter list (`foo<A, B>` has one
+    // inside) means Swift's short form names what the symbol is. A
+    // parameter list follows a name; a `<` after anything else belongs
+    // to an operator (`<< infix`, `Vec.< infix`).
+    let mut depth = 0usize;
+    let mut previous = ' ';
+    let worded = short.chars().any(|ch| {
+        match ch {
+            '<' if previous.is_alphanumeric() || previous == '_' || depth > 0 => depth += 1,
+            '>' if depth > 0 => depth -= 1,
+            _ => {}
+        }
+        previous = ch;
+        ch == ' ' && depth == 0
+    });
+    if worded {
         // Swift's short form says what it is (`closure #1 in foo`).
         return Some(Demangled {
             display: reading.clone(),
@@ -115,8 +130,10 @@ pub fn demangle(mangled: &str) -> Option<Demangled> {
     // generic function `foo`.
     let mut components = declaration.rsplit('.');
     let last = components.next().unwrap_or(&declaration);
+    // A function (`F`, static `FZ`) named `read` is the method itself.
+    let function = mangled.strip_suffix('Z').unwrap_or(mangled).ends_with('F');
     let last = match components.next() {
-        Some(owner) if ACCESSORS.contains(&last) => owner,
+        Some(owner) if !function && ACCESSORS.contains(&last) => owner,
         _ => last,
     };
     Some(Demangled {
