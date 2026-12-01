@@ -33,7 +33,11 @@ public final class WorkbenchStore: ObservableObject {
     @Published public private(set) var serverState: ServerState = .stopped
     @Published public private(set) var loadedImage: ImageUploadResponse?
     @Published public private(set) var selectedFileURL: URL?
-    @Published public private(set) var disassembly: DisassemblyResponse?
+    @Published public private(set) var disassembly: DisassemblyResponse? = nil {
+        didSet {
+            refreshFindMatches()
+        }
+    }
     @Published public private(set) var pseudocode: PseudocodeResponse?
     @Published public private(set) var cfg: CfgResponse?
     @Published public private(set) var hexData: HexResponse?
@@ -74,12 +78,32 @@ public final class WorkbenchStore: ObservableObject {
     @Published public var includeAnalysis = false
     @Published public var instructionFilterText = "" {
         didSet {
+            refreshFindMatches()
             reconcileSelectedInstructionWithFilter()
             if disassembly != nil {
                 statusText = resultSubtitle
             }
         }
     }
+    /// Filter hides the rows that do not match the text. Find keeps
+    /// every row and marks the rows that match (MAC-F19).
+    @Published public var instructionSearchMode: InstructionSearchMode = .filter {
+        didSet {
+            guard instructionSearchMode != oldValue else {
+                return
+            }
+            defaults?.set(instructionSearchMode.rawValue, forKey: InstructionSearchMode.defaultsKey)
+            refreshFindMatches()
+            reconcileSelectedInstructionWithFilter()
+            if disassembly != nil {
+                statusText = resultSubtitle
+            }
+        }
+    }
+    /// The rows Find marks. Empty in Filter mode.
+    @Published public private(set) var findMatches = FindMatches.empty
+    /// The recent and the pinned queries of the search field (MAC-F20).
+    @Published public private(set) var savedQueries = SavedQueries()
     @Published public private(set) var selectedInstructionAddress: UInt64?
     /// Counts the jumps that selected a row of the current listing. The
     /// table brings the selected row into view when this changes, also
@@ -118,14 +142,21 @@ public final class WorkbenchStore: ObservableObject {
     private var pendingJump: (requestID: Int, controls: JumpControls)?
     private let validatesLocalFiles: Bool
     private let recordRecentDocument: (URL) -> Void
+    /// Where the search mode and the saved queries are kept. Nil keeps
+    /// them in memory only.
+    private let defaults: UserDefaults?
 
     public init(
         serverProcess: DamselServerProcess = DamselServerProcess(),
-        recordRecentDocument: @escaping (URL) -> Void = { _ in }
+        recordRecentDocument: @escaping (URL) -> Void = { _ in },
+        defaults: UserDefaults = .standard
     ) {
         self.serverProcess = serverProcess
         validatesLocalFiles = true
         self.recordRecentDocument = recordRecentDocument
+        self.defaults = defaults
+        instructionSearchMode = Self.storedSearchMode(in: defaults)
+        savedQueries = SavedQueries(defaults: defaults)
     }
 
     init(
@@ -133,14 +164,25 @@ public final class WorkbenchStore: ObservableObject {
         client: (any WorkbenchAPIClient)?,
         loadedImage: ImageUploadResponse? = nil,
         validatesLocalFiles: Bool = false,
-        recordRecentDocument: @escaping (URL) -> Void = { _ in }
+        recordRecentDocument: @escaping (URL) -> Void = { _ in },
+        defaults: UserDefaults? = nil
     ) {
         self.serverProcess = serverProcess
         self.client = client
         self.loadedImage = loadedImage
         self.validatesLocalFiles = validatesLocalFiles
         self.recordRecentDocument = recordRecentDocument
+        self.defaults = defaults
         selectedSection = loadedImage?.defaultSection ?? loadedImage?.sections.first?.name ?? ""
+        if let defaults {
+            instructionSearchMode = Self.storedSearchMode(in: defaults)
+            savedQueries = SavedQueries(defaults: defaults)
+        }
+    }
+
+    private static func storedSearchMode(in defaults: UserDefaults) -> InstructionSearchMode {
+        defaults.string(forKey: InstructionSearchMode.defaultsKey)
+            .flatMap(InstructionSearchMode.init(rawValue:)) ?? .filter
     }
 
     deinit {
@@ -155,7 +197,7 @@ public final class WorkbenchStore: ObservableObject {
            let selected = instructions.first(where: { $0.address == selectedInstructionAddress }) {
             return selected
         }
-        if !normalizedInstructionFilter.isEmpty {
+        if !activeFilterQuery.isEmpty {
             return nil
         }
         return instructions.first
@@ -194,7 +236,7 @@ public final class WorkbenchStore: ObservableObject {
         } ?? ""
         let freshnessText = disassemblyNeedsRefresh ? " · Needs refresh" : ""
 
-        let filterText = normalizedInstructionFilter
+        let filterText = activeFilterQuery
         let rowText = filterText.isEmpty
             ? "\(disassembly.instructionCount) rows"
             : "\(visibleInstructions.count) of \(disassembly.instructionCount) rows"
@@ -241,7 +283,7 @@ public final class WorkbenchStore: ObservableObject {
             }
         }
 
-        let filterText = normalizedInstructionFilter
+        let filterText = activeFilterQuery
         let rowText = filterText.isEmpty
             ? "\(disassembly.instructionCount) rows"
             : "\(visibleInstructions.count)/\(disassembly.instructionCount) rows"
@@ -300,6 +342,7 @@ public final class WorkbenchStore: ObservableObject {
             lines.append("End address: \(DamselFormat.address(disassembly.endAddress ?? disassembly.windowEnd))")
             lines.append("Needs refresh: \(diagnosticFlag(disassemblyNeedsRefresh))")
             lines.append("Filter: \(diagnosticValue(instructionFilterText))")
+            lines.append("Search mode: \(instructionSearchMode.rawValue)")
             lines.append("Selected instruction: \(DamselFormat.address(selectedInstructionAddress))")
             lines.append("Recent address routes: \(recentAddressRoutes.count)")
             lines.append("Back address routes: \(backAddressRoutes.count)")
@@ -319,7 +362,7 @@ public final class WorkbenchStore: ObservableObject {
             return []
         }
 
-        let filterText = normalizedInstructionFilter
+        let filterText = activeFilterQuery
         guard !filterText.isEmpty else {
             return instructions
         }
@@ -511,6 +554,20 @@ public final class WorkbenchStore: ObservableObject {
         case .clearInstructionFilter:
             guard !instructionFilterText.isEmpty else {
                 return .disabled("No instruction filter is active.")
+            }
+            return .enabled
+        case .findNext, .findPrevious:
+            guard disassembly?.instructions.isEmpty == false else {
+                return .disabled("Run disassembly before searching instructions.")
+            }
+            guard instructionSearchMode == .find else {
+                return .disabled("Switch the instruction search to Find first.")
+            }
+            guard !normalizedInstructionFilter.isEmpty else {
+                return .disabled("Type a search in the Find field first.")
+            }
+            guard !findMatches.isEmpty else {
+                return .disabled("No instruction matches the search.")
             }
             return .enabled
         case .copySelectedAddress, .copySelectedInstruction, .copySelectedRow, .copySelectedRoute:
@@ -1216,6 +1273,76 @@ public final class WorkbenchStore: ObservableObject {
         instructionFilterText = ""
     }
 
+    /// The place of the selected row among the Find matches, for example
+    /// "2 of 5". Nil when Find is off or has no text.
+    public var findStatusText: String? {
+        guard instructionSearchMode == .find,
+              !normalizedInstructionFilter.isEmpty,
+              disassembly?.instructions.isEmpty == false
+        else {
+            return nil
+        }
+        return findMatches.label(selectedRow: selectedInstructionRow)
+    }
+
+    /// Selects the next or the previous Find match and brings it into
+    /// view. The step wraps around at the ends of the listing (MAC-F19).
+    @discardableResult
+    public func selectFindMatch(_ direction: FindDirection) -> Bool {
+        guard instructionSearchMode == .find, let instructions = disassembly?.instructions else {
+            return false
+        }
+        let current = selectedInstructionRow
+        let target: Int?
+        switch direction {
+        case .next:
+            target = findMatches.next(after: current)
+        case .previous:
+            target = findMatches.previous(before: current)
+        }
+        guard let target, instructions.indices.contains(target) else {
+            return false
+        }
+        selectionRevealRequest += 1
+        return selectInstruction(instructions[target])
+    }
+
+    /// Remembers the text of the search field as a recent query (MAC-F20).
+    public func submitInstructionQuery() {
+        let query = instructionFilterText
+        updateSavedQueries { $0.record(query) }
+    }
+
+    /// Puts a recent or a pinned query into the search field.
+    public func applySavedQuery(_ query: String) {
+        instructionFilterText = query
+        updateSavedQueries { $0.record(query) }
+    }
+
+    public func pinQuery(_ query: String) {
+        updateSavedQueries { $0.pin(query) }
+    }
+
+    public func unpinQuery(_ query: String) {
+        updateSavedQueries { $0.unpin(query) }
+    }
+
+    public func clearRecentQueries() {
+        updateSavedQueries { $0.clearRecent() }
+    }
+
+    private func updateSavedQueries(_ change: (inout SavedQueries) -> Void) {
+        var updated = savedQueries
+        change(&updated)
+        guard updated != savedQueries else {
+            return
+        }
+        savedQueries = updated
+        if let defaults {
+            updated.save(to: defaults)
+        }
+    }
+
     public func setBytesText(_ text: String) {
         bytesText = IntegerTextInput.sanitize(text)
         if !bytesText.isEmpty {
@@ -1491,6 +1618,29 @@ public final class WorkbenchStore: ObservableObject {
 
     private var normalizedInstructionFilter: String {
         instructionFilterText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The text that hides rows. Empty in Find mode, which hides none.
+    private var activeFilterQuery: String {
+        instructionSearchMode == .filter ? normalizedInstructionFilter : ""
+    }
+
+    /// The row number of the selected instruction in the whole listing.
+    private var selectedInstructionRow: Int? {
+        guard let selectedInstructionAddress, let instructions = disassembly?.instructions else {
+            return nil
+        }
+        return instructions.firstIndex(where: { $0.address == selectedInstructionAddress })
+    }
+
+    private func refreshFindMatches() {
+        var matches = FindMatches.empty
+        if instructionSearchMode == .find, let instructions = disassembly?.instructions {
+            matches = FindMatches.matching(instructionFilterText, in: instructions)
+        }
+        if matches != findMatches {
+            findMatches = matches
+        }
     }
 
     private var normalizedSymbolQuery: String {

@@ -9,6 +9,8 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
     /// The image's architecture, which decides if rows can be copied as
     /// bytes.
     var architecture: String?
+    /// The rows Find marks (MAC-F19). Empty when Find is off.
+    var findMatches: FindMatches
     var onSelect: (InstructionRow) -> Void
     var routeForInstruction: (InstructionRow) -> WorkbenchRoute
     var onFollow: (InstructionRow) -> Void
@@ -150,6 +152,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         context.coordinator.selectedAddress = selectedAddress
         context.coordinator.revealRequest = revealRequest
         context.coordinator.architecture = architecture
+        context.coordinator.findMatches = findMatches
         tableView.reloadData()
         context.coordinator.syncSelection(animated: false)
 
@@ -176,6 +179,8 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         context.coordinator.instructions = instructions
         context.coordinator.selectedAddress = selectedAddress
         context.coordinator.architecture = architecture
+        let findMatchesChanged = context.coordinator.findMatches != findMatches
+        context.coordinator.findMatches = findMatches
         context.coordinator.onSelect = onSelect
         context.coordinator.routeForInstruction = routeForInstruction
         context.coordinator.onFollow = onFollow
@@ -186,6 +191,9 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             tableView.reloadData()
             // The old row numbers mean other instructions now.
             tableView.deselectAll(nil)
+        } else if findMatchesChanged {
+            // The rows on screen take or lose their Find mark.
+            context.coordinator.reloadVisibleRows()
         }
 
         context.coordinator.syncSelection(animated: scrollsToSelection)
@@ -219,6 +227,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         var needsInitialScroll = true
         var revealRequest = 0
         var architecture: String?
+        var findMatches = FindMatches.empty
         /// What the selected instruction uses. Rows that share one of
         /// these are tinted (MAC-F18).
         private var selectedOperandKeys: Set<String> = []
@@ -262,7 +271,12 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             let identifier = tableColumn.identifier
             let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? NSTableCellView
                 ?? makeCell(identifier: identifier)
-            configure(cell: cell, for: instructions[row], columnIdentifier: identifier)
+            configure(
+                cell: cell,
+                for: instructions[row],
+                columnIdentifier: identifier,
+                isFindMatch: findMatches.contains(row)
+            )
             return cell
         }
 
@@ -288,6 +302,11 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             // The selected row itself is never tinted, so a new selection
             // needs a redraw even when it uses the same operands.
             selectedOperandKeys = instruction.map(OperandHighlight.keys(for:)) ?? []
+            reloadVisibleRows()
+        }
+
+        /// Draws the rows on screen again. The selection stays.
+        func reloadVisibleRows() {
             guard let tableView, tableView.numberOfColumns > 0 else {
                 return
             }
@@ -506,8 +525,17 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         private func configure(
             cell: NSTableCellView,
             for instruction: InstructionRow,
-            columnIdentifier: NSUserInterfaceItemIdentifier
+            columnIdentifier: NSUserInterfaceItemIdentifier,
+            isFindMatch: Bool
         ) {
+            // A Find match has a tint over the whole row. The selection
+            // and the operand tint of the Instruction column stay as
+            // they are.
+            cell.wantsLayer = true
+            cell.layer?.backgroundColor = isFindMatch
+                ? NSColor.systemGreen.withAlphaComponent(0.16).cgColor
+                : nil
+
             guard let textField = cell.textField else {
                 return
             }
