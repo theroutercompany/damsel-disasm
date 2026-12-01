@@ -120,6 +120,13 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
+- Pseudocode rendering time now grows about linearly with the number
+  of basic blocks. A function of 32,000 one-instruction blocks renders
+  in under 0.1 s where it took 3 to 5 s; the text is unchanged.
+- Pseudocode names an argument register `argN` only while it still
+  holds the incoming argument. After a write to it, or after a call,
+  it is printed under its machine name (`x0`, `rdi`), so a value
+  computed in the function no longer reads as a parameter.
 - Pseudocode bit tests print the mask as a constant
   (`(x0 & 0x10000000000) == 0`); `1 << 40` and `1 << 31` shift an `int`
   too far when read as C.
