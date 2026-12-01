@@ -1452,8 +1452,14 @@ public final class WorkbenchStore: ObservableObject {
     /// list. A server that does not start says why in the banner, so
     /// the edit does not end without a word.
     private func annotationContextStartingServer() async -> AnnotationContext? {
-        if project != nil, client == nil {
+        if let opened = project, client == nil {
+            // Another project can take the place of this one while its
+            // server starts. The edit was meant for this one, so it ends.
+            let epoch = annotationEpoch
             await bootstrap()
+            guard project?.id == opened.id, epoch == annotationEpoch else {
+                return nil
+            }
         }
         return annotationContext()
     }
