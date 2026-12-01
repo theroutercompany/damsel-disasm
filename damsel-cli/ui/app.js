@@ -15,6 +15,7 @@ if (inPage) {
       // The image ids of the old launch name other files in the new one,
       // and the new server may be bound to another project or to none.
       state.project = null;
+      state.notes = new Map();
       forgetImage();
       restorePlace().catch(() => forgetImage());
     }
@@ -71,6 +72,9 @@ function apiFetch(url, options = {}) {
 const state = {
   // The project the server was started with (`damsel ui --project`), or null.
   project: null,
+  // The project's renames, comments and tags by function address; see
+  // `noteIndex`.
+  notes: new Map(),
   imageId: null,
   fileName: null,
   architecture: null,
@@ -155,6 +159,11 @@ const elements = !inPage ? {} : {
   gotoInput: document.getElementById("goto-input"),
   gotoSuggestions: document.getElementById("goto-suggestions"),
   gotoMessage: document.getElementById("goto-message"),
+  noteOverlay: document.getElementById("note-overlay"),
+  noteForm: document.getElementById("note-form"),
+  noteLabel: document.getElementById("note-label"),
+  noteInput: document.getElementById("note-input"),
+  noteMessage: document.getElementById("note-message"),
   hexButton: document.getElementById("hex-button"),
   hexPane: document.getElementById("hex-pane"),
   hexRows: document.getElementById("hex-rows"),
@@ -890,6 +899,16 @@ function renderDisasm() {
     if (!shown.has(index)) {
       return;
     }
+    const lines = labelLines(
+      instruction.labels,
+      projectShown() ? state.notes.get(formatAddress(instruction.address)) : undefined,
+    );
+    if (lines !== null) {
+      const labelRow = renderLabelRow(lines);
+      labelRow.addEventListener("click", () => selectInstruction(index));
+      elements.instructionRows.append(labelRow);
+    }
+
     const row = document.createElement("tr");
     row.classList.toggle("is-selected", index === state.selectedInstructionIndex);
     row.addEventListener("click", (event) => {
@@ -939,6 +958,42 @@ function renderDisasm() {
 
     elements.instructionRows.append(row);
   });
+}
+
+// The row above an instruction that starts a symbol or carries notes. All
+// text is set as text, never as HTML.
+function renderLabelRow(lines) {
+  const row = document.createElement("tr");
+  row.className = "label-row";
+  const cell = document.createElement("td");
+  cell.colSpan = 3;
+  for (const name of lines.names) {
+    const label = document.createElement("span");
+    label.className = "label-name mono";
+    label.textContent = `${name}:`;
+    if (lines.replaced.length > 0) {
+      label.classList.add("is-renamed");
+      label.title = `Renamed from ${lines.replaced.join(", ")}`;
+    }
+    cell.append(label);
+  }
+  for (const tag of lines.tags) {
+    const chip = document.createElement("span");
+    chip.className = "label-tag";
+    chip.textContent = tag;
+    cell.append(chip);
+  }
+  for (const comment of lines.comments) {
+    const text = document.createElement("div");
+    text.className = "label-comment mono";
+    text.textContent = comment
+      .split("\n")
+      .map((line) => `; ${line}`)
+      .join("\n");
+    cell.append(text);
+  }
+  row.append(cell);
+  return row;
 }
 
 function renderResultAnalysisMeta(analysis) {
@@ -2634,6 +2689,21 @@ const SHORTCUTS = [
     description: "Show or hide the pseudocode of the function of the selected row",
   },
   {
+    action: "rename",
+    match: [{ key: "n" }],
+    description: "Rename the function of the selected row (project only)",
+  },
+  {
+    action: "comment",
+    match: [{ key: ";" }],
+    description: "Comment on the function of the selected row (project only)",
+  },
+  {
+    action: "undo-note",
+    match: [{ key: "u" }],
+    description: "Undo the newest rename, comment or tag (also Ctrl+Z or Cmd+Z)",
+  },
+  {
     action: "filter",
     match: [{ key: "/" }],
     description: "Go to the filter of the listing",
@@ -2949,9 +3019,27 @@ function installEventHandlers() {
       meta: event.metaKey,
       typing: isTextEntry(event.target),
       repeat: event.repeat,
-      modal: !elements.shortcutOverlay.hidden || !elements.gotoOverlay.hidden,
+      modal:
+        !elements.shortcutOverlay.hidden ||
+        !elements.gotoOverlay.hidden ||
+        !elements.noteOverlay.hidden,
       prefix: state.keyPrefix,
     });
+    // The undo of the platform, when no text field would take it.
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      !event.repeat &&
+      event.key.toLowerCase() === "z" &&
+      !isTextEntry(event.target) &&
+      elements.noteOverlay.hidden &&
+      projectShown()
+    ) {
+      event.preventDefault();
+      undoNote();
+      return;
+    }
     state.keyPrefix = prefix;
     if (action === null) {
       return;
@@ -3001,6 +3089,7 @@ function installEventHandlers() {
   installFilterHandlers();
   installPreviewHandlers();
   installGotoHandlers();
+  installNoteHandlers();
   elements.hexButton.addEventListener("click", toggleHex);
   installPseudocodeHandlers();
 }
@@ -3306,6 +3395,277 @@ async function submitGoto() {
   elements.fromInput.value = "";
   elements.toInput.value = "";
   await runDisasm();
+}
+
+// --- Renames, comments and tags of the bound project.
+
+// True while the listing shows the image of the bound project: the only
+// time its notes apply and can be written.
+function projectShown() {
+  return state.project !== null && state.project.image.imageId === state.imageId;
+}
+
+// The annotations of a project by function address ("0x..." in lower
+// case): `{ rename, replaced: false, comments, tags }`. The newest rename
+// wins; an entry that is not an annotation of an address is left out.
+function noteIndex(annotations) {
+  const index = new Map();
+  if (!Array.isArray(annotations)) {
+    return index;
+  }
+  for (const entry of annotations) {
+    if (
+      entry === null ||
+      typeof entry !== "object" ||
+      typeof entry.value !== "string" ||
+      entry.value === ""
+    ) {
+      continue;
+    }
+    const address = normalAddress(entry.address);
+    if (address === null) {
+      continue;
+    }
+    if (!index.has(address)) {
+      index.set(address, { rename: null, comments: [], tags: [] });
+    }
+    const note = index.get(address);
+    if (entry.kind === "rename") {
+      note.rename = entry.value;
+    } else if (entry.kind === "comment") {
+      note.comments.push(entry.value);
+    } else if (entry.kind === "tag") {
+      note.tags.push(entry.value);
+    }
+  }
+  return index;
+}
+
+// What the listing shows above a row: the names (a rename takes the place
+// of the symbols, which are kept as `replaced`), the tags and the comments.
+// Null when the row starts no symbol and has no note.
+function labelLines(labels, note) {
+  const symbols = Array.isArray(labels)
+    ? labels.filter((label) => typeof label === "string" && label !== "")
+    : [];
+  const rename = note?.rename ?? null;
+  const comments = note?.comments ?? [];
+  const tags = note?.tags ?? [];
+  if (symbols.length === 0 && rename === null && comments.length === 0 && tags.length === 0) {
+    return null;
+  }
+  return {
+    names: rename === null ? symbols : [rename],
+    replaced: rename === null ? [] : symbols,
+    comments,
+    tags,
+  };
+}
+
+const NOTE_LIMIT = 4096;
+
+// The body of a request to add a note to the function at `address`, or the
+// reason the page does not send one. The server checks again.
+function noteRequest(kind, address, value) {
+  const target = normalAddress(address);
+  if (target === null) {
+    return { body: null, message: "The selected row is in no function the listing names." };
+  }
+  const text = kind === "comment" ? value.trim() : value.trim().replace(/\s+/g, " ");
+  if (text === "") {
+    return { body: null, message: "Type the text first." };
+  }
+  if (new TextEncoder().encode(text).length > NOTE_LIMIT) {
+    return { body: null, message: `The text is longer than ${NOTE_LIMIT} bytes.` };
+  }
+  if (kind === "rename" && /^0x/i.test(text)) {
+    return { body: null, message: "A name cannot start with 0x." };
+  }
+  return { body: { function: target, kind, value: text }, message: "" };
+}
+
+// The function the selected row is in: the nearest row at or above it that
+// starts a symbol or has a note.
+function noteTarget(instructions, index, notes) {
+  if (!Array.isArray(instructions) || !Number.isInteger(index)) {
+    return null;
+  }
+  for (let at = Math.min(index, instructions.length - 1); at >= 0; at -= 1) {
+    const address = formatAddress(instructions[at]?.address);
+    if (address === "n/a") {
+      continue;
+    }
+    const lines = labelLines(instructions[at].labels, notes.get(address));
+    if (lines !== null && lines.names.length > 0) {
+      return { address, name: lines.names[0] };
+    }
+  }
+  return null;
+}
+
+function projectAnnotationsUrl(suffix = "") {
+  return `/api/projects/${encodeURIComponent(state.project.id)}/annotations${suffix}`;
+}
+
+// Reads the project's notes again and draws the listing with them. A failed
+// read keeps the notes the page has.
+async function refreshNotes() {
+  if (state.project === null) {
+    state.notes = new Map();
+    return;
+  }
+  const project = state.project;
+  try {
+    const response = await apiFetch(projectAnnotationsUrl());
+    if (!response.ok) {
+      return;
+    }
+    const answer = await response.json();
+    if (state.project !== project) {
+      return;
+    }
+    state.notes = noteIndex(answer.annotations);
+  } catch (error) {
+    return;
+  }
+  if (state.disasm) {
+    renderDisasm();
+    renderInspector();
+  }
+}
+
+const noteBox = { kind: "rename", target: null, opener: null, busy: false };
+
+function openNote(kind) {
+  if (!projectShown()) {
+    setBanner(
+      "Renames and comments are kept in a project. Start the server with --project to use them.",
+      "info",
+    );
+    return;
+  }
+  const target = noteTarget(
+    state.disasm?.instructions,
+    state.selectedInstructionIndex,
+    state.notes,
+  );
+  if (target === null) {
+    setBanner("The selected row is in no function the listing names.", "info");
+    return;
+  }
+  noteBox.kind = kind;
+  noteBox.target = target;
+  noteBox.opener = document.activeElement;
+  elements.noteLabel.textContent =
+    kind === "rename" ? `Rename ${target.name}` : `Comment on ${target.name}`;
+  elements.noteInput.value = kind === "rename" ? target.name : "";
+  elements.noteMessage.textContent = "";
+  elements.noteOverlay.hidden = false;
+  elements.noteInput.focus();
+  elements.noteInput.select();
+}
+
+function closeNote() {
+  if (elements.noteOverlay.hidden) {
+    return;
+  }
+  elements.noteOverlay.hidden = true;
+  elements.noteInput.blur();
+  const opener = noteBox.opener;
+  noteBox.opener = null;
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus();
+  }
+}
+
+// The message of a refused note request, from the server's error body.
+async function refusal(response) {
+  try {
+    const payload = await response.json();
+    if (payload && typeof payload.message === "string") {
+      return payload.message;
+    }
+  } catch (error) {
+    // No JSON body.
+  }
+  return `The server answered ${response.status}.`;
+}
+
+async function submitNote() {
+  if (noteBox.busy || noteBox.target === null || !projectShown()) {
+    return;
+  }
+  const { body, message } = noteRequest(
+    noteBox.kind,
+    noteBox.target.address,
+    elements.noteInput.value,
+  );
+  if (body === null) {
+    elements.noteMessage.textContent = message;
+    return;
+  }
+  noteBox.busy = true;
+  try {
+    const response = await apiFetch(projectAnnotationsUrl(), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      elements.noteMessage.textContent = await refusal(response);
+      return;
+    }
+  } catch (error) {
+    elements.noteMessage.textContent = "The server could not be reached.";
+    return;
+  } finally {
+    noteBox.busy = false;
+  }
+  closeNote();
+  setBanner(
+    body.kind === "rename" ? `Renamed to ${body.value}.` : "Comment saved.",
+    "info",
+  );
+  await refreshNotes();
+}
+
+async function undoNote() {
+  if (!projectShown()) {
+    return;
+  }
+  try {
+    const response = await apiFetch(projectAnnotationsUrl("/undo"), { method: "POST" });
+    if (!response.ok) {
+      setBanner(await refusal(response));
+      return;
+    }
+    const undone = (await response.json()).annotation;
+    setBanner(
+      undone && typeof undone.kind === "string"
+        ? `Undid the ${undone.kind} "${undone.value}".`
+        : "Nothing to undo.",
+      "info",
+    );
+  } catch (error) {
+    setBanner("The server could not be reached.");
+    return;
+  }
+  await refreshNotes();
+}
+
+function installNoteHandlers() {
+  elements.noteForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    submitNote();
+  });
+  elements.noteInput.addEventListener("input", () => {
+    elements.noteMessage.textContent = "";
+  });
+  elements.noteOverlay.addEventListener("mousedown", (event) => {
+    if (event.target === elements.noteOverlay) {
+      closeNote();
+    }
+  });
 }
 
 function installGotoHandlers() {
@@ -3857,9 +4217,14 @@ function runShortcut(action) {
     toggleHex();
   } else if (action === "pseudocode") {
     togglePseudocode();
+  } else if (action === "rename" || action === "comment") {
+    openNote(action);
+  } else if (action === "undo-note") {
+    undoNote();
   } else if (action === "cancel") {
     elements.shortcutOverlay.hidden = true;
     closeGoto();
+    closeNote();
     elements.copyMenu.hidden = true;
     closeSettings();
     hidePreview();
@@ -3993,10 +4358,14 @@ async function restorePlace() {
     if (launch === sessionToken) {
       state.project = project;
       updateFileSummary();
+      refreshNotes();
     }
     return;
   }
   state.project = project;
+  state.notes = new Map();
+  // The notes arrive on their own; the listing is drawn again with them.
+  refreshNotes();
   // A tab that had another file loaded keeps that file over a reload.
   if (project !== null && (session === null || session.image.imageId === project.image.imageId)) {
     adoptImage(project.image);
@@ -4169,6 +4538,10 @@ export {
   loadRecent,
   loadSession,
   boundProject,
+  noteIndex,
+  labelLines,
+  noteRequest,
+  noteTarget,
   projectSummary,
   placeAfterStart,
   loadSettings,
