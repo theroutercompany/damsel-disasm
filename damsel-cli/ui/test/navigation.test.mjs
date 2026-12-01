@@ -168,6 +168,11 @@ test("history_follows_a_typed_or_pasted_location", async () => {
   win.history.forward();
   assert.deepEqual(seen, ["0x1000", "0x5000"]);
 
+  // The state of an entry wins over its fragment.
+  win.history.replaceState({ address: "0x7000" }, "", "/#/a/0x5000");
+  assert.equal(navigator.current(), "0x7000");
+  win.history.replaceState(null, "", "/#/a/0x5000");
+
   // A fragment that is no location is ignored.
   win.history.pushState(null, "", "/#token=abc");
   win.history.back();
@@ -196,6 +201,18 @@ test("recent_capped_at_50", async () => {
   // The input list is not changed.
   assert.equal(list[0].label, "f60");
 
+  // Going back to a place by its address keeps the name it had.
+  const named = recordRecent([], { address: "0x4b8", label: "_main", time: 1 });
+  assert.deepEqual(recordRecent(named, { address: "0x4b8", label: "0x4b8", time: 2 }), [
+    { address: "0x4b8", label: "_main", time: 2 },
+  ]);
+  assert.deepEqual(recordRecent(named, { address: "0x4b8", label: "", time: 3 }), [
+    { address: "0x4b8", label: "_main", time: 3 },
+  ]);
+  assert.deepEqual(recordRecent(named, { address: "0x4b8", label: "_start", time: 4 }), [
+    { address: "0x4b8", label: "_start", time: 4 },
+  ]);
+
   // An entry without a valid address is not recorded.
   assert.equal(recordRecent(list, { address: "main", label: "x", time: 1 }), list);
 
@@ -212,22 +229,87 @@ test("recent_capped_at_50", async () => {
     JSON.stringify([{ address: "0x10", label: "ok", time: 1 }, { address: "<img>", label: 2 }, null]),
   );
   assert.deepEqual(loadRecent(storage, "kernel"), [{ address: "0x10", label: "ok", time: 1 }]);
+  // An address that is not in its normal form is dropped too.
+  storage.setItem(
+    "damsel-recent:kernel",
+    JSON.stringify([
+      { address: "0x0010", label: "padded", time: 1 },
+      { address: "16", label: "decimal", time: 1 },
+      { address: "0x20", label: "ok", time: 2 },
+    ]),
+  );
+  assert.deepEqual(loadRecent(storage, "kernel"), [{ address: "0x20", label: "ok", time: 2 }]);
+  // A stored list that is too long is cut on load.
+  const long = Array.from({ length: 80 }, (_, n) => ({
+    address: `0x${(n + 1).toString(16)}`,
+    label: "",
+    time: n,
+  }));
+  storage.setItem("damsel-recent:kernel", JSON.stringify(long));
+  assert.equal(loadRecent(storage, "kernel").length, 50);
+});
+
+test("pending_place_waits_for_its_own_file", async () => {
+  const { pendingPlaceFor } = await loadApp();
+
+  // A place from a link has no file: it applies to the file loaded next.
+  assert.equal(pendingPlaceFor({ address: "0x10", fileName: null }, "kernel"), "0x10");
+  // A place of a restored session applies only to the file it was in.
+  assert.equal(pendingPlaceFor({ address: "0x10", fileName: "kernel" }, "kernel"), "0x10");
+  assert.equal(pendingPlaceFor({ address: "0x10", fileName: "kernel" }, "other"), null);
+  assert.equal(pendingPlaceFor(null, "kernel"), null);
+});
+
+test("a_new_server_launch_is_told_apart", async () => {
+  const { launchTag } = await loadApp();
+
+  assert.equal(launchTag("token-a"), launchTag("token-a"));
+  assert.notEqual(launchTag("token-a"), launchTag("token-b"));
+  assert.equal(launchTag(""), null);
+  assert.equal(launchTag(null), null);
+  assert.ok(!launchTag("token-a").includes("token"));
+});
+
+test("token_paste_and_history_share_one_window", async () => {
+  const { createNavigator, readSessionToken } = await loadApp();
+
+  const win = fakeWindow("#/a/0x1000");
+  win.sessionStorage = fakeStorage();
+  const navigator = createNavigator(win, () => {});
+  // The printed URL pasted into the tab: a new entry with the token.
+  win.history.pushState(null, "", "/#token=abc123");
+  assert.equal(readSessionToken(win), "abc123");
+  assert.equal(win.location.hash, "");
+  assert.equal(navigator.current(), null);
+  // The next place takes over that entry and the old place stays behind it.
+  navigator.visit("0x2000");
+  assert.equal(win.history.length, 2);
+  assert.equal(navigator.current(), "0x2000");
+  win.history.back();
+  assert.equal(navigator.current(), "0x1000");
 });
 
 test("help_overlay_lists_keys", async () => {
-  const { SHORTCUTS, shortcutAction, renderShortcutOverlay } = await loadApp();
+  const { SHORTCUTS, shortcutAction, shortcutKeys, renderShortcutOverlay } = await loadApp();
 
   const html = renderShortcutOverlay();
   assert.ok(SHORTCUTS.length >= 9);
+  // The keys shown come from `match`, the field the key handler reads, so
+  // the list cannot name a key that does something else.
   for (const shortcut of SHORTCUTS) {
-    assert.ok(html.includes(`<kbd>`), "keys are marked up");
-    assert.ok(html.includes(shortcut.description), shortcut.description);
-    for (const key of shortcut.keys) {
-      assert.ok(html.includes(`<kbd>${key}</kbd>`), `${shortcut.action}: ${key}`);
-    }
+    assert.equal(shortcut.keys, undefined);
+    const keys = shortcutKeys(shortcut);
+    const row = `<dt>${keys.map((key) => `<kbd>${key}</kbd>`).join(" ")}</dt>
+        <dd>${shortcut.description}</dd>`;
+    assert.ok(html.includes(row), `${shortcut.action}: ${keys.join(" ")}`);
   }
+  const keysOf = (action) => shortcutKeys(SHORTCUTS.find((shortcut) => shortcut.action === action));
+  assert.deepEqual(keysOf("help"), ["?"]);
+  assert.deepEqual(keysOf("back"), ["Alt", "←"]);
+  assert.deepEqual(keysOf("forward"), ["Alt", "→"]);
+  assert.deepEqual(keysOf("cancel"), ["Esc"]);
+  assert.deepEqual(keysOf("copy-c-array"), ["c", "c"]);
 
-  // The key handler reads the same table, so the overlay cannot drift.
   assert.deepEqual(shortcutAction("?"), { action: "help", prefix: null });
   assert.deepEqual(shortcutAction("ArrowLeft", { alt: true }), { action: "back", prefix: null });
   assert.deepEqual(shortcutAction("ArrowRight", { alt: true }), { action: "forward", prefix: null });
@@ -261,6 +343,36 @@ test("help_overlay_lists_keys", async () => {
   assert.deepEqual(shortcutAction("a", { typing: true, prefix: "c" }), { action: null, prefix: null });
   assert.deepEqual(shortcutAction("c", { ctrl: true }), { action: null, prefix: null });
   assert.deepEqual(shortcutAction("c", { meta: true }), { action: null, prefix: null });
+
+  // Escape cancels in every state: while typing, after a first key, and
+  // with a modifier held.
+  const cancel = { action: "cancel", prefix: null };
+  assert.deepEqual(shortcutAction("Escape"), cancel);
+  assert.deepEqual(shortcutAction("Escape", { typing: true }), cancel);
+  assert.deepEqual(shortcutAction("Escape", { prefix: "c" }), cancel);
+  assert.deepEqual(shortcutAction("Escape", { ctrl: true }), cancel);
+  assert.deepEqual(shortcutAction("Escape", { meta: true }), cancel);
+  assert.deepEqual(shortcutAction("Escape", { alt: true }), cancel);
+  // Alt belongs to back and forward only.
+  assert.deepEqual(shortcutAction("c", { alt: true }), { action: null, prefix: null });
+  assert.deepEqual(shortcutAction("a", { alt: true, prefix: "c" }), { action: null, prefix: null });
+  assert.deepEqual(shortcutAction("?", { alt: true }), { action: null, prefix: null });
+  // Caps Lock or Shift does not change a letter key.
+  assert.deepEqual(shortcutAction("C"), { action: null, prefix: "c" });
+  assert.deepEqual(shortcutAction("A", { prefix: "c" }), { action: "copy-address", prefix: null });
+  // A held key is one press.
+  assert.deepEqual(shortcutAction("c", { repeat: true }), { action: null, prefix: null });
+  assert.deepEqual(shortcutAction("c", { repeat: true, prefix: "c" }), { action: null, prefix: "c" });
+  assert.deepEqual(shortcutAction("?", { repeat: true }), { action: null, prefix: null });
+  // While the list is open, only its own keys act.
+  assert.deepEqual(shortcutAction("?", { modal: true }), { action: "help", prefix: null });
+  assert.deepEqual(shortcutAction("Escape", { modal: true }), cancel);
+  assert.deepEqual(shortcutAction("c", { modal: true }), { action: null, prefix: null });
+  assert.deepEqual(shortcutAction("a", { modal: true, prefix: "c" }), { action: null, prefix: null });
+  assert.deepEqual(shortcutAction("ArrowLeft", { alt: true, modal: true }), {
+    action: null,
+    prefix: null,
+  });
 });
 
 test("restore_state_try_catch", async () => {
@@ -323,6 +435,11 @@ test("restore_state_try_catch", async () => {
   assert.ok(![...session.store.values()].some((value) => value.includes("token-a")));
   // A stored session without a usable image is no session.
   saveSession(session, "token-a", { image: { fileName: "kernel" }, location: "0x10" });
+  assert.equal(loadSession(session, "token-a"), null);
+  // Sections that are not objects with a name are no usable image either.
+  saveSession(session, "token-a", { image: { ...image, sections: [null] }, location: "0x10" });
+  assert.equal(loadSession(session, "token-a"), null);
+  saveSession(session, "token-a", { image: { ...image, sections: [{ name: 5 }] }, location: "0x10" });
   assert.equal(loadSession(session, "token-a"), null);
   // A stored location that is no address is dropped.
   saveSession(session, "token-a", { image, location: "<script>" });
