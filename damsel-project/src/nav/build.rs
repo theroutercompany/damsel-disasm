@@ -167,7 +167,8 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
     let mut functions: BTreeMap<u64, Function> = BTreeMap::new();
     let mut renames: Vec<(u64, String)> = Vec::new();
     let mut bounds: Vec<(u64, u64)> = Vec::new();
-    let mut bound_text: HashMap<u64, String> = HashMap::new();
+    let mut bound_text: HashMap<u64, (u64, String)> = HashMap::new();
+    let mut spellings = false;
     let mut strings: BTreeMap<u64, (String, u64)> = BTreeMap::new();
     let mut string_class: HashMap<u64, String> = HashMap::new();
     let mut xrefs: Vec<Xref> = Vec::new();
@@ -196,6 +197,9 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
         let object_key = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
         let kind = row.get_ref(2)?.as_str().map_err(rusqlite::Error::from)?;
         let payload = row.get_ref(3)?.as_str().map_err(rusqlite::Error::from)?;
+        if object_kind == "function" && !is_usual_spelling(object_key) {
+            spellings = true;
+        }
         match (kind, object_kind) {
             ("xref", "instruction") => {
                 let Some(src) = parse_address(object_key) else {
@@ -234,8 +238,21 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
                 if let Some(range) = bound_range(payload) {
                     bounds.push(range);
                 }
-                if let Some(address) = parse_address(object_key) {
-                    bound_text.insert(address, payload.to_string());
+                // Of several bounds for one function the widest is
+                // shown, the first one written among equals: the rule
+                // containment follows below.
+                if let (Some(address), Some((start, end))) =
+                    (parse_address(object_key), bound_range(payload))
+                {
+                    let width = end - start;
+                    let wider = bound_text.get(&address).is_none_or(|(old, _)| width > *old);
+                    if wider {
+                        bound_text.insert(address, (width, payload.to_string()));
+                    }
+                } else if let Some(address) = parse_address(object_key) {
+                    bound_text
+                        .entry(address)
+                        .or_insert_with(|| (0, payload.to_string()));
                 }
             }
             ("string", _) => {
@@ -295,7 +312,7 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
             function.rename = Some(name);
         }
     }
-    for (address, text) in bound_text {
+    for (address, (_, text)) in bound_text {
         if let Some(function) = functions.get_mut(&address) {
             function.bound = Some(text);
         }
@@ -449,7 +466,18 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
         "INSERT INTO nav_meta (key, value) VALUES ('key', ?1)",
         [key],
     )?;
+    // A build joins every spelling of a function's address; a patch reads
+    // one object. With another spelling in the project, patches are off.
+    nav.execute(
+        "INSERT INTO nav_meta (key, value) VALUES ('patch', ?1)",
+        [if spellings { "off" } else { "on" }],
+    )?;
     Ok(())
+}
+
+/// True when `key` is the address as every producer writes it (`{:#x}`).
+pub(super) fn is_usual_spelling(key: &str) -> bool {
+    parse_address(key).is_some_and(|address| format!("{address:#x}") == key)
 }
 
 /// Read `object`'s annotations and, for a function, its name again from

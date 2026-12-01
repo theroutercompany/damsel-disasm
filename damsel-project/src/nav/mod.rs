@@ -19,8 +19,8 @@
 //! before and after its rows, and its patch moves the index from exactly
 //! the first to the second. A patch that finds any other key leaves the
 //! index alone: it is then stale and the next [`open`] rebuilds it. An
-//! index built inside a caller's open batch holds uncommitted rows and is
-//! stored without a key, so it is never taken as fresh later.
+//! index is never built inside a caller's open batch, whose rows are not
+//! committed: [`open`] succeeds there only while the index is still fresh.
 //!
 //! Addresses are stored as `address xor 2^63`, read as i64: SQLite orders
 //! that value the way the u64 address orders.
@@ -162,6 +162,17 @@ fn connect(path: &Path) -> Result<Connection, StoreError> {
     Ok(conn)
 }
 
+/// False when the last build found a function under another spelling of
+/// its address: patches would not see that object.
+fn patches(conn: &Connection) -> Result<bool, StoreError> {
+    let value: Option<String> = conn
+        .query_row("SELECT value FROM nav_meta WHERE key = 'patch'", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(value.as_deref() == Some("on"))
+}
+
 /// The key stored in the index; `None` when it has none (a new file, or
 /// tables from another layout).
 fn nav_key(conn: &Connection) -> Result<Option<String>, StoreError> {
@@ -185,15 +196,26 @@ fn ensure_at(
     path: &Path,
     force: bool,
 ) -> Result<(Nav, NavStatus), StoreError> {
+    // The caller's open batch holds rows that are not committed and may
+    // be rolled back, and the index file is shared with every reader: no
+    // build there. An index that is still fresh opens as usual.
+    let in_batch = !store.connection().is_autocommit();
+    if in_batch && (force || !path.exists()) {
+        return Err(StoreError::Io(std::io::Error::other(
+            "the navigation index cannot be built inside an open batch",
+        )));
+    }
     let conn = connect(path)?;
     if !force && nav_key(&conn)?.as_deref() == Some(store_key(store)?.as_str()) {
         return Ok((Nav { conn }, NavStatus::Fresh));
     }
-    // One read snapshot of the project for the key and every fact.
-    let snapshot = store.connection().is_autocommit();
-    if snapshot {
-        store.connection().execute_batch("BEGIN")?;
+    if in_batch {
+        return Err(StoreError::Io(std::io::Error::other(
+            "the navigation index cannot be built inside an open batch",
+        )));
     }
+    // One read snapshot of the project for the key and every fact.
+    store.connection().execute_batch("BEGIN")?;
     let result = (|| -> Result<NavStatus, StoreError> {
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let key = store_key(store)?;
@@ -202,15 +224,11 @@ fn ensure_at(
             conn.execute_batch("COMMIT")?;
             return Ok(NavStatus::Fresh);
         }
-        // Inside the caller's batch the project rows read here are not
-        // committed and may be rolled back: such an index gets no key.
-        build::build(store.connection(), &conn, if snapshot { &key } else { "" })?;
+        build::build(store.connection(), &conn, &key)?;
         conn.execute_batch("COMMIT")?;
         Ok(NavStatus::Rebuilt)
     })();
-    if snapshot {
-        let _ = store.connection().execute_batch("COMMIT");
-    }
+    let _ = store.connection().execute_batch("COMMIT");
     match result {
         Ok(status) => {
             if status == NavStatus::Rebuilt {
@@ -269,12 +287,7 @@ pub(crate) fn patch_annotation(
     // The index keys a function by its address. A patch finds the object
     // by its spelling, so another spelling of the same address is left to
     // a rebuild.
-    if object.kind() == "function"
-        && parse_address(object.key())
-            .map(|address| format!("{address:#x}"))
-            .as_deref()
-            != Some(object.key())
-    {
+    if object.kind() == "function" && !build::is_usual_spelling(object.key()) {
         return;
     }
     let _ = (|| -> Result<(), StoreError> {
@@ -284,7 +297,7 @@ pub(crate) fn patch_annotation(
         let conn = connect(&path)?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let done = (|| -> Result<(), StoreError> {
-            if nav_key(&conn)?.as_deref() != Some(before.as_str()) {
+            if nav_key(&conn)?.as_deref() != Some(before.as_str()) || !patches(&conn)? {
                 return Ok(());
             }
             build::patch_object(store.connection(), &conn, object)?;

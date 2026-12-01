@@ -284,7 +284,21 @@ pub fn remove_annotation(
         if removed == 0 {
             return Ok((false, None));
         }
-        store.retire_annotation_events_for(actor, object_id, kind, value)?;
+        if store.retire_annotation_events_for(actor, object_id, kind, value)? == 0 {
+            // Its event was retired earlier (a later rename replaced it).
+            // Every change to the annotations is in the log, so derived
+            // data can tell that the project changed.
+            store.log_annotation_event(
+                actor,
+                "annotation_removed",
+                &serde_json::json!({
+                    "object": object_id.as_str(),
+                    "kind": kind.as_str(),
+                    "value": value,
+                })
+                .to_string(),
+            )?;
+        }
         Ok((true, crate::nav::keys_of_write(store, before)))
     })?;
     if removed {

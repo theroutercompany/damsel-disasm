@@ -550,7 +550,8 @@ impl SqliteStore {
         object_id: &ObjectId,
         kind: crate::annotations::AnnotationKind,
         value: &str,
-    ) -> Result<(), StoreError> {
+    ) -> Result<usize, StoreError> {
+        let mut retired = 0;
         let mut stmt = self.conn.prepare(
             "SELECT seq, kind, payload FROM events
              WHERE (kind = 'annotation_added' AND actor = ?1)
@@ -596,8 +597,9 @@ impl SqliteStore {
                 })
                 .to_string(),
             )?;
+            retired += 1;
         }
-        Ok(())
+        Ok(retired)
     }
 
     fn intern_object(&mut self, source_id: i64, object_id: &ObjectId) -> Result<i64, StoreError> {
