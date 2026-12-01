@@ -46,6 +46,10 @@ public enum DamselServerError: LocalizedError, Equatable, Sendable {
 
 protocol DamselServerStarting: AnyObject {
     func start() async throws -> URL
+    /// Starts the server bound to the analysed project in `project`, or
+    /// without a project for nil. The binding lasts for the life of the
+    /// server.
+    func start(project: URL?) async throws -> URL
     func stop()
     /// Called, on any thread, when a server that reported ready exits
     /// without `stop()`. The argument is the tail of its stderr.
@@ -57,6 +61,11 @@ extension DamselServerStarting {
         get { nil }
         set {}
     }
+
+    /// A server that knows no projects starts as it always does.
+    func start(project: URL?) async throws -> URL {
+        try await start()
+    }
 }
 
 /// Launches and supervises `damsel-cli ui`.
@@ -67,13 +76,23 @@ extension DamselServerStarting {
 /// for the life of the process (MAC-D23), and an exit after the ready
 /// line is reported through `onUnexpectedExit` (MAC-D05). State changes
 /// are serialized by one lock; `stop()` during `start()` ends the launch.
+///
+/// A server can be bound to one analysed project (`--project`). The
+/// binding is an argument of the process, so another binding needs
+/// another process.
 public final class DamselServerProcess: @unchecked Sendable {
     static let exitOnStdinEOFVariable = "DAMSEL_UI_EXIT_ON_STDIN_EOF"
+
+    /// How long a start that ended with the exit of the server waits for
+    /// the end of its stderr, which holds the reason.
+    private static let stderrDrainLimit: DispatchTimeInterval = .milliseconds(500)
 
     private let lock = NSLock()
     private var process: Process?
     private var stdinPipe: Pipe?
     private var readyURL: URL?
+    /// The project directory of the running server, nil without one.
+    private var boundProjectPath: String?
     private var generation = 0
     private var unexpectedExitHandler: (@Sendable (String) -> Void)?
     private let stderrTail = OutputTail(capacity: 16 * 1024)
@@ -94,17 +113,41 @@ public final class DamselServerProcess: @unchecked Sendable {
         stderrTail.text
     }
 
+    /// The arguments of `damsel-cli` for a server, bound to the analysed
+    /// project in `project` when there is one.
+    static func arguments(project: URL?) -> [String] {
+        var arguments = ["ui", "--no-open", "--port", "0"]
+        if let project {
+            arguments += ["--project", project.path]
+        }
+        return arguments
+    }
+
     public func start() async throws -> URL {
+        try await start(project: nil)
+    }
+
+    /// Starts the server bound to the analysed project in `project`, or
+    /// without a project for nil. A server that runs with another
+    /// binding is stopped first. The server refuses a directory that is
+    /// not an analysed project: it exits before its ready line, and the
+    /// start throws `terminatedBeforeReady` with the text of its stderr.
+    public func start(project: URL?) async throws -> URL {
         if let externalURL = externalBaseURL() {
             lock.withLock { readyURL = externalURL }
             return externalURL
         }
 
+        let bindingChanged = lock.withLock { self.process != nil && boundProjectPath != project?.path }
+        if bindingChanged {
+            stop()
+        }
         let (running, launchGeneration): (URL?, Int) = lock.withLock {
             if let readyURL = self.readyURL, self.process?.isRunning == true {
                 return (readyURL, generation)
             }
             generation += 1
+            boundProjectPath = project?.path
             return (nil, generation)
         }
         if let running {
@@ -114,7 +157,7 @@ public final class DamselServerProcess: @unchecked Sendable {
         let executable = try resolveExecutable()
         let process = Process()
         process.executableURL = executable
-        process.arguments = ["ui", "--no-open", "--port", "0"]
+        process.arguments = Self.arguments(project: project)
         var environment = ProcessInfo.processInfo.environment
         environment[Self.exitOnStdinEOFVariable] = "1"
         process.environment = environment
@@ -128,10 +171,12 @@ public final class DamselServerProcess: @unchecked Sendable {
 
         let tail = stderrTail
         tail.reset()
+        let stderrEnded = DispatchSemaphore(value: 0)
         stderr.fileHandleForReading.readabilityHandler = { handle in
             let chunk = handle.availableData
             if chunk.isEmpty {
                 handle.readabilityHandler = nil
+                stderrEnded.signal()
             } else {
                 tail.append(chunk)
             }
@@ -150,7 +195,7 @@ public final class DamselServerProcess: @unchecked Sendable {
                     }
                 }
                 process.terminationHandler = { [weak self] exited in
-                    coordinator.failFromTermination()
+                    coordinator.failFromTermination(afterEndOf: stderrEnded, within: DamselServerProcess.stderrDrainLimit)
                     self?.handleExit(of: exited)
                 }
 
@@ -359,7 +404,16 @@ private final class ServerStartupCoordinator: @unchecked Sendable {
         finish(.success(url))
     }
 
-    func failFromTermination() {
+    /// Fails a start that has not ended yet. The server writes the
+    /// reason of an early exit to stderr, and the exit can be seen before
+    /// those bytes are read, so the end of stderr is awaited first, for
+    /// at most `limit`.
+    func failFromTermination(afterEndOf stderrEnded: DispatchSemaphore, within limit: DispatchTimeInterval) {
+        let pending = lock.withLock { !completed }
+        guard pending else {
+            return
+        }
+        _ = stderrEnded.wait(timeout: .now() + limit)
         finish(.failure(DamselServerError.terminatedBeforeReady(stderrTail.text)))
     }
 
