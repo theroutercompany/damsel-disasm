@@ -678,15 +678,12 @@ fn search_from_index(index: &Nav, query: &SearchQuery<'_>) -> Result<Vec<Candida
             // A readable name differs from the raw one only for a Swift
             // name (`$s` or `_$s` first), so these are all the names that
             // can match by their readable form alone.
-            if !query.raw_names {
-                for kind in [NameKind::Function, NameKind::Symbol, NameKind::Import] {
-                    if !name_kinds.contains(&kind) {
-                        continue;
-                    }
-                    for hit in index.search_names_raw("$s", Some(kind), usize::MAX)? {
-                        if !hit.name.contains(literal) {
-                            candidates.push(name_candidate(hit.kind, hit.name, hit.address));
-                        }
+            // One scan of the name table for all kinds.
+            let readable = |kind: NameKind| kind != NameKind::Section && name_kinds.contains(&kind);
+            if !query.raw_names && name_kinds.iter().any(|kind| readable(*kind)) {
+                for hit in index.search_names_raw("$s", None, usize::MAX)? {
+                    if readable(hit.kind) && !hit.name.contains(literal) {
+                        candidates.push(name_candidate(hit.kind, hit.name, hit.address));
                     }
                 }
             }
