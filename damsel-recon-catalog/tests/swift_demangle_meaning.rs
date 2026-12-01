@@ -138,7 +138,23 @@ fn plain_declarations_are_unchanged() {
             "_$ss26DefaultStringInterpolationV13appendLiteralyySSF",
             Some("Swift.DefaultStringInterpolation.appendLiteral"),
         ),
+        // Two generic parameters: the space in `<A, B>` is no label.
+        ("$s6Review3fooyyx_q_tr0_lF", Some("Review.foo<A, B>")),
     ]);
+    let generic = swift::demangle("$s6Review3fooyyx_q_tr0_lF").unwrap();
+    assert!(!generic.is_thunk);
+    assert_eq!(generic.module, "Review");
+    assert_eq!(generic.name, "foo");
+}
+
+/// A method whose name is also an accessor name is still the method.
+#[test]
+fn method_named_like_an_accessor_keeps_its_name() {
+    let method = swift::demangle("$s6Review6ReaderV4readyyF").unwrap();
+    assert_eq!(method.display, "Review.Reader.read");
+    assert_eq!(method.name, "read");
+    let getter = swift::demangle("_$sSa5countSivg").unwrap();
+    assert_eq!(getter.name, "count");
 }
 
 /// Text that is not a Swift mangling has no reading.
