@@ -16,6 +16,11 @@ GitHub prerelease conventions:
   recovered function is a function seed (`call_target`) when nothing
   else covers it. A program with no symbol table and no `.eh_frame`,
   with or without section headers, now gets functions and bounds.
+- Pseudocode labels: a `goto` that stays inside the function reads
+  `goto L_<address>;` and the listing has one `L_<address>:` line where
+  that block starts. A `goto` that still reads `sub_<address>` goes to
+  an address that is not the start of a block in the listing: out of
+  the function, or into the middle of one of its blocks.
 - A project records which bytes it was made from: `analyze` of an ELF
   file or a Mach-O file stores `sha256:<hex>` in the source's
   `content_hash` (the whole ELF file; the analyzed slice of a Mach-O
