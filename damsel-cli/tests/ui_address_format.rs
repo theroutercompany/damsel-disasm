@@ -424,8 +424,7 @@ fn cli_json_stays_numeric() {
 #[test]
 fn rows_carry_labels() {
     let server = UiServer::spawn();
-    let bytes =
-        std::fs::read(repo_root().join("fixtures/bin/arm64-symbolized")).expect("fixture");
+    let bytes = std::fs::read(repo_root().join("fixtures/bin/arm64-symbolized")).expect("fixture");
     let upload = server.upload("arm64-symbolized", bytes);
     let image_id = upload["imageId"].as_str().expect("image id");
 

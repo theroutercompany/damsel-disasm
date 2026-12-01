@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher as _, RandomState};
 use std::io::{self, Read as _, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// How long in-flight requests may run after a shutdown signal before
 /// the server stops anyway.
@@ -71,6 +71,7 @@ struct StoreInner {
 
 struct StoredImage {
     image: Arc<BinaryImage>,
+    labels: Arc<OnceLock<output::RowLabels>>,
     digest: u64,
     len: usize,
     last_used: u64,
@@ -79,6 +80,32 @@ struct StoredImage {
 #[derive(Clone)]
 struct StoredImageHandle {
     image: Arc<BinaryImage>,
+    labels: Arc<OnceLock<output::RowLabels>>,
+}
+
+impl StoredImage {
+    fn handle(&self) -> StoredImageHandle {
+        StoredImageHandle {
+            image: Arc::clone(&self.image),
+            labels: Arc::clone(&self.labels),
+        }
+    }
+}
+
+impl StoredImageHandle {
+    /// The image's symbol names by address. Built on first use and kept for
+    /// as long as the image is stored.
+    fn labels(&self) -> &output::RowLabels {
+        self.labels.get_or_init(|| {
+            output::RowLabels::new(
+                self.image
+                    .symbols()
+                    .iter()
+                    .filter(|symbol| symbol.defined && !symbol.name.is_empty())
+                    .map(|symbol| (symbol.address, symbol.name.clone())),
+            )
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -343,12 +370,7 @@ impl ImageStore {
                 && stored.image.file_bytes() == bytes
         })?;
         stored.last_used = now;
-        Some((
-            image_id.clone(),
-            StoredImageHandle {
-                image: Arc::clone(&stored.image),
-            },
-        ))
+        Some((image_id.clone(), stored.handle()))
     }
 
     fn insert(&self, image: BinaryImage, digest: u64, len: usize) -> (String, StoredImageHandle) {
@@ -358,15 +380,15 @@ impl ImageStore {
         inner.clock += 1;
         let now = inner.clock;
         inner.total_bytes += len;
-        inner.images.insert(
-            image_id.clone(),
-            StoredImage {
-                image: Arc::clone(&image),
-                digest,
-                len,
-                last_used: now,
-            },
-        );
+        let stored = StoredImage {
+            image,
+            labels: Arc::new(OnceLock::new()),
+            digest,
+            len,
+            last_used: now,
+        };
+        let handle = stored.handle();
+        inner.images.insert(image_id.clone(), stored);
         while inner.images.len() > MAX_STORED_IMAGES
             || (inner.total_bytes > MAX_STORED_IMAGE_BYTES && inner.images.len() > 1)
         {
@@ -383,7 +405,7 @@ impl ImageStore {
                 inner.total_bytes -= evicted.len;
             }
         }
-        (image_id, StoredImageHandle { image })
+        (image_id, handle)
     }
 
     fn get(&self, image_id: &str) -> Option<StoredImageHandle> {
@@ -392,9 +414,7 @@ impl ImageStore {
         let now = inner.clock;
         inner.images.get_mut(image_id).map(|stored| {
             stored.last_used = now;
-            StoredImageHandle {
-                image: Arc::clone(&stored.image),
-            }
+            stored.handle()
         })
     }
 }
@@ -1572,6 +1592,7 @@ async fn disassemble_image(
             include_values: request.options.include_value_flow,
         },
         false,
+        stored.labels(),
     );
     Ok(json_body(StatusCode::OK, body))
 }
