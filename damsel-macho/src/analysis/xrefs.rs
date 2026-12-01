@@ -48,6 +48,12 @@ const MAX_CHUNK_BYTES: u64 = 256 * 1024;
 
 /// Harvest xref facts for the given seeded function addresses (sorted
 /// ascending by the caller; deduplicated here).
+///
+/// Chunks decode in groups, and a group's facts are written while the
+/// next group decodes, so memory holds two groups of decoded instructions
+/// and not the whole image. When a chunk fails to decode, the facts of
+/// the groups before it are already in the store: run the pass inside a
+/// batch and roll the batch back on an error.
 pub fn harvest_xrefs(
     store: &mut impl TypedStore,
     image: &damsel_core::BinaryImage,
@@ -55,6 +61,41 @@ pub fn harvest_xrefs(
     function_addresses: &[u64],
     analyzer_version: &str,
 ) -> Result<XrefOutcome, XrefError> {
+    let annotation_index = AnnotationIndex::build(image);
+    let chunks = plan_chunks(image, function_addresses);
+    let mut writer = XrefWriter::new(source_id, analyzer_version);
+    std::thread::scope(|scope| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(0);
+        let (chunks, annotation_index) = (&chunks, &annotation_index);
+        scope.spawn(move || {
+            decode_groups(image, annotation_index, chunks, |group| {
+                sender.send(group).is_ok()
+            });
+        });
+        // Leaving the loop early drops the receiver, which stops the
+        // decoder at its next send.
+        for group in receiver {
+            writer.write_group(store, group?)?;
+        }
+        Ok::<_, XrefError>(())
+    })?;
+    Ok(writer.outcome)
+}
+
+/// One decode chunk: `(start, end, function windows merged into it)`.
+pub(crate) type XrefChunk = (u64, u64, usize);
+
+/// One group of chunks with their decoded instructions, in chunk order.
+pub(crate) type DecodedGroup = Vec<(XrefChunk, damsel_core::DisassemblyResultV2)>;
+
+/// Plan the decode chunks of the xref pass: every seed inside an
+/// executable section starts a window that runs to the next seed or the
+/// end of the section, and consecutive windows merge into one chunk up to
+/// [`MAX_CHUNK_BYTES`].
+pub(crate) fn plan_chunks(
+    image: &damsel_core::BinaryImage,
+    function_addresses: &[u64],
+) -> Vec<XrefChunk> {
     let mut addresses: Vec<u64> = function_addresses.to_vec();
     addresses.sort_unstable();
     addresses.dedup();
@@ -66,18 +107,7 @@ pub fn harvest_xrefs(
         .map(|s| (s.address, s.address.saturating_add(s.size)))
         .collect();
 
-    let provenance = FactProvenance::analyzer(PASS, analyzer_version);
-    let annotation_index = AnnotationIndex::build(image);
-    let mut outcome = XrefOutcome {
-        function_windows: 0,
-        instructions: 0,
-        xref_count: 0,
-    };
-
-    // Plan chunks, decode them in parallel, emit facts serially in chunk
-    // order — fact order (and therefore canonical exports) stays identical
-    // to the serial pass while the decode work spreads across cores.
-    let mut chunks: Vec<(u64, u64, usize)> = Vec::new();
+    let mut chunks: Vec<XrefChunk> = Vec::new();
     let mut index = 0usize;
     while index < addresses.len() {
         let address = addresses[index];
@@ -111,48 +141,108 @@ pub fn harvest_xrefs(
         chunks.push((address, end, next - index));
         index = next;
     }
+    chunks
+}
 
-    let decoded: Vec<damsel_core::DisassemblyResultV2> = chunks
-        .par_iter()
-        .map(|&(address, end, _window_count)| {
-            let request = DisassemblyRequestV2 {
-                target: DisassemblyTarget::Address(address),
-                range: Some(address..end),
-                limit: DisassemblyLimit::Unlimited,
-                options: DisassemblyOptions {
-                    include_annotations: true,
-                    include_value_flow: true,
-                },
-            };
-            disassemble_v2_with_index(image, &annotation_index, &request)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    for (&(_address, _end, window_count), result) in chunks.iter().zip(&decoded) {
-        outcome.function_windows += window_count;
-        outcome.instructions += result.instructions.len();
-        for instruction in &result.instructions {
-            let mut emitted_here = 0usize;
-            for reference in &instruction.references {
-                let Some((kind, target_object)) = classify_reference(reference) else {
-                    continue;
+/// Decode `chunks` in groups of one chunk per worker thread, each group
+/// in parallel, and hand every group to `deliver` in chunk order. Stops
+/// after the first group that fails to decode (delivered as the error) or
+/// when `deliver` returns false.
+pub(crate) fn decode_groups(
+    image: &damsel_core::BinaryImage,
+    annotation_index: &AnnotationIndex,
+    chunks: &[XrefChunk],
+    mut deliver: impl FnMut(Result<DecodedGroup, MachoError>) -> bool,
+) {
+    for group in chunks.chunks(rayon::current_num_threads().max(1)) {
+        let decoded: Result<DecodedGroup, MachoError> = group
+            .par_iter()
+            .map(|&chunk| {
+                let (address, end, _window_count) = chunk;
+                let request = DisassemblyRequestV2 {
+                    target: DisassemblyTarget::Address(address),
+                    range: Some(address..end),
+                    limit: DisassemblyLimit::Unlimited,
+                    options: DisassemblyOptions {
+                        include_annotations: true,
+                        include_value_flow: true,
+                    },
                 };
-                let object = ObjectId::new("instruction", format!("{:#x}", instruction.address));
-                let payload = format!("{kind}|to={target_object}");
-                store.put_fact(AnalysisFact {
-                    source_id,
-                    object_id: Some(object),
-                    kind: FactKind::new("xref"),
-                    payload,
-                    confidence: Confidence::Strong,
-                    provenance: provenance.clone(),
-                })?;
-                emitted_here += 1;
-            }
-            outcome.xref_count += emitted_here;
+                disassemble_v2_with_index(image, annotation_index, &request)
+                    .map(|result| (chunk, result))
+            })
+            .collect();
+        let failed = decoded.is_err();
+        if !deliver(decoded) || failed {
+            return;
         }
     }
-    Ok(outcome)
+}
+
+/// Direct call targets among the references of a decoded group: the
+/// addresses its `call|to=function:` facts name.
+pub(crate) fn call_targets(group: &DecodedGroup, targets: &mut Vec<u64>) {
+    for (_chunk, result) in group {
+        for instruction in &result.instructions {
+            for reference in &instruction.references {
+                if let Reference::Call { target } = reference {
+                    targets.push(*target);
+                }
+            }
+        }
+    }
+}
+
+/// Writes the xref facts of decoded groups, in the order given.
+pub(crate) struct XrefWriter {
+    source_id: i64,
+    provenance: FactProvenance,
+    pub(crate) outcome: XrefOutcome,
+}
+
+impl XrefWriter {
+    pub(crate) fn new(source_id: i64, analyzer_version: &str) -> Self {
+        Self {
+            source_id,
+            provenance: FactProvenance::analyzer(PASS, analyzer_version),
+            outcome: XrefOutcome {
+                function_windows: 0,
+                instructions: 0,
+                xref_count: 0,
+            },
+        }
+    }
+
+    pub(crate) fn write_group(
+        &mut self,
+        store: &mut impl TypedStore,
+        group: DecodedGroup,
+    ) -> Result<(), damsel_project::StoreError> {
+        for ((_address, _end, window_count), result) in &group {
+            self.outcome.function_windows += window_count;
+            self.outcome.instructions += result.instructions.len();
+            for instruction in &result.instructions {
+                for reference in &instruction.references {
+                    let Some((kind, target_object)) = classify_reference(reference) else {
+                        continue;
+                    };
+                    let object =
+                        ObjectId::new("instruction", format!("{:#x}", instruction.address));
+                    let payload = format!("{kind}|to={target_object}");
+                    store.put_fact(AnalysisFact {
+                        source_id: self.source_id,
+                        object_id: Some(object),
+                        kind: FactKind::new("xref"),
+                        payload,
+                        confidence: Confidence::Strong,
+                        provenance: self.provenance.clone(),
+                    })?;
+                    self.outcome.xref_count += 1;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Map engine references onto the canonical (kind, target-object-id)
