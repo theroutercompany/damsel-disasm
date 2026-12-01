@@ -661,6 +661,37 @@ fn index_stays_out_of_the_project_store() {
     assert_eq!(nav_tables, 0);
 }
 
+/// A new index file is switched to WAL by whoever opens it first. SQLite
+/// answers "busy" to that switch at once while another connection has the
+/// file open, so the open has to wait for it itself.
+#[test]
+fn concurrent_first_opens_wait_for_a_busy_file() {
+    const THREADS: usize = 8;
+    for round in 0..80 {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, store) = project(dir.path());
+        drop(store);
+        let start = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let workers: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let db = db.clone();
+                let start = std::sync::Arc::clone(&start);
+                std::thread::spawn(move || {
+                    let store = open_store(&db, Create::Existing, &meta()).unwrap();
+                    start.wait();
+                    nav::open(&store).map(|(index, _)| index.function_count(None).unwrap())
+                })
+            })
+            .collect();
+        for worker in workers {
+            match worker.join().unwrap() {
+                Ok(count) => assert_eq!(count, 41),
+                Err(error) => panic!("round {round}: an open failed: {error:?}"),
+            }
+        }
+    }
+}
+
 #[test]
 fn concurrent_opens_build_once_each_gets_an_index() {
     let dir = tempfile::tempdir().unwrap();
