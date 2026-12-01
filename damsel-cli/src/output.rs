@@ -474,7 +474,7 @@ impl RowLabels {
     }
 
     /// The names at `address`, sorted.
-    fn at(&self, address: u64) -> impl Iterator<Item = &str> {
+    pub(crate) fn at(&self, address: u64) -> impl Iterator<Item = &str> {
         let start = self.entries.partition_point(|(at, _)| *at < address);
         self.entries[start..]
             .iter()
