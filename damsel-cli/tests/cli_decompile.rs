@@ -1000,3 +1000,83 @@ fn elf_window_stops_at_the_symbol_extent() {
         "checked_div's code in early_return: {addresses:x?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// CLI-D46: an unknown ELF name reads only the annotations
+// ---------------------------------------------------------------------------
+
+/// Add a seed and a bound fact to the project of `target` whose payloads
+/// cannot be read back: their bytes in `project.db` are rewritten to
+/// invalid UTF-8, so any read of the seed or bound facts fails.
+fn with_unreadable_seed_and_bound(target: &Path) {
+    use damsel_project::{
+        AnalysisFact, AnalysisProjectMeta, Confidence, Create, FactKind, FactProvenance, ObjectId,
+        ProjectId, ProjectStore, TypedStore, open_store,
+    };
+    // Sorts after every other payload before and after the rewrite, so
+    // the payload indexes stay ordered.
+    const MARK: &[u8] = &[0x7f; 32];
+    let name = target.file_name().unwrap().to_str().unwrap();
+    let db = target.with_file_name(format!("{name}.damsel/project.db"));
+    let probe = AnalysisProjectMeta {
+        project_id: ProjectId::new("probe"),
+        name: name.to_string(),
+        analyzer_version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    {
+        let mut store = open_store(&db, Create::Existing, &probe).unwrap();
+        let source_id = store.sources().unwrap()[0].source_id;
+        for kind in ["seed", "function_bound"] {
+            store
+                .put_fact(AnalysisFact {
+                    source_id,
+                    object_id: Some(ObjectId::new("function", "0x201000")),
+                    kind: FactKind::new(kind),
+                    payload: String::from_utf8(MARK.to_vec()).unwrap(),
+                    confidence: Confidence::Inferred,
+                    provenance: FactProvenance::analyzer("test_v1", "test"),
+                })
+                .unwrap();
+        }
+    }
+    // Closing the last connection checkpoints the WAL into `project.db`.
+    let wal = db.with_file_name("project.db-wal");
+    assert!(
+        !std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0),
+        "the WAL is checkpointed"
+    );
+    let mut bytes = std::fs::read(&db).unwrap();
+    let mut rewritten = 0;
+    let mut at = 0;
+    while let Some(offset) = bytes[at..].windows(MARK.len()).position(|w| w == MARK) {
+        let start = at + offset;
+        bytes[start..start + MARK.len()].fill(0xff);
+        at = start + MARK.len();
+        rewritten += 1;
+    }
+    assert!(rewritten >= 2, "both payloads are in project.db");
+    std::fs::write(&db, bytes).unwrap();
+
+    // Any read of the seeds or bounds now fails.
+    let out = decompile_text(target, &["--function", "sum_to"]);
+    assert_eq!(error_code(&out), "store_error", "{out:?}");
+}
+
+#[test]
+fn unknown_elf_name_reads_only_the_annotations() {
+    // No symbol and no rename has the name: the error comes from the
+    // annotations alone, without reading the seeds and bounds.
+    let target = analyzed_fixture("elf-x86_64-sample", "unknown-name");
+    annotate_rename(&target, "sum_to", "renamed_sum");
+    with_unreadable_seed_and_bound(&target);
+    let out = decompile_text(&target, &["--function", "no_such_function"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(error_code(&out), "function_not_found", "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("no_such_function"), "{stderr}");
+    assert!(out.stdout.is_empty());
+
+    // A rename's name still needs the seeds (and so fails here).
+    let out = decompile_text(&target, &["--function", "renamed_sum"]);
+    assert_eq!(error_code(&out), "store_error", "{out:?}");
+}
