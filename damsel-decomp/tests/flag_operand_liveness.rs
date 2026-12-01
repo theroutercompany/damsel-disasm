@@ -118,3 +118,36 @@ fn unrelated_write_before_the_branch_keeps_the_condition() {
     let line = x86_condition_line(&[0x83, 0xf8, 0x01, 0xb9, 0x02, 0x00, 0x00, 0x00], 0x74);
     assert_condition(&line, "eax == 0x1");
 }
+
+const CMP_W0_W1_LSL2: [u8; 4] = [0x1f, 0x08, 0x01, 0x6b]; // cmp w0, w1, lsl #2
+const SUB_W0_W0_W2_LSL3: [u8; 4] = [0x00, 0x0c, 0x02, 0x4b]; // sub w0, w0, w2, lsl #3
+const SUB_W0_W0_W1_LSL2: [u8; 4] = [0x00, 0x08, 0x01, 0x4b]; // sub w0, w0, w1, lsl #2
+const SUBS_X8_X8_X9_LSL2: [u8; 4] = [0x08, 0x09, 0x09, 0xeb]; // subs x8, x8, x9, lsl #2
+const CMP_X26_4: [u8; 4] = [0x5f, 0x13, 0x00, 0xf1]; // cmp x26, #4
+const CMP_X8_4: [u8; 4] = [0x1f, 0x11, 0x00, 0xf1]; // cmp x8, #4
+const SMULH_X8_X9_X10: [u8; 4] = [0x28, 0x7d, 0x4a, 0x9b]; // smulh x8, x9, x10
+
+#[test]
+fn another_subtraction_over_the_operand_is_not_the_flags_result() {
+    // The compare has a shifted operand the lift does not model. The
+    // `sub` after it has a different shifted operand: w0 does not hold
+    // the compared difference, so `w0 == 0` would be wrong.
+    let line = arm64_condition_line(&[CMP_W0_W1_LSL2, SUB_W0_W0_W2_LSL3], B_EQ);
+    assert_condition(&line, "flags:b.eq");
+    // The same shifted operand: w0 holds exactly the compared difference.
+    let line = arm64_condition_line(&[CMP_W0_W1_LSL2, SUB_W0_W0_W1_LSL2], B_EQ);
+    assert_condition(&line, "w0 == 0");
+    // One instruction that sets flags and writes its operand.
+    let line = arm64_condition_line(&[SUBS_X8_X8_X9_LSL2], B_NE);
+    assert_condition(&line, "x8 != 0");
+}
+
+#[test]
+fn unmodelled_instruction_kills_only_what_it_writes() {
+    // `smulh` has no modelled semantics; the lift still records that it
+    // writes x8. A compare of x26 stays resolved, a compare of x8 does not.
+    let line = arm64_condition_line(&[CMP_X26_4, SMULH_X8_X9_X10], B_LT);
+    assert_condition(&line, "x26 < 0x4");
+    let line = arm64_condition_line(&[CMP_X8_4, SMULH_X8_X9_X10], B_LT);
+    assert_condition(&line, "flags:b.lt");
+}
