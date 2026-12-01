@@ -53,15 +53,22 @@ optional layer over the static model.
 
 ## Build versus reuse
 
-The rule: use an existing tool, or its output, wherever it does the job.
-Decades of work are in those tools, and `damsel` does not set out to
-rebuild them. Depending on an installed tool is acceptable: "it would
-remove a dependency" is not a reason to build. Build natively only where
-a feature needs something no existing tool provides, and say what.
+The test is the same in both directions: every component records a
+concrete reason for its choice.
 
-The work that belongs to `damsel` is what makes a program easier to
-understand: joining what happens at run time to the static analysis, and
-the views on that join.
+- **Reuse** when an existing tool does the job. Decades of work are in
+  these tools, and `damsel` does not assume that something written from
+  scratch beats them.
+- **Build** when the thing is new, promising and likely to pay back as
+  a base for later features, and the record says concretely why.
+
+Neither is the default answer, and neither is forbidden. Two reasons do
+not count on their own: "it removes a dependency" and "the tool may not
+be installed". A missing tool is a typed error with the install hint.
+
+The work that most clearly belongs to `damsel` is what makes a program
+easier to understand: joining what happens at run time to the static
+analysis, and the views on that join.
 
 | Need | Choice | Reason |
 |---|---|---|
@@ -82,20 +89,20 @@ call; with only the memory-mapping calls selected (25 stops) the run was
 as fast as untraced. The filtered mode is therefore no reason to write a
 tracer.
 
-A native collector is justified only when a feature needs something the
-tools above cannot do, shown on a concrete case. The cases known today:
+Building a collector in `damsel` is open under the same test. The
+concrete cases known today, none of which has been met yet:
 
 1. **Acting at the stop, where the scripting route falls short.** A
    logger such as `strace` records a call but cannot read the target's
    memory at that instant. `frida`, `lldb` and `gdb` can, and are tried
    first. A hook in a library wrapper does not see a system call made
    directly, and a process can have only one `ptrace` tracer, so a
-   debugger and `strace` cannot share a session. If a feature runs into
-   those limits, that is the concrete reason.
+   debugger and `strace` cannot share a session. A feature that runs
+   into those limits has its reason.
 2. **Rates at which per-call text and per-call stacks cost too much**,
    shown by a measurement.
-
-A tool that is not installed is not such a case.
+3. **Something no tool offers** that later features would build on. It
+   is recorded here, with its reason, when it is proposed.
 
 Costs accepted with reuse: the output of `strace` is text that changes a
 little between versions, so the importer states which versions it was
