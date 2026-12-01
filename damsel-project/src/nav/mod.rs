@@ -8,12 +8,13 @@
 //! missing or stale index is rebuilt, never reported as an error.
 //!
 //! Freshness: the index stores the key of the project state it was built
-//! from ([`store_key`]): the highest event seq, the highest fact id, the
-//! project id, the source hashes, the analyzer version and the schema
-//! versions. Every annotation write logs an event in the same transaction
-//! as its fact, so the key changes with it. Code that replaces facts
-//! without an event (an analysis run) must call [`rebuild`] when it is
-//! done.
+//! from ([`store_key`]): the highest event seq, the project id, the
+//! source hashes, the analyzer version and the schema versions. Fact ids
+//! are not part of it: facts that no index table holds are written
+//! without an event and must not cost a rebuild. Every annotation write
+//! logs an event in the same transaction as its fact, so the key changes
+//! with it. Code that replaces facts without an event (an analysis run)
+//! must call [`rebuild`] when it is done.
 //!
 //! An annotation write reads the key twice inside its own transaction,
 //! before and after its rows, and its patch moves the index from exactly
@@ -88,9 +89,6 @@ pub fn nav_path(store: &SqliteStore) -> Option<PathBuf> {
 pub(crate) fn store_key(store: &SqliteStore) -> Result<String, StoreError> {
     let conn = store.connection();
     let seq: i64 = conn.query_row("SELECT ifnull(max(seq), 0) FROM events", [], |r| r.get(0))?;
-    let facts: i64 = conn.query_row("SELECT ifnull(max(fact_id), 0) FROM facts", [], |r| {
-        r.get(0)
-    })?;
     let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let meta = |key: &str| -> Result<String, StoreError> {
         Ok(conn
@@ -109,7 +107,7 @@ pub(crate) fn store_key(store: &SqliteStore) -> Result<String, StoreError> {
         |r| r.get(0),
     )?;
     Ok(format!(
-        "nav={NAV_SCHEMA}|build={}|store={user_version}|project={}|analyzer={}|sources={sources}|facts={facts}|seq={seq}",
+        "nav={NAV_SCHEMA}|build={}|store={user_version}|project={}|analyzer={}|sources={sources}|seq={seq}",
         env!("CARGO_PKG_VERSION"),
         meta("project_id")?,
         meta("analyzer_version")?,
