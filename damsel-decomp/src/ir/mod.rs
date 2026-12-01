@@ -165,6 +165,80 @@ fn printable_callee_name(name: &str) -> bool {
             .any(|reserved| name.starts_with(reserved))
 }
 
+/// Width of a load or store in bytes, and whether a load sign-extends.
+/// `bytes == 0` means the lift does not know the width.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemAccess {
+    pub bytes: u8,
+    pub signed: bool,
+}
+
+impl MemAccess {
+    /// An access whose width the lift does not know.
+    pub const UNKNOWN: Self = Self {
+        bytes: 0,
+        signed: false,
+    };
+
+    pub const fn unsigned(bytes: u8) -> Self {
+        Self {
+            bytes,
+            signed: false,
+        }
+    }
+
+    pub const fn signed(bytes: u8) -> Self {
+        Self {
+            bytes,
+            signed: true,
+        }
+    }
+
+    /// The C integer type of the accessed value, when the width has one.
+    pub fn c_type(self) -> Option<&'static str> {
+        Some(match (self.bytes, self.signed) {
+            (1, false) => "uint8_t",
+            (2, false) => "uint16_t",
+            (4, false) => "uint32_t",
+            (8, false) => "uint64_t",
+            (16, false) => "uint128_t",
+            (1, true) => "int8_t",
+            (2, true) => "int16_t",
+            (4, true) => "int32_t",
+            (8, true) => "int64_t",
+            _ => return None,
+        })
+    }
+
+    /// Bytes the emulator reads or writes: the width, or 8 when unknown
+    /// or wider than a register value.
+    pub(crate) fn emulated_bytes(self) -> usize {
+        match self.bytes {
+            1 | 2 | 4 => usize::from(self.bytes),
+            _ => 8,
+        }
+    }
+
+    /// The value a load of `raw` (little-endian bytes of this width,
+    /// zero-padded) leaves in `destination`.
+    pub(crate) fn extend(self, raw: u64, destination: &str) -> u64 {
+        let bits = self.emulated_bytes() as u32 * 8;
+        if !self.signed || bits >= 64 {
+            return raw;
+        }
+        let extended = (((raw << (64 - bits)) as i64) >> (64 - bits)) as u64;
+        // A 32-bit arm64 destination keeps 32 bits.
+        let narrow = destination
+            .strip_prefix('w')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if narrow {
+            extended & 0xffff_ffff
+        } else {
+            extended
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IrStatement {
     Assign {
@@ -174,10 +248,14 @@ pub enum IrStatement {
     Load {
         destination: String,
         address: IrExpr,
+        #[serde(default)]
+        access: MemAccess,
     },
     Store {
         address: IrExpr,
         value: IrExpr,
+        #[serde(default)]
+        access: MemAccess,
     },
     Call {
         target: IrCallTarget,
