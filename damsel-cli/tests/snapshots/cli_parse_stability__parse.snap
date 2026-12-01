@@ -474,6 +474,10 @@ Cli {
         section: None,
         name: None,
         sort: None,
+        regex: false,
+        ignore_case: false,
+        smart_case: false,
+        raw_names: false,
     },
 }
 
@@ -494,6 +498,10 @@ Cli {
         sort: Some(
             Address,
         ),
+        regex: false,
+        ignore_case: false,
+        smart_case: false,
+        raw_names: false,
     },
 }
 
@@ -510,6 +518,10 @@ Cli {
         sort: Some(
             Name,
         ),
+        regex: false,
+        ignore_case: false,
+        smart_case: false,
+        raw_names: false,
     },
 }
 
@@ -526,6 +538,110 @@ Cli {
         sort: Some(
             Size,
         ),
+        regex: false,
+        ignore_case: false,
+        smart_case: false,
+        raw_names: false,
+    },
+}
+
+$ damsel-cli symbols path --name name --regex --ignore-case
+Cli {
+    format: Text,
+    pretty: false,
+    command: Symbols {
+        path: "path",
+        defined: false,
+        global: false,
+        section: None,
+        name: Some(
+            "name",
+        ),
+        sort: None,
+        regex: true,
+        ignore_case: true,
+        smart_case: false,
+        raw_names: false,
+    },
+}
+
+$ damsel-cli symbols path --name name -i
+Cli {
+    format: Text,
+    pretty: false,
+    command: Symbols {
+        path: "path",
+        defined: false,
+        global: false,
+        section: None,
+        name: Some(
+            "name",
+        ),
+        sort: None,
+        regex: false,
+        ignore_case: true,
+        smart_case: false,
+        raw_names: false,
+    },
+}
+
+$ damsel-cli symbols path --name name --smart-case
+Cli {
+    format: Text,
+    pretty: false,
+    command: Symbols {
+        path: "path",
+        defined: false,
+        global: false,
+        section: None,
+        name: Some(
+            "name",
+        ),
+        sort: None,
+        regex: false,
+        ignore_case: false,
+        smart_case: true,
+        raw_names: false,
+    },
+}
+
+$ damsel-cli symbols path --name name -S --regex
+Cli {
+    format: Text,
+    pretty: false,
+    command: Symbols {
+        path: "path",
+        defined: false,
+        global: false,
+        section: None,
+        name: Some(
+            "name",
+        ),
+        sort: None,
+        regex: true,
+        ignore_case: false,
+        smart_case: true,
+        raw_names: false,
+    },
+}
+
+$ damsel-cli symbols path --name name --raw-names
+Cli {
+    format: Text,
+    pretty: false,
+    command: Symbols {
+        path: "path",
+        defined: false,
+        global: false,
+        section: None,
+        name: Some(
+            "name",
+        ),
+        sort: None,
+        regex: false,
+        ignore_case: false,
+        smart_case: false,
+        raw_names: true,
     },
 }
 
@@ -535,6 +651,22 @@ error: the following required arguments were not provided:
   <PATH>
 
 Usage: damsel-cli symbols <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli symbols path -i -S
+ArgumentConflict, exit code 2
+error: the argument '--ignore-case' cannot be used with '--smart-case'
+
+Usage: damsel-cli symbols --ignore-case <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli symbols path --ignore-case --smart-case
+ArgumentConflict, exit code 2
+error: the argument '--ignore-case' cannot be used with '--smart-case'
+
+Usage: damsel-cli symbols --ignore-case <PATH>
 
 For more information, try '--help'.
 
@@ -2284,6 +2416,10 @@ Cli {
         project: "project",
         name: None,
         limit: None,
+        regex: false,
+        ignore_case: false,
+        smart_case: false,
+        raw_names: false,
     },
 }
 
@@ -2299,6 +2435,93 @@ Cli {
         limit: Some(
             7,
         ),
+        regex: false,
+        ignore_case: false,
+        smart_case: false,
+        raw_names: false,
+    },
+}
+
+$ damsel-cli functions project --name name --regex --ignore-case
+Cli {
+    format: Text,
+    pretty: false,
+    command: Functions {
+        project: "project",
+        name: Some(
+            "name",
+        ),
+        limit: None,
+        regex: true,
+        ignore_case: true,
+        smart_case: false,
+        raw_names: false,
+    },
+}
+
+$ damsel-cli functions project --name name -i
+Cli {
+    format: Text,
+    pretty: false,
+    command: Functions {
+        project: "project",
+        name: Some(
+            "name",
+        ),
+        limit: None,
+        regex: false,
+        ignore_case: true,
+        smart_case: false,
+        raw_names: false,
+    },
+}
+
+$ damsel-cli functions project --raw-names
+Cli {
+    format: Text,
+    pretty: false,
+    command: Functions {
+        project: "project",
+        name: None,
+        limit: None,
+        regex: false,
+        ignore_case: false,
+        smart_case: false,
+        raw_names: true,
+    },
+}
+
+$ damsel-cli functions project --name name --smart-case
+Cli {
+    format: Text,
+    pretty: false,
+    command: Functions {
+        project: "project",
+        name: Some(
+            "name",
+        ),
+        limit: None,
+        regex: false,
+        ignore_case: false,
+        smart_case: true,
+        raw_names: false,
+    },
+}
+
+$ damsel-cli functions project --name name -S --regex
+Cli {
+    format: Text,
+    pretty: false,
+    command: Functions {
+        project: "project",
+        name: Some(
+            "name",
+        ),
+        limit: None,
+        regex: true,
+        ignore_case: false,
+        smart_case: true,
+        raw_names: false,
     },
 }
 
@@ -2308,6 +2531,22 @@ error: the following required arguments were not provided:
   <PROJECT>
 
 Usage: damsel-cli functions <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli functions project -i -S
+ArgumentConflict, exit code 2
+error: the argument '--ignore-case' cannot be used with '--smart-case'
+
+Usage: damsel-cli functions --ignore-case <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli functions project --ignore-case --smart-case
+ArgumentConflict, exit code 2
+error: the argument '--ignore-case' cannot be used with '--smart-case'
+
+Usage: damsel-cli functions --ignore-case <PROJECT>
 
 For more information, try '--help'.
 
@@ -3424,6 +3663,10 @@ Cli {
         query: "query",
         kind: None,
         limit: None,
+        regex: false,
+        ignore_case: false,
+        smart_case: false,
+        raw_names: false,
     },
 }
 
@@ -3440,6 +3683,108 @@ Cli {
         limit: Some(
             7,
         ),
+        regex: false,
+        ignore_case: false,
+        smart_case: false,
+        raw_names: false,
+    },
+}
+
+$ damsel-cli search project query --kind function,comment,tag
+Cli {
+    format: Text,
+    pretty: false,
+    command: Search {
+        project: "project",
+        query: "query",
+        kind: Some(
+            "function,comment,tag",
+        ),
+        limit: None,
+        regex: false,
+        ignore_case: false,
+        smart_case: false,
+        raw_names: false,
+    },
+}
+
+$ damsel-cli search project query --regex --ignore-case
+Cli {
+    format: Text,
+    pretty: false,
+    command: Search {
+        project: "project",
+        query: "query",
+        kind: None,
+        limit: None,
+        regex: true,
+        ignore_case: true,
+        smart_case: false,
+        raw_names: false,
+    },
+}
+
+$ damsel-cli search project query -i
+Cli {
+    format: Text,
+    pretty: false,
+    command: Search {
+        project: "project",
+        query: "query",
+        kind: None,
+        limit: None,
+        regex: false,
+        ignore_case: true,
+        smart_case: false,
+        raw_names: false,
+    },
+}
+
+$ damsel-cli search project query --raw-names
+Cli {
+    format: Text,
+    pretty: false,
+    command: Search {
+        project: "project",
+        query: "query",
+        kind: None,
+        limit: None,
+        regex: false,
+        ignore_case: false,
+        smart_case: false,
+        raw_names: true,
+    },
+}
+
+$ damsel-cli search project query --smart-case
+Cli {
+    format: Text,
+    pretty: false,
+    command: Search {
+        project: "project",
+        query: "query",
+        kind: None,
+        limit: None,
+        regex: false,
+        ignore_case: false,
+        smart_case: true,
+        raw_names: false,
+    },
+}
+
+$ damsel-cli search project query -S --regex
+Cli {
+    format: Text,
+    pretty: false,
+    command: Search {
+        project: "project",
+        query: "query",
+        kind: None,
+        limit: None,
+        regex: true,
+        ignore_case: false,
+        smart_case: true,
+        raw_names: false,
     },
 }
 
@@ -3450,6 +3795,22 @@ error: the following required arguments were not provided:
   <QUERY>
 
 Usage: damsel-cli search <PROJECT> <QUERY>
+
+For more information, try '--help'.
+
+$ damsel-cli search project query -i -S
+ArgumentConflict, exit code 2
+error: the argument '--ignore-case' cannot be used with '--smart-case'
+
+Usage: damsel-cli search --ignore-case <PROJECT> <QUERY>
+
+For more information, try '--help'.
+
+$ damsel-cli search project query --ignore-case --smart-case
+ArgumentConflict, exit code 2
+error: the argument '--ignore-case' cannot be used with '--smart-case'
+
+Usage: damsel-cli search --ignore-case <PROJECT> <QUERY>
 
 For more information, try '--help'.
 
@@ -3561,6 +3922,9 @@ Cli {
         class: None,
         min_len: None,
         limit: None,
+        regex: false,
+        ignore_case: false,
+        smart_case: false,
     },
 }
 
@@ -3582,6 +3946,81 @@ Cli {
         limit: Some(
             8,
         ),
+        regex: false,
+        ignore_case: false,
+        smart_case: false,
+    },
+}
+
+$ damsel-cli strings project --name name --regex --ignore-case
+Cli {
+    format: Text,
+    pretty: false,
+    command: Strings {
+        project: "project",
+        name: Some(
+            "name",
+        ),
+        class: None,
+        min_len: None,
+        limit: None,
+        regex: true,
+        ignore_case: true,
+        smart_case: false,
+    },
+}
+
+$ damsel-cli strings project --name name -i
+Cli {
+    format: Text,
+    pretty: false,
+    command: Strings {
+        project: "project",
+        name: Some(
+            "name",
+        ),
+        class: None,
+        min_len: None,
+        limit: None,
+        regex: false,
+        ignore_case: true,
+        smart_case: false,
+    },
+}
+
+$ damsel-cli strings project --name name --smart-case
+Cli {
+    format: Text,
+    pretty: false,
+    command: Strings {
+        project: "project",
+        name: Some(
+            "name",
+        ),
+        class: None,
+        min_len: None,
+        limit: None,
+        regex: false,
+        ignore_case: false,
+        smart_case: true,
+    },
+}
+
+$ damsel-cli strings project --name name -S --regex
+Cli {
+    format: Text,
+    pretty: false,
+    command: Strings {
+        project: "project",
+        name: Some(
+            "name",
+        ),
+        class: None,
+        min_len: None,
+        limit: None,
+        regex: true,
+        ignore_case: false,
+        smart_case: true,
     },
 }
 
@@ -3591,6 +4030,22 @@ error: the following required arguments were not provided:
   <PROJECT>
 
 Usage: damsel-cli strings <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli strings project -i -S
+ArgumentConflict, exit code 2
+error: the argument '--ignore-case' cannot be used with '--smart-case'
+
+Usage: damsel-cli strings --ignore-case <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli strings project --ignore-case --smart-case
+ArgumentConflict, exit code 2
+error: the argument '--ignore-case' cannot be used with '--smart-case'
+
+Usage: damsel-cli strings --ignore-case <PROJECT>
 
 For more information, try '--help'.
 
@@ -3633,6 +4088,7 @@ Cli {
         to: None,
         from: None,
         kind: None,
+        exclude_kind: None,
         limit: None,
     },
 }
@@ -3652,6 +4108,7 @@ Cli {
         kind: Some(
             "kind",
         ),
+        exclude_kind: None,
         limit: Some(
             9,
         ),
@@ -3671,6 +4128,27 @@ Cli {
             8192,
         ),
         kind: None,
+        exclude_kind: None,
+        limit: None,
+    },
+}
+
+$ damsel-cli xrefs project --from 0x1000 --kind call,data --exclude-kind branch,import
+Cli {
+    format: Text,
+    pretty: false,
+    command: Xrefs {
+        project: "project",
+        to: None,
+        from: Some(
+            4096,
+        ),
+        kind: Some(
+            "call,data",
+        ),
+        exclude_kind: Some(
+            "branch,import",
+        ),
         limit: None,
     },
 }
