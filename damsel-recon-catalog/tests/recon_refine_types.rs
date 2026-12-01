@@ -222,6 +222,24 @@ fn rebind_replaces() {
     }
 }
 
+/// Replacing a bind leaves the actor's other tags on the object alone.
+#[test]
+fn rebind_keeps_unrelated_tags() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, _) = store(dir.path());
+    let object = ObjectId::new("type", "bind:fp");
+    TypeTable::bind(&mut store, "fp", "Alpha", "user").unwrap();
+    put_annotation(&mut store, &object, AnnotationKind::Tag, "reviewed", "user").unwrap();
+    TypeTable::bind(&mut store, "fp", "Zeta", "user").unwrap();
+
+    let mut tags = tags_on(&store, "type:bind:fp");
+    tags.sort();
+    assert_eq!(tags.len(), 2, "{tags:?}");
+    assert_eq!(tags[1], "reviewed");
+    let table = TypeTable::from_store(&store).unwrap();
+    assert_eq!(table.bindings.get("fp").map(String::as_str), Some("Zeta"));
+}
+
 /// Type and field names keep every character through the payload and
 /// through the store, including the ones the old payload used as
 /// separators.
