@@ -4,10 +4,9 @@
 
 use crate::elf::SymbolIndex;
 use crate::model::{Backing, MemoryRegion, ProcessSnapshot, ThreadActivity, ThreadState};
-use crate::resolve::{
-    ModuleLayout, ResolveError, load_biases, region_containing, resolve, same_file,
-};
+use crate::resolve::{ModuleLayout, ResolveError, load_biases, region_containing, resolve};
 use serde::{Serialize, Serializer};
+use std::collections::HashMap;
 
 fn hex<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_str(&format_args!("{value:#x}"))
@@ -99,7 +98,7 @@ pub struct Unresolved {
     /// Stable code: `not_mapped`, `no_file`, `file_deleted`,
     /// `file_replaced`, `file_unreadable`, `file_over_limit`, `not_an_image`,
     /// `layout_mismatch`, `outside_segments`, `ambiguous_layout`,
-    /// `no_load_segments`, `too_many_segments`.
+    /// `no_load_segments`, `too_many_segments`, `placing_limit`.
     pub reason: &'static str,
     pub detail: String,
 }
@@ -226,6 +225,78 @@ struct Module<'a> {
     first: &'a MemoryRegion,
     path: &'a str,
     file: ModuleFile,
+    /// Lowest start and highest end of its mappings.
+    start: u64,
+    end: u64,
+    mapped_bytes: u64,
+    mappings: usize,
+    /// Its mappings, in the order of the memory map, when the file was
+    /// read as an image: all that placing an address in it looks at.
+    regions: Vec<MemoryRegion>,
+}
+
+/// What tells one mapped file from another: the fields two mappings of
+/// one file agree in.
+#[derive(PartialEq, Eq, Hash)]
+struct FileKey<'a> {
+    inode: u64,
+    device: &'a str,
+    path: &'a str,
+    deleted: bool,
+}
+
+fn file_key(region: &MemoryRegion) -> Option<FileKey<'_>> {
+    Some(FileKey {
+        inode: region.inode,
+        device: &region.device,
+        path: region.file_path()?,
+        deleted: region.deleted,
+    })
+}
+
+/// The modules of a snapshot, and where each file's module is.
+struct Modules<'a> {
+    list: Vec<Module<'a>>,
+    by_file: HashMap<FileKey<'a>, usize>,
+}
+
+/// The work one report spends on trying segment tables on mappings,
+/// counted in pairs of segments: trying a table of n segments on one
+/// mapping looks at up to n times n of them. The observed process
+/// chooses its files, its mappings and its threads, so the work is
+/// counted and stops at a limit. A process of thousands of threads in
+/// hundreds of ordinary libraries uses less than a hundredth of it.
+const PLACING_BUDGET: u64 = 1 << 24;
+
+struct Placing {
+    left: u64,
+    stopped: bool,
+}
+
+impl Placing {
+    /// Take the work of trying `layout` on `mappings` mappings. False
+    /// when that is more than is left: then nothing more is placed in
+    /// this report.
+    fn take(&mut self, layout: &ModuleLayout, mappings: usize) -> bool {
+        if self.stopped {
+            return false;
+        }
+        let segments = layout
+            .segments
+            .iter()
+            .filter(|segment| segment.file_size > 0)
+            .count() as u64;
+        let cost = segments
+            .saturating_mul(segments)
+            .max(1)
+            .saturating_mul(mappings as u64);
+        if cost > self.left {
+            self.stopped = true;
+            return false;
+        }
+        self.left -= cost;
+        true
+    }
 }
 
 fn unresolved(module: Option<&str>, reason: &'static str, detail: String) -> Place {
@@ -274,7 +345,12 @@ fn permissions_text(region: &MemoryRegion) -> String {
     .collect()
 }
 
-fn place(regions: &[MemoryRegion], modules: &[Module<'_>], address: u64) -> Place {
+fn place(
+    regions: &[MemoryRegion],
+    modules: &Modules<'_>,
+    placing: &mut Placing,
+    address: u64,
+) -> Place {
     let Some(region) = region_containing(regions, address) else {
         return unresolved(
             None,
@@ -289,9 +365,9 @@ fn place(regions: &[MemoryRegion], modules: &[Module<'_>], address: u64) -> Plac
             format!("memory with no file behind it: {}", backing_text(region)),
         );
     };
-    let Some(module) = modules
-        .iter()
-        .find(|module| same_file(module.first, region))
+    let Some(module) = file_key(region)
+        .and_then(|key| modules.by_file.get(&key))
+        .map(|index| &modules.list[*index])
     else {
         // Every file mapping has a module: not reached.
         return unresolved(
@@ -345,7 +421,16 @@ fn place(regions: &[MemoryRegion], modules: &[Module<'_>], address: u64) -> Plac
         }
         (FileState::Same, Some(image)) => image,
     };
-    match resolve(regions, address, &image.layout) {
+    if !placing.take(&image.layout, 1) {
+        return unresolved(
+            Some(path),
+            "placing_limit",
+            "not placed: the limit of work for placing addresses in one snapshot was reached"
+                .to_string(),
+        );
+    }
+    // The mappings of this file are all that placing looks at.
+    match resolve(&module.regions, address, &image.layout) {
         Ok(location) => Place {
             module: Some(location.path),
             static_address: Some(location.static_address),
@@ -405,14 +490,28 @@ fn memory_summary(regions: &[MemoryRegion]) -> MemorySummary {
 /// carries no static address and no name.
 pub fn build_report(snapshot: &ProcessSnapshot, loader: &mut dyn ModuleLoader) -> ProcessReport {
     let regions = &snapshot.regions;
-    let mut modules: Vec<Module<'_>> = Vec::new();
+    // One pass over the mappings: a process can have tens of thousands
+    // of them, of as many files.
+    let mut modules = Modules {
+        list: Vec::new(),
+        by_file: HashMap::new(),
+    };
     for region in regions {
-        let Some(path) = region.file_path() else {
+        let Some(key) = file_key(region) else {
             continue;
         };
-        if modules.iter().any(|module| same_file(module.first, region)) {
+        if let Some(index) = modules.by_file.get(&key) {
+            let module = &mut modules.list[*index];
+            module.start = module.start.min(region.start);
+            module.end = module.end.max(region.end);
+            module.mapped_bytes += region.len();
+            module.mappings += 1;
+            if module.file.image.is_some() {
+                module.regions.push(region.clone());
+            }
             continue;
         }
+        let path = key.path;
         let file = if region.deleted {
             ModuleFile {
                 state: FileState::Deleted,
@@ -426,12 +525,26 @@ pub fn build_report(snapshot: &ProcessSnapshot, loader: &mut dyn ModuleLoader) -
         } else {
             loader.load(path, region)
         };
-        modules.push(Module {
+        modules.by_file.insert(key, modules.list.len());
+        modules.list.push(Module {
             first: region,
             path,
+            regions: if file.image.is_some() {
+                vec![region.clone()]
+            } else {
+                Vec::new()
+            },
             file,
+            start: region.start,
+            end: region.end,
+            mapped_bytes: region.len(),
+            mappings: 1,
         });
     }
+    let mut placing = Placing {
+        left: PLACING_BUDGET,
+        stopped: false,
+    };
 
     let threads: Vec<ThreadReport> = snapshot
         .threads
@@ -453,7 +566,8 @@ pub fn build_report(snapshot: &ProcessSnapshot, loader: &mut dyn ModuleLoader) -
                 activity,
                 syscall,
                 program_counter,
-                place: program_counter.map(|address| place(regions, &modules, address)),
+                place: program_counter
+                    .map(|address| place(regions, &modules, &mut placing, address)),
             }
         })
         .collect();
@@ -470,33 +584,46 @@ pub fn build_report(snapshot: &ProcessSnapshot, loader: &mut dyn ModuleLoader) -
         ));
     }
 
-    let module_reports = modules
-        .iter()
-        .map(|module| {
-            let own: Vec<&MemoryRegion> = regions
-                .iter()
-                .filter(|region| same_file(module.first, region))
-                .collect();
-            let image = module.file.image.as_ref();
-            ModuleReport {
-                path: module.path.to_string(),
-                start: own.iter().map(|region| region.start).min().unwrap_or(0),
-                end: own.iter().map(|region| region.end).max().unwrap_or(0),
-                mapped_bytes: own.iter().map(|region| region.len()).sum(),
-                mappings: own.len(),
-                file: module.file.state,
-                opened_at: module.file.opened_at.clone(),
-                image: image.is_some(),
-                load_biases: image
-                    .map(|image| load_biases(regions, module.first, &image.layout))
-                    .unwrap_or_default(),
-                build_id: image.and_then(|image| image.build_id.clone()),
-                symbols: image.map_or(0, |image| image.symbols.len()),
-                detail: module.file.detail.clone(),
-                project: None,
+    let mut module_reports = Vec::with_capacity(modules.list.len());
+    let mut without_bias = 0_usize;
+    for module in &modules.list {
+        let image = module.file.image.as_ref();
+        let load_biases = match image {
+            Some(image) if placing.take(&image.layout, module.mappings) => {
+                load_biases(&module.regions, module.first, &image.layout)
             }
-        })
-        .collect();
+            Some(_) => {
+                without_bias += 1;
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        module_reports.push(ModuleReport {
+            path: module.path.to_string(),
+            start: module.start,
+            end: module.end,
+            mapped_bytes: module.mapped_bytes,
+            mappings: module.mappings,
+            file: module.file.state,
+            opened_at: module.file.opened_at.clone(),
+            image: image.is_some(),
+            load_biases,
+            build_id: image.and_then(|image| image.build_id.clone()),
+            symbols: image.map_or(0, |image| image.symbols.len()),
+            detail: module.file.detail.clone(),
+            project: None,
+        });
+    }
+    if placing.stopped {
+        let unplaced = threads
+            .iter()
+            .filter_map(|thread| thread.place.as_ref()?.unresolved.as_ref())
+            .filter(|unresolved| unresolved.reason == "placing_limit")
+            .count();
+        notes.push(format!(
+            "placing stopped at the limit of work for one snapshot: {unplaced} threads have no static address and {without_bias} modules have no load bias for that reason"
+        ));
+    }
 
     ProcessReport {
         pid: snapshot.pid,
