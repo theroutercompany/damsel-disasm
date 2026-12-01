@@ -94,6 +94,11 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         NotificationCenter.default.post(name: .damselOpenBinaryCommand, object: nil)
     }
 
+    @objc private func openProject(_ sender: Any?) {
+        openMainWindow()
+        NotificationCenter.default.post(name: .damselOpenProjectCommand, object: nil)
+    }
+
     @objc private func showCommandPalette(_ sender: Any?) {
         openMainWindow()
         NotificationCenter.default.post(name: .damselShowCommandPaletteCommand, object: nil)
@@ -374,6 +379,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     private func fileMenu() -> NSMenu {
         let menu = NSMenu(title: "File")
         menu.addItem(commandMenuItem(.openBinary, action: #selector(openBinary(_:))))
+        menu.addItem(commandMenuItem(.openProject, action: #selector(openProject(_:))))
         let openRecent = menu.addItem(withTitle: "Open Recent", action: nil, keyEquivalent: "")
         openRecentMenu.delegate = self
         openRecent.submenu = openRecentMenu
