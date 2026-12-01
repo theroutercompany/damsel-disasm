@@ -71,7 +71,7 @@ pub const MAX_RENDER_NAME_BYTES: usize = 4096;
 /// form is its plain form.
 ///
 /// `render` must bound its own work for every input: a build calls it
-/// once per name and cannot interrupt it, so one name it never finishes
+/// once per name it asks about and cannot interrupt it, so one name it never finishes
 /// stalls the build and every reader that waits for the index. The build
 /// only keeps names longer than [`MAX_RENDER_NAME_BYTES`] away from it.
 #[derive(Clone, Copy)]
