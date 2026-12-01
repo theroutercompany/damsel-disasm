@@ -492,3 +492,126 @@ fn the_plain_program_has_no_mapping_worth_a_note() {
     assert!(report.memory.writable_executable.is_empty());
     assert!(report.memory.executable_without_file.is_empty());
 }
+
+/// Answers every path with the same file, and counts the questions.
+struct Every {
+    image: Option<ModuleImage>,
+    asked: usize,
+}
+
+impl ModuleLoader for Every {
+    fn load(&mut self, _path: &str, _region: &MemoryRegion) -> ModuleFile {
+        self.asked += 1;
+        ModuleFile {
+            state: FileState::Same,
+            opened_at: None,
+            detail: None,
+            image: self.image.clone(),
+        }
+    }
+}
+
+/// Edited: a process chooses how many files it maps, up to the limit
+/// of the kernel (65530 mappings by default). The time a report takes
+/// has to grow with that number, not with its square.
+#[test]
+fn a_process_with_very_many_mapped_files_is_reported_in_time() {
+    const FILES: u64 = 40_000;
+    let mut maps = String::new();
+    for index in 0..FILES {
+        let start = 0x7f00_0000_0000 + index * 0x2000;
+        maps.push_str(&format!(
+            "{start:x}-{:x} r--p 00000000 fe:00 {} /srv/data/part-{index}\n",
+            start + 0x1000,
+            1000 + index
+        ));
+    }
+    // One of the files twice, the second mapping far from the first.
+    maps.push_str("7f8000000000-7f8000001000 r--p 00001000 fe:00 1007 /srv/data/part-7\n");
+    let snapshot = taken(&maps, vec![waiting_thread(4272, 0x7f00_0000_e010)]);
+
+    let mut files = Every {
+        image: None,
+        asked: 0,
+    };
+    let started = std::time::Instant::now();
+    let report = build_report(&snapshot, &mut files);
+    let took = started.elapsed();
+
+    assert_eq!(files.asked, FILES as usize);
+    assert_eq!(report.modules.len(), FILES as usize);
+    assert_eq!(report.modules[3].path, "/srv/data/part-3");
+    let twice = module(&report, "/srv/data/part-7");
+    assert_eq!(twice.mappings, 2);
+    assert_eq!(twice.mapped_bytes, 0x2000);
+    assert_eq!(twice.start, 0x7f00_0000_e000);
+    assert_eq!(twice.end, 0x7f80_0000_1000);
+    let place = report.threads[0].place.as_ref().expect("place");
+    assert_eq!(place.module.as_deref(), Some("/srv/data/part-7"));
+    assert_eq!(
+        place.unresolved.as_ref().expect("reason").reason,
+        "not_an_image"
+    );
+    // A pass over the mappings takes a fraction of a second. Comparing
+    // every mapping with every file takes most of a minute.
+    assert!(
+        took < std::time::Duration::from_secs(5),
+        "{FILES} files took {took:?}"
+    );
+}
+
+/// Edited: a segment table of a thousand segments, none of which is
+/// where the mapping says. Trying a table on a mapping costs time that
+/// grows with the square of its length, and a process chooses its
+/// files, its mappings and its threads: one report does a bounded
+/// amount of this work.
+#[test]
+fn placing_stops_at_a_limit_of_work_for_one_report() {
+    let image = ModuleImage {
+        layout: ModuleLayout {
+            segments: (0..1000)
+                .map(|index| segment(index * 0x1000, index * 0x3000, 0x1000, true))
+                .collect(),
+        },
+        ..ModuleImage::default()
+    };
+    let maps = "7f0000000000-7f0000400000 r-xp 00000000 fe:00 77 /opt/app/server\n";
+    let threads = (0..40)
+        .map(|index| waiting_thread(4272 + index, 0x7f00_0000_0010 + u64::from(index)))
+        .collect();
+    let mut files = Every {
+        image: Some(image),
+        asked: 0,
+    };
+    let report = build_report(&taken(maps, threads), &mut files);
+
+    let reasons: Vec<&str> = report
+        .threads
+        .iter()
+        .map(|thread| {
+            let place = thread.place.as_ref().expect("place");
+            place.unresolved.as_ref().expect("reason").reason
+        })
+        .collect();
+    assert_eq!(reasons[0], "layout_mismatch");
+    assert_eq!(reasons[39], "placing_limit");
+    let stopped = reasons
+        .iter()
+        .filter(|reason| **reason == "placing_limit")
+        .count();
+    assert!((1..40).contains(&stopped), "{reasons:?}");
+    // Once stopped, nothing more is placed.
+    assert!(
+        reasons
+            .iter()
+            .skip_while(|reason| **reason != "placing_limit")
+            .all(|reason| *reason == "placing_limit")
+    );
+    let server = module(&report, "/opt/app/server");
+    assert!(server.load_biases.is_empty());
+    assert!(
+        report.notes.iter().any(|note| note.contains("placing")),
+        "{:?}",
+        report.notes
+    );
+}
