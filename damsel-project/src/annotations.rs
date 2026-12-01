@@ -111,10 +111,13 @@ pub fn put_annotation(
     value: &str,
     actor: &str,
 ) -> Result<StoredAnnotation, StoreError> {
-    let before = crate::nav::key_before_write(store);
-    let stored =
-        store.atomically(|store| put_annotation_rows(store, object_id, kind, value, actor))?;
-    crate::nav::patch_annotation(store, before, object_id);
+    let tracked = crate::nav::tracks(store);
+    let (stored, keys) = store.atomically(|store| {
+        let before = crate::nav::key_in_write(store, tracked);
+        let stored = put_annotation_rows(store, object_id, kind, value, actor)?;
+        Ok((stored, crate::nav::keys_of_write(store, before)))
+    })?;
+    crate::nav::patch_annotation(store, keys, object_id);
     Ok(stored)
 }
 
@@ -215,10 +218,14 @@ pub fn undo_last_annotation(
     store: &mut SqliteStore,
     actor: &str,
 ) -> Result<Option<AnnotationRecord>, StoreError> {
-    let before = crate::nav::key_before_write(store);
-    let undone = store.atomically(|store| undo_last_annotation_rows(store, actor))?;
+    let tracked = crate::nav::tracks(store);
+    let (undone, keys) = store.atomically(|store| {
+        let before = crate::nav::key_in_write(store, tracked);
+        let undone = undo_last_annotation_rows(store, actor)?;
+        Ok((undone, crate::nav::keys_of_write(store, before)))
+    })?;
     if let Some(record) = &undone {
-        crate::nav::patch_annotation(store, before, &record.object_id);
+        crate::nav::patch_annotation(store, keys, &record.object_id);
     }
     Ok(undone)
 }
@@ -264,8 +271,9 @@ pub fn remove_annotation(
     value: &str,
     actor: &str,
 ) -> Result<bool, StoreError> {
-    let before = crate::nav::key_before_write(store);
-    let removed = store.atomically(|store| {
+    let tracked = crate::nav::tracks(store);
+    let (removed, keys) = store.atomically(|store| {
+        let before = crate::nav::key_in_write(store, tracked);
         // The annotation sits on the source that owned the object when
         // it was written, which need not be the lowest owner today.
         let mut removed = 0;
@@ -274,13 +282,13 @@ pub fn remove_annotation(
                 store.delete_annotation_fact_exact(source_id, object_id, kind, value, actor)?;
         }
         if removed == 0 {
-            return Ok(false);
+            return Ok((false, None));
         }
         store.retire_annotation_events_for(actor, object_id, kind, value)?;
-        Ok(true)
+        Ok((true, crate::nav::keys_of_write(store, before)))
     })?;
     if removed {
-        crate::nav::patch_annotation(store, before, object_id);
+        crate::nav::patch_annotation(store, keys, object_id);
     }
     Ok(removed)
 }

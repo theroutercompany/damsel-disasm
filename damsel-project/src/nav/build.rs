@@ -300,7 +300,9 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
             function.bound = Some(text);
         }
     }
-    bounds.sort_unstable();
+    // Of several bounds with one start (the same function in two
+    // sources) the widest counts, as in `CallGraph`.
+    bounds.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     bounds.dedup_by_key(|(start, _)| *start);
     let containing = |address: u64| -> Option<u64> {
         let index = bounds.partition_point(|(start, _)| *start <= address);

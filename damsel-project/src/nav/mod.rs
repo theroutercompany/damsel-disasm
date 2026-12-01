@@ -8,11 +8,19 @@
 //! missing or stale index is rebuilt, never reported as an error.
 //!
 //! Freshness: the index stores the key of the project state it was built
-//! from ([`store_key`]): the highest event seq, the project id, the source
-//! hashes, the analyzer version and the schema versions. Every annotation
-//! write logs an event in the same transaction as its fact, so the key
-//! changes with it. Code that writes facts without an event (an analysis
-//! run) must call [`rebuild`] when it is done.
+//! from ([`store_key`]): the highest event seq, the highest fact id, the
+//! project id, the source hashes, the analyzer version and the schema
+//! versions. Every annotation write logs an event in the same transaction
+//! as its fact, so the key changes with it. Code that replaces facts
+//! without an event (an analysis run) must call [`rebuild`] when it is
+//! done.
+//!
+//! An annotation write reads the key twice inside its own transaction,
+//! before and after its rows, and its patch moves the index from exactly
+//! the first to the second. A patch that finds any other key leaves the
+//! index alone: it is then stale and the next [`open`] rebuilds it. An
+//! index built inside a caller's open batch holds uncommitted rows and is
+//! stored without a key, so it is never taken as fresh later.
 //!
 //! Addresses are stored as `address xor 2^63`, read as i64: SQLite orders
 //! that value the way the u64 address orders.
@@ -80,6 +88,9 @@ pub fn nav_path(store: &SqliteStore) -> Option<PathBuf> {
 pub(crate) fn store_key(store: &SqliteStore) -> Result<String, StoreError> {
     let conn = store.connection();
     let seq: i64 = conn.query_row("SELECT ifnull(max(seq), 0) FROM events", [], |r| r.get(0))?;
+    let facts: i64 = conn.query_row("SELECT ifnull(max(fact_id), 0) FROM facts", [], |r| {
+        r.get(0)
+    })?;
     let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let meta = |key: &str| -> Result<String, StoreError> {
         Ok(conn
@@ -98,7 +109,7 @@ pub(crate) fn store_key(store: &SqliteStore) -> Result<String, StoreError> {
         |r| r.get(0),
     )?;
     Ok(format!(
-        "nav={NAV_SCHEMA}|build={}|store={user_version}|project={}|analyzer={}|sources={sources}|seq={seq}",
+        "nav={NAV_SCHEMA}|build={}|store={user_version}|project={}|analyzer={}|sources={sources}|facts={facts}|seq={seq}",
         env!("CARGO_PKG_VERSION"),
         meta("project_id")?,
         meta("analyzer_version")?,
@@ -191,7 +202,9 @@ fn ensure_at(
             conn.execute_batch("COMMIT")?;
             return Ok(NavStatus::Fresh);
         }
-        build::build(store.connection(), &conn, &key)?;
+        // Inside the caller's batch the project rows read here are not
+        // committed and may be rolled back: such an index gets no key.
+        build::build(store.connection(), &conn, if snapshot { &key } else { "" })?;
         conn.execute_batch("COMMIT")?;
         Ok(NavStatus::Rebuilt)
     })();
@@ -214,24 +227,56 @@ fn ensure_at(
     }
 }
 
-/// The store key, when an index file exists to keep in step.
-pub(crate) fn key_before_write(store: &SqliteStore) -> Option<String> {
-    // Inside a caller's batch the annotation is not committed yet, and a
-    // rollback would leave the index ahead of the project: the index is
-    // left stale then and rebuilt on its next use.
-    if !store.connection().is_autocommit() {
-        return None;
-    }
-    nav_path(store).filter(|path| path.exists())?;
-    store_key(store).ok()
+/// True when an annotation write on `store` should keep an index in
+/// step: an index file exists and the write is its own transaction.
+/// Inside a caller's batch the write is not committed when it returns and
+/// may be rolled back; the index is left stale then and rebuilt on its
+/// next use.
+pub(crate) fn tracks(store: &SqliteStore) -> bool {
+    store.connection().is_autocommit() && nav_path(store).is_some_and(|path| path.exists())
+}
+
+/// The store key at the start of a tracked write. Call inside the write's
+/// transaction, before its first row: the transaction holds the write
+/// lock, so no other writer's commit falls between this key and the one
+/// [`keys_of_write`] reads.
+pub(crate) fn key_in_write(store: &SqliteStore, tracked: bool) -> Option<String> {
+    tracked.then(|| store_key(store).ok()).flatten()
+}
+
+/// The keys before and after a tracked write. Call inside the write's
+/// transaction, after its last row.
+pub(crate) fn keys_of_write(
+    store: &SqliteStore,
+    before: Option<String>,
+) -> Option<(String, String)> {
+    Some((before?, store_key(store).ok()?))
 }
 
 /// Bring the index in step with a committed annotation change on `object`.
-/// Only an index that matched the project before the change (`before`) is
-/// patched. Every failure is ignored: the index then stays stale and is
-/// rebuilt on its next use.
-pub(crate) fn patch_annotation(store: &SqliteStore, before: Option<String>, object: &ObjectId) {
-    let Some(before) = before else { return };
+/// `keys` are the store keys before and after that change, read inside
+/// its transaction. Only an index at the first key is patched, and it is
+/// moved to the second, never to a key read later: a change committed in
+/// between has its own patch, which finds its own first key here. Every
+/// failure is ignored: the index then stays stale and is rebuilt on its
+/// next use.
+pub(crate) fn patch_annotation(
+    store: &SqliteStore,
+    keys: Option<(String, String)>,
+    object: &ObjectId,
+) {
+    let Some((before, after)) = keys else { return };
+    // The index keys a function by its address. A patch finds the object
+    // by its spelling, so another spelling of the same address is left to
+    // a rebuild.
+    if object.kind() == "function"
+        && parse_address(object.key())
+            .map(|address| format!("{address:#x}"))
+            .as_deref()
+            != Some(object.key())
+    {
+        return;
+    }
     let _ = (|| -> Result<(), StoreError> {
         let Some(path) = nav_path(store).filter(|path| path.exists()) else {
             return Ok(());
@@ -245,7 +290,7 @@ pub(crate) fn patch_annotation(store: &SqliteStore, before: Option<String>, obje
             build::patch_object(store.connection(), &conn, object)?;
             conn.execute(
                 "UPDATE nav_meta SET value = ?1 WHERE key = 'key'",
-                [store_key(store)?],
+                [after.as_str()],
             )?;
             Ok(())
         })();

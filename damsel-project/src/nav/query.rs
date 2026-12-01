@@ -132,6 +132,12 @@ fn function_row(row: &Row<'_>) -> rusqlite::Result<NavFunction> {
     })
 }
 
+/// No stored name holds a NUL, and SQLite's text functions stop at one:
+/// a query with a NUL matches nothing and is never handed to SQLite.
+fn has_nul(text: &str) -> bool {
+    text.contains('\0')
+}
+
 /// SQL that keeps names containing `?N` (case-sensitive), where `column`
 /// is the name and `id` the `nav_name` row. Uses the trigram index when
 /// the text has three characters or more; `?M` is then the index query.
@@ -174,6 +180,9 @@ impl Nav {
         name_contains: Option<&str>,
         limit: usize,
     ) -> Result<Vec<NavFunction>, StoreError> {
+        if name_contains.is_some_and(has_nul) {
+            return Ok(Vec::new());
+        }
         let after = after.map(key_of);
         let limit = limit as i64;
         // `after` is always bound as ?1; the seek term is left out
@@ -231,6 +240,7 @@ impl Nav {
             None => self
                 .conn
                 .query_row("SELECT count(*) FROM nav_function", [], |r| r.get(0))?,
+            Some(text) if has_nul(text) => 0,
             Some(text) => {
                 let (clause, query) = contains_clause(text, "f.name", "f.name_id", 1, 2);
                 let sql = format!("SELECT count(*) FROM nav_function f WHERE {clause}");
@@ -505,7 +515,7 @@ impl Nav {
         kind: Option<NameKind>,
         limit: usize,
     ) -> Result<Vec<NameHit>, StoreError> {
-        if query.is_empty() {
+        if query.is_empty() || has_nul(query) {
             return Ok(Vec::new());
         }
         let (clause, fts) = contains_clause(query, "n.name", "n.id", 1, 4);
