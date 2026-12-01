@@ -121,3 +121,17 @@ fn search_string_hits_stay_on_one_line() {
     assert!(rows[0].ends_with(r"hi\tthere\nfoo\\bar!"), "{text}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn search_string_hits_escape_characters_that_reorder_a_row() {
+    // A right-to-left override (three bytes) inside the text.
+    let (dir, target) = analyzed_patched_macho("ab\u{202e}cdefghijklmn".as_bytes());
+    let project = target.to_str().unwrap();
+
+    let text = stdout(&["search", project, "cdefgh", "--kind", "string"]);
+    let rows: Vec<&str> = text.lines().skip(1).collect();
+    assert_eq!(rows.len(), 1, "{text}");
+    assert!(rows[0].ends_with(r"ab\u{202e}cdefghijklmn"), "{text}");
+    assert!(!text.contains('\u{202e}'), "{text}");
+    let _ = std::fs::remove_dir_all(dir);
+}

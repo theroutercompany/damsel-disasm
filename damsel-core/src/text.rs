@@ -68,4 +68,32 @@ mod tests {
         assert_eq!(escape_string_line("a\nb\tc\rd\\n"), "a\\nb\\tc\\rd\\\\n");
         assert_eq!(escape_string_line("caf\u{e9}"), "caf\u{e9}");
     }
+
+    #[test]
+    fn a_line_escapes_characters_that_reorder_or_split_it() {
+        for (ch, escaped) in [
+            ('\u{2028}', "\\u{2028}"),
+            ('\u{2029}', "\\u{2029}"),
+            ('\u{202e}', "\\u{202e}"),
+            ('\u{2066}', "\\u{2066}"),
+            ('\u{200f}', "\\u{200f}"),
+            ('\u{61c}', "\\u{61c}"),
+            ('\u{200b}', "\\u{200b}"),
+            ('\u{feff}', "\\u{feff}"),
+            ('\u{ad}', "\\u{ad}"),
+            ('\u{2060}', "\\u{2060}"),
+            ('\u{e0020}', "\\u{e0020}"),
+        ] {
+            assert_eq!(
+                escape_string_line(&format!("a{ch}b")),
+                format!("a{escaped}b")
+            );
+        }
+        // Text next to them, and a backslash before an escape, stay apart.
+        assert_eq!(escape_string_line("\\\u{202e}"), "\\\\\\u{202e}");
+        assert_eq!(
+            escape_string_line("caf\u{e9} \u{4e2d}\u{6587}"),
+            "caf\u{e9} \u{4e2d}\u{6587}"
+        );
+    }
 }
