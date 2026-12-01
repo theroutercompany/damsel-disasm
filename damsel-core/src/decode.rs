@@ -76,16 +76,14 @@ impl InstructionDecoder for Bad64Decoder {
     ) -> Result<Vec<DecodedInstruction>, DecodeError> {
         let cs = arm64_capstone()?;
         let instruction_cap = limit.instruction_cap().unwrap_or(usize::MAX);
-        WORD_MEMO.with(|memo| {
-            decode_arm64_words(
-                &cs,
-                bytes,
-                start_address,
-                instruction_cap,
-                options,
-                Some(&mut memo.borrow_mut()),
-            )
-        })
+        decode_arm64_words(
+            &cs,
+            bytes,
+            start_address,
+            instruction_cap,
+            options,
+            Some(WORD_MEMO.get_or_init(WordMemo::new)),
+        )
     }
 }
 
@@ -98,12 +96,12 @@ fn arm64_capstone() -> Result<Capstone, DecodeError> {
         .map_err(|err| DecodeError::InvalidInstruction(err.to_string()))
 }
 
-/// Words remembered per thread. A full memo stops taking new words.
-const WORD_MEMO_ENTRIES: usize = 1 << 16;
+/// Slots of the memo. A word has two slots it may take; a word that
+/// finds both taken by other words is not remembered. The slot count
+/// bounds the remembered instructions for the whole process.
+const WORD_MEMO_SLOTS: usize = 1 << 16;
 
-thread_local! {
-    static WORD_MEMO: std::cell::RefCell<WordMemo> = std::cell::RefCell::new(WordMemo::default());
-}
+static WORD_MEMO: std::sync::OnceLock<WordMemo> = std::sync::OnceLock::new();
 
 /// Decoded instruction words whose decoding does not depend on their
 /// address ([`is_pc_relative`] is false), so a later copy of the same
@@ -111,47 +109,71 @@ thread_local! {
 /// of going through Capstone. `None` remembers a word that does not
 /// decode. Entries carry their notes; a decode without notes drops them
 /// from its copy, so one memo serves both settings.
-#[derive(Default)]
+///
+/// One memo serves every thread: listings and analysis decode on many
+/// short-lived threads, and a memo per thread would start empty on each.
+/// A slot is written once and never changed, so readers take no lock.
+/// What the memo holds changes only how often Capstone runs, never the
+/// decoded output.
 struct WordMemo {
-    entries: std::collections::HashMap<u32, Option<DecodedInstruction>, WordHash>,
+    slots: Box<[std::sync::OnceLock<Box<WordEntry>>]>,
+}
+
+struct WordEntry {
+    word: u32,
+    instruction: Option<DecodedInstruction>,
 }
 
 impl WordMemo {
-    fn remember(&mut self, word: u32, instruction: Option<&DecodedInstruction>) {
-        if self.entries.len() < WORD_MEMO_ENTRIES {
-            self.entries.insert(word, instruction.cloned());
-        }
-    }
-}
-
-/// A multiplicative hash for instruction words: the default SipHash
-/// costs more than the lookup saves.
-#[derive(Default, Clone, Copy)]
-struct WordHash;
-
-impl std::hash::BuildHasher for WordHash {
-    type Hasher = WordHasher;
-
-    fn build_hasher(&self) -> WordHasher {
-        WordHasher(0)
-    }
-}
-
-struct WordHasher(u64);
-
-impl std::hash::Hasher for WordHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+    fn new() -> Self {
+        Self {
+            slots: (0..WORD_MEMO_SLOTS)
+                .map(|_| std::sync::OnceLock::new())
+                .collect(),
         }
     }
 
-    fn write_u32(&mut self, value: u32) {
-        self.0 = u64::from(value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    /// The two slots `word` may take.
+    fn slots_of(&self, word: u32) -> [&std::sync::OnceLock<Box<WordEntry>>; 2] {
+        let first = (u64::from(word).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as usize;
+        [
+            &self.slots[first % WORD_MEMO_SLOTS],
+            &self.slots[(first + 1) % WORD_MEMO_SLOTS],
+        ]
+    }
+
+    fn get(&self, word: u32) -> Option<&Option<DecodedInstruction>> {
+        self.slots_of(word)
+            .into_iter()
+            .filter_map(|slot| slot.get())
+            .find(|entry| entry.word == word)
+            .map(|entry| &entry.instruction)
+    }
+
+    fn remember(&self, word: u32, instruction: Option<&DecodedInstruction>) {
+        for slot in self.slots_of(word) {
+            match slot.get() {
+                Some(entry) if entry.word == word => return,
+                Some(_) => {}
+                None => {
+                    // Another thread may take the slot first; then this
+                    // word is not remembered now, which is fine.
+                    let _ = slot.set(Box::new(WordEntry {
+                        word,
+                        instruction: instruction.cloned(),
+                    }));
+                    return;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| slot.get().is_some())
+            .count()
     }
 }
 
@@ -180,7 +202,7 @@ fn decode_arm64_words(
     start_address: u64,
     instruction_cap: usize,
     options: DisassemblyOptions,
-    mut memo: Option<&mut WordMemo>,
+    memo: Option<&WordMemo>,
 ) -> Result<Vec<DecodedInstruction>, DecodeError> {
     // With a memo, instructions are built with their notes, which is
     // the form the memo keeps.
@@ -202,12 +224,11 @@ fn decode_arm64_words(
         if is_pc_relative(word) {
             return None;
         }
-        memo.entries.get(&word).cloned()
+        memo.get(word).cloned()
     };
     let is_remembered = |memo: &WordMemo, offset: usize| -> bool {
         offset != 0
-            && word_at(offset)
-                .is_some_and(|word| !is_pc_relative(word) && memo.entries.contains_key(&word))
+            && word_at(offset).is_some_and(|word| !is_pc_relative(word) && memo.get(word).is_some())
     };
     let mut instructions = Vec::new();
     let mut offset = 0;
@@ -217,7 +238,7 @@ fn decode_arm64_words(
     // inside code does not hide the instructions behind it.
     while offset < bytes.len() && instructions.len() < instruction_cap {
         let address = start_address.wrapping_add(offset as u64);
-        if let Some(entry) = memo.as_deref().and_then(|memo| remembered(memo, offset)) {
+        if let Some(entry) = memo.and_then(|memo| remembered(memo, offset)) {
             instructions.push(match entry {
                 Some(mut instruction) => {
                     instruction.address = address;
@@ -240,7 +261,7 @@ fn decode_arm64_words(
         let mut count = 0;
         while count < wanted
             && end + 4 <= bytes.len()
-            && (count == 0 || memo.as_deref().is_none_or(|memo| !is_remembered(memo, end)))
+            && (count == 0 || memo.is_none_or(|memo| !is_remembered(memo, end)))
         {
             end += 4;
             count += 1;
@@ -254,7 +275,7 @@ fn decode_arm64_words(
             .map_err(|err| DecodeError::InvalidInstruction(err.to_string()))?;
         for insn in insns.iter() {
             let mut instruction = decode_arm64_instruction(cs, insn, start_address, build_options)?;
-            if let Some(memo) = memo.as_deref_mut()
+            if let Some(memo) = memo
                 && offset != 0
                 && let Some(word) = word_at(offset)
                 && !is_pc_relative(word)
@@ -272,7 +293,7 @@ fn decode_arm64_words(
         }
         let word = &bytes[offset..offset + 4];
         let address = start_address.wrapping_add(offset as u64);
-        if let Some(memo) = memo.as_deref_mut()
+        if let Some(memo) = memo
             && offset != 0
             && let Some(value) = word_at(offset)
             && !is_pc_relative(value)
@@ -1227,7 +1248,7 @@ mod word_memo_tests {
         let cs = arm64_capstone().expect("capstone");
         // One memo across both note settings, as on a thread that
         // serves both.
-        let mut memo = WordMemo::default();
+        let memo = WordMemo::new();
         for include_annotations in [false, true, false] {
             let options = options(include_annotations);
             for (start, base, cap) in [
@@ -1239,13 +1260,70 @@ mod word_memo_tests {
                 let slice = &bytes[start..];
                 let plain =
                     decode_arm64_words(&cs, slice, base, cap, options, None).expect("decode");
-                let memoized = decode_arm64_words(&cs, slice, base, cap, options, Some(&mut memo))
+                let memoized = decode_arm64_words(&cs, slice, base, cap, options, Some(&memo))
                     .expect("decode");
                 assert_eq!(plain.len(), memoized.len());
                 assert!(plain == memoized, "memoized decode differs at {base:#x}");
             }
         }
-        assert!(!memo.entries.is_empty());
+        assert!(memo.len() > 100);
+    }
+
+    #[test]
+    fn threads_that_share_a_memo_decode_as_without_one() {
+        let words = repeating_code();
+        let bytes = bytes_of(&words);
+        let cs = arm64_capstone().expect("capstone");
+        let plain =
+            decode_arm64_words(&cs, &bytes, BASE, usize::MAX, options(true), None).expect("decode");
+        let memo = WordMemo::new();
+        std::thread::scope(|scope| {
+            for thread in 0..8_usize {
+                let (bytes, plain, memo) = (&bytes, &plain, &memo);
+                scope.spawn(move || {
+                    let cs = arm64_capstone().expect("capstone");
+                    // Each thread starts at its own word, so the threads
+                    // race to remember the same words.
+                    let skip = thread * 5;
+                    let decoded = decode_arm64_words(
+                        &cs,
+                        &bytes[skip * 4..],
+                        BASE + 4 * skip as u64,
+                        usize::MAX,
+                        options(true),
+                        Some(memo),
+                    )
+                    .expect("decode");
+                    assert_eq!(decoded.len(), plain.len() - skip);
+                    // The first word of a range carries the range-start
+                    // note, so compare from the second.
+                    assert!(decoded[1..] == plain[skip + 1..], "thread {thread} differs");
+                });
+            }
+        });
+        assert!(memo.len() > 100);
+    }
+
+    #[test]
+    fn a_word_whose_slots_are_taken_is_decoded_every_time() {
+        let memo = WordMemo::new();
+        let nop = decode_plain(&[0xd503_201f, 0xd503_201f], BASE, options(true)).remove(1);
+        let slots = memo.slots_of(0xaa13_03e0);
+        for (index, slot) in slots.into_iter().enumerate() {
+            let _ = slot.set(Box::new(WordEntry {
+                word: index as u32,
+                instruction: Some(nop.clone()),
+            }));
+        }
+        memo.remember(0xaa13_03e0, Some(&nop));
+        assert!(memo.get(0xaa13_03e0).is_none());
+        assert_eq!(memo.len(), 2);
+        let cs = arm64_capstone().expect("capstone");
+        let bytes = bytes_of(&[0xd503_201f, 0xaa13_03e0, 0xaa13_03e0]);
+        let decoded = decode_arm64_words(&cs, &bytes, BASE, usize::MAX, options(true), Some(&memo))
+            .expect("decode");
+        assert_eq!(decoded[1].mnemonic, "mov");
+        assert_eq!(decoded[2].mnemonic, "mov");
     }
 
     #[test]
@@ -1253,16 +1331,10 @@ mod word_memo_tests {
         let mut bytes = bytes_of(&[0xd503_201f, 0xd503_201f, 0xd503_201f]);
         bytes.extend([0x1f, 0x20]);
         let cs = arm64_capstone().expect("capstone");
-        let mut memo = WordMemo::default();
-        let decoded = decode_arm64_words(
-            &cs,
-            &bytes,
-            BASE,
-            usize::MAX,
-            options(false),
-            Some(&mut memo),
-        )
-        .expect("decode");
+        let memo = WordMemo::new();
+        let decoded =
+            decode_arm64_words(&cs, &bytes, BASE, usize::MAX, options(false), Some(&memo))
+                .expect("decode");
         assert_eq!(decoded.len(), 3);
         assert_eq!(decoded[2].address, BASE + 8);
     }
