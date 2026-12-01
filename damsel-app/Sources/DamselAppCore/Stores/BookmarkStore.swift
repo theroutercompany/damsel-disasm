@@ -173,10 +173,11 @@ public struct BookmarkFileKey: Codable, Equatable, Hashable, Sendable {
     }
 
     /// The key of the file at `url`, nil when the file cannot be read.
-    /// It asks the file system, so the caller keeps it off the main
-    /// actor.
+    /// The path is the one without symbolic links, so one file has one
+    /// key by whichever link it was opened. It asks the file system, so
+    /// the caller keeps it off the main actor.
     public static func make(for url: URL, fileManager: FileManager = .default) -> BookmarkFileKey? {
-        let path = url.standardizedFileURL.path
+        let path = url.resolvingSymlinksInPath().path
         guard let attributes = try? fileManager.attributesOfItem(atPath: path),
               let size = attributes[.size] as? NSNumber,
               let modified = attributes[.modificationDate] as? Date
@@ -189,8 +190,10 @@ public struct BookmarkFileKey: Codable, Equatable, Hashable, Sendable {
 
 /// Keeps the bookmarks of each binary in one JSON file (MAC-F11).
 ///
-/// A file that is missing or cannot be read gives no bookmarks. A save
-/// that fails reports false and changes nothing.
+/// A missing file gives no bookmarks. A file that cannot be decoded is
+/// moved to `bookmarks.json.bak`, so the next save does not destroy it,
+/// and gives no bookmarks. A save that fails reports false and changes
+/// nothing.
 public struct BookmarkStore: Sendable {
     public static let fileName = "bookmarks.json"
     /// The file keeps this many binaries. A save over the limit drops
@@ -213,6 +216,11 @@ public struct BookmarkStore: Sendable {
 
     public var fileURL: URL {
         directory.appendingPathComponent(Self.fileName)
+    }
+
+    /// Where a file that cannot be decoded is kept.
+    public var backupURL: URL {
+        directory.appendingPathComponent(Self.fileName + ".bak")
     }
 
     public func load(for key: BookmarkFileKey) -> BookmarkList {
@@ -249,9 +257,14 @@ public struct BookmarkStore: Sendable {
     }
 
     private func readFile() -> StoredFile {
-        guard let data = try? Data(contentsOf: fileURL),
-              let file = try? JSONDecoder().decode(StoredFile.self, from: data)
-        else {
+        guard let data = try? Data(contentsOf: fileURL) else {
+            return StoredFile()
+        }
+        guard let file = try? JSONDecoder().decode(StoredFile.self, from: data) else {
+            // The file stays for the user under another name. An older
+            // backup makes room for it.
+            try? FileManager.default.removeItem(at: backupURL)
+            try? FileManager.default.moveItem(at: fileURL, to: backupURL)
             return StoredFile()
         }
         return file

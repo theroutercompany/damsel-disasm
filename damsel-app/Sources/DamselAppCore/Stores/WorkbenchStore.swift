@@ -833,9 +833,11 @@ public final class WorkbenchStore: ObservableObject {
 
     /// Goes to the next or the previous bookmark in address order, seen
     /// from the selected instruction. The step wraps around at the ends.
-    /// It takes the jump path: a row of the listing is selected in place,
-    /// any other address is decoded, and Back returns from it. Returns
-    /// false when there is no bookmark or the jump did not happen.
+    /// A row of the current listing is selected in place and brought
+    /// into view, and is not a Back entry, as a Find step. Any other
+    /// address takes the jump path, which decodes it and records the
+    /// place it left. Returns false when there is no bookmark or the
+    /// jump did not happen.
     @discardableResult
     public func selectBookmark(_ direction: FindDirection) async -> Bool {
         let current = selectedInstruction?.address
@@ -849,6 +851,15 @@ public final class WorkbenchStore: ObservableObject {
         guard let target else {
             return false
         }
+        if runningDecodeID == nil,
+           let row = disassembly?.instructions.first(where: { $0.address == target.address }) {
+            if !visibleInstructions.contains(where: { $0.address == target.address }) {
+                // The filter hides the row.
+                clearInstructionFilter()
+            }
+            selectionRevealRequest += 1
+            return selectInstruction(row)
+        }
         return await jumpReportingResult(to: target.address)
     }
 
@@ -861,25 +872,31 @@ public final class WorkbenchStore: ObservableObject {
         bookmarkStore.save(bookmarks, for: bookmarkFileKey)
     }
 
-    /// Reads the bookmarks the binary had when it was last open. The
-    /// file system is asked off the main actor.
-    private func restoreBookmarks(for url: URL, from bookmarkStore: BookmarkStore, requestID: Int) async {
-        let stored = await Self.readBookmarks(for: url, from: bookmarkStore)
-        guard requestID == loadRequestID, let stored else {
+    /// Reads the bookmarks the binary had when it was last open, off
+    /// the main actor. They are shown only while the image they were
+    /// read for is still the loaded one.
+    private func restoreBookmarks(
+        for key: BookmarkFileKey,
+        imageId: String,
+        from bookmarkStore: BookmarkStore
+    ) async {
+        let stored = await Self.readBookmarks(for: key, from: bookmarkStore)
+        guard loadedImage?.imageId == imageId, bookmarkFileKey == key else {
             return
         }
-        bookmarkFileKey = stored.key
-        bookmarks = stored.list
+        bookmarks = stored
+    }
+
+    /// The key of the binary as it is on disk now.
+    nonisolated private static func readBookmarkFileKey(for url: URL) async -> BookmarkFileKey? {
+        BookmarkFileKey.make(for: url)
     }
 
     nonisolated private static func readBookmarks(
-        for url: URL,
+        for key: BookmarkFileKey,
         from bookmarkStore: BookmarkStore
-    ) async -> (key: BookmarkFileKey, list: BookmarkList)? {
-        guard let key = BookmarkFileKey.make(for: url) else {
-            return nil
-        }
-        return (key: key, list: bookmarkStore.load(for: key))
+    ) async -> BookmarkList {
+        bookmarkStore.load(for: key)
     }
 
     public var disassemblyNeedsRefresh: Bool {
@@ -971,6 +988,16 @@ public final class WorkbenchStore: ObservableObject {
             }
         }
 
+        // The key describes the file that is uploaded, so it is read
+        // before the upload starts.
+        var loadedBookmarkKey: BookmarkFileKey?
+        if bookmarkStore != nil {
+            loadedBookmarkKey = await Self.readBookmarkFileKey(for: url)
+            guard requestID == loadRequestID else {
+                return
+            }
+        }
+
         await bootstrap()
         guard let client else {
             return
@@ -998,8 +1025,9 @@ public final class WorkbenchStore: ObservableObject {
             resetForLoadedImage(upload, url: url)
             recordRecentDocument(url)
             statusText = "\(upload.fileName) · \(upload.architecture) · \(upload.sections.count) sections"
-            if let bookmarkStore {
-                await restoreBookmarks(for: url, from: bookmarkStore, requestID: requestID)
+            if let bookmarkStore, let loadedBookmarkKey {
+                bookmarkFileKey = loadedBookmarkKey
+                await restoreBookmarks(for: loadedBookmarkKey, imageId: upload.imageId, from: bookmarkStore)
                 guard requestID == loadRequestID else {
                     return
                 }

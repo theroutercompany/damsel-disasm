@@ -111,11 +111,13 @@ public extension DamselCommandPalette {
     }
 
     /// The bookmarks that match the query on their name or their address
-    /// (MAC-F11). The word `bookmark` matches each of them.
+    /// (MAC-F11).
     ///
     /// `:bm` lists every bookmark in address order, and `:bm text` every
     /// bookmark that matches the text. Any other query gives at most
-    /// `limit` bookmarks, and an empty query gives none.
+    /// `limit` bookmarks, and an empty query gives none. A query that is
+    /// a bookmark listing word (`isBookmarkListingWord`) gives the first
+    /// `limit` bookmarks in address order.
     static func bookmarkResults(
         matching query: String,
         bookmarks: [Bookmark],
@@ -128,7 +130,8 @@ public extension DamselCommandPalette {
         guard !normalizedQuery.isEmpty else {
             return []
         }
-        return rankedBookmarks(bookmarks, query: normalizedQuery)
+        let listed = isBookmarkListingWord(query) ? "" : normalizedQuery
+        return rankedBookmarks(bookmarks, query: listed)
             .prefix(limit)
             .map { DamselBookmarkPaletteResult(bookmark: $0) }
     }
@@ -144,6 +147,15 @@ public extension DamselCommandPalette {
             return String(normalizedQuery.dropFirst(":bm ".count))
         }
         return nil
+    }
+
+    /// True when the whole query, trimmed and in lower case, is
+    /// `bookmark` or `bookmarks`, or is the start of `bookmarks` with at
+    /// least 4 characters, for example `book`. A shorter start (`boo`)
+    /// and a longer query (`bookmark x`) are not listing words.
+    static func isBookmarkListingWord(_ query: String) -> Bool {
+        let word = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return word.count >= 4 && "bookmarks".hasPrefix(word)
     }
 
     /// The bookmarks that match, best match first. Equal matches keep
@@ -173,7 +185,7 @@ public extension DamselCommandPalette {
         let name = SearchText.normalize(bookmark.name)
         let address = SearchText.normalize(DamselFormat.address(bookmark.address))
         let tokens = query.split(separator: " ").map(String.init)
-        guard SearchText.matchesAllTokens(tokens, in: [name, address, "bookmarks"]) else {
+        guard SearchText.matchesAllTokens(tokens, in: [name, address]) else {
             return nil
         }
         if name == query || address == query {

@@ -160,7 +160,7 @@ final class BookmarkTests: XCTestCase {
         try setModificationTime(1_700_000_000, of: binary)
 
         let key = try XCTUnwrap(BookmarkFileKey.make(for: binary))
-        XCTAssertEqual(key.path, binary.standardizedFileURL.path)
+        XCTAssertEqual(key.path, binary.resolvingSymlinksInPath().path)
         XCTAssertEqual(key.size, 4)
         XCTAssertEqual(key.modifiedMilliseconds, 1_700_000_000_000)
         XCTAssertEqual(BookmarkFileKey.make(for: binary), key, "an unchanged binary keeps its key")
@@ -254,6 +254,34 @@ final class BookmarkTests: XCTestCase {
         let list = BookmarkList([Bookmark(address: Self.b4, name: "kept")])
         XCTAssertTrue(store.save(list, for: key))
         XCTAssertEqual(store.load(for: key), list)
+    }
+
+    /// A file that cannot be decoded is kept under another name before a
+    /// save can overwrite it.
+    func testUndecodableFileIsMovedToABackup() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = BookmarkStore(directory: directory)
+        let key = BookmarkFileKey(path: "/tmp/a.out", size: 100, modifiedMilliseconds: 1)
+        XCTAssertEqual(store.backupURL.lastPathComponent, "bookmarks.json.bak")
+
+        try Data("first damaged file".utf8).write(to: store.fileURL)
+        XCTAssertTrue(store.load(for: key).isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.fileURL.path), "the damaged file was moved")
+        XCTAssertEqual(try Data(contentsOf: store.backupURL), Data("first damaged file".utf8))
+
+        // A save finds the damaged file first and moves it too. The
+        // older backup makes room.
+        try Data("second damaged file".utf8).write(to: store.fileURL)
+        let list = BookmarkList([Bookmark(address: Self.b4, name: "kept")])
+        XCTAssertTrue(store.save(list, for: key))
+        XCTAssertEqual(try Data(contentsOf: store.backupURL), Data("second damaged file".utf8))
+        XCTAssertEqual(store.load(for: key), list)
+
+        // A file that can be decoded leaves the backup alone.
+        XCTAssertTrue(store.save(BookmarkList(), for: key))
+        XCTAssertTrue(store.load(for: key).isEmpty)
+        XCTAssertEqual(try Data(contentsOf: store.backupURL), Data("second damaged file".utf8))
     }
 
     /// A directory that cannot be made must not stop the app.
@@ -369,7 +397,39 @@ final class BookmarkTests: XCTestCase {
                 "bookmark:0x1000004b4",
                 "bookmark:0x1000004bc",
                 "recent:\(route.rawValue)",
-            ]
+            ],
+            "bookmarks stand before recent routes, a name match before an address match"
+        )
+    }
+
+    /// Only the word itself, or its start from four characters, lists
+    /// every bookmark. Other text must be in the name or the address.
+    func testOnlyTheBookmarkWordListsEveryBookmark() {
+        let bookmarks = paletteBookmarks()
+        let all = ["bookmark:0x1000004b4", "bookmark:0x1000004bc", "bookmark:0x1000004c0"]
+        func bookmarkIDs(_ query: String) -> [String] {
+            paletteEntries(matching: query, bookmarks: bookmarks).map(\.id).filter { $0.hasPrefix("bookmark:") }
+        }
+
+        XCTAssertEqual(bookmarkIDs("book"), all, "four characters of the word")
+        XCTAssertEqual(bookmarkIDs("  Bookmarks "), all)
+        XCTAssertEqual(bookmarkIDs("bookmark"), all)
+        XCTAssertEqual(bookmarkIDs("boo"), [], "too short to be the word")
+        XCTAssertEqual(bookmarkIDs("mark"), [], "not the start of the word")
+        XCTAssertEqual(bookmarkIDs("ok"), [])
+        XCTAssertEqual(bookmarkIDs("bookmark loop"), [], "more than the word matches on name and address")
+        XCTAssertEqual(bookmarkIDs("bookmarksx"), [])
+
+        XCTAssertTrue(DamselCommandPalette.isBookmarkListingWord("book"))
+        XCTAssertTrue(DamselCommandPalette.isBookmarkListingWord("BOOKMARKS"))
+        XCTAssertFalse(DamselCommandPalette.isBookmarkListingWord("boo"))
+        XCTAssertFalse(DamselCommandPalette.isBookmarkListingWord(""))
+        XCTAssertFalse(DamselCommandPalette.isBookmarkListingWord("bookmark start"))
+
+        // The commands of the word are still found by its short start.
+        XCTAssertEqual(
+            paletteEntries(matching: "boo", bookmarks: bookmarks).compactMap(\.commandID),
+            [.nextBookmark, .previousBookmark, .renameBookmark, .toggleBookmark]
         )
     }
 
@@ -472,7 +532,7 @@ final class BookmarkTests: XCTestCase {
         XCTAssertTrue(stepped)
         XCTAssertEqual(store.selectedInstructionAddress, Self.b4)
         XCTAssertEqual(store.selectionRevealRequest, reveals + 1, "the table must show the row")
-        XCTAssertEqual(store.backAddressRoutes, [Self.b0], "a step is a jump, so Back returns from it")
+        XCTAssertEqual(store.backAddressRoutes, [], "a step inside the listing is not a Back entry")
         XCTAssertEqual(store.disassembly?.target, "__TEXT:__text", "a row of the listing needs no decode")
 
         await store.selectBookmark(.next)
@@ -483,6 +543,7 @@ final class BookmarkTests: XCTestCase {
         XCTAssertEqual(store.selectedInstructionAddress, Self.bc, "the first bookmark wraps to the last")
         await store.selectBookmark(.previous)
         XCTAssertEqual(store.selectedInstructionAddress, Self.b4)
+        XCTAssertEqual(store.backAddressRoutes, [], "no step left the listing")
     }
 
     /// The step shows a bookmark that the filter hides.
@@ -500,6 +561,7 @@ final class BookmarkTests: XCTestCase {
         XCTAssertTrue(stepped)
         XCTAssertEqual(store.instructionFilterText, "")
         XCTAssertEqual(store.selectedInstructionAddress, Self.b4)
+        XCTAssertEqual(store.backAddressRoutes, [])
     }
 
     /// A bookmark outside the listing is decoded, as any other jump.
@@ -519,7 +581,7 @@ final class BookmarkTests: XCTestCase {
         XCTAssertEqual(store.disassembly?.instructions.map(\.address), [Self.b4])
         XCTAssertEqual(store.selectedInstructionAddress, Self.b4)
         XCTAssertEqual(store.addressText, "0x1000004b4")
-        XCTAssertEqual(store.backAddressRoutes.first, 0x100000600)
+        XCTAssertEqual(store.backAddressRoutes.first, 0x100000600, "a step that leaves the listing is a Back entry")
     }
 
     @MainActor
