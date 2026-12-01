@@ -77,10 +77,7 @@ fn bound_covers_cold_paths_after_the_return() {
     let bounds = bounds("adversarial/swift-rich-arm64");
     // _main: three b.hs go to blocks at 0x100000fb0, 0x100000fd0 and
     // 0x100000ff0, after the ret at 0x100000fac; each ends in `b` back.
-    assert_eq!(
-        bounds[&0x1_0000_0d68],
-        (0x1_0000_1010, "seed_boundary".to_string())
-    );
+    assert_eq!(bounds[&0x1_0000_0d68], (0x1_0000_1010, "jump".to_string()));
 }
 
 /// A function with nothing after its return keeps its bound.
