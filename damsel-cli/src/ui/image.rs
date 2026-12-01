@@ -213,7 +213,10 @@ impl ServedImage {
         sizes.max().unwrap_or(0)
     }
 
-    /// The addresses of the defined symbols with this name.
+    /// The addresses of the defined symbols with this name. An ELF symbol
+    /// counts only when its address lies in an allocated section: the
+    /// value of a TLS symbol is an offset into the TLS block and that of
+    /// an absolute symbol is no address.
     pub(super) fn symbol_addresses(&self, name: &str) -> Vec<u64> {
         match self {
             Self::MachO(image) => image
@@ -227,6 +230,13 @@ impl ServedImage {
                 .iter()
                 .filter(|symbol| symbol.defined && symbol.name == name)
                 .map(|symbol| symbol.address)
+                .filter(|address| {
+                    image.sections.iter().any(|section| {
+                        section.allocated
+                            && (section.address..section.address.saturating_add(section.size))
+                                .contains(address)
+                    })
+                })
                 .collect(),
         }
     }
