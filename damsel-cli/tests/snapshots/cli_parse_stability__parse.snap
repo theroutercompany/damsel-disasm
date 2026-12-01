@@ -2062,6 +2062,7 @@ Cli {
     command: Ui {
         port: 4317,
         no_open: false,
+        project: None,
     },
 }
 
@@ -2072,6 +2073,20 @@ Cli {
     command: Ui {
         port: 65535,
         no_open: true,
+        project: None,
+    },
+}
+
+$ damsel-cli ui --project path
+Cli {
+    format: Text,
+    pretty: false,
+    command: Ui {
+        port: 4317,
+        no_open: false,
+        project: Some(
+            "path",
+        ),
     },
 }
 

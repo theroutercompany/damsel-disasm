@@ -12,8 +12,13 @@ if (inPage) {
     const sameLaunch = launchTag(token) === launchTag(sessionToken);
     sessionToken = token;
     if (!sameLaunch) {
-      // The image ids of the old launch name other files in the new one.
+      // The image ids of the old launch name other files in the new one,
+      // and the new server may be bound to another project or to none.
+      state.project = null;
+      state.notes = new Map();
+      state.functions = [];
       forgetImage();
+      restorePlace().catch(() => forgetImage());
     }
   });
 }
@@ -66,12 +71,26 @@ function apiFetch(url, options = {}) {
 }
 
 const state = {
+  // The project the server was started with (`damsel ui --project`), or null.
+  project: null,
+  // The project's renames, comments and tags by function address; see
+  // `noteIndex`.
+  notes: new Map(),
+  // The places the user marked in this file, in address order; see
+  // `toggleBookmark`.
+  bookmarks: [],
+  // The project's functions around the listing, in address order; see
+  // `functionList`.
+  functions: [],
   imageId: null,
   fileName: null,
   architecture: null,
   entryPoint: null,
   sections: [],
   defaultSection: null,
+  // The name of the last file the page had. It outlives `forgetImage`, so
+  // that the file loaded next can be told from the same file loaded again.
+  lastFileName: null,
   disasm: null,
   selectedInstructionIndex: 0,
   symbolLookupTimer: null,
@@ -118,6 +137,7 @@ const elements = !inPage ? {} : {
   resultMeta: document.getElementById("result-meta"),
   instructionRows: document.getElementById("instruction-rows"),
   inspectorTitle: document.getElementById("inspector-title"),
+  inspectorWhere: document.getElementById("inspector-where"),
   inspectorContent: document.getElementById("inspector-content"),
   sectionGroup: document.getElementById("section-group"),
   symbolGroup: document.getElementById("symbol-group"),
@@ -127,6 +147,14 @@ const elements = !inPage ? {} : {
   controlsPane: document.querySelector(".controls-pane"),
   recentSection: document.getElementById("recent-section"),
   recentList: document.getElementById("recent-list"),
+  xrefSection: document.getElementById("xref-section"),
+  xrefTarget: document.getElementById("xref-target"),
+  xrefWider: document.getElementById("xref-wider"),
+  xrefMessage: document.getElementById("xref-message"),
+  xrefList: document.getElementById("xref-list"),
+  xrefClose: document.getElementById("xref-close"),
+  bookmarkSection: document.getElementById("bookmark-section"),
+  bookmarkList: document.getElementById("bookmark-list"),
   shortcutOverlay: document.getElementById("shortcut-overlay"),
   copyMenu: document.getElementById("copy-menu"),
   filterInput: document.getElementById("filter-input"),
@@ -147,10 +175,21 @@ const elements = !inPage ? {} : {
   gotoInput: document.getElementById("goto-input"),
   gotoSuggestions: document.getElementById("goto-suggestions"),
   gotoMessage: document.getElementById("goto-message"),
+  noteOverlay: document.getElementById("note-overlay"),
+  noteForm: document.getElementById("note-form"),
+  noteLabel: document.getElementById("note-label"),
+  noteInput: document.getElementById("note-input"),
+  noteMessage: document.getElementById("note-message"),
   hexButton: document.getElementById("hex-button"),
   hexPane: document.getElementById("hex-pane"),
   hexRows: document.getElementById("hex-rows"),
   hexMessage: document.getElementById("hex-message"),
+  inspectorPane: document.querySelector('[data-component="inspector-pane"]'),
+  pseudoButton: document.getElementById("pseudo-button"),
+  pseudoPane: document.getElementById("pseudo-pane"),
+  pseudoTitle: document.getElementById("pseudo-title"),
+  pseudoMessage: document.getElementById("pseudo-message"),
+  pseudoLines: document.getElementById("pseudo-lines"),
 };
 
 function currentTargetKind() {
@@ -275,11 +314,22 @@ function updateFileSummary() {
   if (!state.imageId) {
     label.textContent = "Idle";
     value.textContent = "Awaiting local binary";
+    elements.fileSummary.title = "";
     return;
   }
 
   label.textContent = state.fileName;
   value.textContent = `${state.architecture} · entry ${formatAddress(state.entryPoint)} · ${state.sections.length} sections`;
+  // The bound project is named while its own image is the one shown.
+  const project =
+    state.project !== null && state.project.image.imageId === state.imageId ? state.project : null;
+  if (project !== null) {
+    value.textContent += ` · ${projectSummary(project)}`;
+  }
+  elements.fileSummary.title =
+    project === null
+      ? ""
+      : project.sources.map((source) => `${source.label || "(unnamed)"} (${source.kind})`).join("\n");
 }
 
 function updateTargetControls() {
@@ -473,6 +523,21 @@ function buildDisasmRequest() {
   };
 }
 
+// The target kind for the decode that follows an upload. `before` is the
+// name of the file the page had last, `after` the name of the one loaded
+// now. When another file replaces it, an address or a symbol typed for the
+// old file says nothing about the new one, so its default section is
+// decoded. The same file again keeps its target, also when the server gave
+// it a new image id (it dropped the image, or it is another launch).
+function targetKindAfterLoad(kind, before, after) {
+  return fileReplaced(before, after) ? "section" : kind;
+}
+
+// True if the file named `after` replaces another one, named `before`.
+function fileReplaced(before, after) {
+  return typeof before === "string" && before !== "" && before !== after;
+}
+
 async function loadImage(file) {
   // The decode that follows the upload is a request of its own.
   const payload = await requests.run("uploading", (request) => {
@@ -494,6 +559,7 @@ async function loadImage(file) {
 
   // Loading the same file again keeps the section that was selected.
   const keptSection = file === state.file ? elements.sectionSelect.value : null;
+  const nameBefore = state.lastFileName;
   state.file = file;
   adoptImage(payload);
 
@@ -513,10 +579,18 @@ async function loadImage(file) {
   if (pending !== null && (await jumpToAddress(pending))) {
     return;
   }
-  if (waited) {
-    // The address target was set for the place that did not open.
-    document.querySelector('input[name="target-kind"][value="section"]').checked = true;
+  const kindNow = document.querySelector('input[name="target-kind"]:checked')?.value;
+  const kind = waited ? "section" : targetKindAfterLoad(kindNow, nameBefore, state.fileName);
+  if (kind !== kindNow) {
+    // The address target was set for a place that did not open, or for
+    // the file that this one replaced.
+    document.querySelector(`input[name="target-kind"][value="${kind}"]`).checked = true;
     updateTargetControls();
+  }
+  if (!waited && fileReplaced(nameBefore, state.fileName)) {
+    // The range was typed in addresses of the file that is gone.
+    elements.fromInput.value = "";
+    elements.toInput.value = "";
   }
   await runDisasm();
 }
@@ -533,7 +607,9 @@ function forgetImage() {
   state.disasm = null;
   state.selectedInstructionIndex = 0;
   state.recent = [];
+  state.bookmarks = [];
   state.highlight = null;
+  closeXrefs();
   previews.clear();
   hidePreview();
   forgetSession(pageStorage("sessionStorage"));
@@ -542,6 +618,7 @@ function forgetImage() {
   renderDisasm();
   renderInspector();
   renderRecent();
+  renderBookmarks();
   syncWorkbenchState();
 }
 
@@ -550,16 +627,20 @@ function forgetImage() {
 function adoptImage(image) {
   state.imageId = image.imageId;
   state.fileName = image.fileName;
+  state.lastFileName = image.fileName;
   state.architecture = image.architecture;
   state.entryPoint = image.entryPoint;
   state.sections = image.sections || [];
   state.defaultSection = image.defaultSection;
   state.recent = loadRecent(pageStorage("localStorage"), state.fileName);
+  state.bookmarks = loadBookmarks(pageStorage("localStorage"), state.fileName);
   state.highlight = null;
+  closeXrefs();
   previews.clear();
   populateSections();
   updateFileSummary();
   renderRecent();
+  renderBookmarks();
   syncWorkbenchState();
 }
 
@@ -626,6 +707,12 @@ async function runDisasm() {
   }
 
   state.disasm = payload;
+  if (projectShown()) {
+    // The functions around the new listing; it is drawn again with them.
+    // The ones of the listing before say nothing about this one.
+    state.functions = [];
+    refreshNotes();
+  }
   state.selectedInstructionIndex = 0;
   // A new listing starts unfiltered, so that the place asked for shows.
   state.filter = "";
@@ -836,12 +923,29 @@ function renderDisasm() {
     return;
   }
 
+  const bookmarked = new Set(state.bookmarks.map((mark) => mark.address));
+  const inProject = projectShown();
+  const functionStarts = new Set(state.functions.map((entry) => entry.address));
   data.instructions.forEach((instruction, index) => {
     if (!shown.has(index)) {
       return;
     }
+    const rowAddress = formatAddress(instruction.address);
+    const lines = labelLines(
+      instruction.labels,
+      inProject ? state.notes.get(rowAddress) : undefined,
+      inProject && functionStarts.has(rowAddress),
+      rowAddress,
+    );
+    if (lines !== null) {
+      const labelRow = renderLabelRow(lines);
+      labelRow.addEventListener("click", () => selectInstruction(index));
+      elements.instructionRows.append(labelRow);
+    }
+
     const row = document.createElement("tr");
     row.classList.toggle("is-selected", index === state.selectedInstructionIndex);
+    row.classList.toggle("is-bookmarked", bookmarked.has(rowAddress));
     row.addEventListener("click", (event) => {
       const operand = event.target instanceof Element ? event.target.closest(".operand") : null;
       if (operand) {
@@ -869,7 +973,7 @@ function renderDisasm() {
     const jumpChip = targetRef ? renderInstructionJumpChip(targetRef.target) : "";
 
     row.innerHTML = `
-      <td class="instruction-address mono" title="${escapeHtml(formatAddress(instruction.address))}">${escapeHtml(shownAddress(instruction.address))}</td>
+      <td class="instruction-address mono" title="${escapeHtml(formatAddress(instruction.address))}${bookmarked.has(rowAddress) ? " · bookmarked" : ""}">${escapeHtml(shownAddress(instruction.address))}</td>
       <td class="instruction-opcode mono">${formatAddress(instruction.opcode)}</td>
       <td>
         <div class="instruction-main">
@@ -889,6 +993,42 @@ function renderDisasm() {
 
     elements.instructionRows.append(row);
   });
+}
+
+// The row above an instruction that starts a symbol or carries notes. All
+// text is set as text, never as HTML.
+function renderLabelRow(lines) {
+  const row = document.createElement("tr");
+  row.className = "label-row";
+  const cell = document.createElement("td");
+  cell.colSpan = 3;
+  for (const name of lines.names) {
+    const label = document.createElement("span");
+    label.className = "label-name mono";
+    label.textContent = `${name}:`;
+    if (lines.replaced.length > 0) {
+      label.classList.add("is-renamed");
+      label.title = `Renamed from ${lines.replaced.join(", ")}`;
+    }
+    cell.append(label);
+  }
+  for (const tag of lines.tags) {
+    const chip = document.createElement("span");
+    chip.className = "label-tag";
+    chip.textContent = tag;
+    cell.append(chip);
+  }
+  for (const comment of lines.comments) {
+    const text = document.createElement("div");
+    text.className = "label-comment mono";
+    text.textContent = comment
+      .split("\n")
+      .map((line) => `; ${line}`)
+      .join("\n");
+    cell.append(text);
+  }
+  row.append(cell);
+  return row;
 }
 
 function renderResultAnalysisMeta(analysis) {
@@ -916,16 +1056,24 @@ function renderInspector() {
   const instruction = data?.instructions?.[state.selectedInstructionIndex];
   if (!instruction) {
     elements.inspectorTitle.textContent = "No selection";
+    elements.inspectorWhere.hidden = true;
     elements.inspectorContent.innerHTML =
       '<p class="inspector-empty">Select an instruction to inspect references and recovered values.</p>';
     renderHex();
+    renderPseudocode();
     return;
   }
   renderHex();
+  renderPseudocode();
 
   elements.inspectorTitle.textContent = `${instruction.mnemonic} · ${shownAddress(
     instruction.address,
   )}`;
+  const where = selectedWhere();
+  elements.inspectorWhere.textContent = whereText(where);
+  elements.inspectorWhere.hidden = elements.inspectorWhere.textContent === "";
+  elements.inspectorWhere.disabled = !where?.start;
+  elements.inspectorWhere.title = where?.start ? `Go to ${where.name} at ${where.start}` : "";
 
   const blocks = [];
   blocks.push(
@@ -935,7 +1083,7 @@ function renderInspector() {
       ["Rendered", instruction.rendered],
     ]),
   );
-  blocks.push(renderObjectBlock("Operands", structuredOperandEntries(instruction)));
+  blocks.push(renderObjectBlock("Operands", structuredOperandEntries(instruction), [], ["value"]));
   blocks.push(renderReferenceBlock(instruction.references || []));
   blocks.push(renderObjectBlock("Annotations", instruction.annotations || []));
   blocks.push(renderObjectBlock("Recovered Values", instruction.recovered_values || [], ["value"]));
@@ -1637,9 +1785,19 @@ function renderReferenceBlock(references) {
   `;
 }
 
+// An exact unsigned value from the server ("0x..." string) in decimal. Any
+// other value is returned as it is.
+function exactDecimal(value) {
+  return typeof value === "string" && /^0x[0-9a-f]+$/i.test(value)
+    ? BigInt(value).toString(10)
+    : value;
+}
+
 // `hexKeys` names the keys of this block whose numbers are addresses even
-// though the key alone does not say so.
-function renderObjectBlock(title, entries, hexKeys = []) {
+// though the key alone does not say so. `decimalKeys` names the keys whose
+// values are quantities: the server sends a 64-bit one as an exact hex
+// string, and it is shown in decimal.
+function renderObjectBlock(title, entries, hexKeys = [], decimalKeys = []) {
   if (!entries.length) {
     return renderEmptyBlock(title, `No ${title.toLowerCase()} for the selected instruction.`);
   }
@@ -1657,7 +1815,12 @@ function renderObjectBlock(title, entries, hexKeys = []) {
                     ([key, value]) => `
                       <div class="detail-row">
                         <span class="detail-key">${escapeHtml(key)}</span>
-                        <span class="mono">${escapeHtml(formatValue(value, hexKeys.includes(key) ? "address" : key))}</span>
+                        <span class="mono">${escapeHtml(
+                          formatValue(
+                            decimalKeys.includes(key) ? exactDecimal(value) : value,
+                            hexKeys.includes(key) ? "address" : key,
+                          ),
+                        )}</span>
                       </div>
                     `,
                   )
@@ -1830,6 +1993,71 @@ function saveRecent(storage, fileName, list) {
   writeStored(storage, recentKey(fileName), list);
 }
 
+// --- Bookmarks: places the user marked, kept per file like the recent list.
+
+const BOOKMARK_LIMIT = 500;
+const BOOKMARK_TEXT = 80;
+
+function bookmarkKey(fileName) {
+  return `damsel-bookmarks:${fileName}`;
+}
+
+// The stored bookmarks of a file as `{ address, label }` in address order.
+// Entries the page cannot use, and a second entry for an address, are dropped.
+function loadBookmarks(storage, fileName) {
+  const stored = readStored(storage, bookmarkKey(fileName));
+  if (!Array.isArray(stored)) {
+    return [];
+  }
+  let list = [];
+  for (const entry of stored) {
+    if (
+      entry !== null &&
+      typeof entry === "object" &&
+      typeof entry.address === "string" &&
+      normalAddress(entry.address) === entry.address &&
+      typeof entry.label === "string" &&
+      !list.some((mark) => mark.address === entry.address) &&
+      list.length < BOOKMARK_LIMIT
+    ) {
+      list = toggleBookmark(list, entry.address, entry.label);
+    }
+  }
+  return list;
+}
+
+function saveBookmarks(storage, fileName, list) {
+  writeStored(storage, bookmarkKey(fileName), list);
+}
+
+// The list with the bookmark at `address` added, or taken out if it was
+// there. Address order. The same list when `address` is no address.
+function toggleBookmark(list, address, label) {
+  const place = normalAddress(address);
+  if (place === null) {
+    return list;
+  }
+  if (list.some((mark) => mark.address === place)) {
+    return list.filter((mark) => mark.address !== place);
+  }
+  return [...list, { address: place, label: String(label).slice(0, BOOKMARK_TEXT) }].sort(
+    (a, b) => (BigInt(a.address) < BigInt(b.address) ? -1 : 1),
+  );
+}
+
+// What a bookmark of this row is called: the name the row starts (a rename
+// first), else its instruction text, as one short line.
+function bookmarkText(instruction, note) {
+  const lines = labelLines(instruction?.labels, note ?? undefined);
+  const text =
+    lines !== null && lines.names.length > 0
+      ? lines.names[0]
+      : typeof instruction?.rendered === "string"
+        ? instruction.rendered
+        : "";
+  return text.replace(/\s+/g, " ").trim().slice(0, BOOKMARK_TEXT);
+}
+
 const ADDRESS_MODES = ["compact", "fixed", "relative"];
 const THEMES = ["dark", "light", "system"];
 const DENSITIES = ["comfortable", "compact"];
@@ -1845,6 +2073,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   fontSize: 15,
   density: "comfortable",
   hex: false,
+  pseudocode: false,
 });
 
 // The stored fields that take one value of a list.
@@ -1862,7 +2091,7 @@ function loadSettings(storage) {
   if (stored === null || typeof stored !== "object" || Array.isArray(stored)) {
     return settings;
   }
-  for (const key of ["annotations", "valueFlow", "analysis", "hex"]) {
+  for (const key of ["annotations", "valueFlow", "analysis", "hex", "pseudocode"]) {
     if (typeof stored[key] === "boolean") {
       settings[key] = stored[key];
     }
@@ -1879,8 +2108,18 @@ function loadSettings(storage) {
 }
 
 function saveSettings(storage, settings) {
-  const { annotations, valueFlow, analysis, limit, addressMode, theme, fontSize, density, hex } =
-    settings;
+  const {
+    annotations,
+    valueFlow,
+    analysis,
+    limit,
+    addressMode,
+    theme,
+    fontSize,
+    density,
+    hex,
+    pseudocode,
+  } = settings;
   writeStored(storage, "damsel-settings", {
     annotations,
     valueFlow,
@@ -1891,6 +2130,7 @@ function saveSettings(storage, settings) {
     fontSize,
     density,
     hex,
+    pseudocode,
   });
 }
 
@@ -2110,6 +2350,91 @@ function hexView(payload, selection) {
     });
   }
   return rows;
+}
+
+// --- The pseudocode pane.
+
+// The function a row of the listing belongs to, as far as the listing
+// tells: the nearest row at or above `index` that starts a symbol (rows
+// carry the symbol `labels` at their address). None if no such row.
+function pseudocodeTarget(instructions, index) {
+  if (
+    !Array.isArray(instructions) ||
+    !Number.isInteger(index) ||
+    index < 0 ||
+    index >= instructions.length
+  ) {
+    return null;
+  }
+  for (let at = index; at >= 0; at -= 1) {
+    const labels = instructions[at]?.labels;
+    const name = Array.isArray(labels)
+      ? labels.find((label) => typeof label === "string" && label !== "")
+      : undefined;
+    if (name !== undefined) {
+      const address = formatAddress(instructions[at].address);
+      return address === "n/a" ? null : { name, address };
+    }
+  }
+  return null;
+}
+
+// The lines of the pane from an answer of the decompile route, marked for
+// the row at `address`. A line's first address is the start of its basic
+// block; a call line also has the address of the call. The lines of the
+// block that holds `address` get the mark "block"; a line that names
+// `address` itself (the call) gets "exact".
+function pseudocodeView(payload, address) {
+  if (!Array.isArray(payload?.lines)) {
+    return [];
+  }
+  const lines = [];
+  for (const line of payload.lines) {
+    if (typeof line?.text !== "string") {
+      continue;
+    }
+    const addresses = (Array.isArray(line.addresses) ? line.addresses : [])
+      .map((value) => addressBigInt(value))
+      .filter((value) => value !== null);
+    lines.push({ text: line.text, addresses });
+  }
+  const at = addressBigInt(address);
+  let block = null;
+  if (at !== null) {
+    for (const line of lines) {
+      const start = line.addresses[0];
+      if (start !== undefined && start <= at && (block === null || start > block)) {
+        block = start;
+      }
+    }
+  }
+  return lines.map((line) => {
+    let mark = "";
+    if (block !== null && line.addresses.slice(1).includes(at)) {
+      mark = "exact";
+    } else if (block !== null && line.addresses[0] === block) {
+      mark = "block";
+    }
+    return {
+      text: line.text,
+      mark,
+      addresses: line.addresses.map((value) => `0x${value.toString(16)}`),
+    };
+  });
+}
+
+// The index of the row of `instructions` that a line of the pane leads to:
+// its call, else the start of its block. -1 if the listing has no such
+// row, or if the filter hides it (`kept` are the indexes that show).
+function pseudocodeRow(line, instructions, kept = null) {
+  const target = addressBigInt(line?.addresses?.at(-1));
+  if (target === null || !Array.isArray(instructions)) {
+    return -1;
+  }
+  const index = instructions.findIndex(
+    (instruction) => addressBigInt(instruction?.address) === target,
+  );
+  return kept !== null && !kept.includes(index) ? -1 : index;
 }
 
 // --- The listing filter.
@@ -2452,7 +2777,8 @@ const SHORTCUTS = [
     action: "cancel",
     match: [{ key: "Escape" }],
     always: true,
-    description: "Cancel the running request, close this list or a menu, clear the marked operand",
+    description:
+      "Cancel the running request, close this list, the references or a menu, clear the marked operand",
   },
   {
     action: "goto",
@@ -2463,6 +2789,56 @@ const SHORTCUTS = [
     action: "hex",
     match: [{ key: "h" }],
     description: "Show or hide the bytes around the selected row",
+  },
+  {
+    action: "pseudocode",
+    match: [{ key: "d" }],
+    description: "Show or hide the pseudocode of the function of the selected row",
+  },
+  {
+    action: "next-function",
+    match: [{ key: "]" }],
+    description: "Select the next function start in the listing",
+  },
+  {
+    action: "previous-function",
+    match: [{ key: "[" }],
+    description: "Select the previous function start in the listing",
+  },
+  {
+    action: "bookmark",
+    match: [{ key: " " }],
+    description: "Add or remove a bookmark on the selected row",
+  },
+  {
+    action: "references",
+    match: [{ key: "x" }],
+    description: "List the references to the selected row (project only)",
+  },
+  {
+    action: "next-reference",
+    match: [{ key: "." }],
+    description: "Go to the next reference of the list",
+  },
+  {
+    action: "previous-reference",
+    match: [{ key: "," }],
+    description: "Go to the previous reference of the list",
+  },
+  {
+    action: "rename",
+    match: [{ key: "n" }],
+    description: "Rename the function of the selected row (project only)",
+  },
+  {
+    action: "comment",
+    match: [{ key: ";" }],
+    description: "Comment on the function of the selected row (project only)",
+  },
+  {
+    action: "undo-note",
+    match: [{ key: "u" }],
+    description: "Undo the newest rename, comment or tag (also Ctrl+Z or Cmd+Z)",
   },
   {
     action: "filter",
@@ -2501,7 +2877,7 @@ const SHORTCUTS = [
   },
 ];
 
-const KEY_NAMES = { ArrowLeft: "←", ArrowRight: "→", Escape: "Esc" };
+const KEY_NAMES = { ArrowLeft: "←", ArrowRight: "→", Escape: "Esc", " ": "Space" };
 
 // The keys of a shortcut as the list shows them.
 function shortcutKeys(shortcut) {
@@ -2620,6 +2996,37 @@ function copyText(kind, instruction, { bytes = null, permalink = "" } = {}) {
     default:
       return null;
   }
+}
+
+// A hex route answer with its `rows` of 16 bytes: {address, hex, ascii}.
+// The server sends the bytes once, in base64 (`data`), from `address`; the
+// rows are built here. An answer that has rows already passes through. A
+// damaged answer gets no rows.
+function expandHex(payload) {
+  if (!payload || typeof payload !== "object" || typeof payload.data !== "string") {
+    return payload;
+  }
+  const rows = [];
+  const start = addressBigInt(payload.address);
+  let binary = null;
+  try {
+    binary = start === null ? null : atob(payload.data);
+  } catch (error) {
+    binary = null;
+  }
+  if (binary !== null) {
+    for (let offset = 0; offset < binary.length; offset += 16) {
+      const hex = [];
+      let ascii = "";
+      for (const char of binary.slice(offset, offset + 16)) {
+        const byte = char.charCodeAt(0);
+        hex.push(byte.toString(16).padStart(2, "0"));
+        ascii += byte >= 0x20 && byte <= 0x7e ? char : ".";
+      }
+      rows.push({ address: `0x${(start + BigInt(offset)).toString(16)}`, hex, ascii });
+    }
+  }
+  return { ...payload, rows };
 }
 
 // The first `size` bytes of a hex route answer, or null if it has fewer.
@@ -2743,17 +3150,58 @@ function installEventHandlers() {
     }
   });
   document.addEventListener("keydown", (event) => {
+    const modal =
+      !elements.shortcutOverlay.hidden ||
+      !elements.gotoOverlay.hidden ||
+      !elements.noteOverlay.hidden;
     const { action, prefix } = shortcutAction(event.key, {
       alt: event.altKey,
       ctrl: event.ctrlKey,
       meta: event.metaKey,
       typing: isTextEntry(event.target),
       repeat: event.repeat,
-      modal: !elements.shortcutOverlay.hidden || !elements.gotoOverlay.hidden,
+      modal,
       prefix: state.keyPrefix,
     });
+    // The undo of the platform, when no text field would take it.
+    if (
+      event.ctrlKey !== event.metaKey &&
+      !event.altKey &&
+      !event.shiftKey &&
+      !event.repeat &&
+      event.key.toLowerCase() === "z" &&
+      !isTextEntry(event.target) &&
+      !modal &&
+      projectShown()
+    ) {
+      event.preventDefault();
+      undoNote();
+      return;
+    }
     state.keyPrefix = prefix;
-    if (action === null) {
+    // Space on a button, a link or a checkbox presses it, and without a
+    // listing it scrolls the page as usual.
+    const spaceIsOurs =
+      event.key === " " &&
+      Boolean(state.imageId) &&
+      !(
+        event.target instanceof Element &&
+        event.target.closest("button, a, input, select, summary, [role='button']")
+      );
+    if (
+      spaceHeld(event.key, {
+        repeat: event.repeat,
+        typing: isTextEntry(event.target),
+        modal,
+        modified: event.ctrlKey || event.metaKey || event.altKey,
+      }) &&
+      spaceIsOurs
+    ) {
+      // A held Space is one toggle; it must not scroll the marked row away.
+      event.preventDefault();
+      return;
+    }
+    if (action === null || (action === "bookmark" && !spaceIsOurs)) {
       return;
     }
     if (action !== "cancel") {
@@ -2801,7 +3249,10 @@ function installEventHandlers() {
   installFilterHandlers();
   installPreviewHandlers();
   installGotoHandlers();
+  installNoteHandlers();
+  installXrefHandlers();
   elements.hexButton.addEventListener("click", toggleHex);
+  installPseudocodeHandlers();
 }
 
 // `window.localStorage` and `window.sessionStorage` can throw on access.
@@ -2854,6 +3305,7 @@ function applySettings(settings) {
     fontSize: settings.fontSize,
     density: settings.density,
     hex: settings.hex,
+    pseudocode: settings.pseudocode,
   };
   elements.themeSelect.value = settings.theme;
   elements.fontSizeSelect.value = String(settings.fontSize);
@@ -3106,6 +3558,806 @@ async function submitGoto() {
   await runDisasm();
 }
 
+// --- Where the selected row is.
+
+// The function of the row at `index`, the offset into it and the section:
+// `{ name, start, offset, section }`, each null when not known. `functions`
+// is the project's function list, or null without a project: then the
+// function is the nearest label at or above the row. Null for no row.
+function whereAmI(instructions, index, sections, functions, notes) {
+  if (
+    !Array.isArray(instructions) ||
+    !Number.isInteger(index) ||
+    index < 0 ||
+    index >= instructions.length
+  ) {
+    return null;
+  }
+  const row = normalAddress(formatAddress(instructions[index]?.address));
+  if (row === null) {
+    return null;
+  }
+  const at = BigInt(row);
+  const holder = (Array.isArray(sections) ? sections : []).find((section) => {
+    const start = addressBigInt(formatAddress(section?.address));
+    const size = addressBigInt(formatAddress(section?.size));
+    return start !== null && size !== null && at >= start && at < start + size;
+  });
+  const section = holder && typeof holder.name === "string" ? holder.name : null;
+  const target = Array.isArray(functions)
+    ? noteTarget(instructions, index, notes, functions)
+    : pseudocodeTarget(instructions, index);
+  const start = target === null ? null : normalAddress(target.address);
+  // A function that starts in another section does not hold the row: the
+  // row is past its end, in stubs or data.
+  const inSection = (address) => {
+    const from = addressBigInt(formatAddress(holder.address));
+    return address >= from && address < from + addressBigInt(formatAddress(holder.size));
+  };
+  if (start === null || BigInt(start) > at || (holder && !inSection(BigInt(start)))) {
+    return { name: null, start: null, offset: null, section };
+  }
+  return { name: target.name, start, offset: `0x${(at - BigInt(start)).toString(16)}`, section };
+}
+
+// The line of the header: "_main+0x24 · __TEXT:__text".
+function whereText(where) {
+  if (!where) {
+    return "";
+  }
+  const place =
+    where.name === null ? "" : where.offset === "0x0" ? where.name : `${where.name}+${where.offset}`;
+  return [place, where.section ?? ""].filter((part) => part !== "").join(" · ");
+}
+
+// The row to select for `]` (`direction` 1) or `[` (-1): the next row in
+// that direction, among the rows that show, that starts a function. A row
+// starts one if it has a label or its address is in `starts`. Null if none.
+function functionStep(instructions, shown, index, direction, starts) {
+  const order = direction > 0 ? shown : [...shown].reverse();
+  for (const candidate of order) {
+    if (direction > 0 ? candidate <= index : candidate >= index) {
+      continue;
+    }
+    const instruction = instructions[candidate];
+    const labelled =
+      Array.isArray(instruction?.labels) &&
+      instruction.labels.some((label) => typeof label === "string" && label !== "");
+    if (labelled || starts.has(normalAddress(formatAddress(instruction?.address)))) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function selectedWhere() {
+  return whereAmI(
+    state.disasm?.instructions,
+    state.selectedInstructionIndex,
+    state.sections,
+    projectShown() ? state.functions : null,
+    state.notes,
+  );
+}
+
+// Selects the previous or next function start of the listing and brings it
+// into view.
+function stepFunction(direction) {
+  const instructions = state.disasm?.instructions;
+  if (!Array.isArray(instructions) || instructions.length === 0) {
+    return;
+  }
+  const shown = filterInstructions(instructions, state.filter, state.sections);
+  const starts = new Set(projectShown() ? state.functions.map((entry) => entry.address) : []);
+  const next = functionStep(instructions, shown, state.selectedInstructionIndex, direction, starts);
+  if (next === null) {
+    setBanner(
+      direction > 0
+        ? "No function starts below this row in the listing."
+        : "No function starts above this row in the listing.",
+      "info",
+    );
+    return;
+  }
+  selectInstruction(next);
+  elements.instructionRows.querySelector("tr.is-selected")?.scrollIntoView({ block: "center" });
+}
+
+// The header's place goes to the start of the function: the row if the
+// listing has it, else a decode there.
+function goToFunctionStart() {
+  const where = selectedWhere();
+  if (where?.start) {
+    showAddress(where.start);
+  }
+}
+
+// Goes to `address` ("0x..." in lower case): the row if the listing has
+// it, else a decode there, which the history records.
+function showAddress(address) {
+  const row = (state.disasm?.instructions ?? []).findIndex(
+    (instruction) => normalAddress(formatAddress(instruction?.address)) === address,
+  );
+  if (row >= 0) {
+    const instructions = state.disasm.instructions;
+    if (!filterInstructions(instructions, state.filter, state.sections).includes(row)) {
+      // The filter hides the row: the place asked for wins.
+      state.filter = "";
+      elements.filterInput.value = "";
+    }
+    selectInstruction(row);
+    elements.instructionRows.querySelector("tr.is-selected")?.scrollIntoView({ block: "center" });
+  } else {
+    jumpToAddress(address);
+  }
+}
+
+// --- The references to the selected row, from the facts of the project.
+
+// The places that refer to an address, from the answer of the project's
+// xrefs route: `{ from, kind }` in address order with `from` as "0x..." in
+// lower case. A place the route names more than once is one entry with
+// each kind once. Entries the page cannot use are left out.
+function xrefList(answer) {
+  const kinds = new Map();
+  for (const entry of Array.isArray(answer?.xrefs) ? answer.xrefs : []) {
+    const from = normalAddress(entry?.from);
+    if (from === null) {
+      continue;
+    }
+    if (!kinds.has(from)) {
+      kinds.set(from, []);
+    }
+    const kind = typeof entry.kind === "string" ? entry.kind.trim() : "";
+    if (kind !== "" && !kinds.get(from).includes(kind)) {
+      kinds.get(from).push(kind);
+    }
+  }
+  return [...kinds]
+    .map(([from, list]) => ({ from, kind: list.join(", ") }))
+    .sort((a, b) => (BigInt(a.from) < BigInt(b.from) ? -1 : 1));
+}
+
+// The function the address `from` is in: the last entry of `functions` (a
+// `functionList`) that starts at or before it, as `{ start, name, offset,
+// text }` with `text` like "_main+0x24". The name is the project's rename,
+// else its name for the function, else the address. Null when not known.
+function xrefPlace(from, functions, notes) {
+  const address = normalAddress(from);
+  if (address === null || !Array.isArray(functions)) {
+    return null;
+  }
+  // The list is in address order: a halving search, since a long list of
+  // references asks this once per entry.
+  const at = BigInt(address);
+  let low = 0;
+  let high = functions.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (BigInt(functions[middle].address) <= at) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  if (low === 0) {
+    return null;
+  }
+  const found = functions[low - 1];
+  const name = notes?.get(found.address)?.rename ?? found.name ?? `sub_${found.address.slice(2)}`;
+  const offset = `0x${(BigInt(address) - BigInt(found.address)).toString(16)}`;
+  return {
+    start: found.address,
+    name,
+    offset,
+    text: whereText({ name, offset, section: null }),
+  };
+}
+
+// Whether Escape closes the references: only when the press has nothing
+// else to do. `busy` lists what else is open or running, each true or false.
+function escapeClosesReferences(busy) {
+  return !Object.values(busy ?? {}).some(Boolean);
+}
+
+// The entry to go to from entry `at` of `count` (`direction` 1 for next,
+// -1 for previous). The steps go round. With no entry chosen yet, next is
+// the first and previous the last. Null for an empty list.
+function xrefStep(count, at, direction) {
+  if (!Number.isInteger(count) || count <= 0) {
+    return null;
+  }
+  if (!Number.isInteger(at) || at < 0 || at >= count) {
+    return direction > 0 ? 0 : count - 1;
+  }
+  return (at + (direction > 0 ? 1 : count - 1)) % count;
+}
+
+// The list as the page has it. `target` is `{ address, label }`: what the
+// entries refer to; `wider` is the same for the function of the target when
+// the target is inside one, else null. `at` is the entry gone to last.
+// `read` counts the reads, so that only the newest answer is used.
+const xrefBox = {
+  read: 0,
+  target: null,
+  wider: null,
+  entries: [],
+  functions: [],
+  at: -1,
+  message: "",
+  opener: null,
+};
+
+function xrefsOpen() {
+  return !elements.xrefSection.hidden;
+}
+
+function xrefButtons() {
+  return [...elements.xrefList.querySelectorAll(".xref-item")];
+}
+
+// Draws the list again; the focus stays on the entry it was on.
+function renderXrefs() {
+  if (!xrefsOpen() || xrefBox.target === null) {
+    return;
+  }
+  const focused = xrefButtons().indexOf(document.activeElement);
+  const { target, wider } = xrefBox;
+  elements.xrefTarget.textContent =
+    target.label === "" ? `To ${target.address}` : `To ${target.label} · ${target.address}`;
+  elements.xrefWider.hidden = wider === null;
+  elements.xrefWider.textContent = wider === null ? "" : `References to ${wider.label}`;
+  elements.xrefMessage.textContent = xrefBox.message;
+  const notes = projectShown() ? state.notes : null;
+  elements.xrefList.replaceChildren(
+    ...xrefBox.entries.map((entry, index) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "recent-item xref-item";
+      const address = document.createElement("span");
+      address.className = "mono";
+      address.textContent = entry.from;
+      const kind = document.createElement("span");
+      kind.className = "xref-kind";
+      kind.textContent = entry.kind;
+      const place = document.createElement("span");
+      place.className = "recent-label mono";
+      place.textContent = xrefPlace(entry.from, xrefBox.functions, notes)?.text ?? "";
+      button.append(address, kind, place);
+      button.title = [entry.from, entry.kind, place.textContent]
+        .filter((part) => part !== "")
+        .join(" · ");
+      if (index === xrefBox.at) {
+        button.setAttribute("aria-current", "true");
+      }
+      button.addEventListener("click", () => {
+        goToXref(index);
+      });
+      const item = document.createElement("li");
+      item.append(button);
+      return item;
+    }),
+  );
+  if (focused >= 0) {
+    xrefButtons()[focused]?.focus({ preventScroll: true });
+  }
+}
+
+// Goes to entry `index` and marks it in the list. The list scrolls inside
+// its own box only, so that the page stays on the listing.
+function goToXref(index) {
+  const entry = xrefBox.entries[index];
+  if (!entry) {
+    return;
+  }
+  const buttons = xrefButtons();
+  const hadFocus = buttons.includes(document.activeElement);
+  xrefBox.at = index;
+  buttons.forEach((button, at) => {
+    if (at === index) {
+      button.setAttribute("aria-current", "true");
+    } else {
+      button.removeAttribute("aria-current");
+    }
+  });
+  const current = buttons[index];
+  if (current) {
+    const box = elements.xrefList.getBoundingClientRect();
+    const row = current.getBoundingClientRect();
+    if (row.top < box.top) {
+      elements.xrefList.scrollTop -= box.top - row.top;
+    } else if (row.bottom > box.bottom) {
+      elements.xrefList.scrollTop += row.bottom - box.bottom;
+    }
+    if (hadFocus) {
+      current.focus({ preventScroll: true });
+    }
+  }
+  showAddress(entry.from);
+}
+
+function stepXref(direction) {
+  if (!xrefsOpen()) {
+    setBanner("Press x on a row to list its references first.", "info");
+    return;
+  }
+  const next = xrefStep(xrefBox.entries.length, xrefBox.at, direction);
+  if (next !== null) {
+    goToXref(next);
+  }
+}
+
+// Reads the references to `target` and shows them. An answer that comes
+// after a newer read, or after the list closed, is dropped.
+async function readXrefs(target, wider) {
+  xrefBox.read += 1;
+  const read = xrefBox.read;
+  Object.assign(xrefBox, {
+    target,
+    wider,
+    entries: [],
+    functions: [],
+    at: -1,
+    message: "Reading the references…",
+  });
+  elements.xrefSection.hidden = false;
+  renderXrefs();
+  elements.xrefSection.scrollIntoView({ block: "nearest" });
+  const base = `/api/projects/${encodeURIComponent(state.project.id)}`;
+  let entries = null;
+  let failure = "The server could not be reached.";
+  try {
+    const response = await apiFetch(`${base}/xrefs?${new URLSearchParams({ to: target.address })}`);
+    if (response.ok) {
+      entries = xrefList(await response.json());
+    } else {
+      failure = await refusal(response);
+    }
+  } catch (error) {
+    // The message says so.
+  }
+  if (read !== xrefBox.read) {
+    return;
+  }
+  if (entries === null) {
+    xrefBox.message = `The references could not be read. ${failure}`;
+    renderXrefs();
+    return;
+  }
+  xrefBox.entries = entries;
+  xrefBox.message =
+    entries.length === 0
+      ? `The project has no references to ${target.label === "" ? target.address : target.label}.`
+      : "";
+  renderXrefs();
+  // The first entry takes the focus, unless the user is typing somewhere.
+  if (!isTextEntry(document.activeElement)) {
+    xrefButtons()[0]?.focus();
+  }
+  if (entries.length === 0) {
+    return;
+  }
+  // The functions the entries are in. Without them the list still works.
+  try {
+    const window = new URLSearchParams({
+      from: entries[0].from,
+      to: entries[entries.length - 1].from,
+      limit: "100000",
+    });
+    const response = await apiFetch(`${base}/functions?${window}`);
+    const functions = response.ok ? functionList(await response.json()) : [];
+    if (read === xrefBox.read) {
+      xrefBox.functions = functions;
+      renderXrefs();
+    }
+  } catch (error) {
+    // The entries show without their functions.
+  }
+}
+
+// `x`: the references to the selected row.
+function openXrefs() {
+  if (!projectShown()) {
+    setBanner(
+      state.project === null
+        ? "References are read from a project. Start the server with --project to use them."
+        : `References belong to the project ${state.project.name}; another file is loaded.`,
+      "info",
+    );
+    return;
+  }
+  const instruction = state.disasm?.instructions?.[state.selectedInstructionIndex];
+  const address = normalAddress(formatAddress(instruction?.address));
+  if (address === null) {
+    setBanner("Select a row to list its references.", "info");
+    return;
+  }
+  const where = selectedWhere();
+  const named = Boolean(where) && where.name !== null && where.start !== null;
+  if (!xrefsOpen()) {
+    xrefBox.opener = document.activeElement;
+  }
+  readXrefs(
+    { address, label: named ? whereText({ ...where, section: null }) : "" },
+    named && where.start !== address ? { address: where.start, label: where.name } : null,
+  );
+}
+
+function closeXrefs() {
+  // An answer still on its way is for a list that is gone.
+  xrefBox.read += 1;
+  if (!xrefsOpen()) {
+    return;
+  }
+  const inside = elements.xrefSection.contains(document.activeElement);
+  elements.xrefSection.hidden = true;
+  xrefBox.target = null;
+  xrefBox.entries = [];
+  xrefBox.functions = [];
+  xrefBox.at = -1;
+  elements.xrefList.replaceChildren();
+  const opener = xrefBox.opener;
+  xrefBox.opener = null;
+  if (!inside) {
+    return;
+  }
+  // The focus was in the list: back to where it came from, else to the
+  // page, where the keys of the listing act.
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus({ preventScroll: true });
+  } else {
+    document.activeElement.blur();
+  }
+}
+
+function installXrefHandlers() {
+  elements.xrefClose.addEventListener("click", closeXrefs);
+  elements.xrefWider.addEventListener("click", () => {
+    if (xrefBox.wider !== null && projectShown()) {
+      readXrefs(xrefBox.wider, null);
+    }
+  });
+}
+
+// --- Renames, comments and tags of the bound project.
+
+// True while the listing shows the image of the bound project: the only
+// time its notes apply and can be written.
+function projectShown() {
+  return state.project !== null && state.project.image.imageId === state.imageId;
+}
+
+// The annotations of a project by function address ("0x..." in lower
+// case): `{ rename, comments, tags }`. The newest rename
+// wins; an entry that is not an annotation of an address is left out.
+function noteIndex(annotations) {
+  const index = new Map();
+  if (!Array.isArray(annotations)) {
+    return index;
+  }
+  for (const entry of annotations) {
+    if (
+      entry === null ||
+      typeof entry !== "object" ||
+      typeof entry.value !== "string" ||
+      entry.value === ""
+    ) {
+      continue;
+    }
+    const address = normalAddress(entry.address);
+    if (address === null) {
+      continue;
+    }
+    if (!index.has(address)) {
+      index.set(address, { rename: null, comments: [], tags: [] });
+    }
+    const note = index.get(address);
+    if (entry.kind === "rename") {
+      note.rename = entry.value;
+    } else if (entry.kind === "comment") {
+      note.comments.push(entry.value);
+    } else if (entry.kind === "tag") {
+      note.tags.push(entry.value);
+    }
+  }
+  return index;
+}
+
+// What the listing shows above a row: the names (a rename takes the place
+// of the symbols, which are kept as `replaced`; a function the project knows
+// that has neither is named by its address), the tags and the comments.
+// Null when the row starts no symbol and no function and has no note.
+function labelLines(labels, note, functionStart = false, address = null) {
+  const symbols = Array.isArray(labels)
+    ? labels.filter((label) => typeof label === "string" && label !== "")
+    : [];
+  const rename = note?.rename ?? null;
+  const comments = note?.comments ?? [];
+  const tags = note?.tags ?? [];
+  let names = rename === null ? symbols : [rename];
+  if (names.length === 0 && (functionStart || comments.length > 0 || tags.length > 0)) {
+    const start = normalAddress(address);
+    names = start === null ? [] : [`sub_${start.slice(2)}`];
+  }
+  if (names.length === 0 && comments.length === 0 && tags.length === 0) {
+    return null;
+  }
+  return { names, replaced: rename === null ? [] : symbols, comments, tags };
+}
+
+// The functions of a project from the answer of its functions route, in
+// address order: `{ address, name }` with the address as "0x..." in lower
+// case. Entries the page cannot use are left out.
+function functionList(answer) {
+  const list = [];
+  for (const entry of Array.isArray(answer?.functions) ? answer.functions : []) {
+    const address = normalAddress(entry?.address);
+    if (address !== null) {
+      list.push({ address, name: typeof entry.name === "string" ? entry.name : null });
+    }
+  }
+  return list.sort((a, b) => (BigInt(a.address) < BigInt(b.address) ? -1 : 1));
+}
+
+const NOTE_LIMIT = 4096;
+
+// The body of a request to add a note to the function at `address`, or the
+// reason the page does not send one. The server checks again.
+function noteRequest(kind, address, value) {
+  const target = normalAddress(address);
+  if (target === null) {
+    return { body: null, message: "The selected row is in no function the listing names." };
+  }
+  const text = kind === "comment" ? value.trim() : value.trim().replace(/\s+/g, " ");
+  if (text === "") {
+    return { body: null, message: "Type the text first." };
+  }
+  if (new TextEncoder().encode(text).length > NOTE_LIMIT) {
+    return { body: null, message: `The text is longer than ${NOTE_LIMIT} bytes.` };
+  }
+  if (kind === "rename" && /^0x/i.test(text)) {
+    return { body: null, message: "A name cannot start with 0x." };
+  }
+  return { body: { function: target, kind, value: text }, message: "" };
+}
+
+// The function the selected row is in: the last function of the project
+// that starts at or before the row. Its name is the one the listing shows.
+// Null when the project knows no function there.
+function noteTarget(instructions, index, notes, functions) {
+  if (
+    !Array.isArray(instructions) ||
+    !Array.isArray(functions) ||
+    !Number.isInteger(index) ||
+    index < 0 ||
+    index >= instructions.length
+  ) {
+    return null;
+  }
+  const row = normalAddress(formatAddress(instructions[index]?.address));
+  if (row === null) {
+    return null;
+  }
+  let found = null;
+  for (const entry of functions) {
+    if (BigInt(entry.address) > BigInt(row)) {
+      break;
+    }
+    found = entry;
+  }
+  if (found === null) {
+    return null;
+  }
+  const start = instructions.find(
+    (instruction) => normalAddress(formatAddress(instruction?.address)) === found.address,
+  );
+  const lines = labelLines(start?.labels, notes.get(found.address), true, found.address);
+  // The start may be above the listing: then the project's name for it.
+  const name = start === undefined && found.name !== null ? found.name : lines.names[0];
+  return { address: found.address, name };
+}
+
+function projectAnnotationsUrl(suffix = "") {
+  return `/api/projects/${encodeURIComponent(state.project.id)}/annotations${suffix}`;
+}
+
+// Reads the project's notes and the functions around the listing again and
+// draws the listing with them. Only the newest read is used; a failed read
+// keeps what the page has.
+let projectRead = 0;
+async function refreshNotes() {
+  projectRead += 1;
+  const read = projectRead;
+  if (state.project === null) {
+    state.notes = new Map();
+    state.functions = [];
+    return;
+  }
+  const rows = projectShown() ? (state.disasm?.instructions ?? []) : [];
+  const first = normalAddress(formatAddress(rows[0]?.address));
+  const last = normalAddress(formatAddress(rows[rows.length - 1]?.address));
+  const answer = async (url) => {
+    const response = await apiFetch(url);
+    return response.ok ? response.json() : null;
+  };
+  let notes = null;
+  let functions = null;
+  try {
+    const base = `/api/projects/${encodeURIComponent(state.project.id)}`;
+    const window = new URLSearchParams({ from: first ?? "", to: last ?? "", limit: "100000" });
+    [notes, functions] = await Promise.all([
+      answer(projectAnnotationsUrl()),
+      first === null || last === null ? null : answer(`${base}/functions?${window}`),
+    ]);
+  } catch (error) {
+    return;
+  }
+  if (read !== projectRead) {
+    return;
+  }
+  if (notes !== null) {
+    state.notes = noteIndex(notes.annotations);
+  }
+  if (functions !== null) {
+    state.functions = functionList(functions);
+  }
+  if (state.disasm) {
+    renderDisasm();
+    renderInspector();
+  }
+  // A rename shows in the list of references too.
+  renderXrefs();
+}
+
+const noteBox = { kind: "rename", target: null, opener: null, busy: false };
+
+// True while notes can be written; else says what is missing.
+function needProject() {
+  if (projectShown()) {
+    return true;
+  }
+  setBanner(
+    state.project === null
+      ? "Renames and comments are kept in a project. Start the server with --project to use them."
+      : `Renames and comments belong to the project ${state.project.name}; another file is loaded.`,
+    "info",
+  );
+  return false;
+}
+
+function openNote(kind) {
+  if (!needProject()) {
+    return;
+  }
+  const target = noteTarget(
+    state.disasm?.instructions,
+    state.selectedInstructionIndex,
+    state.notes,
+    state.functions,
+  );
+  if (target === null) {
+    setBanner("The project knows no function at the selected row.", "info");
+    return;
+  }
+  noteBox.kind = kind;
+  noteBox.target = target;
+  noteBox.opener = document.activeElement;
+  elements.noteLabel.textContent =
+    kind === "rename" ? `Rename ${target.name}` : `Comment on ${target.name}`;
+  elements.noteInput.value = kind === "rename" ? target.name : "";
+  elements.noteMessage.textContent = "";
+  elements.noteOverlay.hidden = false;
+  elements.noteInput.focus();
+  elements.noteInput.select();
+}
+
+function closeNote() {
+  if (elements.noteOverlay.hidden) {
+    return;
+  }
+  elements.noteOverlay.hidden = true;
+  elements.noteInput.blur();
+  const opener = noteBox.opener;
+  noteBox.opener = null;
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus();
+  }
+}
+
+// The message of a refused note request, from the server's error body.
+async function refusal(response) {
+  try {
+    const payload = await response.json();
+    if (payload && typeof payload.message === "string") {
+      return payload.message;
+    }
+  } catch (error) {
+    // No JSON body.
+  }
+  return `The server answered ${response.status}.`;
+}
+
+async function submitNote() {
+  if (noteBox.busy || noteBox.target === null || !projectShown()) {
+    return;
+  }
+  const { body, message } = noteRequest(
+    noteBox.kind,
+    noteBox.target.address,
+    elements.noteInput.value,
+  );
+  if (body === null) {
+    elements.noteMessage.textContent = message;
+    return;
+  }
+  noteBox.busy = true;
+  try {
+    const response = await apiFetch(projectAnnotationsUrl(), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      elements.noteMessage.textContent = await refusal(response);
+      return;
+    }
+  } catch (error) {
+    elements.noteMessage.textContent = "The server could not be reached.";
+    return;
+  } finally {
+    noteBox.busy = false;
+  }
+  closeNote();
+  setBanner(
+    body.kind === "rename" ? `Renamed to ${body.value}.` : "Comment saved.",
+    "info",
+  );
+  await refreshNotes();
+}
+
+async function undoNote() {
+  if (noteBox.busy || !needProject()) {
+    return;
+  }
+  noteBox.busy = true;
+  try {
+    const response = await apiFetch(projectAnnotationsUrl("/undo"), { method: "POST" });
+    if (!response.ok) {
+      setBanner(await refusal(response));
+      return;
+    }
+    const undone = (await response.json()).annotation;
+    setBanner(
+      undone && typeof undone.kind === "string"
+        ? `Undid the ${undone.kind} "${undone.value}".`
+        : "Nothing to undo.",
+      "info",
+    );
+  } catch (error) {
+    setBanner("The server could not be reached.");
+    return;
+  } finally {
+    noteBox.busy = false;
+  }
+  await refreshNotes();
+}
+
+function installNoteHandlers() {
+  elements.inspectorWhere.addEventListener("click", goToFunctionStart);
+  elements.noteForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    submitNote();
+  });
+  elements.noteInput.addEventListener("input", () => {
+    elements.noteMessage.textContent = "";
+  });
+  elements.noteOverlay.addEventListener("mousedown", (event) => {
+    if (event.target === elements.noteOverlay) {
+      closeNote();
+    }
+  });
+}
+
 function installGotoHandlers() {
   elements.gotoForm.addEventListener("submit", (event) => {
     event.preventDefault();
@@ -3129,6 +4381,201 @@ function installGotoHandlers() {
       closeGoto();
     }
   });
+}
+
+// --- The pseudocode pane.
+
+// The answers the pane holds, by function (the key is image id and symbol
+// name), the request under way and its number. An answer to an older
+// request is dropped. A failed request is held as a message, so that it is
+// not sent again for every row of the same function. The oldest answer
+// goes when there are more than `PSEUDO_HELD`.
+const PSEUDO_HELD = 32;
+const pseudoHeld = { answers: new Map(), shown: null, pending: null, sequence: 0 };
+
+function togglePseudocode() {
+  state.view = { ...state.view, pseudocode: !state.view.pseudocode };
+  saveSettings(pageStorage("localStorage"), currentSettings());
+  renderPseudocode();
+}
+
+// On a wide window the pane takes the place of the inspector and stays in
+// view while the page scrolls: it is laid over the part of the inspector
+// column that shows. On a narrow window it is part of the page flow.
+function placePseudocode() {
+  const pane = elements.pseudoPane;
+  if (pane.hidden) {
+    return;
+  }
+  const column = elements.inspectorPane.getBoundingClientRect();
+  const stacked = window.matchMedia("(max-width: 80rem)").matches;
+  if (stacked || column.width === 0) {
+    pane.style.cssText = "";
+    return;
+  }
+  const top = Math.max(column.top, 0);
+  const bottom = Math.min(column.bottom, window.innerHeight);
+  pane.style.left = `${column.left}px`;
+  pane.style.width = `${column.width}px`;
+  pane.style.top = `${top}px`;
+  pane.style.height = `${Math.max(bottom - top, 0)}px`;
+}
+
+function drawPseudocode(title, lines, message) {
+  elements.pseudoTitle.textContent = title;
+  elements.pseudoMessage.textContent = message;
+  elements.pseudoMessage.hidden = message === "";
+  let shown = null;
+  elements.pseudoLines.replaceChildren(
+    ...lines.map((line, index) => {
+      const item = document.createElement("li");
+      item.textContent = line.text;
+      item.dataset.line = String(index);
+      if (line.mark) {
+        item.classList.add(`is-${line.mark}`);
+      }
+      if (line.mark === "exact" || (line.mark === "block" && shown === null)) {
+        shown = shown?.classList.contains("is-exact") ? shown : item;
+      }
+      if (line.addresses.length) {
+        item.title = line.addresses.at(-1);
+        item.classList.add("has-row");
+      }
+      return item;
+    }),
+  );
+  // Bring the marked line into view inside the pane. The page itself is
+  // not scrolled: on a narrow window the pane is below the listing.
+  const pane = elements.pseudoPane;
+  if (shown && pane.scrollHeight > pane.clientHeight) {
+    const top =
+      shown.getBoundingClientRect().top - pane.getBoundingClientRect().top + pane.scrollTop;
+    if (top < pane.scrollTop || top + shown.offsetHeight > pane.scrollTop + pane.clientHeight) {
+      pane.scrollTop = Math.max(top - pane.clientHeight / 3, 0);
+    }
+  }
+}
+
+// Shows the pseudocode of the function of the selected row, if the pane
+// is on, and marks the lines of that row. The server is asked once per
+// function.
+async function renderPseudocode() {
+  const on = Boolean(state.view?.pseudocode);
+  elements.pseudoPane.hidden = !on;
+  elements.pseudoButton.setAttribute("aria-pressed", String(on));
+  elements.inspectorPane.dataset.pseudo = on ? "on" : "off";
+  if (!on) {
+    return;
+  }
+  placePseudocode();
+  const instructions = state.disasm?.instructions;
+  const instruction = instructions?.[state.selectedInstructionIndex];
+  // Until an answer is drawn the pane shows no lines of any function.
+  pseudoHeld.shown = null;
+  if (!state.imageId || !instruction) {
+    drawPseudocode("Pseudocode", [], "Select a row to see the pseudocode of its function.");
+    return;
+  }
+  const target = pseudocodeTarget(instructions, state.selectedInstructionIndex);
+  if (target === null) {
+    drawPseudocode(
+      "Pseudocode",
+      [],
+      "No symbol starts at or above the selected row in this listing, so its function is not known.",
+    );
+    return;
+  }
+  const imageId = state.imageId;
+  const key = `${imageId}:${target.name}`;
+  const title = `Pseudocode · ${target.name}`;
+  const held = pseudoHeld.answers.get(key);
+  if (held) {
+    pseudoHeld.shown = held;
+    drawPseudocode(title, pseudocodeView(held.payload, instruction.address), held.message);
+    return;
+  }
+  // Whatever was shown belongs to another function.
+  drawPseudocode(title, [], "Decompiling…");
+  if (pseudoHeld.pending === key) {
+    return;
+  }
+  pseudoHeld.pending = key;
+  pseudoHeld.sequence += 1;
+  const sequence = pseudoHeld.sequence;
+  let payload = null;
+  let message = "";
+  // An answer that says the function cannot be decompiled is held. A
+  // request that did not get through is asked again on the next row.
+  let lasting = true;
+  try {
+    const response = await apiFetch(`/api/images/${imageId}/decompile`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        target: { kind: "symbol", value: target.name },
+        window: {},
+        options: {},
+      }),
+    });
+    const answer = await response.json().catch(() => null);
+    if (response.ok) {
+      payload = answer;
+    } else {
+      const reason = typeof answer?.message === "string" ? `: ${answer.message}` : "";
+      message = `This function could not be decompiled${reason}.`;
+      lasting = response.status >= 400 && response.status < 500;
+    }
+  } catch (error) {
+    message = "The pseudocode could not be read.";
+    lasting = false;
+  }
+  if (sequence !== pseudoHeld.sequence) {
+    // A newer request replaced this one.
+    return;
+  }
+  pseudoHeld.pending = null;
+  if (payload !== null && pseudocodeView(payload, null).length === 0) {
+    payload = null;
+    message = "The server sent no pseudocode for this function.";
+  }
+  if (!lasting) {
+    // Shown for the row that is selected now, if it is still in this
+    // function; not held.
+    const now = pseudocodeTarget(state.disasm?.instructions, state.selectedInstructionIndex);
+    if (now?.name === target.name) {
+      drawPseudocode(title, [], message);
+      return;
+    }
+  } else {
+    pseudoHeld.answers.set(key, { payload, message });
+    if (pseudoHeld.answers.size > PSEUDO_HELD) {
+      pseudoHeld.answers.delete(pseudoHeld.answers.keys().next().value);
+    }
+  }
+  // The selection may have moved while the answer came: draw for the row
+  // that is selected now, which asks again if it is in another function.
+  renderPseudocode();
+}
+
+function installPseudocodeHandlers() {
+  elements.pseudoButton.addEventListener("click", togglePseudocode);
+  elements.pseudoLines.addEventListener("click", (event) => {
+    const item = event.target.closest("li[data-line]");
+    const instructions = state.disasm?.instructions;
+    if (!item || !instructions) {
+      return;
+    }
+    const lines = pseudocodeView(pseudoHeld.shown?.payload, null);
+    // A row that the filter hides cannot be selected: the listing would
+    // select another row, maybe of another function.
+    const kept = filterInstructions(instructions, state.filter, state.sections);
+    const index = pseudocodeRow(lines[Number(item.dataset.line)], instructions, kept);
+    if (index >= 0 && index !== state.selectedInstructionIndex) {
+      selectInstruction(index);
+    }
+  });
+  window.addEventListener("resize", placePseudocode);
+  document.addEventListener("scroll", placePseudocode, { capture: true, passive: true });
 }
 
 // --- The hex pane.
@@ -3220,7 +4667,7 @@ async function renderHex() {
     const response = await apiFetch(
       `/api/images/${imageId}/hex?address=${request.address}&length=${request.length}`,
     );
-    payload = response.ok ? await response.json() : null;
+    payload = response.ok ? expandHex(await response.json()) : null;
   } catch (error) {
     payload = null;
   }
@@ -3387,6 +4834,75 @@ function recordPlace() {
   persistSession();
 }
 
+// True for the repeats of a held Space that the page takes as its own key.
+function spaceHeld(key, { repeat = false, typing = false, modal = false, modified = false } = {}) {
+  return key === " " && repeat && !typing && !modal && !modified;
+}
+
+function toggleSelectedBookmark() {
+  const instruction = state.disasm?.instructions?.[state.selectedInstructionIndex];
+  const address = normalAddress(formatAddress(instruction?.address));
+  if (!state.imageId || address === null) {
+    return;
+  }
+  const had = state.bookmarks.length;
+  if (had >= BOOKMARK_LIMIT && !state.bookmarks.some((mark) => mark.address === address)) {
+    setBanner(`This file already has ${BOOKMARK_LIMIT} bookmarks.`, "info");
+    return;
+  }
+  const note = projectShown() ? state.notes.get(address) : null;
+  state.bookmarks = toggleBookmark(state.bookmarks, address, bookmarkText(instruction, note));
+  saveBookmarks(pageStorage("localStorage"), state.fileName, state.bookmarks);
+  setBanner(
+    state.bookmarks.length > had ? `Bookmarked ${address}.` : `Removed the bookmark at ${address}.`,
+    "info",
+  );
+  renderDisasm();
+  renderBookmarks();
+}
+
+function renderBookmarks() {
+  elements.bookmarkSection.hidden = state.bookmarks.length === 0;
+  elements.bookmarkList.replaceChildren(
+    ...state.bookmarks.map((mark) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "recent-item";
+      const address = document.createElement("span");
+      address.className = "mono";
+      address.textContent = mark.address;
+      const label = document.createElement("span");
+      label.className = "recent-label";
+      label.textContent = mark.label;
+      button.append(address, label);
+      button.addEventListener("click", () => {
+        jumpToAddress(mark.address);
+      });
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "bookmark-remove";
+      remove.textContent = "×";
+      remove.title = `Remove the bookmark at ${mark.address}`;
+      remove.setAttribute("aria-label", remove.title);
+      remove.addEventListener("click", () => {
+        const at = state.bookmarks.findIndex((entry) => entry.address === mark.address);
+        state.bookmarks = toggleBookmark(state.bookmarks, mark.address, mark.label);
+        saveBookmarks(pageStorage("localStorage"), state.fileName, state.bookmarks);
+        renderDisasm();
+        renderBookmarks();
+        // The focus stays in the list: on the entry that took this place,
+        // or on the run button once the list is empty.
+        const buttons = elements.bookmarkList.querySelectorAll(".bookmark-remove");
+        (buttons[Math.min(at, buttons.length - 1)] ?? elements.runButton).focus();
+      });
+      const item = document.createElement("li");
+      item.className = "bookmark-item";
+      item.append(button, remove);
+      return item;
+    }),
+  );
+}
+
 function renderRecent() {
   elements.recentSection.hidden = state.recent.length === 0;
   elements.recentList.replaceChildren(
@@ -3458,9 +4974,44 @@ function runShortcut(action) {
     openGoto();
   } else if (action === "hex") {
     toggleHex();
+  } else if (action === "pseudocode") {
+    togglePseudocode();
+  } else if (action === "next-function") {
+    stepFunction(1);
+  } else if (action === "previous-function") {
+    stepFunction(-1);
+  } else if (action === "bookmark") {
+    toggleSelectedBookmark();
+  } else if (action === "rename" || action === "comment") {
+    openNote(action);
+  } else if (action === "undo-note") {
+    undoNote();
+  } else if (action === "references") {
+    openXrefs();
+  } else if (action === "next-reference") {
+    stepXref(1);
+  } else if (action === "previous-reference") {
+    stepXref(-1);
   } else if (action === "cancel") {
+    // One press closes one layer: the references only when nothing else
+    // is open or running and the key is not for a text field.
+    const alone = escapeClosesReferences({
+      help: !elements.shortcutOverlay.hidden,
+      goto: !elements.gotoOverlay.hidden,
+      note: !elements.noteOverlay.hidden,
+      copy: !elements.copyMenu.hidden,
+      settings: !elements.settingsPopover.hidden,
+      preview: preview.anchor !== null,
+      highlight: state.highlight !== null,
+      request: elements.body.dataset.phase !== "idle",
+      typing: isTextEntry(document.activeElement),
+    });
     elements.shortcutOverlay.hidden = true;
+    if (alone) {
+      closeXrefs();
+    }
     closeGoto();
+    closeNote();
     elements.copyMenu.hidden = true;
     closeSettings();
     hidePreview();
@@ -3487,7 +5038,7 @@ async function fetchInstructionBytes(instruction) {
     const response = await apiFetch(
       `/api/images/${state.imageId}/hex?address=${address}&length=${size}`,
     );
-    return response.ok ? bytesFromHexRows(await response.json(), size) : null;
+    return response.ok ? bytesFromHexRows(expandHex(await response.json()), size) : null;
   } catch (error) {
     return null;
   }
@@ -3523,11 +5074,100 @@ async function copySelected(kind) {
   }
 }
 
-// After a reload in the same tab: the image the server still holds and the
-// place the tab was at. A place in the URL wins over the stored one.
+// The project the server was started with, from the answer to
+// `GET /api/session`, or null when there is none or the answer is not usable.
+function boundProject(answer) {
+  const project = answer !== null && typeof answer === "object" ? answer.project : null;
+  if (
+    project === null ||
+    typeof project !== "object" ||
+    typeof project.id !== "string" ||
+    typeof project.name !== "string" ||
+    !Array.isArray(project.sources) ||
+    !usableImage(project.image)
+  ) {
+    return null;
+  }
+  return {
+    id: project.id,
+    name: project.name,
+    image: project.image,
+    sources: project.sources
+      .filter((source) => source !== null && typeof source === "object")
+      .map((source) => ({
+        id: source.id,
+        kind: typeof source.kind === "string" ? source.kind : "",
+        label: typeof source.label === "string" ? source.label : "",
+      })),
+  };
+}
+
+function projectSummary(project) {
+  if (project === null) {
+    return "";
+  }
+  const count = project.sources.length;
+  return `project ${project.name} · ${count} ${count === 1 ? "source" : "sources"}`;
+}
+
+// Where the page opens a bound project: a place in the URL first, then the
+// place a reload of this same image left, else null for the default section.
+function placeAfterStart(project, stored, fromUrl) {
+  if (fromUrl !== null) {
+    return fromUrl;
+  }
+  return stored !== null && stored.image.imageId === project.image.imageId
+    ? stored.location
+    : null;
+}
+
+async function fetchBoundProject() {
+  try {
+    const response = await apiFetch("/api/session");
+    return response.ok ? boundProject(await response.json()) : null;
+  } catch (error) {
+    // A server without the route, or no server: the page starts idle.
+    return null;
+  }
+}
+
+// When the page starts: the bound project if the server has one, else, after
+// a reload in the same tab, the image the server still holds and the place
+// the tab was at. A place in the URL wins over the stored one.
 async function restorePlace() {
   const fromUrl = places.current();
   const session = loadSession(pageStorage("sessionStorage"), sessionToken);
+  const launch = sessionToken;
+  const project = await fetchBoundProject();
+  if (launch !== sessionToken || state.imageId) {
+    // While the answer was on its way the tab moved to another launch, or
+    // a file was loaded: that newer state stays.
+    if (launch === sessionToken) {
+      state.project = project;
+      updateFileSummary();
+      refreshNotes();
+    }
+    return;
+  }
+  state.project = project;
+  state.notes = new Map();
+  // The notes arrive on their own; the listing is drawn again with them.
+  refreshNotes();
+  // A tab that had another file loaded keeps that file over a reload.
+  if (project !== null && (session === null || session.image.imageId === project.image.imageId)) {
+    adoptImage(project.image);
+    if (project.image.defaultSection) {
+      elements.sectionSelect.value = project.image.defaultSection;
+    }
+    persistSession();
+    const place = placeAfterStart(project, session, fromUrl);
+    if (place === null || !(await jumpToAddress(place))) {
+      document.querySelector('input[name="target-kind"][value="section"]').checked = true;
+      updateTargetControls();
+      await runDisasm();
+    }
+    return;
+  }
   if (session === null) {
     state.pendingLocation = fromUrl === null ? null : { address: fromUrl, fileName: null };
     return;
@@ -3632,65 +5272,6 @@ if (inPage) {
   window.loadProjectFunctions = loadProjectFunctions;
 })();
 
-// --- Pseudocode Viewer (RE Power Wave 7) ---
-(function() {
-  if (!inPage) return;
-  const viewer = document.createElement("div");
-  viewer.id = "pseudocode-viewer";
-  viewer.style.cssText = "margin-top:1rem;padding:0.75rem;background:#1e1e1e;color:#d4d4d4;border-radius:6px;font-family:monospace;font-size:0.8em;white-space:pre-wrap;display:none;max-height:400px;overflow-y:auto;";
-
-  // Insert after the inspector
-  const inspector = document.querySelector("[data-component='inspector']") || document.querySelector(".inspector");
-  if (inspector) {
-    inspector.appendChild(viewer);
-  }
-
-  let currentProject = null;
-
-  async function showPseudocode(projectPath, functionName) {
-    if (!projectPath || !functionName) return;
-    try {
-      const response = await apiFetch(
-        `/api/projects/${encodeURIComponent(projectPath)}/decompile/${encodeURIComponent(functionName)}`
-      );
-      if (!response.ok) {
-        viewer.textContent = `// ${functionName}: not found or decompile failed`;
-        viewer.style.display = "";
-        return;
-      }
-      const data = await response.json();
-      const lines = data.pseudocode?.lines || [];
-      const text = lines.map(l => {
-        const addr = (l.source_addresses || []).map(a => `/* ${a} */ `).join("");
-        return addr + l.text;
-      }).join("\n");
-      viewer.textContent = text || "// empty function";
-      viewer.style.display = "";
-    } catch (e) {
-      viewer.textContent = `// error: ${e.message}`;
-      viewer.style.display = "";
-    }
-  }
-
-  function hidePseudocode() {
-    viewer.style.display = "none";
-  }
-
-  // Hook into function-row clicks
-  document.addEventListener("click", (e) => {
-    const row = e.target.closest(".function-row");
-    if (row && currentProject) {
-      const name = row.textContent.trim().split(/\s+/).slice(1).join(" ");
-      showPseudocode(currentProject, name);
-    }
-  });
-
-  // Expose
-  window.showPseudocode = showPseudocode;
-  window.hidePseudocode = hidePseudocode;
-  window.setPseudocodeProject = (p) => { currentProject = p; };
-})();
-
 // Pure helpers, for the tests in ui/test/. The page imports nothing from here.
 export {
   HEX_ROWS,
@@ -3698,6 +5279,9 @@ export {
   hexCovers,
   hexRequest,
   hexView,
+  pseudocodeRow,
+  pseudocodeTarget,
+  pseudocodeView,
   parseGoto,
   ADDRESS_MODES,
   COPY_KINDS,
@@ -3724,6 +5308,9 @@ export {
   storeFilters,
   tokenizeRendered,
   bytesFromHexRows,
+  targetKindAfterLoad,
+  fileReplaced,
+  expandHex,
   copyText,
   createNavigator,
   createRequestSlot,
@@ -3737,6 +5324,26 @@ export {
   launchTag,
   loadRecent,
   loadSession,
+  boundProject,
+  noteIndex,
+  whereAmI,
+  whereText,
+  functionStep,
+  toggleBookmark,
+  loadBookmarks,
+  saveBookmarks,
+  bookmarkText,
+  spaceHeld,
+  labelLines,
+  noteRequest,
+  noteTarget,
+  functionList,
+  xrefList,
+  xrefPlace,
+  xrefStep,
+  escapeClosesReferences,
+  projectSummary,
+  placeAfterStart,
   loadSettings,
   parseLocationHash,
   pendingPlaceFor,

@@ -346,6 +346,7 @@ Options:
       --port <PORT>      [default: 4317]
       --no-open          
       --pretty           
+      --project <DIR>    Open this analysed project (a .damsel directory) in the page, with no upload
   -h, --help             Print help
 ===== damsel-cli analyze --help
 Analyze a binary into a persistent project database.

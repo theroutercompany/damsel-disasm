@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct CommandPaletteView: View {
@@ -8,59 +9,37 @@ struct CommandPaletteView: View {
     let openSection: (String) -> Void
     let selectInstruction: (InstructionRow) -> Void
     @State private var query = ""
+    @State private var selection = PaletteSelection()
+    @State private var keyMonitor: Any?
     @FocusState private var searchFocused: Bool
 
-    private var addressResult: DamselAddressPaletteResult? {
-        DamselCommandPalette.addressResult(matching: query)
-    }
-
-    private var workbenchRouteResult: DamselWorkbenchRoutePaletteResult? {
-        DamselCommandPalette.workbenchRouteResult(matching: query)
-    }
-
-    private var recentRouteResults: [DamselRecentRoutePaletteResult] {
-        DamselCommandPalette.recentRouteResults(
+    /// Every row for the query, in display order.
+    private var entries: [DamselPaletteEntry] {
+        DamselCommandPalette.entries(
             matching: query,
-            routes: store.recentRoutes
-        )
-    }
-
-    private var sectionResults: [DamselSectionPaletteResult] {
-        DamselCommandPalette.sectionResults(
-            matching: query,
-            sections: store.loadedImage?.sections ?? []
-        )
-    }
-
-    private var instructionResults: [DamselInstructionPaletteResult] {
-        DamselCommandPalette.instructionResults(
-            matching: query,
-            instructions: store.visibleInstructions
-        )
-    }
-
-    private var basicBlockResults: [DamselBasicBlockPaletteResult] {
-        DamselCommandPalette.basicBlockResults(
-            matching: query,
-            blocks: store.disassembly?.analysis?.basicBlocks ?? []
-        )
-    }
-
-    private var analysisFactResults: [DamselAnalysisFactPaletteResult] {
-        DamselCommandPalette.analysisFactResults(
-            matching: query,
-            analysis: store.disassembly?.analysis
-        )
-    }
-
-    private var results: [DamselCommandPaletteResult] {
-        DamselCommandPalette.results(matching: query) { commandID in
+            recentRoutes: store.recentRoutes,
+            sections: store.loadedImage?.sections ?? [],
+            instructions: store.visibleInstructions,
+            analysis: store.disassembly?.analysis,
+            bookmarks: store.bookmarks.items
+        ) { commandID in
             store.commandAvailability(for: commandID)
         }
     }
 
+    /// The row that Return runs: the row the user moved to, else the
+    /// default row for the query (MAC-D14, MAC-F03).
+    private func highlightedEntry(in entries: [DamselPaletteEntry]) -> DamselPaletteEntry? {
+        selection.entry(
+            in: entries,
+            default: DamselCommandPalette.defaultEntry(matching: query, in: entries)
+        )
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
+        let entries = self.entries
+        let highlightedID = highlightedEntry(in: entries)?.id
+        return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "command")
                     .foregroundStyle(.secondary)
@@ -73,61 +52,24 @@ struct CommandPaletteView: View {
 
             Divider()
 
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    if let addressResult {
-                        CommandPaletteAddressRow(result: addressResult) {
-                            isPresented = false
-                            jumpToAddress(addressResult.address.rawValue)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(entries) { entry in
+                            row(for: entry)
+                                .background(
+                                    entry.id == highlightedID
+                                        ? Color.accentColor.opacity(0.18)
+                                        : Color.clear
+                                )
+                                .accessibilityAddTraits(entry.id == highlightedID ? .isSelected : [])
+                                .id(entry.id)
                         }
                     }
-                    if let workbenchRouteResult {
-                        CommandPaletteWorkbenchRouteRow(result: workbenchRouteResult) {
-                            isPresented = false
-                            jumpToAddress(workbenchRouteResult.route.address)
-                        }
-                    }
-                    ForEach(recentRouteResults) { result in
-                        CommandPaletteRecentRouteRow(result: result) {
-                            isPresented = false
-                            jumpToAddress(result.address)
-                        }
-                    }
-                    ForEach(basicBlockResults) { result in
-                        CommandPaletteBasicBlockRow(result: result) {
-                            guard let address = result.route?.address else {
-                                return
-                            }
-                            isPresented = false
-                            jumpToAddress(address)
-                        }
-                    }
-                    ForEach(analysisFactResults) { result in
-                        CommandPaletteAnalysisFactRow(result: result) {
-                            isPresented = false
-                            jumpToAddress(result.address)
-                        }
-                    }
-                    ForEach(instructionResults) { result in
-                        CommandPaletteInstructionRow(result: result) {
-                            isPresented = false
-                            selectInstruction(result.instruction)
-                        }
-                    }
-                    ForEach(sectionResults) { result in
-                        CommandPaletteSectionRow(result: result) {
-                            isPresented = false
-                            openSection(result.section.name)
-                        }
-                    }
-                    ForEach(results) { result in
-                        CommandPaletteRow(result: result) {
-                            guard result.availability.isEnabled else {
-                                return
-                            }
-                            isPresented = false
-                            performCommand(result.id)
-                        }
+                }
+                .onChange(of: highlightedID) { _, id in
+                    if let id {
+                        proxy.scrollTo(id)
                     }
                 }
             }
@@ -137,66 +79,126 @@ struct CommandPaletteView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             searchFocused = true
+            installKeyMonitor()
+        }
+        .onDisappear {
+            removeKeyMonitor()
+        }
+        .onChange(of: query) { _, _ in
+            // A new query starts on its default row again.
+            selection.reset()
         }
         .onSubmit {
-            performDefaultResult()
+            let entries = self.entries
+            if let entry = highlightedEntry(in: entries) {
+                run(entry)
+            }
         }
         .onExitCommand {
             isPresented = false
         }
     }
 
-    private func performDefaultResult() {
-        if let addressResult {
-            isPresented = false
-            jumpToAddress(addressResult.address.rawValue)
-            return
+    @ViewBuilder
+    private func row(for entry: DamselPaletteEntry) -> some View {
+        switch entry {
+        case .address(let result):
+            CommandPaletteAddressRow(result: result) { run(entry) }
+        case .workbenchRoute(let result):
+            CommandPaletteWorkbenchRouteRow(result: result) { run(entry) }
+        case .bookmark(let result):
+            CommandPaletteBookmarkRow(result: result) { run(entry) }
+        case .recentRoute(let result):
+            CommandPaletteRecentRouteRow(result: result) { run(entry) }
+        case .basicBlock(let result):
+            CommandPaletteBasicBlockRow(result: result) { run(entry) }
+        case .analysisFact(let result):
+            CommandPaletteAnalysisFactRow(result: result) { run(entry) }
+        case .instruction(let result):
+            CommandPaletteInstructionRow(result: result) { run(entry) }
+        case .section(let result):
+            CommandPaletteSectionRow(result: result) { run(entry) }
+        case .command(let result):
+            CommandPaletteRow(result: result) { run(entry) }
         }
+    }
 
-        if let workbenchRouteResult {
-            isPresented = false
-            jumpToAddress(workbenchRouteResult.route.address)
-            return
-        }
-
-        if let recentRouteResult = recentRouteResults.first {
-            isPresented = false
-            jumpToAddress(recentRouteResult.address)
-            return
-        }
-
-        if let basicBlockResult = basicBlockResults.first,
-           let address = basicBlockResult.route?.address {
-            isPresented = false
-            jumpToAddress(address)
-            return
-        }
-
-        if let analysisFactResult = analysisFactResults.first {
-            isPresented = false
-            jumpToAddress(analysisFactResult.address)
-            return
-        }
-
-        if let instructionResult = instructionResults.first {
-            isPresented = false
-            selectInstruction(instructionResult.instruction)
-            return
-        }
-
-        if let sectionResult = sectionResults.first {
-            isPresented = false
-            openSection(sectionResult.section.name)
-            return
-        }
-
-        guard let result = DamselCommandPalette.defaultExecutableResult(matching: query, availability: { commandID in
-            store.commandAvailability(for: commandID)
-        }) else {
+    /// Closes the palette and does what the row stands for. A row that
+    /// cannot run leaves the palette open.
+    private func run(_ entry: DamselPaletteEntry) {
+        guard entry.canRun else {
             return
         }
         isPresented = false
-        performCommand(result.id)
+        switch entry {
+        case .address(let result):
+            jumpToAddress(result.address.rawValue)
+        case .workbenchRoute(let result):
+            jumpToAddress(result.route.address)
+        case .bookmark(let result):
+            jumpToAddress(result.bookmark.address)
+        case .recentRoute(let result):
+            jumpToAddress(result.address)
+        case .basicBlock(let result):
+            if let address = result.route?.address {
+                jumpToAddress(address)
+            }
+        case .analysisFact(let result):
+            jumpToAddress(result.address)
+        case .instruction(let result):
+            selectInstruction(result.instruction)
+        case .section(let result):
+            openSection(result.section.name)
+        case .command(let result):
+            performCommand(result.id)
+        }
+    }
+
+    private func moveHighlight(by delta: Int) {
+        let entries = self.entries
+        selection.move(
+            by: delta,
+            in: entries,
+            default: DamselCommandPalette.defaultEntry(matching: query, in: entries)
+        )
+    }
+
+    /// Up and Down move the highlight while the search field keeps the
+    /// keyboard focus. The field itself would use the two keys to move
+    /// the insertion point.
+    private func installKeyMonitor() {
+        guard keyMonitor == nil else {
+            return
+        }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            // Shift, Option and the other modifiers keep their meaning
+            // in the text field.
+            let modifiers = event.modifierFlags.intersection([.shift, .option, .control, .command])
+            // The palette is a sheet. A key for any other window passes
+            // through, also if this monitor outlives the palette.
+            // While an input method composes text, the two keys choose a
+            // candidate.
+            let composing = (event.window?.firstResponder as? NSTextView)?.hasMarkedText() == true
+            guard event.window?.sheetParent != nil,
+                  !composing,
+                  modifiers.isEmpty,
+                  let delta = PaletteSelection.moveDelta(forKeyCode: event.keyCode)
+            else {
+                return event
+            }
+            // AppKit calls a local monitor on the main thread.
+            MainActor.assumeIsolated {
+                moveHighlight(by: delta)
+            }
+            return nil
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+        }
+        keyMonitor = nil
     }
 }
 
@@ -308,6 +310,36 @@ private struct CommandPaletteWorkbenchRouteRow: View {
         }
         .buttonStyle(.plain)
         .help(result.route.rawValue)
+    }
+}
+
+private struct CommandPaletteBookmarkRow: View {
+    let result: DamselBookmarkPaletteResult
+    let perform: () -> Void
+
+    var body: some View {
+        Button(action: perform) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Image(systemName: "bookmark.fill")
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(result.title)
+                        .font(.system(.body, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(result.subtitle)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(Color.secondary)
+                }
+
+                Spacer(minLength: 12)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Jump to \(DamselFormat.address(result.bookmark.address))")
     }
 }
 
@@ -456,6 +488,7 @@ private struct CommandPaletteRow: View {
                     Text(shortcut.displayText)
                         .font(.system(.caption, design: .monospaced).weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .accessibilityLabel(shortcut.spokenText)
                 }
             }
             .padding(.horizontal, 16)
@@ -472,29 +505,5 @@ private struct CommandPaletteRow: View {
             return disabledReason
         }
         return "\(result.subtitle) · \(result.descriptor.id.rawValue)"
-    }
-}
-
-private extension DamselCommandShortcut {
-    var displayText: String {
-        let modifierText = modifiers.sorted { $0.rawValue < $1.rawValue }
-            .map(\.displayText)
-            .joined()
-        return modifierText + keyEquivalent.uppercased()
-    }
-}
-
-private extension DamselCommandShortcut.Modifier {
-    var displayText: String {
-        switch self {
-        case .command:
-            return "Cmd-"
-        case .option:
-            return "Opt-"
-        case .shift:
-            return "Shift-"
-        case .control:
-            return "Ctrl-"
-        }
     }
 }

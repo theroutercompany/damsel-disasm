@@ -126,6 +126,10 @@ public struct InstructionRow: Decodable, Equatable, Identifiable, Sendable {
     public let references: [InstructionReference]
     public let annotations: [JSONValue]
     public let recoveredValues: [JSONValue]
+    /// The names of the symbols defined at the address of the row
+    /// (MAC-F13). Empty when there is none, and when the server sends
+    /// no `labels`.
+    public let labels: [String]
 
     enum CodingKeys: String, CodingKey {
         case address
@@ -137,6 +141,7 @@ public struct InstructionRow: Decodable, Equatable, Identifiable, Sendable {
         case references
         case annotations
         case recoveredValues = "recovered_values"
+        case labels
     }
 
     public init(from decoder: Decoder) throws {
@@ -150,6 +155,7 @@ public struct InstructionRow: Decodable, Equatable, Identifiable, Sendable {
         references = try container.decodeIfPresent([InstructionReference].self, forKey: .references) ?? []
         annotations = try container.decodeIfPresent([JSONValue].self, forKey: .annotations) ?? []
         recoveredValues = try container.decodeIfPresent([JSONValue].self, forKey: .recoveredValues) ?? []
+        labels = try container.decodeIfPresent([String].self, forKey: .labels) ?? []
     }
 }
 

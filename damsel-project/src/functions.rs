@@ -26,9 +26,15 @@ pub const SEED_ENTRY_POINT: &str = "entry_point";
 pub struct FunctionSummary {
     /// Function address in the owning source's image space.
     pub address: u64,
+    /// The source that owns the function. Two sources can each have a
+    /// function at one address; each gets its own summary.
+    pub source_id: i64,
     /// Best name: from the lexicographically smallest `symbol_table` seed
     /// payload (deterministic when several symbols share an address).
     pub name: Option<String>,
+    /// The name from the symbol table alone: what `name` is without a
+    /// user rename.
+    pub symbol_name: Option<String>,
     /// Seed sources contributing to this function, sorted, deduplicated.
     pub seeds: Vec<String>,
 }
@@ -57,10 +63,11 @@ fn symbol_name(payload: &str) -> Option<&str> {
         .find_map(|part| part.strip_prefix("name="))
 }
 
-/// Collect function summaries from stored facts, sorted by address.
+/// Collect function summaries from stored facts, one per `(source,
+/// address)`, sorted by address, then source.
 pub fn function_summaries(store: &impl ProjectStore) -> Result<Vec<FunctionSummary>, StoreError> {
-    let facts = store.facts()?;
-    let mut by_address: BTreeMap<u64, FunctionSummary> = BTreeMap::new();
+    let facts = store.facts_of_kinds(&["seed", crate::annotations::ANNOTATION_FACT_KIND])?;
+    let mut by_key: BTreeMap<(u64, i64), FunctionSummary> = BTreeMap::new();
 
     for fact in &facts {
         if fact.kind.as_str() != "seed" {
@@ -75,11 +82,13 @@ pub fn function_summaries(store: &impl ProjectStore) -> Result<Vec<FunctionSumma
         let Some(address) = parse_function_address(object.key()) else {
             continue;
         };
-        let entry = by_address
-            .entry(address)
+        let entry = by_key
+            .entry((address, fact.source_id))
             .or_insert_with(|| FunctionSummary {
                 address,
+                source_id: fact.source_id,
                 name: None,
+                symbol_name: None,
                 seeds: Vec::new(),
             });
         let tag = seed_tag(&fact.payload);
@@ -98,18 +107,23 @@ pub fn function_summaries(store: &impl ProjectStore) -> Result<Vec<FunctionSumma
             }
         }
     }
-
-    let mut out: Vec<FunctionSummary> = by_address.into_values().collect();
-    for summary in &mut out {
+    for summary in by_key.values_mut() {
         summary.seeds.sort();
         summary.seeds.dedup();
+        summary.symbol_name = summary.name.clone();
     }
 
     // User renames (`user_v1` annotations) override seed names: every
     // consumer of function summaries — listings, search, exports — sees
-    // the renamed function without a separate query path.
+    // the renamed function without a separate query path. A rename names
+    // the function of the source it is stored on. An annotation lands on
+    // the lowest source that has the object, which may know the address
+    // without having the function: such a rename names every function at
+    // that address that has no rename of its own.
+    let mut renamed: std::collections::BTreeSet<(u64, i64)> = Default::default();
+    let mut elsewhere: BTreeMap<u64, &str> = BTreeMap::new();
     for fact in &facts {
-        if !crate::annotations::is_user_annotation(&fact) {
+        if !crate::annotations::is_user_annotation(fact) {
             continue;
         }
         let Some(object) = &fact.object_id else {
@@ -126,11 +140,21 @@ pub fn function_summaries(store: &impl ProjectStore) -> Result<Vec<FunctionSumma
         let Some(address) = parse_function_address(object.key()) else {
             continue;
         };
-        if let Some(summary) = out.iter_mut().find(|s| s.address == address) {
+        if let Some(summary) = by_key.get_mut(&(address, fact.source_id)) {
             summary.name = Some(name.to_string());
+            renamed.insert((address, fact.source_id));
+        } else {
+            elsewhere.insert(address, name);
         }
     }
-    Ok(out)
+    for (key, summary) in by_key.iter_mut() {
+        if let Some(name) = elsewhere.get(&key.0) {
+            if !renamed.contains(key) {
+                summary.name = Some(name.to_string());
+            }
+        }
+    }
+    Ok(by_key.into_values().collect())
 }
 
 /// Keep only facts relevant to function summaries (used by tests and the

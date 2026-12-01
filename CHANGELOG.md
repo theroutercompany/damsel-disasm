@@ -85,6 +85,11 @@ GitHub prerelease conventions:
 - Portable self-tests for the real-cache evidence packaging and audit gates.
 
 ### Changed
+- `damsel decompile --all` follows `--format`: the default text format
+  prints pseudocode, and JSON lines need `--format json` (before, stdout
+  was always JSON lines). It covers functions without a name and ELF
+  projects, fails when the target cannot be loaded, names `--out` files
+  `<addr>_<name>.pseudo`, and adds a `stats` object to each JSON record.
 - Analysis writes are batched into one SQLite transaction per run instead
   of one autocommit per fact (real macOS Foundation ingest: 16.3s → 1.4s).
 - Xref and recovery passes decode merged ≤256 KiB windows and reuse a

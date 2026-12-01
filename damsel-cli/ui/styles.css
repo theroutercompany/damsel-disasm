@@ -1078,6 +1078,8 @@ code,
 .settings-popover[hidden],
 .goto-overlay[hidden],
 .hex-pane[hidden],
+.pseudo-pane[hidden],
+.pseudo-message[hidden],
 .hex-message[hidden],
 .preview-popover[hidden] {
   display: none;
@@ -1223,6 +1225,78 @@ body[data-density="compact"] .instruction-target {
   overflow-wrap: anywhere;
 }
 
+/* The pseudocode of the selected row's function. On a wide window app.js
+   lays it over the inspector column, so that it stays in view while the
+   page scrolls; the inspector is not shown meanwhile. */
+.pseudo-pane {
+  position: fixed;
+  z-index: 10;
+  box-sizing: border-box;
+  /* Room at the bottom for the floating dock and the hex pane. */
+  padding: 24px 18px 11rem;
+  overflow: auto;
+  background: var(--background-weak);
+  border-left: 1px solid var(--border-weak);
+}
+
+.inspector-pane[data-pseudo="on"] > .pane-header,
+.inspector-pane[data-pseudo="on"] > .inspector-content {
+  visibility: hidden;
+}
+
+.pseudo-message {
+  margin: 12px 0 0;
+  color: var(--text-muted);
+}
+
+.pseudo-lines {
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
+  color: var(--text-strong);
+}
+
+.pseudo-lines li {
+  padding: 1px 8px;
+  border-left: 2px solid transparent;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.pseudo-lines li.has-row {
+  cursor: pointer;
+}
+
+.pseudo-lines li.has-row:hover {
+  background: var(--hover-strong);
+}
+
+.pseudo-lines li.is-block {
+  border-left-color: var(--highlight-edge);
+}
+
+.pseudo-lines li.is-exact,
+.pseudo-lines li.is-exact.has-row:hover {
+  border-left-color: var(--highlight-edge);
+  background: var(--highlight);
+}
+
+@media (max-width: 80rem) {
+  .pseudo-pane {
+    position: static;
+    max-height: 60vh;
+    border-left: 0;
+    border-bottom: 1px solid var(--border-weak);
+  }
+
+  .inspector-pane[data-pseudo="on"] > .pane-header,
+  .inspector-pane[data-pseudo="on"] > .inspector-content {
+    visibility: visible;
+  }
+}
+
 /* The bytes around the selected row. */
 /* It floats at the bottom of the window, so that it stays in view while
    the listing scrolls. */
@@ -1285,4 +1359,186 @@ body[data-density="compact"] .instruction-target {
 /* Room under the last rows, so that the pane never keeps them covered. */
 body[data-hex="on"] .table-shell {
   padding-bottom: 24rem;
+}
+
+/* The row above an instruction that starts a symbol: its names, and in a
+   project its tags and comments. */
+#instruction-rows .label-row td,
+body[data-density="compact"] #instruction-rows .label-row td {
+  padding: 10px 18px 2px;
+  border-bottom: 0;
+  cursor: default;
+}
+
+#instruction-rows tr.label-row:hover {
+  background: none;
+}
+
+.label-name {
+  margin-right: 12px;
+  color: var(--text-strong, inherit);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.label-name.is-renamed {
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+
+.label-tag {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm, 4px);
+  font-size: 0.72rem;
+  letter-spacing: 0.04em;
+}
+
+.label-comment {
+  margin-top: 2px;
+  opacity: 0.72;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Bookmarks: a mark beside the address of a bookmarked row, and the list. */
+#instruction-rows tr.is-bookmarked .instruction-address {
+  /* Inside the selection bar at the row's left edge, so both show. */
+  box-shadow: inset 7px 0 0 -3px var(--warning);
+}
+
+.bookmark-item {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+}
+
+.bookmark-item .recent-item {
+  min-width: 0;
+}
+
+.bookmark-remove {
+  flex: none;
+  padding: 2px 8px;
+  border: 0;
+  background: none;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.bookmark-remove:hover,
+.bookmark-remove:focus-visible {
+  color: var(--text-strong);
+}
+
+.bookmark-remove:focus-visible {
+  outline: none;
+  box-shadow: var(--focus);
+}
+
+/* Where the selected row is: its function, the offset and the section. */
+.inspector-where {
+  display: block;
+  max-width: 100%;
+  margin-top: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+  /* Symbols are case-sensitive. */
+  letter-spacing: normal;
+  text-transform: none;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.inspector-where:disabled {
+  cursor: default;
+}
+
+.inspector-where:not(:disabled):hover {
+  color: var(--text-strong);
+}
+
+.inspector-where:focus-visible {
+  outline: none;
+  box-shadow: var(--focus);
+}
+
+/* References to the selected row: the list in the side pane. */
+.xref-head {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.xref-head .micro-label {
+  grid-column: 1 / -1;
+}
+
+.xref-target,
+.xref-message {
+  margin-top: 8px;
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
+.xref-target {
+  color: var(--text-strong);
+}
+
+.xref-message {
+  color: var(--text-muted);
+}
+
+.xref-message:empty {
+  display: none;
+}
+
+.xref-wider[hidden] {
+  display: none;
+}
+
+.xref-wider {
+  width: auto;
+  max-width: 100%;
+  margin-top: 6px;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+  /* Symbols are case-sensitive. */
+  letter-spacing: normal;
+  text-transform: none;
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+}
+
+#xref-list {
+  margin-top: 8px;
+  /* Room for the focus ring inside the scrolling box. */
+  padding: 2px;
+}
+
+.xref-item {
+  /* In a narrow pane the function goes below the address. */
+  flex-wrap: wrap;
+  row-gap: 0;
+  border-left: 2px solid transparent;
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+.xref-item[aria-current="true"] {
+  border-left-color: var(--highlight-edge);
+  background: var(--highlight);
+}
+
+.xref-kind {
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.xref-item .recent-label {
+  max-width: 100%;
 }

@@ -48,6 +48,12 @@ const MAX_CHUNK_BYTES: u64 = 256 * 1024;
 
 /// Harvest xref facts for the given seeded function addresses (sorted
 /// ascending by the caller; deduplicated here).
+///
+/// Chunks decode in groups, and a group's facts are written while the
+/// next group decodes, so memory holds two groups of decoded instructions
+/// and not the whole image. When a chunk fails to decode, the facts of
+/// the groups before it are already in the store: run the pass inside a
+/// batch and roll the batch back on an error.
 pub fn harvest_xrefs(
     store: &mut impl TypedStore,
     image: &damsel_core::BinaryImage,
@@ -55,6 +61,127 @@ pub fn harvest_xrefs(
     function_addresses: &[u64],
     analyzer_version: &str,
 ) -> Result<XrefOutcome, XrefError> {
+    harvest_xrefs_tuned(
+        store,
+        image,
+        source_id,
+        function_addresses,
+        analyzer_version,
+        Tuning::default(),
+    )
+}
+
+/// Sizes of the decode work. The stored facts do not depend on
+/// `group_size`; they depend on the chunk caps only through where a chunk
+/// decode starts. Each pass has its own cap.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Tuning {
+    /// Cap on the bytes of one decode chunk of the xref pass.
+    pub(crate) chunk_bytes: u64,
+    /// Cap on the bytes of one decode chunk of the recovery pass.
+    pub(crate) recovery_chunk_bytes: u64,
+    /// Chunks decoded in parallel and handed over together.
+    pub(crate) group_size: usize,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            chunk_bytes: MAX_CHUNK_BYTES,
+            recovery_chunk_bytes: super::recovery::MAX_CHUNK_BYTES,
+            group_size: rayon::current_num_threads().max(1),
+        }
+    }
+}
+
+pub(crate) fn harvest_xrefs_tuned(
+    store: &mut impl TypedStore,
+    image: &damsel_core::BinaryImage,
+    source_id: i64,
+    function_addresses: &[u64],
+    analyzer_version: &str,
+    tuning: Tuning,
+) -> Result<XrefOutcome, XrefError> {
+    let annotation_index = AnnotationIndex::build(image);
+    let chunks = plan_chunks(image, function_addresses, tuning.chunk_bytes);
+    let mut writer = XrefWriter::new(source_id, analyzer_version);
+    pipeline(
+        |deliver| {
+            decode_groups(
+                image,
+                &annotation_index,
+                &chunks,
+                tuning.group_size,
+                deliver,
+            )
+        },
+        |group: Result<DecodedGroup, MachoError>| {
+            writer.write_group(store, group?)?;
+            Ok::<_, XrefError>(())
+        },
+    )?;
+    Ok(writer.outcome)
+}
+
+/// Run `produce` on a second thread and `consume` on this one, handing
+/// items over one at a time: the producer works on its next item while
+/// the consumer handles the current one, and is never more than one item
+/// ahead. `produce` gets a `deliver` function that returns false once the
+/// consumer has failed; it should stop then. A panic in `produce` is
+/// raised again here.
+///
+/// On a rayon worker thread both run on this thread, one item at a time:
+/// a worker that waits for another thread which needs the same pool can
+/// wait forever.
+pub(crate) fn pipeline<T: Send, E>(
+    produce: impl FnOnce(&mut dyn FnMut(T) -> bool) + Send,
+    mut consume: impl FnMut(T) -> Result<(), E>,
+) -> Result<(), E> {
+    if rayon::current_thread_index().is_some() {
+        let mut failure = None;
+        produce(&mut |item| match consume(item) {
+            Ok(()) => true,
+            Err(error) => {
+                failure = Some(error);
+                false
+            }
+        });
+        return failure.map_or(Ok(()), Err);
+    }
+    std::thread::scope(|scope| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(0);
+        let producer = scope.spawn(move || produce(&mut |item| sender.send(item).is_ok()));
+        let mut result = Ok(());
+        // Leaving the loop drops the receiver, which fails the producer's
+        // next send.
+        for item in receiver {
+            if let Err(error) = consume(item) {
+                result = Err(error);
+                break;
+            }
+        }
+        if let Err(panic) = producer.join() {
+            std::panic::resume_unwind(panic);
+        }
+        result
+    })
+}
+
+/// One decode chunk: `(start, end, function windows merged into it)`.
+pub(crate) type XrefChunk = (u64, u64, usize);
+
+/// One group of chunks with their decoded instructions, in chunk order.
+pub(crate) type DecodedGroup = Vec<(XrefChunk, damsel_core::DisassemblyResultV2)>;
+
+/// Plan the decode chunks of the xref pass: every seed inside an
+/// executable section starts a window that runs to the next seed or the
+/// end of the section, and consecutive windows merge into one chunk up to
+/// `chunk_bytes`.
+pub(crate) fn plan_chunks(
+    image: &damsel_core::BinaryImage,
+    function_addresses: &[u64],
+    chunk_bytes: u64,
+) -> Vec<XrefChunk> {
     let mut addresses: Vec<u64> = function_addresses.to_vec();
     addresses.sort_unstable();
     addresses.dedup();
@@ -66,18 +193,7 @@ pub fn harvest_xrefs(
         .map(|s| (s.address, s.address.saturating_add(s.size)))
         .collect();
 
-    let provenance = FactProvenance::analyzer(PASS, analyzer_version);
-    let annotation_index = AnnotationIndex::build(image);
-    let mut outcome = XrefOutcome {
-        function_windows: 0,
-        instructions: 0,
-        xref_count: 0,
-    };
-
-    // Plan chunks, decode them in parallel, emit facts serially in chunk
-    // order — fact order (and therefore canonical exports) stays identical
-    // to the serial pass while the decode work spreads across cores.
-    let mut chunks: Vec<(u64, u64, usize)> = Vec::new();
+    let mut chunks: Vec<XrefChunk> = Vec::new();
     let mut index = 0usize;
     while index < addresses.len() {
         let address = addresses[index];
@@ -98,7 +214,7 @@ pub fn harvest_xrefs(
             if candidate <= address || candidate > section_end {
                 break;
             }
-            if candidate - address > MAX_CHUNK_BYTES {
+            if candidate - address > chunk_bytes {
                 break;
             }
             next += 1;
@@ -111,54 +227,115 @@ pub fn harvest_xrefs(
         chunks.push((address, end, next - index));
         index = next;
     }
+    chunks
+}
 
-    let decoded: Vec<damsel_core::DisassemblyResultV2> = chunks
-        .par_iter()
-        .map(|&(address, end, _window_count)| {
-            let request = DisassemblyRequestV2 {
-                target: DisassemblyTarget::Address(address),
-                range: Some(address..end),
-                limit: DisassemblyLimit::Unlimited,
-                options: DisassemblyOptions {
-                    include_annotations: true,
-                    include_value_flow: true,
-                },
-            };
-            disassemble_v2_with_index(image, &annotation_index, &request)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    for (&(_address, _end, window_count), result) in chunks.iter().zip(&decoded) {
-        outcome.function_windows += window_count;
-        outcome.instructions += result.instructions.len();
-        for instruction in &result.instructions {
-            let mut emitted_here = 0usize;
-            for reference in &instruction.references {
-                let Some((kind, target_object)) = classify_reference(reference) else {
-                    continue;
+/// Decode `chunks` in groups of `group_size`, each group in parallel, and
+/// hand every group to `deliver` in chunk order. Stops
+/// after the first group that fails to decode (delivered as the error) or
+/// when `deliver` returns false.
+pub(crate) fn decode_groups(
+    image: &damsel_core::BinaryImage,
+    annotation_index: &AnnotationIndex,
+    chunks: &[XrefChunk],
+    group_size: usize,
+    deliver: &mut dyn FnMut(Result<DecodedGroup, MachoError>) -> bool,
+) {
+    for group in chunks.chunks(group_size.max(1)) {
+        let decoded: Result<DecodedGroup, MachoError> = group
+            .par_iter()
+            .map(|&chunk| {
+                let (address, end, _window_count) = chunk;
+                let request = DisassemblyRequestV2 {
+                    target: DisassemblyTarget::Address(address),
+                    range: Some(address..end),
+                    limit: DisassemblyLimit::Unlimited,
+                    options: DisassemblyOptions {
+                        include_annotations: true,
+                        include_value_flow: true,
+                    },
                 };
-                let object = ObjectId::new("instruction", format!("{:#x}", instruction.address));
-                let payload = format!("{kind}|to={target_object}");
-                store.put_fact(AnalysisFact {
-                    source_id,
-                    object_id: Some(object),
-                    kind: FactKind::new("xref"),
-                    payload,
-                    confidence: Confidence::Strong,
-                    provenance: provenance.clone(),
-                })?;
-                emitted_here += 1;
-            }
-            outcome.xref_count += emitted_here;
+                disassemble_v2_with_index(image, annotation_index, &request)
+                    .map(|result| (chunk, result))
+            })
+            .collect();
+        let failed = decoded.is_err();
+        if !deliver(decoded) || failed {
+            return;
         }
     }
-    Ok(outcome)
+}
+
+/// Direct call targets among the references of a decoded group: the
+/// addresses its `call|to=function:` facts name.
+pub(crate) fn call_targets(group: &DecodedGroup, targets: &mut Vec<u64>) {
+    for (_chunk, result) in group {
+        for instruction in &result.instructions {
+            for reference in &instruction.references {
+                if let Reference::Call { target } = reference {
+                    targets.push(*target);
+                }
+            }
+        }
+    }
+}
+
+/// Writes the xref facts of decoded groups, in the order given.
+pub(crate) struct XrefWriter {
+    source_id: i64,
+    provenance: FactProvenance,
+    pub(crate) outcome: XrefOutcome,
+}
+
+impl XrefWriter {
+    pub(crate) fn new(source_id: i64, analyzer_version: &str) -> Self {
+        Self {
+            source_id,
+            provenance: FactProvenance::analyzer(PASS, analyzer_version),
+            outcome: XrefOutcome {
+                function_windows: 0,
+                instructions: 0,
+                xref_count: 0,
+            },
+        }
+    }
+
+    pub(crate) fn write_group(
+        &mut self,
+        store: &mut impl TypedStore,
+        group: DecodedGroup,
+    ) -> Result<(), damsel_project::StoreError> {
+        for ((_address, _end, window_count), result) in &group {
+            self.outcome.function_windows += window_count;
+            self.outcome.instructions += result.instructions.len();
+            for instruction in &result.instructions {
+                for reference in &instruction.references {
+                    let Some((kind, target_object)) = classify_reference(reference) else {
+                        continue;
+                    };
+                    let object =
+                        ObjectId::new("instruction", format!("{:#x}", instruction.address));
+                    let payload = format!("{kind}|to={target_object}");
+                    store.put_fact(AnalysisFact {
+                        source_id: self.source_id,
+                        object_id: Some(object),
+                        kind: FactKind::new("xref"),
+                        payload,
+                        confidence: Confidence::Strong,
+                        provenance: self.provenance.clone(),
+                    })?;
+                    self.outcome.xref_count += 1;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Map engine references onto the canonical (kind, target-object-id)
 /// vocabulary. `None` skips reference classes without a durable target
 /// object yet (strings arrive with the strings pass).
-fn classify_reference(reference: &Reference) -> Option<(&'static str, String)> {
+pub(crate) fn classify_reference(reference: &Reference) -> Option<(&'static str, String)> {
     match reference {
         Reference::Call { target } => Some(("call", format!("function:{target:#x}"))),
         Reference::Branch { target } => Some(("branch", format!("function:{target:#x}"))),

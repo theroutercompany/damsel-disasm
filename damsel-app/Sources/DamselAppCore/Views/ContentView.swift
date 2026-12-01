@@ -46,7 +46,19 @@ public struct ContentView: View {
                     Divider()
                     switch store.surfaceMode {
                     case .disassembly:
-                        InstructionSurfaceView(store: store)
+                        if store.showsPseudocodeBesideListing {
+                            // The listing beside its pseudocode (MAC-F07).
+                            // The two smallest widths fit the smallest
+                            // width of this pane.
+                            HSplitView {
+                                InstructionSurfaceView(store: store)
+                                    .frame(minWidth: 300, maxWidth: .infinity)
+                                PseudocodePane(store: store, linksSelection: true)
+                                    .frame(minWidth: 200, maxWidth: .infinity)
+                            }
+                        } else {
+                            InstructionSurfaceView(store: store)
+                        }
                     case .pseudocode:
                         PseudocodePane(store: store)
                     case .graph:
@@ -198,6 +210,10 @@ public struct ContentView: View {
             NotificationCenter.default.post(name: .damselFocusInstructionFilterCommand, object: nil)
         case .clearInstructionFilter:
             NotificationCenter.default.post(name: .damselClearInstructionFilterCommand, object: nil)
+        case .findNext:
+            store.selectFindMatch(.next)
+        case .findPrevious:
+            store.selectFindMatch(.previous)
         case .copySelectedAddress:
             copySelectedInstruction(.address)
         case .copySelectedInstruction:
@@ -216,6 +232,21 @@ public struct ContentView: View {
             if let mode = WorkbenchStore.surfaceMode(for: commandID) {
                 store.showSurface(mode)
             }
+        case .togglePseudocodeSplit:
+            store.togglePseudocodeSplit()
+        case .toggleSymbolLabels:
+            store.toggleSymbolLabels()
+        case .toggleBookmark:
+            store.toggleBookmarkOnSelection()
+        case .renameBookmark:
+            // The palette sheet closes first, then the prompt opens.
+            DispatchQueue.main.async {
+                BookmarkRenamePrompt.renameSelectedBookmark(in: store)
+            }
+        case .nextBookmark:
+            Task { await store.selectBookmark(.next) }
+        case .previousBookmark:
+            Task { await store.selectBookmark(.previous) }
         }
     }
 
@@ -356,6 +387,8 @@ private struct BannerView: View {
                 Image(systemName: "xmark")
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss message")
+            .help("Dismiss message")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)

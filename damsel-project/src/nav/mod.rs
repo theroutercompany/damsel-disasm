@@ -35,24 +35,43 @@ mod build;
 mod query;
 
 pub use query::{
-    NameHit, NameKind, NavAnnotation, NavFunction, NavString, NavXref, XrefCursor, XrefTarget,
+    FunctionCursor, NameHit, NameKind, NameRow, NavAnnotation, NavFunction, NavString, NavXref,
+    XrefCursor, XrefTarget,
 };
 
 use crate::object::ObjectId;
 use crate::store::StoreError;
 use crate::store::sqlite::SqliteStore;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::config::DbConfig;
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Layout version of `nav.db`. A change here rebuilds every index.
-const NAV_SCHEMA: u32 = 1;
+const NAV_SCHEMA: u32 = 2;
 /// File name of the index, beside `project.db`.
 pub const NAV_FILE: &str = "nav.db";
 
 /// An open, fresh navigation index.
 pub struct Nav {
     conn: Connection,
+}
+
+impl Nav {
+    /// A key of what this index holds: the project state it was built
+    /// from or last patched to, and which build it is. Two reads that see
+    /// the same key saw the same rows under the same ids; a rebuild
+    /// changes the key even when the project did not change.
+    pub fn state_key(&self) -> Result<String, StoreError> {
+        let key = nav_key(&self.conn)?.unwrap_or_default();
+        let built: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM nav_meta WHERE key = 'built'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(format!("{key}|built={}", built.unwrap_or_default()))
+    }
 }
 
 /// What [`open`] had to do.
@@ -120,6 +139,88 @@ pub fn open(store: &SqliteStore) -> Result<(Nav, NavStatus), StoreError> {
     ensure(store, false)
 }
 
+/// Why [`open_fresh`] has no index to give.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotReady {
+    /// There is no index file (or the store has no file).
+    Missing,
+    /// The file is not an index of the project's current state: built
+    /// from an older state, of another layout, or not a database.
+    /// [`open`] would build it again.
+    Stale,
+    /// Another connection holds the file to itself, as while a new file
+    /// is switched to its journal mode. Rare: during an ordinary build
+    /// the old index stays readable, and the answer is the index or
+    /// [`NotReady::Stale`].
+    Busy,
+}
+
+impl std::fmt::Debug for Nav {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Nav").finish_non_exhaustive()
+    }
+}
+
+/// The index of `store`'s project if it exists and matches the project,
+/// the reason otherwise. Never builds or repairs an index, never creates
+/// the index file, and never waits for a busy one: for a reader that has
+/// another way to answer. While its connection is open SQLite keeps its
+/// two side files next to the index, as for every index connection.
+pub fn open_fresh(store: &SqliteStore) -> Result<Result<Nav, NotReady>, StoreError> {
+    let Some(path) = nav_path(store).filter(|path| path.exists()) else {
+        return Ok(Err(NotReady::Missing));
+    };
+    let wanted = store_key(store)?;
+    // Without the create flag a missing file stays missing.
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let mut log = path.as_os_str().to_owned();
+    log.push("-wal");
+    let pending_log = std::fs::metadata(&log).is_ok_and(|log| log.len() > 0);
+    let fresh = (|| -> Result<Option<Connection>, rusqlite::Error> {
+        let conn = Connection::open_with_flags(&path, flags)?;
+        // rusqlite opens with a wait of its own.
+        conn.busy_timeout(Duration::ZERO)?;
+        // The last connection to close folds the write-ahead log into
+        // the file and removes it. A probe that refuses must leave a log
+        // it found alone; without one, the usual close removes the empty
+        // log this connection made.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, pending_log)?;
+        let has_meta: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nav_meta')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_meta {
+            return Ok(None);
+        }
+        let key: Option<String> = conn
+            .query_row("SELECT value FROM nav_meta WHERE key = 'key'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok((key.as_deref() == Some(wanted.as_str())).then_some(conn))
+    })();
+    match fresh {
+        Ok(Some(conn)) => {
+            // From here on it is an index connection like any other.
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+            conn.busy_timeout(BUSY_WAIT)?;
+            Ok(Ok(Nav { conn }))
+        }
+        Ok(None) => Ok(Err(NotReady::Stale)),
+        Err(error) => Ok(Err(match error.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+                NotReady::Busy
+            }
+            // Removed between the check and the open.
+            Some(rusqlite::ErrorCode::CannotOpen) => NotReady::Missing,
+            _ => NotReady::Stale,
+        })),
+    }
+}
+
 /// Build the index again whatever its state. For writers that add facts
 /// without logging an event (an analysis run).
 pub fn rebuild(store: &SqliteStore) -> Result<Nav, StoreError> {
@@ -151,11 +252,28 @@ fn is_damaged(error: &rusqlite::Error) -> bool {
     )
 }
 
+/// How long a connection to the index waits for a busy file.
+const BUSY_WAIT: Duration = Duration::from_secs(600);
+
 fn connect(path: &Path) -> Result<Connection, StoreError> {
     let conn = Connection::open(path)?;
     // A second process waits for a running build instead of failing.
-    conn.busy_timeout(Duration::from_secs(600))?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.busy_timeout(BUSY_WAIT)?;
+    // Switching a new file to WAL needs the file to itself. While another
+    // connection has it open SQLite answers "busy" at once, without the
+    // busy timeout, so the wait is done here.
+    let deadline = Instant::now() + BUSY_WAIT;
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::DatabaseBusy
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            other => break other?,
+        }
+    }
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     Ok(conn)
 }

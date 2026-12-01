@@ -4,6 +4,7 @@
 //! partial applies, static/class methods).
 
 use serde::Serialize;
+use std::collections::HashMap;
 
 /// A demangled Swift symbol.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,14 +30,7 @@ pub fn demangle(mangled: &str) -> Option<Demangled> {
     //   `_$s17DamselSwiftSample9foo...` — length-prefixed module name
     //   `_$ss5print_...`               — `s` = Swift module shorthand
     //   `_$sSa12_endMutation...`        — `Sa` = Array type context
-    let (module, after_module): (&str, &str) = if let Some(r) = rest.strip_prefix("ss") {
-        // `ss` = Swift module (double s)
-        if r.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-            ("Swift", r)
-        } else {
-            parse_identifier(rest)?
-        }
-    } else if let Some(r) = rest.strip_prefix('s') {
+    let (module, after_module): (&str, &str) = if let Some(r) = rest.strip_prefix('s') {
         if r.chars().next().is_some_and(|c| c.is_ascii_digit()) {
             ("Swift", r)
         } else {
@@ -70,9 +64,6 @@ pub fn demangle(mangled: &str) -> Option<Demangled> {
     } else if let Some(r) = rest.strip_prefix("SD") {
         // Dictionary type
         ("Swift.Dictionary", r)
-    } else if let Some(r) = rest.strip_prefix("SCT") {
-        // CaseIterable protocol (three-char)
-        ("Swift.CaseIterable", r)
     } else if let Some(r) = rest.strip_prefix("Bo") {
         // Builtin.NativeObject
         ("Builtin.NativeObject", r)
@@ -763,6 +754,20 @@ pub fn parse_conformances(
     protocols: &[SwiftProtocol],
     types: &[SwiftTypeDescriptor],
 ) -> Vec<SwiftConformance> {
+    // The first descriptor at each address, as a scan from the front finds.
+    let mut protocol_at: HashMap<u64, &SwiftProtocol> = HashMap::with_capacity(protocols.len());
+    for protocol in protocols {
+        protocol_at
+            .entry(protocol.descriptor_vaddr)
+            .or_insert(protocol);
+    }
+    let mut type_at: HashMap<u64, &SwiftTypeDescriptor> = HashMap::with_capacity(types.len());
+    for descriptor in types {
+        type_at
+            .entry(descriptor.descriptor_vaddr)
+            .or_insert(descriptor);
+    }
+
     let mut out = Vec::new();
     let mut offset = 0usize;
     while offset + 4 <= conformances.len() {
@@ -794,9 +799,8 @@ pub fn parse_conformances(
         if protocol_rel != 0 {
             let target = record_vaddr.wrapping_add(protocol_rel as i64 as u64);
             if target & 1 == 0 {
-                protocol_name = protocols
-                    .iter()
-                    .find(|protocol| protocol.descriptor_vaddr == target)
+                protocol_name = protocol_at
+                    .get(&target)
                     .and_then(|protocol| protocol.name.clone());
             }
         }
@@ -808,10 +812,7 @@ pub fn parse_conformances(
                 .wrapping_add(type_rel as i64 as u64);
             if target & 1 == 1 {
                 type_kind = "indirect";
-            } else if let Some(descriptor) = types
-                .iter()
-                .find(|descriptor| descriptor.descriptor_vaddr == target)
-            {
+            } else if let Some(descriptor) = type_at.get(&target) {
                 type_name = descriptor.name.clone();
                 type_kind = descriptor.kind;
             }

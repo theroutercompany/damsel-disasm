@@ -34,9 +34,15 @@ fn main_renders_with_calls_frame_and_honest_unknowns() {
     // Frame allocation from the real prologue.
     assert!(text.iter().any(|l| l.contains("sp = (sp - 0x20)")), "got: {text:?}");
 
-    // Both calls render (stub 0x4f4 and _exported_sum 0x460).
-    assert!(text.iter().any(|l| l.contains("sub_1000004f4(")));
-    assert!(text.iter().any(|l| l.contains("sub_100000460(")));
+    // Both calls render: the stub at 0x4f4 by its import name, and
+    // _exported_sum by address, because this disassembly was requested
+    // without annotations.
+    let calls: Vec<&str> = text
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| l.ends_with("();"))
+        .collect();
+    assert_eq!(calls, ["puts();", "sub_100000460();"], "got: {text:?}");
 
     // cset models as a conditional-set assignment (6.14).
     assert!(text.iter().any(|l| l.contains("cond:")));

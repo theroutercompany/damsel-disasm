@@ -10,6 +10,8 @@ use rusqlite::{OptionalExtension, Row, ToSql, params};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NavFunction {
     pub address: u64,
+    /// The source that owns the function.
+    pub source_id: i64,
     /// The user's rename, else the smallest symbol-table name.
     pub name: Option<String>,
     /// Seed sources, sorted.
@@ -22,6 +24,23 @@ pub struct NavFunction {
     pub callers: u64,
     /// Distinct call targets of this function.
     pub callees: u64,
+}
+
+/// Position in a function listing ordered by address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FunctionCursor {
+    pub address: u64,
+    pub source_id: i64,
+}
+
+impl NavFunction {
+    /// The position of this row, to ask for the page after it.
+    pub fn cursor(&self) -> FunctionCursor {
+        FunctionCursor {
+            address: self.address,
+            source_id: self.source_id,
+        }
+    }
 }
 
 /// The target of a cross reference: an address, or a key that is not one
@@ -113,12 +132,32 @@ pub struct NameHit {
     pub address: Option<u64>,
 }
 
-const FUNCTION_COLUMNS: &str = "f.addr, f.name, f.seeds, f.bound, f.size, f.callers, f.callees";
+/// One row of the name table, as [`Nav::names`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameRow {
+    /// Position in the list; pass the last one back as `after`.
+    pub id: i64,
+    pub kind: NameKind,
+    pub name: String,
+    /// Set for functions.
+    pub address: Option<u64>,
+}
+
+/// A row limit as SQLite takes it. A count above `i64::MAX` would wrap
+/// to a negative number, which SQLite reads as "no limit" only by
+/// accident of the cast.
+fn sql_limit(limit: usize) -> i64 {
+    i64::try_from(limit).unwrap_or(i64::MAX)
+}
+
+const FUNCTION_COLUMNS: &str =
+    "f.addr, f.name, f.seeds, f.bound, f.size, f.callers, f.callees, f.source_id";
 
 fn function_row(row: &Row<'_>) -> rusqlite::Result<NavFunction> {
     let seeds: String = row.get(2)?;
     Ok(NavFunction {
         address: address_of(row.get(0)?),
+        source_id: row.get(7)?,
         name: row.get(1)?,
         seeds: seeds
             .split(',')
@@ -172,31 +211,33 @@ fn xref_seek(after: bool) -> &'static str {
 }
 
 impl Nav {
-    /// Functions in address order: up to `limit` after address `after`,
-    /// optionally only those whose name contains `name_contains`.
+    /// Functions in address order (then source): up to `limit` after the
+    /// position `after`, optionally only those whose name contains
+    /// `name_contains`.
     pub fn functions(
         &self,
-        after: Option<u64>,
+        after: Option<FunctionCursor>,
         name_contains: Option<&str>,
         limit: usize,
     ) -> Result<Vec<NavFunction>, StoreError> {
         if name_contains.is_some_and(has_nul) {
             return Ok(Vec::new());
         }
-        let after = after.map(key_of);
-        let limit = limit as i64;
-        // `after` is always bound as ?1; the seek term is left out
-        // without it so the first page is an index seek too.
+        let addr = after.map(|cursor| key_of(cursor.address));
+        let source = after.map(|cursor| cursor.source_id);
+        let limit = sql_limit(limit);
+        // ?1 and ?2 are always bound; the seek term is left out without a
+        // position so the first page is an index seek too.
         let seek = if after.is_some() {
-            "f.addr > ?1"
+            "(f.addr, f.source_id) > (?1, ?2)"
         } else {
-            "?1 IS NULL"
+            "?1 IS NULL AND ?2 IS NULL"
         };
         let mut sql = format!("SELECT {FUNCTION_COLUMNS} FROM nav_function f WHERE {seek}");
-        let mut values: Vec<&dyn ToSql> = vec![&after, &limit];
+        let mut values: Vec<&dyn ToSql> = vec![&addr, &source, &limit];
         let fts;
         if let Some(text) = &name_contains {
-            let (clause, query) = contains_clause(text, "f.name", "f.name_id", 3, 4);
+            let (clause, query) = contains_clause(text, "f.name", "f.name_id", 4, 5);
             sql.push_str(" AND ");
             sql.push_str(&clause);
             values.push(text);
@@ -205,31 +246,39 @@ impl Nav {
                 values.push(query);
             }
         }
-        sql.push_str(" ORDER BY f.addr LIMIT ?2");
+        sql.push_str(" ORDER BY f.addr, f.source_id LIMIT ?3");
         let mut statement = self.conn.prepare_cached(&sql)?;
         let rows = statement.query_map(values.as_slice(), function_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Functions in name order (unnamed ones are left out): up to `limit`
-    /// after the `(name, address)` position `after`.
+    /// after the `(name, position)` of the last row of the page before.
     pub fn functions_by_name(
         &self,
-        after: Option<(&str, u64)>,
+        after: Option<(&str, FunctionCursor)>,
         limit: usize,
     ) -> Result<Vec<NavFunction>, StoreError> {
-        let (name, addr) = after.map_or((None, None), |(n, a)| (Some(n), Some(key_of(a))));
+        let (name, addr, source) = match after {
+            Some((name, cursor)) => (
+                Some(name),
+                Some(key_of(cursor.address)),
+                Some(cursor.source_id),
+            ),
+            None => (None, None, None),
+        };
+        let seek = if after.is_some() {
+            "(f.name, f.addr, f.source_id) > (?1, ?2, ?3)"
+        } else {
+            "?1 IS NULL AND ?2 IS NULL AND ?3 IS NULL"
+        };
         let mut statement = self.conn.prepare_cached(&format!(
             "SELECT {FUNCTION_COLUMNS} FROM nav_function f
              WHERE f.name IS NOT NULL AND {seek}
-             ORDER BY f.name, f.addr LIMIT ?3",
-            seek = if after.is_some() {
-                "(f.name, f.addr) > (?1, ?2)"
-            } else {
-                "?1 IS NULL AND ?2 IS NULL"
-            }
+             ORDER BY f.name, f.addr, f.source_id LIMIT ?4"
         ))?;
-        let rows = statement.query_map(params![name, addr, limit as i64], function_row)?;
+        let rows =
+            statement.query_map(params![name, addr, source, sql_limit(limit)], function_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -255,30 +304,36 @@ impl Nav {
         Ok(count as u64)
     }
 
-    /// The function that starts at `address`.
+    /// The function that starts at `address`; of the lowest source when
+    /// several sources have one there.
     pub fn function_at(&self, address: u64) -> Result<Option<NavFunction>, StoreError> {
         Ok(self
             .conn
             .prepare_cached(&format!(
-                "SELECT {FUNCTION_COLUMNS} FROM nav_function f WHERE f.addr = ?1"
+                "SELECT {FUNCTION_COLUMNS} FROM nav_function f
+                 WHERE f.addr = ?1 ORDER BY f.source_id LIMIT 1"
             ))?
             .query_row([key_of(address)], function_row)
             .optional()?)
     }
 
-    /// Start of the recovered bound that contains `address`.
+    /// Start of the innermost recovered bound that contains `address`.
     pub fn function_containing(&self, address: u64) -> Result<Option<u64>, StoreError> {
         let key = key_of(address);
-        let found: Option<(i64, i64)> = self
-            .conn
-            .prepare_cached(
-                "SELECT start, stop FROM nav_bound WHERE start <= ?1 ORDER BY start DESC LIMIT 1",
-            )?
-            .query_row([key], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        Ok(found
-            .filter(|(_, stop)| key < *stop)
-            .map(|(start, _)| address_of(start)))
+        let mut statement = self.conn.prepare_cached(
+            "SELECT start, stop, reach FROM nav_bound WHERE start <= ?1 ORDER BY start DESC",
+        )?;
+        let mut rows = statement.query([key])?;
+        // Walk back over nested bounds until none before can cover it.
+        while let Some(row) = rows.next()? {
+            if row.get::<_, i64>(2)? <= key {
+                break;
+            }
+            if key < row.get::<_, i64>(1)? {
+                return Ok(Some(address_of(row.get(0)?)));
+            }
+        }
+        Ok(None)
     }
 
     fn kind_id(&self, name: &str) -> Result<Option<i64>, StoreError> {
@@ -343,7 +398,7 @@ impl Nav {
         let (src, n) = after.map_or((None, None), |c| {
             (Some(key_of(c.from)), Some(i64::from(c.n)))
         });
-        let limit = limit as i64;
+        let limit = sql_limit(limit);
         let tail = format!(
             "AND (?2 IS NULL OR x.kind = ?2) AND {} ORDER BY x.src, x.n LIMIT ?5",
             xref_seek(after.is_some())
@@ -406,7 +461,7 @@ impl Nav {
                 "x.src >= ?1 AND x.src <= ?2 AND {} ORDER BY x.src, x.n LIMIT ?5",
                 xref_seek(after.is_some())
             ),
-            &[&key_of(start), &key_of(end), &src, &n, &(limit as i64)],
+            &[&key_of(start), &key_of(end), &src, &n, &sql_limit(limit)],
         )
     }
 
@@ -462,19 +517,29 @@ impl Nav {
         class: Option<&str>,
         limit: usize,
     ) -> Result<Vec<NavString>, StoreError> {
-        let mut statement = self.conn.prepare_cached(
-            "SELECT addr, encoding, len, class FROM nav_string
-             WHERE (?1 IS NULL OR addr > ?1) AND (?2 IS NULL OR class = ?2)
-             ORDER BY addr LIMIT ?3",
-        )?; // few rows per project: no separate seek form
-        let rows = statement.query_map(params![after.map(key_of), class, limit as i64], |r| {
-            Ok(NavString {
-                address: address_of(r.get(0)?),
-                encoding: r.get(1)?,
-                len: r.get::<_, i64>(2)? as u64,
-                class: r.get(3)?,
-            })
+        // Two statements: with `?1 IS NULL OR addr > ?1` the planner
+        // walks from the first row on every page.
+        let mut statement = self.conn.prepare_cached(match after {
+            None => {
+                "SELECT addr, encoding, len, class FROM nav_string
+                 WHERE ?1 IS NULL AND (?2 IS NULL OR class = ?2)
+                 ORDER BY addr LIMIT ?3"
+            }
+            Some(_) => {
+                "SELECT addr, encoding, len, class FROM nav_string
+                 WHERE addr > ?1 AND (?2 IS NULL OR class = ?2)
+                 ORDER BY addr LIMIT ?3"
+            }
         })?;
+        let rows =
+            statement.query_map(params![after.map(key_of), class, sql_limit(limit)], |r| {
+                Ok(NavString {
+                    address: address_of(r.get(0)?),
+                    encoding: r.get(1)?,
+                    len: r.get::<_, i64>(2)? as u64,
+                    class: r.get(3)?,
+                })
+            })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -506,6 +571,41 @@ impl Nav {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Every searchable name in id order: up to `limit` after id `after`,
+    /// optionally of one kind. Ids are positions under one
+    /// [`Nav::state_key`] only: a rename changes a function's row in
+    /// place, names a row for a function that had none, or removes one,
+    /// and a rebuild numbers every row again. Each of those changes the
+    /// state key.
+    pub fn names(
+        &self,
+        kind: Option<NameKind>,
+        after: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<NameRow>, StoreError> {
+        let mut statement = self.conn.prepare_cached(
+            "SELECT id, kind, name, addr FROM nav_name
+             WHERE id > ?1 AND (?2 IS NULL OR kind = ?2)
+             ORDER BY id LIMIT ?3",
+        )?;
+        let rows = statement.query_map(
+            params![
+                after.unwrap_or(i64::MIN),
+                kind.map(NameKind::code),
+                sql_limit(limit)
+            ],
+            |r| {
+                Ok(NameRow {
+                    id: r.get(0)?,
+                    kind: NameKind::from_code(r.get(1)?),
+                    name: r.get(2)?,
+                    address: r.get::<_, Option<i64>>(3)?.map(address_of),
+                })
+            },
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Names that contain `query` (case-sensitive), best first: equal,
     /// then prefix, then substring; then by kind and name. Up to `limit`,
     /// optionally of one kind.
@@ -528,7 +628,7 @@ impl Nav {
              ORDER BY rank, n.kind, n.name, n.addr LIMIT ?3"
         );
         let kind = kind.map(NameKind::code);
-        let limit = limit as i64;
+        let limit = sql_limit(limit);
         let mut values: Vec<&dyn ToSql> = vec![&query, &kind, &limit];
         if let Some(fts) = &fts {
             values.push(fts);

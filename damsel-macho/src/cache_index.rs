@@ -154,6 +154,9 @@ fn architecture_from_string(value: &str) -> Option<Architecture> {
     }
 }
 
+/// How long a connection to the index waits for a busy file.
+const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
 fn open_index(path: &Path, create: bool) -> Result<Connection, MachoError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| {
@@ -169,8 +172,24 @@ fn open_index(path: &Path, create: bool) -> Result<Connection, MachoError> {
             path.display()
         ))
     })?;
-    conn.pragma_update(None, "journal_mode", "WAL")
-        .map_err(sql_error)?;
+    // A second process or thread waits for a running build instead of
+    // failing.
+    conn.busy_timeout(BUSY_WAIT).map_err(sql_error)?;
+    // Switching a new file to WAL needs the file to itself. While another
+    // connection has it open SQLite answers "busy" at once, without the
+    // busy timeout, so the wait is done here.
+    let deadline = std::time::Instant::now() + BUSY_WAIT;
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::DatabaseBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            other => break other.map_err(sql_error)?,
+        }
+    }
     if create {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS meta (
@@ -211,7 +230,12 @@ fn sql_error(error: rusqlite::Error) -> MachoError {
 pub fn build_index(cache: &SharedCache, cache_path: &Path) -> Result<CacheIndexStats, MachoError> {
     let index_path = index_path_for(cache_path);
     let mut conn = open_index(&index_path, true)?;
-    let tx = conn.transaction().map_err(sql_error)?;
+    // Take the write lock up front. The first statement is a write today,
+    // so this is a precaution: a transaction that read first would fail
+    // on its upgrade without waiting.
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(sql_error)?;
 
     let header = cache.header();
     let members: Vec<MemberRow> = cache
@@ -457,7 +481,12 @@ pub fn build_symbol_index(
     let index_path = index_path_for(cache_path);
     let mut conn = open_index(&index_path, true)?;
     ensure_symbol_tables(&conn)?;
-    let tx = conn.transaction().map_err(sql_error)?;
+    // Take the write lock up front. The first statement is a write today,
+    // so this is a precaution: a transaction that read first would fail
+    // on its upgrade without waiting.
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(sql_error)?;
     tx.execute("DELETE FROM symbols", []).map_err(sql_error)?;
 
     let mut symbols = 0usize;
