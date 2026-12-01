@@ -169,6 +169,7 @@ struct InstructionSurfaceView: View {
                 instructions: instructions,
                 selectedAddress: store.selectedInstructionAddress,
                 revealRequest: store.selectionRevealRequest,
+                architecture: store.loadedImage?.architecture,
                 onSelect: { instruction in
                     store.selectInstruction(instruction)
                 },
