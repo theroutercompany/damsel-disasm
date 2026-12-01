@@ -133,48 +133,52 @@ struct InstructionSurfaceView: View {
     private static let maxStackMenuEntries = 20
 
     private var instructionFilterControls: some View {
-        HStack(spacing: 8) {
+        // The match count sits under the field so the title keeps its room
+        // in a narrow window.
+        VStack(alignment: .trailing, spacing: 2) {
+            HStack(spacing: 8) {
+                Picker("Search mode", selection: $store.instructionSearchMode) {
+                    ForEach(InstructionSearchMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .labelsHidden()
+                .fixedSize()
+                .help("Filter hides the rows that do not match. Find keeps every row and marks the matches.")
+
+                savedQueriesMenu
+
+                TextField(store.instructionSearchMode.title, text: $store.instructionFilterText)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.caption, design: .monospaced))
+                    .frame(width: 180)
+                    .focused($focusedField, equals: .filter)
+                    .onSubmit {
+                        submitQuery()
+                    }
+
+                if !store.instructionFilterText.isEmpty {
+                    Button {
+                        store.clearInstructionFilter()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help("Clear instruction filter")
+                    .accessibilityLabel("Clear instruction filter")
+                }
+            }
+
             if let status = store.findStatusText {
                 Text(status)
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .fixedSize()
                     .help("Find Next (Cmd-G) and Find Previous (Shift-Cmd-G) step through the matches.")
                     .accessibilityLabel("Find matches: \(status)")
-            }
-
-            Picker("Search mode", selection: $store.instructionSearchMode) {
-                ForEach(InstructionSearchMode.allCases) { mode in
-                    Text(mode.title).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .fixedSize()
-            .help("Filter hides the rows that do not match. Find keeps every row and marks the matches.")
-
-            savedQueriesMenu
-
-            TextField(store.instructionSearchMode.title, text: $store.instructionFilterText)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(.caption, design: .monospaced))
-                .frame(width: 180)
-                .focused($focusedField, equals: .filter)
-                .onSubmit {
-                    submitQuery()
-                }
-
-            if !store.instructionFilterText.isEmpty {
-                Button {
-                    store.clearInstructionFilter()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .help("Clear instruction filter")
-                .accessibilityLabel("Clear instruction filter")
             }
         }
         .disabled(!hasInstructions)
@@ -239,8 +243,10 @@ struct InstructionSurfaceView: View {
         Divider()
 
         if !current.isEmpty && !saved.isPinned(current) {
-            Button("Pin \"\(current)\"") {
+            Button {
                 store.pinQuery(current)
+            } label: {
+                Text(verbatim: "Pin \"\(current)\"")
             }
         }
         if !saved.pinned.isEmpty {
