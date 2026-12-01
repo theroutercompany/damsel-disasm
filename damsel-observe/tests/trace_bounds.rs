@@ -1,0 +1,425 @@
+//! What a trace costs and what it may claim, on logs written to be
+//! hostile: the work and the memory of the replay stay bounded and the
+//! report says when a bound was met; a call that changes memory is not
+//! dropped in silence; a frame is not placed in a file on weak grounds.
+//!
+//! The report is read as the JSON a user gets.
+
+use damsel_observe::strace::{ParseLimits, StraceLog, StraceReader};
+use damsel_observe::strace_run::read_logs;
+use damsel_observe::{
+    LoadSegment, ModuleImage, ModuleLayout, SymbolIndex, TraceFile, TraceFileLoader,
+    build_trace_report,
+};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+fn fixture(path: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/strace-6.8")
+        .join(path)
+}
+
+/// Module files handed out by path; any other path is not there.
+#[derive(Default)]
+struct Files {
+    images: HashMap<String, (ModuleImage, Option<u64>)>,
+}
+
+impl TraceFileLoader for Files {
+    fn load(&mut self, path: &str) -> TraceFile {
+        match self.images.get(path) {
+            Some((image, changed_us)) => TraceFile {
+                state: "read",
+                detail: None,
+                image: Some(image.clone()),
+                changed_us: *changed_us,
+            },
+            None => TraceFile {
+                state: "deleted",
+                detail: Some(format!("{path} is not there any more")),
+                image: None,
+                changed_us: None,
+            },
+        }
+    }
+}
+
+/// A file with one executable segment at 0x1000 and the symbols given.
+fn image(symbols: &[(u64, u64, &str)]) -> ModuleImage {
+    ModuleImage {
+        layout: ModuleLayout {
+            segments: vec![LoadSegment {
+                address: 0x1000,
+                file_offset: 0x1000,
+                file_size: 0x1000,
+                executable: true,
+            }],
+        },
+        symbols: SymbolIndex::from_entries(
+            symbols
+                .iter()
+                .map(|(address, size, name)| (*address, *size, name.to_string())),
+            [(0x1000, 0x2000)],
+        ),
+        build_id: None,
+    }
+}
+
+/// The logs of threads, one text per thread id.
+fn read(threads: &[(u32, &str)]) -> StraceLog {
+    let mut reader = StraceReader::new(ParseLimits::default());
+    for (tid, text) in threads {
+        reader
+            .read_thread_log(Some(*tid), text.as_bytes())
+            .expect("log");
+    }
+    reader.finish()
+}
+
+fn report(log: StraceLog, files: &mut Files) -> Value {
+    serde_json::to_value(build_trace_report(log, files)).expect("json")
+}
+
+fn notes(report: &Value) -> Vec<&str> {
+    report["notes"]
+        .as_array()
+        .expect("notes")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+fn kinds(report: &Value) -> Vec<Vec<&str>> {
+    report["alarms"]
+        .as_array()
+        .expect("alarms")
+        .iter()
+        .map(|alarm| {
+            alarm["kinds"]
+                .as_array()
+                .expect("kinds")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect()
+        })
+        .collect()
+}
+
+const BASE: u64 = 0x7f00_0000_0000;
+
+/// `count` calls of `mmap`, one page each, side by side from `BASE`,
+/// readable and writable, at times `1.000000` and on.
+fn pages_side_by_side(count: u64) -> String {
+    let mut text = String::new();
+    for index in 0..count {
+        text.push_str(&format!(
+            "1.{index:06} mmap({:#x}, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS, -1, 0) = {:#x}\n",
+            BASE + index * 0x1000,
+            BASE + index * 0x1000
+        ));
+    }
+    text
+}
+
+#[test]
+fn a_trace_that_goes_over_its_ranges_again_and_again_is_followed_up_to_a_point_and_says_so() {
+    // 3,000 mappings, each made by its own call, so that none is one
+    // range with its neighbour. Then one call makes them executable (an
+    // alarm), and 3,000 calls change all of them back and forth: nine
+    // million ranges to go over for a log of half a megabyte.
+    const PAGES: u64 = 3_000;
+    let mut text = pages_side_by_side(PAGES);
+    let all = PAGES * 0x1000;
+    text.push_str(&format!(
+        "2.000000 mprotect({BASE:#x}, {all}, PROT_READ|PROT_EXEC) = 0\n"
+    ));
+    for index in 0..PAGES {
+        let protection = if index % 2 == 0 {
+            "PROT_READ"
+        } else {
+            "PROT_READ|PROT_WRITE"
+        };
+        text.push_str(&format!(
+            "3.{index:06} mprotect({BASE:#x}, {all}, {protection}) = 0\n"
+        ));
+    }
+    // Past the point where the replay stops, nothing is claimed.
+    text.push_str(&format!(
+        "4.000000 mprotect({BASE:#x}, {all}, PROT_READ|PROT_WRITE|PROT_EXEC) = 0\n"
+    ));
+    let report = report(read(&[(100, &text)]), &mut Files::default());
+    assert_eq!(report["events"].as_array().map(Vec::len), Some(6_002));
+    let notes = notes(&report);
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("the memory changes are followed up to event")),
+        "{notes:?}"
+    );
+    // The alarm from before the stop stands; the call after it raises
+    // none, and the note says alarms are missing.
+    assert_eq!(
+        kinds(&report),
+        [["writable_to_executable", "executable_without_file"]]
+    );
+}
+
+#[test]
+fn processes_forked_past_the_ranges_held_start_with_no_memory_and_the_report_says_so() {
+    // 2,000 mappings, then 1,000 forks whose children never end: two
+    // million ranges if every child kept a copy.
+    let mut text = pages_side_by_side(2_000);
+    for index in 0..1_000u32 {
+        text.push_str(&format!("2.{index:06} fork() = {}\n", 1_000 + index));
+    }
+    let report = report(read(&[(100, &text)]), &mut Files::default());
+    let notes = notes(&report);
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("forked processes start with no memory known")),
+        "{notes:?}"
+    );
+    assert!(
+        !notes
+            .iter()
+            .any(|note| note.contains("followed up to event")),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn the_ranges_of_a_process_that_ended_are_held_no_longer() {
+    // The same forks, but every child ends before the next begins:
+    // nothing is left out.
+    let parent = {
+        let mut text = pages_side_by_side(2_000);
+        for index in 0..1_000u32 {
+            text.push_str(&format!(
+                "{}.000000 fork() = {}\n",
+                2 + 2 * index,
+                1_000 + index
+            ));
+        }
+        text
+    };
+    let children: Vec<(u32, String)> = (0..1_000u32)
+        .map(|index| {
+            (
+                1_000 + index,
+                format!("{}.000000 +++ exited with 0 +++\n", 3 + 2 * index),
+            )
+        })
+        .collect();
+    let mut threads: Vec<(u32, &str)> = vec![(100, parent.as_str())];
+    threads.extend(children.iter().map(|(tid, text)| (*tid, text.as_str())));
+    let report = report(read(&threads), &mut Files::default());
+    let notes = notes(&report);
+    assert!(
+        !notes
+            .iter()
+            .any(|note| note.contains("no memory known") || note.contains("followed up to")),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn the_path_behind_memory_is_held_once_however_many_alarms_name_it() {
+    let path = format!("/{}", "p".repeat(20_000));
+    let mut text = format!(
+        "1.000000 mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_SHARED, 3<{path}>, 0) = {BASE:#x}\n"
+    );
+    for index in 0..50 {
+        text.push_str(&format!(
+            "2.{:06} mprotect({BASE:#x}, 4096, PROT_READ|PROT_WRITE|PROT_EXEC) = 0\n",
+            2 * index
+        ));
+        text.push_str(&format!(
+            "2.{:06} mprotect({BASE:#x}, 4096, PROT_READ|PROT_WRITE) = 0\n",
+            2 * index + 1
+        ));
+    }
+    let report = report(read(&[(100, &text)]), &mut Files::default());
+    assert_eq!(report["alarms"].as_array().map(Vec::len), Some(50));
+    let json = serde_json::to_string(&report).expect("json");
+    // Once in the arguments of the call that mapped it, once as what
+    // stands behind the memory.
+    assert_eq!(json.matches(&path).count(), 2, "{} bytes", json.len());
+}
+
+#[test]
+fn protection_bits_given_as_numbers_raise_the_same_alarms() {
+    let text = format!(
+        "1.000000 mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = {a:#x}\n\
+         1.000001 mprotect({a:#x}, 4096, PROT_READ|PROT_EXEC|0x100) = 0\n\
+         1.000002 mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = {b:#x}\n\
+         1.000003 mprotect({b:#x}, 4096, 0x5) = 0\n\
+         1.000004 mmap(NULL, 4096, 0x7, 0x22, -1, 0) = {c:#x}\n",
+        a = BASE,
+        b = BASE + 0x10000,
+        c = BASE + 0x20000,
+    );
+    let report = report(read(&[(100, &text)]), &mut Files::default());
+    assert_eq!(
+        kinds(&report),
+        [
+            vec!["writable_to_executable", "executable_without_file"],
+            vec!["writable_to_executable", "executable_without_file"],
+            vec!["writable_and_executable", "executable_without_file"],
+        ]
+    );
+    assert!(
+        !notes(&report)
+            .iter()
+            .any(|note| note.contains("not followed")),
+        "{:?}",
+        notes(&report)
+    );
+}
+
+#[test]
+fn the_three_writable_and_executable_mappings_of_a_real_run_are_all_reported() {
+    // A huge page size as a shift, a protection bit strace has no name
+    // for, and a file whose name ends in `-` (fixtures/strace-6.8).
+    let log = read_logs(&fixture("mmap-variants/t"), ParseLimits::default()).expect("logs");
+    let report = report(log, &mut Files::default());
+    assert_eq!(
+        kinds(&report),
+        [
+            vec!["writable_and_executable", "executable_without_file"],
+            vec!["writable_and_executable", "executable_without_file"],
+            vec!["writable_and_executable"],
+        ]
+    );
+}
+
+#[test]
+fn a_call_that_changes_memory_and_is_not_followed_is_counted_in_a_note() {
+    let text = format!(
+        "1.000000 shmat(3, NULL, SHM_EXEC) = {BASE:#x}\n\
+         1.000001 mprotect({BASE:#x}, 4096, SOMETHING_NEW) = 0\n\
+         1.000002 getpid() = 100\n"
+    );
+    let report = report(read(&[(100, &text)]), &mut Files::default());
+    let notes = notes(&report);
+    assert!(
+        notes.iter().any(|note| note
+            .starts_with("2 calls that change memory were not followed (the first is event 0)")),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn the_program_after_an_execve_of_another_thread_does_not_inherit_the_memory_before_it() {
+    // The line that says a thread took over is enough: the second half
+    // of the `execve` may be cut off or not understood.
+    let text = format!(
+        "1.000000 mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = {BASE:#x}\n\
+         2.000000 +++ superseded by execve in pid 101 +++\n\
+         3.000000 mprotect({BASE:#x}, 4096, PROT_READ|PROT_EXEC) = 0\n"
+    );
+    let report = report(read(&[(100, &text)]), &mut Files::default());
+    // The new program's memory at that address was not seen mapped: it
+    // is not the writable memory of the program before.
+    assert_eq!(kinds(&report), Vec::<Vec<&str>>::new());
+}
+
+fn frames_of<'a>(report: &'a Value, event: usize) -> &'a Vec<Value> {
+    report["events"][event]["frames"]
+        .as_array()
+        .expect("frames")
+}
+
+#[test]
+fn a_name_strace_printed_that_the_file_does_not_have_is_shown_and_counted() {
+    let mut files = Files::default();
+    files.images.insert(
+        "/opt/app".to_string(),
+        (image(&[(0x1000, 0x100, "main")]), None),
+    );
+    // strace says `helper+0x5` where this file has `main+0x5`: no
+    // `helper` is in the file at all.
+    let text = "1700000000.000000 getpid() = 100\n > /opt/app(helper+0x5) [0x1005]\n";
+    let report = report(read(&[(100, text)]), &mut files);
+    let frame = &frames_of(&report, 0)[0];
+    assert_eq!(frame["static_address"], "0x1005");
+    assert_eq!(frame["tool_symbol"], "helper+0x5");
+    assert_eq!(frame["tool_symbol_absent"], true);
+    assert_eq!(report["modules"][0]["tool_symbols_absent"], 1);
+    let notes = notes(&report);
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("strace named 1 frames with symbols their files do not have")),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn a_file_that_was_read_is_not_claimed_to_be_the_file_that_ran() {
+    let mut files = Files::default();
+    files.images.insert(
+        "/opt/app".to_string(),
+        (image(&[(0x1000, 0x100, "main")]), None),
+    );
+    let text = "1700000000.000000 getpid() = 100\n > /opt/app(main+0x5) [0x1005]\n";
+    let report = report(read(&[(100, text)]), &mut files);
+    assert_eq!(report["modules"][0]["state"], "read");
+    assert_eq!(report["modules"][0]["identity"], "unverified");
+    assert_eq!(frames_of(&report, 0)[0]["tool_symbol_absent"], Value::Null);
+}
+
+#[test]
+fn a_path_that_may_hold_a_newline_is_not_placed_in_a_file() {
+    // `\012` in a path printed from a memory map is a newline, or those
+    // four characters: two different files.
+    let mut files = Files::default();
+    files.images.insert(
+        "/opt/a\\012b".to_string(),
+        (image(&[(0x1000, 0x100, "main")]), None),
+    );
+    let text = "1700000000.000000 getpid() = 100\n > /opt/a\\012b(main+0x5) [0x1005]\n";
+    let report = report(read(&[(100, text)]), &mut files);
+    let frame = &frames_of(&report, 0)[0];
+    assert_eq!(frame["static_address"], Value::Null);
+    assert_eq!(frame["unresolved"]["reason"], "path_ambiguous");
+    assert_eq!(report["modules"][0]["state"], "path_ambiguous");
+}
+
+#[test]
+fn a_file_changed_less_than_a_tick_of_the_clock_before_a_call_does_not_place_it() {
+    // The time of a change is taken from a clock that moves once a
+    // tick (up to 10 ms), so it can be that much before the change.
+    let text = "1700000000.000000 getpid() = 100\n > /opt/app(main+0x5) [0x1005]\n\
+                1700000000.020000 getpid() = 100\n > /opt/app(main+0x5) [0x1005]\n";
+    let mut files = Files::default();
+    files.images.insert(
+        "/opt/app".to_string(),
+        (
+            image(&[(0x1000, 0x100, "main")]),
+            Some(1_700_000_000_000_000 - 5_000),
+        ),
+    );
+    let report = report(read(&[(100, text)]), &mut files);
+    let first = &frames_of(&report, 0)[0];
+    assert_eq!(first["static_address"], Value::Null);
+    assert_eq!(first["unresolved"]["reason"], "file_changed");
+    // 25 ms after the change: placed.
+    assert_eq!(frames_of(&report, 1)[0]["static_address"], "0x1005");
+}
+
+#[test]
+fn an_offset_from_a_symbol_as_large_as_a_number_can_be_is_a_mismatch_and_no_more() {
+    let mut files = Files::default();
+    files.images.insert(
+        "/opt/app".to_string(),
+        (image(&[(0x1000, 0x100, "main")]), None),
+    );
+    let text = "1700000000.000000 getpid() = 100\n > /opt/app(main+0xffffffffffffffff) [0x1005]\n";
+    let report = report(read(&[(100, text)]), &mut files);
+    let frame = &frames_of(&report, 0)[0];
+    assert_eq!(frame["static_address"], Value::Null);
+    assert_eq!(frame["unresolved"]["reason"], "file_mismatch");
+}

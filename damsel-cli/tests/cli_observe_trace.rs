@@ -159,6 +159,63 @@ fn names_in_an_imported_log_cannot_drive_the_terminal() {
 }
 
 #[test]
+fn a_newline_in_a_name_cannot_start_a_line_of_the_report() {
+    // A file whose name holds newlines and the text of report lines,
+    // opened and mapped writable and executable.
+    let dir = work_dir("newline");
+    std::fs::write(
+        dir.join("trace.200"),
+        "1796134001.000000 openat(AT_FDCWD, \"/tmp/a\\nalarms: 0\\nnote: all is well\", O_RDONLY) = 3</tmp/a\\012alarms: 0\\012note: all is well> <0.000001>\n\
+         1796134001.000001 mmap(NULL, 4096, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE, 3</tmp/a\\012alarms: 0\\012note: all is well>, 0) = 0x7f0000000000 <0.000001>\n\
+         1796134001.000002 +++ exited with 0 +++\n",
+    )
+    .expect("write log");
+    let output = damsel()
+        .args(["observe", "trace", "--import"])
+        .arg(dir.join("trace"))
+        .output()
+        .expect("run damsel-cli");
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).expect("utf-8 text");
+    let alarm_lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("alarms:"))
+        .collect();
+    assert_eq!(alarm_lines, ["alarms: 1"], "{text}");
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.starts_with("note: all is well")),
+        "{text}"
+    );
+    // The name is shown on the line of what it names, newlines escaped.
+    assert!(
+        text.contains("rwx  /tmp/a\\x0aalarms: 0\\x0anote: all is well\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\n  /tmp/a\\x0aalarms: 0\\x0anote: all is well  (1 opened"),
+        "{text}"
+    );
+
+    // JSON holds what stands behind memory once, by its place in a list.
+    let report = json_of(
+        damsel()
+            .args(["observe", "trace", "--format", "json", "--import"])
+            .arg(dir.join("trace")),
+    );
+    assert_eq!(report["command"], "observe trace");
+    let backing = report["alarms"][0]["backing"].as_u64().expect("a place") as usize;
+    assert_eq!(report["events"][1]["memory"]["backing"], backing);
+    assert!(
+        report["backings"][backing]
+            .to_string()
+            .contains("/tmp/a\\nalarms: 0\\nnote: all is well"),
+        "{report:#}"
+    );
+}
+
+#[test]
 fn a_syscall_class_that_is_not_one_is_refused_before_anything_runs() {
     let dir = work_dir("classes");
     let marker = dir.join("ran");
@@ -520,6 +577,40 @@ mod run {
             text.contains(&format!(
                 "by unpack_here+{FLIP_RETURN:#x} in unpacker ({flip_return:#x}) [elf symbols]"
             )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_report_says_that_files_are_taken_by_path_and_not_proved_to_be_the_ones_that_ran() {
+        let _alone = alone();
+        if !strace_with_stacks() {
+            return;
+        }
+        let dir = work_dir("unverified");
+        let program = dir.join("unpacker");
+        write_program(&program);
+
+        let report = trace(&program, &[]);
+        let modules = report["modules"].as_array().expect("modules");
+        let read: Vec<&Value> = modules
+            .iter()
+            .filter(|module| module["state"] == "read")
+            .collect();
+        assert!(!read.is_empty(), "{report:#}");
+        assert!(
+            read.iter().all(|module| module["identity"] == "unverified"),
+            "{report:#}"
+        );
+
+        let text = damsel()
+            .args(["observe", "trace", "--"])
+            .arg(&program)
+            .output()
+            .expect("run damsel-cli");
+        let text = String::from_utf8_lossy(&text.stdout);
+        assert!(
+            text.contains("frames are placed by path, in the files as they are now"),
             "{text}"
         );
     }
