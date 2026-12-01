@@ -48,7 +48,7 @@ pub const MAX_ALIGN_CELLS: usize = 16 * 1024;
 pub const MAX_RANK_NAMES: usize = 1 << 20;
 /// The most best-placement steps of one [`rank`] call by default, over
 /// all its names.
-pub const MAX_RANK_CELLS: usize = 64 << 20;
+pub const MAX_RANK_CELLS: usize = 16 << 20;
 
 /// Added to the score of a name equal to the query.
 pub const EXACT_BONUS: i64 = 20_000;
@@ -139,6 +139,18 @@ impl FuzzyMatcher {
         let Some(mut next) = wanted.next() else {
             return false;
         };
+        // Most names are ASCII, where a byte is a character: no decoding.
+        if name.is_ascii() {
+            for byte in name.bytes().take(MAX_NAME_CHARS) {
+                if char::from(byte.to_ascii_lowercase()) == *next {
+                    match wanted.next() {
+                        Some(following) => next = following,
+                        None => return true,
+                    }
+                }
+            }
+            return false;
+        }
         for c in name.chars().take(MAX_NAME_CHARS) {
             if fold(c) == *next {
                 match wanted.next() {
@@ -753,9 +765,19 @@ mod tests {
 
     #[test]
     fn subsequence_check_agrees_with_the_score() {
-        for query in ["mlc", "ÉM", "z", "aa"] {
+        for query in ["mlc", "ÉM", "z", "aa", "k", "\u{212a}"] {
             let mut matcher = FuzzyMatcher::new(query).unwrap();
-            for name in ["malloc", "café_mlc", "", "a", "MaLLoC", "aXa"] {
+            // `K` (U+212A, the kelvin sign) folds to an ASCII `k`.
+            for name in [
+                "malloc",
+                "café_mlc",
+                "",
+                "a",
+                "MaLLoC",
+                "aXa",
+                "a\u{212a}a",
+                "AzA",
+            ] {
                 assert_eq!(
                     matcher.is_subsequence_of(name),
                     matcher.score(name).is_some(),
