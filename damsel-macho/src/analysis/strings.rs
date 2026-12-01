@@ -3,7 +3,8 @@
 //! `string:<0xADDR>` objects with canonical facts.
 //!
 //! Payload format (`strings_v1`): `utf8|len=<n>` or `utf16le|len=<n>`
-//! (length in bytes, excluding terminators). Strings are facts, not
+//! (length excluding the terminator: bytes of UTF-8, 16-bit
+//! code units of UTF-16). Strings are facts, not
 //! payloads: the string bytes stay in the source binary; the project
 //! stores address, encoding, length, and classification (`class` fact:
 //! `url|path|format|selector_like|literal` — cheap heuristics,
@@ -72,6 +73,7 @@ pub fn harvest_strings(
                 break;
             }
             cursor = cursor.saturating_add(run.consumed);
+            let length = run.length;
             let Some((encoding, value)) = run.value else {
                 continue;
             };
@@ -83,7 +85,7 @@ pub fn harvest_strings(
                 source_id,
                 object_id: Some(object.clone()),
                 kind: FactKind::new("string"),
-                payload: format!("{encoding}|len={}", value.len()),
+                payload: format!("{encoding}|len={length}"),
                 confidence: Confidence::Exact,
                 provenance: provenance.clone(),
             })?;
@@ -105,10 +107,12 @@ pub fn harvest_strings(
 }
 
 /// One zero-terminated run of a string section: how many bytes it
-/// takes with its terminator, and its text when it is a string a reader
-/// wants (`damsel_core::is_reader_string`).
+/// takes with its terminator, its length (bytes of UTF-8, 16-bit units
+/// of UTF-16, without the terminator), and its text when it is a string
+/// a reader wants (`damsel_core::is_reader_string`).
 struct StringRun {
     consumed: u64,
+    length: u64,
     value: Option<(&'static str, String)>,
 }
 
@@ -139,6 +143,7 @@ fn read_string(
             .map(|value| ("utf8", value.to_string()));
         Some(StringRun {
             consumed: length as u64 + 1,
+            length: length as u64,
             value,
         })
     } else {
@@ -155,6 +160,7 @@ fn read_string(
                     .map(|value| ("utf16le", value));
                 return Some(StringRun {
                     consumed: index as u64,
+                    length: units.len() as u64,
                     value,
                 });
             }
