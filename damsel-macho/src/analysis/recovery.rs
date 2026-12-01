@@ -2,15 +2,15 @@
 //! "Recovery Worker").
 //!
 //! From each seeded address, linear-decode the function window and record
-//! the first hard terminator (`Return`/`Trap`, or an unconditional
-//! transfer whose successor is outside the window) as the bound. Rank-6
+//! as the bound the first hard terminator (a return or a trap) that no
+//! earlier direct branch of the function passes. Rank-6
 //! discovery promotes observed direct-call targets that validate by
 //! decoding. Overlaps become `function_problem` facts, never silent
 //! merges.
 //!
 //! Fact vocabulary (`recovery_v1`):
 //! - `function_bound` on `function:<start>` → `0xSTART-0xEND|stop=<reason>`
-//!   (`return` | `trap` | `seed_boundary` | `section_end`), confidence
+//!   (`return` | `trap` | `jump` | `seed_boundary` | `section_end`), confidence
 //!   `strong` for rank-1..5 seeds, `inferred` for rank-6 call targets.
 //! - `seed` on new rank-6 functions → `call_target`.
 //! - `function_problem` → `overlap|<other function id>|<range>`.
@@ -21,7 +21,7 @@ use crate::MachoError;
 use crate::disasm::{AnnotationIndex, disassemble_v2_with_index};
 use damsel_core::{
     DecodedInstruction, DisassemblyLimit, DisassemblyOptions, DisassemblyRequestV2,
-    DisassemblyTarget,
+    DisassemblyTarget, Operand,
 };
 use damsel_project::{AnalysisFact, Confidence, FactKind, FactProvenance, ObjectId, TypedStore};
 use rayon::prelude::*;
@@ -68,8 +68,30 @@ pub(crate) fn recovery_request(start: u64, end: u64) -> DisassemblyRequestV2 {
     }
 }
 
-/// First hard terminator within `[start, window_end)` ends the function
-/// (v1 policy); otherwise the seed boundary or section end wins.
+/// The target of a direct branch that stays in the function: `b`,
+/// `b.<cond>`, `cbz`, `cbnz`, `tbz`, `tbnz`. Calls are not branches here.
+fn direct_branch_target(instruction: &DecodedInstruction, lower: &str) -> Option<u64> {
+    let is_branch = matches!(lower, "b" | "cbz" | "cbnz" | "tbz" | "tbnz")
+        || lower.starts_with("b.")
+        || lower.starts_with("bc.");
+    if !is_branch {
+        return None;
+    }
+    match instruction.operands.last()? {
+        Operand::Label(target) | Operand::ImmediateUnsigned(target) => Some(*target),
+        _ => None,
+    }
+}
+
+/// A hard terminator (`ret` or a trap) within `[start, window_end)` ends
+/// the function unless an instruction before it branches forward past
+/// it: compilers place blocks after the return that the function still
+/// reaches (overflow traps, cold paths, shared exits). The bound then
+/// runs to the terminator that no earlier branch passes. Past the first
+/// terminator an unconditional `b` that nothing branches over ends the
+/// function too (a cold block jumping back), so the scan does not run on
+/// into code that follows without a function start. Without any of
+/// these, the seed boundary or section end wins.
 pub(crate) fn recover_bound(
     instructions: &[DecodedInstruction],
     start: u64,
@@ -80,18 +102,41 @@ pub(crate) fn recover_bound(
     let begin = instructions.partition_point(|instruction| instruction.address < start);
     let mut bound_end = None;
     let mut stop_reason = "seed_boundary";
+    // The farthest address in the window that a branch seen so far goes to.
+    let mut farthest_target = start;
+    // Set once the scan has gone past a return or trap.
+    let mut passed_terminator = false;
     for instruction in &instructions[begin..] {
         if instruction.address >= window_end {
             break;
         }
         let lower = instruction.mnemonic.to_ascii_lowercase();
+        if let Some(target) = direct_branch_target(instruction, &lower)
+            && target > instruction.address
+            && target < window_end
+        {
+            farthest_target = farthest_target.max(target);
+        }
         let is_return = matches!(lower.as_str(), "ret" | "retab" | "retaa" | "braa" | "brab")
             || lower.starts_with("ret");
         let is_trap = matches!(lower.as_str(), "brk" | "hlt" | "udf");
         if is_return || is_trap {
-            bound_end = Some(instruction.address + instruction.size as u64);
+            let end = instruction.address + instruction.size as u64;
+            if farthest_target >= end {
+                passed_terminator = true;
+                continue;
+            }
+            bound_end = Some(end);
             stop_reason = if is_return { "return" } else { "trap" };
             break;
+        }
+        if passed_terminator && lower == "b" {
+            let end = instruction.address + instruction.size as u64;
+            if farthest_target < end {
+                bound_end = Some(end);
+                stop_reason = "jump";
+                break;
+            }
         }
     }
     let end = bound_end.unwrap_or(window_end);
@@ -501,4 +546,94 @@ fn persist_bounds(
     }
 
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod bound_tests {
+    use super::*;
+
+    fn ins(address: u64, mnemonic: &str, target: Option<u64>) -> DecodedInstruction {
+        DecodedInstruction {
+            address,
+            size: 4,
+            opcode: 0,
+            mnemonic: mnemonic.to_string(),
+            operands: target.map(Operand::Label).into_iter().collect(),
+            recovered_values: Vec::new(),
+            references: Vec::new(),
+            annotations: Vec::new(),
+        }
+    }
+
+    fn bound(instructions: &[DecodedInstruction]) -> (u64, &'static str) {
+        let bound = recover_bound(instructions, 0x1000, 0x2000, 0x2000, false);
+        (bound.end, bound.stop_reason)
+    }
+
+    #[test]
+    fn branch_to_the_return_itself_does_not_pass_it() {
+        let code = [
+            ins(0x1000, "cbz", Some(0x1004)),
+            ins(0x1004, "ret", None),
+            ins(0x1008, "ret", None),
+        ];
+        assert_eq!(bound(&code), (0x1008, "return"));
+    }
+
+    #[test]
+    fn branch_past_the_return_extends_to_the_next_terminator() {
+        let code = [
+            ins(0x1000, "cbz", Some(0x1008)),
+            ins(0x1004, "ret", None),
+            ins(0x1008, "brk", None),
+            ins(0x100c, "ret", None),
+        ];
+        assert_eq!(bound(&code), (0x100c, "trap"));
+    }
+
+    #[test]
+    fn calls_do_not_extend_the_bound() {
+        let code = [
+            ins(0x1000, "bl", Some(0x1008)),
+            ins(0x1004, "ret", None),
+            ins(0x1008, "ret", None),
+        ];
+        assert_eq!(bound(&code), (0x1008, "return"));
+    }
+
+    #[test]
+    fn cold_block_that_jumps_back_ends_the_function() {
+        // cbz over the return into a cold block that jumps back; the code
+        // after it has no function start and must stay out of the bound.
+        let code = [
+            ins(0x1000, "cbz", Some(0x1008)),
+            ins(0x1004, "ret", None),
+            ins(0x1008, "b", Some(0x1000)),
+            ins(0x100c, "mov", None),
+            ins(0x1010, "ret", None),
+        ];
+        assert_eq!(bound(&code), (0x100c, "jump"));
+    }
+
+    #[test]
+    fn jump_back_does_not_end_a_function_with_a_later_block() {
+        let code = [
+            ins(0x1000, "cbz", Some(0x1008)),
+            ins(0x1004, "ret", None),
+            ins(0x1008, "cbz", Some(0x1010)),
+            ins(0x100c, "b", Some(0x1000)),
+            ins(0x1010, "brk", None),
+        ];
+        assert_eq!(bound(&code), (0x1014, "trap"));
+    }
+
+    #[test]
+    fn unconditional_branch_before_any_return_does_not_end_the_function() {
+        let code = [
+            ins(0x1000, "b", Some(0x1000)),
+            ins(0x1004, "mov", None),
+            ins(0x1008, "ret", None),
+        ];
+        assert_eq!(bound(&code), (0x100c, "return"));
+    }
 }

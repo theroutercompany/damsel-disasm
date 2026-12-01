@@ -58,6 +58,12 @@ pub fn decode_aarch64_v2(
     decode_aarch64_with_limit(bytes, start_address, limit, options)
 }
 
+/// Instructions asked of Capstone per call. Capstone allocates its
+/// result for a whole call at once, about 2 KB per instruction with
+/// detail on, so one call over a large window costs gigabytes; the
+/// decoded output does not depend on this number.
+const INSTRUCTIONS_PER_CALL: usize = 1024;
+
 struct Bad64Decoder;
 
 impl InstructionDecoder for Bad64Decoder {
@@ -78,18 +84,28 @@ impl InstructionDecoder for Bad64Decoder {
         let mut instructions = Vec::new();
         let mut offset = 0;
 
-        // Capstone's `disasm_all` stops at the first word it cannot decode.
-        // Record that word as an `.inst` entry and resume after it, so a
-        // data word inside code does not hide the instructions behind it.
+        // Capstone stops at the first word it cannot decode. Record that
+        // word as an `.inst` entry and resume after it, so a data word
+        // inside code does not hide the instructions behind it.
         while offset < bytes.len() && instructions.len() < instruction_cap {
+            let wanted = (instruction_cap - instructions.len()).min(INSTRUCTIONS_PER_CALL);
             let insns = cs
-                .disasm_all(&bytes[offset..], start_address.wrapping_add(offset as u64))
+                .disasm_count(
+                    &bytes[offset..],
+                    start_address.wrapping_add(offset as u64),
+                    wanted,
+                )
                 .map_err(|err| DecodeError::InvalidInstruction(err.to_string()))?;
-            for insn in insns.iter().take(instruction_cap - instructions.len()) {
+            for insn in insns.iter() {
                 instructions.push(decode_arm64_instruction(&cs, insn, start_address, options)?);
                 offset += insn.bytes().len();
             }
-            if offset >= bytes.len() || instructions.len() >= instruction_cap {
+            if insns.len() == wanted {
+                // The call ended at its count, not at a word it could
+                // not decode.
+                continue;
+            }
+            if offset >= bytes.len() {
                 break;
             }
             let Some(word) = bytes.get(offset..offset + 4) else {
@@ -677,20 +693,33 @@ pub fn decode_x86_64_with_limit(
     let mut instructions = Vec::new();
     let mut offset = 0usize;
 
-    // Capstone's `disasm_all` stops at the first byte it cannot decode.
-    // Record that byte as a one-byte `.byte` entry and resume at the next
-    // byte, so data inside code does not hide the instructions behind it.
-    // Data entries count against the instruction cap and the byte budget.
+    // Capstone stops at the first byte it cannot decode. Record that byte
+    // as a one-byte `.byte` entry and resume at the next byte, so data
+    // inside code does not hide the instructions behind it. Data entries
+    // count against the instruction cap and the byte budget.
     loop {
+        if instructions.len() >= instruction_cap || offset as u64 >= byte_budget {
+            return Ok(instructions);
+        }
+        let wanted = (instruction_cap - instructions.len()).min(INSTRUCTIONS_PER_CALL);
         let insns = cs
-            .disasm_all(&bytes[offset..], start_address.wrapping_add(offset as u64))
+            .disasm_count(
+                &bytes[offset..],
+                start_address.wrapping_add(offset as u64),
+                wanted,
+            )
             .map_err(|err| DecodeError::InvalidInstruction(err.to_string()))?;
         for insn in insns.iter() {
-            if instructions.len() >= instruction_cap || offset as u64 >= byte_budget {
+            if offset as u64 >= byte_budget {
                 return Ok(instructions);
             }
             instructions.push(decode_x86_instruction(&cs, insn, start_address, options)?);
             offset += insn.bytes().len();
+        }
+        if insns.len() == wanted {
+            // The call ended at its count, not at a byte it could not
+            // decode.
+            continue;
         }
         if offset >= bytes.len()
             || instructions.len() >= instruction_cap

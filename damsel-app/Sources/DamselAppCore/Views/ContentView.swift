@@ -234,6 +234,19 @@ public struct ContentView: View {
             }
         case .togglePseudocodeSplit:
             store.togglePseudocodeSplit()
+        case .toggleSymbolLabels:
+            store.toggleSymbolLabels()
+        case .toggleBookmark:
+            store.toggleBookmarkOnSelection()
+        case .renameBookmark:
+            // The palette sheet closes first, then the prompt opens.
+            DispatchQueue.main.async {
+                BookmarkRenamePrompt.renameSelectedBookmark(in: store)
+            }
+        case .nextBookmark:
+            Task { await store.selectBookmark(.next) }
+        case .previousBookmark:
+            Task { await store.selectBookmark(.previous) }
         }
     }
 
