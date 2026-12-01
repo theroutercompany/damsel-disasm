@@ -8,6 +8,8 @@ damsel-core = { path = "../damsel-core" }
 damsel-macho = { path = "../damsel-macho" }
 damsel-project = { path = "../damsel-project" }
 serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 damsel-macho = { path = "../damsel-macho" }
+tempfile.workspace = true

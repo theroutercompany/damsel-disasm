@@ -38,6 +38,83 @@ fn conformance_overflow_no_panic() {
     assert_eq!(records[0].type_name, None);
 }
 
+/// `ss` is not a spelling of the Swift module and `SCT` is not a
+/// standard substitution: `docs/ABI/Mangling.rst` defines `s` for the
+/// module and no `SCT`. A name that uses either one is not a mangling
+/// this demangler can read, so it gives no answer and never one that
+/// names `Swift` or `Swift.CaseIterable`. `$ss5print...` (one `s`) and
+/// the defined substitutions keep working.
+#[test]
+fn nonstandard_substitutions_not_invented() {
+    for mangled in [
+        "$sSCT8allCasesSayxGvg",
+        "_$sSCT8allCasesSayxGvg",
+        "$sSCTMn",
+        "$sss5printyyF",
+        "_$sss5printyyF",
+    ] {
+        assert_eq!(swift::demangle(mangled), None, "{mangled}");
+    }
+
+    let print = swift::demangle("_$ss5print_9separator10terminatoryypd_S2StFfA0_").unwrap();
+    assert_eq!(print.module, "Swift");
+    assert_eq!(print.name, "print");
+}
+
+/// A conformance record takes its names from the first protocol and the
+/// first type descriptor at the address it points to; a record that
+/// points at no known descriptor has no names.
+#[test]
+fn conformance_names_come_from_first_descriptor_at_address() {
+    // Entries at 0x1000 and 0x1004 point at records at 0x1010 and 0x101c.
+    let mut conformances = Vec::new();
+    conformances.extend_from_slice(&0x10i32.to_le_bytes());
+    conformances.extend_from_slice(&0x18i32.to_le_bytes());
+    let mut bytes = vec![0u8; 0x40];
+    bytes[..8].copy_from_slice(&conformances);
+    // Record at 0x1010: protocol at 0x2000, type at 0x3000, flags 0x40.
+    bytes[0x10..0x14].copy_from_slice(&(0x2000i32 - 0x1010).to_le_bytes());
+    bytes[0x14..0x18].copy_from_slice(&(0x3000i32 - 0x1014).to_le_bytes());
+    bytes[0x18..0x1c].copy_from_slice(&0x40u32.to_le_bytes());
+    // Record at 0x101c: protocol at 0x2100 and type at 0x3100, both unknown.
+    bytes[0x1c..0x20].copy_from_slice(&(0x2100i32 - 0x101c).to_le_bytes());
+    bytes[0x20..0x24].copy_from_slice(&(0x3100i32 - 0x1020).to_le_bytes());
+    let sections = [swift::SwiftSectionBytes {
+        vaddr: 0x1000,
+        bytes,
+    }];
+    let protocol = |name: &str, descriptor_vaddr| swift::SwiftProtocol {
+        name: Some(name.to_string()),
+        descriptor_vaddr,
+    };
+    let descriptor = |kind, name: &str, descriptor_vaddr| swift::SwiftTypeDescriptor {
+        kind,
+        name: Some(name.to_string()),
+        descriptor_vaddr,
+    };
+    let protocols = [
+        protocol("Other", 0x2004),
+        protocol("First", 0x2000),
+        protocol("Second", 0x2000),
+    ];
+    let types = [
+        descriptor("class", "Elsewhere", 0x3004),
+        descriptor("struct", "FirstType", 0x3000),
+        descriptor("enum", "SecondType", 0x3000),
+    ];
+
+    let records = swift::parse_conformances(&conformances, 0x1000, &sections, &protocols, &types);
+
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].protocol_name.as_deref(), Some("First"));
+    assert_eq!(records[0].type_name.as_deref(), Some("FirstType"));
+    assert_eq!(records[0].type_kind, "struct");
+    assert!(records[0].retroactive);
+    assert_eq!(records[1].protocol_name, None);
+    assert_eq!(records[1].type_name, None);
+    assert_eq!(records[1].type_kind, "unknown");
+}
+
 /// Standard substitutions from the Swift mangling document
 /// (`docs/ABI/Mangling.rst`, KNOWN-TYPE-KIND). The symbols are exported
 /// by libswiftCore (SDK `usr/lib/swift/libswiftCore.tbd`). The expected
@@ -58,8 +135,16 @@ fn standard_substitutions() {
         ("$sSD5countSivg", "Swift.Dictionary", "count"),
         ("$sSR5countSivg", "Swift.UnsafeBufferPointer", "count"),
         ("$sSe4fromxs7Decoder_p_tKcfCTj", "Swift.Decodable", "from"),
-        ("$sSY8rawValue03RawB0QzvgTj", "Swift.RawRepresentable", "rawValue"),
-        ("$sSE6encode2toys7Encoder_p_tKFTj", "Swift.Encodable", "encode"),
+        (
+            "$sSY8rawValue03RawB0QzvgTj",
+            "Swift.RawRepresentable",
+            "rawValue",
+        ),
+        (
+            "$sSE6encode2toys7Encoder_p_tKFTj",
+            "Swift.Encodable",
+            "encode",
+        ),
         ("$sSH4hash4intoys6HasherVz_tFTj", "Swift.Hashable", "hash"),
     ];
     for (symbol, module, name) in cases {
@@ -165,6 +250,9 @@ fn oneway_void_has_no_args() {
 #[test]
 fn const_qualified_argument_renders() {
     let line = render_method_line("copyName:", "v24@0:8r*16");
-    assert!(line.starts_with("- (void)copyName:(const char *)"), "{line}");
+    assert!(
+        line.starts_with("- (void)copyName:(const char *)"),
+        "{line}"
+    );
     assert!(!line.contains("// enc:"), "{line}");
 }
