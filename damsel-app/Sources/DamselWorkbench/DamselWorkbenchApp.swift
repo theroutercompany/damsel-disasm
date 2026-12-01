@@ -82,6 +82,9 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         if commandID == .togglePseudocodeSplit {
             menuItem.state = store.showsPseudocodeBesideListing ? .on : .off
         }
+        if commandID == .toggleSymbolLabels {
+            menuItem.state = store.showsSymbolLabels ? .on : .off
+        }
         menuItem.toolTip = availability.disabledReason
         return availability.isEnabled
     }
@@ -174,6 +177,11 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         store.togglePseudocodeSplit()
     }
 
+    @objc private func toggleSymbolLabels(_ sender: Any?) {
+        openMainWindow()
+        store.toggleSymbolLabels()
+    }
+
     /// Mouse buttons 4 and 5 and the swipe gesture go back and forward
     /// in the main window (MAC-F05).
     private func installNavigationGestureMonitor() {
@@ -245,6 +253,38 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
             return
         }
         store.selectFindMatch(.previous)
+    }
+
+    @objc private func toggleBookmark(_ sender: Any?) {
+        guard store.commandAvailability(for: .toggleBookmark).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        store.toggleBookmarkOnSelection()
+    }
+
+    @objc private func renameBookmark(_ sender: Any?) {
+        guard store.commandAvailability(for: .renameBookmark).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        BookmarkRenamePrompt.renameSelectedBookmark(in: store)
+    }
+
+    @objc private func nextBookmark(_ sender: Any?) {
+        guard store.commandAvailability(for: .nextBookmark).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.selectBookmark(.next) }
+    }
+
+    @objc private func previousBookmark(_ sender: Any?) {
+        guard store.commandAvailability(for: .previousBookmark).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.selectBookmark(.previous) }
     }
 
     @objc private func revealLoadedBinary(_ sender: Any?) {
@@ -406,6 +446,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         }
         menu.addItem(.separator())
         menu.addItem(commandMenuItem(.togglePseudocodeSplit, action: #selector(togglePseudocodeSplit(_:))))
+        menu.addItem(commandMenuItem(.toggleSymbolLabels, action: #selector(toggleSymbolLabels(_:))))
         return menu
     }
 
@@ -431,6 +472,11 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(commandMenuItem(.clearInstructionFilter, action: #selector(clearInstructionFilter(_:))))
         menu.addItem(commandMenuItem(.findNext, action: #selector(findNext(_:))))
         menu.addItem(commandMenuItem(.findPrevious, action: #selector(findPrevious(_:))))
+        menu.addItem(.separator())
+        menu.addItem(commandMenuItem(.toggleBookmark, action: #selector(toggleBookmark(_:))))
+        menu.addItem(commandMenuItem(.renameBookmark, action: #selector(renameBookmark(_:))))
+        menu.addItem(commandMenuItem(.nextBookmark, action: #selector(nextBookmark(_:))))
+        menu.addItem(commandMenuItem(.previousBookmark, action: #selector(previousBookmark(_:))))
         return menu
     }
 

@@ -260,3 +260,149 @@ test("bookmark_toggle", async () => {
   assert.deepEqual(loadBookmarks(broken, "tool"), []);
   saveBookmarks(broken, "tool", list);
 });
+
+test("xref_drawer_steps", async () => {
+  const { xrefList, xrefPlace, xrefStep, noteIndex, shortcutAction, shortcutKeys, SHORTCUTS } =
+    await loadApp();
+
+  // The answer of the route: in address order, one entry for each place,
+  // with what the page cannot use left out.
+  const list = xrefList({
+    xrefs: [
+      { from: "0x1000004D8", kind: "call", to: "function:0x100000460" },
+      { from: "0x1000004c4", kind: "call", to: "function:0x100000460" },
+      { from: "0x1000004d8", kind: "call", to: "function:0x100000460" },
+      { from: "0x1000004d8", kind: "data", to: "function:0x100000460" },
+      { from: "0x100000a00", kind: 7, to: "function:0x100000460" },
+      { from: "nowhere", kind: "call" },
+      { kind: "call" },
+      null,
+    ],
+    count: 8,
+  });
+  assert.deepEqual(list, [
+    { from: "0x1000004c4", kind: "call" },
+    { from: "0x1000004d8", kind: "call, data" },
+    { from: "0x100000a00", kind: "" },
+  ]);
+  // Hex order, not text order.
+  assert.deepEqual(
+    xrefList({ xrefs: [{ from: "0x10000", kind: "jump" }, { from: "0x9000", kind: "jump" }] }).map(
+      (entry) => entry.from,
+    ),
+    ["0x9000", "0x10000"],
+  );
+  for (const answer of [null, undefined, {}, { xrefs: "none" }, { xrefs: [] }]) {
+    assert.deepEqual(xrefList(answer), []);
+  }
+
+  // The function an entry is in: the last one that starts at or before it.
+  const functions = [
+    { address: "0x100000460", name: "_exported_sum" },
+    { address: "0x1000004a0", name: null },
+    { address: "0x1000004b8", name: "_main" },
+  ];
+  const none = noteIndex([]);
+  assert.deepEqual(xrefPlace("0x1000004c4", functions, none), {
+    start: "0x1000004b8",
+    name: "_main",
+    offset: "0xc",
+    text: "_main+0xc",
+  });
+  assert.deepEqual(xrefPlace("0x1000004B8", functions, none), {
+    start: "0x1000004b8",
+    name: "_main",
+    offset: "0x0",
+    text: "_main",
+  });
+  // A function without a name is named by its address.
+  assert.equal(xrefPlace("0x1000004a4", functions, none).text, "sub_1000004a0+0x4");
+  // A rename of the project shows, in the case it was typed in.
+  const notes = noteIndex([
+    { object: "function:0x1000004b8", address: "0x1000004b8", kind: "rename", value: "EntryPoint" },
+  ]);
+  assert.equal(xrefPlace("0x1000004c4", functions, notes).text, "EntryPoint+0xc");
+  assert.equal(xrefPlace("0x1000004c4", functions, undefined).text, "_main+0xc");
+  // Not known: above every function, no list, no address.
+  assert.equal(xrefPlace("0x100000400", functions, none), null);
+  assert.equal(xrefPlace("0x1000004c4", [], none), null);
+  assert.equal(xrefPlace("0x1000004c4", null, none), null);
+  assert.equal(xrefPlace("nowhere", functions, none), null);
+
+  // The steps go round; before the first choice, next is the first entry
+  // and previous the last.
+  assert.equal(xrefStep(3, -1, 1), 0);
+  assert.equal(xrefStep(3, -1, -1), 2);
+  assert.equal(xrefStep(3, 0, 1), 1);
+  assert.equal(xrefStep(3, 2, 1), 0);
+  assert.equal(xrefStep(3, 0, -1), 2);
+  assert.equal(xrefStep(3, 2, -1), 1);
+  assert.equal(xrefStep(1, 0, 1), 0);
+  assert.equal(xrefStep(1, 0, -1), 0);
+  // A place the list no longer has counts as no choice.
+  assert.equal(xrefStep(2, 5, 1), 0);
+  assert.equal(xrefStep(2, 5, -1), 1);
+  assert.equal(xrefStep(0, -1, 1), null);
+  assert.equal(xrefStep(0, 0, -1), null);
+
+  // The keys act only as plain presses outside a text field.
+  for (const [key, action] of [
+    ["x", "references"],
+    ["X", "references"],
+    [".", "next-reference"],
+    [",", "previous-reference"],
+  ]) {
+    assert.equal(shortcutAction(key).action, action);
+    assert.equal(shortcutAction(key, { typing: true }).action, null);
+    assert.equal(shortcutAction(key, { modal: true }).action, null);
+    assert.equal(shortcutAction(key, { ctrl: true }).action, null);
+    assert.equal(shortcutAction(key, { meta: true }).action, null);
+    assert.equal(shortcutAction(key, { alt: true }).action, null);
+    assert.equal(shortcutAction(key, { repeat: true }).action, null);
+    // After the first key of a copy pair they are not the second key.
+    assert.equal(shortcutAction(key, { prefix: "c" }).action, null);
+  }
+  // Each key has one action, and the list that `?` shows names it.
+  for (const [key, action] of [
+    ["x", "references"],
+    [".", "next-reference"],
+    [",", "previous-reference"],
+  ]) {
+    const using = SHORTCUTS.filter((shortcut) => shortcut.match[0].key === key);
+    assert.equal(using.length, 1);
+    assert.equal(using[0].action, action);
+    assert.deepEqual(shortcutKeys(using[0]), [key]);
+    assert.notEqual(using[0].description, "");
+  }
+});
+
+test("escape_closes_one_layer", async () => {
+  const { escapeClosesReferences, xrefPlace, functionList } = await loadApp();
+  // Nothing else open or running: the press closes the references.
+  assert.equal(escapeClosesReferences({ help: false, note: false, request: false }), true);
+  assert.equal(escapeClosesReferences({}), true);
+  // Anything else takes the press and the list stays.
+  for (const other of ["help", "goto", "note", "copy", "settings", "request", "typing"]) {
+    assert.equal(escapeClosesReferences({ help: false, [other]: true }), false, other);
+  }
+
+  // The function of an entry among many functions, the ends included.
+  const functions = functionList({
+    functions: Array.from({ length: 1000 }, (_, index) => ({
+      address: `0x${(0x1000 + index * 0x10).toString(16)}`,
+      name: `f${index}`,
+    })),
+  });
+  assert.equal(xrefPlace("0xfff", functions, null), null);
+  assert.equal(xrefPlace("0x1000", functions, null).text, "f0");
+  assert.equal(xrefPlace("0x100c", functions, null).text, "f0+0xc");
+  assert.equal(xrefPlace("0x2a34", functions, null).text, "f419+0x4");
+  assert.equal(xrefPlace("0xffffffffffffffff", functions, null).name, "f999");
+});
+
+test("hidden_wider_control_is_not_drawn", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const styles = await readFile(new URL("../styles.css", import.meta.url), "utf8");
+  // `.recent-item` sets a display, which would show a hidden button.
+  assert.match(styles, /\.xref-wider\[hidden\]\s*\{\s*display:\s*none;/);
+});

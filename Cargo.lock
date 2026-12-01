@@ -504,6 +504,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "damsel-observe"
+version = "0.1.0"
+dependencies = [
+ "damsel-elf",
+ "object",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "damsel-project"
 version = "0.1.0"
 dependencies = [
