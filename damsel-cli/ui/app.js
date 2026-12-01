@@ -962,7 +962,7 @@ function renderDisasm() {
     const jumpChip = targetRef ? renderInstructionJumpChip(targetRef.target) : "";
 
     row.innerHTML = `
-      <td class="instruction-address mono" title="${escapeHtml(formatAddress(instruction.address))}">${escapeHtml(shownAddress(instruction.address))}</td>
+      <td class="instruction-address mono" title="${escapeHtml(formatAddress(instruction.address))}${bookmarked.has(rowAddress) ? " · bookmarked" : ""}">${escapeHtml(shownAddress(instruction.address))}</td>
       <td class="instruction-opcode mono">${formatAddress(instruction.opcode)}</td>
       <td>
         <div class="instruction-main">
@@ -2780,7 +2780,7 @@ const SHORTCUTS = [
   {
     action: "bookmark",
     match: [{ key: " " }],
-    description: "Add or remove a bookmark on the selected row (Space)",
+    description: "Add or remove a bookmark on the selected row",
   },
   {
     action: "rename",
@@ -2834,7 +2834,7 @@ const SHORTCUTS = [
   },
 ];
 
-const KEY_NAMES = { ArrowLeft: "←", ArrowRight: "→", Escape: "Esc" };
+const KEY_NAMES = { ArrowLeft: "←", ArrowRight: "→", Escape: "Esc", " ": "Space" };
 
 // The keys of a shortcut as the list shows them.
 function shortcutKeys(shortcut) {
@@ -3136,15 +3136,29 @@ function installEventHandlers() {
       return;
     }
     state.keyPrefix = prefix;
-    if (action === null) {
+    // Space on a button, a link or a checkbox presses it, and without a
+    // listing it scrolls the page as usual.
+    const spaceIsOurs =
+      event.key === " " &&
+      Boolean(state.imageId) &&
+      !(
+        event.target instanceof Element &&
+        event.target.closest("button, a, input, select, summary, [role='button']")
+      );
+    if (
+      spaceHeld(event.key, {
+        repeat: event.repeat,
+        typing: isTextEntry(event.target),
+        modal,
+        modified: event.ctrlKey || event.metaKey || event.altKey,
+      }) &&
+      spaceIsOurs
+    ) {
+      // A held Space is one toggle; it must not scroll the marked row away.
+      event.preventDefault();
       return;
     }
-    // Space on a button, a link or a checkbox presses it.
-    if (
-      action === "bookmark" &&
-      event.target instanceof Element &&
-      event.target.closest("button, a, input, summary, [role='button']")
-    ) {
+    if (action === null || (action === "bookmark" && !spaceIsOurs)) {
       return;
     }
     if (action !== "cancel") {
@@ -4312,6 +4326,11 @@ function recordPlace() {
   persistSession();
 }
 
+// True for the repeats of a held Space that the page takes as its own key.
+function spaceHeld(key, { repeat = false, typing = false, modal = false, modified = false } = {}) {
+  return key === " " && repeat && !typing && !modal && !modified;
+}
+
 function toggleSelectedBookmark() {
   const instruction = state.disasm?.instructions?.[state.selectedInstructionIndex];
   const address = normalAddress(formatAddress(instruction?.address));
@@ -4358,10 +4377,15 @@ function renderBookmarks() {
       remove.title = `Remove the bookmark at ${mark.address}`;
       remove.setAttribute("aria-label", remove.title);
       remove.addEventListener("click", () => {
+        const at = state.bookmarks.findIndex((entry) => entry.address === mark.address);
         state.bookmarks = toggleBookmark(state.bookmarks, mark.address, mark.label);
         saveBookmarks(pageStorage("localStorage"), state.fileName, state.bookmarks);
         renderDisasm();
         renderBookmarks();
+        // The focus stays in the list: on the entry that took this place,
+        // or on the run button once the list is empty.
+        const buttons = elements.bookmarkList.querySelectorAll(".bookmark-remove");
+        (buttons[Math.min(at, buttons.length - 1)] ?? elements.runButton).focus();
       });
       const item = document.createElement("li");
       item.className = "bookmark-item";
@@ -4772,6 +4796,7 @@ export {
   loadBookmarks,
   saveBookmarks,
   bookmarkText,
+  spaceHeld,
   labelLines,
   noteRequest,
   noteTarget,

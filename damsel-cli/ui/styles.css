@@ -1405,7 +1405,8 @@ body[data-density="compact"] #instruction-rows .label-row td {
 
 /* Bookmarks: a mark beside the address of a bookmarked row, and the list. */
 #instruction-rows tr.is-bookmarked .instruction-address {
-  box-shadow: inset 3px 0 0 var(--warning);
+  /* Inside the selection bar at the row's left edge, so both show. */
+  box-shadow: inset 7px 0 0 -3px var(--warning);
 }
 
 .bookmark-item {

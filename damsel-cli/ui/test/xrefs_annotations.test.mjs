@@ -229,4 +229,34 @@ test("bookmark_toggle", async () => {
   assert.equal(shortcutAction(" ", { typing: true }).action, null);
   assert.equal(shortcutAction(" ", { modal: true }).action, null);
   assert.equal(shortcutAction(" ", { ctrl: true }).action, null);
+  // A held Space toggles once; its repeats are the page's own and do not
+  // scroll, except where Space types or belongs to a box.
+  assert.equal(shortcutAction(" ", { repeat: true }).action, null);
+  const { spaceHeld } = await loadApp();
+  assert.equal(spaceHeld(" ", { repeat: true }), true);
+  assert.equal(spaceHeld(" ", { repeat: false }), false);
+  assert.equal(spaceHeld("a", { repeat: true }), false);
+  assert.equal(spaceHeld(" ", { repeat: true, typing: true }), false);
+  assert.equal(spaceHeld(" ", { repeat: true, modal: true }), false);
+  assert.equal(spaceHeld(" ", { repeat: true, modified: true }), false);
+
+  // The 80-character cut and the limit of stored bookmarks.
+  assert.equal(toggleBookmark([], "0x10", "x".repeat(200))[0].label.length, 80);
+  const many = Array.from({ length: 600 }, (_, i) => ({
+    address: `0x${(0x1000 + i * 4).toString(16)}`,
+    label: "row",
+  }));
+  store.set("damsel-bookmarks:tool", JSON.stringify(many));
+  assert.equal(loadBookmarks(storage, "tool").length, 500);
+  // A storage that throws leaves the page with no bookmarks, not an error.
+  const broken = {
+    getItem: () => {
+      throw new Error("blocked");
+    },
+    setItem: () => {
+      throw new Error("blocked");
+    },
+  };
+  assert.deepEqual(loadBookmarks(broken, "tool"), []);
+  saveBookmarks(broken, "tool", list);
 });
