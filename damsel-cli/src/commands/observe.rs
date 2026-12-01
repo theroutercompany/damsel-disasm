@@ -161,6 +161,13 @@ pub(crate) fn trusted_dir(dir: &Path, uid: Option<u32>) -> bool {
     }
 }
 
+/// The project directory beside the file at `path`, when it holds a
+/// project.
+pub(crate) fn beside_project(path: &Path) -> Option<PathBuf> {
+    let beside = project_dir_for(path);
+    beside.join("project.db").is_file().then_some(beside)
+}
+
 /// Text that the observed process or its files chose, made safe to
 /// print on a terminal: control characters (escape sequences, carriage
 /// returns, newlines) and the characters that reorder text on screen
@@ -224,11 +231,8 @@ fn project_of(
         ));
     }
 
-    let beside = project_dir_for(path);
+    let beside = beside_project(path)?;
     let store = beside.join("project.db");
-    if !store.is_file() {
-        return None;
-    }
     if !trusted_dir(&beside, own_uid) {
         return Some(project_use(
             &beside,
@@ -715,7 +719,7 @@ fn check_text(tools: &[ToolReport], settings: &KernelSettings, access: Option<&A
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{owned_by, shown, trusted_dir};
+    use super::{beside_project, owned_by, shown, trusted_dir};
 
     #[test]
     fn text_that_could_drive_a_terminal_is_escaped() {
@@ -725,6 +729,11 @@ mod tests {
         assert_eq!(shown("\u{9b}31m"), "\\u{9b}31m");
         assert_eq!(shown("abc\u{202e}fed"), "abc\\u{202e}fed");
         assert_eq!(shown("café"), "café");
+        // An escape in the name itself does not pass for one of ours,
+        // and the Arabic letter mark reorders text too.
+        assert_eq!(shown("a\\x1b"), "a\\\\x1b");
+        assert_eq!(shown("a\u{61c}b"), "a\\u{61c}b");
+        assert_eq!(shown("a\u{2028}b"), "a\\u{2028}b");
     }
 
     #[test]
@@ -758,6 +767,30 @@ mod tests {
         let link = base.join("link");
         std::os::unix::fs::symlink(&project, &link).expect("link");
         assert!(!trusted_dir(&link, Some(own)));
+        std::fs::remove_dir_all(&base).expect("remove");
+    }
+
+    #[test]
+    fn the_project_judged_is_the_project_opened() {
+        // A link in a directory another user owns can point at a project
+        // that passes the check, and point elsewhere when the project is
+        // opened. The project is taken by its real path, the one judged.
+        let base = std::env::temp_dir().join(format!(
+            "damsel-observe-beside-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let kept = base.join("kept/lib.so.damsel");
+        std::fs::create_dir_all(&kept).expect("create");
+        std::fs::write(kept.join("project.db"), b"").expect("store");
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).expect("create");
+        std::fs::write(other.join("lib.so"), b"").expect("file");
+        std::os::unix::fs::symlink(&kept, other.join("lib.so.damsel")).expect("link");
+
+        let found = beside_project(&other.join("lib.so")).expect("a project");
+        assert_eq!(found, kept.canonicalize().expect("real path"));
+        assert!(beside_project(&base.join("kept/none")).is_none());
         std::fs::remove_dir_all(&base).expect("remove");
     }
     use std::os::unix::fs::MetadataExt;

@@ -563,6 +563,27 @@ mod file_tests {
     }
 
     #[test]
+    fn a_file_that_grows_past_a_budget_smaller_than_its_first_bytes_stays_within_it() {
+        // The size was taken while the file was under four bytes, and
+        // less than four bytes of the snapshot's budget are left.
+        let (view, _) = view_with_image("/opt/app/server");
+        let path = view.path().join("opt/app/server");
+        let mut files = ProcessFiles::under(vec![text(view.path())]).with_limits(ReadLimits {
+            file: u64::MAX,
+            snapshot: 2,
+            index: u64::MAX,
+        });
+        let file = fs::File::open(&path).expect("open");
+        let result = files.read_image(file, 0);
+        assert!(
+            matches!(result, Err(super::NoImage::OverLimit(_))),
+            "an image past the budget is over the limit"
+        );
+        // The four bytes that tell an image, and the one past the limit.
+        assert!(files.read <= 5, "read {} bytes", files.read);
+    }
+
+    #[test]
     fn the_files_of_one_snapshot_are_read_up_to_a_total() {
         let (view, first) = view_with_image("/opt/app/server");
         let copy = view.path().join("opt/app/libserver.so");
