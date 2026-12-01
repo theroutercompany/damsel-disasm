@@ -18,11 +18,10 @@
 pub(crate) use super::xrefs::Tuning;
 use super::xrefs::{self, XrefError, XrefOutcome};
 use crate::MachoError;
-use crate::disasm::{AnnotationIndex, disassemble_v2_with_index};
-use damsel_core::{
-    DecodedInstruction, DisassemblyLimit, DisassemblyOptions, DisassemblyRequestV2,
-    DisassemblyTarget, Operand,
-};
+use crate::disasm::{AnnotationIndex, request_bytes};
+#[cfg(test)]
+use damsel_core::{DecodedInstruction, Operand};
+use damsel_core::{DisassemblyLimit, DisassemblyOptions, DisassemblyRequestV2, DisassemblyTarget};
 use damsel_project::{AnalysisFact, Confidence, FactKind, FactProvenance, ObjectId, TypedStore};
 use rayon::prelude::*;
 use thiserror::Error;
@@ -96,7 +95,6 @@ impl Flow {
     /// decoder's output for every 32-bit word; the test
     /// `word_flow_matches_the_decoder_for_every_word` checks that and is
     /// run by hand, a fixed sample of it runs with the other tests.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn of_word(word: u32, address: u64) -> Flow {
         let target = |offset: i64| Some(address.wrapping_add(offset.wrapping_mul(4) as u64));
         // B: 000101 imm26.
@@ -136,6 +134,7 @@ impl Flow {
 
     /// The flow of a decoded instruction, from its mnemonic and its last
     /// operand. The reference that [`Flow::of_word`] is held to.
+    #[cfg(test)]
     pub(crate) fn of_instruction(instruction: &DecodedInstruction) -> Flow {
         let lower = instruction.mnemonic.to_ascii_lowercase();
         let target = || match instruction.operands.last() {
@@ -159,6 +158,60 @@ impl Flow {
     }
 }
 
+/// The code bytes of a recovery window, read as whole instruction words
+/// from the address the decoder would start at. A trailing part of a
+/// word is dropped, as the decoder drops it.
+pub(crate) struct CodeWords<'a> {
+    start: u64,
+    bytes: &'a [u8],
+}
+
+impl<'a> CodeWords<'a> {
+    /// The words a disassembly of `[start, end)` would decode, or `None`
+    /// where that disassembly fails.
+    pub(crate) fn read(image: &'a damsel_core::BinaryImage, start: u64, end: u64) -> Option<Self> {
+        let (start, bytes) = request_bytes(image, &recovery_request(start, end)).ok()?;
+        Some(Self {
+            start,
+            bytes: &bytes[..bytes.len() / 4 * 4],
+        })
+    }
+
+    pub(crate) fn first_address(&self) -> Option<u64> {
+        (!self.bytes.is_empty()).then_some(self.start)
+    }
+
+    /// [`recover_bound`] over these words.
+    pub(crate) fn bound(
+        &self,
+        start: u64,
+        window_end: u64,
+        section_end: u64,
+        rank6: bool,
+    ) -> FunctionBound {
+        // The first word at or after `start`.
+        let count = self.bytes.len() / 4;
+        let begin = if start <= self.start {
+            0
+        } else {
+            usize::try_from((start - self.start).div_ceil(4))
+                .unwrap_or(usize::MAX)
+                .min(count)
+        };
+        let steps = self.bytes[begin * 4..]
+            .chunks_exact(4)
+            .enumerate()
+            .map(|(index, word)| {
+                let address = self
+                    .start
+                    .wrapping_add(((begin + index) as u64).wrapping_mul(4));
+                let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                (address, 4, Flow::of_word(word, address))
+            });
+        bound_of_steps(steps, start, window_end, section_end, rank6)
+    }
+}
+
 /// A hard terminator (`ret` or a trap) within `[start, window_end)` ends
 /// the function unless an instruction before it branches forward past
 /// it: compilers place blocks after the return that the function still
@@ -168,6 +221,7 @@ impl Flow {
 /// function too (a cold block jumping back), so the scan does not run on
 /// into code that follows without a function start. Without any of
 /// these, the seed boundary or section end wins.
+#[cfg(test)]
 pub(crate) fn recover_bound(
     instructions: &[DecodedInstruction],
     start: u64,
@@ -288,14 +342,13 @@ pub(crate) fn recover_functions_tuned(
     tuning: Tuning,
 ) -> Result<RecoveryOutcome, RecoveryError> {
     let call_targets = stored_call_targets(store, source_id)?;
-    let annotation_index = AnnotationIndex::build(image);
     let plan = RecoveryPlan::new(
         image,
         seed_addresses,
         call_targets,
         tuning.recovery_chunk_bytes,
     );
-    let bounds = plan.decode_bounds(image, &annotation_index);
+    let bounds = plan.decode_bounds(image);
     persist_bounds(store, source_id, analyzer_version, &bounds)
 }
 
@@ -372,7 +425,7 @@ pub(crate) fn harvest_xrefs_and_recover_tuned(
                     call_targets,
                     tuning.recovery_chunk_bytes,
                 );
-                deliver(Step::Bounds(plan.decode_bounds(image, &annotation_index)));
+                deliver(Step::Bounds(plan.decode_bounds(image)));
             }
         },
         |step| {
@@ -498,32 +551,20 @@ impl RecoveryPlan {
         Self { all_work, chunks }
     }
 
-    /// Decode the chunks in parallel and find each window's bound. If a
-    /// chunk decode stops before covering a seed (invalid bytes in text),
-    /// the uncovered windows decode one by one. Bounds come back in chunk
-    /// order, so their order (and canonical exports) match a serial pass.
-    /// Only a chunk's bounds are kept, never its instructions.
-    fn decode_bounds(
-        &self,
-        image: &damsel_core::BinaryImage,
-        annotation_index: &AnnotationIndex,
-    ) -> Vec<FunctionBound> {
+    /// Read the chunks in parallel and find each window's bound from
+    /// its instruction words; nothing is decoded. Where a chunk's words
+    /// do not start at its first window, the windows are read one by
+    /// one, as a decode of each would. Bounds come back in chunk order,
+    /// so their order (and canonical exports) match a serial pass.
+    fn decode_bounds(&self, image: &damsel_core::BinaryImage) -> Vec<FunctionBound> {
         let all_work = &self.all_work;
         let chunk_bounds: Vec<Vec<FunctionBound>> = self
             .chunks
             .par_iter()
             .map(|&(address, chunk_end, hard_end, k_start, k_end)| {
-                let chunk = disassemble_v2_with_index(
-                    image,
-                    annotation_index,
-                    &recovery_request(address, chunk_end),
-                )
-                .ok();
-                let chunk_covers_start = chunk.as_ref().is_some_and(|result| {
-                    result
-                        .instructions
-                        .first()
-                        .is_some_and(|instruction| instruction.address <= address)
+                let chunk = CodeWords::read(image, address, chunk_end);
+                let chunk_covers_start = chunk.as_ref().is_some_and(|words| {
+                    words.first_address().is_some_and(|first| first <= address)
                 });
 
                 let mut local: Vec<FunctionBound> = Vec::new();
@@ -535,38 +576,27 @@ impl RecoveryPlan {
                         .filter(|end| *end > start && *end <= hard_end)
                         .unwrap_or(hard_end);
 
-                    let decoded = if chunk_covers_start {
+                    let covering = if chunk_covers_start {
                         chunk.as_ref()
                     } else {
                         None
                     };
                     let fallback;
-                    let result = match decoded {
-                        Some(result) => result,
+                    let words = match covering {
+                        Some(words) => words,
                         None => {
-                            fallback = disassemble_v2_with_index(
-                                image,
-                                annotation_index,
-                                &recovery_request(start, window_end),
-                            )
-                            .ok();
-                            let Some(result) = fallback.as_ref() else {
+                            fallback = CodeWords::read(image, start, window_end);
+                            let Some(words) = fallback.as_ref() else {
                                 continue;
                             };
-                            result
+                            words
                         }
                     };
-                    if result.instructions.is_empty() {
+                    if words.first_address().is_none() {
                         continue;
                     }
 
-                    local.push(recover_bound(
-                        &result.instructions,
-                        start,
-                        window_end,
-                        hard_end,
-                        is_rank6,
-                    ));
+                    local.push(words.bound(start, window_end, hard_end, is_rank6));
                 }
                 local
             })
