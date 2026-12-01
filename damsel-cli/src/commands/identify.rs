@@ -316,7 +316,8 @@ fn decode_for_fingerprint(
     start: u64,
     end: u64,
 ) -> Option<Vec<(String, Vec<u64>)>> {
-    let bytes = image.read_at_vaddr(start, (end - start) as usize)?;
+    let length = usize::try_from(end.checked_sub(start)?).ok()?;
+    let bytes = image.read_at_vaddr(start, length)?;
     let instructions = damsel_core::decode_x86_64_with_limit(
         bytes,
         start,
