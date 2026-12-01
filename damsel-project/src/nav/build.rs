@@ -168,7 +168,8 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
     nav.execute_batch(SCHEMA)?;
 
     let mut functions: BTreeMap<(u64, i64), Function> = BTreeMap::new();
-    let mut renames: Vec<((u64, i64), String)> = Vec::new();
+    // (function, (object key, payload, actor), name).
+    let mut renames: Vec<((u64, i64), (String, String, String), String)> = Vec::new();
     let mut bounds: Vec<(u64, u64)> = Vec::new();
     let mut bound_text: HashMap<(u64, i64), (u64, String)> = HashMap::new();
     let mut spellings = false;
@@ -301,7 +302,15 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
                 ])?;
                 if annotation == AnnotationKind::Rename && object_kind == "function" {
                     if let Some(address) = parse_address(object_key) {
-                        renames.push(((address, source_id), value.to_string()));
+                        renames.push((
+                            (address, source_id),
+                            (
+                                object_key.to_string(),
+                                payload.to_string(),
+                                actor.to_string(),
+                            ),
+                            value.to_string(),
+                        ));
                     }
                 }
             }
@@ -311,8 +320,13 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
     drop(rows);
     drop(read);
 
-    // A rename overrides the seed name of a function that has a seed.
-    for (address, name) in renames {
+    // A rename overrides the seed name of a function that has a seed. Of
+    // several renames for one function (other spellings of its address)
+    // the last in the store's canonical fact order wins, the rule
+    // `function_summaries` follows; the order facts were written in does
+    // not count.
+    renames.sort_by(|a, b| a.1.cmp(&b.1));
+    for (address, _, name) in renames {
         if let Some(function) = functions.get_mut(&address) {
             function.rename = Some(name);
         }
