@@ -113,16 +113,16 @@ fn read_strtab_bytes<'a>(bytes: &'a [u8], segments: &[RawSegment], strtab: u64, 
     Some(&bytes[offset..end])
 }
 
+/// Stands in the by-index table for a dynamic symbol whose name was
+/// left out. No name read from a file holds a NUL, so it cannot clash.
+pub(crate) const NAME_LEFT_OUT: &str = "\0";
+
 /// How many bytes of strings of one kind (symbol names with their
 /// versions, relocation names, dynamic strings, section names) a loader
 /// may copy out of one file, and how many bytes it may read to find
 /// where those strings end. Many entries can name one long string, so
 /// the copies and the reading can cost far more than the file holds;
 /// honest files stay well below the file's own size.
-/// Stands in the by-index table for a dynamic symbol whose name was
-/// left out. No name read from a file holds a NUL, so it cannot clash.
-pub(crate) const NAME_LEFT_OUT: &str = "\0";
-
 pub(crate) struct NameBudget {
     kind: &'static str,
     limit: usize,
