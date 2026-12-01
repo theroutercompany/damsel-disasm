@@ -15,6 +15,7 @@ mod recon;
 mod render;
 mod ssa;
 mod stack_frame;
+mod stats;
 mod structure;
 mod summary;
 mod taint;
@@ -45,6 +46,7 @@ pub use ssa::{
     arm64_abi_roles, build_phi_nodes, build_ssa, rename_registers, x86_64_abi_roles,
 };
 pub use stack_frame::{StackFrameFacts, analyze_stack_frame};
+pub use stats::{DecompileStats, decompile_stats};
 pub use structure::{
     Diamond, LoopBack, NaturalLoop, ResolvedCondition, find_diamonds, find_loops,
     find_natural_loops, resolve_condition,

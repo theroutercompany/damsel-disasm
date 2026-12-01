@@ -12,12 +12,15 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case navigateForward = "navigation.forward"
     case focusInstructionFilter = "navigation.focus_instruction_filter"
     case clearInstructionFilter = "navigation.clear_instruction_filter"
+    case findNext = "navigation.find_next"
+    case findPrevious = "navigation.find_previous"
     case followTarget = "navigation.follow_target"
     case showInHex = "navigation.show_in_hex"
     case showDisassembly = "view.show_disassembly"
     case showPseudocode = "view.show_pseudocode"
     case showGraph = "view.show_graph"
     case showHex = "view.show_hex"
+    case togglePseudocodeSplit = "view.toggle_pseudocode_split"
     case copySelectedAddress = "edit.copy_selected_address"
     case copySelectedInstruction = "edit.copy_selected_instruction"
     case copySelectedRow = "edit.copy_selected_row"
@@ -223,6 +226,19 @@ public enum DamselCommandRegistry {
             shortcut: DamselCommandShortcut("f", modifiers: [.command, .shift]),
             notificationName: .damselClearInstructionFilterCommand
         ),
+        // Find mode marks the matching rows; these step through them.
+        DamselCommandDescriptor(
+            id: .findNext,
+            title: "Find Next",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("g")
+        ),
+        DamselCommandDescriptor(
+            id: .findPrevious,
+            title: "Find Previous",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("g", modifiers: [.command, .shift])
+        ),
         // Return follows a target in the listing itself. A menu item with
         // a plain Return shortcut would take the key from every text field.
         DamselCommandDescriptor(
@@ -259,6 +275,13 @@ public enum DamselCommandRegistry {
             title: "Show Hex",
             menuPath: ["View"],
             shortcut: DamselCommandShortcut("4")
+        ),
+        // Shows the pseudocode beside the listing, or hides it (MAC-F07).
+        DamselCommandDescriptor(
+            id: .togglePseudocodeSplit,
+            title: "Split Listing and Pseudocode",
+            menuPath: ["View"],
+            shortcut: DamselCommandShortcut("2", modifiers: [.command, .option])
         ),
         DamselCommandDescriptor(
             id: .copySelectedAddress,

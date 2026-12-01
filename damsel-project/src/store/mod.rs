@@ -116,4 +116,22 @@ pub trait TypedStore {
     fn put_fact(&mut self, fact: AnalysisFact) -> Result<(), StoreError>;
     /// All facts for one source in canonical order.
     fn facts_for_source(&self, source_id: i64) -> Result<Vec<AnalysisFact>, StoreError>;
+
+    /// The payloads of one source's facts of `kind` that start with
+    /// `payload_prefix`, in no particular order and once per fact. A pass
+    /// that needs one payload shape out of a source's facts reads only
+    /// those, without their objects.
+    fn fact_payloads(
+        &self,
+        source_id: i64,
+        kind: &str,
+        payload_prefix: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        Ok(self
+            .facts_for_source(source_id)?
+            .into_iter()
+            .filter(|fact| fact.kind.as_str() == kind && fact.payload.starts_with(payload_prefix))
+            .map(|fact| fact.payload)
+            .collect())
+    }
 }

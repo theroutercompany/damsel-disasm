@@ -25,6 +25,7 @@ pub struct RawSegment {
     pub p_offset: u64,
     pub p_vaddr: u64,
     pub p_filesz: u64,
+    pub p_memsz: u64,
 }
 
 /// Parse all program headers.
@@ -50,6 +51,7 @@ pub fn parse_segments(bytes: &[u8], phoff: u64, phnum: u16) -> Option<Vec<RawSeg
             p_offset: read_u64(base + 8),
             p_vaddr: read_u64(base + 16),
             p_filesz: read_u64(base + 32),
+            p_memsz: read_u64(base + 40),
         });
         let _ = read_u16; // reserved for future PT_NOTE walking
     }
