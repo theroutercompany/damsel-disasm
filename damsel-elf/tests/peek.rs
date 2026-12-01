@@ -161,7 +161,7 @@ fn a_file_the_loader_refuses_is_refused_with_the_loader_s_error() {
 fn a_program_header_table_far_into_the_file_goes_to_the_loader() {
     // Move the table past the prefix the reader takes: pad the file and
     // point e_phoff at a copy of the table there.
-    let mut bytes = synth::static_exec();
+    let mut bytes = synth::shared_object();
     let phoff = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
     let phnum = u16::from_le_bytes(bytes[56..58].try_into().unwrap()) as usize;
     let table = bytes[phoff..phoff + phnum * 56].to_vec();
@@ -176,7 +176,40 @@ fn a_program_header_table_far_into_the_file_goes_to_the_loader() {
             .expect("opens")
             .reads_on_demand()
     );
-    agree_everywhere(&path);
+    assert!(agree_everywhere(&path) > 0);
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn a_length_no_file_can_hold_reads_nothing() {
+    // A segment that claims every byte there is, asked for more bytes
+    // than a buffer can have: the loaded image answers `None`.
+    let mut bytes = synth::shared_object();
+    let phoff = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+    let phnum = u16::from_le_bytes(bytes[56..58].try_into().unwrap()) as usize;
+    let entry = (0..phnum)
+        .map(|index| phoff + index * 56)
+        .find(|entry| bytes[*entry..*entry + 4] == 1u32.to_le_bytes())
+        .expect("a PT_LOAD");
+    bytes[entry + 8..entry + 16].copy_from_slice(&0u64.to_le_bytes());
+    bytes[entry + 16..entry + 24].copy_from_slice(&0u64.to_le_bytes());
+    bytes[entry + 32..entry + 40].copy_from_slice(&u64::MAX.to_le_bytes());
+    let path = temp_file("huge-span", &bytes);
+    let image = load(&path).expect("loads");
+    let reader = ElfStringReader::open(&path).expect("opens");
+    assert!(reader.reads_on_demand());
+    for len in [bytes.len() + 1, 1 << 40, isize::MAX as usize, usize::MAX] {
+        assert_eq!(read_elf_c_string(&image, 0, len), None, "{len}");
+        assert_eq!(reader.read_c_string(0, len), None, "{len}");
+    }
+    // Up to the end of the file the two still agree.
+    for len in [1, 64, bytes.len()] {
+        assert_eq!(
+            reader.read_c_string(0, len),
+            read_elf_c_string(&image, 0, len),
+            "{len}"
+        );
+    }
     std::fs::remove_file(&path).ok();
 }
 
