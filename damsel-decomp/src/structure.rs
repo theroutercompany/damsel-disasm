@@ -184,7 +184,17 @@ pub fn render_condition_text(condition: &ResolvedCondition) -> String {
                 ),
                 None => format!("{lhs} {c_op} {rhs} /* unsigned */"),
             },
-            None => format!("{lhs} {op} {rhs}"),
+            // A bare relation reads as signed (unsigned ones carry the
+            // casts above), so a constant prints as the signed value of
+            // the compare's width, never as a wide unsigned literal.
+            None => {
+                let bits = compare_width(lhs, rhs);
+                format!(
+                    "{} {op} {}",
+                    signed_operand(lhs, bits),
+                    signed_operand(rhs, bits)
+                )
+            }
         },
         ResolvedCondition::Mask { lhs, rhs, nonzero } => {
             if *nonzero {
@@ -258,6 +268,33 @@ fn unsigned_operand(operand: &str, bits: u32) -> String {
     }
     let bits = register_width(operand).unwrap_or(bits);
     format!("(uint{bits}_t){operand}")
+}
+
+/// One side of a signed or equality relation. A constant is read as a
+/// two's-complement value of the compare's width (the IR holds some
+/// immediates sign-extended to 64 bits and some not extended at all) and
+/// a negative one prints in decimal (`-1`): a hex literal that does not
+/// fit `int` is unsigned in C, so `-0x80000000` would not be negative.
+/// With no known width the 64-bit sign is used. Registers print unchanged.
+fn signed_operand(operand: &str, bits: Option<u32>) -> String {
+    let Some(value) = operand
+        .strip_prefix("0x")
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+    else {
+        return operand.to_string();
+    };
+    let bits = bits.unwrap_or(64);
+    let mask = if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
+    let value = value & mask;
+    if value >> (bits.min(64) - 1) & 1 == 1 {
+        format!("-{}", value.wrapping_neg() & mask)
+    } else {
+        format!("{value:#x}")
+    }
 }
 
 /// A detected loop back edge (target earlier than source layout).

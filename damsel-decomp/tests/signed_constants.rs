@@ -43,6 +43,7 @@ const CMP_EAX_M1: [u8; 3] = [0x83, 0xf8, 0xff]; // cmp eax, -1
 const CMP_RAX_M5: [u8; 4] = [0x48, 0x83, 0xf8, 0xfb]; // cmp rax, -5
 const CMP_AX_M3: [u8; 4] = [0x66, 0x83, 0xf8, 0xfd]; // cmp ax, -3
 const CMP_AL_M128: [u8; 2] = [0x3c, 0x80]; // cmp al, -128
+const CMP_EAX_5: [u8; 3] = [0x83, 0xf8, 0x05]; // cmp eax, 5
 const CMP_R8D_M2: [u8; 4] = [0x41, 0x83, 0xf8, 0xfe]; // cmp r8d, -2
 const CMP_EAX_MIN: [u8; 5] = [0x3d, 0x00, 0x00, 0x00, 0x80]; // cmp eax, 0x80000000
 
@@ -84,4 +85,10 @@ fn signed_relation_of_unknown_width_keeps_the_sign() {
     let line = x86_condition_line(&[0x83, 0x3f, 0xff], JL);
     assert!(!line.contains("0xffffffffffffffff"), "{line}");
     assert!(line.contains("< -1"), "{line}");
+}
+
+#[test]
+fn positive_constants_are_unchanged() {
+    assert_relation(&x86_condition_line(&CMP_EAX_5, JL), "eax < 0x5");
+    assert_relation(&x86_condition_line(&CMP_EAX_5, JE), "eax == 0x5");
 }
