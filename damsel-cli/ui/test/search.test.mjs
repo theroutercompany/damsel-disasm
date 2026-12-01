@@ -430,3 +430,86 @@ test("strings_browser_keys_and_used_by", async () => {
   assert.equal(usedByText(undefined), "");
   assert.equal(usedByText(null), "");
 });
+
+test("strings_browser_keeps_its_place_when_rows_drop", async () => {
+  const { stringsAnchor, stringsSelectionAfterDrop } = await loadApp();
+
+  const rows = (from, to) =>
+    Array.from({ length: to - from }, (_, n) => ({ address: `0x${(0x1000 + from + n).toString(16)}` }));
+  // The window moved on by 200 rows: the row in view stays in view.
+  const held = rows(200, 2200);
+  assert.equal(stringsAnchor("0x17b9", held), "0x17b9");
+  // The row in view was let go: the first row held takes its place.
+  assert.equal(stringsAnchor("0x1010", held), "0x10c8");
+  assert.equal(stringsAnchor(null, held), "0x10c8");
+  assert.equal(stringsAnchor("0x1010", []), null);
+
+  // The chosen row stays chosen while it is held and shown.
+  const shown = held.map((_, index) => index);
+  assert.equal(stringsSelectionAfterDrop("0x17b9", held, shown, "0x1800"), "0x17b9");
+  // It was let go: the row in view is chosen, not silently the first one.
+  assert.equal(stringsSelectionAfterDrop("0x1010", held, shown, "0x1800"), "0x1800");
+  // A row the filter hides is no choice; the first shown row is.
+  assert.equal(stringsSelectionAfterDrop("0x1010", held, [5, 6], "0x1800"), "0x10cd");
+  assert.equal(stringsSelectionAfterDrop("0x17b9", held, [5, 6], "0x1800"), "0x10cd");
+  assert.equal(stringsSelectionAfterDrop("0x1010", held, [], "0x1800"), null);
+  assert.equal(stringsSelectionAfterDrop(null, held, shown, "0x1800"), "0x1800");
+});
+
+test("strings_browser_space_belongs_to_the_list", async () => {
+  const { SPACE_KEEPERS } = await loadApp();
+
+  // Space in an element that takes it itself never toggles the listing's
+  // bookmark; the strings list is a listbox.
+  const keepers = SPACE_KEEPERS.split(",").map((part) => part.trim());
+  for (const kind of ["button", "a", "input", "select", "summary", "[role='button']", "[role='listbox']"]) {
+    assert.ok(keepers.includes(kind), kind);
+  }
+  const { readFile } = await import("node:fs/promises");
+  const script = await readFile(new URL("../app.js", import.meta.url), "utf8");
+  assert.match(script, /closest\(SPACE_KEEPERS\)/);
+});
+
+test("strings_browser_escapes_every_label", async () => {
+  const { stringDisplay, stringRowParts, filterStrings } = await loadApp();
+
+  // More characters that show as nothing, or change how text around them
+  // shows, are escapes too.
+  for (const code of [
+    0x034f, 0x115f, 0x1160, 0x17b4, 0x180b, 0x180e, 0x2800, 0x206a, 0x206f, 0x3164, 0xfe00, 0xfe0f,
+    0xffa0, 0xfff9, 0xe0100,
+  ]) {
+    const character = String.fromCodePoint(code);
+    assert.equal(stringDisplay(`a${character}b`), `a\\u{${code.toString(16)}}b`, code.toString(16));
+  }
+  // Ordinary letters, spaces and emoji stay.
+  assert.equal(stringDisplay("a b\u00e9\u4e2d\u{1f600}"), "a b\u00e9\u4e2d\u{1f600}");
+
+  // A row's section and class are the binary's text as well.
+  const parts = stringRowParts(
+    {
+      address: "0x1030",
+      text: "x\u202ey",
+      truncated: true,
+      section: "<i>sec</i>\u202e",
+      class: "odd\u202eclass",
+    },
+    3,
+  );
+  assert.deepEqual(parts, {
+    address: "0x1030",
+    section: "<i>sec</i>\\u{202e}",
+    class: "odd\\u{202e}class",
+    uses: "3 uses",
+    text: "x\\u{202e}y…",
+  });
+  assert.equal(stringRowParts({ address: "0x1", text: null, section: null, class: "format" }).class, "format");
+  assert.equal(stringRowParts({ address: "0x1", text: null, section: null, class: null }).class, null);
+  assert.equal(stringRowParts({ address: "0x1", text: null, section: null, class: null }).text, null);
+  assert.equal(stringRowParts({ address: "0x1", text: "t", section: null, class: null }).section, "");
+  // The filter matches the section as it is shown.
+  assert.deepEqual(
+    filterStrings([{ address: "0x1", text: "t", section: "a\u202eb", class: null }], "a\\u{202e}b"),
+    [0],
+  );
+});
