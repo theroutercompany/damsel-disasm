@@ -556,6 +556,106 @@ fn decompile_elf_function_via_x86_lift() {
     assert!(texts.iter().any(|t| t.contains("*(uint64_t *)(sp")));
 }
 
+/// Whether a line of pseudocode calls `name`: `name(` where no letter,
+/// digit or underscore comes right before it.
+fn calls(line: &str, name: &str) -> bool {
+    let call = format!("{name}(");
+    line.match_indices(&call).any(|(at, _)| {
+        !line[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// An ELF object file (`cc -c`, not linked) holds each call as a
+/// relocation over a zero field: `e8 00 00 00 00` on x86_64 and `bl` to
+/// itself on arm64. The pseudocode of `h` names its callees, `f` (defined
+/// in the file) and `ext` (defined elsewhere), and never the instruction
+/// that the zero field points at.
+#[test]
+fn decompile_elf_object_file_names_callees() {
+    // h calls at 0x1019 and 0x1022 (x86_64), whose zero fields point at
+    // 0x101e and 0x1027; and at 0x1020 and 0x102c (arm64), which point
+    // at themselves.
+    for (fixture, wrong) in [
+        ("elf-object-x86_64.o", ["sub_101e(", "sub_1027("]),
+        ("elf-object-arm64.o", ["sub_1020(", "sub_102c("]),
+    ] {
+        let dir = smoke_dir("decompile-elf-object");
+        let target = dir.join(fixture);
+        std::fs::copy(repo_root().join("fixtures/bin").join(fixture), &target).unwrap();
+        damsel().arg("analyze").arg(&target).assert().success();
+
+        let out = damsel()
+            .arg("decompile")
+            .arg(&target)
+            .arg("--function")
+            .arg("h")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{fixture}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            text.lines().any(|line| calls(line, "f")),
+            "{fixture}: {text}"
+        );
+        assert!(
+            text.lines().any(|line| calls(line, "ext")),
+            "{fixture}: {text}"
+        );
+        for wrong in wrong {
+            assert!(!text.contains(wrong), "{fixture}: {text}");
+        }
+
+        // `decompile --all` names them the same way.
+        let out = damsel()
+            .arg("decompile")
+            .arg(&target)
+            .arg("--all")
+            .arg("--format")
+            .arg("json")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{fixture}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let body = String::from_utf8_lossy(&out.stdout);
+        let h = body
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|record| record["function"] == "h")
+            .unwrap_or_else(|| panic!("{fixture}: no record of h in {body}"));
+        let lines: Vec<&str> = h["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line.as_str().unwrap())
+            .collect();
+        assert!(
+            lines.iter().any(|line| calls(line, "f")),
+            "{fixture}: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| calls(line, "ext")),
+            "{fixture}: {lines:?}"
+        );
+        for wrong in wrong {
+            assert!(
+                !lines.iter().any(|line| line.contains(wrong)),
+                "{fixture}: {lines:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn recon_reports_entropy_and_verdict() {
     let out = damsel()
