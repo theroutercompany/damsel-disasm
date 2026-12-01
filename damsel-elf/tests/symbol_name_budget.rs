@@ -32,8 +32,13 @@ fn symbol_table(count: usize) -> Vec<u8> {
 }
 
 fn string_table() -> Vec<u8> {
+    long_string(b'a', NAME_LEN)
+}
+
+/// A string table whose one string, at offset 1, is `len` times `byte`.
+fn long_string(byte: u8, len: usize) -> Vec<u8> {
     let mut strings = vec![0u8];
-    strings.extend(std::iter::repeat_n(b'a', NAME_LEN));
+    strings.extend(std::iter::repeat_n(byte, len));
     strings.push(0);
     strings
 }
@@ -81,9 +86,14 @@ fn elf_header(out: &mut Vec<u8>, phoff: u64, phnum: u16, shoff: u64, shnum: u16,
 
 /// With section headers: `.text`, `.symtab`, `.strtab`, `.shstrtab`.
 fn with_sections() -> Vec<u8> {
+    with_symbol_section(2, string_table()) // SHT_SYMTAB
+}
+
+/// As `with_sections`, with the symbol table as a section of `kind` and
+/// `strtab` as its strings.
+fn with_symbol_section(kind: u32, strtab: Vec<u8>) -> Vec<u8> {
     let text = 0xd65f03c0u32.to_le_bytes(); // ret
     let symtab = symbol_table(SYMBOLS);
-    let strtab = string_table();
     let shstrtab = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
     let text_off = 64u64;
     let symtab_off = 72u64;
@@ -102,8 +112,18 @@ fn with_sections() -> Vec<u8> {
     out.extend_from_slice(&[0; 64]);
     // SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR
     section_header(&mut out, 1, 1, 6, 0x1000, text_off, 4, 0, 0);
-    // SHT_SYMTAB, linked to .strtab
-    section_header(&mut out, 7, 2, 0, 0, symtab_off, symtab.len() as u64, 3, 24);
+    // The symbol table, linked to .strtab
+    section_header(
+        &mut out,
+        7,
+        kind,
+        0,
+        0,
+        symtab_off,
+        symtab.len() as u64,
+        3,
+        24,
+    );
     section_header(&mut out, 15, 3, 0, 0, strtab_off, strtab.len() as u64, 0, 0);
     section_header(
         &mut out,
@@ -122,13 +142,24 @@ fn with_sections() -> Vec<u8> {
 /// Without section headers: one load segment over the whole file and a
 /// dynamic table that names the symbol and string tables.
 fn without_sections() -> Vec<u8> {
-    let symtab = symbol_table(SYMBOLS);
-    let strtab = string_table();
+    segment_only(symbol_table(SYMBOLS), string_table(), &[], &[])
+}
+
+/// A file without section headers. `tail` follows the string table;
+/// each of `more_dynamic` is a tag with a value that is taken as an
+/// offset into `tail` when `in_tail` is set, else as it is.
+fn segment_only(
+    symtab: Vec<u8>,
+    strtab: Vec<u8>,
+    more_dynamic: &[(u64, u64, bool)],
+    tail: &[u8],
+) -> Vec<u8> {
     let dynamic_off = 64 + 2 * 56u64;
-    let dynamic_len = 5 * 16u64;
+    let dynamic_len = (5 + more_dynamic.len() as u64) * 16;
     let symtab_off = dynamic_off + dynamic_len;
     let strtab_off = symtab_off + symtab.len() as u64;
-    let file_len = strtab_off + strtab.len() as u64;
+    let tail_off = strtab_off + strtab.len() as u64;
+    let file_len = tail_off + tail.len() as u64;
 
     let mut out = Vec::new();
     elf_header(&mut out, 64, 2, 0, 0, 0);
@@ -150,19 +181,45 @@ fn without_sections() -> Vec<u8> {
     put64(&mut out, dynamic_len);
     put64(&mut out, dynamic_len);
     put64(&mut out, 8);
-    for (tag, value) in [
+    let mut dynamic = vec![
         (6u64, symtab_off),        // DT_SYMTAB
         (5, strtab_off),           // DT_STRTAB
         (10, strtab.len() as u64), // DT_STRSZ
         (11, 24),                  // DT_SYMENT
-        (0, 0),
-    ] {
+    ];
+    for (tag, value, in_tail) in more_dynamic {
+        dynamic.push((*tag, if *in_tail { tail_off + value } else { *value }));
+    }
+    dynamic.push((0, 0));
+    for (tag, value) in dynamic {
         put64(&mut out, tag);
         put64(&mut out, value);
     }
     out.extend_from_slice(&symtab);
     out.extend_from_slice(&strtab);
+    out.extend_from_slice(tail);
     out
+}
+
+fn load(bytes: Vec<u8>) -> (damsel_elf::ElfImage, usize) {
+    let file_len = bytes.len();
+    assert!(file_len < 512 * 1024, "{file_len}");
+    let image = damsel_elf::load_bytes(Some("crafted".to_string()), bytes).unwrap();
+    (image, file_len)
+}
+
+/// The count in the problem of this kind; panics when there is none.
+fn skipped(image: &damsel_elf::ElfImage, kind: &str) -> usize {
+    let prefix = format!("{kind}_over_budget|");
+    let problem = image
+        .problems
+        .iter()
+        .find(|problem| problem.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("no {kind} problem in {:?}", image.problems));
+    problem
+        .rsplit_once("|names_skipped=")
+        .and_then(|(_, count)| count.parse().ok())
+        .unwrap_or_else(|| panic!("{problem}"))
 }
 
 /// Bytes of names and versions the image holds.
@@ -175,9 +232,7 @@ fn names_held(image: &damsel_elf::ElfImage) -> usize {
 }
 
 fn assert_bounded(bytes: Vec<u8>) {
-    let file_len = bytes.len();
-    assert!(file_len < 512 * 1024, "{file_len}");
-    let image = damsel_elf::load_bytes(Some("crafted".to_string()), bytes).unwrap();
+    let (image, file_len) = load(bytes);
     let held = names_held(&image);
     assert!(
         held <= 2 * file_len,
@@ -191,15 +246,9 @@ fn assert_bounded(bytes: Vec<u8>) {
             .iter()
             .all(|symbol| symbol.name.len() == NAME_LEN)
     );
-    let problem = image
-        .problems
-        .iter()
-        .find(|problem| problem.starts_with("symbol_names_over_budget|"))
-        .unwrap_or_else(|| panic!("{:?}", image.problems));
-    let skipped = SYMBOLS - image.symbols.len();
-    assert!(
-        problem.ends_with(&format!("|names_skipped={skipped}")),
-        "{problem}"
+    assert_eq!(
+        skipped(&image, "symbol_names"),
+        SYMBOLS - image.symbols.len()
     );
 }
 
@@ -228,5 +277,154 @@ fn ordinary_file_keeps_every_symbol_and_records_no_problem() {
             .symbols
             .iter()
             .any(|s| s.name == "exported_func" && !s.dynamic)
+    );
+}
+
+#[test]
+fn shared_long_name_in_dynsym_counts_both_copies() {
+    // SHT_DYNSYM: each name is also kept in the by-index table.
+    let (image, file_len) = load(with_symbol_section(11, string_table()));
+    let held = names_held(&image);
+    assert!(held <= file_len, "{held} from a file of {file_len}");
+    assert!(image.symbols.iter().all(|symbol| symbol.dynamic));
+    assert_eq!(
+        skipped(&image, "symbol_names"),
+        SYMBOLS - image.symbols.len()
+    );
+}
+
+#[test]
+fn name_that_is_not_utf8_is_charged_at_the_size_it_is_kept_at() {
+    // Each 0xff byte becomes a three-byte replacement character.
+    let (image, file_len) = load(with_symbol_section(2, long_string(0xff, NAME_LEN)));
+    let held = names_held(&image);
+    assert!(held <= 2 * file_len, "{held} from a file of {file_len}");
+    assert!(!image.symbols.is_empty());
+    assert!(skipped(&image, "symbol_names") > 0);
+}
+
+#[test]
+fn relocations_that_share_one_long_name_stay_within_the_budget() {
+    const RELOCATIONS: usize = 8_000;
+    let mut rela = Vec::new();
+    for index in 0..RELOCATIONS as u64 {
+        put64(&mut rela, 0x2000 + index * 8);
+        put64(&mut rela, (1 << 32) | 1026); // symbol 1, R_AARCH64_JUMP_SLOT
+        put64(&mut rela, 0);
+    }
+    let bytes = segment_only(
+        symbol_table(1),
+        long_string(b'a', 150 * 1024),
+        &[(7, 0, true), (8, rela.len() as u64, false)], // DT_RELA, DT_RELASZ
+        &rela,
+    );
+    let (image, file_len) = load(bytes);
+    let held: usize = image
+        .relocations
+        .iter()
+        .filter_map(|relocation| relocation.symbol.as_ref())
+        .map(|symbol| symbol.name.len())
+        .sum();
+    assert!(held <= 2 * file_len, "{held} from a file of {file_len}");
+    // A relocation is kept with its name or left out, never unnamed.
+    assert!(!image.relocations.is_empty());
+    assert!(image.relocations.iter().all(|r| r.symbol.is_some()));
+    assert_eq!(
+        skipped(&image, "relocation_names"),
+        RELOCATIONS - image.relocations.len()
+    );
+}
+
+#[test]
+fn needed_entries_that_share_one_long_string_stay_within_the_budget() {
+    const NEEDED: usize = 8_000;
+    let more: Vec<(u64, u64, bool)> = (0..NEEDED).map(|_| (1, 1, false)).collect(); // DT_NEEDED
+    let bytes = segment_only(symbol_table(1), long_string(b'a', 150 * 1024), &more, &[]);
+    let (image, file_len) = load(bytes);
+    let held: usize = image
+        .dynamic
+        .iter()
+        .map(|entry| match entry {
+            damsel_elf::ElfDynamicEntry::Needed(text)
+            | damsel_elf::ElfDynamicEntry::Soname(text)
+            | damsel_elf::ElfDynamicEntry::Rpath(text)
+            | damsel_elf::ElfDynamicEntry::Runpath(text)
+            | damsel_elf::ElfDynamicEntry::Flags(text) => text.len(),
+        })
+        .sum();
+    assert!(held <= 2 * file_len, "{held} from a file of {file_len}");
+    assert!(!image.dynamic.is_empty());
+    assert_eq!(
+        skipped(&image, "dynamic_strings"),
+        NEEDED - image.dynamic.len()
+    );
+}
+
+#[test]
+fn version_names_that_share_one_long_string_are_counted() {
+    // 64 needed-version records of 256 names each, every name the same
+    // 64 KiB string. They are not visible in the image, so the test
+    // reads the count of the ones left out.
+    const RECORDS: usize = 64;
+    const NAMES: usize = 256;
+    let mut verneed = Vec::new();
+    for record in 0..RECORDS {
+        let last = record + 1 == RECORDS;
+        put16(&mut verneed, 1);
+        put16(&mut verneed, NAMES as u16);
+        put32(&mut verneed, 0);
+        put32(&mut verneed, 16); // vn_aux
+        put32(&mut verneed, if last { 0 } else { 16 + NAMES as u32 * 16 });
+        for name in 0..NAMES {
+            put32(&mut verneed, 0);
+            put16(&mut verneed, 0);
+            put16(&mut verneed, (2 + record * NAMES + name) as u16); // vna_other
+            put32(&mut verneed, 1); // vna_name
+            put32(&mut verneed, if name + 1 == NAMES { 0 } else { 16 });
+        }
+    }
+    let bytes = segment_only(
+        symbol_table(1),
+        long_string(b'a', 64 * 1024),
+        &[(0x6fff_fffe, 0, true)], // DT_VERNEED
+        &verneed,
+    );
+    let (image, file_len) = load(bytes);
+    let budget = 2 * file_len;
+    let kept = budget / (64 * 1024);
+    let left_out = skipped(&image, "symbol_names");
+    assert!(
+        left_out >= RECORDS * NAMES - kept - 1,
+        "{left_out} left out, room for {kept}"
+    );
+}
+
+#[test]
+fn sections_that_share_one_long_name_stay_within_the_budget() {
+    const SECTIONS: usize = 4_000;
+    let names = long_string(b'a', 120 * 1024);
+    let names_off = 64u64;
+    let shoff = (names_off + names.len() as u64).next_multiple_of(8);
+    let mut out = Vec::new();
+    elf_header(&mut out, 0, 0, shoff, SECTIONS as u16 + 2, 1);
+    out.extend_from_slice(&names);
+    out.resize(shoff as usize, 0);
+    out.extend_from_slice(&[0; 64]);
+    section_header(&mut out, 0, 3, 0, 0, names_off, names.len() as u64, 0, 0);
+    for index in 0..SECTIONS as u64 {
+        // SHT_NOBITS, SHF_ALLOC | SHF_WRITE
+        section_header(&mut out, 1, 8, 3, 0x10000 + index * 16, 0, 16, 0, 0);
+    }
+    let (image, file_len) = load(out);
+    let held: usize = image
+        .sections
+        .iter()
+        .map(|section| section.name.len())
+        .sum();
+    assert!(held <= 2 * file_len, "{held} from a file of {file_len}");
+    assert!(!image.sections.is_empty());
+    assert_eq!(
+        skipped(&image, "section_names"),
+        SECTIONS - image.sections.len()
     );
 }
