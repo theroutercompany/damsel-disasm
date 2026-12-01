@@ -36,6 +36,7 @@
 
 mod build;
 mod query;
+pub mod resolve;
 
 pub use query::{
     FunctionCursor, NameHit, NameKind, NameRow, NavAnnotation, NavFunction, NavString, NavXref,
