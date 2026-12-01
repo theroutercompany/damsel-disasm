@@ -1,0 +1,1244 @@
+---
+source: damsel-cli/tests/cli_help_stability.rs
+expression: out
+---
+===== damsel-cli --help
+Static Mach-O arm64 disassembler
+
+Usage: damsel-cli [OPTIONS] <COMMAND>
+
+Commands:
+  doctor         Report host compatibility and optionally enforce capability thresholds
+  info           
+  sections       
+  symbols        
+  imports        
+  relocs         
+  dyld           
+  slices         
+  kernelcache    Kernelcache (MH_FILESET) inventory and entry projection
+  codesign       Inspect the code signature: entitlements, TeamID, hardened runtime
+  headers        Reconstruct interface headers from runtime metadata
+  swift          Swift semantic surface: symbols, protocols, types, conformances, fields
+  objc           
+  disasm         
+  ui             
+  analyze        Analyze a binary into a persistent project database (RE Power Wave 4)
+  project        Inspect or export an analysis project database
+  functions      List functions discovered in an analyzed project
+  recon          First-touch triage: stripped-ness, entropy, packers, anti-analysis (Wave 7)
+  identify       
+  corpus-export  
+  trace          Time-travel debugging: deterministic trace with write queries
+  frida          Frida bridge: spawn under Frida with ObjC method tracing
+  debug          Debug under lldb: breakpoint from bounds, registers as facts
+  emulate        Emulate a function's IR in a bounded sandbox
+  type           Declare and list user struct types (applied in pseudocode)
+  refine         Model-refine function names from context (provenance-tagged, undoable)
+  query          Query the call graph: paths, reachability, callers/callees
+  match          Match functions across two analyzed projects and transfer annotations
+  timeline       Version timeline: chain diffs across N analyzed builds
+  diff           Diff two analyzed projects (function-level, Wave 7)
+  serve          Run as an MCP server exposing typed analysis tools (Wave 7)
+  batch          Batch-analyze a list of binaries, writing JSONL results (Wave 7)
+  decompile      Decompile a function to provenance-carrying pseudocode (Wave 6 D5)
+  summary        D0 function summary: calls, imports, strings, problems (Wave 6)
+  search         Search functions, symbols, imports, sections, and strings
+  annotate       Add, list, or undo user annotations (renames, comments, tags)
+  strings        List strings harvested from an analyzed project
+  xrefs          Query stored cross-references by direction
+  cache          
+  help           Print this message or the help of the given subcommand(s)
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli doctor --help
+Report host compatibility and optionally enforce capability thresholds.
+
+`--check all` validates the CI capability set (`macho-analysis`, `fixture-rebuild`, `fixture-drift-check`, `bench-compile`, `bench-runtime`). Because `fixture-rebuild` is macOS-only and `bench-runtime` is only fully supported on linux arm64, `--check all` is intentionally non-portable across hosts.
+
+CI guidance:
+  macOS runners: `doctor --check macho-analysis --require-status supported`, `doctor --check fixture-rebuild --require-status supported`, `doctor --check fixture-drift-check --require-status supported`, `doctor --check bench-compile --require-status supported`, and `doctor --check bench-runtime --require-status supported-with-degraded-features`
+  linux x86_64 runners: `doctor --check macho-analysis --require-status supported`, `doctor --check fixture-drift-check --require-status supported`, `doctor --check bench-compile --require-status supported`, and `doctor --check bench-runtime --require-status supported-with-degraded-features`
+  linux arm64 runners: `doctor --check macho-analysis --require-status supported`, `doctor --check fixture-drift-check --require-status supported`, `doctor --check bench-compile --require-status supported`, and `doctor --check bench-runtime --require-status supported`
+
+Exit codes:
+  0 => success
+  1 => typed command error
+  2 => doctor threshold failure or argument parsing failure
+
+Behavior note:
+  threshold failures still print a doctor report to stdout
+  argument parsing failures come from clap on stderr and do not print a doctor report
+
+Usage: damsel-cli doctor [OPTIONS]
+
+Options:
+      --check <CHECK>
+          Capability target to enforce; `all` includes macOS-only fixture-rebuild
+          
+          [possible values: all, macho-analysis, fixture-rebuild, fixture-drift-check, bench-compile, bench-runtime]
+
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --pretty
+          
+
+      --require-status <REQUIRE_STATUS>
+          Minimum required capability status (defaults to `supported` when omitted)
+          
+          [possible values: supported, supported-with-degraded-features]
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli info --help
+Usage: damsel-cli info [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>  
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli sections --help
+Usage: damsel-cli sections [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>  
+
+Options:
+      --exec               
+      --format <FORMAT>    [default: text] [possible values: text, json]
+      --pretty             
+      --segment <SEGMENT>  
+      --name <NAME>        
+      --sort <SORT>        [possible values: address, name, size]
+  -h, --help               Print help
+===== damsel-cli symbols --help
+Usage: damsel-cli symbols [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>  
+
+Options:
+      --defined            
+      --format <FORMAT>    [default: text] [possible values: text, json]
+      --global             
+      --pretty             
+      --section <SECTION>  
+      --name <NAME>        
+      --sort <SORT>        [possible values: address, name, size]
+  -h, --help               Print help
+===== damsel-cli imports --help
+Usage: damsel-cli imports [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>  
+
+Options:
+      --dylib <DYLIB>    
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --name <NAME>      
+      --pretty           
+      --lazy             
+      --weak             
+      --resolved         
+      --sort <SORT>      [possible values: address, dylib, name]
+  -h, --help             Print help
+===== damsel-cli relocs --help
+Usage: damsel-cli relocs [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>  
+
+Options:
+      --format <FORMAT>    [default: text] [possible values: text, json]
+      --section <SECTION>  
+      --pretty             
+      --sort <SORT>        [possible values: address, section, size]
+  -h, --help               Print help
+===== damsel-cli dyld --help
+Usage: damsel-cli dyld [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>  
+
+Options:
+      --dylibs                       
+      --format <FORMAT>              [default: text] [possible values: text, json]
+      --pretty                       
+      --rpaths                       
+      --exports                      
+      --function-starts              
+      --bindings                     
+      --stubs                        
+      --helpers                      
+      --name <NAME>                  
+      --dylib <DYLIB>                
+      --source <SOURCE>              [possible values: chained-fixup, indirect-symbol, stub, other]
+      --binding-kind <BINDING_KIND>  [possible values: lazy, non-lazy, chained-fixup]
+      --stub-kind <STUB_KIND>        [possible values: lazy, non-lazy]
+      --export-kind <EXPORT_KIND>    [possible values: regular, reexport, resolver, stub-and-resolver, weak-definition, absolute, thread-local, unknown]
+      --export-flag <EXPORT_FLAG>    [possible values: weak-definition, reexport, stub-and-resolver, thread-local, absolute]
+      --ordinal <ORDINAL>            
+      --sort <SORT>                  [possible values: address, name, dylib, source]
+  -h, --help                         Print help
+===== damsel-cli slices --help
+Usage: damsel-cli slices [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>  
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli kernelcache --help
+Kernelcache (MH_FILESET) inventory and entry projection.
+
+Lists the LC_FILESET_ENTRY images (kernel + KEXTs) of an Apple kernel collection, or with --entry projects one embedded image through the full analysis pipeline (sections, symbols, imports, ObjC). KEXT typing (OSMetaClass, kalloc_type) builds on this in later units.
+
+Usage: damsel-cli kernelcache [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>
+          
+
+Options:
+      --entry <ENTRY>
+          Project one entry (exact id, or unique substring)
+
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --pretty
+          
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli codesign --help
+Inspect LC_CODE_SIGNATURE.
+
+Reconstructs the signing summary codesign(1) gives: identifier, TeamID, entitlements (XML plist decoded), hardened-runtime and library-validation flags, adhoc detection, CMS presence. Read-only; flag decoding names only well-attested bits and always ships the raw word.
+
+Usage: damsel-cli codesign [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>
+          
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --pretty
+          
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli headers --help
+Reconstruct interface headers from runtime metadata.
+
+Objective-C today (classes with superclasses, adopted protocols, method signatures decoded from type encodings, properties, ivars, categories, protocols — the class-dump successor, provenance-carrying). Swift interface output arrives with the Swift type layer.
+
+Usage: damsel-cli headers [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>
+          
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --pretty
+          
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli swift --help
+Swift semantic surface.
+
+Demangles Swift symbols and reconstructs the reflection metadata: protocols (__swift5_protocols/__swift5_protos), type descriptors (__swift5_types), protocol conformances (__swift5_proto) with names resolved through descriptor joins, and field descriptors (__swift5_fieldmd + __swift5_reflstr).
+
+Usage: damsel-cli swift [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>
+          
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --name <NAME>
+          Filter symbols/protocols/types by name substring
+
+      --pretty
+          
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli objc --help
+Usage: damsel-cli objc [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>  
+
+Options:
+      --detail <DETAIL>
+          [default: all] [possible values: summary, classes, protocols, categories, methods, properties, ivars, all]
+      --format <FORMAT>
+          [default: text] [possible values: text, json]
+      --owner <OWNER>
+          
+      --pretty
+          
+      --name-source <NAME_SOURCE>
+          [possible values: runtime, pointer-table, legacy-pool, unresolved]
+      --selector-source <SELECTOR_SOURCE>
+          [possible values: direct, relative, legacy-pool, unresolved]
+      --category-source <CATEGORY_SOURCE>
+          [possible values: runtime-list, symbol-synthesis, symbol-synthesis-with-lists]
+  -h, --help
+          Print help
+===== damsel-cli disasm --help
+Usage: damsel-cli disasm [OPTIONS] <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+
+Arguments:
+  <PATH>  
+
+Options:
+      --format <FORMAT>                      [default: text] [possible values: text, json]
+      --symbol <SYMBOL>                      
+      --pretty                               
+      --swift-symbol <SWIFT_SYMBOL>          
+      --addr <ADDR>                          
+      --section <SECTION>                    
+      --objc-owner <OBJC_OWNER>              
+      --objc-selector <OBJC_SELECTOR>        
+      --objc-method-kind <OBJC_METHOD_KIND>  [possible values: instance, class]
+      --count <COUNT>                        
+      --limit <LIMIT>                        
+      --bytes <BYTES>                        
+      --from <FROM>                          
+      --to <TO>                              
+      --no-annotations                       
+      --show-references                      
+      --show-values                          
+      --analysis                             
+  -h, --help                                 Print help
+===== damsel-cli ui --help
+Usage: damsel-cli ui [OPTIONS]
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --port <PORT>      [default: 4317]
+      --no-open          
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli analyze --help
+Analyze a binary into a persistent project database.
+
+Creates `<target>.damsel/` next to the target with a SQLite store, ingests sections/symbols/imports/ObjC as seed facts, and prints a summary. Existing projects require `--refresh` to rebuild.
+
+With `--image <selector>`, `path` is a dyld shared cache root and the selected projected image is analyzed instead (`<cache>.<image>.damsel/`).
+
+Usage: damsel-cli analyze [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>
+          
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --image <SELECTOR>
+          Analyze an image projected from a dyld shared cache (path is the cache root)
+
+      --pretty
+          
+
+      --refresh
+          Delete and rebuild an existing project directory
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli project --help
+Inspect or export an analysis project database
+
+Usage: damsel-cli project [OPTIONS] <COMMAND>
+
+Commands:
+  show    Show project metadata, sources, and fact counts
+  export  Write the canonical deterministic export
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli project show --help
+Show project metadata, sources, and fact counts
+
+Usage: damsel-cli project show [OPTIONS] <PROJECT>
+
+Arguments:
+  <PROJECT>  
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli project export --help
+Write the canonical deterministic export
+
+Usage: damsel-cli project export [OPTIONS] <PROJECT>
+
+Arguments:
+  <PROJECT>  
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --out <OUT>        Output file (defaults to stdout, bytes verbatim)
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli functions --help
+List functions discovered in an analyzed project
+
+Usage: damsel-cli functions [OPTIONS] <PROJECT>
+
+Arguments:
+  <PROJECT>  
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --name <NAME>      Filter by name substring
+      --limit <LIMIT>    Maximum rows to print
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli recon --help
+First-touch triage: stripped-ness, entropy, packers, anti-analysis (Wave 7)
+
+Usage: damsel-cli recon [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>  
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli identify --help
+Usage: damsel-cli identify [OPTIONS] <PROJECT>
+
+Arguments:
+  <PROJECT>  
+
+Options:
+      --format <FORMAT>        [default: text] [possible values: text, json]
+      --threshold <THRESHOLD>  Minimum match score (0.0-1.0)
+      --corpus <CORPUS>        Corpus file (JSON) to match against
+      --pretty                 
+  -h, --help                   Print help
+===== damsel-cli corpus-export --help
+Usage: damsel-cli corpus-export [OPTIONS] --out <OUT> --library <LIBRARY> <PROJECT>
+
+Arguments:
+  <PROJECT>  
+
+Options:
+      --format <FORMAT>    [default: text] [possible values: text, json]
+      --out <OUT>          Output corpus file (JSON)
+      --library <LIBRARY>  Library label for the corpus (e.g. glibc)
+      --pretty             
+  -h, --help               Print help
+===== damsel-cli trace --help
+Time-travel debugging on the IR emulator (plan feature 13).
+
+Runs a function under the emulator, records every step (pc, statement, registers written, memory writes), and answers queries: --writes-to 0xADDR shows every write to an address with its step; --register-at reg:N replays deterministically to step N. The trace is pure — no hardware counters needed on macOS.
+
+Usage: damsel-cli trace [OPTIONS] --function <FUNCTION> <PROJECT>
+
+Arguments:
+  <PROJECT>
+          
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --function <FUNCTION>
+          Function name or 0x address
+
+      --pretty
+          
+
+      --set <REG=VALUE>
+          Seed a register (repeatable)
+
+      --writes-to <ADDR>
+          Show all writes to this address
+
+      --register-at <REG:STEP>
+          Register value at step N
+
+      --budget <BUDGET>
+          Step budget
+          
+          [default: 10000]
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli frida --help
+Frida bridge (plan feature 12).
+
+Generates a Frida agent script, spawns the target under frida, captures ObjC method-call events, and reports them (class, method, +/-, arguments). Requires frida on PATH — typed error when absent.
+
+Usage: damsel-cli frida [OPTIONS] <PROJECT>
+
+Arguments:
+  <PROJECT>
+          
+
+Options:
+      --class <CLASS>
+          Classes to trace (default: first 50 loaded)
+
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --duration <DURATION>
+          Trace duration in seconds
+          
+          [default: 10]
+
+      --pretty
+          
+
+      --max-calls <MAX_CALLS>
+          Maximum captured calls
+          
+          [default: 100]
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli debug --help
+LLDB debug workbench (plan feature 14).
+
+Runs the target under batch-mode lldb with a breakpoint at the named function (resolved from the project), reads registers and backtrace at the stop, and persists every register observation as a provenance-carrying fact (pass lldb_v1).
+
+Requires lldb; typed error when absent.
+
+Usage: damsel-cli debug [OPTIONS] --function <FUNCTION> <PROJECT>
+
+Arguments:
+  <PROJECT>
+          
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --function <FUNCTION>
+          Function name (project-resolved, renames included)
+
+      --pretty
+          
+
+      --registers <REGISTERS>
+          Registers to read (default: x0-x3 sp pc lr)
+
+      --persist
+          Persist register observations as facts (default: report only)
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli emulate --help
+Emulate a function's lifted IR in a bounded sandbox (plan feature 11).
+
+--set reg=value seeds registers; the run interprets arithmetic, loads, and stores over a sparse memory (image-backed reads), reports steps, final registers, memory writes, and an honest stop reason on anything unsupported (calls, unresolved selects, unknown statements).
+
+Usage: damsel-cli emulate [OPTIONS] --function <FUNCTION> <PROJECT>
+
+Arguments:
+  <PROJECT>
+          
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --function <FUNCTION>
+          Function name or 0x address
+
+      --pretty
+          
+
+      --set <REG=VALUE>
+          Seed a register (repeatable)
+
+      --budget <BUDGET>
+          Step budget
+          
+          [default: 10000]
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli type --help
+User type declarations (plan feature 7).
+
+`--struct NAME --field 0x10:char*:name ...` declares a struct (repeatable --field); persisted through the annotation layer (provenance, undoable); `--list` shows declared types. Decompile applies declared offsets: `&x1[0x10]` under a typed pointer renders the field name.
+
+Usage: damsel-cli type [OPTIONS] <PROJECT>
+
+Arguments:
+  <PROJECT>
+          
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --struct <STRUCT>
+          Declare a struct with this name (requires --field)
+
+      --field <FIELDS>
+          Field: 0xOFFSET:TYPE:NAME (repeatable)
+
+      --pretty
+          
+
+      --bind <REG=STRUCT>
+          Bind a pointer base to a struct (repeatable; applied in decompile)
+
+      --list
+          List declared types
+
+      --import-dwarf
+          Import struct declarations from the target's DWARF (own __DWARF or sibling .dSYM)
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli refine --help
+Model refinement pass (plan feature 17).
+
+Proposes renames for stripped functions from decompiler context (imports called, string references). Dry-run by default; --apply writes through the annotation layer with actor `model:heuristic-v1` — provenance-tagged, reviewable via `annotate --list`, undoable via `annotate --undo`.
+
+Usage: damsel-cli refine [OPTIONS] <PROJECT>
+
+Arguments:
+  <PROJECT>
+          
+
+Options:
+      --apply
+          Apply proposals (default: dry-run)
+
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --llm
+          Use the external-LLM refiner (env: DAMSEL_LLM_PROVIDER/API_KEY/MODEL/BASE_URL)
+
+      --pretty
+          
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli query --help
+Query the call graph derived from stored xref facts.
+
+--from/--to resolve names (renames included) or 0xADDR and report the shortest call path; --from alone lists reachable functions; --callers lists direct callers. Every edge is a stored fact — paths carry provenance by construction.
+
+Usage: damsel-cli query [OPTIONS] <PROJECT>
+
+Arguments:
+  <PROJECT>
+          
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --from <TARGET>
+          Source function (0xADDR or name)
+
+      --pretty
+          
+
+      --to <TARGET>
+          Sink function (0xADDR or name)
+
+      --callers-of <TARGET>
+          List direct callers of a function
+
+      --taint-from <TARGET>
+          Taint source: the function whose parameters are the taint source
+
+      --taint-to <TARGET>
+          Taint sink: does the source reach this function's parameters?
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli match --help
+Match functions across two analyzed projects.
+
+Tier 1: exact shape signatures (masked mnemonic/operand-kind sequences — constants and addresses never enter the hash, WARP-style). Matched pairs can transfer user renames from the left project into the right through the annotation layer (provenance, undoable).
+
+Usage: damsel-cli match [OPTIONS] <LEFT> <RIGHT>
+
+Arguments:
+  <LEFT>
+          
+
+  <RIGHT>
+          
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --transfer
+          Transfer user renames from left onto matched functions in right
+
+      --fuzzy
+          Add the fuzzy tier (LCS token-similarity) over shape-exact leftovers
+
+      --pretty
+          
+
+      --threshold <THRESHOLD>
+          Fuzzy threshold (0.0-1.0)
+          
+          [default: 0.7]
+
+      --actor <ACTOR>
+          Actor for transferred annotations (default: match)
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli timeline --help
+Version timelines (plan feature 16).\n\nDiffs consecutive builds (symbol + address + shape tiers, pseudocode deltas) and chains the pairwise results into per-function histories: which functions were born, changed, moved, or died in each interval — the OS-update archaeology view.
+
+Usage: damsel-cli timeline [OPTIONS] [PROJECTS]...
+
+Arguments:
+  [PROJECTS]...
+          Two or more analyzed project paths, oldest first
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --pretty
+          
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli diff --help
+Diff two analyzed projects (function-level, Wave 7)
+
+Usage: damsel-cli diff [OPTIONS] <LEFT> <RIGHT>
+
+Arguments:
+  <LEFT>   
+  <RIGHT>  
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --markdown         Output Markdown report instead of text/JSON
+      --html             Output self-contained HTML report
+      --pretty           
+      --port             Port user renames from left onto matched functions in right (annotation layer)
+      --pseudocode       Diff pseudocode for matched pairs (LCS line diff; needs both images)
+  -h, --help             Print help
+===== damsel-cli serve --help
+Run as an MCP server exposing typed analysis tools (Wave 7)
+
+Usage: damsel-cli serve [OPTIONS]
+
+Options:
+      --format <FORMAT>    [default: text] [possible values: text, json]
+      --project <PROJECT>  Default project path for tools that accept relative targets
+      --pretty             
+  -h, --help               Print help
+===== damsel-cli batch --help
+Batch-analyze a list of binaries, writing JSONL results (Wave 7)
+
+Usage: damsel-cli batch [OPTIONS] --inputs <INPUTS> --out <OUT>
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --inputs <INPUTS>  File with one binary path per line
+      --out <OUT>        Output directory for per-target results
+      --pretty           
+      --fail-fast        Continue on per-target failures (default) or stop
+  -h, --help             Print help
+===== damsel-cli decompile --help
+Decompile a function to provenance-carrying pseudocode (Wave 6 D5)
+
+Usage: damsel-cli decompile [OPTIONS] <PROJECT>
+
+Arguments:
+  <PROJECT>  
+
+Options:
+      --format <FORMAT>      [default: text] [possible values: text, json]
+      --function <FUNCTION>  Function name or 0x address
+      --all                  Decompile all functions (batch mode)
+      --pretty               
+      --out <OUT>            Output directory for --all (one .pseudo file per function)
+      --assert <REG=VALUE>   Value assertion (steering): pin a register at a site, e.g. x8=0x1000 or x8@0x1004=0x1000; persisted as user_asserted facts
+  -h, --help                 Print help
+===== damsel-cli summary --help
+D0 function summary: calls, imports, strings, problems (Wave 6)
+
+Usage: damsel-cli summary [OPTIONS] --function <FUNCTION> <PROJECT>
+
+Arguments:
+  <PROJECT>  
+
+Options:
+      --format <FORMAT>      [default: text] [possible values: text, json]
+      --function <FUNCTION>  Function name or 0x address
+      --markdown             Output Markdown report
+      --pretty               
+  -h, --help                 Print help
+===== damsel-cli search --help
+Search functions, symbols, imports, sections, and strings
+
+Usage: damsel-cli search [OPTIONS] <PROJECT> <QUERY>
+
+Arguments:
+  <PROJECT>  
+  <QUERY>    
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --kind <KIND>      Restrict to one kind (function, symbol, import, section, string)
+      --limit <LIMIT>    Maximum rows to print
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli annotate --help
+Add, list, or undo user annotations.
+
+Annotations are user_asserted facts with a full audit trail and appear in canonical exports. Renames immediately replace the displayed function name in `functions`, `search`, and exports. Undo pops the newest annotation for the acting user (set DAMSEL_ACTOR to attribute writes).
+
+Usage: damsel-cli annotate [OPTIONS] <PROJECT>
+
+Arguments:
+  <PROJECT>
+          
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --function <TARGET>
+          Target function (0xADDR or current name)
+
+      --pretty
+          
+
+      --rename <RENAME>
+          Rename the target function (replaces any prior rename)
+
+      --comment <COMMENT>
+          Attach a comment to the target
+
+      --tag <TAG>
+          Attach a tag to the target
+
+      --list
+          List all annotations
+
+      --undo
+          Undo the newest annotation for the acting user
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli strings --help
+List strings harvested from an analyzed project
+
+Usage: damsel-cli strings [OPTIONS] <PROJECT>
+
+Arguments:
+  <PROJECT>  
+
+Options:
+      --format <FORMAT>    [default: text] [possible values: text, json]
+      --name <NAME>        Filter by value substring (requires the target binary on disk)
+      --class <CLASS>      Filter by class (url, path, format, selector_like)
+      --pretty             
+      --min-len <MIN_LEN>  Minimum value length in characters
+      --limit <LIMIT>      Maximum rows to print
+  -h, --help               Print help
+===== damsel-cli xrefs --help
+Query stored cross-references by direction
+
+Usage: damsel-cli xrefs [OPTIONS] <PROJECT>
+
+Arguments:
+  <PROJECT>  
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --to <TO>          Target address (0x…); references TO it
+      --from <FROM>      Source address (0x…); references FROM it
+      --pretty           
+      --kind <KIND>      Filter by xref kind (call, branch, data, import, …)
+      --limit <LIMIT>    Maximum rows to print
+  -h, --help             Print help
+===== damsel-cli cache --help
+Usage: damsel-cli cache [OPTIONS] <COMMAND>
+
+Commands:
+  index             
+  a2s               Address → symbol from the persisted symbol index (instant; requires `cache index --symbols`)
+  s2a               Symbol name → cache addresses from the persisted symbol index (instant; requires `cache index --symbols`)
+  info              
+  images            
+  image             
+  exports           
+  lookup-address    
+  resolve-symbol    
+  image-deps        
+  dependents        
+  symbol-providers  
+  symbol-importers  
+  reexports         
+  sections          
+  symbols           
+  imports           
+  dyld              
+  objc              
+  disasm            
+  help              Print this message or the help of the given subcommand(s)
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli cache index --help
+Usage: damsel-cli cache index [OPTIONS] <CACHE>
+
+Arguments:
+  <CACHE>  
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --symbols          Also index every image's symbols (address→name and name→address across the whole cache) into the same `.didx`
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli cache a2s --help
+Address → symbol from the persisted symbol index (instant; requires `cache index --symbols`)
+
+Usage: damsel-cli cache a2s [OPTIONS] <CACHE> <VMADDR>
+
+Arguments:
+  <CACHE>   
+  <VMADDR>  
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli cache s2a --help
+Symbol name → cache addresses from the persisted symbol index (instant; requires `cache index --symbols`)
+
+Usage: damsel-cli cache s2a [OPTIONS] <CACHE> <NAME>
+
+Arguments:
+  <CACHE>  
+  <NAME>   
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --limit <LIMIT>    
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli cache info --help
+Usage: damsel-cli cache info [OPTIONS] <CACHE>
+
+Arguments:
+  <CACHE>  
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli cache images --help
+Usage: damsel-cli cache images [OPTIONS] <CACHE>
+
+Arguments:
+  <CACHE>  
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --name <NAME>      
+      --limit <LIMIT>    
+      --pretty           
+      --sort <SORT>      [default: name] [possible values: name, address]
+  -h, --help             Print help
+===== damsel-cli cache image --help
+Usage: damsel-cli cache image [OPTIONS] <CACHE> <IMAGE>
+
+Arguments:
+  <CACHE>  
+  <IMAGE>  
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli cache exports --help
+Usage: damsel-cli cache exports [OPTIONS] <CACHE> <IMAGE>
+
+Arguments:
+  <CACHE>  
+  <IMAGE>  
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --name <NAME>      
+      --kind <KIND>      [possible values: regular, reexport, resolver, stub-and-resolver, weak-definition, absolute, thread-local, unknown]
+      --pretty           
+      --flag <FLAG>      [possible values: weak-definition, reexport, stub-and-resolver, thread-local, absolute]
+      --sort <SORT>      [default: address] [possible values: address, name]
+  -h, --help             Print help
+===== damsel-cli cache lookup-address --help
+Usage: damsel-cli cache lookup-address [OPTIONS] <CACHE> <VMADDR>
+
+Arguments:
+  <CACHE>   
+  <VMADDR>  
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli cache resolve-symbol --help
+Usage: damsel-cli cache resolve-symbol [OPTIONS] <CACHE> <SYMBOL>
+
+Arguments:
+  <CACHE>   
+  <SYMBOL>  
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --image <IMAGE>    
+      --limit <LIMIT>    
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli cache image-deps --help
+Usage: damsel-cli cache image-deps [OPTIONS] <CACHE> <IMAGE>
+
+Arguments:
+  <CACHE>  
+  <IMAGE>  
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --kind <KIND>      [default: all] [possible values: internal, external, all]
+      --limit <LIMIT>    
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli cache dependents --help
+Usage: damsel-cli cache dependents [OPTIONS] <CACHE> <IMAGE>
+
+Arguments:
+  <CACHE>  
+  <IMAGE>  
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --limit <LIMIT>    
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli cache symbol-providers --help
+Usage: damsel-cli cache symbol-providers [OPTIONS] <CACHE> <SYMBOL>
+
+Arguments:
+  <CACHE>   
+  <SYMBOL>  
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --image <IMAGE>    
+      --limit <LIMIT>    
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli cache symbol-importers --help
+Usage: damsel-cli cache symbol-importers [OPTIONS] <CACHE> <SYMBOL>
+
+Arguments:
+  <CACHE>   
+  <SYMBOL>  
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --image <IMAGE>    
+      --limit <LIMIT>    
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli cache reexports --help
+Usage: damsel-cli cache reexports [OPTIONS] <CACHE> <IMAGE>
+
+Arguments:
+  <CACHE>  
+  <IMAGE>  
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --name <NAME>      
+      --limit <LIMIT>    
+      --pretty           
+  -h, --help             Print help
+===== damsel-cli cache sections --help
+Usage: damsel-cli cache sections [OPTIONS] <CACHE> <IMAGE>
+
+Arguments:
+  <CACHE>  
+  <IMAGE>  
+
+Options:
+      --exec               
+      --format <FORMAT>    [default: text] [possible values: text, json]
+      --pretty             
+      --segment <SEGMENT>  
+      --name <NAME>        
+      --sort <SORT>        [possible values: address, name, size]
+  -h, --help               Print help
+===== damsel-cli cache symbols --help
+Usage: damsel-cli cache symbols [OPTIONS] <CACHE> <IMAGE>
+
+Arguments:
+  <CACHE>  
+  <IMAGE>  
+
+Options:
+      --defined            
+      --format <FORMAT>    [default: text] [possible values: text, json]
+      --global             
+      --pretty             
+      --section <SECTION>  
+      --name <NAME>        
+      --sort <SORT>        [possible values: address, name, size]
+  -h, --help               Print help
+===== damsel-cli cache imports --help
+Usage: damsel-cli cache imports [OPTIONS] <CACHE> <IMAGE>
+
+Arguments:
+  <CACHE>  
+  <IMAGE>  
+
+Options:
+      --dylib <DYLIB>    
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --name <NAME>      
+      --pretty           
+      --lazy             
+      --weak             
+      --resolved         
+      --sort <SORT>      [possible values: address, dylib, name]
+  -h, --help             Print help
+===== damsel-cli cache dyld --help
+Usage: damsel-cli cache dyld [OPTIONS] <CACHE> <IMAGE>
+
+Arguments:
+  <CACHE>  
+  <IMAGE>  
+
+Options:
+      --dylibs                       
+      --format <FORMAT>              [default: text] [possible values: text, json]
+      --pretty                       
+      --rpaths                       
+      --exports                      
+      --function-starts              
+      --bindings                     
+      --stubs                        
+      --helpers                      
+      --name <NAME>                  
+      --dylib <DYLIB>                
+      --source <SOURCE>              [possible values: chained-fixup, indirect-symbol, stub, other]
+      --binding-kind <BINDING_KIND>  [possible values: lazy, non-lazy, chained-fixup]
+      --stub-kind <STUB_KIND>        [possible values: lazy, non-lazy]
+      --export-kind <EXPORT_KIND>    [possible values: regular, reexport, resolver, stub-and-resolver, weak-definition, absolute, thread-local, unknown]
+      --export-flag <EXPORT_FLAG>    [possible values: weak-definition, reexport, stub-and-resolver, thread-local, absolute]
+      --ordinal <ORDINAL>            
+      --sort <SORT>                  [possible values: address, name, dylib, source]
+  -h, --help                         Print help
+===== damsel-cli cache objc --help
+Usage: damsel-cli cache objc [OPTIONS] <CACHE> <IMAGE>
+
+Arguments:
+  <CACHE>  
+  <IMAGE>  
+
+Options:
+      --detail <DETAIL>
+          [default: all] [possible values: summary, classes, protocols, categories, methods, properties, ivars, all]
+      --format <FORMAT>
+          [default: text] [possible values: text, json]
+      --owner <OWNER>
+          
+      --pretty
+          
+      --name-source <NAME_SOURCE>
+          [possible values: runtime, pointer-table, legacy-pool, unresolved]
+      --selector-source <SELECTOR_SOURCE>
+          [possible values: direct, relative, legacy-pool, unresolved]
+      --category-source <CATEGORY_SOURCE>
+          [possible values: runtime-list, symbol-synthesis, symbol-synthesis-with-lists]
+  -h, --help
+          Print help
+===== damsel-cli cache disasm --help
+Usage: damsel-cli cache disasm [OPTIONS] <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <CACHE> <IMAGE>
+
+Arguments:
+  <CACHE>  
+  <IMAGE>  
+
+Options:
+      --format <FORMAT>                      [default: text] [possible values: text, json]
+      --symbol <SYMBOL>                      
+      --pretty                               
+      --swift-symbol <SWIFT_SYMBOL>          
+      --addr <ADDR>                          
+      --section <SECTION>                    
+      --objc-owner <OBJC_OWNER>              
+      --objc-selector <OBJC_SELECTOR>        
+      --objc-method-kind <OBJC_METHOD_KIND>  [possible values: instance, class]
+      --count <COUNT>                        
+      --limit <LIMIT>                        
+      --bytes <BYTES>                        
+      --from <FROM>                          
+      --to <TO>                              
+      --no-annotations                       
+      --show-references                      
+      --show-values                          
+      --analysis                             
+  -h, --help                                 Print help
