@@ -1,5 +1,5 @@
 use crate::{CliRunError, DisasmFlagArgs, execute_disassembly, output, parse_address};
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, RawQuery, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -361,6 +361,101 @@ fn scanned_xrefs_to(
 struct SymbolQuery {
     q: Option<String>,
     limit: Option<usize>,
+    mode: Option<String>,
+}
+
+/// How a name search matches: `substring` (the default) keeps names that
+/// contain the query; `fuzzy` ranks names the query is a subsequence of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchMode {
+    Substring,
+    Fuzzy,
+}
+
+impl SearchMode {
+    fn parse(mode: Option<&str>) -> Result<Self, ApiError> {
+        match mode {
+            None | Some("substring") => Ok(Self::Substring),
+            Some("fuzzy") => Ok(Self::Fuzzy),
+            Some(_) => Err(CliRunError::invalid_args(
+                "unknown `mode`; known modes: substring, fuzzy",
+            )
+            .into()),
+        }
+    }
+}
+
+/// Results of a fuzzy search when the request names no `limit`.
+const DEFAULT_FUZZY_RESULTS: usize = 50;
+/// The most results of one fuzzy search; a larger `limit` is cut to it.
+const MAX_FUZZY_RESULTS: usize = 500;
+
+/// The matcher of a fuzzy search for `query`, trimmed. A query over
+/// [`damsel_project::nav::fuzzy::MAX_QUERY_CHARS`] characters is refused.
+fn fuzzy_matcher(query: &str) -> Result<damsel_project::nav::fuzzy::FuzzyMatcher, ApiError> {
+    damsel_project::nav::fuzzy::FuzzyMatcher::new(query.trim())
+        .map_err(|error| CliRunError::invalid_args(error.to_string()).into())
+}
+
+/// The `limit` of a fuzzy search: 50 by default, between 1 and 500.
+fn fuzzy_limit(limit: Option<usize>) -> usize {
+    limit
+        .unwrap_or(DEFAULT_FUZZY_RESULTS)
+        .clamp(1, MAX_FUZZY_RESULTS)
+}
+
+/// A searchable name's kind and, for a function, address: what a fuzzy
+/// hit carries besides its name, and what orders equal names.
+type NameTag = (Option<damsel_project::nav::NameKind>, Option<u64>);
+
+/// True when the query string of a request is UTF-8 once its percent
+/// escapes are decoded. The query extractor puts U+FFFD where it is
+/// not; the fuzzy mode refuses such a request.
+fn query_is_utf8(raw: Option<&str>) -> bool {
+    let raw = raw.unwrap_or_default().as_bytes();
+    let hex = |digit: u8| char::from(digit).to_digit(16).map(|value| value as u8);
+    let mut decoded = Vec::with_capacity(raw.len());
+    let mut at = 0;
+    while at < raw.len() {
+        let escaped = match raw[at..] {
+            [b'%', high, low, ..] => hex(high).zip(hex(low)),
+            _ => None,
+        };
+        match escaped {
+            Some((high, low)) => {
+                decoded.push(high << 4 | low);
+                at += 3;
+            }
+            None => {
+                decoded.push(raw[at]);
+                at += 1;
+            }
+        }
+    }
+    std::str::from_utf8(&decoded).is_ok()
+}
+
+/// Rank `names` against the query of `matcher` within the bounds of
+/// [`damsel_project::nav::fuzzy::RankLimits::new`]: at most 2^20 names
+/// read, a fixed number of placement steps shared by the matches, and
+/// `limit` results. The members every fuzzy answer has, without its
+/// list: `mode`, `count`, `total` and `truncated`; and the hits.
+fn fuzzy_rank<'a>(
+    matcher: &mut damsel_project::nav::fuzzy::FuzzyMatcher,
+    names: impl Iterator<Item = (&'a str, NameTag)>,
+    limit: usize,
+) -> (
+    serde_json::Map<String, serde_json::Value>,
+    Vec<damsel_project::nav::fuzzy::RankedName<'a, NameTag>>,
+) {
+    use damsel_project::nav::fuzzy::{RankLimits, rank};
+    let ranking = rank(matcher, names, RankLimits::new(limit));
+    let mut answer = serde_json::Map::new();
+    answer.insert("mode".into(), json!("fuzzy"));
+    answer.insert("count".into(), json!(ranking.hits.len()));
+    answer.insert("total".into(), json!(ranking.total));
+    answer.insert("truncated".into(), json!(ranking.truncated));
+    (answer, ranking.hits)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1416,11 +1511,20 @@ async fn project_search(
     State(_state): State<AppState>,
     Path(project_id): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
+    RawQuery(raw_query): RawQuery,
 ) -> Response {
     let db = match project_db(&project_id) {
         Ok(db) => db,
         Err(error) => return error.into_response(),
     };
+    match SearchMode::parse(query.get("mode").map(String::as_str)) {
+        Ok(SearchMode::Substring) => {}
+        Ok(SearchMode::Fuzzy) if !query_is_utf8(raw_query.as_deref()) => {
+            return bad_request("invalid_args", "the query is not valid UTF-8");
+        }
+        Ok(SearchMode::Fuzzy) => return project_fuzzy_search(&db, &query),
+        Err(error) => return error.into_response(),
+    }
     let Some(q) = query.get("q") else {
         return bad_request("invalid_args", "missing `q` parameter");
     };
@@ -1442,6 +1546,133 @@ async fn project_search(
         .map(|f| json!({ "kind": "function", "name": f.name, "address": format!("{:#x}", f.address) }))
         .collect();
     Json(json!({ "results": results, "count": results.len() })).into_response()
+}
+
+/// `search?mode=fuzzy`: the functions, symbols and imports of a project
+/// ranked by [`damsel_project::nav::fuzzy`], each with its kind, name,
+/// address (functions only), score and matched ranges:
+///
+/// ```json
+/// { "mode": "fuzzy",
+///   "results": [{ "kind": "function", "name": "malloc", "address": "0x..",
+///                 "score": 56, "ranges": [[0, 1], [2, 3], [5, 6]] }],
+///   "count": 1, "total": 1, "truncated": false }
+/// ```
+///
+/// `ranges` are `[start, end)` positions of the matched characters in
+/// `name`, counted in Unicode scalar values: not bytes, not UTF-16 code
+/// units (see [`damsel_project::nav::fuzzy`]). `total` counts every
+/// match; `limit` (default 50, at most 500) cuts the list. Equal scores
+/// order by the shorter name, the name, the kind, the address.
+///
+/// The work is bounded: the query has at most 128 characters and must be
+/// UTF-8 (else 400), a name is matched on its first 1024 characters, and
+/// at most 2^20 names are matched, the first in kind, name and address
+/// order; `truncated` says that a project has more.
+///
+/// The names come from the navigation index when it matches the project,
+/// else from the facts, with the same answer; this route never builds or
+/// writes the index.
+fn project_fuzzy_search(db: &std::path::Path, query: &HashMap<String, String>) -> Response {
+    let limit = match query.get("limit").map(|text| text.parse::<usize>()) {
+        None => None,
+        Some(Ok(limit)) => Some(limit),
+        Some(Err(_)) => return bad_request("invalid_args", "invalid `limit`"),
+    };
+    let mut matcher = match fuzzy_matcher(query.get("q").map_or("", String::as_str)) {
+        Ok(matcher) => matcher,
+        Err(error) => return error.into_response(),
+    };
+    let names = if matcher.is_empty() {
+        Vec::new()
+    } else {
+        let Ok(store) =
+            damsel_project::open_store(db, damsel_project::Create::Existing, &open_meta())
+        else {
+            return unknown_project().into_response();
+        };
+        let indexed = match damsel_project::nav::open_fresh(&store) {
+            Ok(Ok(nav)) => indexed_names(&nav).ok(),
+            Ok(Err(_)) | Err(_) => None,
+        };
+        match indexed {
+            Some(names) => names,
+            None => match scanned_names(&store) {
+                Ok(names) => names,
+                Err(_) => return internal_error("store_error", "failed to read facts"),
+            },
+        }
+    };
+    // More names than one search reads: the index and the facts list
+    // them in different orders, so a common order decides which are read.
+    let mut names = names;
+    if names.len() > damsel_project::nav::fuzzy::MAX_RANK_NAMES {
+        names.sort_unstable();
+        names.dedup();
+    }
+    let (mut answer, hits) = fuzzy_rank(
+        &mut matcher,
+        names
+            .iter()
+            .map(|(kind, name, address)| (name.as_str(), (Some(*kind), *address))),
+        fuzzy_limit(limit),
+    );
+    let results: Vec<_> = hits
+        .into_iter()
+        .map(|hit| {
+            let (kind, address) = hit.tag;
+            json!({
+                "kind": kind.map(|kind| kind.as_str()),
+                "name": hit.name,
+                "address": address.map(|address| format!("{address:#x}")),
+                "score": hit.score,
+                "ranges": hit.ranges,
+            })
+        })
+        .collect();
+    answer.insert("results".into(), json!(results));
+    Json(answer).into_response()
+}
+
+/// A searchable name of a project: its kind, text and, for a function,
+/// address.
+type ProjectName = (damsel_project::nav::NameKind, String, Option<u64>);
+
+/// The function, symbol and import names of the navigation index.
+fn indexed_names(
+    nav: &damsel_project::nav::Nav,
+) -> Result<Vec<ProjectName>, damsel_project::StoreError> {
+    use damsel_project::nav::NameKind;
+    Ok(nav
+        .names(None, None, usize::MAX)?
+        .into_iter()
+        .filter(|row| row.kind != NameKind::Section)
+        .map(|row| (row.kind, row.name, row.address))
+        .collect())
+}
+
+/// The names [`indexed_names`] lists, from the facts: the current name
+/// of each function, and the object key of each symbol and import.
+fn scanned_names(
+    store: &damsel_project::StoreHandle,
+) -> Result<Vec<ProjectName>, damsel_project::StoreError> {
+    use damsel_project::nav::NameKind;
+    let mut names: Vec<ProjectName> = damsel_project::function_summaries(store)?
+        .into_iter()
+        .filter_map(|f| Some((NameKind::Function, f.name?, Some(f.address))))
+        .collect();
+    for fact in damsel_project::ProjectStore::facts_of_kinds(store, &["symbol", "import"])? {
+        let Some(object) = &fact.object_id else {
+            continue;
+        };
+        let kind = match (fact.kind.as_str(), object.kind()) {
+            ("symbol", "symbol") => NameKind::Symbol,
+            ("import", "import") => NameKind::Import,
+            _ => continue,
+        };
+        names.push((kind, object.key().to_string(), None));
+    }
+    Ok(names)
 }
 
 /// The most characters of a string's text the strings route answers.
@@ -2834,12 +3065,51 @@ fn image_payload(image_id: &str, file_name: &str, image: &BinaryImage) -> serde_
     })
 }
 
+/// GET /api/images/{id}/symbols?q=&limit=&mode= — the symbol names of an
+/// image that match `q`.
+///
+/// Without `mode` (or with `mode=substring`): the names that contain `q`
+/// without regard to ASCII case, names that start with it first, then in
+/// lower-case order; `limit` is 20 by default, at most 50. The answer is
+/// `{ "symbols": ["name", ..] }`.
+///
+/// With `mode=fuzzy`: the names `q` is a subsequence of, ranked by
+/// [`damsel_project::nav::fuzzy`]; `limit` is 50 by default, at most 500:
+///
+/// ```json
+/// { "mode": "fuzzy",
+///   "symbols": [{ "name": "malloc", "score": 56,
+///                 "ranges": [[0, 1], [2, 3], [5, 6]] }],
+///   "count": 1, "total": 1, "truncated": false }
+/// ```
+///
+/// `ranges` are `[start, end)` positions of the matched characters in
+/// `name`, counted in Unicode scalar values: not bytes, not UTF-16 code
+/// units. Equal scores order by the shorter name, then by name. `total`
+/// counts every distinct match. The work is bounded as for
+/// `project_fuzzy_search`; of more than 2^20 symbols the first in symbol
+/// table order are matched and `truncated` is true.
 async fn symbol_suggestions(
     State(state): State<AppState>,
     Path(image_id): Path<String>,
     Query(query): Query<SymbolQuery>,
+    RawQuery(raw_query): RawQuery,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let stored = lookup_image(&state, &image_id)?;
+    if SearchMode::parse(query.mode.as_deref())? == SearchMode::Fuzzy {
+        if !query_is_utf8(raw_query.as_deref()) {
+            return Err(CliRunError::invalid_args("the query is not valid UTF-8").into());
+        }
+        let mut matcher = fuzzy_matcher(query.q.as_deref().unwrap_or_default())?;
+        let names = stored.image.symbol_names().map(|name| (name, (None, None)));
+        let (mut answer, hits) = fuzzy_rank(&mut matcher, names, fuzzy_limit(query.limit));
+        let symbols: Vec<_> = hits
+            .into_iter()
+            .map(|hit| json!({ "name": hit.name, "score": hit.score, "ranges": hit.ranges }))
+            .collect();
+        answer.insert("symbols".into(), json!(symbols));
+        return Ok(Json(answer.into()));
+    }
     let needle = query.q.unwrap_or_default().trim().to_string();
     let limit = query.limit.unwrap_or(20).clamp(1, 50);
     if needle.is_empty() {
