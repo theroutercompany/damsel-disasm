@@ -292,7 +292,9 @@ fn indexed_xrefs_to(
     }
 }
 
-/// The same answer as [`indexed_xrefs_to`], from the `xref` facts.
+/// The same answer as [`indexed_xrefs_to`], from the `xref` facts: a target
+/// counts only when it is spelled as an address (`kind:0x...`), and the same
+/// reference recorded by two sources is one row.
 fn scanned_xrefs_to(
     store: &damsel_project::StoreHandle,
     to: u64,
@@ -308,7 +310,7 @@ fn scanned_xrefs_to(
             let from = u64::from_str_radix(object.key().trim_start_matches("0x"), 16).ok()?;
             let (_, target) = f.payload.split_once("|to=")?;
             let (_, addr) = target.split_once(':')?;
-            let target_addr = u64::from_str_radix(addr.trim_start_matches("0x"), 16).ok()?;
+            let target_addr = u64::from_str_radix(addr.strip_prefix("0x")?, 16).ok()?;
             (target_addr == to).then(|| {
                 (
                     from,
@@ -322,6 +324,7 @@ fn scanned_xrefs_to(
         })
         .collect();
     xrefs.sort_by_key(|(from, _)| *from);
+    xrefs.dedup();
     Ok(xrefs.into_iter().map(|(_, xref)| xref).collect())
 }
 
