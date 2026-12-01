@@ -533,6 +533,40 @@ fn a_call_pending_in_the_leader_is_not_lost_to_the_second_half() {
     assert_eq!(call(&log.events[0]).result, CallResult::Unfinished);
 }
 
+#[test]
+fn the_stack_after_a_second_half_belongs_to_it() {
+    let log = read_text(
+        "1.000000 +++ superseded by execve in pid 9 +++\n\
+         1.000001 <... execve resumed>) = 0 <0.000001>\n \
+         > /lib/libc.so.6(execve+0x5) [0x100]\n",
+        ParseLimits::default(),
+    )
+    .expect("log");
+    assert_eq!(log.orphan_frames, 0);
+    assert_eq!(log.events[1].frames.len(), 1);
+}
+
+#[test]
+fn first_halves_are_kept_only_as_many_as_events_may_be() {
+    let mut text = String::new();
+    for index in 0..10 {
+        text.push_str(&format!(
+            "1.00000{index} execve(\"a\", [], 0x1 /* 1 vars */ <pid changed to 5 ...>\n"
+        ));
+    }
+    let log = read_text(
+        &text,
+        ParseLimits {
+            events: 3,
+            ..ParseLimits::default()
+        },
+    )
+    .expect("log");
+    assert_eq!(log.unknown_lines, 0);
+    assert_eq!(log.events.len(), 3);
+    assert_eq!(log.dropped_events, 7);
+}
+
 // B10: overflow in a time.
 
 #[test]

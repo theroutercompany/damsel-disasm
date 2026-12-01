@@ -58,6 +58,14 @@ pub enum TraceError {
     },
 }
 
+fn class_names() -> String {
+    SYSCALL_CLASSES
+        .iter()
+        .map(|(class, _)| *class)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The `-e trace=` set for `classes`: class names from
 /// [`SYSCALL_CLASSES`], `all`, or names of single calls.
 pub fn trace_set(classes: &[String]) -> Result<Option<String>, TraceError> {
@@ -68,6 +76,14 @@ pub fn trace_set(classes: &[String]) -> Result<Option<String>, TraceError> {
             .map(str::trim)
             .filter(|name| !name.is_empty())
         {
+            if name == "none" {
+                // strace takes `none` and traces nothing; that is never
+                // what a trace is for.
+                return Err(TraceError::BadSyscalls(format!(
+                    "`none` traces nothing; name a class ({}, all) or the name of a system call",
+                    class_names()
+                )));
+            }
             if name == "all" {
                 return Ok(None);
             }
@@ -83,11 +99,7 @@ pub fn trace_set(classes: &[String]) -> Result<Option<String>, TraceError> {
             } else {
                 return Err(TraceError::BadSyscalls(format!(
                     "`{name}` is neither a class ({}, all) nor the name of a system call",
-                    SYSCALL_CLASSES
-                        .iter()
-                        .map(|(class, _)| *class)
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    class_names()
                 )));
             }
         }
@@ -250,17 +262,36 @@ pub fn read_logs(path: &Path, limits: ParseLimits) -> Result<StraceLog, TraceErr
         reader.logs_left_out((logs.len() - limits.logs) as u64);
         logs.truncate(limits.logs);
     }
-    for (tid, log) in logs {
-        let file = open_log(&log).map_err(|detail| TraceError::NoLogs {
+    for (position, (tid, log)) in logs.iter().enumerate() {
+        let file = open_log(log).map_err(|detail| TraceError::NoLogs {
             path: log.display().to_string(),
             detail,
         })?;
-        let _stopped = reader
-            .read_thread_log(tid, std::io::BufReader::new(file))
+        // Only a number for the note; a sparse file is as large as it says.
+        let size = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        let before = reader.bytes_read();
+        let stopped = reader
+            .read_thread_log(*tid, std::io::BufReader::new(file))
             .map_err(|source| TraceError::Log {
                 path: log.display().to_string(),
                 source,
             })?;
+        if stopped {
+            // The limit on bytes read ends the trace here: the logs after
+            // this one are not opened.
+            let read_here = reader.bytes_read().saturating_sub(before);
+            let mut unread_bytes = size.saturating_sub(read_here);
+            let mut unread_logs = 1u64;
+            for (_, later) in logs.iter().skip(position + 1) {
+                unread_logs = unread_logs.saturating_add(1);
+                let later_size = std::fs::symlink_metadata(later)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0);
+                unread_bytes = unread_bytes.saturating_add(later_size);
+            }
+            reader.reading_stopped(unread_logs, unread_bytes);
+            break;
+        }
     }
     Ok(reader.finish())
 }
