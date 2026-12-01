@@ -141,6 +141,13 @@ GitHub prerelease conventions:
   `closure #1 in foo`, `merged main.foo() -> ()`,
   `(extension in MyApp):__C.UIView.shake() -> ()`). A name the
   demangler cannot read stays mangled.
+- Mach-O string pass: a string it does not keep (an empty string, one
+  with a newline or tab, one that is not ASCII) no longer ends the
+  section; the strings after it are harvested. Before, everything after
+  the first such string in `__cstring` (or `__ustring`) was missing
+  from `strings`, the strings route and the navigation index. A last
+  string with no terminator before the section end is left out; it was
+  stored cut short.
 - ELF loader: the strings copied out of a file (symbol names with
   their versions, relocation names, dynamic strings, section names) are
   each bounded by twice the file size, and the reading to find their
