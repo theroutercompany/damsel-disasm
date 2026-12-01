@@ -75,8 +75,8 @@ fd33e4f22bf94f6f75b9bb33e2b99d5c3888a1a7fdc907dd13638f2aba816b66 malformed-trunc
 18ccbc63820072b0572926d566e99a375f2671685f2a7bfcaedf2457c8d42952 malformed-stub-reserved2
 39449cc22b5b090af7abd3b0b811e299827bc36bf4267ca8f32472616291d6a4 duplicate-symbol-ordinal
 30f9ba60c8f2cc7730d7ed6c2f919eca0496a06f052f305cb314a6effbfb5f46 swift-sample
-58120dc19f3b661c948c17f5ed65a0e29c3ae8d21c3dc0fe30a15c0a737b9a02 elf-aarch64-sample
-0456a50528daf51d04f0776c5db72c69069c1c871a1231d1931171e09102e46c elf-x86_64-sample
+9a1d33c320a81b62e23708a1ae7dc26f941493dec342fc5117e5d7e6ae7d31b1 elf-aarch64-sample
+ae7b29c6035ef0e71741c0bd651126f68a5e950467c6fc3960e3b1e84e29aa60 elf-x86_64-sample
 EOF
 }
 
@@ -262,10 +262,10 @@ check_fixtures() {
 #
 # The manifest hashes were produced with clang 18.1.3 and LLD 18.1.3.
 # Code generation and the linker's `.comment` depend on the toolchain
-# version: with another clang or lld version the fixtures are rebuilt
-# but the hash comparison is skipped with a notice. A host where clang
-# cannot link ELF (no ld.lld, as with Xcode's clang) skips this part
-# with a notice.
+# version: with another clang or lld version the fixtures are built but
+# not installed, with a notice, so the checked-in files stay as they
+# are. A host where clang cannot link ELF (no ld.lld, as with Xcode's
+# clang) skips this part with a notice.
 ELF_PINNED_CLANG="18.1.3"
 ELF_PINNED_LLD="18.1.3"
 
@@ -306,17 +306,17 @@ build_elf_fixtures() {
       return 0
     fi
   done
+  elf_clang_version="$(elf_tool_version "$elf_clang")"
+  elf_lld_version="$(elf_tool_version "$elf_lld")"
+  if [ "$elf_clang_version" != "$ELF_PINNED_CLANG" ] || [ "$elf_lld_version" != "$ELF_PINNED_LLD" ]; then
+    echo "notice: ELF fixtures not installed: built with clang ${elf_clang_version:-unknown} and lld ${elf_lld_version:-unknown}, but the manifest pins clang $ELF_PINNED_CLANG and lld $ELF_PINNED_LLD" >&2
+    rm -rf "$elf_tmp"
+    return 0
+  fi
   for elf_name in elf-aarch64-sample elf-x86_64-sample; do
     mv "$elf_tmp/$elf_name" "$BIN/$elf_name"
   done
   rm -rf "$elf_tmp"
-
-  elf_clang_version="$(elf_tool_version "$elf_clang")"
-  elf_lld_version="$(elf_tool_version "$elf_lld")"
-  if [ "$elf_clang_version" != "$ELF_PINNED_CLANG" ] || [ "$elf_lld_version" != "$ELF_PINNED_LLD" ]; then
-    echo "notice: ELF fixtures rebuilt with clang ${elf_clang_version:-unknown} and lld ${elf_lld_version:-unknown}; the manifest pins clang $ELF_PINNED_CLANG and lld $ELF_PINNED_LLD, so the hash check is skipped" >&2
-    return 0
-  fi
   elf_status=0
   for elf_name in elf-aarch64-sample elf-x86_64-sample; do
     expected_hash="$(print_manifest | awk -v n="$elf_name" '$2 == n { print $1 }')"
