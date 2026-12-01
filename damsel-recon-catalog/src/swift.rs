@@ -244,6 +244,17 @@ mod tests {
         assert!(!d.is_thunk); // generic function, not a thunk
     }
 
+    /// The vendored demangler ends the process on a failed `assert`, and
+    /// a malformed name can fail one. The workspace builds it with
+    /// asserts off; a build that does not must not call it.
+    #[test]
+    fn the_demangler_is_built_with_asserts_off() {
+        assert!(
+            cfg!(swift_demangler_asserts_off),
+            "the build did not confirm that the Swift demangler has asserts off"
+        );
+    }
+
     #[test]
     fn rejects_non_swift() {
         assert!(demangle("_main").is_none());
