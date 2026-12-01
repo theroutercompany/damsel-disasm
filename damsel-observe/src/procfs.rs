@@ -1,0 +1,267 @@
+//! Parsers for the Linux `/proc` text formats. Pure functions over text,
+//! so they build and test on every platform.
+
+use crate::model::{
+    Backing, BlockedSyscall, MemoryRegion, Permissions, ThreadActivity, ThreadState,
+};
+
+/// A line of kernel text that does not have the documented shape.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{file} line {line}: {reason}")]
+pub struct ProcfsParseError {
+    /// Which format: `maps`, `stat` or `syscall`.
+    pub file: &'static str,
+    /// 1-based line number.
+    pub line: usize,
+    pub reason: String,
+}
+
+/// The fields of `/proc/<pid>/task/<tid>/stat` this crate uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadStat {
+    pub tid: u32,
+    pub name: String,
+    pub state: ThreadState,
+    pub user_ticks: u64,
+    pub system_ticks: u64,
+    pub minor_faults: u64,
+    pub major_faults: u64,
+}
+
+/// Context switch counts from `/proc/<pid>/task/<tid>/status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ContextSwitches {
+    pub voluntary: Option<u64>,
+    pub involuntary: Option<u64>,
+}
+
+fn error(file: &'static str, line: usize, reason: impl Into<String>) -> ProcfsParseError {
+    ProcfsParseError {
+        file,
+        line,
+        reason: reason.into(),
+    }
+}
+
+fn parse_hex(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(text, 16).ok()
+}
+
+/// A `0x`-prefixed hex number, as `/proc/<pid>/syscall` prints them.
+fn parse_prefixed_hex(text: &str) -> Option<u64> {
+    parse_hex(text.strip_prefix("0x")?)
+}
+
+fn parse_decimal(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// Parse `/proc/<pid>/maps`.
+///
+/// One region per line, in the kernel's order (ascending addresses). A
+/// line that does not have the documented shape is an error that names
+/// the line: a partly understood map would give wrong addresses.
+pub fn parse_maps(text: &str) -> Result<Vec<MemoryRegion>, ProcfsParseError> {
+    text.lines()
+        .enumerate()
+        .map(|(index, line)| {
+            parse_maps_line(line).map_err(|reason| error("maps", index + 1, reason))
+        })
+        .collect()
+}
+
+fn parse_maps_line(line: &str) -> Result<MemoryRegion, String> {
+    let mut rest = line;
+    let mut field = |name: &str| -> Result<&str, String> {
+        let (value, tail) = rest.split_once(' ').unwrap_or((rest, ""));
+        if value.is_empty() {
+            return Err(format!("missing {name}"));
+        }
+        rest = tail;
+        Ok(value)
+    };
+    let range = field("address range")?;
+    let permissions = field("permissions")?;
+    let offset = field("offset")?;
+    let device = field("device")?;
+    let inode = field("inode")?;
+    // The name is padded with spaces on the left and may hold spaces.
+    let name = rest.trim_start_matches(' ');
+
+    let (start, end) = range
+        .split_once('-')
+        .and_then(|(start, end)| Some((parse_hex(start)?, parse_hex(end)?)))
+        .ok_or_else(|| format!("bad address range {range:?}"))?;
+    if start >= end {
+        return Err(format!("empty or reversed address range {range:?}"));
+    }
+    let permissions = parse_permissions(permissions)
+        .ok_or_else(|| format!("bad permissions {permissions:?}"))?;
+    let offset = parse_hex(offset).ok_or_else(|| format!("bad offset {offset:?}"))?;
+    let inode = parse_decimal(inode).ok_or_else(|| format!("bad inode {inode:?}"))?;
+
+    let (name, deleted) = match name.strip_suffix(" (deleted)") {
+        Some(name) => (name, true),
+        None => (name, false),
+    };
+    Ok(MemoryRegion {
+        start,
+        end,
+        permissions,
+        offset,
+        device: device.to_string(),
+        inode,
+        backing: backing_of(name),
+        deleted,
+    })
+}
+
+fn parse_permissions(text: &str) -> Option<Permissions> {
+    let &[read, write, execute, sharing] = text.as_bytes() else {
+        return None;
+    };
+    let flag = |byte: u8, set: u8| match byte {
+        b'-' => Some(false),
+        byte if byte == set => Some(true),
+        _ => None,
+    };
+    Some(Permissions {
+        read: flag(read, b'r')?,
+        write: flag(write, b'w')?,
+        execute: flag(execute, b'x')?,
+        shared: match sharing {
+            b's' => true,
+            b'p' => false,
+            _ => return None,
+        },
+    })
+}
+
+fn backing_of(name: &str) -> Backing {
+    match name {
+        "" => Backing::Anonymous,
+        "[heap]" => Backing::Heap,
+        "[stack]" => Backing::Stack,
+        "[vdso]" | "[vsyscall]" | "[vectors]" | "[sigpage]" => Backing::Kernel(name.to_string()),
+        name if name.starts_with("[vvar") => Backing::Kernel(name.to_string()),
+        // The kernel writes a newline in a path as `\012`.
+        name if name.starts_with('/') => Backing::File(name.replace("\\012", "\n")),
+        name => Backing::Named(name.to_string()),
+    }
+}
+
+/// Parse `/proc/<pid>/task/<tid>/stat`.
+///
+/// The thread name sits in parentheses and may itself hold spaces and
+/// parentheses, so the name ends at the last `)` of the text.
+pub fn parse_thread_stat(text: &str) -> Result<ThreadStat, ProcfsParseError> {
+    parse_thread_stat_line(text.trim_end_matches('\n')).map_err(|reason| error("stat", 1, reason))
+}
+
+fn parse_thread_stat_line(text: &str) -> Result<ThreadStat, String> {
+    let open = text.find('(').ok_or("no '(' before the thread name")?;
+    let close = text.rfind(')').ok_or("no ')' after the thread name")?;
+    if close < open {
+        return Err("no thread name in parentheses".to_string());
+    }
+    let tid = text[..open].trim_end_matches(' ');
+    let tid = parse_decimal(tid)
+        .and_then(|tid| u32::try_from(tid).ok())
+        .ok_or_else(|| format!("bad thread id {tid:?}"))?;
+    let name = text[open + 1..close].to_string();
+
+    // Fields after the name, counted from the state (field 3 of the file).
+    let fields: Vec<&str> = text[close + 1..].split_ascii_whitespace().collect();
+    let number = |index: usize, what: &str| -> Result<u64, String> {
+        let field = fields.get(index).ok_or_else(|| format!("missing {what}"))?;
+        parse_decimal(field).ok_or_else(|| format!("bad {what} {field:?}"))
+    };
+    let state = match fields.first().map(|field| field.as_bytes()) {
+        Some(&[letter]) => thread_state(letter as char),
+        Some(_) => return Err(format!("bad state {:?}", fields[0])),
+        None => return Err("missing state".to_string()),
+    };
+    Ok(ThreadStat {
+        tid,
+        name,
+        state,
+        minor_faults: number(7, "minor fault count")?,
+        major_faults: number(9, "major fault count")?,
+        user_ticks: number(11, "user time")?,
+        system_ticks: number(12, "system time")?,
+    })
+}
+
+fn thread_state(letter: char) -> ThreadState {
+    match letter {
+        'R' => ThreadState::Running,
+        'S' => ThreadState::Sleeping,
+        'D' => ThreadState::Uninterruptible,
+        'T' => ThreadState::Stopped,
+        't' => ThreadState::TracingStop,
+        'Z' => ThreadState::Zombie,
+        'X' | 'x' => ThreadState::Dead,
+        'I' => ThreadState::Idle,
+        other => ThreadState::Other(other),
+    }
+}
+
+/// Read the context switch counts out of `/proc/<pid>/task/<tid>/status`.
+/// A count the text does not hold stays `None`.
+pub fn parse_context_switches(text: &str) -> ContextSwitches {
+    let count = |key: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))
+            .and_then(|value| parse_decimal(value.trim()))
+    };
+    ContextSwitches {
+        voluntary: count("voluntary_ctxt_switches"),
+        involuntary: count("nonvoluntary_ctxt_switches"),
+    }
+}
+
+/// Parse `/proc/<pid>/task/<tid>/syscall`.
+///
+/// Three shapes: `running`; `-1 <sp> <pc>` for a thread that is off the
+/// CPU outside a system call; and `<number> <six arguments> <sp> <pc>`
+/// for a thread blocked in one.
+pub fn parse_syscall(text: &str) -> Result<ThreadActivity, ProcfsParseError> {
+    parse_syscall_line(text.trim_end_matches('\n')).map_err(|reason| error("syscall", 1, reason))
+}
+
+fn parse_syscall_line(text: &str) -> Result<ThreadActivity, String> {
+    if text == "running" {
+        return Ok(ThreadActivity::Running);
+    }
+    let fields: Vec<&str> = text.split(' ').collect();
+    let hex = |index: usize| -> Result<u64, String> {
+        parse_prefixed_hex(fields[index]).ok_or_else(|| format!("bad value {:?}", fields[index]))
+    };
+    match fields.as_slice() {
+        ["-1", _, _] => Ok(ThreadActivity::OutsideSyscall {
+            stack_pointer: hex(1)?,
+            program_counter: hex(2)?,
+        }),
+        [number, _, _, _, _, _, _, _, _] => {
+            let number = parse_decimal(number)
+                .ok_or_else(|| format!("bad system call number {number:?}"))?;
+            let mut arguments = [0u64; 6];
+            for (index, argument) in arguments.iter_mut().enumerate() {
+                *argument = hex(index + 1)?;
+            }
+            Ok(ThreadActivity::InSyscall(BlockedSyscall {
+                number,
+                arguments,
+                stack_pointer: hex(7)?,
+                program_counter: hex(8)?,
+            }))
+        }
+        _ => Err(format!("expected 3 or 9 fields, found {}", fields.len())),
+    }
+}
