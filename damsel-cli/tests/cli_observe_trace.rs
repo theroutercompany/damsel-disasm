@@ -8,8 +8,16 @@
 //! text sits at file offset 0x1000 but address 0x11000, so a file
 //! offset (what strace prints) and a static address differ.
 //!
-//! These tests need `strace` with stack support. Where it is missing
-//! they are skipped with a message, except in CI, where they fail.
+//! These tests need `strace`. Where it is missing they are skipped
+//! with a message, except in CI, where they fail: the job installs it.
+//!
+//! The tests that assert a calling function also need a strace built
+//! with stack support (`-k`). Ubuntu's arm64 package is built without
+//! it, so there they are skipped with a message, in CI too, and
+//! `a_strace_without_stack_support_still_reports_the_flip_and_says_so`
+//! covers what a user of such a strace gets. That test runs everywhere:
+//! it puts a stand-in in front of the real strace that reports no
+//! stack support.
 
 #![cfg(unix)]
 
@@ -400,26 +408,48 @@ mod run {
             .expect("make the test program executable");
     }
 
-    /// Whether strace is here and prints stacks. In CI a missing strace
-    /// fails the test: the job installs it.
-    fn strace_with_stacks() -> bool {
-        let found = std::process::Command::new("strace").arg("-V").output();
-        let why = match found {
-            Ok(output) => {
-                let text = String::from_utf8_lossy(&output.stdout);
-                if text.contains("stack-trace=") {
-                    return true;
-                }
-                "strace was built without stack support"
-            }
-            Err(_) => "strace is not on PATH",
+    /// The real `strace` on PATH, and whether it prints stacks. In CI a
+    /// missing strace fails the test: the job installs it.
+    fn strace() -> Option<(PathBuf, bool)> {
+        let found = std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("strace"))
+                .find(|candidate| {
+                    std::fs::metadata(candidate)
+                        .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
+                })
+        });
+        let Some(found) = found else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "strace is not on PATH; CI installs strace for these tests"
+            );
+            eprintln!("skipped: strace is not on PATH");
+            return None;
         };
-        assert!(
-            std::env::var_os("CI").is_none(),
-            "{why}; CI installs strace for these tests"
-        );
-        eprintln!("skipped: {why}");
-        false
+        let version = std::process::Command::new(&found)
+            .arg("-V")
+            .output()
+            .expect("run strace -V");
+        let stacks = String::from_utf8_lossy(&version.stdout).contains("stack-trace=");
+        Some((found, stacks))
+    }
+
+    /// Whether strace is here and prints stacks. A strace built without
+    /// stack support cannot show a caller, in CI or anywhere else, so
+    /// the tests of callers are skipped on it with a message.
+    fn strace_with_stacks() -> bool {
+        match strace() {
+            Some((_, true)) => true,
+            Some((path, false)) => {
+                eprintln!(
+                    "skipped: {} was built without stack support",
+                    path.display()
+                );
+                false
+            }
+            None => false,
+        }
     }
 
     fn trace(program: &Path, more: &[&std::ffi::OsStr]) -> Value {
@@ -492,6 +522,80 @@ mod run {
             )),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_strace_without_stack_support_still_reports_the_flip_and_says_so() {
+        let _alone = alone();
+        let Some((real, _)) = strace() else {
+            return;
+        };
+        let dir = work_dir("no-stacks");
+        let program = dir.join("unpacker");
+        write_program(&program);
+
+        // A stand-in first on PATH: it answers `-V` as a strace built
+        // without stack support does and is the real strace otherwise.
+        let stand_in = dir.join("bin");
+        std::fs::create_dir(&stand_in).expect("create the stand-in directory");
+        std::fs::write(
+            stand_in.join("strace"),
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = -V ]; then\n  echo 'strace -- version 6.8'\n  echo 'Optional features enabled: (none)'\n  exit 0\nfi\nexec '{}' \"$@\"\n",
+                real.display()
+            ),
+        )
+        .expect("write the stand-in");
+        set_mode(&stand_in.join("strace"), 0o755);
+        let mut path = vec![stand_in];
+        path.extend(std::env::split_paths(
+            &std::env::var_os("PATH").expect("PATH"),
+        ));
+        let path = std::env::join_paths(path).expect("PATH with the stand-in");
+
+        let report = json_of(
+            damsel()
+                .env("PATH", &path)
+                .args(["observe", "trace", "--format", "json", "--"])
+                .arg(&program),
+        );
+        assert_eq!(report["run"]["exit_status"], 0, "{report:#}");
+        assert_eq!(report["run"]["stacks"], false);
+        let alarms = report["alarms"].as_array().expect("alarms");
+        assert_eq!(alarms.len(), 1, "{report:#}");
+        assert_eq!(
+            alarms[0]["kinds"],
+            serde_json::json!(["writable_to_executable", "executable_without_file"])
+        );
+        assert_eq!(alarms[0]["before"], "rw-");
+        assert_eq!(alarms[0]["protection"], "r-x");
+        let event = &report["events"][alarms[0]["event"].as_u64().expect("event") as usize];
+        assert_eq!(event["name"], "mprotect", "{event:#}");
+        assert_eq!(event["caller"], Value::Null, "{event:#}");
+        for event in report["events"].as_array().expect("events") {
+            assert!(
+                event["frames"].as_array().is_none_or(Vec::is_empty),
+                "{event:#}"
+            );
+        }
+        let notes = report["notes"].as_array().expect("notes");
+        assert!(
+            notes.iter().any(|note| note
+                .as_str()
+                .is_some_and(|note| note.contains("built without stack support"))),
+            "{notes:?}"
+        );
+
+        let text = damsel()
+            .env("PATH", &path)
+            .args(["observe", "trace", "--"])
+            .arg(&program)
+            .output()
+            .expect("run damsel-cli");
+        let text = String::from_utf8_lossy(&text.stdout);
+        assert!(text.contains("writable_to_executable"), "{text}");
+        assert!(text.contains("built without stack support"), "{text}");
+        assert!(!text.contains("unpack_here"), "{text}");
     }
 
     #[test]
