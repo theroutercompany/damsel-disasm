@@ -120,6 +120,176 @@ impl TypeHints {
     }
 }
 
+thread_local! {
+    /// Argument registers that no longer hold their argument at the
+    /// statement being rendered (bits as in `argument_register_bit`).
+    static STALE_ARGUMENTS: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+}
+
+/// The bit of the argument register that `register` is, or is a part
+/// of: arm64 `x0`-`x7` with their `w` halves, and the six x86_64
+/// System V registers with their narrower names.
+fn argument_register_bit(register: &str) -> Option<u16> {
+    let index = match register {
+        "x0" | "w0" => 0,
+        "x1" | "w1" => 1,
+        "x2" | "w2" => 2,
+        "x3" | "w3" => 3,
+        "x4" | "w4" => 4,
+        "x5" | "w5" => 5,
+        "x6" | "w6" => 6,
+        "x7" | "w7" => 7,
+        "rdi" | "edi" | "di" | "dil" => 8,
+        "rsi" | "esi" | "si" | "sil" => 9,
+        "rdx" | "edx" | "dx" | "dl" | "dh" => 10,
+        "rcx" | "ecx" | "cx" | "cl" | "ch" => 11,
+        "r8" | "r8d" | "r8w" | "r8b" => 12,
+        "r9" | "r9d" | "r9w" | "r9b" => 13,
+        _ => return None,
+    };
+    Some(1 << index)
+}
+
+/// Argument registers that `statement` writes. A call may change every
+/// one of them: they are not kept across calls.
+fn argument_registers_written(statement: &IrStatement) -> u16 {
+    match statement {
+        IrStatement::Assign { destination, .. } | IrStatement::Load { destination, .. } => {
+            argument_register_bit(destination).unwrap_or(0)
+        }
+        IrStatement::Call { .. } => u16::MAX,
+        IrStatement::Store { .. } | IrStatement::Unknown { .. } => 0,
+    }
+}
+
+/// For each block, the argument registers that may have been written
+/// on some path from the function entry to the start of the block. In
+/// such a block the register is not known to hold the argument.
+///
+/// A branch into the middle of a block counts as an edge to that block,
+/// so the whole block sees what the branch brings. A block that no path
+/// from the entry reaches (a jump-table case, code after an indirect
+/// jump) is entered from somewhere unknown, so every argument register
+/// counts as written there.
+fn stale_arguments_at_entry(function: &IrFunction) -> std::collections::BTreeMap<usize, u16> {
+    let count = function.blocks.len();
+    let index_at: std::collections::BTreeMap<u64, usize> = function
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| (block.start_address, index))
+        .collect();
+    // The block that holds `address`: the last one that starts at or
+    // before it.
+    // No instruction is longer than 15 bytes, so an address at or past
+    // this one is outside the function for certain.
+    let outside_from = function
+        .entry_address
+        .saturating_add(15u64.saturating_mul(function.instruction_count as u64));
+    let containing = |address: &u64| {
+        index_at
+            .range(..=*address)
+            .next_back()
+            .filter(|_| *address < outside_from)
+            .map(|(_, index)| *index)
+    };
+    let written: Vec<u16> = function
+        .blocks
+        .iter()
+        .map(|block| {
+            block.statements.iter().fold(0, |bits, statement| {
+                bits | argument_registers_written(statement)
+            })
+        })
+        .collect();
+    let successors: Vec<Vec<usize>> = function
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| match &block.terminator {
+            IrTerminator::Return | IrTerminator::Trap => Vec::new(),
+            IrTerminator::Branch(target) => containing(target).into_iter().collect(),
+            IrTerminator::CondBranch {
+                taken, fallthrough, ..
+            } => containing(taken)
+                .into_iter()
+                .chain(containing(fallthrough))
+                .collect(),
+            // No hard end: the code runs on into the next block.
+            IrTerminator::WindowEnd | IrTerminator::Unknown { .. } => (index + 1 < count)
+                .then_some(index + 1)
+                .into_iter()
+                .collect(),
+        })
+        .collect();
+    // Only a block the entry reaches starts with nothing written.
+    let entry = index_at.get(&function.entry_address).copied().unwrap_or(0);
+    let mut reached = vec![false; count];
+    let mut stack = Vec::new();
+    if count > 0 {
+        reached[entry] = true;
+        stack.push(entry);
+    }
+    while let Some(index) = stack.pop() {
+        for successor in &successors[index] {
+            if !reached[*successor] {
+                reached[*successor] = true;
+                stack.push(*successor);
+            }
+        }
+    }
+    let mut at_entry: Vec<u16> = reached
+        .iter()
+        .map(|reached| if *reached { 0 } else { u16::MAX })
+        .collect();
+    // The last block has no known end: a branch to an address past its
+    // start that is not outside for certain may land inside it or
+    // not. Nothing is known about the registers in that block then.
+    if let Some((last_start, last)) = index_at.iter().next_back() {
+        let past_start = |target: &u64| target > last_start && *target < outside_from;
+        let unknown_entry = function.blocks.iter().any(|block| match &block.terminator {
+            IrTerminator::Branch(target) => past_start(target),
+            IrTerminator::CondBranch {
+                taken, fallthrough, ..
+            } => past_start(taken) || past_start(fallthrough),
+            _ => false,
+        });
+        if unknown_entry {
+            at_entry[*last] = u16::MAX;
+        }
+    }
+    let mut queued = vec![true; count];
+    let mut work: std::collections::VecDeque<usize> = (0..count).collect();
+    while let Some(index) = work.pop_front() {
+        queued[index] = false;
+        let at_exit = at_entry[index] | written[index];
+        for successor in &successors[index] {
+            if at_entry[*successor] | at_exit != at_entry[*successor] {
+                at_entry[*successor] |= at_exit;
+                if !queued[*successor] {
+                    queued[*successor] = true;
+                    work.push_back(*successor);
+                }
+            }
+        }
+    }
+    function
+        .blocks
+        .iter()
+        .zip(at_entry)
+        .map(|(block, bits)| (block.id, bits))
+        .collect()
+}
+
+/// `render_statement` with the argument registers in `stale` printed
+/// under their machine names.
+fn render_statement_at(statement: &IrStatement, stale: u16) -> (String, Vec<String>) {
+    STALE_ARGUMENTS.with(|cell| cell.set(stale));
+    let rendered = render_statement(statement);
+    STALE_ARGUMENTS.with(|cell| cell.set(0));
+    rendered
+}
+
 fn is_objc_context() -> bool {
     OBJC_CONTEXT.with(|c| c.get())
 }
@@ -163,41 +333,104 @@ pub fn render_pseudocode_with_loops(
     name: Option<&str>,
     diamonds: &[crate::structure::Diamond],
 ) -> Pseudocode {
-    let loops = crate::structure::find_loops(function);
-    let natural = crate::structure::find_natural_loops(function);
-    let (mut pseudocode, block_starts) = render_pseudocode_impl(function, name, diamonds);
+    let (mut pseudocode, mut block_starts) = render_pseudocode_impl(function, name, diamonds);
 
-    // do-while: a natural loop whose back edge is the header's own
-    // CondBranch renders `} while (cond);`. Other back edges get their
-    // specific goto annotated in place.
-    for line in &mut pseudocode.lines {
-        let Some((taken, _fall)) = parse_goto_branch(&line.text) else {
+    // The first block at each address, to read its terminator.
+    let mut block_at: std::collections::BTreeMap<u64, usize> = Default::default();
+    for (position, block) in function.blocks.iter().enumerate() {
+        block_at.entry(block.start_address).or_insert(position);
+    }
+    // The block that printed the current line: the last block that
+    // starts at or before it, as a count of the entries of
+    // `block_starts` that do. The lines go in order, so it only grows.
+    let mut started = 0;
+
+    // A block whose own conditional branch goes back to its start is a
+    // do-while when the code after the loop is the next block in the
+    // listing. Any other jump to an address at or before the block it is
+    // in is marked as a loop back.
+    // (first line of the block, its branch line, condition text, address)
+    let mut do_whiles: Vec<(usize, usize, String, u64)> = Vec::new();
+    for index in 0..pseudocode.lines.len() {
+        let text = &pseudocode.lines[index].text;
+        while started < block_starts.len() && block_starts[started].1 <= index {
+            started += 1;
+        }
+        let Some(owner) = started.checked_sub(1) else {
+            continue;
+        };
+        let (block_address, first_line) = block_starts[owner];
+        let Some((taken, fallthrough)) = parse_goto_branch(text) else {
             // Bare `goto sub_X;` lines (Branch terminators).
-            if let Some(address) = parse_goto_target(&line.text) {
-                if loops.iter().any(|l| l.to_address == address) {
-                    line.text = line.text.replace(
-                        &format!("goto sub_{address:x};"),
-                        &format!("goto sub_{address:x}; /* loop back */"),
-                    );
-                }
+            if let Some(address) = parse_goto_target(text)
+                && address <= block_address
+            {
+                pseudocode.lines[index].text = text.replace(
+                    &format!("goto sub_{address:x};"),
+                    &format!("goto sub_{address:x}; /* loop back */"),
+                );
             }
             continue;
         };
-        if let Some(natural_loop) = natural
-            .iter()
-            .find(|l| l.back_edge_from == l.header_block && l.to_address == taken)
-        {
-            if let Some(condition) = &natural_loop.condition {
-                let text = crate::structure::render_condition_text(condition);
-                line.text = format!("}} while ({text});");
-                continue;
+        if taken > block_address {
+            continue;
+        }
+        // Every entry from `started` on begins after this line.
+        let next_in_listing = block_starts.get(started).map(|(address, _)| *address);
+        let own_branch = block_at
+            .get(&block_address)
+            .map(|position| &function.blocks[*position])
+            .and_then(|block| match &block.terminator {
+                IrTerminator::CondBranch {
+                    condition,
+                    taken: block_taken,
+                    fallthrough: block_fallthrough,
+                } if *block_taken == taken && *block_fallthrough == fallthrough => {
+                    Some(condition_text(function, block.id, condition))
+                }
+                _ => None,
+            });
+        match own_branch {
+            Some(condition) if taken == block_address && next_in_listing == Some(fallthrough) => {
+                do_whiles.push((first_line, index, condition, block_address));
+            }
+            _ => {
+                pseudocode.lines[index].text = text.replace(
+                    &format!("goto sub_{taken:x};"),
+                    &format!("goto sub_{taken:x}; /* loop back */"),
+                );
             }
         }
-        if loops.iter().any(|l| l.to_address == taken) {
-            line.text = line.text.replace(
-                &format!("goto sub_{taken:x};"),
-                &format!("goto sub_{taken:x}; /* loop back */"),
-            );
+    }
+    if !do_whiles.is_empty() {
+        // Line of each `do {`, in rising order, with the block address.
+        let mut openings: Vec<(usize, u64)> = Vec::with_capacity(do_whiles.len());
+        for (first_line, branch_line, condition, block_address) in do_whiles {
+            pseudocode.lines[branch_line].text = format!("}} while ({condition});");
+            for line in &mut pseudocode.lines[first_line..branch_line] {
+                line.indent += 1;
+            }
+            openings.push((first_line, block_address));
+        }
+        // One pass puts every `do {` line in.
+        let old_lines = std::mem::take(&mut pseudocode.lines);
+        let mut lines = Vec::with_capacity(old_lines.len() + openings.len());
+        let mut next_opening = openings.iter().peekable();
+        for (index, line) in old_lines.into_iter().enumerate() {
+            if let Some((_, block_address)) = next_opening.next_if(|(at, _)| *at == index) {
+                lines.push(PseudocodeLine {
+                    indent: 1,
+                    text: "do {".to_string(),
+                    source_addresses: vec![*block_address],
+                    warnings: Vec::new(),
+                });
+            }
+            lines.push(line);
+        }
+        pseudocode.lines = lines;
+        // A block start moves down by the `do {` lines put in above it.
+        for (_, line) in &mut block_starts {
+            *line += openings.partition_point(|(at, _)| *at < *line);
         }
     }
     label_goto_targets(&mut pseudocode, &block_starts);
@@ -250,23 +483,30 @@ fn label_goto_targets(pseudocode: &mut Pseudocode, block_starts: &[(u64, usize)]
             }
         }
     }
-    // Insert from the end so the earlier indices stay valid.
+    // One pass puts every label in, above the line its block starts
+    // at; labels that share a line go in address order.
     let mut inserts: Vec<(usize, u64)> = labelled
         .into_iter()
         .map(|(address, index)| (index, address))
         .collect();
-    inserts.sort_unstable_by(|a, b| b.cmp(a));
-    for (index, address) in inserts {
-        pseudocode.lines.insert(
-            index,
-            PseudocodeLine {
-                indent: 0,
-                text: format!("L_{address:x}:"),
-                source_addresses: vec![address],
-                warnings: Vec::new(),
-            },
-        );
+    inserts.sort_unstable();
+    let label = |address: u64| PseudocodeLine {
+        indent: 0,
+        text: format!("L_{address:x}:"),
+        source_addresses: vec![address],
+        warnings: Vec::new(),
+    };
+    let old_lines = std::mem::take(&mut pseudocode.lines);
+    let mut lines = Vec::with_capacity(old_lines.len() + inserts.len());
+    let mut next_insert = inserts.into_iter().peekable();
+    for (index, line) in old_lines.into_iter().enumerate() {
+        while let Some((_, address)) = next_insert.next_if(|(at, _)| *at <= index) {
+            lines.push(label(address));
+        }
+        lines.push(line);
     }
+    lines.extend(next_insert.map(|(_, address)| label(address)));
+    pseudocode.lines = lines;
 }
 
 fn parse_goto_branch(text: &str) -> Option<(u64, u64)> {
@@ -298,6 +538,7 @@ fn render_pseudocode_impl(
 ) -> (Pseudocode, Vec<(u64, usize)>) {
     // (block address, index of the first line the block renders).
     let mut block_starts: Vec<(u64, usize)> = Vec::new();
+    let stale_at_entry = stale_arguments_at_entry(function);
     let mut lines = vec![PseudocodeLine {
         indent: 0,
         text: format!(
@@ -315,11 +556,42 @@ fn render_pseudocode_impl(
         rendered_blocks.insert(diamond.else_block);
     }
 
-    for block in &function.blocks {
+    // The first diamond of each cond block.
+    let mut diamond_of: std::collections::BTreeMap<usize, &crate::structure::Diamond> =
+        Default::default();
+    for diamond in diamonds {
+        diamond_of.entry(diamond.cond_block).or_insert(diamond);
+    }
+
+    for (position, block) in function.blocks.iter().enumerate() {
         // Diamond cond block: structured if/else with arm bodies.
-        if let Some(diamond) = diamonds.iter().find(|d| d.cond_block == block.id) {
+        if let Some(diamond) = diamond_of.get(&block.id).copied() {
             block_starts.push((block.start_address, lines.len()));
-            let condition_text = crate::structure::render_condition_text(&diamond.condition);
+            // The block's own statements run before its branch, so
+            // they come before the `if`.
+            let mut stale = stale_at_entry.get(&block.id).copied().unwrap_or(0);
+            for statement in &block.statements {
+                let stale_before = stale;
+                stale |= argument_registers_written(statement);
+                if crate::ir::elided_instruction(statement).is_some() {
+                    continue;
+                }
+                let (text, warnings) = render_statement_at(statement, stale_before);
+                lines.push(PseudocodeLine {
+                    indent: 1,
+                    text,
+                    source_addresses: vec![block.start_address],
+                    warnings,
+                });
+            }
+            // The same text as the branch has outside an if/else, so
+            // a compare-and-branch keeps its register test.
+            let condition_text = match &block.terminator {
+                IrTerminator::CondBranch { condition, .. } => {
+                    condition_text(function, block.id, condition)
+                }
+                _ => crate::structure::render_condition_text(&diamond.condition),
+            };
             lines.push(PseudocodeLine {
                 indent: 1,
                 text: format!("if ({condition_text}) {{"),
@@ -336,13 +608,16 @@ fn render_pseudocode_impl(
                         warnings: Vec::new(),
                     });
                 }
-                if let Some(arm) = function.blocks.iter().find(|b| b.id == arm_id) {
+                if let Some(arm) = crate::structure::block_by_id(function, arm_id) {
                     block_starts.push((arm.start_address, lines.len()));
+                    let mut stale = stale_at_entry.get(&arm.id).copied().unwrap_or(0);
                     for statement in &arm.statements {
+                        let stale_before = stale;
+                        stale |= argument_registers_written(statement);
                         if crate::ir::elided_instruction(statement).is_some() {
                             continue;
                         }
-                        let (text, warnings) = render_statement(statement);
+                        let (text, warnings) = render_statement_at(statement, stale_before);
                         let mut source = vec![arm.start_address];
                         match statement {
                             IrStatement::Call { site, .. } | IrStatement::Unknown { site, .. } => {
@@ -365,18 +640,19 @@ fn render_pseudocode_impl(
                 source_addresses: vec![block.start_address],
                 warnings: Vec::new(),
             });
-            // The cond block's own statements rendered below continue
-            // through the normal path; skip re-rendering its goto line.
-            for statement in &block.statements {
-                if crate::ir::elided_instruction(statement).is_some() {
-                    continue;
-                }
-                let (text, warnings) = render_statement(statement);
+            // Both arms end in a jump to the merge block. When that
+            // block is the next one in the listing the code falls
+            // into it; when another block comes first, say the jump.
+            let next_in_listing = function.blocks[position + 1..]
+                .iter()
+                .find(|later| !rendered_blocks.contains(&later.id))
+                .map(|later| later.start_address);
+            if next_in_listing != Some(diamond.merge_address) {
                 lines.push(PseudocodeLine {
                     indent: 1,
-                    text,
+                    text: format!("goto sub_{:x};", diamond.merge_address),
                     source_addresses: vec![block.start_address],
-                    warnings,
+                    warnings: Vec::new(),
                 });
             }
             continue;
@@ -385,11 +661,14 @@ fn render_pseudocode_impl(
             continue;
         }
         block_starts.push((block.start_address, lines.len()));
+        let mut stale = stale_at_entry.get(&block.id).copied().unwrap_or(0);
         for statement in &block.statements {
+            let stale_before = stale;
+            stale |= argument_registers_written(statement);
             if crate::ir::elided_instruction(statement).is_some() {
                 continue;
             }
-            let (text, warnings) = render_statement(statement);
+            let (text, warnings) = render_statement_at(statement, stale_before);
             let mut source = vec![block.start_address];
             match statement {
                 IrStatement::Call { site, .. } | IrStatement::Unknown { site, .. } => {
@@ -574,8 +853,11 @@ fn render_condition(condition: &crate::ir::IrCondition) -> String {
             bit,
         } => match bit {
             None => format!("{register} {} 0", if *nonzero { "!=" } else { "==" }),
+            // The mask as a constant: `1 << bit` read as C shifts an
+            // `int`, which is wrong from bit 31 up.
             Some(bit) => format!(
-                "({register} & (1 << {bit})) {} 0",
+                "({register} & {:#x}) {} 0",
+                1u64.checked_shl(*bit).unwrap_or(0),
                 if *nonzero { "!=" } else { "==" }
             ),
         },
@@ -586,7 +868,14 @@ fn render_expr(expression: &IrExpr) -> String {
     match expression {
         IrExpr::Value(IrValue::Const(value)) => format!("{value:#x}"),
         IrExpr::Value(IrValue::Register(register)) => {
-            abi_register_name(register, is_objc_context())
+            // An argument register that was written, or that a call may
+            // have changed, no longer holds the argument.
+            let stale = STALE_ARGUMENTS.with(|cell| cell.get());
+            if argument_register_bit(register).is_some_and(|bit| stale & bit != 0) {
+                register.clone()
+            } else {
+                abi_register_name(register, is_objc_context())
+            }
         }
         IrExpr::Value(IrValue::Unknown(what)) => format!("unknown({what})"),
         IrExpr::BinOp { op, lhs, rhs } => {

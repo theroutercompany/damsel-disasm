@@ -10,6 +10,12 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- ELF function recovery from the entry point: the entry point of an
+  ELF file is a function seed (`entry_point`) when no symbol or
+  `.eh_frame` entry names it, and the target of a direct call from a
+  recovered function is a function seed (`call_target`) when nothing
+  else covers it. A program with no symbol table and no `.eh_frame`,
+  with or without section headers, now gets functions and bounds.
 - Pseudocode labels: a `goto` that stays inside the function reads
   `goto L_<address>;` and the listing has one `L_<address>:` line where
   that block starts. A `goto` that still reads `sub_<address>` goes to
@@ -114,6 +120,34 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
+- Pseudocode rendering time now grows about linearly with the number
+  of basic blocks. A function of 32,000 one-instruction blocks renders
+  in under 0.1 s where it took 3 to 5 s; the text is unchanged.
+- Pseudocode names an argument register `argN` only while it still
+  holds the incoming argument. After a write to it, or after a call,
+  it is printed under its machine name (`x0`, `rdi`), so a value
+  computed in the function no longer reads as a parameter.
+- Pseudocode bit tests print the mask as a constant
+  (`(x0 & 0x10000000000) == 0`); `1 << 40` and `1 << 31` shift an `int`
+  too far when read as C.
+- Pseudocode loops: a block that loops on itself is printed as
+  `do {` ... `} while (cond);` with the opening line (it was missing),
+  the body indented, and the register test of a compare-and-branch as
+  the condition (it read `flags:compare-branch`). A loop that is
+  entered by a jump is a do-while too, with its label before the `do`.
+  A forward jump to a loop is no longer marked `/* loop back */`.
+- Pseudocode if/else on a compare-and-branch (arm64 `cbz`, `cbnz`,
+  `tbz`, `tbnz`; x86_64 `jrcxz`, `jecxz`, `loop`, and `dec` followed by
+  `jne`): the condition shows the register test (`w0 == 0`,
+  `(w0 & 0x8) != 0`, `rcx == 0`); it read `flags:compare-branch`.
+- Pseudocode if/else: the statements of the block that holds the
+  condition are printed before the `if`, in the order the code runs
+  (they were printed after the closing brace). When the two arms meet
+  at a block that is not the next one in the listing, a `goto` to that
+  block follows the if/else.
+- Pseudocode: a conditional branch whose two targets are the same
+  block is no longer printed as an if/else with two `else` parts; the
+  block is printed once.
 - Mach-O indirect-symbol attribution now treats library ordinals as one-based,
   handles self-prefixed library lists, and tolerates duplicate same-dylib import
   rows in projected dyld-cache images.

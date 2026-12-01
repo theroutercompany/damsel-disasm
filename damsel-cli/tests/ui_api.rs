@@ -1486,10 +1486,13 @@ fn ui_project_resolve_elf() {
         "{after_ret}"
     );
     assert_eq!(after_ret["function"]["offset"], "0xc", "{after_ret}");
-    // Past the symbol's size, still in the section.
+    // Past the symbol's size: 0xf7 has no symbol, but `exported_func`
+    // calls it, so it is a function of its own.
     let (status, past) = resolve_at(&client, &shared, &[("address", "0xf7")]);
     assert_eq!(status, 200, "{past}");
-    assert!(past["function"].is_null(), "{past}");
+    assert_eq!(past["function"]["address"], "0xf7", "{past}");
+    assert!(past["function"]["name"].is_null(), "{past}");
+    assert_eq!(past["function"]["offset"], "0x0", "{past}");
     assert_eq!(past["section"], ".text");
     let (status, outside) = resolve_at(&client, &shared, &[("address", "0x100000")]);
     assert_eq!(status, 404, "{outside}");

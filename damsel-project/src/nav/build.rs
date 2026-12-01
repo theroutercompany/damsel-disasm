@@ -178,6 +178,12 @@ pub(super) fn maybe_mangled(name: &str) -> bool {
     .any(|prefix| name.starts_with(prefix))
 }
 
+/// True for a name a build gives to its display function: one that may
+/// be mangled and is within the length bound.
+fn wants_display(name: &str) -> bool {
+    maybe_mangled(name) && name.len() <= super::MAX_RENDER_NAME_BYTES
+}
+
 /// A value no other build has: the time, the process and a count.
 fn build_token() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -223,7 +229,7 @@ pub(super) fn build(
         nav.prepare("INSERT INTO nav_name (kind, name, addr, display) VALUES (?1, ?2, ?3, ?4)")?;
     let shown = |name: &str| -> Option<String> {
         let display = display?;
-        if !maybe_mangled(name) {
+        if !wants_display(name) {
             return None;
         }
         (display.render)(name).filter(|text| text != name)
@@ -676,7 +682,7 @@ fn patch_name(
             |r| r.get(0),
         )
         .optional()?;
-    if shows.is_some_and(|id| !id.is_empty()) && name.as_deref().is_some_and(maybe_mangled) {
+    if shows.is_some_and(|id| !id.is_empty()) && name.as_deref().is_some_and(wants_display) {
         return Err(StoreError::Io(std::io::Error::other(
             "a patched name would need a display",
         )));
