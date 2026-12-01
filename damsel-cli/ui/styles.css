@@ -1542,3 +1542,177 @@ body[data-density="compact"] #instruction-rows .label-row td {
 .xref-item .recent-label {
   max-width: 100%;
 }
+
+/* The strings of the bound project. On a wide window app.js lays the panel
+   over the inspector column, like the pseudocode, and over the pseudocode
+   when both are on. */
+.strings-pane {
+  position: fixed;
+  z-index: 10;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  /* Room at the bottom for the floating dock. */
+  padding: 24px 18px 11rem;
+  background: var(--background-weak);
+  border-left: 1px solid var(--border-weak);
+}
+
+.strings-pane[hidden],
+.strings-message[hidden],
+.strings-paging .tool-button[hidden] {
+  display: none;
+}
+
+.strings-head {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.strings-head .micro-label {
+  grid-column: 1 / -1;
+}
+
+.strings-tools {
+  display: grid;
+  grid-template-columns: minmax(0, 9rem) minmax(0, 1fr);
+  gap: 8px;
+}
+
+.strings-tools input,
+.strings-tools select {
+  min-height: 34px;
+}
+
+.strings-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.strings-bar .tool-button {
+  flex: none;
+  min-height: 28px;
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.strings-status {
+  flex: 1 1 auto;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+}
+
+/* A failure, drawn like the page's error banner. */
+.strings-message {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: 2px solid var(--danger);
+  color: var(--danger);
+  background: rgba(255, 107, 92, 0.07);
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
+.strings-list {
+  flex: 1 1 auto;
+  min-height: 6rem;
+  margin: 0;
+  /* Room for the focus ring inside the scrolling box. */
+  padding: 2px;
+  overflow-y: auto;
+  list-style: none;
+  border: 1px solid var(--border-weak);
+  border-radius: var(--radius-sm);
+}
+
+.strings-list:focus-visible {
+  outline: none;
+  box-shadow: var(--focus);
+}
+
+.strings-row {
+  display: grid;
+  gap: 2px;
+  padding: 4px 8px;
+  border-left: 2px solid transparent;
+  cursor: pointer;
+}
+
+.strings-row:hover {
+  background: var(--interactive-softer);
+}
+
+.strings-row[aria-selected="true"] {
+  border-left-color: var(--highlight-edge);
+  background: var(--highlight);
+}
+
+.strings-list:focus .strings-row[aria-selected="true"] {
+  box-shadow: inset 0 0 0 1px var(--interactive);
+}
+
+.strings-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 10px;
+  align-items: baseline;
+  font-size: 0.76rem;
+  color: var(--text-dim);
+}
+
+.strings-address {
+  color: var(--text-muted);
+}
+
+.strings-class {
+  color: var(--interactive);
+}
+
+.strings-uses {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.strings-text {
+  overflow: hidden;
+  color: var(--text-strong);
+  font-size: 0.85rem;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
+/* The chosen string shows whole. */
+.strings-row[aria-selected="true"] .strings-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.strings-text.is-unread {
+  color: var(--text-dim);
+  font-style: italic;
+}
+
+.strings-paging {
+  display: flex;
+  gap: 8px;
+}
+
+.strings-paging .tool-button {
+  min-height: 30px;
+}
+
+@media (max-width: 80rem) {
+  .strings-pane {
+    position: static;
+    max-height: 75vh;
+    padding-bottom: 18px;
+    border-left: 0;
+    border-bottom: 1px solid var(--border-weak);
+  }
+
+  .strings-list {
+    max-height: 50vh;
+  }
+}
