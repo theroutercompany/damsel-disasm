@@ -321,8 +321,10 @@ fn closed_stdout_at_startup_exits_quietly() {
     assert!(status.success(), "quiet exit: {status:?}, stderr: {stderr}");
 }
 
-/// Start of `__text` in `macho_function_then_long_code`.
-const LONG_CODE_TEXT: u64 = 0x1_0000_1000;
+/// Start of `__text` in an image of `macho_with_text`.
+const MACHO_TEXT: u64 = 0x1_0000_1000;
+const NOP: u32 = 0xd503_201f;
+const RET: u32 = 0xd65f_03c0;
 /// Instructions of `_small` in `macho_function_then_long_code`.
 const SMALL_FUNCTION: [u32; 8] = [
     0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
@@ -340,37 +342,43 @@ const LONG_CODE_FILL: usize = 20_000;
 
 /// The start of the function without a symbol that `_small` calls.
 fn long_code_helper() -> u64 {
-    LONG_CODE_TEXT + (SMALL_FUNCTION.len() + LONG_CODE_FILL + 1) as u64 * 4
+    MACHO_TEXT + (SMALL_FUNCTION.len() + LONG_CODE_FILL + 1) as u64 * 4
 }
 
 /// An arm64 Mach-O whose `__text` holds a small function `_small`, then
 /// `_big` (`LONG_CODE_FILL` `nop`s and a `ret`), then a function without
 /// a symbol that `_small` calls (`mov x0, #3; ret`), then
-/// `LONG_CODE_FILL` more `nop`s to the end of the section. The symbols
-/// are in a `__LINKEDIT` symbol table and have no sizes.
+/// `LONG_CODE_FILL` more `nop`s to the end of the section.
 fn macho_function_then_long_code() -> Vec<u8> {
-    const TEXT_OFFSET: usize = 0x1000;
-    const VM_BASE: u64 = 0x1_0000_0000;
-    const NOP: u32 = 0xd503_201f;
-    const RET: u32 = 0xd65f_03c0;
-    let helper_index = (long_code_helper() - LONG_CODE_TEXT) / 4;
+    let helper_index = (long_code_helper() - MACHO_TEXT) / 4;
     let mut words = SMALL_FUNCTION.to_vec();
     words[1] |= u32::try_from(helper_index - 1).expect("bl offset");
     words.extend(std::iter::repeat_n(NOP, LONG_CODE_FILL));
     words.push(RET);
     words.extend([0xd280_0060, RET]); // mov x0, #3; ret
     words.extend(std::iter::repeat_n(NOP, LONG_CODE_FILL));
+    macho_with_text(
+        &words,
+        &[
+            ("_small", MACHO_TEXT),
+            ("_big", MACHO_TEXT + SMALL_FUNCTION.len() as u64 * 4),
+        ],
+    )
+}
+
+/// An arm64 Mach-O executable whose `__text` at `MACHO_TEXT` holds the
+/// instructions `words`. The `symbols`, a name and an address each, are
+/// in a `__LINKEDIT` symbol table and have no sizes.
+fn macho_with_text(words: &[u32], symbols: &[(&str, u64)]) -> Vec<u8> {
+    const TEXT_OFFSET: usize = 0x1000;
+    const VM_BASE: u64 = 0x1_0000_0000;
     let text: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     let text_size = text.len() as u64;
     let linkedit_offset = (TEXT_OFFSET + text.len()) as u64;
 
-    let symbols = [
-        ("_small", LONG_CODE_TEXT),
-        ("_big", LONG_CODE_TEXT + SMALL_FUNCTION.len() as u64 * 4),
-    ];
     let mut strings = vec![0_u8];
     let mut nlist = Vec::new();
-    for (name, address) in symbols {
+    for &(name, address) in symbols {
         nlist.extend(u32::try_from(strings.len()).expect("strx").to_le_bytes());
         nlist.push(0x0f); // N_SECT | N_EXT
         nlist.push(1); // section 1
@@ -402,7 +410,7 @@ fn macho_function_then_long_code() -> Vec<u8> {
     // section_64 __text.
     commands.extend(*b"__text\0\0\0\0\0\0\0\0\0\0");
     commands.extend(*b"__TEXT\0\0\0\0\0\0\0\0\0\0");
-    commands.extend(LONG_CODE_TEXT.to_le_bytes());
+    commands.extend(MACHO_TEXT.to_le_bytes());
     commands.extend(text_size.to_le_bytes());
     commands.extend((TEXT_OFFSET as u32).to_le_bytes());
     commands.extend(2_u32.to_le_bytes()); // align 2^2
@@ -448,23 +456,92 @@ fn macho_function_then_long_code() -> Vec<u8> {
     bytes
 }
 
-/// Write `bytes` to a fresh directory and run `damsel analyze` on it;
-/// returns the project directory.
-fn analyze_bytes(test: &str, bytes: &[u8]) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("damsel-ui-limits-{test}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let target = dir.join("long-code");
-    std::fs::write(&target, bytes).expect("write binary");
-    let status = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
-        .arg("analyze")
-        .arg(&target)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("run analyze");
-    assert!(status.success(), "analyze failed");
-    PathBuf::from(format!("{}.damsel", target.display()))
+/// An empty directory of one test, removed when the test ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(test: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("damsel-ui-limits-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        Self(dir)
+    }
+
+    /// Write `bytes` to the directory and run `damsel analyze` on the
+    /// file; returns the project directory.
+    fn analyze(&self, bytes: &[u8]) -> PathBuf {
+        let target = self.0.join("binary");
+        std::fs::write(&target, bytes).expect("write binary");
+        let status = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+            .arg("analyze")
+            .arg(&target)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run analyze");
+        assert!(status.success(), "analyze failed");
+        PathBuf::from(format!("{}.damsel", target.display()))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The stored bound of the project's function at `address`, as
+/// `damsel functions` prints it: the start and the exclusive end.
+fn stored_bound(project: &Path, address: u64) -> (u64, u64) {
+    let output = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+        .arg("functions")
+        .arg(project)
+        .args(["--format", "json"])
+        .output()
+        .expect("run functions");
+    assert!(output.status.success(), "functions failed");
+    let listing: Value = serde_json::from_slice(&output.stdout).expect("functions json");
+    let function = listing["functions"]
+        .as_array()
+        .expect("functions")
+        .iter()
+        .find(|function| function["address"] == format!("{address:#x}").as_str())
+        .unwrap_or_else(|| panic!("no function at {address:#x}: {listing}"));
+    let bound = function["bound"].as_str().expect("bound");
+    let (from, to) = bound
+        .split('|')
+        .next()
+        .and_then(|range| range.split_once('-'))
+        .expect("bound range");
+    (wire_address(from), wire_address(to))
+}
+
+/// An address as the routes and the commands print it: `0x` and hex.
+fn wire_address(text: &str) -> u64 {
+    let hex = text.strip_prefix("0x").expect("0x address");
+    u64::from_str_radix(hex, 16).expect("hex address")
+}
+
+/// The addresses of the lines of a pseudocode answer.
+fn line_addresses(pseudocode: &Value) -> Vec<u64> {
+    pseudocode["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .flat_map(|line| line["addresses"].as_array().expect("addresses"))
+        .map(|address| wire_address(address.as_str().expect("address")))
+        .collect()
+}
+
+/// The addresses of the blocks of a cfg answer.
+fn block_addresses(cfg: &Value) -> Vec<u64> {
+    cfg["blocks"]
+        .as_array()
+        .expect("blocks")
+        .iter()
+        .map(|block| wire_address(block["address"].as_str().expect("address")))
+        .collect()
 }
 
 /// Percent-encode a value for one URL path segment.
@@ -542,9 +619,10 @@ fn assert_same_function(
 fn macho_function_by_address_is_sized_like_by_name() {
     let server = UiServer::spawn(false);
     let bytes = macho_function_then_long_code();
-    let address = format!("{LONG_CODE_TEXT:#x}");
+    let address = format!("{MACHO_TEXT:#x}");
 
-    let project = analyze_bytes("by-address", &bytes);
+    let scratch = Scratch::new("by-address");
+    let project = scratch.analyze(&bytes);
     for route in ["pseudocode", "cfg"] {
         let (status, by_name) = server.project_function(&project, route, "_small");
         assert_eq!(status, StatusCode::OK, "project {route} by name: {by_name}");
@@ -589,7 +667,8 @@ fn macho_function_by_address_is_sized_like_by_name() {
 #[test]
 fn macho_project_function_without_symbol_by_address_uses_its_bound() {
     let server = UiServer::spawn(false);
-    let project = analyze_bytes("bound", &macho_function_then_long_code());
+    let scratch = Scratch::new("bound");
+    let project = scratch.analyze(&macho_function_then_long_code());
     let helper = long_code_helper();
     let address = format!("{helper:#x}");
 
@@ -602,18 +681,181 @@ fn macho_project_function_without_symbol_by_address_uses_its_bound() {
 
     let (status, pseudocode) = server.project_function(&project, "pseudocode", &address);
     assert_eq!(status, StatusCode::OK, "pseudocode: {pseudocode}");
-    let addresses: Vec<&str> = pseudocode["lines"]
-        .as_array()
-        .expect("lines")
-        .iter()
-        .flat_map(|line| line["addresses"].as_array().expect("addresses"))
-        .map(|address| address.as_str().expect("address"))
-        .collect();
-    let end = format!("{:#x}", helper + 8);
+    let addresses = line_addresses(&pseudocode);
     assert!(
-        addresses
-            .iter()
-            .all(|line| *line >= address.as_str() && *line < end.as_str()),
-        "lines inside the bound {address}..{end}: {pseudocode}"
+        !addresses.is_empty()
+            && addresses
+                .iter()
+                .all(|line| (helper..helper + 8).contains(line)),
+        "lines inside the bound {helper:#x}..{:#x}: {pseudocode}",
+        helper + 8
     );
+}
+
+/// Instructions that follow the functions of `macho_window_too_short`:
+/// more than the server lifts, and a block each.
+const TOO_SHORT_FILL: usize = 20_000;
+
+/// An arm64 Mach-O whose `__text` starts with the symbol `_a` and has the
+/// symbol `_b` two bytes after it, inside the first instruction: the
+/// window of `_a` holds no instruction. `TOO_SHORT_FILL` conditional
+/// branches (`cbz x0, +8`) and a `ret` fill the section.
+fn macho_window_too_short() -> Vec<u8> {
+    let mut words = vec![0xb400_0040; TOO_SHORT_FILL]; // cbz x0, +8
+    words.push(RET);
+    macho_with_text(&words, &[("_a", MACHO_TEXT), ("_b", MACHO_TEXT + 2)])
+}
+
+/// B196: a function whose window is shorter than an instruction is no
+/// function by its start address, as it is none by name. The server does
+/// not decode the rest of the section for it instead, which here is more
+/// than it lifts.
+#[test]
+fn macho_function_shorter_than_an_instruction_by_address_answers_like_by_name() {
+    let server = UiServer::spawn(false);
+    let bytes = macho_window_too_short();
+    let address = format!("{MACHO_TEXT:#x}");
+    let assert_no_function = |what: &str, (status, body): (StatusCode, Value)| {
+        // A wrong answer can be the code of the whole section: only its
+        // start is shown.
+        let shown: String = body.to_string().chars().take(300).collect();
+        assert_eq!(status, StatusCode::NOT_FOUND, "{what}: {shown}");
+        assert_eq!(body["code"], "function_not_found", "{what}: {shown}");
+    };
+
+    let scratch = Scratch::new("too-short");
+    let project = scratch.analyze(&bytes);
+    for route in ["pseudocode", "cfg"] {
+        assert_no_function(
+            &format!("project {route} by name"),
+            server.project_function(&project, route, "_a"),
+        );
+        assert_no_function(
+            &format!("project {route} by address"),
+            server.project_function(&project, route, &address),
+        );
+    }
+
+    let image_id = server.upload(bytes);
+    for route in ["decompile", "cfg"] {
+        assert_no_function(
+            &format!("image {route} by name"),
+            server.image_function(&image_id, route, "symbol", "_a"),
+        );
+        assert_no_function(
+            &format!("image {route} by address"),
+            server.image_function(&image_id, route, "address", &address),
+        );
+    }
+}
+
+/// Index in `__text` of the function without a symbol in
+/// `macho_code_after_first_return`, and of `_f` and `_g`.
+const AFTER_RETURN_HELPER: u64 = 4;
+const AFTER_RETURN_F: u64 = 8;
+const AFTER_RETURN_G: u64 = 12;
+
+/// An arm64 Mach-O with two functions that have code after their first
+/// return which nothing refers to, so the stored bound of each ends at
+/// that return: a function without a symbol that `_entry` calls, and
+/// `_f`. `_g` follows.
+fn macho_code_after_first_return() -> Vec<u8> {
+    let words = [
+        0xa9bf_7bfd, // _entry: stp x29, x30, [sp, #-16]!
+        0x9400_0003, // bl +12: the function without a symbol
+        0xa8c1_7bfd, // ldp x29, x30, [sp], #16
+        RET,
+        0xd280_0060, // mov x0, #3
+        RET,
+        0xd280_0080, // mov x0, #4
+        RET,
+        0xd280_0020, // _f: mov x0, #1
+        RET,
+        0xd280_0040, // mov x0, #2
+        RET,
+        RET, // _g
+    ];
+    macho_with_text(
+        &words,
+        &[
+            ("_entry", MACHO_TEXT),
+            ("_f", MACHO_TEXT + AFTER_RETURN_F * 4),
+            ("_g", MACHO_TEXT + AFTER_RETURN_G * 4),
+        ],
+    )
+}
+
+/// B196: a function of a project without a symbol, asked for by its start
+/// address, runs on to the next function start where that is inside the
+/// limits. Its stored bound alone is not its end: it ends at the first
+/// return.
+#[test]
+fn macho_project_function_without_symbol_by_address_runs_to_the_next_start() {
+    let server = UiServer::spawn(false);
+    let scratch = Scratch::new("next-start");
+    let project = scratch.analyze(&macho_code_after_first_return());
+    let helper = MACHO_TEXT + AFTER_RETURN_HELPER * 4;
+    let next = MACHO_TEXT + AFTER_RETURN_F * 4;
+    let address = format!("{helper:#x}");
+    assert_eq!(
+        stored_bound(&project, helper),
+        (helper, helper + 8),
+        "the stored bound ends at the first return"
+    );
+
+    let (status, cfg) = server.project_function(&project, "cfg", &address);
+    assert_eq!(status, StatusCode::OK, "cfg: {cfg}");
+    assert_eq!(block_addresses(&cfg), [helper, helper + 8], "{cfg}");
+
+    let (status, pseudocode) = server.project_function(&project, "pseudocode", &address);
+    assert_eq!(status, StatusCode::OK, "pseudocode: {pseudocode}");
+    let addresses = line_addresses(&pseudocode);
+    assert!(
+        addresses.contains(&(helper + 8))
+            && addresses.iter().all(|line| (helper..next).contains(line)),
+        "lines up to the next function start {next:#x}: {pseudocode}"
+    );
+}
+
+/// B196: a function with a symbol, asked for by its start address, has
+/// the window of the symbol also where its stored bound ends before
+/// that: by address it is still the function it is by name.
+#[test]
+fn macho_function_by_address_is_not_cut_at_a_shorter_stored_bound() {
+    let server = UiServer::spawn(false);
+    let bytes = macho_code_after_first_return();
+    let start = MACHO_TEXT + AFTER_RETURN_F * 4;
+    let address = format!("{start:#x}");
+
+    let scratch = Scratch::new("short-bound");
+    let project = scratch.analyze(&bytes);
+    assert_eq!(
+        stored_bound(&project, start),
+        (start, start + 8),
+        "the stored bound ends at the first return"
+    );
+    for route in ["pseudocode", "cfg"] {
+        let (status, by_name) = server.project_function(&project, route, "_f");
+        assert_eq!(status, StatusCode::OK, "project {route} by name: {by_name}");
+        let (status, by_address) = server.project_function(&project, route, &address);
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "project {route} by address: {by_address}"
+        );
+        assert_same_function(
+            &format!("project {route}"),
+            &by_name,
+            "_f",
+            &by_address,
+            &address,
+        );
+        if route == "cfg" {
+            assert_eq!(
+                block_addresses(&by_address),
+                [start, start + 8],
+                "{by_address}"
+            );
+        }
+    }
 }
