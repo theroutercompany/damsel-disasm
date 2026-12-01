@@ -601,3 +601,36 @@ fn open_within_waits_for_a_running_build() {
     // The build token is the one from before: nothing was built here.
     assert_eq!(index.state_key().unwrap(), state);
 }
+
+/// A reader with an open snapshot of a stale index does not hold the
+/// write lock: the build goes ahead. Folding the build into the index
+/// file afterwards would wait for that reader; with a budget it must not.
+#[test]
+fn open_within_does_not_wait_for_a_reader_after_its_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, store) = project(dir.path());
+    let nav_file = db.parent().unwrap().join(nav::NAV_FILE);
+    nav::open(&store).unwrap();
+    make_stale(&nav_file);
+    let reader = rusqlite::Connection::open(&nav_file).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let rows: i64 = reader
+        .query_row("SELECT count(*) FROM nav_string", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 300);
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let built = nav::open_within(&store, Duration::from_millis(200))
+            .unwrap()
+            .is_ok();
+        let _ = sender.send((built, started.elapsed()));
+    });
+    let (built, waited) = receiver
+        .recv_timeout(Duration::from_secs(30))
+        .expect("open_within is waiting for the reader");
+    assert!(built);
+    assert!(waited < Duration::from_secs(10), "waited {waited:?}");
+    reader.execute_batch("ROLLBACK").unwrap();
+}
