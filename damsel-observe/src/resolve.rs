@@ -116,9 +116,8 @@ fn fit(
 }
 
 /// Most segments with file bytes that a table may have. Real files
-/// have a handful, and the kernel loads no executable with more than
-/// 73 program headers. Placing the segments costs time that grows with
-/// the square of their number, so a crafted table is refused instead.
+/// have a handful. Placing the segments costs time that grows with the
+/// square of their number, so a crafted table is refused instead.
 const MAX_SEGMENTS: usize = 1024;
 
 /// Static address of `address` in the file mapped there.
@@ -133,9 +132,11 @@ const MAX_SEGMENTS: usize = 1024;
 /// same file, at the file offset of those bytes, and every executable
 /// segment on a mapping that can be executed. This holds for an image
 /// the kernel or the dynamic loader mapped, whatever gaps lie between
-/// its mappings. It fails for a layout that is not this file's, and
-/// for the usual mapping of the file as data, which is not executable
-/// or does not hold the segments at their spacing.
+/// its mappings. It fails for a layout that is not this file's. For a
+/// file that has code it also fails for the usual mapping of the file
+/// as data, which is not executable or does not hold the segments at
+/// their spacing. A file with no executable segment gets nothing from
+/// the second condition.
 ///
 /// More than one bias can pass when instances of one file touch and
 /// their segments share a file page. Then the one that also keeps the
