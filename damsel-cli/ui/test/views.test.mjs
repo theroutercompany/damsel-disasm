@@ -330,3 +330,51 @@ test("hex_highlights_selection", async () => {
 
   assert.deepEqual(shortcutAction("h"), { action: "hex", prefix: null });
 });
+
+test("hex_rows_from_compact_answer", async () => {
+  const { expandHex, hexView, hexCovers, bytesFromHexRows } = await loadApp();
+
+  // The hex route answers the bytes in base64. 20 bytes from 0x100000480:
+  // ff 83 00 d1 fd 7b 01 a9 fd 43 00 91 "Hell" "o" 00 c0 03
+  const bytes = [
+    0xff, 0x83, 0x00, 0xd1, 0xfd, 0x7b, 0x01, 0xa9, 0xfd, 0x43, 0x00, 0x91, 0x48, 0x65, 0x6c,
+    0x6c, 0x6f, 0x00, 0xc0, 0x03,
+  ];
+  const answer = {
+    address: "0x100000480",
+    section: "__TEXT:__text",
+    length: 20,
+    data: Buffer.from(bytes).toString("base64"),
+  };
+  const expanded = expandHex(answer);
+  assert.deepEqual(expanded.rows, [
+    {
+      address: "0x100000480",
+      hex: "ff 83 00 d1 fd 7b 01 a9 fd 43 00 91 48 65 6c 6c".split(" "),
+      ascii: ".....{...C..Hell",
+    },
+    { address: "0x100000490", hex: ["6f", "00", "c0", "03"], ascii: "o..." },
+  ]);
+  assert.equal(expanded.section, "__TEXT:__text");
+
+  // The helpers of the hex pane and of the byte copy read the expanded form.
+  assert.equal(hexCovers(expanded, "0x100000490", 4), true);
+  assert.equal(hexCovers(expanded, "0x100000492", 4), false);
+  assert.deepEqual(bytesFromHexRows(expanded, 4), ["ff", "83", "00", "d1"]);
+  const rows = hexView(expanded, { address: "0x10000048e", size: 4 });
+  assert.deepEqual(rows[0].bytes[14], { hex: "6c", char: "l", selected: true });
+  assert.deepEqual(rows[1].bytes[1], { hex: "00", char: ".", selected: true });
+
+  // A kernel address stays exact; a space is a printable character.
+  const high = expandHex({ address: "0xfffffff007004100", data: Buffer.from(" ~\x7f").toString("base64") });
+  assert.deepEqual(high.rows, [{ address: "0xfffffff007004100", hex: ["20", "7e", "7f"], ascii: " ~." }]);
+
+  // No bytes: no rows. An answer in rows passes through as it is.
+  assert.deepEqual(expandHex({ address: "0x10", data: "" }).rows, []);
+  const inRows = { address: "0x10", rows: [{ address: "0x10", hex: ["00"], ascii: "." }] };
+  assert.equal(expandHex(inRows), inRows);
+  // Damaged answers give no rows instead of throwing.
+  assert.deepEqual(expandHex({ address: "0x10", data: "!!!" }).rows, []);
+  assert.deepEqual(expandHex({ address: "main", data: "AAAA" }).rows, []);
+  assert.equal(expandHex(null), null);
+});

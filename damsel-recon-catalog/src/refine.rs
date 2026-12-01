@@ -139,38 +139,10 @@ pub fn collect_contexts(store: &StoreHandle) -> Result<Vec<FunctionContext>, Str
         }
     }
 
-    // Bounds for instruction containment.
-    let mut bounds: Vec<(u64, u64)> = Vec::new();
-    for fact in &facts {
-        if fact.kind.as_str() != "function_bound" {
-            continue;
-        }
-        let (Some(start), Some(end)) = (
-            fact.payload
-                .split('-')
-                .next()
-                .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()),
-            fact.payload
-                .split('-')
-                .nth(1)
-                .map(|r| r.split('|').next().unwrap_or(""))
-                .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()),
-        ) else {
-            continue;
-        };
-        if end > start {
-            bounds.push((start, end));
-        }
-    }
-    bounds.sort_unstable();
-    let containing = |address: u64| -> Option<u64> {
-        let index = bounds.partition_point(|(start, _)| *start <= address);
-        if index == 0 {
-            return None;
-        }
-        let (start, end) = bounds[index - 1];
-        (address < end).then_some(start)
-    };
+    // Bounds for instruction containment (nested bounds resolve to the
+    // innermost one that covers the instruction).
+    let bounds = damsel_project::FunctionBounds::from_facts(&facts);
+    let containing = |address: u64| bounds.containing(address);
 
     // Per-function context: called imports (named) + string-reference count.
     let mut called_imports: BTreeMap<u64, BTreeMap<String, usize>> = BTreeMap::new();

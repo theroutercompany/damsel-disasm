@@ -41,7 +41,7 @@ final class DamselCommandsTests: XCTestCase {
         let diagnostics = DamselCommandRegistry.descriptor(for: .copyDiagnostics)
         XCTAssertEqual(diagnostics.title, "Copy Diagnostics")
         XCTAssertEqual(diagnostics.menuPath, ["Help"])
-        XCTAssertEqual(diagnostics.shortcut, DamselCommandShortcut("d", modifiers: [.command, .option]))
+        XCTAssertEqual(diagnostics.shortcut, DamselCommandShortcut("d", modifiers: [.command, .option, .control]))
 
         let copyRoute = DamselCommandRegistry.descriptor(for: .copySelectedRoute)
         XCTAssertEqual(copyRoute.title, "Copy Selected Route")

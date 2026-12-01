@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher as _, RandomState};
 use std::io::{self, Read as _, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// How long in-flight requests may run after a shutdown signal before
 /// the server stops anyway.
@@ -71,6 +71,7 @@ struct StoreInner {
 
 struct StoredImage {
     image: Arc<BinaryImage>,
+    labels: Arc<OnceLock<output::RowLabels>>,
     digest: u64,
     len: usize,
     last_used: u64,
@@ -79,6 +80,32 @@ struct StoredImage {
 #[derive(Clone)]
 struct StoredImageHandle {
     image: Arc<BinaryImage>,
+    labels: Arc<OnceLock<output::RowLabels>>,
+}
+
+impl StoredImage {
+    fn handle(&self) -> StoredImageHandle {
+        StoredImageHandle {
+            image: Arc::clone(&self.image),
+            labels: Arc::clone(&self.labels),
+        }
+    }
+}
+
+impl StoredImageHandle {
+    /// The image's symbol names by address. Built on first use and kept for
+    /// as long as the image is stored.
+    fn labels(&self) -> &output::RowLabels {
+        self.labels.get_or_init(|| {
+            output::RowLabels::new(
+                self.image
+                    .symbols()
+                    .iter()
+                    .filter(|symbol| symbol.defined && !symbol.name.is_empty())
+                    .map(|symbol| (symbol.address, symbol.name.clone())),
+            )
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -343,12 +370,7 @@ impl ImageStore {
                 && stored.image.file_bytes() == bytes
         })?;
         stored.last_used = now;
-        Some((
-            image_id.clone(),
-            StoredImageHandle {
-                image: Arc::clone(&stored.image),
-            },
-        ))
+        Some((image_id.clone(), stored.handle()))
     }
 
     fn insert(&self, image: BinaryImage, digest: u64, len: usize) -> (String, StoredImageHandle) {
@@ -358,15 +380,15 @@ impl ImageStore {
         inner.clock += 1;
         let now = inner.clock;
         inner.total_bytes += len;
-        inner.images.insert(
-            image_id.clone(),
-            StoredImage {
-                image: Arc::clone(&image),
-                digest,
-                len,
-                last_used: now,
-            },
-        );
+        let stored = StoredImage {
+            image,
+            labels: Arc::new(OnceLock::new()),
+            digest,
+            len,
+            last_used: now,
+        };
+        let handle = stored.handle();
+        inner.images.insert(image_id.clone(), stored);
         while inner.images.len() > MAX_STORED_IMAGES
             || (inner.total_bytes > MAX_STORED_IMAGE_BYTES && inner.images.len() > 1)
         {
@@ -383,7 +405,7 @@ impl ImageStore {
                 inner.total_bytes -= evicted.len;
             }
         }
-        (image_id, StoredImageHandle { image })
+        (image_id, handle)
     }
 
     fn get(&self, image_id: &str) -> Option<StoredImageHandle> {
@@ -392,9 +414,7 @@ impl ImageStore {
         let now = inner.clock;
         inner.images.get_mut(image_id).map(|stored| {
             stored.last_used = now;
-            StoredImageHandle {
-                image: Arc::clone(&stored.image),
-            }
+            stored.handle()
         })
     }
 }
@@ -952,7 +972,8 @@ struct HexQuery {
 }
 
 /// GET /api/images/{id}/hex?address=0x..&length=N — raw bytes for the
-/// hex view (plan feature 20b): section-resolved, hex + ascii rows.
+/// hex view (plan feature 20b): section-resolved, the bytes in base64
+/// from `address`. The clients build their rows of 16 from that.
 async fn image_hex(
     State(state): State<AppState>,
     Path(image_id): Path<String>,
@@ -995,37 +1016,36 @@ async fn image_hex(
     let take = (length as usize).min(available);
     let bytes = &section_bytes[offset_into..offset_into + take];
 
-    // 16-byte rows: offset, hex pairs, ascii.
-    let rows: Vec<serde_json::Value> = bytes
-        .chunks(16)
-        .enumerate()
-        .map(|(index, chunk)| {
-            let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
-            let ascii: String = chunk
-                .iter()
-                .map(|b| {
-                    if b.is_ascii_graphic() || *b == b' ' {
-                        *b as char
-                    } else {
-                        '.'
-                    }
-                })
-                .collect();
-            json!({
-                "address": format!("{:#x}", address + (index * 16) as u64),
-                "hex": hex,
-                "ascii": ascii,
-            })
-        })
-        .collect();
-
     Ok(Json(json!({
         "address": format!("{address:#x}"),
         "section": section.full_name(),
         "length": take,
-        "rows": rows,
+        "data": base64_encode(bytes),
     }))
     .into_response())
+}
+
+/// Standard base64 with padding (RFC 4648). The hex route sends its bytes
+/// this way: a third larger than the bytes, where a JSON string per byte
+/// is five times larger.
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let mut group = [0u8; 3];
+        group[..chunk.len()].copy_from_slice(chunk);
+        let value = u32::from_be_bytes([0, group[0], group[1], group[2]]);
+        for index in 0..4 {
+            if index <= chunk.len() {
+                let digit = (value >> (18 - 6 * index)) & 0x3f;
+                out.push(ALPHABET[digit as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 async fn project_search(
@@ -1572,6 +1592,7 @@ async fn disassemble_image(
             include_values: request.options.include_value_flow,
         },
         false,
+        stored.labels(),
     );
     Ok(json_body(StatusCode::OK, body))
 }

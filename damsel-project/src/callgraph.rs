@@ -28,46 +28,90 @@ fn parse_address(key: &str) -> Option<u64> {
     u64::from_str_radix(key.trim_start_matches("0x"), 16).ok()
 }
 
+/// Recovered function bounds, for the function that contains an address.
+///
+/// Bounds can nest or overlap (a cold part recovered as its own function
+/// inside the range of its parent). The containing function of an address
+/// is the bound with the highest start that covers it, so an address past
+/// an inner bound still belongs to the outer one.
+#[derive(Debug, Clone, Default)]
+pub struct FunctionBounds {
+    /// `(start, end)`, sorted by start, one per start.
+    bounds: Vec<(u64, u64)>,
+    /// Highest end among the bounds up to and including each index: the
+    /// walk back stops where no earlier bound can reach the address.
+    reach: Vec<u64>,
+}
+
+impl FunctionBounds {
+    /// From `(start, end)` pairs; empty or inverted ranges are dropped.
+    pub fn new(bounds: impl IntoIterator<Item = (u64, u64)>) -> Self {
+        let mut bounds: Vec<(u64, u64)> = bounds.into_iter().filter(|(s, e)| e > s).collect();
+        bounds.sort_unstable();
+        // Two bounds with one start: keep the longer.
+        bounds.reverse();
+        bounds.dedup_by_key(|(start, _)| *start);
+        bounds.reverse();
+        let mut highest = 0;
+        let reach = bounds
+            .iter()
+            .map(|(_, end)| {
+                highest = highest.max(*end);
+                highest
+            })
+            .collect();
+        Self { bounds, reach }
+    }
+
+    /// From `function_bound` facts (payload `0xSTART-0xEND|...`).
+    pub fn from_facts(facts: &[AnalysisFact]) -> Self {
+        Self::new(
+            facts
+                .iter()
+                .filter(|fact| fact.kind.as_str() == "function_bound")
+                .filter_map(|fact| Self::parse_payload(&fact.payload)),
+        )
+    }
+
+    /// `(start, end)` of a `function_bound` payload.
+    pub fn parse_payload(payload: &str) -> Option<(u64, u64)> {
+        let (start, rest) = payload.split_once('-')?;
+        let end = rest.split('|').next()?;
+        Some((parse_address(start)?, parse_address(end)?))
+    }
+
+    /// Start of the innermost bound that contains `address`.
+    pub fn containing(&self, address: u64) -> Option<u64> {
+        let mut index = self.bounds.partition_point(|(start, _)| *start <= address);
+        while index > 0 && self.reach[index - 1] > address {
+            let (start, end) = self.bounds[index - 1];
+            if address < end {
+                return Some(start);
+            }
+            index -= 1;
+        }
+        None
+    }
+
+    /// `(start, end, reach)` per bound in start order; `reach` is the
+    /// highest end up to that bound.
+    pub fn iter(&self) -> impl Iterator<Item = (u64, u64, u64)> + '_ {
+        self.bounds
+            .iter()
+            .zip(&self.reach)
+            .map(|((start, end), reach)| (*start, *end, *reach))
+    }
+}
+
 impl CallGraph {
     /// Derive the graph from facts (bounds + call xrefs).
     pub fn from_facts(facts: &[AnalysisFact]) -> Self {
-        // Sorted bounds for containing-function lookup.
-        let mut bounds: Vec<(u64, u64)> = Vec::new();
-        for fact in facts {
-            if fact.kind.as_str() != "function_bound" {
-                continue;
-            }
-            let Some(start) = fact.payload.split('-').next().and_then(parse_address) else {
-                continue;
-            };
-            let Some(end) = fact
-                .payload
-                .split('-')
-                .nth(1)
-                .map(|rest| rest.split('|').next().unwrap_or(""))
-                .and_then(parse_address)
-            else {
-                continue;
-            };
-            if end > start {
-                bounds.push((start, end));
-            }
-        }
-        bounds.sort_unstable();
-
-        let containing = |address: u64| -> Option<u64> {
-            let index = bounds.partition_point(|(start, _)| *start <= address);
-            if index == 0 {
-                return None;
-            }
-            let (start, end) = bounds[index - 1];
-            (address < end).then_some(start)
-        };
+        let bounds = FunctionBounds::from_facts(facts);
+        let containing = |address: u64| bounds.containing(address);
 
         let mut graph = CallGraph::default();
-        for (start, end) in &bounds {
-            graph.nodes.insert(*start);
-            let _ = end;
+        for (start, _, _) in bounds.iter() {
+            graph.nodes.insert(start);
         }
         for fact in facts {
             if fact.kind.as_str() != "xref" {
@@ -98,7 +142,9 @@ impl CallGraph {
 
     /// From an open project store.
     pub fn from_store(store: &impl ProjectStore) -> Result<Self, StoreError> {
-        Ok(Self::from_facts(&store.facts()?))
+        Ok(Self::from_facts(
+            &store.facts_of_kinds(&["function_bound", "xref"])?,
+        ))
     }
 
     /// All nodes (functions with bounds plus every call target).

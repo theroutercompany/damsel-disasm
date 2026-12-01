@@ -453,7 +453,7 @@ fn decompile_command_renders_pseudocode_with_provenance() {
     // adrp unknown from earlier versions is also gone.
     assert!(texts.iter().any(|t| t.contains("cond:")));
     assert!(
-        texts.iter().any(|t| t.contains("[-0x4]")),
+        texts.iter().any(|t| t.contains("(fp - 0x4)")),
         "negative slot renders signed"
     );
     // Frame facts ride along.
@@ -553,7 +553,7 @@ fn decompile_elf_function_via_x86_lift() {
     );
     assert!(texts.iter().any(|t| *t == "return;"));
     // push/pop model as stack stores (6.16).
-    assert!(texts.iter().any(|t| t.contains("&sp")));
+    assert!(texts.iter().any(|t| t.contains("*(uint64_t *)(sp")));
 }
 
 #[test]
@@ -1524,7 +1524,10 @@ fn decompile_applies_type_bindings() {
         .map(|l| l["text"].as_str().unwrap_or(""))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("&sp[0x10]"), "raw form in baseline:\n{text}");
+    assert!(
+        text.contains("*(uint64_t *)(sp + 0x10)"),
+        "raw form in baseline:\n{text}"
+    );
     assert!(
         !text.contains("sp->"),
         "no typed forms in baseline:\n{text}"
@@ -1571,8 +1574,14 @@ fn decompile_applies_type_bindings() {
         .join("\n");
     assert!(text.contains("sp->saved_fp"), "field named:\n{text}");
     assert!(text.contains("sp->saved_lr"), "field named:\n{text}");
-    assert!(!text.contains("&sp[0x10]"), "raw form replaced:\n{text}");
-    assert!(!text.contains("&sp[0x18]"), "raw form replaced:\n{text}");
+    assert!(
+        !text.contains("*(uint64_t *)(sp + 0x10)"),
+        "raw form replaced:\n{text}"
+    );
+    assert!(
+        !text.contains("*(uint64_t *)(sp + 0x18)"),
+        "raw form replaced:\n{text}"
+    );
 
     // Binding an undeclared struct is a typed error.
     let bad = damsel()

@@ -415,25 +415,14 @@ pub(crate) fn print_error(error: ErrorResponse, output: &OutputSettings) {
     }
 }
 
-pub(crate) fn render_disassembly_json(
-    view: DisassemblyView<'_>,
-    render_options: DisassemblyRenderOptions,
-    pretty: bool,
-) -> String {
-    DisasmJsonDto {
-        view,
-        render_options,
-    }
-    .to_json_value()
-    .render(pretty)
-}
-
 /// The disassembly JSON for the routes that serve the GUI clients. It is
-/// the JSON of [`render_disassembly_json`] with one difference: every
+/// the disassembly JSON of the command line with two differences. Every
 /// 64-bit value is an exact string, `"0x..."` for an unsigned value and
 /// decimal for a signed one. A GUI client reads a JSON number as a double,
 /// which rounds a value above 2^53, so an address there would change on
 /// the way. Values widened from 8, 16 or 32 bits and counts stay numbers.
+/// Each instruction row also gets `labels`: the names from `labels` at the
+/// row's address, an empty list when there are none.
 /// The command line's `--format json` output never goes through here.
 /// A new GUI route that renders through this module has to enter the same
 /// scope, or it sends plain numbers.
@@ -441,9 +430,57 @@ pub(crate) fn render_disassembly_json_for_gui(
     view: DisassemblyView<'_>,
     render_options: DisassemblyRenderOptions,
     pretty: bool,
+    labels: &RowLabels,
 ) -> String {
     let _exact = ExactIntegers::enter();
-    render_disassembly_json(view, render_options, pretty)
+    let rows = view.instructions;
+    let mut value = DisasmJsonDto {
+        view,
+        render_options,
+    }
+    .to_json_value();
+    if let JsonValue::Object(fields) = &mut value {
+        let listed = fields.iter_mut().find_map(|(key, value)| match value {
+            JsonValue::Array(items) if key == "instructions" => Some(items),
+            _ => None,
+        });
+        for (item, row) in listed.into_iter().flatten().zip(rows) {
+            if let JsonValue::Object(row_fields) = item {
+                let names = labels
+                    .at(row.address)
+                    .map(|name| JsonValue::String(name.to_string()))
+                    .collect();
+                row_fields.push(("labels".to_string(), JsonValue::Array(names)));
+            }
+        }
+    }
+    value.render(pretty)
+}
+
+/// The names of an image's defined symbols by address, for the `labels` of
+/// a GUI disassembly row.
+#[derive(Debug, Default)]
+pub(crate) struct RowLabels {
+    /// Sorted by address, then name; no duplicates.
+    entries: Vec<(u64, String)>,
+}
+
+impl RowLabels {
+    pub(crate) fn new(pairs: impl IntoIterator<Item = (u64, String)>) -> Self {
+        let mut entries: Vec<(u64, String)> = pairs.into_iter().collect();
+        entries.sort_unstable();
+        entries.dedup();
+        Self { entries }
+    }
+
+    /// The names at `address`, sorted.
+    fn at(&self, address: u64) -> impl Iterator<Item = &str> {
+        let start = self.entries.partition_point(|(at, _)| *at < address);
+        self.entries[start..]
+            .iter()
+            .take_while(move |(at, _)| *at == address)
+            .map(|(_, name)| name.as_str())
+    }
 }
 
 thread_local! {
@@ -7668,6 +7705,23 @@ fn evaluate_doctor_check(report: &DoctorReport, request: DoctorCheckRequest) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_labels_are_sorted_and_unique_per_address() {
+        let labels = RowLabels::new([
+            (0x20, "_b".to_string()),
+            (0x10, "_main".to_string()),
+            (0x20, "_a".to_string()),
+            (0x20, "_b".to_string()),
+            (u64::MAX, "_last".to_string()),
+        ]);
+        assert_eq!(labels.at(0x10).collect::<Vec<_>>(), ["_main"]);
+        assert_eq!(labels.at(0x20).collect::<Vec<_>>(), ["_a", "_b"]);
+        assert_eq!(labels.at(u64::MAX).collect::<Vec<_>>(), ["_last"]);
+        assert_eq!(labels.at(0x18).count(), 0);
+        assert_eq!(labels.at(0).count(), 0);
+        assert_eq!(RowLabels::default().at(0x10).count(), 0);
+    }
     use damsel_core::{BasicBlockTerminatorKind, ControlFlowEdgeKind};
 
     fn missing_tool() -> ToolStatus {

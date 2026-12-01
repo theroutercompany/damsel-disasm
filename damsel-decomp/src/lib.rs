@@ -28,7 +28,7 @@ pub use diff::{
 pub use emulate::{EmulationOutcome, Emulator, Memory};
 pub use ir::{
     IrBinOp, IrBlock, IrCallTarget, IrCondition, IrExpr, IrFunction, IrStatement, IrTerminator,
-    IrValue, lift_arm64, lift_x86_64,
+    IrValue, MemAccess, lift_arm64, lift_x86_64,
 };
 pub use pseudodiff::{PseudocodeDiff, PseudocodeDiffLine, diff_lines, diff_pseudocode};
 pub use recon::{

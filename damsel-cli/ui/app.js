@@ -2665,6 +2665,37 @@ function copyText(kind, instruction, { bytes = null, permalink = "" } = {}) {
   }
 }
 
+// A hex route answer with its `rows` of 16 bytes: {address, hex, ascii}.
+// The server sends the bytes once, in base64 (`data`), from `address`; the
+// rows are built here. An answer that has rows already passes through. A
+// damaged answer gets no rows.
+function expandHex(payload) {
+  if (!payload || typeof payload !== "object" || typeof payload.data !== "string") {
+    return payload;
+  }
+  const rows = [];
+  const start = addressBigInt(payload.address);
+  let binary = null;
+  try {
+    binary = start === null ? null : atob(payload.data);
+  } catch (error) {
+    binary = null;
+  }
+  if (binary !== null) {
+    for (let offset = 0; offset < binary.length; offset += 16) {
+      const hex = [];
+      let ascii = "";
+      for (const char of binary.slice(offset, offset + 16)) {
+        const byte = char.charCodeAt(0);
+        hex.push(byte.toString(16).padStart(2, "0"));
+        ascii += byte >= 0x20 && byte <= 0x7e ? char : ".";
+      }
+      rows.push({ address: `0x${(start + BigInt(offset)).toString(16)}`, hex, ascii });
+    }
+  }
+  return { ...payload, rows };
+}
+
 // The first `size` bytes of a hex route answer, or null if it has fewer.
 function bytesFromHexRows(payload, size) {
   if (!Number.isInteger(size) || size <= 0 || !Array.isArray(payload?.rows)) {
@@ -3263,7 +3294,7 @@ async function renderHex() {
     const response = await apiFetch(
       `/api/images/${imageId}/hex?address=${request.address}&length=${request.length}`,
     );
-    payload = response.ok ? await response.json() : null;
+    payload = response.ok ? expandHex(await response.json()) : null;
   } catch (error) {
     payload = null;
   }
@@ -3530,7 +3561,7 @@ async function fetchInstructionBytes(instruction) {
     const response = await apiFetch(
       `/api/images/${state.imageId}/hex?address=${address}&length=${size}`,
     );
-    return response.ok ? bytesFromHexRows(await response.json(), size) : null;
+    return response.ok ? bytesFromHexRows(expandHex(await response.json()), size) : null;
   } catch (error) {
     return null;
   }
@@ -3769,6 +3800,7 @@ export {
   bytesFromHexRows,
   targetKindAfterLoad,
   fileReplaced,
+  expandHex,
   copyText,
   createNavigator,
   createRequestSlot,
