@@ -972,7 +972,8 @@ struct HexQuery {
 }
 
 /// GET /api/images/{id}/hex?address=0x..&length=N — raw bytes for the
-/// hex view (plan feature 20b): section-resolved, hex + ascii rows.
+/// hex view (plan feature 20b): section-resolved, the bytes in base64
+/// from `address`. The clients build their rows of 16 from that.
 async fn image_hex(
     State(state): State<AppState>,
     Path(image_id): Path<String>,
@@ -1015,37 +1016,36 @@ async fn image_hex(
     let take = (length as usize).min(available);
     let bytes = &section_bytes[offset_into..offset_into + take];
 
-    // 16-byte rows: offset, hex pairs, ascii.
-    let rows: Vec<serde_json::Value> = bytes
-        .chunks(16)
-        .enumerate()
-        .map(|(index, chunk)| {
-            let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
-            let ascii: String = chunk
-                .iter()
-                .map(|b| {
-                    if b.is_ascii_graphic() || *b == b' ' {
-                        *b as char
-                    } else {
-                        '.'
-                    }
-                })
-                .collect();
-            json!({
-                "address": format!("{:#x}", address + (index * 16) as u64),
-                "hex": hex,
-                "ascii": ascii,
-            })
-        })
-        .collect();
-
     Ok(Json(json!({
         "address": format!("{address:#x}"),
         "section": section.full_name(),
         "length": take,
-        "rows": rows,
+        "data": base64_encode(bytes),
     }))
     .into_response())
+}
+
+/// Standard base64 with padding (RFC 4648). The hex route sends its bytes
+/// this way: a third larger than the bytes, where a JSON string per byte
+/// is five times larger.
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let mut group = [0u8; 3];
+        group[..chunk.len()].copy_from_slice(chunk);
+        let value = u32::from_be_bytes([0, group[0], group[1], group[2]]);
+        for index in 0..4 {
+            if index <= chunk.len() {
+                let digit = (value >> (18 - 6 * index)) & 0x3f;
+                out.push(ALPHABET[digit as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 async fn project_search(
