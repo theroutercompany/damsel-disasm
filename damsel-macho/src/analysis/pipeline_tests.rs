@@ -512,7 +512,7 @@ fn compare_one(
         VERSION,
     );
     let old_recovery = old_recover_functions(
-        tuning.chunk_bytes,
+        tuning.recovery_chunk_bytes,
         &mut old.store,
         image,
         old.source_id,
@@ -580,14 +580,17 @@ fn grouped_passes_and_pipeline_store_what_the_old_passes_stored() {
         for tuning in [
             Tuning {
                 chunk_bytes: 64,
+                recovery_chunk_bytes: 128,
                 group_size: 1,
             },
             Tuning {
-                chunk_bytes: 64,
+                chunk_bytes: 128,
+                recovery_chunk_bytes: 64,
                 group_size: 2,
             },
             Tuning {
                 chunk_bytes: 256,
+                recovery_chunk_bytes: 96,
                 group_size: 3,
             },
             Tuning::default(),
@@ -605,4 +608,150 @@ fn grouped_passes_and_pipeline_store_what_the_old_passes_stored() {
     );
     assert!(seen.rank6 >= 10, "{} rank-6 functions", seen.rank6);
     assert!(seen.xrefs >= 1000, "{} xref facts", seen.xrefs);
+}
+
+/// Called on the workers of the pool that the decoder would use, the
+/// passes must not wait for that pool: every worker would block on a
+/// decoder that needs a worker. More calls than workers, each with
+/// several chunks per group.
+#[test]
+fn passes_finish_when_every_pool_worker_calls_them() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/bin/objc-sample");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let image = load(&path).unwrap();
+        let tuning = Tuning {
+            chunk_bytes: 64,
+            recovery_chunk_bytes: 64,
+            group_size: 3,
+        };
+        let calls = 4 * rayon::current_num_threads();
+        let outcomes: Vec<_> = (0..calls)
+            .into_par_iter()
+            .map(|call| {
+                let mut project = project(&image, None).unwrap();
+                let seeds = project.seeds.clone();
+                assert!(super::xrefs::plan_chunks(&image, &seeds, tuning.chunk_bytes).len() > 3);
+                if call % 2 == 0 {
+                    let xrefs = harvest_xrefs_tuned(
+                        &mut project.store,
+                        &image,
+                        project.source_id,
+                        &seeds,
+                        VERSION,
+                        tuning,
+                    )
+                    .unwrap();
+                    let recovery = recover_functions_tuned(
+                        &mut project.store,
+                        &image,
+                        project.source_id,
+                        &seeds,
+                        VERSION,
+                        tuning,
+                    )
+                    .unwrap();
+                    (xrefs, recovery)
+                } else {
+                    harvest_xrefs_and_recover_tuned(
+                        &mut project.store,
+                        &image,
+                        project.source_id,
+                        &seeds,
+                        VERSION,
+                        tuning,
+                    )
+                    .unwrap()
+                }
+            })
+            .collect();
+        let _ = sender.send(outcomes);
+    });
+    let outcomes = receiver
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .expect("the passes did not finish on the pool's workers");
+    assert!(outcomes.iter().all(|outcome| *outcome == outcomes[0]));
+    assert!(outcomes[0].0.xref_count > 0);
+}
+
+// ---------------------------------------------------------------------------
+// The hand-over helper
+// ---------------------------------------------------------------------------
+
+/// Runs `body` on this thread and on a pool worker (where the helper
+/// takes its single-thread path).
+fn on_both_paths(body: impl Fn() + Send + Sync) {
+    body();
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(&body);
+}
+
+#[test]
+fn hand_over_delivers_in_order() {
+    on_both_paths(|| {
+        let mut got = Vec::new();
+        let result: Result<(), ()> = super::xrefs::pipeline(
+            |deliver| {
+                for item in 0..50 {
+                    assert!(deliver(item));
+                }
+            },
+            |item| {
+                got.push(item);
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(got, (0..50).collect::<Vec<_>>());
+    });
+}
+
+#[test]
+fn hand_over_stops_at_a_consumer_error() {
+    on_both_paths(|| {
+        let produced = std::sync::atomic::AtomicUsize::new(0);
+        let mut consumed = Vec::new();
+        let result = super::xrefs::pipeline(
+            |deliver| {
+                for item in 0..50 {
+                    produced.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if !deliver(item) {
+                        return;
+                    }
+                }
+            },
+            |item| {
+                consumed.push(item);
+                if item == 3 { Err("stop") } else { Ok(()) }
+            },
+        );
+        assert_eq!(result, Err("stop"));
+        assert_eq!(consumed, vec![0, 1, 2, 3]);
+        // The producer is at most one item ahead when it learns of it.
+        assert!(produced.load(std::sync::atomic::Ordering::SeqCst) <= 6);
+    });
+}
+
+#[test]
+fn hand_over_raises_a_producer_panic_in_the_caller() {
+    on_both_paths(|| {
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::xrefs::pipeline(
+                |deliver: &mut dyn FnMut(u32) -> bool| {
+                    deliver(1);
+                    panic!("decoder failed: {}", 7);
+                },
+                |_item| Ok::<_, ()>(()),
+            )
+        }));
+        let payload = caught.expect_err("the panic reaches the caller");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|text| text.to_string()));
+        assert_eq!(message.as_deref(), Some("decoder failed: 7"));
+    });
 }

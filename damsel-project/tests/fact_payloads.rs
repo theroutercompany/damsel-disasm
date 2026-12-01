@@ -149,7 +149,7 @@ fn payloads_by_kind_and_prefix() {
     assert!(store.fact_payloads(99, "xref", "call").unwrap().is_empty());
 }
 
-/// The prefix is text, not a pattern, and counts characters.
+/// The prefix is text, not a pattern.
 #[test]
 fn prefix_is_literal() {
     let dir = tempfile::tempdir().unwrap();
@@ -196,5 +196,19 @@ fn prefix_is_literal() {
     assert_eq!(
         sorted(store.fact_payloads(source, "raw", "a\0").unwrap()),
         vec!["a\0b", "a\0c"]
+    );
+
+    // An empty payload has the empty prefix.
+    put(&mut store, source, Some("function:0x3"), "blank", "");
+    put(&mut store, source, Some("function:0x3"), "blank", "x");
+    assert_eq!(
+        sorted(store.fact_payloads(source, "blank", "").unwrap()),
+        vec!["", "x"]
+    );
+    assert!(
+        store
+            .fact_payloads(source, "blank", "y")
+            .unwrap()
+            .is_empty()
     );
 }
