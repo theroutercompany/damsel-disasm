@@ -33,6 +33,7 @@ use crate::commands::listing::{
     FunctionsArgs, SearchArgs, StringsArgs, XrefsArgs, handle_functions, handle_search,
     handle_strings, handle_xrefs,
 };
+use crate::commands::observe::{ObserveArgs, handle_observe};
 use crate::commands::refine::{RefineArgs, handle_refine};
 use crate::commands::resolve::{
     AtArgs, InspectArgs, ResolveArgs, handle_at, handle_inspect, handle_resolve,
@@ -112,6 +113,7 @@ enum Command {
     Strings(StringsArgs),
     Xrefs(XrefsArgs),
     Cache(CacheArgs),
+    Observe(ObserveArgs),
     Resolve(ResolveArgs),
     At(AtArgs),
     Inspect(InspectArgs),
@@ -417,6 +419,7 @@ fn run(cli: Cli, output_settings: output::OutputSettings) -> Result<CliRunOutcom
         }
         Command::Serve(args) => handle_serve(args)?,
         Command::Cache(CacheArgs { command }) => handle_cache_command(command, &output_settings)?,
+        Command::Observe(ObserveArgs { command }) => handle_observe(command, &output_settings)?,
         Command::Resolve(args) => handle_resolve(args, &output_settings)?,
         Command::At(args) => handle_at(args, &output_settings)?,
         Command::Inspect(args) => handle_inspect(args, &output_settings)?,

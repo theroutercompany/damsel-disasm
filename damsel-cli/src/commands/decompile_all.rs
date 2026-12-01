@@ -133,6 +133,7 @@ fn lift(
 fn decompile_target(
     image: &Image,
     index: Option<&AnnotationIndex<'_>>,
+    elf_names: Option<&damsel_elf::ElfTargetNames<'_>>,
     target: &Target,
     next_start: Option<u64>,
 ) -> Result<Option<Decompiled>, CliRunError> {
@@ -209,13 +210,13 @@ fn decompile_target(
                     format!("function bytes at {start:#x} are unreadable"),
                 ));
             };
-            let instructions = match image.architecture {
-                Architecture::X86_64 => damsel_core::decode_x86_64(bytes, start, None),
-                Architecture::Arm64 | Architecture::Arm64e => {
-                    damsel_core::decode_aarch64(bytes, start, None)
-                }
+            let mut instructions = image
+                .decode(bytes, start)
+                .map_err(|e| CliRunError::command("engine_error", e.to_string()))?;
+            // Calls to a function symbol or an external slot are named.
+            if let Some(names) = elf_names {
+                names.annotate(&mut instructions);
             }
-            .map_err(|e| CliRunError::command("engine_error", e.to_string()))?;
             lift(image.architecture, &instructions)
         }
     };
@@ -301,6 +302,11 @@ pub(crate) fn handle_decompile_all(
         Image::MachO(image) => Some(AnnotationIndex::build(image)),
         Image::Elf(_) => None,
     };
+    // The same for the names of an ELF's call targets.
+    let elf_names = match &image {
+        Image::MachO(_) => None,
+        Image::Elf(image) => Some(image.target_names()),
+    };
     let starts: BTreeSet<u64> = targets
         .iter()
         .filter(|target| target.bound.is_some() || target.named)
@@ -320,28 +326,34 @@ pub(crate) fn handle_decompile_all(
     let mut records = Vec::new();
     let mut failures = Vec::new();
     for target in &targets {
-        let outcome = decompile_target(&image, index.as_ref(), target, next_start(target.address))
-            .and_then(|decompiled| {
-                let Some(decompiled) = decompiled else {
-                    return Ok(None);
-                };
-                if let Some(out) = &out_dir {
-                    let path = out.join(file_name(target));
-                    let text: Vec<&str> = decompiled
-                        .pseudocode
-                        .lines
-                        .iter()
-                        .map(|l| l.text.as_str())
-                        .collect();
-                    std::fs::write(&path, text.join("\n")).map_err(|e| {
-                        CliRunError::command(
-                            "store_error",
-                            format!("could not write {}: {e}", path.display()),
-                        )
-                    })?;
-                }
-                Ok(Some(decompiled))
-            });
+        let outcome = decompile_target(
+            &image,
+            index.as_ref(),
+            elf_names.as_ref(),
+            target,
+            next_start(target.address),
+        )
+        .and_then(|decompiled| {
+            let Some(decompiled) = decompiled else {
+                return Ok(None);
+            };
+            if let Some(out) = &out_dir {
+                let path = out.join(file_name(target));
+                let text: Vec<&str> = decompiled
+                    .pseudocode
+                    .lines
+                    .iter()
+                    .map(|l| l.text.as_str())
+                    .collect();
+                std::fs::write(&path, text.join("\n")).map_err(|e| {
+                    CliRunError::command(
+                        "store_error",
+                        format!("could not write {}: {e}", path.display()),
+                    )
+                })?;
+            }
+            Ok(Some(decompiled))
+        });
         match outcome {
             Ok(None) => {}
             Ok(Some(decompiled)) => {
