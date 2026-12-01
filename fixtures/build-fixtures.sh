@@ -434,6 +434,15 @@ build_fixtures() {
     -arch arm64 \
     -isysroot "$SDKROOT" \
     -mmacosx-version-min=13.0 \
+    -fcommon \
+    -Wl,-flat_namespace \
+    "$SRC/bss-flat-sample.c" \
+    -o "$BIN/bss-flat-sample"
+
+  "$CLANG" \
+    -arch arm64 \
+    -isysroot "$SDKROOT" \
+    -mmacosx-version-min=13.0 \
     -O2 \
     "$SRC/export-kinds.c" \
     "$SRC/export-absolute.s" \
