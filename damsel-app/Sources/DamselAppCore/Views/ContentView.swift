@@ -234,6 +234,8 @@ public struct ContentView: View {
             }
         case .togglePseudocodeSplit:
             store.togglePseudocodeSplit()
+        case .toggleSymbolLabels:
+            store.toggleSymbolLabels()
         case .toggleBookmark:
             store.toggleBookmarkOnSelection()
         case .renameBookmark:

@@ -110,6 +110,16 @@ public final class WorkbenchStore: ObservableObject {
             defaults?.set(showsPseudocodeBesideListing, forKey: PseudocodeLink.splitDefaultsKey)
         }
     }
+    /// Shows a label line above each instruction at the address of a
+    /// symbol (MAC-F13). On until the user turns it off.
+    @Published public var showsSymbolLabels = true {
+        didSet {
+            guard showsSymbolLabels != oldValue else {
+                return
+            }
+            defaults?.set(showsSymbolLabels, forKey: ListingLayout.labelsDefaultsKey)
+        }
+    }
     /// The rows Find marks. Empty in Filter mode.
     @Published public private(set) var findMatches = FindMatches.empty
     /// The recent and the pinned queries of the search field (MAC-F20).
@@ -159,8 +169,8 @@ public final class WorkbenchStore: ObservableObject {
     private var pendingJump: (requestID: Int, controls: JumpControls)?
     private let validatesLocalFiles: Bool
     private let recordRecentDocument: (URL) -> Void
-    /// Where the search mode and the saved queries are kept. Nil keeps
-    /// them in memory only.
+    /// Where the search mode, the saved queries and the view choices
+    /// are kept. Nil keeps them in memory only.
     private let defaults: UserDefaults?
     /// The previews of jump targets for the Inspector (MAC-F17), and the
     /// client that fetches them. `TargetPreview.swift` holds the logic.
@@ -187,6 +197,7 @@ public final class WorkbenchStore: ObservableObject {
         instructionSearchMode = Self.storedSearchMode(in: defaults)
         savedQueries = SavedQueries(defaults: defaults)
         showsPseudocodeBesideListing = defaults.bool(forKey: PseudocodeLink.splitDefaultsKey)
+        showsSymbolLabels = Self.storedShowsSymbolLabels(in: defaults)
     }
 
     init(
@@ -210,12 +221,19 @@ public final class WorkbenchStore: ObservableObject {
             instructionSearchMode = Self.storedSearchMode(in: defaults)
             savedQueries = SavedQueries(defaults: defaults)
             showsPseudocodeBesideListing = defaults.bool(forKey: PseudocodeLink.splitDefaultsKey)
+            showsSymbolLabels = Self.storedShowsSymbolLabels(in: defaults)
         }
     }
 
     private static func storedSearchMode(in defaults: UserDefaults) -> InstructionSearchMode {
         defaults.string(forKey: InstructionSearchMode.defaultsKey)
             .flatMap(InstructionSearchMode.init(rawValue:)) ?? .filter
+    }
+
+    /// The stored choice to show the label lines. They show when
+    /// nothing is stored and when the stored value is not a flag.
+    private static func storedShowsSymbolLabels(in defaults: UserDefaults) -> Bool {
+        (defaults.object(forKey: ListingLayout.labelsDefaultsKey) as? Bool) ?? true
     }
 
     deinit {
@@ -624,7 +642,7 @@ public final class WorkbenchStore: ObservableObject {
                 return .disabled("Select an instruction first.")
             }
             return .enabled
-        case .showDisassembly, .showPseudocode, .showGraph, .showHex, .togglePseudocodeSplit:
+        case .showDisassembly, .showPseudocode, .showGraph, .showHex, .togglePseudocodeSplit, .toggleSymbolLabels:
             return .enabled
         case .toggleBookmark:
             guard selectedInstruction != nil else {
@@ -665,6 +683,13 @@ public final class WorkbenchStore: ObservableObject {
 
     public func showSurface(_ mode: SurfaceMode) {
         surfaceMode = mode
+    }
+
+    // MARK: - Label lines (MAC-F13)
+
+    /// Shows the label lines of the listing, or hides them.
+    public func toggleSymbolLabels() {
+        showsSymbolLabels.toggle()
     }
 
     // MARK: - Listing beside pseudocode (MAC-F07)
