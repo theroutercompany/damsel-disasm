@@ -432,4 +432,45 @@ mod tests {
             EmulationOutcome::Unsupported { .. }
         ));
     }
+
+    #[test]
+    fn memory_access_at_the_top_of_the_address_space() {
+        let top = 0xffff_ffff_ffff_fffc_u64;
+        let function = function_with(
+            vec![
+                IrStatement::Assign {
+                    destination: "x0".into(),
+                    expression: IrExpr::Value(IrValue::Const(0x0807_0605_0403_0201)),
+                },
+                IrStatement::Store {
+                    address: IrExpr::Value(IrValue::Const(top)),
+                    value: IrExpr::Value(IrValue::Register("x0".into())),
+                    access: Default::default(),
+                },
+                IrStatement::Load {
+                    destination: "x1".into(),
+                    address: IrExpr::Value(IrValue::Const(top)),
+                    access: Default::default(),
+                },
+            ],
+            IrTerminator::Return,
+        );
+        let mut emulator = Emulator::new(100);
+        let outcome = emulator.run(&function);
+        let EmulationOutcome::Returned { registers, .. } = outcome else {
+            panic!("expected return, got {outcome:?}");
+        };
+        assert_eq!(registers.get("x1"), Some(&0x0807_0605_0403_0201));
+        // The access wraps: the upper four bytes land at 0..4.
+        assert_eq!(emulator.memory.read_u8(top + 3), Some(4));
+        assert_eq!(emulator.memory.read_u8(0), Some(5));
+        assert_eq!(emulator.memory.read_u8(3), Some(8));
+        assert_eq!(emulator.memory.writes().len(), 8);
+    }
+
+    #[test]
+    fn unmapped_read_at_the_top_of_the_address_space_is_none() {
+        let memory = Memory::empty();
+        assert_eq!(memory.read_bytes(0xffff_ffff_ffff_fffc, 8), None);
+    }
 }
