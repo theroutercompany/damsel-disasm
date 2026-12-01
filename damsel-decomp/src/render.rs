@@ -977,76 +977,29 @@ fn display_name(name: &str) -> String {
 }
 
 /// The readable form of a Swift function, method, getter, setter or
-/// allocating initializer. The in-tree demangler reads a module and one
-/// or two identifiers and ignores the rest, so every shape where that
-/// reading would name something else gives `None`: thunks, value
-/// operations, metadata, members of nested types or extensions, local
-/// functions, and identifiers spelled with word substitutions.
+/// allocating initializer. The demangler gives no readable name for a
+/// shape it reads only in part, and labels a thunk or something the
+/// compiler made for a type (`Swift.print (default argument 1)`); a
+/// callee printed by a label would not read as a call to that entity, so
+/// those keep the mangled name too.
 fn readable_swift_name(name: &str) -> Option<String> {
-    if name.len() > MAX_SWIFT_NAME_BYTES {
+    if name.len() > MAX_SWIFT_NAME_BYTES || !(name.starts_with("_$s") || name.starts_with("$s")) {
         return None;
     }
-    let body = name
-        .strip_prefix("_$s")
-        .or_else(|| name.strip_prefix("$s"))?;
     // A static member ends in `Z` after its kind.
     let entity = name.strip_suffix('Z').unwrap_or(name);
-    let initializer = entity.ends_with("fC");
-    let is_function = entity.ends_with('F');
-    let is_accessor = entity.ends_with("vg") || entity.ends_with("vs");
-    if !(initializer || is_function || is_accessor) {
+    let callable = entity.ends_with('F')
+        || entity.ends_with("vg")
+        || entity.ends_with("vs")
+        || entity.ends_with("fC");
+    if !callable {
         return None;
     }
-    let demangled = damsel_recon_catalog::swift::demangle(entity)?;
-    if demangled.is_thunk {
-        return None;
-    }
-    // Each identifier the display names must appear whole, not as the
-    // first part of a word-substituted spelling (`06appendC0`).
-    let identifiers = demangled
-        .display
-        .strip_prefix(demangled.module.as_str())?
-        .trim_end_matches("(init)")
-        .trim_end_matches(".getter")
-        .trim_end_matches(".setter");
-    for identifier in identifiers.split('.').filter(|part| !part.is_empty()) {
-        let spelled = format!("{}{identifier}", identifier.len());
-        let at = body.find(&spelled)?;
-        if body[..at].ends_with('0') {
-            return None;
-        }
-    }
-    // What follows the entity's own identifier is its type. A context
-    // marker there means the identifier was a type or an extension, not
-    // the entity (an initializer names its type, so `C`/`V`/`O` without
-    // a member identifier after it is its own).
-    let spelled = format!("{}{}", demangled.name.len(), demangled.name);
-    let rest = &body[body.find(&spelled)? + spelled.len()..];
-    let mut bytes = rest.bytes();
-    match (bytes.next(), bytes.next()) {
-        (Some(b'V' | b'C' | b'O'), next)
-            if initializer && !next.is_some_and(|b| b.is_ascii_digit()) => {}
-        (Some(b'V' | b'C' | b'O' | b'E' | b'P' | b'L'), _) => return None,
-        _ => {}
-    }
-    if has_local_marker(rest) {
+    let demangled = damsel_recon_catalog::swift::demangle(name)?;
+    if demangled.is_thunk || demangled.display.contains(" (") {
         return None;
     }
     Some(demangled.display)
-}
-
-/// A local entity is spelled `L_` or `L<digits>_` after its identifier.
-fn has_local_marker(mangled: &str) -> bool {
-    let bytes = mangled.as_bytes();
-    bytes.iter().enumerate().any(|(index, &byte)| {
-        byte == b'L' && {
-            let digits = bytes[index + 1..]
-                .iter()
-                .take_while(|b| b.is_ascii_digit())
-                .count();
-            bytes.get(index + 1 + digits) == Some(&b'_')
-        }
-    })
 }
 
 /// ABI-aware register display: well-known registers get human-readable

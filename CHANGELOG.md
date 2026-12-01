@@ -14,8 +14,9 @@ GitHub prerelease conventions:
   method, getter, setter or allocating initializer prints its demangled
   name (`Swift.print();`, `Swift.Array.count.getter();`), and so does the
   `fn` header line. JSON keeps the mangled name in `name`. Names the
-  demangler reads only in part (thunks, value operations, metadata,
-  members of nested types or extensions, local functions) stay mangled.
+  demangler reads only in part or labels (thunks, value operations,
+  metadata, operators, members of nested types or extensions, local
+  functions) stay mangled.
 - ELF function recovery from the entry point: the entry point of an
   ELF file is a function seed (`entry_point`) when no symbol or
   `.eh_frame` entry names it, and the target of a direct call from a
