@@ -29,6 +29,7 @@ struct InstructionSurfaceView: View {
                     .font(.system(.caption, design: .monospaced).weight(.semibold))
                     .textCase(.uppercase)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 Text(store.resultTitle)
                     .font(.system(.title3, design: .monospaced).weight(.semibold))
                     .lineLimit(1)
@@ -41,7 +42,11 @@ struct InstructionSurfaceView: View {
 
             Spacer(minLength: 12)
 
+            // The controls take the room first and shrink to their
+            // smallest widths in a narrow pane. The title is cut short
+            // in what is left (MAC-F07).
             headerControls
+                .layoutPriority(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 18)
@@ -82,7 +87,7 @@ struct InstructionSurfaceView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .frame(width: 190, alignment: .trailing)
+                .frame(minWidth: 0, maxWidth: 190, alignment: .trailing)
                 .help(store.selectedRouteClipboardText ?? "Run disassembly or select an instruction to create a route")
         }
     }
@@ -153,7 +158,7 @@ struct InstructionSurfaceView: View {
                 TextField(store.instructionSearchMode.title, text: $store.instructionFilterText)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(.caption, design: .monospaced))
-                    .frame(width: 180)
+                    .frame(minWidth: 80, idealWidth: 180, maxWidth: 180)
                     .focused($focusedField, equals: .filter)
                     .onSubmit {
                         submitQuery()
