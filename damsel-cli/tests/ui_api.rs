@@ -728,11 +728,7 @@ fn page_headers_deny_framing_and_sniffing() {
             Some("nosniff"),
             "{path}"
         );
-        assert_eq!(
-            header("x-frame-options").as_deref(),
-            Some("DENY"),
-            "{path}"
-        );
+        assert_eq!(header("x-frame-options").as_deref(), Some("DENY"), "{path}");
         assert_eq!(
             header("content-security-policy").as_deref(),
             Some("frame-ancestors 'none'"),

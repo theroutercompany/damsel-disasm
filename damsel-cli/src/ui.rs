@@ -697,7 +697,10 @@ impl RequestGuard {
                 },
             })
         };
-        if !text(header::HOST).is_some_and(|host| allowed(host, &self.hosts)) {
+        // Exactly one Host header: with two, a proxy or a browser and this
+        // check could each read a different one.
+        let one_host = headers.get_all(header::HOST).iter().count() == 1;
+        if !one_host || !text(header::HOST).is_some_and(|host| allowed(host, &self.hosts)) {
             return refuse(
                 StatusCode::FORBIDDEN,
                 "forbidden_host",
@@ -731,13 +734,29 @@ async fn check_request(
     request: Request,
     next: Next,
 ) -> Response {
-    match guard.refusal(&request) {
+    let mut response = match guard.refusal(&request) {
         None => next.run(request).await,
         Some(refusal) => {
             discard_body(request.into_body()).await;
             refusal.into_response()
         }
-    }
+    };
+    protect_response(response.headers_mut());
+    response
+}
+
+/// Headers for every response, refusals included: the browser must not
+/// guess a content type, and no other page may put this one in a frame.
+fn protect_response(headers: &mut axum::http::HeaderMap) {
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("frame-ancestors 'none'"),
+    );
 }
 
 /// Read and drop a refused request's body, up to the upload limit. If
