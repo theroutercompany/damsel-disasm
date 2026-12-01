@@ -168,6 +168,7 @@ struct InstructionSurfaceView: View {
             VirtualizedInstructionTable(
                 instructions: instructions,
                 selectedAddress: store.selectedInstructionAddress,
+                revealRequest: store.selectionRevealRequest,
                 onSelect: { instruction in
                     store.selectInstruction(instruction)
                 },

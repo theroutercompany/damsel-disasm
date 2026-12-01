@@ -4,6 +4,8 @@ import SwiftUI
 struct VirtualizedInstructionTable: NSViewRepresentable {
     var instructions: [InstructionRow]
     var selectedAddress: UInt64?
+    /// Changes when the selected row must come into view again.
+    var revealRequest: Int
     var onSelect: (InstructionRow) -> Void
     var routeForInstruction: (InstructionRow) -> WorkbenchRoute
     var onFollow: (InstructionRow) -> Void
@@ -122,6 +124,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         context.coordinator.tableView = tableView
         context.coordinator.instructions = instructions
         context.coordinator.selectedAddress = selectedAddress
+        context.coordinator.revealRequest = revealRequest
         tableView.reloadData()
         context.coordinator.syncSelection(animated: false)
 
@@ -140,9 +143,11 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             || InstructionTableScroll.shouldScrollToSelection(
                 previousSelection: context.coordinator.selectedAddress,
                 selection: selectedAddress,
-                rowsChanged: dataChanged
+                rowsChanged: dataChanged,
+                revealRequested: context.coordinator.revealRequest != revealRequest
             )
         context.coordinator.needsInitialScroll = false
+        context.coordinator.revealRequest = revealRequest
         context.coordinator.instructions = instructions
         context.coordinator.selectedAddress = selectedAddress
         context.coordinator.onSelect = onSelect
@@ -184,6 +189,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         weak var tableView: NSTableView?
         /// True until the first update after the table was created.
         var needsInitialScroll = true
+        var revealRequest = 0
 
         private var suppressSelectionCallback = false
         private let rowFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
@@ -440,12 +446,13 @@ enum InstructionTableScroll {
     static func shouldScrollToSelection(
         previousSelection: UInt64?,
         selection: UInt64?,
-        rowsChanged: Bool
+        rowsChanged: Bool,
+        revealRequested: Bool = false
     ) -> Bool {
         guard selection != nil else {
             return false
         }
-        return rowsChanged || previousSelection != selection
+        return rowsChanged || revealRequested || previousSelection != selection
     }
 }
 

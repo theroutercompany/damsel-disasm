@@ -68,8 +68,10 @@ final class MacListingTests: XCTestCase {
         try await store.runDisassembly()
         XCTAssertEqual(store.visibleInstructions.map(\.address), [0x1000004b0, 0x1000004b4, 0x1000004b8])
         XCTAssertEqual(store.selectedInstructionAddress, 0x1000004b0)
+        let reveals = store.selectionRevealRequest
 
         await store.jump(to: 0x1000004b8)
+        XCTAssertEqual(store.selectionRevealRequest, reveals + 1, "the table must show the row")
 
         var requests = await client.disassemblyRequests
         XCTAssertEqual(requests.count, 1, "a listed address needs no decode")
@@ -99,6 +101,29 @@ final class MacListingTests: XCTestCase {
         XCTAssertEqual(requests.last?.target.value, "0x100000600")
         XCTAssertEqual(store.disassembly?.target, "0x100000600")
         XCTAssertEqual(store.backAddressRoutes, [0x1000004b4, 0x1000004b8, 0x1000004b0])
+    }
+
+    /// A jump to a listed address made while a decode runs must not be
+    /// overtaken by that decode: the newest navigation wins.
+    @MainActor
+    func testInListingJumpDuringDecodeWins() async throws {
+        let client = ListingClient(holding: ["0x100000600"])
+        let store = WorkbenchStore(client: client, loadedImage: listingSampleImage())
+        try await store.runDisassembly()
+
+        let slowJump = Task { await store.jump(to: 0x100000600) }
+        while await !client.isHolding("0x100000600") {
+            await Task.yield()
+        }
+        await store.jump(to: 0x1000004b8)
+        await client.release("0x100000600")
+        await slowJump.value
+
+        XCTAssertEqual(store.disassembly?.target, "0x1000004b8", "the older decode must not land")
+        XCTAssertEqual(store.selectedInstructionAddress, 0x1000004b8)
+        XCTAssertEqual(store.targetKind, .address)
+        XCTAssertEqual(store.addressText, AddressValue(0x1000004b8).requestString)
+        XCTAssertFalse(store.disassemblyNeedsRefresh, "controls must match the listing")
     }
 
     /// MAC-D11: the store publishes for many reasons. Only a new selection
@@ -141,6 +166,15 @@ final class MacListingTests: XCTestCase {
                 rowsChanged: true
             ),
             "there is no row to scroll to"
+        )
+        XCTAssertTrue(
+            InstructionTableScroll.shouldScrollToSelection(
+                previousSelection: 0x1000004b0,
+                selection: 0x1000004b0,
+                rowsChanged: false,
+                revealRequested: true
+            ),
+            "a jump to the selected row brings it back into view"
         )
     }
 
@@ -214,6 +248,21 @@ private func listingSampleImage() -> ImageUploadResponse {
 private actor ListingClient: WorkbenchAPIClient {
     private(set) var uploadCount = 0
     private(set) var disassemblyRequests: [DisasmAPIRequest] = []
+    /// Targets whose decode waits until `release`.
+    private var held: Set<String>
+    private var waiting: Set<String> = []
+
+    init(holding targets: Set<String> = []) {
+        held = targets
+    }
+
+    func isHolding(_ target: String) -> Bool {
+        waiting.contains(target)
+    }
+
+    func release(_ target: String) {
+        held.remove(target)
+    }
 
     func uploadImage(fileURL: URL) async throws -> ImageUploadResponse {
         uploadCount += 1
@@ -226,6 +275,14 @@ private actor ListingClient: WorkbenchAPIClient {
 
     func disassemble(imageId: String, request payload: DisasmAPIRequest) async throws -> DisassemblyResponse {
         disassemblyRequests.append(payload)
+        let target = payload.target.value
+        if held.contains(target) {
+            waiting.insert(target)
+            while held.contains(target) {
+                try await Task.sleep(nanoseconds: 1_000_000)
+            }
+            waiting.remove(target)
+        }
         let json: String
         if payload.target.kind == .address,
            let address = AddressValue(text: payload.target.value)?.rawValue {

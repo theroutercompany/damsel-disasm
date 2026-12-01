@@ -81,6 +81,10 @@ public final class WorkbenchStore: ObservableObject {
         }
     }
     @Published public private(set) var selectedInstructionAddress: UInt64?
+    /// Counts the jumps that selected a row of the current listing. The
+    /// table brings the selected row into view when this changes, also
+    /// when the row was selected already (MAC-D11, MAC-D22).
+    @Published public private(set) var selectionRevealRequest = 0
     @Published public private(set) var recentAddressRoutes: [UInt64] = []
     @Published public private(set) var backAddressRoutes: [UInt64] = []
     @Published public private(set) var forwardAddressRoutes: [UInt64] = []
@@ -947,13 +951,16 @@ public final class WorkbenchStore: ObservableObject {
 
     @discardableResult
     private func jumpReportingResult(to address: UInt64) async -> Bool {
-        if let row = disassembly?.instructions.first(where: { $0.address == address }) {
-            // MAC-D22: the listing already shows the address. Selecting
-            // the row keeps the rows before it and needs no request.
+        // MAC-D22: the listing already shows the address. Selecting the
+        // row keeps the rows before it and needs no request. While another
+        // request runs the jump decodes instead, so it replaces that
+        // request and the newest navigation wins.
+        if !isBusy, let row = disassembly?.instructions.first(where: { $0.address == address }) {
             if !visibleInstructions.contains(where: { $0.address == address }) {
                 // The filter hides the row.
                 clearInstructionFilter()
             }
+            selectionRevealRequest += 1
             return selectInstruction(row, recordsNavigation: true)
         }
         let source = activeAddressRoute
