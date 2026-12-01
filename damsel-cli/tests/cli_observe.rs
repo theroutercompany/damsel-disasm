@@ -345,18 +345,22 @@ mod snapshot {
         )
     }
 
-    /// The snapshot once the program's only thread waits in its system
-    /// call. The program needs a moment to get there after it starts.
+    /// The snapshot once the program's only thread sleeps in its system
+    /// call. The program needs a moment to get there after it starts,
+    /// and the state and the system call of a thread are read one after
+    /// the other: a thread that goes to sleep in between is seen
+    /// running in one and waiting in the other.
     fn snapshot_when_parked(pid: u32, more: &[&std::ffi::OsStr]) -> Value {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let taken = snapshot(pid, more);
-            if taken["threads"][0]["syscall"] == SYSCALL {
+            let thread = &taken["threads"][0];
+            if thread["syscall"] == SYSCALL && thread["state"] == "sleeping" {
                 return taken;
             }
             assert!(
                 Instant::now() < deadline,
-                "the test program did not reach its system call: {taken}"
+                "the test program did not go to sleep in its system call: {taken}"
             );
             std::thread::sleep(Duration::from_millis(20));
         }
