@@ -390,3 +390,28 @@ fn entitlement_top_level_is_the_outer_dictionary() {
     ));
     assert_eq!(pairs, [("real".to_string(), "true".to_string())]);
 }
+
+#[test]
+fn entitlement_processing_instructions_and_doctype_are_not_tags() {
+    // Markup characters inside a processing instruction or the internal
+    // subset of a DOCTYPE are not tags either.
+    let expected = [("real".to_string(), "true".to_string())];
+    let pairs = entitlement_pairs(entitled_sample_with_plist(
+        "<?xml version=\"1.0\"?><?pi > <dict> ?>\
+         <plist><dict><key>real</key><true/></dict></plist>",
+    ));
+    assert_eq!(pairs, expected);
+    let pairs = entitlement_pairs(entitled_sample_with_plist(
+        "<!DOCTYPE plist [ <!ENTITY x \"> <dict> \"> ]>\
+         <plist><dict><key>real</key><true/></dict></plist>",
+    ));
+    assert_eq!(pairs, expected);
+    let pairs = entitlement_pairs(entitled_sample_with_plist(
+        "<plist><dict><key>nested</key><dict><key>inner</key><true/>\
+         <?pi > </dict> ?><key>still-inner</key><true/></dict>\
+         <key>real</key><true/></dict></plist>",
+    ));
+    let expected = [("nested", "(value)"), ("real", "true")]
+        .map(|(key, value)| (key.to_string(), value.to_string()));
+    assert_eq!(pairs, expected);
+}
