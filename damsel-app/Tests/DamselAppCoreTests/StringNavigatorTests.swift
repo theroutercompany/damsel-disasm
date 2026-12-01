@@ -347,6 +347,26 @@ final class StringNavigatorTests: XCTestCase {
         XCTAssertEqual(again, asked)
     }
 
+    /// A request for the Functions list that did not answer, as one
+    /// that ended with the pane, is made again when Functions shows.
+    @MainActor
+    func testFunctionsListThatFailedIsAskedAgainOnReturn() async throws {
+        let servers = StringsServers()
+        let (store, client) = try await openedStore(servers)
+        await client.refuseFunctions(stringsRefusal(503, "unavailable", "try again"))
+        store.functionFilterText = "main"
+        await store.loadProjectFunctions()
+        XCTAssertEqual(store.projectFunctionsLoad, .failed)
+        let failed = await client.functionRequests
+
+        await client.refuseFunctions(nil)
+        await store.resumeProjectFunctionsFilter()
+
+        XCTAssertEqual(store.projectFunctionsLoad, .loaded)
+        let asked = await client.functionRequests
+        XCTAssertEqual(asked, failed + [ProjectFunctionsQuery(name: "main", limit: 200)])
+    }
+
     @MainActor
     func testClassPickerAsksTheServerAndStartsAgain() async throws {
         let servers = StringsServers()
@@ -910,6 +930,7 @@ private actor StringsClient: WorkbenchAPIClient {
     private(set) var stringRequests: [ProjectStringsQuery] = []
     private(set) var xrefRequests: [UInt64] = []
     private(set) var functionRequests: [ProjectFunctionsQuery] = []
+    private var functionsRefusal: DamselClientError?
 
     init(projectId: String?) {
         self.projectId = projectId
@@ -932,6 +953,12 @@ private actor StringsClient: WorkbenchAPIClient {
     /// for nil.
     func refuse(_ error: DamselClientError?) {
         refusal = error
+    }
+
+    /// Refuses the functions requests with `error`, or answers them
+    /// again for nil.
+    func refuseFunctions(_ error: DamselClientError?) {
+        functionsRefusal = error
     }
 
     private func checkProject(_ id: String) throws {
@@ -991,6 +1018,9 @@ private actor StringsClient: WorkbenchAPIClient {
     func projectFunctions(projectId: String, query: ProjectFunctionsQuery) async throws -> [ProjectFunction] {
         functionRequests.append(query)
         try checkProject(projectId)
+        if let functionsRefusal {
+            throw functionsRefusal
+        }
         return []
     }
 
