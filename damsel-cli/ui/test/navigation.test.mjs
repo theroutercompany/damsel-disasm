@@ -601,16 +601,24 @@ test("goto_parses_forms", async () => {
 test("new_file_opens_its_default_section", async () => {
   const { targetKindAfterLoad } = await import("../app.js");
 
-  // Another image replaced the loaded one: an address or a symbol typed for
-  // the old image says nothing about the new one.
-  assert.equal(targetKindAfterLoad("address", "1", "2"), "section");
-  assert.equal(targetKindAfterLoad("symbol", "1", "2"), "section");
-  assert.equal(targetKindAfterLoad("section", "1", "2"), "section");
-  // The same image again keeps the target.
-  assert.equal(targetKindAfterLoad("address", "1", "1"), "address");
-  assert.equal(targetKindAfterLoad("symbol", "1", "1"), "symbol");
-  // The first image of the page: a target typed before the file is kept.
-  assert.equal(targetKindAfterLoad("address", null, "1"), "address");
-  assert.equal(targetKindAfterLoad("symbol", undefined, "1"), "symbol");
-  assert.equal(targetKindAfterLoad("section", null, "1"), "section");
+  // Another file replaced the one the page had: an address or a symbol
+  // typed for the old file says nothing about the new one.
+  assert.equal(targetKindAfterLoad("address", "a.out", "libfoo.dylib"), "section");
+  assert.equal(targetKindAfterLoad("symbol", "a.out", "libfoo.dylib"), "section");
+  assert.equal(targetKindAfterLoad("section", "a.out", "libfoo.dylib"), "section");
+  // The same file again keeps the target. That holds when the server gave
+  // it a new image id too: the names are compared, not the ids.
+  assert.equal(targetKindAfterLoad("address", "a.out", "a.out"), "address");
+  assert.equal(targetKindAfterLoad("symbol", "a.out", "a.out"), "symbol");
+  // The first file of the page: a target typed before the file is kept.
+  assert.equal(targetKindAfterLoad("address", null, "a.out"), "address");
+  assert.equal(targetKindAfterLoad("symbol", undefined, "a.out"), "symbol");
+  assert.equal(targetKindAfterLoad("address", "", "a.out"), "address");
+  assert.equal(targetKindAfterLoad("section", null, "a.out"), "section");
+
+  // The same rule clears a typed range, also when the target is a section.
+  const { fileReplaced } = await import("../app.js");
+  assert.equal(fileReplaced("a.out", "libfoo.dylib"), true);
+  assert.equal(fileReplaced("a.out", "a.out"), false);
+  assert.equal(fileReplaced(null, "a.out"), false);
 });
