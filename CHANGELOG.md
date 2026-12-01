@@ -120,6 +120,10 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
+- ELF loader: the symbol names and version names copied out of a file
+  are bounded by twice the file size. A small file whose symbols all
+  name one long string no longer costs gigabytes; names past the bound
+  are left out and counted in a `symbol_names_over_budget` load problem.
 - Pseudocode: a conditional branch whose two targets are the same
   block is no longer printed as an if/else with two `else` parts; the
   block is printed once.

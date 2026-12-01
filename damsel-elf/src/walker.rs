@@ -113,6 +113,63 @@ fn read_strtab_bytes<'a>(bytes: &'a [u8], segments: &[RawSegment], strtab: u64, 
     Some(&bytes[offset..end])
 }
 
+/// How many bytes of symbol names and version names a loader may copy
+/// out of one file. Many symbols can name one long string, so the copies
+/// can cost far more than the file holds; honest files stay well below
+/// the file's own size.
+pub(crate) struct NameBudget {
+    limit: usize,
+    left: usize,
+    skipped: usize,
+}
+
+impl NameBudget {
+    /// Twice the file: room for the second copy a dynamic symbol's name
+    /// gets in the by-index table.
+    pub(crate) fn for_file(file_len: usize) -> Self {
+        let limit = file_len.saturating_mul(2);
+        Self {
+            limit,
+            left: limit,
+            skipped: 0,
+        }
+    }
+
+    /// Take `bytes` from the budget. False when they do not fit; the
+    /// caller then leaves the symbol out.
+    pub(crate) fn take(&mut self, bytes: usize) -> bool {
+        match self.left.checked_sub(bytes) {
+            Some(left) => {
+                self.left = left;
+                true
+            }
+            None => {
+                self.skipped += 1;
+                false
+            }
+        }
+    }
+
+    /// The problem to record when names were left out.
+    pub(crate) fn problem(&self) -> Option<String> {
+        (self.skipped > 0).then(|| {
+            format!(
+                "symbol_names_over_budget|budget_bytes={}|names_skipped={}",
+                self.limit, self.skipped
+            )
+        })
+    }
+}
+
+/// Length of the string at `offset`, without copying it.
+fn string_len_at(strtab: &[u8], offset: u64) -> Option<usize> {
+    let start = usize::try_from(offset).ok()?;
+    if start >= strtab.len() {
+        return None;
+    }
+    strtab[start..].iter().position(|b| *b == 0)
+}
+
 fn string_at(strtab: &[u8], offset: u64) -> Option<String> {
     let start = offset as usize;
     if start >= strtab.len() {
@@ -250,6 +307,8 @@ pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnly
     let mut symbols = Vec::new();
     let mut dynsym_by_index = Vec::new();
     let mut problems = Vec::new();
+    let mut budget = NameBudget::for_file(bytes.len());
+    let mut name_lengths: std::collections::HashMap<u64, Option<usize>> = Default::default();
     if let Some(symtab_addr) = get(object::elf::DT_SYMTAB as u64) {
         // Every count is bounded by the entries the file holds before it
         // sizes any allocation. A declared (hash table) count is file data:
@@ -296,11 +355,32 @@ pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnly
                 if name_off == 0 && value == 0 && size == 0 {
                     continue; // null symbol
                 }
-                let Some(name) = string_at(strtab, name_off) else { continue };
-                if name.is_empty() {
+                // The name and the version are each kept twice.
+                // Many symbols may name one string: measure it once.
+                let name_len = match name_lengths.get(&name_off) {
+                    Some(name_len) => *name_len,
+                    None => {
+                        let name_len = string_len_at(strtab, name_off);
+                        name_lengths.insert(name_off, name_len);
+                        name_len
+                    }
+                };
+                let Some(name_len) = name_len else { continue };
+                if name_len == 0 {
                     continue;
                 }
-                let version = versions.get(index).cloned().flatten();
+                let version_len = versions
+                    .get(index)
+                    .and_then(|version| version.as_ref())
+                    .map_or(0, |version| version.len());
+                if !budget.take((name_len + version_len).saturating_mul(2)) {
+                    continue;
+                }
+                let Some(name) = string_at(strtab, name_off) else { continue };
+                let version = versions
+                    .get(index)
+                    .and_then(|version| version.as_deref())
+                    .map(str::to_string);
                 dynsym_by_index[index] = (name.clone(), version.clone());
                 let defined = shndx != 0; // SHN_UNDEF
                 // Without sections nothing tells code from data, so only
@@ -324,6 +404,7 @@ pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnly
         }
     }
 
+    problems.extend(budget.problem());
     Some(SegmentOnlyDynamic {
         symbols,
         dynsym_by_index,
@@ -341,12 +422,13 @@ fn resolve_versions(
     entries: &[RawDynamic],
     strtab: &[u8],
     symbol_count: usize,
-) -> Vec<Option<String>> {
+) -> Vec<Option<std::sync::Arc<str>>> {
     let mut out = vec![None; symbol_count];
     let get = |tag: u64| entries.iter().find(|e| e.tag == tag).map(|e| e.value);
 
     // Version-index → name map from DT_VERNEED.
-    let mut by_index: std::collections::BTreeMap<u16, String> = Default::default();
+    // One copy of each name; the symbols that use it share it.
+    let mut by_index: std::collections::BTreeMap<u16, std::sync::Arc<str>> = Default::default();
     if let Some(verneed_addr) = get(object::elf::DT_VERNEED as u64) {
         if let Some(base) = vaddr_to_offset(segments, verneed_addr) {
             let read_u16 = |off: usize| -> Option<u16> {
@@ -379,7 +461,7 @@ fn resolve_versions(
                         break;
                     };
                     if let Some(name) = string_at(strtab, u64::from(name_off)) {
-                        by_index.insert(other, name);
+                        by_index.insert(other, name.into());
                     }
                     if aux_next == 0 {
                         break;

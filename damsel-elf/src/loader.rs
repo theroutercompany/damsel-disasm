@@ -140,19 +140,35 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
     // `(name, version)` by `.dynsym` index for relocations; the null symbol
     // and entries that are not listed keep their index with an empty name.
     let mut dynsym_by_index: Vec<(String, Option<String>)> = vec![(String::new(), None)];
+    let mut budget = crate::walker::NameBudget::for_file(bytes.len());
     for (table, dynamic) in [(file.dynamic_symbols(), true), (file.symbols(), false)] {
         // ObjectSymbol iterators skip the null symbol at table index 0;
         // version indices are table-relative, so shift by one.
+        // Many symbols may name one string: a name that did not fit is
+        // not read again. Keyed by its offset in this table's strings.
+        let mut over_budget: std::collections::HashSet<u32> = Default::default();
         for (symbol_position, symbol) in table.enumerate() {
             let symbol_index = symbol_position + usize::from(dynamic);
             if dynamic {
                 dynsym_by_index.push((String::new(), None));
             }
-            let Ok(name_bytes) = symbol.name_bytes() else { continue };
-            let name = String::from_utf8_lossy(name_bytes).into_owned();
-            if name.is_empty() {
+            let name_offset = symbol.elf_symbol().st_name.get(endian);
+            // A dynamic symbol's name is kept twice (the by-index table).
+            let copies = 1 + usize::from(dynamic);
+            if over_budget.contains(&name_offset) {
+                // Longer than all that was left, and less is left now.
+                budget.take(usize::MAX);
                 continue;
             }
+            let Ok(name_bytes) = symbol.name_bytes() else { continue };
+            if name_bytes.is_empty() {
+                continue;
+            }
+            if !budget.take(name_bytes.len().saturating_mul(copies)) {
+                over_budget.insert(name_offset);
+                continue;
+            }
+            let name = String::from_utf8_lossy(name_bytes).into_owned();
             let defined = !symbol.is_undefined();
             let address = symbol.address();
             let exec = exec_ranges
@@ -165,7 +181,9 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
                         .version(index)
                         .ok()
                         .flatten()
-                        .and_then(|v| std::str::from_utf8(v.name()).ok().map(str::to_string))
+                        .and_then(|v| std::str::from_utf8(v.name()).ok())
+                        .filter(|name| budget.take(name.len().saturating_mul(2)))
+                        .map(str::to_string)
                 })
             } else {
                 None
@@ -277,7 +295,7 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
         symbols,
         dynamic,
         relocations,
-        problems: Vec::new(),
+        problems: budget.problem().into_iter().collect(),
     })
 }
 
