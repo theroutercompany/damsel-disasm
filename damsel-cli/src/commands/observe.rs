@@ -402,81 +402,27 @@ fn project_of(
     Some(project_use(&beside, true, "beside the file"))
 }
 
-/// Open the navigation index of the project at `project_dir`. This
-/// builds the index when it is missing or stale.
-fn open_project(project_dir: &Path) -> Result<damsel_project::nav::Nav, String> {
-    use damsel_project::{Create, open_store};
-
-    let meta = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
-    let store = open_store(&project_dir.join("project.db"), Create::Existing, &meta)
-        .map_err(|error| error.to_string())?;
-    let (nav, _) = damsel_project::nav::open(&store).map_err(|error| error.to_string())?;
-    Ok(nav)
+/// Where the functions of a project are asked for.
+pub(crate) trait FunctionSource {
+    /// Start of the function that holds `address`.
+    fn start_of(&self, address: u64) -> Result<Option<u64>, String>;
+    /// Name of the function that starts at `start`: the recovered
+    /// name, or the one the analyst gave it.
+    fn name_of(&self, start: u64) -> Result<Option<String>, String>;
 }
 
-/// Name the threads at `placed` with the functions of a project: the
-/// recovered function that contains the address, under the name the
-/// analyst gave it.
-fn apply_project_names(
-    nav: &damsel_project::nav::Nav,
-    placed: &[usize],
-    threads: &mut [ThreadReport],
-    names: &mut NameBudget,
-) -> Result<(), String> {
-    name_threads(
-        placed,
-        threads,
-        names,
-        |address| {
-            nav.function_containing(address)
-                .map_err(|error| error.to_string())
-        },
-        |start| {
-            Ok(nav
-                .function_at(start)
-                .map_err(|error| error.to_string())?
-                .and_then(|function| function.name))
-        },
-    )
-}
-
-/// What is left of the bytes of function names one report may hold, and
-/// how many names were left out for it.
-pub(crate) struct NameBudget {
-    left: u64,
-    dropped: usize,
-}
-
-impl NameBudget {
-    /// The budget of a report whose threads already hold the names they
-    /// hold.
-    pub(crate) fn after(threads: &[ThreadReport]) -> Self {
-        let held: u64 = threads.iter().map(held_name).sum();
-        Self {
-            left: damsel_observe::FUNCTION_NAME_BUDGET.saturating_sub(held),
-            dropped: 0,
-        }
+impl FunctionSource for damsel_project::nav::Nav {
+    fn start_of(&self, address: u64) -> Result<Option<u64>, String> {
+        self.function_containing(address)
+            .map_err(|error| error.to_string())
     }
 
-    /// `name`, when it fits in what is left.
-    fn take(&mut self, name: &str) -> Option<String> {
-        let bytes = name.len() as u64;
-        if bytes > self.left {
-            self.dropped += 1;
-            return None;
-        }
-        self.left -= bytes;
-        Some(name.to_string())
+    fn name_of(&self, start: u64) -> Result<Option<String>, String> {
+        Ok(self
+            .function_at(start)
+            .map_err(|error| error.to_string())?
+            .and_then(|function| function.name))
     }
-}
-
-/// Bytes of the function name `thread` holds.
-fn held_name(thread: &ThreadReport) -> u64 {
-    thread
-        .place
-        .as_ref()
-        .and_then(|place| place.function.as_ref()?.name.as_ref())
-        .map_or(0, |name| name.len() as u64)
 }
 
 /// What a project says of the name of one function, kept for the
@@ -492,82 +438,195 @@ enum KnownName {
     LeftOut,
 }
 
-/// Name the threads at `placed` with the function their static address
-/// is in: `start_of` gives the start of that function, and `name_of` the
-/// name of the function that starts there.
-fn name_threads(
-    placed: &[usize],
-    threads: &mut [ThreadReport],
-    names: &mut NameBudget,
-    mut start_of: impl FnMut(u64) -> Result<Option<u64>, String>,
-    mut name_of: impl FnMut(u64) -> Result<Option<String>, String>,
-) -> Result<(), String> {
-    // The observed process chooses where its threads wait, so nothing
-    // kept here grows with a name for each address: an address keeps
-    // the start of its function, and a function keeps its name once.
-    // The project is read once for a name, however many threads are in
-    // the function and whether the name fits or not; each thread gets a
-    // copy while the budget lasts.
-    let mut starts: HashMap<u64, Option<u64>> = HashMap::new();
-    let mut known: HashMap<u64, KnownName> = HashMap::new();
-    for index in placed {
-        let held = held_name(&threads[*index]);
-        let Some(place) = threads[*index].place.as_mut() else {
-            continue;
-        };
-        let Some(address) = place.static_address else {
-            continue;
-        };
-        let start = match starts.get(&address) {
-            Some(start) => *start,
-            None => {
-                let start = start_of(address)?;
-                starts.insert(address, start);
-                start
-            }
-        };
-        let Some(start) = start else {
-            continue;
-        };
-        let read = if known.contains_key(&start) {
-            None
-        } else {
-            Some(name_of(start)?)
-        };
-        // The name this thread held goes back to the budget.
-        names.left = names.left.saturating_add(held);
-        let name = match read {
-            Some(None) => {
-                known.insert(start, KnownName::Unnamed);
-                None
-            }
-            Some(Some(name)) => match names.take(&name) {
-                Some(copy) => {
-                    known.insert(start, KnownName::Named(name));
-                    Some(copy)
-                }
-                None => {
-                    known.insert(start, KnownName::LeftOut);
-                    None
-                }
-            },
-            None => match known.get(&start) {
-                Some(KnownName::Named(name)) => names.take(name),
-                Some(KnownName::LeftOut) => {
-                    names.dropped += 1;
-                    None
-                }
-                Some(KnownName::Unnamed) | None => None,
-            },
-        };
-        place.function = Some(FunctionName {
-            name,
-            address: start,
-            offset: address - start,
-            source: NameSource::Project,
-        });
+/// A project opened for one snapshot, with what it has said so far.
+///
+/// The observed process chooses where its threads wait and how many
+/// files it maps, and one project can serve many mapped files. So what
+/// is kept stays with the project for the whole snapshot: an address
+/// keeps the start of its function, and a function keeps its name once.
+/// The project is read once for a name, however many threads and
+/// modules are in the function and whether the name fits or not.
+pub(crate) struct OpenedProject<S> {
+    source: S,
+    starts: HashMap<u64, Option<u64>>,
+    known: HashMap<u64, KnownName>,
+}
+
+/// Open the navigation index of the project at `project_dir`. This
+/// builds the index when it is missing or stale.
+fn open_project(project_dir: &Path) -> Result<OpenedProject<damsel_project::nav::Nav>, String> {
+    use damsel_project::{Create, open_store};
+
+    let meta = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
+    let store = open_store(&project_dir.join("project.db"), Create::Existing, &meta)
+        .map_err(|error| error.to_string())?;
+    let (nav, _) = damsel_project::nav::open(&store).map_err(|error| error.to_string())?;
+    Ok(OpenedProject::new(nav))
+}
+
+/// What is left of the bytes of function names one report may hold.
+pub(crate) struct NameBudget {
+    left: u64,
+    /// Threads whose function name was left out before any project
+    /// was asked.
+    before: usize,
+    dropped: usize,
+}
+
+impl NameBudget {
+    /// The budget of a report whose threads already hold the names they
+    /// hold.
+    pub(crate) fn after(threads: &[ThreadReport]) -> Self {
+        let held: u64 = threads.iter().map(held_name).sum();
+        Self {
+            left: damsel_observe::FUNCTION_NAME_BUDGET.saturating_sub(held),
+            before: names_left_out(threads),
+            dropped: 0,
+        }
     }
-    Ok(())
+
+    /// `name`, when it fits in what is left.
+    fn take(&mut self, name: &str) -> Option<String> {
+        let bytes = name.len() as u64;
+        if bytes > self.left {
+            self.dropped += 1;
+            return None;
+        }
+        self.left -= bytes;
+        Some(name.to_string())
+    }
+
+    /// Say in `notes` how many names are left out now that projects
+    /// have named threads. The count the report came with is replaced:
+    /// a project can name a thread whose name was left out, and can
+    /// leave a name out itself.
+    pub(crate) fn finish(self, notes: &mut Vec<String>, threads: &[ThreadReport]) {
+        // Not written yet: as before, the names projects left out are
+        // told in a second note beside the one the report came with.
+        let _ = (self.before, names_left_out(threads));
+        if self.dropped > 0 {
+            notes.push(format!(
+                "{} function names from projects left out: the names of one snapshot are limited to {} MiB in all; those threads show the function's address",
+                self.dropped,
+                damsel_observe::FUNCTION_NAME_BUDGET >> 20
+            ));
+        }
+    }
+}
+
+/// Bytes of the function name `thread` holds.
+fn held_name(thread: &ThreadReport) -> u64 {
+    thread
+        .place
+        .as_ref()
+        .and_then(|place| place.function.as_ref()?.name.as_ref())
+        .map_or(0, |name| name.len() as u64)
+}
+
+/// Threads in a function whose name was left out.
+fn names_left_out(threads: &[ThreadReport]) -> usize {
+    threads
+        .iter()
+        .filter_map(|thread| thread.place.as_ref()?.function.as_ref())
+        .filter(|function| function.name_left_out)
+        .count()
+}
+
+impl<S: FunctionSource> OpenedProject<S> {
+    pub(crate) fn new(source: S) -> Self {
+        Self {
+            source,
+            starts: HashMap::new(),
+            known: HashMap::new(),
+        }
+    }
+
+    /// Bytes of names kept for the threads to come.
+    #[cfg(test)]
+    fn kept_bytes(&self) -> u64 {
+        self.known
+            .values()
+            .map(|known| match known {
+                KnownName::Named(name) => name.len() as u64,
+                KnownName::Unnamed | KnownName::LeftOut => 0,
+            })
+            .sum()
+    }
+
+    /// Name the threads at `placed` with the function of this project
+    /// that their static address is in: the recovered function, under
+    /// the name the analyst gave it. Each thread gets a copy of the
+    /// name while the budget lasts.
+    pub(crate) fn name_threads(
+        &mut self,
+        placed: &[usize],
+        threads: &mut [ThreadReport],
+        names: &mut NameBudget,
+    ) -> Result<(), String> {
+        // Not written yet: as before, nothing is kept from one module
+        // to the next.
+        self.starts.clear();
+        self.known.clear();
+        for index in placed {
+            let held = held_name(&threads[*index]);
+            let Some(place) = threads[*index].place.as_mut() else {
+                continue;
+            };
+            let Some(address) = place.static_address else {
+                continue;
+            };
+            let start = match self.starts.get(&address) {
+                Some(start) => *start,
+                None => {
+                    let start = self.source.start_of(address)?;
+                    self.starts.insert(address, start);
+                    start
+                }
+            };
+            let Some(start) = start else {
+                continue;
+            };
+            let read = if self.known.contains_key(&start) {
+                None
+            } else {
+                Some(self.source.name_of(start)?)
+            };
+            // The name this thread held goes back to the budget.
+            names.left = names.left.saturating_add(held);
+            let (name, name_left_out) = match read {
+                Some(None) => {
+                    self.known.insert(start, KnownName::Unnamed);
+                    (None, false)
+                }
+                Some(Some(name)) => match names.take(&name) {
+                    Some(copy) => {
+                        self.known.insert(start, KnownName::Named(name));
+                        (Some(copy), false)
+                    }
+                    None => {
+                        self.known.insert(start, KnownName::LeftOut);
+                        (None, false)
+                    }
+                },
+                None => match self.known.get(&start) {
+                    Some(KnownName::Named(name)) => (names.take(name), false),
+                    Some(KnownName::LeftOut) => {
+                        names.dropped += 1;
+                        (None, false)
+                    }
+                    Some(KnownName::Unnamed) | None => (None, false),
+                },
+            };
+            place.function = Some(FunctionName {
+                name,
+                address: start,
+                offset: address - start,
+                source: NameSource::Project,
+                name_left_out,
+            });
+        }
+        Ok(())
+    }
 }
 
 fn add_project_names(report: &mut ProcessReport, projects: &[PathBuf]) -> Result<(), CliRunError> {
@@ -603,7 +662,8 @@ fn add_project_names(report: &mut ProcessReport, projects: &[PathBuf]) -> Result
             placed.entry(module.clone()).or_default().push(index);
         }
     }
-    let mut opened: HashMap<String, Result<damsel_project::nav::Nav, String>> = HashMap::new();
+    let mut opened: HashMap<String, Result<OpenedProject<damsel_project::nav::Nav>, String>> =
+        HashMap::new();
     let mut names = NameBudget::after(threads);
     for module in modules.iter_mut() {
         let Some(mut project) = project_of(module, &mut given, own_uid) else {
@@ -614,8 +674,7 @@ fn add_project_names(report: &mut ProcessReport, projects: &[PathBuf]) -> Result
                 .entry(project.path.clone())
                 .or_insert_with(|| open_project(Path::new(&project.path)))
             {
-                Ok(nav) => apply_project_names(
-                    nav,
+                Ok(opened) => opened.name_threads(
                     placed.get(&module.path).map_or(&[], Vec::as_slice),
                     threads,
                     &mut names,
@@ -630,13 +689,7 @@ fn add_project_names(report: &mut ProcessReport, projects: &[PathBuf]) -> Result
         module.project = Some(project);
     }
 
-    if names.dropped > 0 {
-        report.notes.push(format!(
-            "{} function names from projects left out: the names of one snapshot are limited to {} MiB in all; those threads show the function's address",
-            names.dropped,
-            damsel_observe::FUNCTION_NAME_BUDGET >> 20
-        ));
-    }
+    names.finish(&mut report.notes, threads);
     for project in given.iter().filter(|project| !project.used) {
         report.notes.push(match &project.file_name {
             Some(file_name) => format!(
@@ -1126,173 +1179,327 @@ mod tests {
         if cfg!(target_os = "macos") { 92 } else { 84 }
     }
 
-    #[test]
-    fn project_names_share_the_budget_of_the_report() {
-        use super::{NameBudget, name_threads};
-        use damsel_observe::{FunctionName, NameSource, Place, ThreadReport};
-        // Threads in one function, named by the symbol table with a
-        // short name, then by a project with a long one.
-        let thread = |tid: u32| ThreadReport {
-            tid,
-            name: "t".to_string(),
-            state: damsel_observe::ThreadState::Sleeping,
-            user_ticks: 0,
-            system_ticks: 0,
-            activity: "in_syscall",
-            syscall: Some(230),
-            program_counter: Some(0x7000),
-            place: Some(Place {
-                module: Some("/opt/app".to_string()),
-                static_address: Some(0x1010),
-                function: Some(FunctionName {
-                    name: Some("short".to_string()),
-                    address: 0x1000,
-                    offset: 0x10,
-                    source: NameSource::ElfSymbols,
-                }),
-                unresolved: None,
-            }),
-        };
-        let mut threads: Vec<ThreadReport> = (0..100).map(thread).collect();
-        let placed: Vec<usize> = (0..100).collect();
-        let mut names = NameBudget::after(&threads);
-        let long = "n".repeat(1 << 20);
-        let mut asked = 0;
-        name_threads(
-            &placed,
-            &mut threads,
-            &mut names,
-            |address| {
-                assert_eq!(address, 0x1010);
-                Ok(Some(0x1000))
-            },
-            |start| {
-                asked += 1;
-                assert_eq!(start, 0x1000);
-                Ok(Some(long.clone()))
-            },
-        )
-        .expect("named");
-        let held: usize = threads
-            .iter()
-            .filter_map(|thread| thread.place.as_ref()?.function.as_ref()?.name.as_ref())
-            .map(String::len)
-            .sum();
-        assert!(
-            held as u64 <= damsel_observe::FUNCTION_NAME_BUDGET,
-            "{held} bytes of names"
-        );
-        assert!(names.dropped > 0);
-        // A thread past the budget keeps the project's function, unnamed.
-        let function = threads
-            .iter()
-            .filter_map(|thread| thread.place.as_ref()?.function.as_ref())
-            .find(|function| function.name.is_none())
-            .expect("a thread past the budget");
-        assert_eq!(function.source, NameSource::Project);
-        assert_eq!((function.address, function.offset), (0x1000, 0x10));
-        // One question to the project per function, however many threads.
-        assert_eq!(asked, 1);
+    /// A project with one function, which starts at 0x1000 and holds
+    /// every address; it counts what it is asked.
+    struct OneFunction {
+        name: Option<String>,
+        starts_asked: std::cell::Cell<usize>,
+        names_asked: std::cell::Cell<usize>,
     }
 
-    /// `count` threads waiting at addresses one byte apart from 0x1010,
-    /// in one module, with no name yet.
-    fn threads_one_byte_apart(count: u32) -> Vec<damsel_observe::ThreadReport> {
-        use damsel_observe::{Place, ThreadReport, ThreadState};
+    impl OneFunction {
+        fn named(name: String) -> super::OpenedProject<Self> {
+            super::OpenedProject::new(Self {
+                name: Some(name),
+                starts_asked: std::cell::Cell::new(0),
+                names_asked: std::cell::Cell::new(0),
+            })
+        }
+    }
+
+    impl super::FunctionSource for OneFunction {
+        fn start_of(&self, _address: u64) -> Result<Option<u64>, String> {
+            self.starts_asked.set(self.starts_asked.get() + 1);
+            Ok(Some(0x1000))
+        }
+
+        fn name_of(&self, start: u64) -> Result<Option<String>, String> {
+            assert_eq!(start, 0x1000);
+            self.names_asked.set(self.names_asked.get() + 1);
+            Ok(self.name.clone())
+        }
+    }
+
+    const MIB: usize = 1 << 20;
+
+    /// `count` threads of one module waiting at static addresses
+    /// 0x1010, 0x1011 and so on, `distinct` different ones in all. The
+    /// first `named` hold `symbol` as the name the symbol table gave
+    /// the function; for the others the report left that name out.
+    fn threads_at(
+        count: u32,
+        distinct: u32,
+        named: u32,
+        symbol: Option<&str>,
+    ) -> Vec<damsel_observe::ThreadReport> {
+        use damsel_observe::{FunctionName, NameSource, Place, ThreadReport, ThreadState};
         (0..count)
-            .map(|tid| ThreadReport {
-                tid,
-                name: "t".to_string(),
-                state: ThreadState::Sleeping,
-                user_ticks: 0,
-                system_ticks: 0,
-                activity: "in_syscall",
-                syscall: Some(230),
-                program_counter: Some(0x7010 + u64::from(tid)),
-                place: Some(Place {
-                    module: Some("/opt/app".to_string()),
-                    static_address: Some(0x1010 + u64::from(tid)),
-                    function: None,
-                    unresolved: None,
-                }),
+            .map(|tid| {
+                let offset = 0x10 + u64::from(tid % distinct);
+                ThreadReport {
+                    tid,
+                    name: "t".to_string(),
+                    state: ThreadState::Sleeping,
+                    user_ticks: 0,
+                    system_ticks: 0,
+                    activity: "in_syscall",
+                    syscall: Some(230),
+                    program_counter: Some(0x7000 + offset),
+                    place: Some(Place {
+                        module: Some("/opt/app".to_string()),
+                        static_address: Some(0x1000 + offset),
+                        function: symbol.map(|symbol| FunctionName {
+                            name: (tid < named).then(|| symbol.to_string()),
+                            address: 0x1000,
+                            offset,
+                            source: NameSource::ElfSymbols,
+                            name_left_out: tid >= named,
+                        }),
+                        unresolved: None,
+                    }),
+                }
             })
             .collect()
     }
 
-    #[test]
-    fn a_project_is_asked_for_a_name_once_for_each_function() {
-        use super::{NameBudget, name_threads};
-        // The observed process chooses where its threads wait. Every
-        // thread here waits at another address of one function, so a
-        // name kept for each address would be kept a hundred times.
-        let mut threads = threads_one_byte_apart(100);
-        let placed: Vec<usize> = (0..100).collect();
-        let mut names = NameBudget::after(&threads);
-        let long = "n".repeat(1 << 20);
-        let (mut starts_asked, mut names_asked) = (0, 0);
-        name_threads(
-            &placed,
-            &mut threads,
-            &mut names,
-            |_| {
-                starts_asked += 1;
-                Ok(Some(0x1000))
-            },
-            |start| {
-                names_asked += 1;
-                assert_eq!(start, 0x1000);
-                Ok(Some(long.clone()))
-            },
+    fn function_of(thread: &damsel_observe::ThreadReport) -> &damsel_observe::FunctionName {
+        thread
+            .place
+            .as_ref()
+            .and_then(|place| place.function.as_ref())
+            .expect("a function")
+    }
+
+    /// (threads with a name, threads whose name was left out, bytes of
+    /// names held).
+    fn names_held(threads: &[damsel_observe::ThreadReport]) -> (usize, usize, u64) {
+        let functions: Vec<_> = threads.iter().map(function_of).collect();
+        (
+            functions
+                .iter()
+                .filter(|function| function.name.is_some())
+                .count(),
+            functions
+                .iter()
+                .filter(|function| function.name_left_out)
+                .count(),
+            functions
+                .iter()
+                .filter_map(|function| function.name.as_ref())
+                .map(|name| name.len() as u64)
+                .sum(),
         )
-        .expect("named");
-        assert_eq!(starts_asked, 100);
-        assert_eq!(names_asked, 1, "copies of the name taken from the project");
-        let functions: Vec<_> = threads
-            .iter()
-            .filter_map(|thread| thread.place.as_ref()?.function.as_ref())
-            .collect();
-        assert_eq!(functions.len(), 100);
-        for (index, function) in functions.iter().enumerate() {
-            assert_eq!(function.address, 0x1000);
-            assert_eq!(function.offset, 0x10 + index as u64);
-        }
-        // 64 names of 1 MiB fill the budget; the other 36 are left out.
-        let named = functions
-            .iter()
-            .filter(|function| function.name.is_some())
-            .count();
-        assert_eq!((named, names.dropped), (64, 36));
     }
 
     #[test]
-    fn a_name_longer_than_the_budget_is_asked_for_once_and_left_out() {
-        use super::{NameBudget, name_threads};
-        let mut threads = threads_one_byte_apart(40);
+    fn a_project_is_asked_once_for_each_address_and_once_for_each_function() {
+        use super::NameBudget;
+        // The observed process chooses where its threads wait: 100
+        // threads at 10 addresses of one function.
+        let mut threads = threads_at(100, 10, 0, None);
+        let placed: Vec<usize> = (0..100).collect();
+        let mut names = NameBudget::after(&threads);
+        let mut project = OneFunction::named("n".repeat(MIB));
+        project
+            .name_threads(&placed, &mut threads, &mut names)
+            .expect("named");
+        assert_eq!(project.source.starts_asked.get(), 10);
+        assert_eq!(project.source.names_asked.get(), 1);
+        for (index, thread) in threads.iter().enumerate() {
+            let function = function_of(thread);
+            assert_eq!(function.source, damsel_observe::NameSource::Project);
+            assert_eq!(function.address, 0x1000);
+            assert_eq!(function.offset, 0x10 + (index as u64 % 10));
+        }
+        // 64 names of 1 MiB fill the budget; the other 36 are left out,
+        // and say so.
+        assert_eq!(names_held(&threads), (64, 36, 64 * MIB as u64));
+        assert_eq!(project.kept_bytes(), MIB as u64);
+    }
+
+    #[test]
+    fn one_project_is_asked_for_a_name_once_for_all_the_modules_it_names() {
+        use super::NameBudget;
+        // The observed process also chooses how many files it maps, and
+        // one project can be the project of many of them. Here two
+        // modules, 50 threads each, every thread at another address.
+        let mut threads = threads_at(100, 100, 0, None);
+        let (first, second): (Vec<usize>, Vec<usize>) = ((0..50).collect(), (50..100).collect());
+        let mut names = NameBudget::after(&threads);
+        let mut project = OneFunction::named("n".repeat(MIB));
+        project
+            .name_threads(&first, &mut threads, &mut names)
+            .expect("named");
+        project
+            .name_threads(&second, &mut threads, &mut names)
+            .expect("named");
+        assert_eq!(
+            project.source.names_asked.get(),
+            1,
+            "times the name was read from the project"
+        );
+        assert_eq!(project.source.starts_asked.get(), 100);
+        assert_eq!(names_held(&threads), (64, 36, 64 * MIB as u64));
+    }
+
+    #[test]
+    fn a_thread_is_named_by_a_project_once() {
+        use super::NameBudget;
+        // Two modules with one path give the same threads twice.
+        let mut threads = threads_at(10, 10, 0, None);
+        let placed: Vec<usize> = (0..10).collect();
+        let mut names = NameBudget::after(&threads);
+        let mut project = OneFunction::named("parse".to_string());
+        project
+            .name_threads(&placed, &mut threads, &mut names)
+            .expect("named");
+        let left = names.left;
+        let mut other = OneFunction::named("other".to_string());
+        other
+            .name_threads(&placed, &mut threads, &mut names)
+            .expect("named");
+        assert_eq!(other.source.starts_asked.get(), 0);
+        assert_eq!(names.left, left);
+        assert_eq!(function_of(&threads[0]).name.as_deref(), Some("parse"));
+    }
+
+    #[test]
+    fn a_name_longer_than_the_budget_is_asked_for_once_and_not_kept() {
+        use super::NameBudget;
+        let mut threads = threads_at(40, 40, 0, None);
         let placed: Vec<usize> = (0..40).collect();
         let mut names = NameBudget::after(&threads);
         let over = "n".repeat(damsel_observe::FUNCTION_NAME_BUDGET as usize + 1);
-        let mut names_asked = 0;
-        name_threads(
-            &placed,
-            &mut threads,
-            &mut names,
-            |_| Ok(Some(0x1000)),
-            |_| {
-                names_asked += 1;
-                Ok(Some(over.clone()))
-            },
-        )
-        .expect("named");
-        assert_eq!(names_asked, 1, "times the name was read from the project");
-        assert_eq!(names.dropped, 40);
+        let mut project = OneFunction::named(over);
+        project
+            .name_threads(&placed, &mut threads, &mut names)
+            .expect("named");
+        assert_eq!(
+            project.source.names_asked.get(),
+            1,
+            "times the name was read from the project"
+        );
+        assert_eq!(project.kept_bytes(), 0);
+        assert_eq!(names_held(&threads), (0, 40, 0));
         for thread in &threads {
-            let function = thread
-                .place
-                .as_ref()
-                .and_then(|place| place.function.as_ref())
-                .expect("the project's function");
-            assert_eq!((function.address, function.name.as_ref()), (0x1000, None));
+            assert_eq!(function_of(thread).address, 0x1000);
         }
+    }
+
+    #[test]
+    fn a_name_from_the_symbols_goes_back_to_the_budget_when_a_project_names_the_thread() {
+        use super::NameBudget;
+        // 64 threads hold 1 MiB each from the symbol table: the budget
+        // is used up. The project's names are as long, and take the
+        // place of those.
+        let symbol = "s".repeat(MIB);
+        let mut threads = threads_at(64, 1, 64, Some(&symbol));
+        let placed: Vec<usize> = (0..64).collect();
+        let mut names = NameBudget::after(&threads);
+        assert_eq!(names.left, 0);
+        let mut project = OneFunction::named("p".repeat(MIB));
+        project
+            .name_threads(&placed, &mut threads, &mut names)
+            .expect("named");
+        assert_eq!(names_held(&threads), (64, 0, 64 * MIB as u64));
+        assert_eq!(names.left, 0);
+        assert!(threads.iter().all(|thread| {
+            function_of(thread)
+                .name
+                .as_ref()
+                .is_some_and(|name| name.starts_with('p'))
+        }));
+    }
+
+    #[test]
+    fn names_held_by_threads_no_project_names_count_against_the_budget() {
+        use super::NameBudget;
+        // 64 threads of another module hold the whole budget; a project
+        // names 10 more threads, and none of its names fit.
+        let symbol = "s".repeat(MIB);
+        let mut threads = threads_at(64, 1, 64, Some(&symbol));
+        threads.extend(threads_at(10, 10, 0, None));
+        let placed: Vec<usize> = (64..74).collect();
+        let mut names = NameBudget::after(&threads);
+        let mut project = OneFunction::named("p".repeat(MIB));
+        project
+            .name_threads(&placed, &mut threads, &mut names)
+            .expect("named");
+        assert_eq!(names_held(&threads), (64, 10, 64 * MIB as u64));
+        assert_eq!(project.kept_bytes(), 0);
+    }
+
+    #[test]
+    fn the_names_left_out_are_counted_once_after_projects_have_named_threads() {
+        use super::NameBudget;
+        use damsel_observe::names_left_out_note;
+        // The report came with 64 names of 1 MiB kept and 36 left out,
+        // and says so. The project has the same function under a name
+        // as long: 64 fit again and the same 36 threads are left out.
+        let symbol = "s".repeat(MIB);
+        let mut threads = threads_at(100, 100, 64, Some(&symbol));
+        let mut notes = vec!["another note".to_string(), names_left_out_note(36)];
+        let placed: Vec<usize> = (0..100).collect();
+        let mut names = NameBudget::after(&threads);
+        let mut project = OneFunction::named("p".repeat(MIB));
+        project
+            .name_threads(&placed, &mut threads, &mut names)
+            .expect("named");
+        names.finish(&mut notes, &threads);
+        assert_eq!(names_held(&threads), (64, 36, 64 * MIB as u64));
+        assert_eq!(
+            notes,
+            vec!["another note".to_string(), names_left_out_note(36)]
+        );
+        assert!(names_left_out_note(36).starts_with("36 function names left out: "));
+        assert!(names_left_out_note(1).starts_with("1 function name left out: "));
+    }
+
+    #[test]
+    fn a_note_of_names_left_out_goes_when_a_project_names_those_threads() {
+        use super::NameBudget;
+        use damsel_observe::names_left_out_note;
+        let symbol = "s".repeat(MIB);
+        let mut threads = threads_at(100, 100, 64, Some(&symbol));
+        let mut notes = vec![names_left_out_note(36), "another note".to_string()];
+        let placed: Vec<usize> = (0..100).collect();
+        let mut names = NameBudget::after(&threads);
+        let mut project = OneFunction::named("parse".to_string());
+        project
+            .name_threads(&placed, &mut threads, &mut names)
+            .expect("named");
+        names.finish(&mut notes, &threads);
+        assert_eq!(names_held(&threads), (100, 0, 500));
+        assert_eq!(notes, vec!["another note".to_string()]);
+
+        // And one that a project is the first to leave out is told.
+        let mut threads = threads_at(65, 65, 0, None);
+        let mut notes = Vec::new();
+        let placed: Vec<usize> = (0..65).collect();
+        let mut names = NameBudget::after(&threads);
+        let mut project = OneFunction::named("p".repeat(MIB));
+        project
+            .name_threads(&placed, &mut threads, &mut names)
+            .expect("named");
+        names.finish(&mut notes, &threads);
+        assert_eq!(notes, vec![names_left_out_note(1)]);
+    }
+
+    #[test]
+    fn the_text_says_when_a_name_was_left_out() {
+        let mut threads = threads_at(2, 2, 1, Some("parse"));
+        assert_eq!(
+            super::place_text(&threads[0]).as_deref(),
+            Some("at parse+0x10 in /opt/app (0x1010)  [elf symbols]")
+        );
+        assert_eq!(
+            super::place_text(&threads[1]).as_deref(),
+            Some("at sub_1000+0x11 in /opt/app (0x1011)  [elf symbols, name left out]")
+        );
+        // A function the project has no name for is not a name left out.
+        let mut names = super::NameBudget::after(&threads);
+        let mut project = super::OpenedProject::new(OneFunction {
+            name: None,
+            starts_asked: std::cell::Cell::new(0),
+            names_asked: std::cell::Cell::new(0),
+        });
+        project
+            .name_threads(&[1], &mut threads, &mut names)
+            .expect("named");
+        assert_eq!(
+            super::place_text(&threads[1]).as_deref(),
+            Some("at sub_1000+0x11 in /opt/app (0x1011)  [project]")
+        );
     }
 
     #[test]

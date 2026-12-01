@@ -92,6 +92,11 @@ pub struct FunctionName {
     /// Distance of the address from the function's start.
     pub offset: u64,
     pub source: NameSource,
+    /// True when the source has a name for the function and the name
+    /// was left out, because the names of one report are limited in
+    /// all. `name` is then `None`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub name_left_out: bool,
 }
 
 /// Why an address has no static address.
@@ -274,6 +279,15 @@ const PLACING_BUDGET: u64 = 1 << 24;
 /// a function holds a copy of its name, and a file can give a function
 /// a name as long as the file.
 pub const FUNCTION_NAME_BUDGET: u64 = 64 << 20;
+
+/// The note of a report in which `count` threads are in a function
+/// whose name was left out at that limit.
+pub fn names_left_out_note(count: usize) -> String {
+    format!(
+        "{count} function names left out: the names of one snapshot are limited to {} MiB in all; those threads show the function's address",
+        FUNCTION_NAME_BUDGET >> 20
+    )
+}
 
 struct Placing {
     left: u64,
@@ -461,15 +475,18 @@ fn place(
         Ok(location) => Place {
             module: Some(location.path),
             static_address: Some(location.static_address),
-            function: image
-                .symbols
-                .lookup_name(location.static_address)
-                .map(|(name, address, offset)| FunctionName {
-                    name: placing.name(name),
-                    address,
-                    offset,
-                    source: NameSource::ElfSymbols,
-                }),
+            function: image.symbols.lookup_name(location.static_address).map(
+                |(name, address, offset)| {
+                    let name = placing.name(name);
+                    FunctionName {
+                        name_left_out: false,
+                        name,
+                        address,
+                        offset,
+                        source: NameSource::ElfSymbols,
+                    }
+                },
+            ),
             unresolved: None,
         },
         Err(error) => unresolved(Some(path), reason_of(&error), error.to_string()),
@@ -662,11 +679,7 @@ pub fn build_report(snapshot: &ProcessSnapshot, loader: &mut dyn ModuleLoader) -
     }
 
     if placing.names_dropped > 0 {
-        notes.push(format!(
-            "{} function names left out: the names of one snapshot are limited to {} MiB in all; those threads show the function's address",
-            placing.names_dropped,
-            FUNCTION_NAME_BUDGET >> 20
-        ));
+        notes.push(names_left_out_note(placing.names_dropped));
     }
 
     ProcessReport {

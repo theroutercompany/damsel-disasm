@@ -31,7 +31,7 @@ pub use report::{
     FUNCTION_NAME_BUDGET, FileState, FunctionName, MemorySummary, ModuleFile, ModuleImage,
     ModuleLoader, ModuleReport,
     NameSource, Place, ProcessReport, ProjectUse, RegionNote, ThreadReport, Unresolved,
-    build_report,
+    build_report, names_left_out_note,
 };
 pub use resolve::{
     LoadSegment, ModuleLayout, ResolveError, StaticLocation, load_biases, region_containing,

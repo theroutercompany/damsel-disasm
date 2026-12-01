@@ -752,4 +752,24 @@ fn the_function_names_of_one_report_are_limited_in_all() {
         "{:?}",
         report.notes
     );
+    // Each of the 36 says that its name was left out, which is not the
+    // same as a function without a name; the others do not carry the
+    // field at all.
+    let left_out = report
+        .threads
+        .iter()
+        .filter_map(|thread| thread.place.as_ref()?.function.as_ref())
+        .filter(|function| function.name_left_out)
+        .count();
+    assert_eq!(left_out, 36);
+    let json = serde_json::to_value(&report).expect("json");
+    assert_eq!(
+        json["threads"][99]["place"]["function"]["name_left_out"],
+        serde_json::Value::Bool(true)
+    );
+    assert!(
+        json["threads"][0]["place"]["function"]
+            .get("name_left_out")
+            .is_none()
+    );
 }
