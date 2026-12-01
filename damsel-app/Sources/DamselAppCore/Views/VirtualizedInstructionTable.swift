@@ -11,11 +11,16 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
     var architecture: String?
     /// The rows Find marks (MAC-F19). Empty when Find is off.
     var findMatches: FindMatches
+    /// The name of each bookmark by its address (MAC-F11). A row with a
+    /// bookmark has a bar at its leading edge.
+    var bookmarkNames: [UInt64: String]
     var onSelect: (InstructionRow) -> Void
     var routeForInstruction: (InstructionRow) -> WorkbenchRoute
     var onFollow: (InstructionRow) -> Void
     var onShowInHex: (InstructionRow) -> Void
     var onShowTargetInHex: (InstructionRow) -> Void
+    var onToggleBookmark: (InstructionRow) -> Void
+    var onRenameBookmark: (InstructionRow) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -23,7 +28,9 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             routeForInstruction: routeForInstruction,
             onFollow: onFollow,
             onShowInHex: onShowInHex,
-            onShowTargetInHex: onShowTargetInHex
+            onShowTargetInHex: onShowTargetInHex,
+            onToggleBookmark: onToggleBookmark,
+            onRenameBookmark: onRenameBookmark
         )
     }
 
@@ -87,6 +94,23 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         )
         showTargetInHex.target = context.coordinator
         menu.addItem(showTargetInHex)
+        menu.addItem(.separator())
+
+        let toggleBookmark = NSMenuItem(
+            title: "Toggle Bookmark",
+            action: #selector(Coordinator.toggleBookmark(_:)),
+            keyEquivalent: ""
+        )
+        toggleBookmark.target = context.coordinator
+        menu.addItem(toggleBookmark)
+
+        let renameBookmark = NSMenuItem(
+            title: "Rename Bookmark...",
+            action: #selector(Coordinator.renameBookmark(_:)),
+            keyEquivalent: ""
+        )
+        renameBookmark.target = context.coordinator
+        menu.addItem(renameBookmark)
         menu.addItem(.separator())
 
         let copyAddress = NSMenuItem(
@@ -153,6 +177,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         context.coordinator.revealRequest = revealRequest
         context.coordinator.architecture = architecture
         context.coordinator.findMatches = findMatches
+        context.coordinator.bookmarkNames = bookmarkNames
         tableView.reloadData()
         context.coordinator.syncSelection(animated: false)
 
@@ -181,18 +206,23 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         context.coordinator.architecture = architecture
         let findMatchesChanged = context.coordinator.findMatches != findMatches
         context.coordinator.findMatches = findMatches
+        let bookmarksChanged = context.coordinator.bookmarkNames != bookmarkNames
+        context.coordinator.bookmarkNames = bookmarkNames
         context.coordinator.onSelect = onSelect
         context.coordinator.routeForInstruction = routeForInstruction
         context.coordinator.onFollow = onFollow
         context.coordinator.onShowInHex = onShowInHex
         context.coordinator.onShowTargetInHex = onShowTargetInHex
+        context.coordinator.onToggleBookmark = onToggleBookmark
+        context.coordinator.onRenameBookmark = onRenameBookmark
 
         if dataChanged {
             tableView.reloadData()
             // The old row numbers mean other instructions now.
             tableView.deselectAll(nil)
-        } else if findMatchesChanged {
-            // The rows on screen take or lose their Find mark.
+        } else if findMatchesChanged || bookmarksChanged {
+            // The rows on screen take or lose their Find mark and their
+            // bookmark bar.
             context.coordinator.reloadVisibleRows()
         }
 
@@ -222,12 +252,15 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         var onFollow: (InstructionRow) -> Void
         var onShowInHex: (InstructionRow) -> Void
         var onShowTargetInHex: (InstructionRow) -> Void
+        var onToggleBookmark: (InstructionRow) -> Void
+        var onRenameBookmark: (InstructionRow) -> Void
         weak var tableView: NSTableView?
         /// True until the first update after the table was created.
         var needsInitialScroll = true
         var revealRequest = 0
         var architecture: String?
         var findMatches = FindMatches.empty
+        var bookmarkNames: [UInt64: String] = [:]
         /// What the selected instruction uses. Rows that share one of
         /// these are tinted (MAC-F18).
         private var selectedOperandKeys: Set<String> = []
@@ -242,13 +275,17 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             routeForInstruction: @escaping (InstructionRow) -> WorkbenchRoute,
             onFollow: @escaping (InstructionRow) -> Void,
             onShowInHex: @escaping (InstructionRow) -> Void,
-            onShowTargetInHex: @escaping (InstructionRow) -> Void
+            onShowTargetInHex: @escaping (InstructionRow) -> Void,
+            onToggleBookmark: @escaping (InstructionRow) -> Void,
+            onRenameBookmark: @escaping (InstructionRow) -> Void
         ) {
             self.onSelect = onSelect
             self.routeForInstruction = routeForInstruction
             self.onFollow = onFollow
             self.onShowInHex = onShowInHex
             self.onShowTargetInHex = onShowTargetInHex
+            self.onToggleBookmark = onToggleBookmark
+            self.onRenameBookmark = onRenameBookmark
         }
 
         func numberOfRows(in tableView: NSTableView) -> Int {
@@ -269,13 +306,14 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             }
 
             let identifier = tableColumn.identifier
-            let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? NSTableCellView
+            let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? InstructionCellView
                 ?? makeCell(identifier: identifier)
             configure(
                 cell: cell,
                 for: instructions[row],
                 columnIdentifier: identifier,
-                isFindMatch: findMatches.contains(row)
+                isFindMatch: findMatches.contains(row),
+                bookmarkName: bookmarkNames[instructions[row].address]
             )
             return cell
         }
@@ -414,6 +452,20 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             onShowTargetInHex(instruction)
         }
 
+        @objc func toggleBookmark(_ sender: Any?) {
+            guard let instruction = clickedInstruction else {
+                return
+            }
+            onToggleBookmark(instruction)
+        }
+
+        @objc func renameBookmark(_ sender: Any?) {
+            guard let instruction = clickedInstruction else {
+                return
+            }
+            onRenameBookmark(instruction)
+        }
+
         func menuNeedsUpdate(_ menu: NSMenu) {
             menu.items.forEach { $0.isEnabled = isEnabled($0) }
         }
@@ -435,6 +487,9 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             if menuItem.action == #selector(followTarget(_:))
                 || menuItem.action == #selector(showTargetInHex(_:)) {
                 return instruction.followTargetAddress != nil
+            }
+            if menuItem.action == #selector(renameBookmark(_:)) {
+                return bookmarkNames[instruction.address] != nil
             }
             return true
         }
@@ -500,8 +555,8 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             routeForInstruction(instruction).rawValue
         }
 
-        private func makeCell(identifier: NSUserInterfaceItemIdentifier) -> NSTableCellView {
-            let cell = NSTableCellView()
+        private func makeCell(identifier: NSUserInterfaceItemIdentifier) -> InstructionCellView {
+            let cell = InstructionCellView()
             cell.identifier = identifier
 
             let textField = NSTextField(labelWithString: "")
@@ -514,19 +569,32 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
 
             cell.addSubview(textField)
             cell.textField = textField
+
+            // The bar stands before the text, so it does not cover it.
+            let bookmarkBar = cell.bookmarkBar
+            bookmarkBar.translatesAutoresizingMaskIntoConstraints = false
+            bookmarkBar.wantsLayer = true
+            bookmarkBar.isHidden = true
+            cell.addSubview(bookmarkBar)
+
             NSLayoutConstraint.activate([
                 textField.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 10),
                 textField.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -10),
                 textField.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+                bookmarkBar.leadingAnchor.constraint(equalTo: cell.leadingAnchor),
+                bookmarkBar.widthAnchor.constraint(equalToConstant: 4),
+                bookmarkBar.topAnchor.constraint(equalTo: cell.topAnchor, constant: 3),
+                bookmarkBar.bottomAnchor.constraint(equalTo: cell.bottomAnchor, constant: -3),
             ])
             return cell
         }
 
         private func configure(
-            cell: NSTableCellView,
+            cell: InstructionCellView,
             for instruction: InstructionRow,
             columnIdentifier: NSUserInterfaceItemIdentifier,
-            isFindMatch: Bool
+            isFindMatch: Bool,
+            bookmarkName: String?
         ) {
             // A Find match has a tint over the whole row. The selection
             // and the operand tint of the Instruction column stay as
@@ -535,6 +603,13 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
             cell.layer?.backgroundColor = isFindMatch
                 ? NSColor.systemGreen.withAlphaComponent(0.16).cgColor
                 : nil
+
+            // A bookmark has an orange bar before the address. The bar
+            // is a view of its own, so it shows over the Find tint and
+            // over the selection.
+            let marksBookmark = bookmarkName != nil && columnIdentifier.rawValue == "address"
+            cell.bookmarkBar.isHidden = !marksBookmark
+            cell.bookmarkBar.layer?.backgroundColor = NSColor.systemOrange.cgColor
 
             guard let textField = cell.textField else {
                 return
@@ -568,8 +643,15 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
                 : .clear
             let usesRowFont = columnIdentifier.rawValue == "instruction" || columnIdentifier.rawValue == "comment"
             textField.font = usesRowFont ? rowFont : headerFont
-            textField.toolTip = textField.stringValue
-            cell.toolTip = textField.stringValue
+            var toolTip = textField.stringValue
+            var spokenLabel: String?
+            if marksBookmark, let bookmarkName {
+                toolTip = "\(toolTip) · Bookmark: \(bookmarkName)"
+                spokenLabel = "\(textField.stringValue), bookmark \(bookmarkName)"
+            }
+            textField.setAccessibilityLabel(spokenLabel)
+            textField.toolTip = toolTip
+            cell.toolTip = toolTip
         }
     }
 }
@@ -589,6 +671,12 @@ enum InstructionTableScroll {
         }
         return rowsChanged || revealRequested || previousSelection != selection
     }
+}
+
+/// A cell of the listing. The bar marks a row with a bookmark and shows
+/// in the Address column only.
+final class InstructionCellView: NSTableCellView {
+    let bookmarkBar = NSView()
 }
 
 private final class InstructionNSTableView: NSTableView {

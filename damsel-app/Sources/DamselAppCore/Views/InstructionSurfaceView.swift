@@ -283,6 +283,7 @@ struct InstructionSurfaceView: View {
                 revealRequest: store.selectionRevealRequest,
                 architecture: store.loadedImage?.architecture,
                 findMatches: store.findMatches,
+                bookmarkNames: store.bookmarks.namesByAddress,
                 onSelect: { instruction in
                     store.selectInstruction(instruction)
                 },
@@ -297,6 +298,12 @@ struct InstructionSurfaceView: View {
                 },
                 onShowTargetInHex: { instruction in
                     Task { _ = await store.showTargetInHex(of: instruction) }
+                },
+                onToggleBookmark: { instruction in
+                    store.toggleBookmark(on: instruction)
+                },
+                onRenameBookmark: { instruction in
+                    BookmarkRenamePrompt.renameBookmark(at: instruction.address, in: store)
                 }
             )
         } else if store.disassembly?.instructions.isEmpty == false {

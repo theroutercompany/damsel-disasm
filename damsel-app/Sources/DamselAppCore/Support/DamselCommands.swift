@@ -16,6 +16,10 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case findPrevious = "navigation.find_previous"
     case followTarget = "navigation.follow_target"
     case showInHex = "navigation.show_in_hex"
+    case toggleBookmark = "navigation.toggle_bookmark"
+    case renameBookmark = "navigation.rename_bookmark"
+    case nextBookmark = "navigation.next_bookmark"
+    case previousBookmark = "navigation.previous_bookmark"
     case showDisassembly = "view.show_disassembly"
     case showPseudocode = "view.show_pseudocode"
     case showGraph = "view.show_graph"
@@ -251,6 +255,32 @@ public enum DamselCommandRegistry {
             title: "Show in Hex",
             menuPath: ["Navigate"],
             shortcut: DamselCommandShortcut("h", modifiers: [.command, .shift])
+        ),
+        // Named bookmarks on instructions (MAC-F11).
+        DamselCommandDescriptor(
+            id: .toggleBookmark,
+            title: "Toggle Bookmark",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("d")
+        ),
+        DamselCommandDescriptor(
+            id: .renameBookmark,
+            title: "Rename Bookmark...",
+            menuPath: ["Navigate"]
+        ),
+        // Option makes the Find Next and Find Previous keys step through
+        // the bookmarks.
+        DamselCommandDescriptor(
+            id: .nextBookmark,
+            title: "Next Bookmark",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("g", modifiers: [.command, .option])
+        ),
+        DamselCommandDescriptor(
+            id: .previousBookmark,
+            title: "Previous Bookmark",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("g", modifiers: [.command, .option, .shift])
         ),
         DamselCommandDescriptor(
             id: .showDisassembly,
