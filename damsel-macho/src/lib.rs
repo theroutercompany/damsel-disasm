@@ -12,9 +12,10 @@ mod shared_cache;
 mod shared_cache_query;
 
 pub use analysis::{
-    FunctionBound, IngestError, IngestOptions, IngestOutcome, RecoveryError, RecoveryOutcome,
-    StringsError, StringsOutcome, XrefError, XrefOutcome, harvest_strings, harvest_xrefs,
-    ingest_binary_image, ingest_binary_image_with_options, ingest_projected_cache_image,
+    CodePassError, FunctionBound, IngestError, IngestOptions, IngestOutcome, RecoveryError,
+    RecoveryOutcome, StringsError, StringsOutcome, XrefError, XrefOutcome, harvest_strings,
+    harvest_xrefs, harvest_xrefs_and_recover, ingest_binary_image,
+    ingest_binary_image_with_options, ingest_projected_cache_image,
     ingest_projected_cache_image_with_options, recover_functions,
 };
 pub use cache_index::{

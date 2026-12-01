@@ -76,6 +76,9 @@ const state = {
   // The project's renames, comments and tags by function address; see
   // `noteIndex`.
   notes: new Map(),
+  // The places the user marked in this file, in address order; see
+  // `toggleBookmark`.
+  bookmarks: [],
   // The project's functions around the listing, in address order; see
   // `functionList`.
   functions: [],
@@ -134,6 +137,7 @@ const elements = !inPage ? {} : {
   resultMeta: document.getElementById("result-meta"),
   instructionRows: document.getElementById("instruction-rows"),
   inspectorTitle: document.getElementById("inspector-title"),
+  inspectorWhere: document.getElementById("inspector-where"),
   inspectorContent: document.getElementById("inspector-content"),
   sectionGroup: document.getElementById("section-group"),
   symbolGroup: document.getElementById("symbol-group"),
@@ -143,6 +147,14 @@ const elements = !inPage ? {} : {
   controlsPane: document.querySelector(".controls-pane"),
   recentSection: document.getElementById("recent-section"),
   recentList: document.getElementById("recent-list"),
+  xrefSection: document.getElementById("xref-section"),
+  xrefTarget: document.getElementById("xref-target"),
+  xrefWider: document.getElementById("xref-wider"),
+  xrefMessage: document.getElementById("xref-message"),
+  xrefList: document.getElementById("xref-list"),
+  xrefClose: document.getElementById("xref-close"),
+  bookmarkSection: document.getElementById("bookmark-section"),
+  bookmarkList: document.getElementById("bookmark-list"),
   shortcutOverlay: document.getElementById("shortcut-overlay"),
   copyMenu: document.getElementById("copy-menu"),
   filterInput: document.getElementById("filter-input"),
@@ -595,7 +607,9 @@ function forgetImage() {
   state.disasm = null;
   state.selectedInstructionIndex = 0;
   state.recent = [];
+  state.bookmarks = [];
   state.highlight = null;
+  closeXrefs();
   previews.clear();
   hidePreview();
   forgetSession(pageStorage("sessionStorage"));
@@ -604,6 +618,7 @@ function forgetImage() {
   renderDisasm();
   renderInspector();
   renderRecent();
+  renderBookmarks();
   syncWorkbenchState();
 }
 
@@ -618,11 +633,14 @@ function adoptImage(image) {
   state.sections = image.sections || [];
   state.defaultSection = image.defaultSection;
   state.recent = loadRecent(pageStorage("localStorage"), state.fileName);
+  state.bookmarks = loadBookmarks(pageStorage("localStorage"), state.fileName);
   state.highlight = null;
+  closeXrefs();
   previews.clear();
   populateSections();
   updateFileSummary();
   renderRecent();
+  renderBookmarks();
   syncWorkbenchState();
 }
 
@@ -691,6 +709,8 @@ async function runDisasm() {
   state.disasm = payload;
   if (projectShown()) {
     // The functions around the new listing; it is drawn again with them.
+    // The ones of the listing before say nothing about this one.
+    state.functions = [];
     refreshNotes();
   }
   state.selectedInstructionIndex = 0;
@@ -903,6 +923,7 @@ function renderDisasm() {
     return;
   }
 
+  const bookmarked = new Set(state.bookmarks.map((mark) => mark.address));
   const inProject = projectShown();
   const functionStarts = new Set(state.functions.map((entry) => entry.address));
   data.instructions.forEach((instruction, index) => {
@@ -924,6 +945,7 @@ function renderDisasm() {
 
     const row = document.createElement("tr");
     row.classList.toggle("is-selected", index === state.selectedInstructionIndex);
+    row.classList.toggle("is-bookmarked", bookmarked.has(rowAddress));
     row.addEventListener("click", (event) => {
       const operand = event.target instanceof Element ? event.target.closest(".operand") : null;
       if (operand) {
@@ -951,7 +973,7 @@ function renderDisasm() {
     const jumpChip = targetRef ? renderInstructionJumpChip(targetRef.target) : "";
 
     row.innerHTML = `
-      <td class="instruction-address mono" title="${escapeHtml(formatAddress(instruction.address))}">${escapeHtml(shownAddress(instruction.address))}</td>
+      <td class="instruction-address mono" title="${escapeHtml(formatAddress(instruction.address))}${bookmarked.has(rowAddress) ? " · bookmarked" : ""}">${escapeHtml(shownAddress(instruction.address))}</td>
       <td class="instruction-opcode mono">${formatAddress(instruction.opcode)}</td>
       <td>
         <div class="instruction-main">
@@ -1034,6 +1056,7 @@ function renderInspector() {
   const instruction = data?.instructions?.[state.selectedInstructionIndex];
   if (!instruction) {
     elements.inspectorTitle.textContent = "No selection";
+    elements.inspectorWhere.hidden = true;
     elements.inspectorContent.innerHTML =
       '<p class="inspector-empty">Select an instruction to inspect references and recovered values.</p>';
     renderHex();
@@ -1046,6 +1069,11 @@ function renderInspector() {
   elements.inspectorTitle.textContent = `${instruction.mnemonic} · ${shownAddress(
     instruction.address,
   )}`;
+  const where = selectedWhere();
+  elements.inspectorWhere.textContent = whereText(where);
+  elements.inspectorWhere.hidden = elements.inspectorWhere.textContent === "";
+  elements.inspectorWhere.disabled = !where?.start;
+  elements.inspectorWhere.title = where?.start ? `Go to ${where.name} at ${where.start}` : "";
 
   const blocks = [];
   blocks.push(
@@ -1965,6 +1993,71 @@ function saveRecent(storage, fileName, list) {
   writeStored(storage, recentKey(fileName), list);
 }
 
+// --- Bookmarks: places the user marked, kept per file like the recent list.
+
+const BOOKMARK_LIMIT = 500;
+const BOOKMARK_TEXT = 80;
+
+function bookmarkKey(fileName) {
+  return `damsel-bookmarks:${fileName}`;
+}
+
+// The stored bookmarks of a file as `{ address, label }` in address order.
+// Entries the page cannot use, and a second entry for an address, are dropped.
+function loadBookmarks(storage, fileName) {
+  const stored = readStored(storage, bookmarkKey(fileName));
+  if (!Array.isArray(stored)) {
+    return [];
+  }
+  let list = [];
+  for (const entry of stored) {
+    if (
+      entry !== null &&
+      typeof entry === "object" &&
+      typeof entry.address === "string" &&
+      normalAddress(entry.address) === entry.address &&
+      typeof entry.label === "string" &&
+      !list.some((mark) => mark.address === entry.address) &&
+      list.length < BOOKMARK_LIMIT
+    ) {
+      list = toggleBookmark(list, entry.address, entry.label);
+    }
+  }
+  return list;
+}
+
+function saveBookmarks(storage, fileName, list) {
+  writeStored(storage, bookmarkKey(fileName), list);
+}
+
+// The list with the bookmark at `address` added, or taken out if it was
+// there. Address order. The same list when `address` is no address.
+function toggleBookmark(list, address, label) {
+  const place = normalAddress(address);
+  if (place === null) {
+    return list;
+  }
+  if (list.some((mark) => mark.address === place)) {
+    return list.filter((mark) => mark.address !== place);
+  }
+  return [...list, { address: place, label: String(label).slice(0, BOOKMARK_TEXT) }].sort(
+    (a, b) => (BigInt(a.address) < BigInt(b.address) ? -1 : 1),
+  );
+}
+
+// What a bookmark of this row is called: the name the row starts (a rename
+// first), else its instruction text, as one short line.
+function bookmarkText(instruction, note) {
+  const lines = labelLines(instruction?.labels, note ?? undefined);
+  const text =
+    lines !== null && lines.names.length > 0
+      ? lines.names[0]
+      : typeof instruction?.rendered === "string"
+        ? instruction.rendered
+        : "";
+  return text.replace(/\s+/g, " ").trim().slice(0, BOOKMARK_TEXT);
+}
+
 const ADDRESS_MODES = ["compact", "fixed", "relative"];
 const THEMES = ["dark", "light", "system"];
 const DENSITIES = ["comfortable", "compact"];
@@ -2684,7 +2777,8 @@ const SHORTCUTS = [
     action: "cancel",
     match: [{ key: "Escape" }],
     always: true,
-    description: "Cancel the running request, close this list or a menu, clear the marked operand",
+    description:
+      "Cancel the running request, close this list, the references or a menu, clear the marked operand",
   },
   {
     action: "goto",
@@ -2700,6 +2794,36 @@ const SHORTCUTS = [
     action: "pseudocode",
     match: [{ key: "d" }],
     description: "Show or hide the pseudocode of the function of the selected row",
+  },
+  {
+    action: "next-function",
+    match: [{ key: "]" }],
+    description: "Select the next function start in the listing",
+  },
+  {
+    action: "previous-function",
+    match: [{ key: "[" }],
+    description: "Select the previous function start in the listing",
+  },
+  {
+    action: "bookmark",
+    match: [{ key: " " }],
+    description: "Add or remove a bookmark on the selected row",
+  },
+  {
+    action: "references",
+    match: [{ key: "x" }],
+    description: "List the references to the selected row (project only)",
+  },
+  {
+    action: "next-reference",
+    match: [{ key: "." }],
+    description: "Go to the next reference of the list",
+  },
+  {
+    action: "previous-reference",
+    match: [{ key: "," }],
+    description: "Go to the previous reference of the list",
   },
   {
     action: "rename",
@@ -2753,7 +2877,7 @@ const SHORTCUTS = [
   },
 ];
 
-const KEY_NAMES = { ArrowLeft: "←", ArrowRight: "→", Escape: "Esc" };
+const KEY_NAMES = { ArrowLeft: "←", ArrowRight: "→", Escape: "Esc", " ": "Space" };
 
 // The keys of a shortcut as the list shows them.
 function shortcutKeys(shortcut) {
@@ -3055,7 +3179,29 @@ function installEventHandlers() {
       return;
     }
     state.keyPrefix = prefix;
-    if (action === null) {
+    // Space on a button, a link or a checkbox presses it, and without a
+    // listing it scrolls the page as usual.
+    const spaceIsOurs =
+      event.key === " " &&
+      Boolean(state.imageId) &&
+      !(
+        event.target instanceof Element &&
+        event.target.closest("button, a, input, select, summary, [role='button']")
+      );
+    if (
+      spaceHeld(event.key, {
+        repeat: event.repeat,
+        typing: isTextEntry(event.target),
+        modal,
+        modified: event.ctrlKey || event.metaKey || event.altKey,
+      }) &&
+      spaceIsOurs
+    ) {
+      // A held Space is one toggle; it must not scroll the marked row away.
+      event.preventDefault();
+      return;
+    }
+    if (action === null || (action === "bookmark" && !spaceIsOurs)) {
       return;
     }
     if (action !== "cancel") {
@@ -3104,6 +3250,7 @@ function installEventHandlers() {
   installPreviewHandlers();
   installGotoHandlers();
   installNoteHandlers();
+  installXrefHandlers();
   elements.hexButton.addEventListener("click", toggleHex);
   installPseudocodeHandlers();
 }
@@ -3411,6 +3558,467 @@ async function submitGoto() {
   await runDisasm();
 }
 
+// --- Where the selected row is.
+
+// The function of the row at `index`, the offset into it and the section:
+// `{ name, start, offset, section }`, each null when not known. `functions`
+// is the project's function list, or null without a project: then the
+// function is the nearest label at or above the row. Null for no row.
+function whereAmI(instructions, index, sections, functions, notes) {
+  if (
+    !Array.isArray(instructions) ||
+    !Number.isInteger(index) ||
+    index < 0 ||
+    index >= instructions.length
+  ) {
+    return null;
+  }
+  const row = normalAddress(formatAddress(instructions[index]?.address));
+  if (row === null) {
+    return null;
+  }
+  const at = BigInt(row);
+  const holder = (Array.isArray(sections) ? sections : []).find((section) => {
+    const start = addressBigInt(formatAddress(section?.address));
+    const size = addressBigInt(formatAddress(section?.size));
+    return start !== null && size !== null && at >= start && at < start + size;
+  });
+  const section = holder && typeof holder.name === "string" ? holder.name : null;
+  const target = Array.isArray(functions)
+    ? noteTarget(instructions, index, notes, functions)
+    : pseudocodeTarget(instructions, index);
+  const start = target === null ? null : normalAddress(target.address);
+  // A function that starts in another section does not hold the row: the
+  // row is past its end, in stubs or data.
+  const inSection = (address) => {
+    const from = addressBigInt(formatAddress(holder.address));
+    return address >= from && address < from + addressBigInt(formatAddress(holder.size));
+  };
+  if (start === null || BigInt(start) > at || (holder && !inSection(BigInt(start)))) {
+    return { name: null, start: null, offset: null, section };
+  }
+  return { name: target.name, start, offset: `0x${(at - BigInt(start)).toString(16)}`, section };
+}
+
+// The line of the header: "_main+0x24 · __TEXT:__text".
+function whereText(where) {
+  if (!where) {
+    return "";
+  }
+  const place =
+    where.name === null ? "" : where.offset === "0x0" ? where.name : `${where.name}+${where.offset}`;
+  return [place, where.section ?? ""].filter((part) => part !== "").join(" · ");
+}
+
+// The row to select for `]` (`direction` 1) or `[` (-1): the next row in
+// that direction, among the rows that show, that starts a function. A row
+// starts one if it has a label or its address is in `starts`. Null if none.
+function functionStep(instructions, shown, index, direction, starts) {
+  const order = direction > 0 ? shown : [...shown].reverse();
+  for (const candidate of order) {
+    if (direction > 0 ? candidate <= index : candidate >= index) {
+      continue;
+    }
+    const instruction = instructions[candidate];
+    const labelled =
+      Array.isArray(instruction?.labels) &&
+      instruction.labels.some((label) => typeof label === "string" && label !== "");
+    if (labelled || starts.has(normalAddress(formatAddress(instruction?.address)))) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function selectedWhere() {
+  return whereAmI(
+    state.disasm?.instructions,
+    state.selectedInstructionIndex,
+    state.sections,
+    projectShown() ? state.functions : null,
+    state.notes,
+  );
+}
+
+// Selects the previous or next function start of the listing and brings it
+// into view.
+function stepFunction(direction) {
+  const instructions = state.disasm?.instructions;
+  if (!Array.isArray(instructions) || instructions.length === 0) {
+    return;
+  }
+  const shown = filterInstructions(instructions, state.filter, state.sections);
+  const starts = new Set(projectShown() ? state.functions.map((entry) => entry.address) : []);
+  const next = functionStep(instructions, shown, state.selectedInstructionIndex, direction, starts);
+  if (next === null) {
+    setBanner(
+      direction > 0
+        ? "No function starts below this row in the listing."
+        : "No function starts above this row in the listing.",
+      "info",
+    );
+    return;
+  }
+  selectInstruction(next);
+  elements.instructionRows.querySelector("tr.is-selected")?.scrollIntoView({ block: "center" });
+}
+
+// The header's place goes to the start of the function: the row if the
+// listing has it, else a decode there.
+function goToFunctionStart() {
+  const where = selectedWhere();
+  if (where?.start) {
+    showAddress(where.start);
+  }
+}
+
+// Goes to `address` ("0x..." in lower case): the row if the listing has
+// it, else a decode there, which the history records.
+function showAddress(address) {
+  const row = (state.disasm?.instructions ?? []).findIndex(
+    (instruction) => normalAddress(formatAddress(instruction?.address)) === address,
+  );
+  if (row >= 0) {
+    const instructions = state.disasm.instructions;
+    if (!filterInstructions(instructions, state.filter, state.sections).includes(row)) {
+      // The filter hides the row: the place asked for wins.
+      state.filter = "";
+      elements.filterInput.value = "";
+    }
+    selectInstruction(row);
+    elements.instructionRows.querySelector("tr.is-selected")?.scrollIntoView({ block: "center" });
+  } else {
+    jumpToAddress(address);
+  }
+}
+
+// --- The references to the selected row, from the facts of the project.
+
+// The places that refer to an address, from the answer of the project's
+// xrefs route: `{ from, kind }` in address order with `from` as "0x..." in
+// lower case. A place the route names more than once is one entry with
+// each kind once. Entries the page cannot use are left out.
+function xrefList(answer) {
+  const kinds = new Map();
+  for (const entry of Array.isArray(answer?.xrefs) ? answer.xrefs : []) {
+    const from = normalAddress(entry?.from);
+    if (from === null) {
+      continue;
+    }
+    if (!kinds.has(from)) {
+      kinds.set(from, []);
+    }
+    const kind = typeof entry.kind === "string" ? entry.kind.trim() : "";
+    if (kind !== "" && !kinds.get(from).includes(kind)) {
+      kinds.get(from).push(kind);
+    }
+  }
+  return [...kinds]
+    .map(([from, list]) => ({ from, kind: list.join(", ") }))
+    .sort((a, b) => (BigInt(a.from) < BigInt(b.from) ? -1 : 1));
+}
+
+// The function the address `from` is in: the last entry of `functions` (a
+// `functionList`) that starts at or before it, as `{ start, name, offset,
+// text }` with `text` like "_main+0x24". The name is the project's rename,
+// else its name for the function, else the address. Null when not known.
+function xrefPlace(from, functions, notes) {
+  const address = normalAddress(from);
+  if (address === null || !Array.isArray(functions)) {
+    return null;
+  }
+  // The list is in address order: a halving search, since a long list of
+  // references asks this once per entry.
+  const at = BigInt(address);
+  let low = 0;
+  let high = functions.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (BigInt(functions[middle].address) <= at) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  if (low === 0) {
+    return null;
+  }
+  const found = functions[low - 1];
+  const name = notes?.get(found.address)?.rename ?? found.name ?? `sub_${found.address.slice(2)}`;
+  const offset = `0x${(BigInt(address) - BigInt(found.address)).toString(16)}`;
+  return {
+    start: found.address,
+    name,
+    offset,
+    text: whereText({ name, offset, section: null }),
+  };
+}
+
+// Whether Escape closes the references: only when the press has nothing
+// else to do. `busy` lists what else is open or running, each true or false.
+function escapeClosesReferences(busy) {
+  return !Object.values(busy ?? {}).some(Boolean);
+}
+
+// The entry to go to from entry `at` of `count` (`direction` 1 for next,
+// -1 for previous). The steps go round. With no entry chosen yet, next is
+// the first and previous the last. Null for an empty list.
+function xrefStep(count, at, direction) {
+  if (!Number.isInteger(count) || count <= 0) {
+    return null;
+  }
+  if (!Number.isInteger(at) || at < 0 || at >= count) {
+    return direction > 0 ? 0 : count - 1;
+  }
+  return (at + (direction > 0 ? 1 : count - 1)) % count;
+}
+
+// The list as the page has it. `target` is `{ address, label }`: what the
+// entries refer to; `wider` is the same for the function of the target when
+// the target is inside one, else null. `at` is the entry gone to last.
+// `read` counts the reads, so that only the newest answer is used.
+const xrefBox = {
+  read: 0,
+  target: null,
+  wider: null,
+  entries: [],
+  functions: [],
+  at: -1,
+  message: "",
+  opener: null,
+};
+
+function xrefsOpen() {
+  return !elements.xrefSection.hidden;
+}
+
+function xrefButtons() {
+  return [...elements.xrefList.querySelectorAll(".xref-item")];
+}
+
+// Draws the list again; the focus stays on the entry it was on.
+function renderXrefs() {
+  if (!xrefsOpen() || xrefBox.target === null) {
+    return;
+  }
+  const focused = xrefButtons().indexOf(document.activeElement);
+  const { target, wider } = xrefBox;
+  elements.xrefTarget.textContent =
+    target.label === "" ? `To ${target.address}` : `To ${target.label} · ${target.address}`;
+  elements.xrefWider.hidden = wider === null;
+  elements.xrefWider.textContent = wider === null ? "" : `References to ${wider.label}`;
+  elements.xrefMessage.textContent = xrefBox.message;
+  const notes = projectShown() ? state.notes : null;
+  elements.xrefList.replaceChildren(
+    ...xrefBox.entries.map((entry, index) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "recent-item xref-item";
+      const address = document.createElement("span");
+      address.className = "mono";
+      address.textContent = entry.from;
+      const kind = document.createElement("span");
+      kind.className = "xref-kind";
+      kind.textContent = entry.kind;
+      const place = document.createElement("span");
+      place.className = "recent-label mono";
+      place.textContent = xrefPlace(entry.from, xrefBox.functions, notes)?.text ?? "";
+      button.append(address, kind, place);
+      button.title = [entry.from, entry.kind, place.textContent]
+        .filter((part) => part !== "")
+        .join(" · ");
+      if (index === xrefBox.at) {
+        button.setAttribute("aria-current", "true");
+      }
+      button.addEventListener("click", () => {
+        goToXref(index);
+      });
+      const item = document.createElement("li");
+      item.append(button);
+      return item;
+    }),
+  );
+  if (focused >= 0) {
+    xrefButtons()[focused]?.focus({ preventScroll: true });
+  }
+}
+
+// Goes to entry `index` and marks it in the list. The list scrolls inside
+// its own box only, so that the page stays on the listing.
+function goToXref(index) {
+  const entry = xrefBox.entries[index];
+  if (!entry) {
+    return;
+  }
+  const buttons = xrefButtons();
+  const hadFocus = buttons.includes(document.activeElement);
+  xrefBox.at = index;
+  buttons.forEach((button, at) => {
+    if (at === index) {
+      button.setAttribute("aria-current", "true");
+    } else {
+      button.removeAttribute("aria-current");
+    }
+  });
+  const current = buttons[index];
+  if (current) {
+    const box = elements.xrefList.getBoundingClientRect();
+    const row = current.getBoundingClientRect();
+    if (row.top < box.top) {
+      elements.xrefList.scrollTop -= box.top - row.top;
+    } else if (row.bottom > box.bottom) {
+      elements.xrefList.scrollTop += row.bottom - box.bottom;
+    }
+    if (hadFocus) {
+      current.focus({ preventScroll: true });
+    }
+  }
+  showAddress(entry.from);
+}
+
+function stepXref(direction) {
+  if (!xrefsOpen()) {
+    setBanner("Press x on a row to list its references first.", "info");
+    return;
+  }
+  const next = xrefStep(xrefBox.entries.length, xrefBox.at, direction);
+  if (next !== null) {
+    goToXref(next);
+  }
+}
+
+// Reads the references to `target` and shows them. An answer that comes
+// after a newer read, or after the list closed, is dropped.
+async function readXrefs(target, wider) {
+  xrefBox.read += 1;
+  const read = xrefBox.read;
+  Object.assign(xrefBox, {
+    target,
+    wider,
+    entries: [],
+    functions: [],
+    at: -1,
+    message: "Reading the references…",
+  });
+  elements.xrefSection.hidden = false;
+  renderXrefs();
+  elements.xrefSection.scrollIntoView({ block: "nearest" });
+  const base = `/api/projects/${encodeURIComponent(state.project.id)}`;
+  let entries = null;
+  let failure = "The server could not be reached.";
+  try {
+    const response = await apiFetch(`${base}/xrefs?${new URLSearchParams({ to: target.address })}`);
+    if (response.ok) {
+      entries = xrefList(await response.json());
+    } else {
+      failure = await refusal(response);
+    }
+  } catch (error) {
+    // The message says so.
+  }
+  if (read !== xrefBox.read) {
+    return;
+  }
+  if (entries === null) {
+    xrefBox.message = `The references could not be read. ${failure}`;
+    renderXrefs();
+    return;
+  }
+  xrefBox.entries = entries;
+  xrefBox.message =
+    entries.length === 0
+      ? `The project has no references to ${target.label === "" ? target.address : target.label}.`
+      : "";
+  renderXrefs();
+  // The first entry takes the focus, unless the user is typing somewhere.
+  if (!isTextEntry(document.activeElement)) {
+    xrefButtons()[0]?.focus();
+  }
+  if (entries.length === 0) {
+    return;
+  }
+  // The functions the entries are in. Without them the list still works.
+  try {
+    const window = new URLSearchParams({
+      from: entries[0].from,
+      to: entries[entries.length - 1].from,
+      limit: "100000",
+    });
+    const response = await apiFetch(`${base}/functions?${window}`);
+    const functions = response.ok ? functionList(await response.json()) : [];
+    if (read === xrefBox.read) {
+      xrefBox.functions = functions;
+      renderXrefs();
+    }
+  } catch (error) {
+    // The entries show without their functions.
+  }
+}
+
+// `x`: the references to the selected row.
+function openXrefs() {
+  if (!projectShown()) {
+    setBanner(
+      state.project === null
+        ? "References are read from a project. Start the server with --project to use them."
+        : `References belong to the project ${state.project.name}; another file is loaded.`,
+      "info",
+    );
+    return;
+  }
+  const instruction = state.disasm?.instructions?.[state.selectedInstructionIndex];
+  const address = normalAddress(formatAddress(instruction?.address));
+  if (address === null) {
+    setBanner("Select a row to list its references.", "info");
+    return;
+  }
+  const where = selectedWhere();
+  const named = Boolean(where) && where.name !== null && where.start !== null;
+  if (!xrefsOpen()) {
+    xrefBox.opener = document.activeElement;
+  }
+  readXrefs(
+    { address, label: named ? whereText({ ...where, section: null }) : "" },
+    named && where.start !== address ? { address: where.start, label: where.name } : null,
+  );
+}
+
+function closeXrefs() {
+  // An answer still on its way is for a list that is gone.
+  xrefBox.read += 1;
+  if (!xrefsOpen()) {
+    return;
+  }
+  const inside = elements.xrefSection.contains(document.activeElement);
+  elements.xrefSection.hidden = true;
+  xrefBox.target = null;
+  xrefBox.entries = [];
+  xrefBox.functions = [];
+  xrefBox.at = -1;
+  elements.xrefList.replaceChildren();
+  const opener = xrefBox.opener;
+  xrefBox.opener = null;
+  if (!inside) {
+    return;
+  }
+  // The focus was in the list: back to where it came from, else to the
+  // page, where the keys of the listing act.
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus({ preventScroll: true });
+  } else {
+    document.activeElement.blur();
+  }
+}
+
+function installXrefHandlers() {
+  elements.xrefClose.addEventListener("click", closeXrefs);
+  elements.xrefWider.addEventListener("click", () => {
+    if (xrefBox.wider !== null && projectShown()) {
+      readXrefs(xrefBox.wider, null);
+    }
+  });
+}
+
 // --- Renames, comments and tags of the bound project.
 
 // True while the listing shows the image of the bound project: the only
@@ -3597,6 +4205,8 @@ async function refreshNotes() {
     renderDisasm();
     renderInspector();
   }
+  // A rename shows in the list of references too.
+  renderXrefs();
 }
 
 const noteBox = { kind: "rename", target: null, opener: null, busy: false };
@@ -3733,6 +4343,7 @@ async function undoNote() {
 }
 
 function installNoteHandlers() {
+  elements.inspectorWhere.addEventListener("click", goToFunctionStart);
   elements.noteForm.addEventListener("submit", (event) => {
     event.preventDefault();
     submitNote();
@@ -4223,6 +4834,75 @@ function recordPlace() {
   persistSession();
 }
 
+// True for the repeats of a held Space that the page takes as its own key.
+function spaceHeld(key, { repeat = false, typing = false, modal = false, modified = false } = {}) {
+  return key === " " && repeat && !typing && !modal && !modified;
+}
+
+function toggleSelectedBookmark() {
+  const instruction = state.disasm?.instructions?.[state.selectedInstructionIndex];
+  const address = normalAddress(formatAddress(instruction?.address));
+  if (!state.imageId || address === null) {
+    return;
+  }
+  const had = state.bookmarks.length;
+  if (had >= BOOKMARK_LIMIT && !state.bookmarks.some((mark) => mark.address === address)) {
+    setBanner(`This file already has ${BOOKMARK_LIMIT} bookmarks.`, "info");
+    return;
+  }
+  const note = projectShown() ? state.notes.get(address) : null;
+  state.bookmarks = toggleBookmark(state.bookmarks, address, bookmarkText(instruction, note));
+  saveBookmarks(pageStorage("localStorage"), state.fileName, state.bookmarks);
+  setBanner(
+    state.bookmarks.length > had ? `Bookmarked ${address}.` : `Removed the bookmark at ${address}.`,
+    "info",
+  );
+  renderDisasm();
+  renderBookmarks();
+}
+
+function renderBookmarks() {
+  elements.bookmarkSection.hidden = state.bookmarks.length === 0;
+  elements.bookmarkList.replaceChildren(
+    ...state.bookmarks.map((mark) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "recent-item";
+      const address = document.createElement("span");
+      address.className = "mono";
+      address.textContent = mark.address;
+      const label = document.createElement("span");
+      label.className = "recent-label";
+      label.textContent = mark.label;
+      button.append(address, label);
+      button.addEventListener("click", () => {
+        jumpToAddress(mark.address);
+      });
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "bookmark-remove";
+      remove.textContent = "×";
+      remove.title = `Remove the bookmark at ${mark.address}`;
+      remove.setAttribute("aria-label", remove.title);
+      remove.addEventListener("click", () => {
+        const at = state.bookmarks.findIndex((entry) => entry.address === mark.address);
+        state.bookmarks = toggleBookmark(state.bookmarks, mark.address, mark.label);
+        saveBookmarks(pageStorage("localStorage"), state.fileName, state.bookmarks);
+        renderDisasm();
+        renderBookmarks();
+        // The focus stays in the list: on the entry that took this place,
+        // or on the run button once the list is empty.
+        const buttons = elements.bookmarkList.querySelectorAll(".bookmark-remove");
+        (buttons[Math.min(at, buttons.length - 1)] ?? elements.runButton).focus();
+      });
+      const item = document.createElement("li");
+      item.className = "bookmark-item";
+      item.append(button, remove);
+      return item;
+    }),
+  );
+}
+
 function renderRecent() {
   elements.recentSection.hidden = state.recent.length === 0;
   elements.recentList.replaceChildren(
@@ -4296,12 +4976,40 @@ function runShortcut(action) {
     toggleHex();
   } else if (action === "pseudocode") {
     togglePseudocode();
+  } else if (action === "next-function") {
+    stepFunction(1);
+  } else if (action === "previous-function") {
+    stepFunction(-1);
+  } else if (action === "bookmark") {
+    toggleSelectedBookmark();
   } else if (action === "rename" || action === "comment") {
     openNote(action);
   } else if (action === "undo-note") {
     undoNote();
+  } else if (action === "references") {
+    openXrefs();
+  } else if (action === "next-reference") {
+    stepXref(1);
+  } else if (action === "previous-reference") {
+    stepXref(-1);
   } else if (action === "cancel") {
+    // One press closes one layer: the references only when nothing else
+    // is open or running and the key is not for a text field.
+    const alone = escapeClosesReferences({
+      help: !elements.shortcutOverlay.hidden,
+      goto: !elements.gotoOverlay.hidden,
+      note: !elements.noteOverlay.hidden,
+      copy: !elements.copyMenu.hidden,
+      settings: !elements.settingsPopover.hidden,
+      preview: preview.anchor !== null,
+      highlight: state.highlight !== null,
+      request: elements.body.dataset.phase !== "idle",
+      typing: isTextEntry(document.activeElement),
+    });
     elements.shortcutOverlay.hidden = true;
+    if (alone) {
+      closeXrefs();
+    }
     closeGoto();
     closeNote();
     elements.copyMenu.hidden = true;
@@ -4618,10 +5326,22 @@ export {
   loadSession,
   boundProject,
   noteIndex,
+  whereAmI,
+  whereText,
+  functionStep,
+  toggleBookmark,
+  loadBookmarks,
+  saveBookmarks,
+  bookmarkText,
+  spaceHeld,
   labelLines,
   noteRequest,
   noteTarget,
   functionList,
+  xrefList,
+  xrefPlace,
+  xrefStep,
+  escapeClosesReferences,
   projectSummary,
   placeAfterStart,
   loadSettings,

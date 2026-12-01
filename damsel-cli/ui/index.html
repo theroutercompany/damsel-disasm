@@ -92,6 +92,26 @@
               <button class="primary-button" id="run-button" type="button">Disassemble</button>
             </section>
 
+            <section class="pane-section" id="xref-section" aria-labelledby="xref-title" hidden>
+              <div class="section-head xref-head">
+                <p class="micro-label">Project</p>
+                <h2 id="xref-title">References</h2>
+                <button class="bookmark-remove xref-close" id="xref-close" type="button" title="Close the references (Esc)" aria-label="Close the references">×</button>
+              </div>
+              <p class="xref-target mono" id="xref-target"></p>
+              <button class="recent-item xref-wider" id="xref-wider" type="button" hidden></button>
+              <p class="xref-message" id="xref-message" role="status"></p>
+              <ol class="recent-list" id="xref-list"></ol>
+            </section>
+
+            <section class="pane-section" id="bookmark-section" hidden>
+              <div class="section-head">
+                <p class="micro-label">Marked</p>
+                <h2>Bookmarks</h2>
+              </div>
+              <ol class="recent-list" id="bookmark-list"></ol>
+            </section>
+
             <section class="pane-section" id="recent-section" hidden>
               <div class="section-head">
                 <p class="micro-label">History</p>
@@ -209,6 +229,7 @@
               <div>
                 <p class="micro-label">Inspector</p>
                 <h2 id="inspector-title">No selection</h2>
+                <button class="inspector-where mono" id="inspector-where" type="button" hidden></button>
               </div>
             </header>
 
