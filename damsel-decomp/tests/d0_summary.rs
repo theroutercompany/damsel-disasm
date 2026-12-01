@@ -57,7 +57,8 @@ fn elf_exported_func_summary_lists_call_target() {
 
     let report = summarize_named(&store, outcome.source_id, "exported_func").unwrap();
     assert_eq!(report.name.as_deref(), Some("exported_func"));
-    assert!(report.bound.as_deref().is_some_and(|b| b.contains("stop=return")));
+    // The symbol's size (15) takes in the padding after the `ret`.
+    assert_eq!(report.bound.as_deref(), Some("0xe8-0xf7|stop=extent"));
     // The blob's call to the local helper (0xf7) is summarized.
     assert!(report
         .calls

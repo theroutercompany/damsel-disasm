@@ -10,6 +10,20 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- Pseudocode labels: a `goto` that stays inside the function reads
+  `goto L_<address>;` and the listing has one `L_<address>:` line where
+  that block starts. A `goto` that still reads `sub_<address>` goes to
+  an address that is not the start of a block in the listing: out of
+  the function, or into the middle of one of its blocks.
+- A project records which bytes it was made from: `analyze` of an ELF
+  file or a Mach-O file stores `sha256:<hex>` in the source's
+  `content_hash` (the whole ELF file; the analyzed slice of a Mach-O
+  file, which is the whole file when it is thin). It shows in
+  canonical exports (`project export`).
+  `damsel_elf::elf_content_identity` and
+  `damsel_macho::macho_content_identity` compute the same string for a
+  loaded image, so a reader can check a file against a project. Stores
+  made earlier have no identity and count as unknown.
 - MCP server-side caches (stores, project images, shared-cache sessions)
   and in-process `damsel_decompile` that resolves project names — renames
   included — to addresses; repeated agent decompiles on a cache project
