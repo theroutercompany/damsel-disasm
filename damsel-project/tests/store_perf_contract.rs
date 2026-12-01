@@ -3,9 +3,10 @@
 
 use damsel_project::nav::{self};
 use damsel_project::{
-    AddressSpaceId, AnalysisFact, AnalysisProjectMeta, AnalysisSourceKind, CallGraph, Confidence,
-    Create, FactKind, FactProvenance, FunctionBounds, ObjectId, ProjectId, ProjectStore,
-    SourceRecord, StoreHandle, TypedStore, function_summaries, open_store,
+    AddressSpaceId, AnalysisFact, AnalysisProjectMeta, AnalysisSourceKind, AnnotationKind,
+    CallGraph, Confidence, Create, FactKind, FactProvenance, FunctionBounds, ObjectId, ProjectId,
+    ProjectStore, SourceRecord, StoreHandle, TypedStore, function_summaries, open_store,
+    put_annotation,
 };
 
 fn meta() -> AnalysisProjectMeta {
@@ -293,4 +294,55 @@ fn facts_of_kinds_equals_the_filtered_full_read() {
         .cloned()
         .collect();
     assert_eq!(store.facts_for_source(sources[1]).unwrap(), want);
+}
+
+#[test]
+fn a_rename_stored_on_a_source_without_the_function_still_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, sources) = store_with_sources(dir.path(), &["first", "second"]);
+    let (first, second) = (sources[0], sources[1]);
+    // The first source knows the address only as a problem; the function
+    // and its symbol are in the second.
+    put(
+        &mut store,
+        first,
+        "function:0x9900",
+        "function_problem",
+        "decode",
+    );
+    put(
+        &mut store,
+        second,
+        "function:0x9900",
+        "seed",
+        "symbol_table|name=_seeded|size=0",
+    );
+    drop(nav::open(&store).unwrap());
+    // The annotation lands on the lowest source that has the object.
+    put_annotation(
+        &mut store,
+        &ObjectId::parse("function:0x9900").unwrap(),
+        AnnotationKind::Rename,
+        "renamed",
+        "tester",
+    )
+    .unwrap();
+
+    let summaries = function_summaries(&store).unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].source_id, second);
+    assert_eq!(summaries[0].name.as_deref(), Some("renamed"));
+
+    let name = |index: &nav::Nav| index.function_at(0x9900).unwrap().unwrap().name;
+    let (index, _) = nav::open(&store).unwrap();
+    assert_eq!(
+        name(&index).as_deref(),
+        Some("renamed"),
+        "patched or rebuilt"
+    );
+    drop(index);
+    assert_eq!(
+        name(&nav::rebuild(&store).unwrap()).as_deref(),
+        Some("renamed")
+    );
 }
