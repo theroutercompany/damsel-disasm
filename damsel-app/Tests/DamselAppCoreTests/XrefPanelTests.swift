@@ -578,6 +578,38 @@ final class XrefPanelTests: XCTestCase {
     }
 
     @MainActor
+    func testOlderJumpThatEndsLastKeepsTheNewerRow() async throws {
+        let servers = XrefServers()
+        let (store, client) = try await openedStore(servers)
+        _ = await store.showReferencesToSelection()
+
+        // The decode of the third reference waits. The second reference
+        // is opened while it waits, and its decode ends first.
+        await client.holdDecode(at: 0x1000004c0)
+        let older = Task { await store.openReference(at: 2) }
+        let waits = await xrefWaitUntil { await client.isDecodeWaiting }
+        XCTAssertTrue(waits, "the decode must wait")
+
+        let newer = await store.openReference(at: 1)
+        XCTAssertTrue(newer)
+        XCTAssertEqual(store.selectedInstruction?.address, 0x1000004a4)
+        XCTAssertEqual(store.references?.position, 1)
+
+        await client.releaseDecode()
+        _ = await older.value
+
+        // The listing shows the newer reference, and so does the panel.
+        XCTAssertEqual(store.selectedInstruction?.address, 0x1000004a4)
+        XCTAssertEqual(store.references?.position, 1, "the older jump must not move the row")
+
+        // Next steps from the row the listing shows.
+        let stepped = await store.selectReference(.next)
+        XCTAssertTrue(stepped)
+        XCTAssertEqual(store.selectedInstruction?.address, 0x1000004c0)
+        XCTAssertEqual(store.references?.position, 2)
+    }
+
+    @MainActor
     func testNextPageWaitsForTheListOfANewNameFilter() async throws {
         let address: (Int) -> UInt64 = { 0x100000000 + UInt64($0) * 0x10 }
         let functions = (0..<450).map { ProjectFunction(address: address($0), name: "_fn\($0)") }
@@ -1036,11 +1068,13 @@ private final class XrefServer: DamselServerStarting, @unchecked Sendable {
 /// request for one address can be made to wait until it is released, for
 /// about five seconds at most. A refusal that was set is thrown in place
 /// of the answer. Every request is kept. The decode of one address can
-/// be made to fail.
+/// be made to fail, or to wait until it is released.
 private actor XrefClient: WorkbenchAPIClient {
     private let projectId: String?
     private let functions: [ProjectFunction]
     private var refusedDecode: UInt64?
+    private var heldDecode: UInt64?
+    private var decodeWaiting = 0
     private var heldTarget: UInt64?
     private var waiting = 0
     private var refusal: DamselClientError?
@@ -1055,6 +1089,20 @@ private actor XrefClient: WorkbenchAPIClient {
     /// Makes the decode of the address `address` fail.
     func refuseDecode(at address: UInt64) {
         refusedDecode = address
+    }
+
+    /// Makes the decode of the address `address` wait until
+    /// `releaseDecode` is called, for about five seconds at most.
+    func holdDecode(at address: UInt64) {
+        heldDecode = address
+    }
+
+    func releaseDecode() {
+        heldDecode = nil
+    }
+
+    var isDecodeWaiting: Bool {
+        decodeWaiting > 0
     }
 
     /// Makes the requests for the references to `target` wait.
@@ -1098,6 +1146,15 @@ private actor XrefClient: WorkbenchAPIClient {
            let address = AddressValue(text: payload.target.value)?.rawValue {
             if address == refusedDecode {
                 throw xrefRefusal(400, "decode_failed", "no code at the address")
+            }
+            if address == heldDecode {
+                decodeWaiting += 1
+                defer { decodeWaiting -= 1 }
+                var turns = 0
+                while heldDecode == address, turns < 5000 {
+                    try await Task.sleep(nanoseconds: 1_000_000)
+                    turns += 1
+                }
             }
             rows = [address]
         } else {
