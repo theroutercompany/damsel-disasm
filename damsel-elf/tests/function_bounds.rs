@@ -113,3 +113,19 @@ fn bound_follows_branches_past_the_first_return() {
     expected.insert(0x210244, (0x210288, "section_end".to_string()));
     assert_eq!(aarch64(Extent::Unknown), expected);
 }
+
+/// A symbol size that ends inside an instruction is wrong; the bound
+/// then comes from the code, as it does without a size.
+#[test]
+fn a_size_that_ends_inside_an_instruction_is_not_used() {
+    let mut functions = BOUNDS_X86_64_FUNCTIONS;
+    functions[0].2 = 3; // early_return: `test` is 2 bytes, `js` the next 2
+    let bounds = bounds(code_image(
+        EM_X86_64,
+        BOUNDS_X86_64_VADDR,
+        &BOUNDS_X86_64_TEXT,
+        &functions,
+        Extent::SymbolSize,
+    ));
+    assert_eq!(bounds, x86_64_expected());
+}

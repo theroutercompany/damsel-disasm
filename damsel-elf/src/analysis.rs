@@ -163,7 +163,8 @@ fn known_extents(image: &ElfImage) -> HashMap<u64, u64> {
 ///
 /// With a known extent the bound ends there, cut at `window_end`: the
 /// symbol table or the unwind table says where the function ends, and
-/// returns and traps before that point are inside it.
+/// returns and traps before that point are inside it. An extent that
+/// does not end on an instruction boundary is not used.
 ///
 /// Without one, a return or trap ends the function unless an earlier
 /// direct branch goes past it (blocks placed after the first return).
@@ -178,9 +179,23 @@ fn recover_elf_bound(
     extent_end: Option<u64>,
 ) -> (u64, &'static str) {
     let start = instructions.first().map_or(window_end, |i| i.address);
+    // An extent that reaches past the window is cut by it, and the cut is
+    // what ends the function. An extent that ends inside an instruction
+    // is a wrong size: it is ignored and the scan below decides.
+    let cut_by_window = extent_end.is_some_and(|end| end > window_end);
     let extent_end = extent_end
         .map(|end| end.min(window_end))
-        .filter(|end| *end > start);
+        .filter(|end| *end > start)
+        .filter(|end| {
+            instructions
+                .iter()
+                .any(|i| i.address + i.size as u64 == *end)
+        });
+    let window_reason = if window_end == section_end {
+        "section_end"
+    } else {
+        "seed_boundary"
+    };
     let mut farthest_target = start;
     let mut passed_terminator = false;
     for instruction in instructions {
@@ -192,6 +207,7 @@ fn recover_elf_bound(
                 let reason = match class {
                     ControlFlowClass::Return => "return",
                     ControlFlowClass::Trap => "trap",
+                    _ if cut_by_window => window_reason,
                     _ => "extent",
                 };
                 return (extent_end, reason);
@@ -219,19 +235,20 @@ fn recover_elf_bound(
                 };
                 return (end, reason);
             }
-            ControlFlowClass::DirectBranch if passed_terminator && farthest_target < end => {
+            // A jump through a register may be a jump table whose cases
+            // follow; only a jump with a known target closes the function.
+            ControlFlowClass::DirectBranch
+                if passed_terminator
+                    && farthest_target < end
+                    && instruction
+                        .references
+                        .iter()
+                        .any(|r| matches!(r, Reference::Branch { .. })) =>
+            {
                 return (end, "jump");
             }
             _ => {}
         }
     }
-    if let Some(extent_end) = extent_end {
-        return (extent_end, "extent");
-    }
-    let reason = if window_end == section_end {
-        "section_end"
-    } else {
-        "seed_boundary"
-    };
-    (window_end, reason)
+    (window_end, window_reason)
 }
