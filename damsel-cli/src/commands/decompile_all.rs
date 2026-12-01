@@ -199,12 +199,7 @@ fn decompile_target(
                 .map_or(bound_end, |section| {
                     section.address.saturating_add(section.size)
                 });
-            // Without a next function in the section the bound stands:
-            // a stub table has one start and must not become one function.
-            let end = match next_start {
-                Some(next) if next < section_end => window_end(bound_end, section_end),
-                _ => bound_end,
-            };
+            let end = window_end(bound_end, section_end);
             let length = usize::try_from(end - start).map_err(|_| {
                 CliRunError::command("function_not_found", "function bound is too large")
             })?;
