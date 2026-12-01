@@ -435,9 +435,13 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         }
 
         /// Brings an instruction row into view, with its label line when
-        /// it has one.
+        /// it has one. A row that is already in view stays where it is,
+        /// so a click on it does not move the listing under the pointer.
         private func scrollToInstructionRow(_ row: Int) {
             guard let tableView else {
+                return
+            }
+            if tableView.visibleRect.contains(tableView.rect(ofRow: row)) {
                 return
             }
             if layout.isLabelRow(row - 1) {
