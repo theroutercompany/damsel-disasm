@@ -68,7 +68,18 @@ pub fn demangle(mangled: &str) -> Option<Demangled> {
         .and_then(|tail| tail.split_once("):"))
         .filter(|(module, tail)| tail.starts_with(&format!("{module}.")))
         .map_or(qualified.as_str(), |(_, tail)| tail);
-    if short.contains(' ') {
+    // A space outside a generic parameter list (`foo<A, B>` has one
+    // inside) means Swift's short form names what the symbol is.
+    let mut depth = 0usize;
+    let worded = short.chars().any(|ch| {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        ch == ' ' && depth == 0
+    });
+    if worded {
         // Swift's short form says what it is (`closure #1 in foo`).
         return Some(Demangled {
             display: reading.clone(),
@@ -115,8 +126,10 @@ pub fn demangle(mangled: &str) -> Option<Demangled> {
     // generic function `foo`.
     let mut components = declaration.rsplit('.');
     let last = components.next().unwrap_or(&declaration);
+    // A function (`F`, static `FZ`) named `read` is the method itself.
+    let function = mangled.strip_suffix('Z').unwrap_or(mangled).ends_with('F');
     let last = match components.next() {
-        Some(owner) if ACCESSORS.contains(&last) => owner,
+        Some(owner) if !function && ACCESSORS.contains(&last) => owner,
         _ => last,
     };
     Some(Demangled {
