@@ -123,8 +123,8 @@ impl ServedImage {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         // `damsel analyze` takes an object file, so its project is served
-        // like any other: each section lists from address 0, as `objdump`
-        // shows it.
+        // like any other, at the addresses the loader lays its sections
+        // out at (from 0x1000, one after another).
         load_elf(label, bytes, Linking::ObjectAllowed)
             .map(|image| Some(Self::Elf(Box::new(image))))
     }
@@ -178,8 +178,16 @@ impl ServedImage {
                     .filter(|symbol| symbol.defined && !symbol.name.is_empty())
                     .map(|symbol| (symbol.address, symbol.name.clone())),
             ),
+            // The external slots of an object file name the calls to them.
             Self::Elf(image) => output::RowLabels::new(
-                elf_symbols(image).map(|symbol| (symbol.address, symbol.name.clone())),
+                elf_symbols(image)
+                    .map(|symbol| (symbol.address, symbol.name.clone()))
+                    .chain(
+                        image
+                            .externals
+                            .iter()
+                            .map(|external| (external.address, external.name.clone())),
+                    ),
             ),
         }
     }
@@ -337,7 +345,7 @@ pub(super) fn default_upload_name(bytes: &[u8]) -> &'static str {
 /// Whether `load_elf` takes an object file that is not linked (ET_REL).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Linking {
-    /// An upload: an object file on its own names no place to list.
+    /// An upload: an object file is refused.
     Linked,
     /// The file of a project, which `damsel analyze` already took.
     ObjectAllowed,
@@ -398,8 +406,8 @@ fn load_elf(label: String, bytes: Vec<u8>, linking: Linking) -> Result<ElfImage,
             format!("unsupported ELF machine {machine}; damsel reads ELF64 for x86_64 and arm64"),
         ));
     }
-    // The sections of an object file all have the address 0 until it is
-    // linked: there is no place in it that a listing could name.
+    // An upload of an object file stays refused; a project made from one
+    // is served at the addresses the loader lays its sections out at.
     if linking == Linking::Linked && half(E_TYPE) == Some(ET_REL) {
         return Err(unsupported(
             "an ELF object file that is not linked (ET_REL) is not supported; damsel reads \
@@ -596,25 +604,10 @@ fn elf_symbol_size(image: &ElfImage, start: u64) -> u64 {
 /// The file bytes of an ELF image from `address`, at most `length` of
 /// them: fewer where the file bytes of the `PT_LOAD` segment end or the
 /// file itself ends before them, and none where no segment maps the
-/// address.
+/// address. In an object file the sections the loader lays out map the
+/// addresses, and the bytes have the relocations it applies written in.
 fn elf_bytes(image: &ElfImage, address: u64, length: usize) -> &[u8] {
-    let file_length = image.slice_bytes().len() as u64;
-    let available = image
-        .segments
-        .iter()
-        .filter(|segment| segment.kind == "load")
-        .find_map(|segment| {
-            let offset = address.checked_sub(segment.address)?;
-            let in_segment = segment
-                .file_size
-                .checked_sub(offset)
-                .filter(|left| *left > 0)?;
-            let in_file = file_length.saturating_sub(segment.file_offset.saturating_add(offset));
-            Some(in_segment.min(in_file))
-        })
-        .unwrap_or(0);
-    let length = length.min(usize::try_from(available).unwrap_or(usize::MAX));
-    image.read_at_vaddr(address, length).unwrap_or(&[])
+    image.bytes_from_vaddr(address, length)
 }
 
 fn address_not_mapped(address: u64) -> CliRunError {
@@ -946,9 +939,10 @@ fn elf_lift(
         return Err(function_too_large(start, format!("{length:#x} bytes")));
     }
     let code = elf_bytes(image, start, usize::try_from(length).unwrap_or(usize::MAX));
-    let instructions = image
+    let mut instructions = image
         .decode(code, start)
         .map_err(|error| CliRunError::command("engine_error", error.to_string()))?;
+    image.target_names().annotate(&mut instructions);
     if instructions.is_empty() {
         return Err(CliRunError::command(
             "function_not_found",

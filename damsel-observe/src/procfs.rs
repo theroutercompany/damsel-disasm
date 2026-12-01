@@ -76,6 +76,159 @@ pub fn parse_maps(text: &str) -> Result<Vec<MemoryRegion>, ProcfsParseError> {
         .collect()
 }
 
+/// How much of a memory map is read. The observed process chooses how
+/// many mappings it has and how long the paths of its files are: the
+/// kernel prints a path of any length, and a process may map one file
+/// up to `vm.max_map_count` times, so the map can be gigabytes.
+#[derive(Debug, Clone, Copy)]
+pub struct MapsLimits {
+    /// Longest line kept whole. A longer one keeps its fields and gets
+    /// a stand-in for its path.
+    pub line_bytes: usize,
+    /// Bytes of paths kept for one map, all lines together. Past it,
+    /// paths are replaced by a stand-in.
+    pub path_bytes: u64,
+    /// Bytes of the map read; the rest is left unread.
+    pub total_bytes: u64,
+    /// Regions kept; the rest is left unread.
+    pub regions: usize,
+}
+
+impl Default for MapsLimits {
+    fn default() -> Self {
+        Self {
+            // A path of PATH_MAX (4096) bytes in which the kernel wrote
+            // every newline as `\012`, and the fields before it.
+            line_bytes: 4 * 4096 + 256,
+            path_bytes: 64 << 20,
+            total_bytes: 256 << 20,
+            // Four times the default `vm.max_map_count`.
+            regions: 1 << 18,
+        }
+    }
+}
+
+/// A memory map read within [`MapsLimits`], and what was left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapsRead {
+    pub regions: Vec<MemoryRegion>,
+    /// What was left out, in sentences for the user.
+    pub notes: Vec<String>,
+}
+
+/// Why a memory map could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum MapsReadError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Parse(#[from] ProcfsParseError),
+}
+
+/// The stand-in for a path that was left out.
+pub const PATH_LEFT_OUT: &str = "[path left out]";
+
+/// Read `/proc/<pid>/maps` line by line within `limits`.
+///
+/// A line over the line limit keeps its address range, permissions,
+/// offset, device and inode, and its path becomes [`PATH_LEFT_OUT`]: no
+/// file is looked up for it. Paths past the path budget are left out in
+/// the same way. Past the byte or region limit the rest of the map is
+/// not read. Each limit that was reached adds a note.
+pub fn read_maps(
+    mut reader: impl std::io::BufRead,
+    limits: MapsLimits,
+) -> Result<MapsRead, MapsReadError> {
+    use std::io::BufRead as _;
+    let mut regions = Vec::new();
+    let mut long_lines = 0u64;
+    let mut over_budget = 0u64;
+    let mut path_bytes = 0u64;
+    let mut total = 0u64;
+    let mut cut = false;
+    let mut line = Vec::new();
+    let mut number = 0usize;
+    loop {
+        line.clear();
+        let read = std::io::Read::take(
+            &mut reader as &mut dyn std::io::BufRead,
+            limits.line_bytes as u64 + 1,
+        )
+        .read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        number += 1;
+        total = total.saturating_add(read as u64);
+        let mut long = false;
+        if line.last() != Some(&b'\n') && line.len() > limits.line_bytes {
+            long = true;
+            // Skip the rest of the line.
+            loop {
+                let available = reader.fill_buf()?;
+                if available.is_empty() {
+                    break;
+                }
+                let (used, done) = match available.iter().position(|byte| *byte == b'\n') {
+                    Some(at) => (at + 1, true),
+                    None => (available.len(), false),
+                };
+                reader.consume(used);
+                total = total.saturating_add(used as u64);
+                if done {
+                    break;
+                }
+            }
+        }
+        if total > limits.total_bytes || regions.len() >= limits.regions {
+            cut = true;
+            break;
+        }
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim_end_matches('\n');
+        let mut region = if long {
+            long_lines += 1;
+            // The fields come first and are short: keep them.
+            let fields: Vec<&str> = text.splitn(6, ' ').take(5).collect();
+            parse_maps_line(&format!("{} {PATH_LEFT_OUT}", fields.join(" ")))
+                .map_err(|reason| error("maps", number, reason))?
+        } else {
+            parse_maps_line(text).map_err(|reason| error("maps", number, reason))?
+        };
+        if let Backing::File(path) = &region.backing {
+            path_bytes = path_bytes.saturating_add(path.len() as u64);
+            if path_bytes > limits.path_bytes {
+                over_budget += 1;
+                region.backing = Backing::Named(PATH_LEFT_OUT.to_string());
+                region.deleted = false;
+            }
+        }
+        regions.push(region);
+    }
+    let mut notes = Vec::new();
+    if long_lines > 0 {
+        notes.push(format!(
+            "{long_lines} lines of the memory map are longer than {} bytes; their paths are left out and no file is read for them",
+            limits.line_bytes
+        ));
+    }
+    if over_budget > 0 {
+        notes.push(format!(
+            "the paths of the memory map take more than {} MiB together; {over_budget} paths past that are left out and no file is read for them",
+            limits.path_bytes >> 20
+        ));
+    }
+    if cut {
+        notes.push(format!(
+            "the memory map is longer than {} MiB or {} regions; only the first {} regions were read",
+            limits.total_bytes >> 20,
+            limits.regions,
+            regions.len()
+        ));
+    }
+    Ok(MapsRead { regions, notes })
+}
+
 fn parse_maps_line(line: &str) -> Result<MemoryRegion, String> {
     let mut rest = line;
     let mut field = |name: &str| -> Result<&str, String> {

@@ -205,6 +205,12 @@ fn lift_instruction(
     let second = operands.get(1);
     let destination = first.and_then(register_of);
 
+    // An operand under a relocation the loader did not apply is a
+    // placeholder: neither its displacement nor its immediate is a value.
+    if super::holds_unapplied_relocation(instruction) {
+        return None;
+    }
+
     // `rep`, `lock` and the other prefixes change the meaning of everything
     // but a call.
     if lower != op && !matches!(op, "call" | "lcall") {

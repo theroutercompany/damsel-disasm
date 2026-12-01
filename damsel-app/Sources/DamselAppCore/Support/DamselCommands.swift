@@ -24,12 +24,18 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case showReferences = "navigation.references_to"
     case nextReference = "navigation.next_reference"
     case previousReference = "navigation.previous_reference"
+    case graphSuccessorBlock = "graph.successor_block"
+    case graphPredecessorBlock = "graph.predecessor_block"
+    case graphNextBlockInLayer = "graph.next_block_in_layer"
+    case graphPreviousBlockInLayer = "graph.previous_block_in_layer"
+    case goToGraphBlock = "graph.go_to_block"
     case showDisassembly = "view.show_disassembly"
     case showPseudocode = "view.show_pseudocode"
     case showGraph = "view.show_graph"
     case showHex = "view.show_hex"
     case togglePseudocodeSplit = "view.toggle_pseudocode_split"
     case toggleSymbolLabels = "view.toggle_symbol_labels"
+    case followSelection = "view.follow_selection"
     case copySelectedAddress = "edit.copy_selected_address"
     case copySelectedInstruction = "edit.copy_selected_instruction"
     case copySelectedRow = "edit.copy_selected_row"
@@ -323,6 +329,35 @@ public enum DamselCommandRegistry {
             menuPath: ["Navigate"],
             shortcut: DamselCommandShortcut("g", modifiers: [.command, .control, .shift])
         ),
+        // Move the selected block of the graph and go to it (MAC-F09).
+        // The arrow keys and Return do the same while the graph has the
+        // keyboard. A menu item with a plain arrow or Return shortcut
+        // would take the key from the listing and from every text field.
+        DamselCommandDescriptor(
+            id: .graphSuccessorBlock,
+            title: "Successor Block",
+            menuPath: ["Navigate"]
+        ),
+        DamselCommandDescriptor(
+            id: .graphPredecessorBlock,
+            title: "Predecessor Block",
+            menuPath: ["Navigate"]
+        ),
+        DamselCommandDescriptor(
+            id: .graphNextBlockInLayer,
+            title: "Next Block in Layer",
+            menuPath: ["Navigate"]
+        ),
+        DamselCommandDescriptor(
+            id: .graphPreviousBlockInLayer,
+            title: "Previous Block in Layer",
+            menuPath: ["Navigate"]
+        ),
+        DamselCommandDescriptor(
+            id: .goToGraphBlock,
+            title: "Go to Block",
+            menuPath: ["Navigate"]
+        ),
         DamselCommandDescriptor(
             id: .showDisassembly,
             title: "Show Disassembly",
@@ -358,6 +393,13 @@ public enum DamselCommandRegistry {
         DamselCommandDescriptor(
             id: .toggleSymbolLabels,
             title: "Show Symbol Labels",
+            menuPath: ["View"]
+        ),
+        // The pseudocode and the graph on screen load the function of the
+        // selected instruction (MAC-F08). Settings has the same choice.
+        DamselCommandDescriptor(
+            id: .followSelection,
+            title: "Follow the Selection",
             menuPath: ["View"]
         ),
         DamselCommandDescriptor(

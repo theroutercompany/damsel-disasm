@@ -87,6 +87,41 @@ final class SessionRestoreTests: XCTestCase {
         XCTAssertNil(defaults.object(forKey: StoredSession.defaultsKey))
     }
 
+    /// The surface target keeps the start of its function when the
+    /// surface was asked for with one. Data from before the start was
+    /// kept reads as a target without one, and so does a start that is
+    /// not a number. A target without a start is written as before.
+    func testSurfaceTargetKeepsTheFunctionStart() throws {
+        let head: String = #"{"version":1,"kind":"binary","path":"/damsel-tests/bin/hello","#
+            + #""surface":"pseudocode","filter":"","back":[],"forward":[],"#
+        let plain = StoredSession.Target(kind: .symbol, value: "_main")
+        let started = StoredSession.Target(kind: .symbol, value: "_main", functionStart: 0x100000700)
+        XCTAssertNotEqual(plain, started)
+
+        let old: String = head + #""surfaceTarget":{"kind":"symbol","value":"_main"}}"#
+        XCTAssertEqual(StoredSession.decode(Data(old.utf8))?.surfaceTarget, plain)
+        let damaged: String = head + #""surfaceTarget":{"kind":"symbol","value":"_main","start":"zz"}}"#
+        XCTAssertEqual(StoredSession.decode(Data(damaged.utf8))?.surfaceTarget, plain)
+        let kept: String = head + #""surfaceTarget":{"kind":"symbol","value":"_main","start":"0x100000700"}}"#
+        XCTAssertEqual(StoredSession.decode(Data(kept.utf8))?.surfaceTarget, started)
+
+        let session = StoredSession(
+            kind: .binary,
+            path: "/damsel-tests/bin/hello",
+            surface: "pseudocode",
+            surfaceTarget: started
+        )
+        let data = try XCTUnwrap(session.encoded())
+        XCTAssertEqual(StoredSession.decode(data), session)
+        let text = String(decoding: data, as: UTF8.self)
+        XCTAssertTrue(text.contains("\"start\":\"0x100000700\""), text)
+
+        var withoutStart = session
+        withoutStart.surfaceTarget = plain
+        let plainText = String(decoding: try XCTUnwrap(withoutStart.encoded()), as: UTF8.self)
+        XCTAssertTrue(plainText.contains(#""surfaceTarget":{"kind":"symbol","value":"_main"}"#), plainText)
+    }
+
     /// A path edited by hand with a slash at the end names the same
     /// folder as `URL.path` does.
     func testPathWithASlashAtTheEndIsTheSamePath() throws {
@@ -890,6 +925,52 @@ final class SessionRestoreTests: XCTestCase {
         let noGraphs = await emptyClient.cfgRequests
         XCTAssertEqual(noGraphs.count, 0)
         XCTAssertNil(empty.cfg)
+    }
+
+    /// A surface that was asked for with the start of its function, one
+    /// of several functions of the name, is asked for with that start
+    /// again, and the start is stored again.
+    @MainActor
+    func testRestoredGraphAsksForTheStoredFunctionStart() async throws {
+        try await checkRestoredSurfaceAsksForTheStoredFunctionStart(.graph)
+    }
+
+    @MainActor
+    func testRestoredPseudocodeAsksForTheStoredFunctionStart() async throws {
+        try await checkRestoredSurfaceAsksForTheStoredFunctionStart(.pseudocode)
+    }
+
+    @MainActor
+    private func checkRestoredSurfaceAsksForTheStoredFunctionStart(_ surface: WorkbenchStore.SurfaceMode) async throws {
+        let binary = try makeBinary()
+        let target = StoredSession.Target(kind: .symbol, value: "_helper", functionStart: 0x100000700)
+        StoredSession(
+            kind: .binary,
+            path: binary.path,
+            route: StoredSession.Route(kind: .address, value: "0x100000500", limit: 64),
+            surface: surface.rawValue,
+            surfaceTarget: target
+        ).save(to: defaults)
+        let servers = SessionServers()
+        let store = makeStore(servers)
+
+        let outcome = await store.restoreSessionAtLaunch(openedFile: false)
+
+        XCTAssertEqual(outcome, .restored)
+        XCTAssertEqual(store.surfaceMode, surface)
+        let client = try XCTUnwrap(servers.firstClient)
+        let requests: [DisasmAPIRequest]
+        if surface == .graph {
+            requests = await client.cfgRequests
+        } else {
+            requests = await client.decompileRequests
+        }
+        XCTAssertEqual(requests.map(\.target.value), ["_helper"])
+        XCTAssertEqual(requests.map(\.window.from), ["0x100000700"])
+        XCTAssertNil(store.bannerMessage)
+        XCTAssertEqual(store.currentSession?.surfaceTarget, target)
+        store.saveSession()
+        XCTAssertEqual(StoredSession.read(from: defaults)?.surfaceTarget, target, "the start is stored again")
     }
 
     /// Pseudocode of another function than the listing's, decompiled

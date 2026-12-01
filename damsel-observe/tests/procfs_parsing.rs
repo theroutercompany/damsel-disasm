@@ -280,3 +280,100 @@ fn snapshot_types_serialize_addresses_as_hex_strings() {
     assert_eq!(json["program_counter"], "0x7f03116ecb3a");
     assert_eq!(json["arguments"][2], "0x7ffd72dcffe0");
 }
+
+mod bounded_maps {
+    //! A memory map read within limits: the observed process chooses the
+    //! length of its paths (the kernel prints a path of any length) and
+    //! how many mappings it has.
+
+    use damsel_observe::Backing;
+    use damsel_observe::procfs::{MapsLimits, PATH_LEFT_OUT, read_maps};
+
+    fn line(start: u64, path: &str) -> String {
+        format!(
+            "{:x}-{:x} r--p 00000000 fe:00 688186                     {path}\n",
+            start,
+            start + 0x1000
+        )
+    }
+
+    fn limits() -> MapsLimits {
+        MapsLimits {
+            line_bytes: 256,
+            path_bytes: 1000,
+            total_bytes: 1 << 20,
+            regions: 1000,
+        }
+    }
+
+    #[test]
+    fn a_line_over_the_limit_keeps_its_fields_and_loses_its_path() {
+        let long = format!("/work/{}", "d/".repeat(5000));
+        let text = format!(
+            "{}{}{}",
+            line(0x1000, "/work/a"),
+            line(0x2000, &long),
+            line(0x3000, "/work/b")
+        );
+        let read = read_maps(text.as_bytes(), limits()).expect("reads");
+        assert_eq!(read.regions.len(), 3);
+        assert_eq!(read.regions[0].backing, Backing::File("/work/a".to_string()));
+        assert_eq!(read.regions[1].start, 0x2000);
+        assert_eq!(read.regions[1].inode, 688186);
+        assert_eq!(read.regions[1].backing, Backing::Named(PATH_LEFT_OUT.to_string()));
+        assert_eq!(read.regions[2].backing, Backing::File("/work/b".to_string()));
+        assert_eq!(read.notes.len(), 1, "{:?}", read.notes);
+    }
+
+    #[test]
+    fn paths_past_the_budget_are_left_out() {
+        // 150 bytes each: six fit in 1000.
+        let path = format!("/work/{}", "x".repeat(144));
+        let text: String = (0..10u64).map(|index| line(0x1000 * (index + 1), &path)).collect();
+        let read = read_maps(text.as_bytes(), limits()).expect("reads");
+        assert_eq!(read.regions.len(), 10);
+        let kept = read
+            .regions
+            .iter()
+            .filter(|region| matches!(region.backing, Backing::File(_)))
+            .count();
+        assert_eq!(kept, 6);
+        assert_eq!(read.notes.len(), 1, "{:?}", read.notes);
+    }
+
+    #[test]
+    fn a_map_past_the_byte_or_region_limit_is_read_no_further() {
+        let text: String = (0..100u64).map(|index| line(0x1000 * (index + 1), "/w")).collect();
+        let read = read_maps(
+            text.as_bytes(),
+            MapsLimits {
+                regions: 10,
+                ..limits()
+            },
+        )
+        .expect("reads");
+        assert_eq!(read.regions.len(), 10);
+        assert_eq!(read.notes.len(), 1, "{:?}", read.notes);
+
+        let read = read_maps(
+            text.as_bytes(),
+            MapsLimits {
+                total_bytes: 1000,
+                ..limits()
+            },
+        )
+        .expect("reads");
+        assert!(read.regions.len() < 100 && !read.regions.is_empty());
+        assert_eq!(read.notes.len(), 1, "{:?}", read.notes);
+    }
+
+    #[test]
+    fn a_map_within_the_limits_reads_as_the_plain_parser_reads_it() {
+        let read = read_maps(super::MAPS.as_bytes(), MapsLimits::default()).expect("reads");
+        assert_eq!(
+            read.regions,
+            damsel_observe::procfs::parse_maps(super::MAPS).expect("parses")
+        );
+        assert!(read.notes.is_empty());
+    }
+}

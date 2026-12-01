@@ -777,6 +777,22 @@ impl TypedStore for SqliteStore {
 }
 
 impl SqliteStore {
+    /// The facts of `kind` on one object of one source, in canonical
+    /// order. An index seek: the cost does not grow with the project.
+    pub fn facts_of_object(
+        &self,
+        source_id: i64,
+        object: &ObjectId,
+        kind: &str,
+    ) -> Result<Vec<AnalysisFact>, StoreError> {
+        self.read_facts(
+            "WHERE f.source_id = ?1 AND f.kind = ?4 AND f.object_id =
+                 (SELECT object_id FROM objects
+                  WHERE source_id = ?1 AND kind = ?2 AND key = ?3)",
+            rusqlite::params![source_id, object.kind(), object.key(), kind],
+        )
+    }
+
     fn add_source_rows(&mut self, record: &SourceRecord) -> Result<i64, StoreError> {
         self.conn.execute(
             "INSERT INTO sources (kind, label, content_hash, parent_source_id)

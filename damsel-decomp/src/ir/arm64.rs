@@ -22,6 +22,17 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                          unknowns: &mut usize| {
         let lower = instruction.mnemonic.to_ascii_lowercase();
         let site = instruction.address;
+        // An operand under a relocation the loader did not apply is a
+        // placeholder, not a value. A call keeps its statement: it has
+        // no target reference there.
+        if lower != "bl" && super::holds_unapplied_relocation(instruction) {
+            *unknowns += 1;
+            statements.push(IrStatement::Unknown {
+                mnemonic: lower,
+                site,
+            });
+            return;
+        }
         // Data movement / arithmetic floor set.
         let binary_op = match lower.as_str() {
             "add" | "adds" => Some(IrBinOp::Add),

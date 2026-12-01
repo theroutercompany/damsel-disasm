@@ -104,6 +104,23 @@
               <ol class="recent-list" id="xref-list"></ol>
             </section>
 
+            <section class="pane-section calls-section" id="calls-section" aria-labelledby="calls-title" hidden>
+              <div class="section-head xref-head">
+                <p class="micro-label">Project</p>
+                <h2 id="calls-title">Calls</h2>
+                <button class="bookmark-remove calls-close" id="calls-close" type="button" title="Close the calls (Esc)" aria-label="Close the calls">×</button>
+              </div>
+              <p class="xref-target mono" id="calls-target"></p>
+              <div class="calls-tabs" role="tablist" aria-label="Direction of the calls">
+                <button class="tool-button" id="calls-callers" type="button" role="tab" aria-selected="true" aria-controls="calls-panel">Callers</button>
+                <button class="tool-button" id="calls-callees" type="button" role="tab" aria-selected="false" aria-controls="calls-panel" tabindex="-1">Callees</button>
+              </div>
+              <p class="xref-message" id="calls-message" role="status" aria-live="polite"></p>
+              <div id="calls-panel" role="tabpanel" aria-labelledby="calls-callers">
+                <ul class="calls-tree" id="calls-tree" role="tree" tabindex="0" aria-labelledby="calls-title"></ul>
+              </div>
+            </section>
+
             <section class="pane-section" id="bookmark-section" hidden>
               <div class="section-head">
                 <p class="micro-label">Marked</p>
@@ -166,6 +183,15 @@
                 title="The strings of the project (s)"
                 hidden
               >Strings</button>
+              <button
+                class="tool-button"
+                id="calls-button"
+                type="button"
+                aria-pressed="false"
+                aria-controls="calls-section"
+                title="The callers and callees of the function of the selected row (k)"
+                hidden
+              >Calls</button>
               <button
                 class="tool-button"
                 id="settings-button"
