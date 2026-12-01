@@ -1,0 +1,6474 @@
+---
+source: damsel-cli/tests/cli_parse_stability.rs
+expression: out
+---
+$ damsel-cli --format json --pretty info path
+Cli {
+    format: Json,
+    pretty: true,
+    command: Info {
+        path: "path",
+    },
+}
+
+$ damsel-cli info path --format json --pretty
+Cli {
+    format: Json,
+    pretty: true,
+    command: Info {
+        path: "path",
+    },
+}
+
+$ damsel-cli info path --format text
+Cli {
+    format: Text,
+    pretty: false,
+    command: Info {
+        path: "path",
+    },
+}
+
+$ damsel-cli --format json cache --pretty info cache
+Cli {
+    format: Json,
+    pretty: true,
+    command: Cache {
+        command: Info {
+            cache: "cache",
+        },
+    },
+}
+
+$ damsel-cli
+DisplayHelpOnMissingArgumentOrSubcommand, exit code 2
+Static Mach-O arm64 disassembler
+
+Usage: damsel-cli [OPTIONS] <COMMAND>
+
+Commands:
+  doctor         Report host compatibility and optionally enforce capability thresholds
+  info           
+  sections       
+  symbols        
+  imports        
+  relocs         
+  dyld           
+  slices         
+  kernelcache    Kernelcache (MH_FILESET) inventory and entry projection
+  codesign       Inspect the code signature: entitlements, TeamID, hardened runtime
+  headers        Reconstruct interface headers from runtime metadata
+  swift          Swift semantic surface: symbols, protocols, types, conformances, fields
+  objc           
+  disasm         
+  ui             
+  analyze        Analyze a binary into a persistent project database (RE Power Wave 4)
+  project        Inspect or export an analysis project database
+  functions      List functions discovered in an analyzed project
+  recon          First-touch triage: stripped-ness, entropy, packers, anti-analysis (Wave 7)
+  identify       
+  corpus-export  
+  trace          Time-travel debugging: deterministic trace with write queries
+  frida          Frida bridge: spawn under Frida with ObjC method tracing
+  debug          Debug under lldb: breakpoint from bounds, registers as facts
+  emulate        Emulate a function's IR in a bounded sandbox
+  type           Declare and list user struct types (applied in pseudocode)
+  refine         Model-refine function names from context (provenance-tagged, undoable)
+  query          Query the call graph: paths, reachability, callers/callees
+  match          Match functions across two analyzed projects and transfer annotations
+  timeline       Version timeline: chain diffs across N analyzed builds
+  diff           Diff two analyzed projects (function-level, Wave 7)
+  serve          Run as an MCP server exposing typed analysis tools (Wave 7)
+  batch          Batch-analyze a list of binaries, writing JSONL results (Wave 7)
+  decompile      Decompile a function to provenance-carrying pseudocode (Wave 6 D5)
+  summary        D0 function summary: calls, imports, strings, problems (Wave 6)
+  search         Search functions, symbols, imports, sections, and strings
+  annotate       Add, list, or undo user annotations (renames, comments, tags)
+  strings        List strings harvested from an analyzed project
+  xrefs          Query stored cross-references by direction
+  cache          
+  help           Print this message or the help of the given subcommand(s)
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --pretty           
+  -h, --help             Print help
+
+$ damsel-cli no-such-command
+InvalidSubcommand, exit code 2
+error: unrecognized subcommand 'no-such-command'
+
+Usage: damsel-cli [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+$ damsel-cli --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+Usage: damsel-cli [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+$ damsel-cli --version
+UnknownArgument, exit code 2
+error: unexpected argument '--version' found
+
+Usage: damsel-cli [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+$ damsel-cli --pretty
+MissingSubcommand, exit code 2
+error: 'damsel-cli' requires a subcommand but one was not provided
+  [subcommands: doctor, info, sections, symbols, imports, relocs, dyld, slices, kernelcache, codesign, headers, swift, objc, disasm, ui, analyze, project, functions, recon, identify, corpus-export, trace, frida, debug, emulate, type, refine, query, match, timeline, diff, serve, batch, decompile, summary, search, annotate, strings, xrefs, cache, help]
+
+Usage: damsel-cli [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+$ damsel-cli info path --format yaml
+InvalidValue, exit code 2
+error: invalid value 'yaml' for '--format <FORMAT>'
+  [possible values: text, json]
+
+For more information, try '--help'.
+
+$ damsel-cli info path --format
+InvalidValue, exit code 2
+error: a value is required for '--format <FORMAT>' but none was supplied
+  [possible values: text, json]
+
+For more information, try '--help'.
+
+$ damsel-cli info path --pretty=yes
+TooManyValues, exit code 2
+error: unexpected value 'yes' for '--pretty' found; no more were expected
+
+Usage: damsel-cli info --pretty <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli doctor
+Cli {
+    format: Text,
+    pretty: false,
+    command: Doctor {
+        check: None,
+        require_status: None,
+    },
+}
+
+$ damsel-cli doctor --check all --require-status supported
+Cli {
+    format: Text,
+    pretty: false,
+    command: Doctor {
+        check: Some(
+            All,
+        ),
+        require_status: Some(
+            Supported,
+        ),
+    },
+}
+
+$ damsel-cli doctor --check macho-analysis --require-status supported-with-degraded-features
+Cli {
+    format: Text,
+    pretty: false,
+    command: Doctor {
+        check: Some(
+            MachoAnalysis,
+        ),
+        require_status: Some(
+            SupportedWithDegradedFeatures,
+        ),
+    },
+}
+
+$ damsel-cli doctor --check fixture-rebuild
+Cli {
+    format: Text,
+    pretty: false,
+    command: Doctor {
+        check: Some(
+            FixtureRebuild,
+        ),
+        require_status: None,
+    },
+}
+
+$ damsel-cli doctor --check fixture-drift-check
+Cli {
+    format: Text,
+    pretty: false,
+    command: Doctor {
+        check: Some(
+            FixtureDriftCheck,
+        ),
+        require_status: None,
+    },
+}
+
+$ damsel-cli doctor --check bench-compile
+Cli {
+    format: Text,
+    pretty: false,
+    command: Doctor {
+        check: Some(
+            BenchCompile,
+        ),
+        require_status: None,
+    },
+}
+
+$ damsel-cli doctor --check bench-runtime
+Cli {
+    format: Text,
+    pretty: false,
+    command: Doctor {
+        check: Some(
+            BenchRuntime,
+        ),
+        require_status: None,
+    },
+}
+
+$ damsel-cli doctor --check nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--check <CHECK>'
+  [possible values: all, macho-analysis, fixture-rebuild, fixture-drift-check, bench-compile, bench-runtime]
+
+For more information, try '--help'.
+
+$ damsel-cli doctor --require-status nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--require-status <REQUIRE_STATUS>'
+  [possible values: supported, supported-with-degraded-features]
+
+For more information, try '--help'.
+
+$ damsel-cli doctor --require-status supported
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --check <CHECK>
+
+Usage: damsel-cli doctor --check <CHECK> --require-status <REQUIRE_STATUS>
+
+For more information, try '--help'.
+
+$ damsel-cli doctor --check
+InvalidValue, exit code 2
+error: a value is required for '--check <CHECK>' but none was supplied
+  [possible values: all, macho-analysis, fixture-rebuild, fixture-drift-check, bench-compile, bench-runtime]
+
+For more information, try '--help'.
+
+$ damsel-cli doctor --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+Usage: damsel-cli doctor [OPTIONS]
+
+For more information, try '--help'.
+
+$ damsel-cli doctor extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli doctor [OPTIONS]
+
+For more information, try '--help'.
+
+$ damsel-cli info path
+Cli {
+    format: Text,
+    pretty: false,
+    command: Info {
+        path: "path",
+    },
+}
+
+$ damsel-cli info
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PATH>
+
+Usage: damsel-cli info <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli info path --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli info <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli info path extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli info [OPTIONS] <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli sections path
+Cli {
+    format: Text,
+    pretty: false,
+    command: Sections {
+        path: "path",
+        executable_only: false,
+        segment: None,
+        name: None,
+        sort: None,
+    },
+}
+
+$ damsel-cli sections path --exec --segment segment --name name --sort address
+Cli {
+    format: Text,
+    pretty: false,
+    command: Sections {
+        path: "path",
+        executable_only: true,
+        segment: Some(
+            "segment",
+        ),
+        name: Some(
+            "name",
+        ),
+        sort: Some(
+            Address,
+        ),
+    },
+}
+
+$ damsel-cli sections path --sort name
+Cli {
+    format: Text,
+    pretty: false,
+    command: Sections {
+        path: "path",
+        executable_only: false,
+        segment: None,
+        name: None,
+        sort: Some(
+            Name,
+        ),
+    },
+}
+
+$ damsel-cli sections path --sort size
+Cli {
+    format: Text,
+    pretty: false,
+    command: Sections {
+        path: "path",
+        executable_only: false,
+        segment: None,
+        name: None,
+        sort: Some(
+            Size,
+        ),
+    },
+}
+
+$ damsel-cli sections path --sort=size --name=name
+Cli {
+    format: Text,
+    pretty: false,
+    command: Sections {
+        path: "path",
+        executable_only: false,
+        segment: None,
+        name: Some(
+            "name",
+        ),
+        sort: Some(
+            Size,
+        ),
+    },
+}
+
+$ damsel-cli sections
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PATH>
+
+Usage: damsel-cli sections <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli sections path --sort nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--sort <SORT>'
+  [possible values: address, name, size]
+
+For more information, try '--help'.
+
+$ damsel-cli sections path --sort
+InvalidValue, exit code 2
+error: a value is required for '--sort <SORT>' but none was supplied
+  [possible values: address, name, size]
+
+For more information, try '--help'.
+
+$ damsel-cli sections path --sort name --sort size
+ArgumentConflict, exit code 2
+error: the argument '--sort <SORT>' cannot be used multiple times
+
+Usage: damsel-cli sections [OPTIONS] <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli sections path --exec --exec
+ArgumentConflict, exit code 2
+error: the argument '--exec' cannot be used multiple times
+
+Usage: damsel-cli sections [OPTIONS] <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli sections path --executable-only
+UnknownArgument, exit code 2
+error: unexpected argument '--executable-only' found
+
+  tip: a similar argument exists: '--exec'
+
+Usage: damsel-cli sections --exec <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli sections path --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli sections <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli sections path extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli sections [OPTIONS] <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli symbols path
+Cli {
+    format: Text,
+    pretty: false,
+    command: Symbols {
+        path: "path",
+        defined: false,
+        global: false,
+        section: None,
+        name: None,
+        sort: None,
+    },
+}
+
+$ damsel-cli symbols path --defined --global --section section --name name --sort address
+Cli {
+    format: Text,
+    pretty: false,
+    command: Symbols {
+        path: "path",
+        defined: true,
+        global: true,
+        section: Some(
+            "section",
+        ),
+        name: Some(
+            "name",
+        ),
+        sort: Some(
+            Address,
+        ),
+    },
+}
+
+$ damsel-cli symbols path --sort name
+Cli {
+    format: Text,
+    pretty: false,
+    command: Symbols {
+        path: "path",
+        defined: false,
+        global: false,
+        section: None,
+        name: None,
+        sort: Some(
+            Name,
+        ),
+    },
+}
+
+$ damsel-cli symbols path --sort size
+Cli {
+    format: Text,
+    pretty: false,
+    command: Symbols {
+        path: "path",
+        defined: false,
+        global: false,
+        section: None,
+        name: None,
+        sort: Some(
+            Size,
+        ),
+    },
+}
+
+$ damsel-cli symbols
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PATH>
+
+Usage: damsel-cli symbols <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli symbols path --sort nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--sort <SORT>'
+  [possible values: address, name, size]
+
+For more information, try '--help'.
+
+$ damsel-cli symbols path --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli symbols <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli symbols path extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli symbols [OPTIONS] <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli imports path
+Cli {
+    format: Text,
+    pretty: false,
+    command: Imports {
+        path: "path",
+        dylib: None,
+        name: None,
+        lazy: false,
+        weak: false,
+        resolved: false,
+        sort: None,
+    },
+}
+
+$ damsel-cli imports path --dylib dylib --name name --lazy --weak --resolved --sort address
+Cli {
+    format: Text,
+    pretty: false,
+    command: Imports {
+        path: "path",
+        dylib: Some(
+            "dylib",
+        ),
+        name: Some(
+            "name",
+        ),
+        lazy: true,
+        weak: true,
+        resolved: true,
+        sort: Some(
+            Address,
+        ),
+    },
+}
+
+$ damsel-cli imports path --sort dylib
+Cli {
+    format: Text,
+    pretty: false,
+    command: Imports {
+        path: "path",
+        dylib: None,
+        name: None,
+        lazy: false,
+        weak: false,
+        resolved: false,
+        sort: Some(
+            Dylib,
+        ),
+    },
+}
+
+$ damsel-cli imports path --sort name
+Cli {
+    format: Text,
+    pretty: false,
+    command: Imports {
+        path: "path",
+        dylib: None,
+        name: None,
+        lazy: false,
+        weak: false,
+        resolved: false,
+        sort: Some(
+            Name,
+        ),
+    },
+}
+
+$ damsel-cli imports
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PATH>
+
+Usage: damsel-cli imports <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli imports path --sort nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--sort <SORT>'
+  [possible values: address, dylib, name]
+
+For more information, try '--help'.
+
+$ damsel-cli imports path --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli imports <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli imports path extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli imports [OPTIONS] <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli relocs path
+Cli {
+    format: Text,
+    pretty: false,
+    command: Relocs {
+        path: "path",
+        section: None,
+        sort: None,
+    },
+}
+
+$ damsel-cli relocs path --section section --sort address
+Cli {
+    format: Text,
+    pretty: false,
+    command: Relocs {
+        path: "path",
+        section: Some(
+            "section",
+        ),
+        sort: Some(
+            Address,
+        ),
+    },
+}
+
+$ damsel-cli relocs path --sort section
+Cli {
+    format: Text,
+    pretty: false,
+    command: Relocs {
+        path: "path",
+        section: None,
+        sort: Some(
+            Section,
+        ),
+    },
+}
+
+$ damsel-cli relocs path --sort size
+Cli {
+    format: Text,
+    pretty: false,
+    command: Relocs {
+        path: "path",
+        section: None,
+        sort: Some(
+            Size,
+        ),
+    },
+}
+
+$ damsel-cli relocs
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PATH>
+
+Usage: damsel-cli relocs <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli relocs path --sort nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--sort <SORT>'
+  [possible values: address, section, size]
+
+For more information, try '--help'.
+
+$ damsel-cli relocs path --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli relocs <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli relocs path extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli relocs [OPTIONS] <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli dyld path
+Cli {
+    format: Text,
+    pretty: false,
+    command: Dyld {
+        path: "path",
+        dylibs: false,
+        rpaths: false,
+        exports: false,
+        function_starts: false,
+        bindings: false,
+        stubs: false,
+        helpers: false,
+        name: None,
+        dylib: None,
+        source: None,
+        binding_kind: None,
+        stub_kind: None,
+        export_kind: None,
+        export_flag: None,
+        ordinal: None,
+        sort: None,
+    },
+}
+
+$ damsel-cli dyld path --dylibs --rpaths --exports --function-starts --bindings --stubs --helpers --name name --dylib dylib --source chained-fixup --binding-kind lazy --stub-kind lazy --export-kind regular --export-flag weak-definition --ordinal 7 --sort address
+Cli {
+    format: Text,
+    pretty: false,
+    command: Dyld {
+        path: "path",
+        dylibs: true,
+        rpaths: true,
+        exports: true,
+        function_starts: true,
+        bindings: true,
+        stubs: true,
+        helpers: true,
+        name: Some(
+            "name",
+        ),
+        dylib: Some(
+            "dylib",
+        ),
+        source: Some(
+            ChainedFixup,
+        ),
+        binding_kind: Some(
+            Lazy,
+        ),
+        stub_kind: Some(
+            Lazy,
+        ),
+        export_kind: Some(
+            Regular,
+        ),
+        export_flag: Some(
+            WeakDefinition,
+        ),
+        ordinal: Some(
+            7,
+        ),
+        sort: Some(
+            Address,
+        ),
+    },
+}
+
+$ damsel-cli dyld path --source indirect-symbol --binding-kind non-lazy --stub-kind non-lazy --export-kind reexport --export-flag reexport --sort name
+Cli {
+    format: Text,
+    pretty: false,
+    command: Dyld {
+        path: "path",
+        dylibs: false,
+        rpaths: false,
+        exports: false,
+        function_starts: false,
+        bindings: false,
+        stubs: false,
+        helpers: false,
+        name: None,
+        dylib: None,
+        source: Some(
+            IndirectSymbol,
+        ),
+        binding_kind: Some(
+            NonLazy,
+        ),
+        stub_kind: Some(
+            NonLazy,
+        ),
+        export_kind: Some(
+            Reexport,
+        ),
+        export_flag: Some(
+            Reexport,
+        ),
+        ordinal: None,
+        sort: Some(
+            Name,
+        ),
+    },
+}
+
+$ damsel-cli dyld path --source stub --binding-kind chained-fixup --export-kind resolver --export-flag stub-and-resolver --sort dylib
+Cli {
+    format: Text,
+    pretty: false,
+    command: Dyld {
+        path: "path",
+        dylibs: false,
+        rpaths: false,
+        exports: false,
+        function_starts: false,
+        bindings: false,
+        stubs: false,
+        helpers: false,
+        name: None,
+        dylib: None,
+        source: Some(
+            Stub,
+        ),
+        binding_kind: Some(
+            ChainedFixup,
+        ),
+        stub_kind: None,
+        export_kind: Some(
+            Resolver,
+        ),
+        export_flag: Some(
+            StubAndResolver,
+        ),
+        ordinal: None,
+        sort: Some(
+            Dylib,
+        ),
+    },
+}
+
+$ damsel-cli dyld path --source other --export-kind stub-and-resolver --export-flag thread-local --sort source
+Cli {
+    format: Text,
+    pretty: false,
+    command: Dyld {
+        path: "path",
+        dylibs: false,
+        rpaths: false,
+        exports: false,
+        function_starts: false,
+        bindings: false,
+        stubs: false,
+        helpers: false,
+        name: None,
+        dylib: None,
+        source: Some(
+            Other,
+        ),
+        binding_kind: None,
+        stub_kind: None,
+        export_kind: Some(
+            StubAndResolver,
+        ),
+        export_flag: Some(
+            ThreadLocal,
+        ),
+        ordinal: None,
+        sort: Some(
+            Source,
+        ),
+    },
+}
+
+$ damsel-cli dyld path --export-kind weak-definition --export-flag absolute
+Cli {
+    format: Text,
+    pretty: false,
+    command: Dyld {
+        path: "path",
+        dylibs: false,
+        rpaths: false,
+        exports: false,
+        function_starts: false,
+        bindings: false,
+        stubs: false,
+        helpers: false,
+        name: None,
+        dylib: None,
+        source: None,
+        binding_kind: None,
+        stub_kind: None,
+        export_kind: Some(
+            WeakDefinition,
+        ),
+        export_flag: Some(
+            Absolute,
+        ),
+        ordinal: None,
+        sort: None,
+    },
+}
+
+$ damsel-cli dyld path --export-kind absolute
+Cli {
+    format: Text,
+    pretty: false,
+    command: Dyld {
+        path: "path",
+        dylibs: false,
+        rpaths: false,
+        exports: false,
+        function_starts: false,
+        bindings: false,
+        stubs: false,
+        helpers: false,
+        name: None,
+        dylib: None,
+        source: None,
+        binding_kind: None,
+        stub_kind: None,
+        export_kind: Some(
+            Absolute,
+        ),
+        export_flag: None,
+        ordinal: None,
+        sort: None,
+    },
+}
+
+$ damsel-cli dyld path --export-kind thread-local
+Cli {
+    format: Text,
+    pretty: false,
+    command: Dyld {
+        path: "path",
+        dylibs: false,
+        rpaths: false,
+        exports: false,
+        function_starts: false,
+        bindings: false,
+        stubs: false,
+        helpers: false,
+        name: None,
+        dylib: None,
+        source: None,
+        binding_kind: None,
+        stub_kind: None,
+        export_kind: Some(
+            ThreadLocal,
+        ),
+        export_flag: None,
+        ordinal: None,
+        sort: None,
+    },
+}
+
+$ damsel-cli dyld path --export-kind unknown
+Cli {
+    format: Text,
+    pretty: false,
+    command: Dyld {
+        path: "path",
+        dylibs: false,
+        rpaths: false,
+        exports: false,
+        function_starts: false,
+        bindings: false,
+        stubs: false,
+        helpers: false,
+        name: None,
+        dylib: None,
+        source: None,
+        binding_kind: None,
+        stub_kind: None,
+        export_kind: Some(
+            Unknown,
+        ),
+        export_flag: None,
+        ordinal: None,
+        sort: None,
+    },
+}
+
+$ damsel-cli dyld
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PATH>
+
+Usage: damsel-cli dyld <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli dyld path --source nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--source <SOURCE>'
+  [possible values: chained-fixup, indirect-symbol, stub, other]
+
+For more information, try '--help'.
+
+$ damsel-cli dyld path --binding-kind nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--binding-kind <BINDING_KIND>'
+  [possible values: lazy, non-lazy, chained-fixup]
+
+For more information, try '--help'.
+
+$ damsel-cli dyld path --stub-kind nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--stub-kind <STUB_KIND>'
+  [possible values: lazy, non-lazy]
+
+For more information, try '--help'.
+
+$ damsel-cli dyld path --export-kind nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--export-kind <EXPORT_KIND>'
+  [possible values: regular, reexport, resolver, stub-and-resolver, weak-definition, absolute, thread-local, unknown]
+
+For more information, try '--help'.
+
+$ damsel-cli dyld path --export-flag nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--export-flag <EXPORT_FLAG>'
+  [possible values: weak-definition, reexport, stub-and-resolver, thread-local, absolute]
+
+For more information, try '--help'.
+
+$ damsel-cli dyld path --ordinal nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--ordinal <ORDINAL>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli dyld path --sort nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--sort <SORT>'
+  [possible values: address, name, dylib, source]
+
+For more information, try '--help'.
+
+$ damsel-cli dyld path --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli dyld <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli dyld path extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli dyld [OPTIONS] <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli slices path
+Cli {
+    format: Text,
+    pretty: false,
+    command: Slices {
+        path: "path",
+    },
+}
+
+$ damsel-cli slices
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PATH>
+
+Usage: damsel-cli slices <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli slices path --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli slices <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli slices path extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli slices [OPTIONS] <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli kernelcache path
+Cli {
+    format: Text,
+    pretty: false,
+    command: Kernelcache {
+        path: "path",
+        entry: None,
+    },
+}
+
+$ damsel-cli kernelcache path --entry entry
+Cli {
+    format: Text,
+    pretty: false,
+    command: Kernelcache {
+        path: "path",
+        entry: Some(
+            "entry",
+        ),
+    },
+}
+
+$ damsel-cli kernelcache
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PATH>
+
+Usage: damsel-cli kernelcache <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli kernelcache path --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli kernelcache <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli kernelcache path extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli kernelcache [OPTIONS] <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli codesign path
+Cli {
+    format: Text,
+    pretty: false,
+    command: Codesign {
+        path: "path",
+    },
+}
+
+$ damsel-cli codesign
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PATH>
+
+Usage: damsel-cli codesign <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli codesign path --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli codesign <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli codesign path extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli codesign [OPTIONS] <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli headers path
+Cli {
+    format: Text,
+    pretty: false,
+    command: Headers {
+        path: "path",
+    },
+}
+
+$ damsel-cli headers
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PATH>
+
+Usage: damsel-cli headers <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli headers path --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli headers <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli headers path extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli headers [OPTIONS] <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli swift path
+Cli {
+    format: Text,
+    pretty: false,
+    command: Swift {
+        path: "path",
+        name: None,
+    },
+}
+
+$ damsel-cli swift path --name name
+Cli {
+    format: Text,
+    pretty: false,
+    command: Swift {
+        path: "path",
+        name: Some(
+            "name",
+        ),
+    },
+}
+
+$ damsel-cli swift
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PATH>
+
+Usage: damsel-cli swift <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli swift path --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli swift <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli swift path extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli swift [OPTIONS] <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli objc path
+Cli {
+    format: Text,
+    pretty: false,
+    command: Objc {
+        path: "path",
+        detail: All,
+        owner: None,
+        name_source: None,
+        selector_source: None,
+        category_source: None,
+    },
+}
+
+$ damsel-cli objc path --detail summary --owner owner --name-source runtime --selector-source direct --category-source runtime-list
+Cli {
+    format: Text,
+    pretty: false,
+    command: Objc {
+        path: "path",
+        detail: Summary,
+        owner: Some(
+            "owner",
+        ),
+        name_source: Some(
+            Runtime,
+        ),
+        selector_source: Some(
+            Direct,
+        ),
+        category_source: Some(
+            RuntimeList,
+        ),
+    },
+}
+
+$ damsel-cli objc path --detail classes --name-source pointer-table --selector-source relative --category-source symbol-synthesis
+Cli {
+    format: Text,
+    pretty: false,
+    command: Objc {
+        path: "path",
+        detail: Classes,
+        owner: None,
+        name_source: Some(
+            PointerTable,
+        ),
+        selector_source: Some(
+            Relative,
+        ),
+        category_source: Some(
+            SymbolSynthesis,
+        ),
+    },
+}
+
+$ damsel-cli objc path --detail protocols --name-source legacy-pool --selector-source legacy-pool --category-source symbol-synthesis-with-lists
+Cli {
+    format: Text,
+    pretty: false,
+    command: Objc {
+        path: "path",
+        detail: Protocols,
+        owner: None,
+        name_source: Some(
+            LegacyPool,
+        ),
+        selector_source: Some(
+            LegacyPool,
+        ),
+        category_source: Some(
+            SymbolSynthesisWithLists,
+        ),
+    },
+}
+
+$ damsel-cli objc path --detail categories --name-source unresolved --selector-source unresolved
+Cli {
+    format: Text,
+    pretty: false,
+    command: Objc {
+        path: "path",
+        detail: Categories,
+        owner: None,
+        name_source: Some(
+            Unresolved,
+        ),
+        selector_source: Some(
+            Unresolved,
+        ),
+        category_source: None,
+    },
+}
+
+$ damsel-cli objc path --detail methods
+Cli {
+    format: Text,
+    pretty: false,
+    command: Objc {
+        path: "path",
+        detail: Methods,
+        owner: None,
+        name_source: None,
+        selector_source: None,
+        category_source: None,
+    },
+}
+
+$ damsel-cli objc path --detail properties
+Cli {
+    format: Text,
+    pretty: false,
+    command: Objc {
+        path: "path",
+        detail: Properties,
+        owner: None,
+        name_source: None,
+        selector_source: None,
+        category_source: None,
+    },
+}
+
+$ damsel-cli objc path --detail ivars
+Cli {
+    format: Text,
+    pretty: false,
+    command: Objc {
+        path: "path",
+        detail: Ivars,
+        owner: None,
+        name_source: None,
+        selector_source: None,
+        category_source: None,
+    },
+}
+
+$ damsel-cli objc path --detail all
+Cli {
+    format: Text,
+    pretty: false,
+    command: Objc {
+        path: "path",
+        detail: All,
+        owner: None,
+        name_source: None,
+        selector_source: None,
+        category_source: None,
+    },
+}
+
+$ damsel-cli objc
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PATH>
+
+Usage: damsel-cli objc <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli objc path --detail nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--detail <DETAIL>'
+  [possible values: summary, classes, protocols, categories, methods, properties, ivars, all]
+
+For more information, try '--help'.
+
+$ damsel-cli objc path --name-source nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--name-source <NAME_SOURCE>'
+  [possible values: runtime, pointer-table, legacy-pool, unresolved]
+
+For more information, try '--help'.
+
+$ damsel-cli objc path --selector-source nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--selector-source <SELECTOR_SOURCE>'
+  [possible values: direct, relative, legacy-pool, unresolved]
+
+For more information, try '--help'.
+
+$ damsel-cli objc path --category-source nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--category-source <CATEGORY_SOURCE>'
+  [possible values: runtime-list, symbol-synthesis, symbol-synthesis-with-lists]
+
+For more information, try '--help'.
+
+$ damsel-cli objc path --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli objc <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli objc path extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli objc [OPTIONS] <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --symbol symbol
+Cli {
+    format: Text,
+    pretty: false,
+    command: Disasm {
+        path: "path",
+        symbol: Some(
+            "symbol",
+        ),
+        swift_symbol: None,
+        addr: None,
+        section: None,
+        objc_owner: None,
+        objc_selector: None,
+        objc_method_kind: None,
+        count: None,
+        limit: None,
+        bytes: None,
+        from: None,
+        to: None,
+        no_annotations: false,
+        show_references: false,
+        show_values: false,
+        analysis: false,
+    },
+}
+
+$ damsel-cli disasm path --symbol symbol --count 7 --limit 8 --bytes 9 --from 0x1000 --to 0X2000 --no-annotations --show-references --show-values --analysis
+Cli {
+    format: Text,
+    pretty: false,
+    command: Disasm {
+        path: "path",
+        symbol: Some(
+            "symbol",
+        ),
+        swift_symbol: None,
+        addr: None,
+        section: None,
+        objc_owner: None,
+        objc_selector: None,
+        objc_method_kind: None,
+        count: Some(
+            7,
+        ),
+        limit: Some(
+            8,
+        ),
+        bytes: Some(
+            9,
+        ),
+        from: Some(
+            4096,
+        ),
+        to: Some(
+            8192,
+        ),
+        no_annotations: true,
+        show_references: true,
+        show_values: true,
+        analysis: true,
+    },
+}
+
+$ damsel-cli disasm path --swift-symbol swift_symbol
+Cli {
+    format: Text,
+    pretty: false,
+    command: Disasm {
+        path: "path",
+        symbol: None,
+        swift_symbol: Some(
+            "swift_symbol",
+        ),
+        addr: None,
+        section: None,
+        objc_owner: None,
+        objc_selector: None,
+        objc_method_kind: None,
+        count: None,
+        limit: None,
+        bytes: None,
+        from: None,
+        to: None,
+        no_annotations: false,
+        show_references: false,
+        show_values: false,
+        analysis: false,
+    },
+}
+
+$ damsel-cli disasm path --addr 4096
+Cli {
+    format: Text,
+    pretty: false,
+    command: Disasm {
+        path: "path",
+        symbol: None,
+        swift_symbol: None,
+        addr: Some(
+            4096,
+        ),
+        section: None,
+        objc_owner: None,
+        objc_selector: None,
+        objc_method_kind: None,
+        count: None,
+        limit: None,
+        bytes: None,
+        from: None,
+        to: None,
+        no_annotations: false,
+        show_references: false,
+        show_values: false,
+        analysis: false,
+    },
+}
+
+$ damsel-cli disasm path --addr 0x100003f00
+Cli {
+    format: Text,
+    pretty: false,
+    command: Disasm {
+        path: "path",
+        symbol: None,
+        swift_symbol: None,
+        addr: Some(
+            4294983424,
+        ),
+        section: None,
+        objc_owner: None,
+        objc_selector: None,
+        objc_method_kind: None,
+        count: None,
+        limit: None,
+        bytes: None,
+        from: None,
+        to: None,
+        no_annotations: false,
+        show_references: false,
+        show_values: false,
+        analysis: false,
+    },
+}
+
+$ damsel-cli disasm path --section section
+Cli {
+    format: Text,
+    pretty: false,
+    command: Disasm {
+        path: "path",
+        symbol: None,
+        swift_symbol: None,
+        addr: None,
+        section: Some(
+            "section",
+        ),
+        objc_owner: None,
+        objc_selector: None,
+        objc_method_kind: None,
+        count: None,
+        limit: None,
+        bytes: None,
+        from: None,
+        to: None,
+        no_annotations: false,
+        show_references: false,
+        show_values: false,
+        analysis: false,
+    },
+}
+
+$ damsel-cli disasm path --objc-selector selector --objc-owner Owner
+Cli {
+    format: Text,
+    pretty: false,
+    command: Disasm {
+        path: "path",
+        symbol: None,
+        swift_symbol: None,
+        addr: None,
+        section: None,
+        objc_owner: Some(
+            "Owner",
+        ),
+        objc_selector: Some(
+            "selector",
+        ),
+        objc_method_kind: None,
+        count: None,
+        limit: None,
+        bytes: None,
+        from: None,
+        to: None,
+        no_annotations: false,
+        show_references: false,
+        show_values: false,
+        analysis: false,
+    },
+}
+
+$ damsel-cli disasm path --objc-selector selector --objc-owner Owner --objc-method-kind instance
+Cli {
+    format: Text,
+    pretty: false,
+    command: Disasm {
+        path: "path",
+        symbol: None,
+        swift_symbol: None,
+        addr: None,
+        section: None,
+        objc_owner: Some(
+            "Owner",
+        ),
+        objc_selector: Some(
+            "selector",
+        ),
+        objc_method_kind: Some(
+            Instance,
+        ),
+        count: None,
+        limit: None,
+        bytes: None,
+        from: None,
+        to: None,
+        no_annotations: false,
+        show_references: false,
+        show_values: false,
+        analysis: false,
+    },
+}
+
+$ damsel-cli disasm path --objc-selector selector --objc-owner Owner --objc-method-kind class
+Cli {
+    format: Text,
+    pretty: false,
+    command: Disasm {
+        path: "path",
+        symbol: None,
+        swift_symbol: None,
+        addr: None,
+        section: None,
+        objc_owner: Some(
+            "Owner",
+        ),
+        objc_selector: Some(
+            "selector",
+        ),
+        objc_method_kind: Some(
+            Class,
+        ),
+        count: None,
+        limit: None,
+        bytes: None,
+        from: None,
+        to: None,
+        no_annotations: false,
+        show_references: false,
+        show_values: false,
+        analysis: false,
+    },
+}
+
+$ damsel-cli disasm path --symbol symbol --summary
+Cli {
+    format: Text,
+    pretty: false,
+    command: Disasm {
+        path: "path",
+        symbol: Some(
+            "symbol",
+        ),
+        swift_symbol: None,
+        addr: None,
+        section: None,
+        objc_owner: None,
+        objc_selector: None,
+        objc_method_kind: None,
+        count: None,
+        limit: None,
+        bytes: None,
+        from: None,
+        to: None,
+        no_annotations: false,
+        show_references: false,
+        show_values: false,
+        analysis: true,
+    },
+}
+
+$ damsel-cli disasm path --symbol symbol --objc-owner Owner
+Cli {
+    format: Text,
+    pretty: false,
+    command: Disasm {
+        path: "path",
+        symbol: Some(
+            "symbol",
+        ),
+        swift_symbol: None,
+        addr: None,
+        section: None,
+        objc_owner: Some(
+            "Owner",
+        ),
+        objc_selector: None,
+        objc_method_kind: None,
+        count: None,
+        limit: None,
+        bytes: None,
+        from: None,
+        to: None,
+        no_annotations: false,
+        show_references: false,
+        show_values: false,
+        analysis: false,
+    },
+}
+
+$ damsel-cli disasm
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>>
+  <PATH>
+
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm --symbol symbol
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PATH>
+
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>>
+
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --symbol symbol --swift-symbol swift_symbol
+ArgumentConflict, exit code 2
+error: the argument '--symbol <SYMBOL>' cannot be used with '--swift-symbol <SWIFT_SYMBOL>'
+
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --symbol symbol --addr 4096
+ArgumentConflict, exit code 2
+error: the argument '--symbol <SYMBOL>' cannot be used with '--addr <ADDR>'
+
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --symbol symbol --section section
+ArgumentConflict, exit code 2
+error: the argument '--symbol <SYMBOL>' cannot be used with '--section <SECTION>'
+
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --symbol symbol --objc-selector selector --objc-owner Owner
+ArgumentConflict, exit code 2
+error: the argument '--symbol <SYMBOL>' cannot be used with '--objc-selector <OBJC_SELECTOR>'
+
+Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --swift-symbol swift_symbol --addr 4096
+ArgumentConflict, exit code 2
+error: the argument '--swift-symbol <SWIFT_SYMBOL>' cannot be used with '--addr <ADDR>'
+
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --swift-symbol swift_symbol --section section
+ArgumentConflict, exit code 2
+error: the argument '--swift-symbol <SWIFT_SYMBOL>' cannot be used with '--section <SECTION>'
+
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --swift-symbol swift_symbol --objc-selector selector --objc-owner Owner
+ArgumentConflict, exit code 2
+error: the argument '--swift-symbol <SWIFT_SYMBOL>' cannot be used with '--objc-selector <OBJC_SELECTOR>'
+
+Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --addr 4096 --section section
+ArgumentConflict, exit code 2
+error: the argument '--addr <ADDR>' cannot be used with '--section <SECTION>'
+
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --addr 4096 --objc-selector selector --objc-owner Owner
+ArgumentConflict, exit code 2
+error: the argument '--addr <ADDR>' cannot be used with '--objc-selector <OBJC_SELECTOR>'
+
+Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --section section --objc-selector selector --objc-owner Owner
+ArgumentConflict, exit code 2
+error: the argument '--section <SECTION>' cannot be used with '--objc-selector <OBJC_SELECTOR>'
+
+Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --objc-selector selector
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --objc-owner <OBJC_OWNER>
+
+Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --objc-owner Owner
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>>
+
+Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --objc-method-kind class
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --objc-owner <OBJC_OWNER>
+  <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>>
+
+Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> --objc-method-kind <OBJC_METHOD_KIND> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --symbol symbol --objc-method-kind class
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --objc-owner <OBJC_OWNER>
+  --objc-selector <OBJC_SELECTOR>
+
+Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> --objc-method-kind <OBJC_METHOD_KIND> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --addr nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--addr <ADDR>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --addr 0xzz
+ValueValidation, exit code 2
+error: invalid value '0xzz' for '--addr <ADDR>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --symbol symbol --objc-method-kind nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--objc-method-kind <OBJC_METHOD_KIND>'
+  [possible values: instance, class]
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --symbol symbol --count nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--count <COUNT>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --symbol symbol --limit nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--limit <LIMIT>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --symbol symbol --bytes nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--bytes <BYTES>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --symbol symbol --from nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--from <FROM>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --symbol symbol --to nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--to <TO>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --symbol symbol --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --symbol symbol extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli disasm [OPTIONS] <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli ui
+Cli {
+    format: Text,
+    pretty: false,
+    command: Ui {
+        port: 4317,
+        no_open: false,
+    },
+}
+
+$ damsel-cli ui --port 65535 --no-open
+Cli {
+    format: Text,
+    pretty: false,
+    command: Ui {
+        port: 65535,
+        no_open: true,
+    },
+}
+
+$ damsel-cli ui --port nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--port <PORT>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli ui --port 65536
+ValueValidation, exit code 2
+error: invalid value '65536' for '--port <PORT>': 65536 is not in 0..=65535
+
+For more information, try '--help'.
+
+$ damsel-cli ui --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+Usage: damsel-cli ui [OPTIONS]
+
+For more information, try '--help'.
+
+$ damsel-cli ui extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli ui [OPTIONS]
+
+For more information, try '--help'.
+
+$ damsel-cli analyze path
+Cli {
+    format: Text,
+    pretty: false,
+    command: Analyze {
+        path: "path",
+        image: None,
+        refresh: false,
+    },
+}
+
+$ damsel-cli analyze path --image selector --refresh
+Cli {
+    format: Text,
+    pretty: false,
+    command: Analyze {
+        path: "path",
+        image: Some(
+            "selector",
+        ),
+        refresh: true,
+    },
+}
+
+$ damsel-cli analyze
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PATH>
+
+Usage: damsel-cli analyze <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli analyze path --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli analyze <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli analyze path extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli analyze [OPTIONS] <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli project
+DisplayHelpOnMissingArgumentOrSubcommand, exit code 2
+Inspect or export an analysis project database
+
+Usage: damsel-cli project [OPTIONS] <COMMAND>
+
+Commands:
+  show    Show project metadata, sources, and fact counts
+  export  Write the canonical deterministic export
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --pretty           
+  -h, --help             Print help
+
+$ damsel-cli project no-such-command
+InvalidSubcommand, exit code 2
+error: unrecognized subcommand 'no-such-command'
+
+Usage: damsel-cli project [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+$ damsel-cli project --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+Usage: damsel-cli project [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+$ damsel-cli project show project
+Cli {
+    format: Text,
+    pretty: false,
+    command: Project {
+        command: Show {
+            project: "project",
+        },
+    },
+}
+
+$ damsel-cli project show
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+
+Usage: damsel-cli project show <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli project show project --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli project show <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli project show project extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli project show [OPTIONS] <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli project export project
+Cli {
+    format: Text,
+    pretty: false,
+    command: Project {
+        command: Export {
+            project: "project",
+            out: None,
+        },
+    },
+}
+
+$ damsel-cli project export project --out out
+Cli {
+    format: Text,
+    pretty: false,
+    command: Project {
+        command: Export {
+            project: "project",
+            out: Some(
+                "out",
+            ),
+        },
+    },
+}
+
+$ damsel-cli project export
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+
+Usage: damsel-cli project export <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli project export project --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli project export <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli project export project extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli project export [OPTIONS] <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli functions project
+Cli {
+    format: Text,
+    pretty: false,
+    command: Functions {
+        project: "project",
+        name: None,
+        limit: None,
+    },
+}
+
+$ damsel-cli functions project --name name --limit 7
+Cli {
+    format: Text,
+    pretty: false,
+    command: Functions {
+        project: "project",
+        name: Some(
+            "name",
+        ),
+        limit: Some(
+            7,
+        ),
+    },
+}
+
+$ damsel-cli functions
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+
+Usage: damsel-cli functions <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli functions project --limit nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--limit <LIMIT>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli functions project --limit -1
+UnknownArgument, exit code 2
+error: unexpected argument '-1' found
+
+  tip: to pass '-1' as a value, use '-- -1'
+
+Usage: damsel-cli functions [OPTIONS] <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli functions project --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli functions <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli functions project extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli functions [OPTIONS] <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli recon path
+Cli {
+    format: Text,
+    pretty: false,
+    command: Recon {
+        path: "path",
+    },
+}
+
+$ damsel-cli recon
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PATH>
+
+Usage: damsel-cli recon <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli recon path --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli recon <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli recon path extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli recon [OPTIONS] <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli identify project
+Cli {
+    format: Text,
+    pretty: false,
+    command: Identify {
+        project: "project",
+        threshold: None,
+        corpus: None,
+    },
+}
+
+$ damsel-cli identify project --threshold 0.25 --corpus corpus
+Cli {
+    format: Text,
+    pretty: false,
+    command: Identify {
+        project: "project",
+        threshold: Some(
+            0.25,
+        ),
+        corpus: Some(
+            "corpus",
+        ),
+    },
+}
+
+$ damsel-cli identify
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+
+Usage: damsel-cli identify <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli identify project --threshold nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--threshold <THRESHOLD>': invalid float literal
+
+For more information, try '--help'.
+
+$ damsel-cli identify project --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli identify <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli identify project extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli identify [OPTIONS] <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli corpus-export project --out out --library library
+Cli {
+    format: Text,
+    pretty: false,
+    command: CorpusExport {
+        project: "project",
+        out: "out",
+        library: "library",
+    },
+}
+
+$ damsel-cli corpus-export
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --out <OUT>
+  --library <LIBRARY>
+  <PROJECT>
+
+Usage: damsel-cli corpus-export --out <OUT> --library <LIBRARY> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli corpus-export --out out --library library
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+
+Usage: damsel-cli corpus-export --out <OUT> --library <LIBRARY> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli corpus-export project --library library
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --out <OUT>
+
+Usage: damsel-cli corpus-export --out <OUT> --library <LIBRARY> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli corpus-export project --out out
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --library <LIBRARY>
+
+Usage: damsel-cli corpus-export --out <OUT> --library <LIBRARY> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli corpus-export project --out out --library library --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli corpus-export --out <OUT> --library <LIBRARY> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli corpus-export project --out out --library library extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli corpus-export [OPTIONS] --out <OUT> --library <LIBRARY> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli trace project --function function
+Cli {
+    format: Text,
+    pretty: false,
+    command: Trace {
+        project: "project",
+        function: "function",
+        set: [],
+        writes_to: None,
+        register_at: None,
+        budget: 10000,
+    },
+}
+
+$ damsel-cli trace project --function function --set reg=value --set reg=value1 --writes-to addr --register-at reg:step --budget 7
+Cli {
+    format: Text,
+    pretty: false,
+    command: Trace {
+        project: "project",
+        function: "function",
+        set: [
+            "reg=value",
+            "reg=value1",
+        ],
+        writes_to: Some(
+            "addr",
+        ),
+        register_at: Some(
+            "reg:step",
+        ),
+        budget: 7,
+    },
+}
+
+$ damsel-cli trace
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --function <FUNCTION>
+  <PROJECT>
+
+Usage: damsel-cli trace --function <FUNCTION> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli trace --function function
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+
+Usage: damsel-cli trace --function <FUNCTION> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli trace project
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --function <FUNCTION>
+
+Usage: damsel-cli trace --function <FUNCTION> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli trace project --function function --budget nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--budget <BUDGET>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli trace project --function function --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli trace --function <FUNCTION> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli trace project --function function extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli trace [OPTIONS] --function <FUNCTION> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli frida project
+Cli {
+    format: Text,
+    pretty: false,
+    command: Frida {
+        project: "project",
+        class: [],
+        duration: 10,
+        max_calls: 100,
+    },
+}
+
+$ damsel-cli frida project --class class --class class1 --duration 4096 --max-calls 8
+Cli {
+    format: Text,
+    pretty: false,
+    command: Frida {
+        project: "project",
+        class: [
+            "class",
+            "class1",
+        ],
+        duration: 4096,
+        max_calls: 8,
+    },
+}
+
+$ damsel-cli frida
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+
+Usage: damsel-cli frida <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli frida project --duration nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--duration <DURATION>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli frida project --duration 0x10
+ValueValidation, exit code 2
+error: invalid value '0x10' for '--duration <DURATION>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli frida project --max-calls nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--max-calls <MAX_CALLS>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli frida project --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli frida <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli frida project extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli frida [OPTIONS] <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli debug project --function function
+Cli {
+    format: Text,
+    pretty: false,
+    command: Debug {
+        project: "project",
+        function: "function",
+        registers: [],
+        persist: false,
+    },
+}
+
+$ damsel-cli debug project --function function --registers registers --registers registers1 --persist
+Cli {
+    format: Text,
+    pretty: false,
+    command: Debug {
+        project: "project",
+        function: "function",
+        registers: [
+            "registers",
+            "registers1",
+        ],
+        persist: true,
+    },
+}
+
+$ damsel-cli debug
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --function <FUNCTION>
+  <PROJECT>
+
+Usage: damsel-cli debug --function <FUNCTION> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli debug --function function
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+
+Usage: damsel-cli debug --function <FUNCTION> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli debug project
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --function <FUNCTION>
+
+Usage: damsel-cli debug --function <FUNCTION> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli debug project --function function --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli debug --function <FUNCTION> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli debug project --function function extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli debug [OPTIONS] --function <FUNCTION> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli emulate project --function function
+Cli {
+    format: Text,
+    pretty: false,
+    command: Emulate {
+        project: "project",
+        function: "function",
+        set: [],
+        budget: 10000,
+    },
+}
+
+$ damsel-cli emulate project --function function --set reg=value --set reg=value1 --budget 7
+Cli {
+    format: Text,
+    pretty: false,
+    command: Emulate {
+        project: "project",
+        function: "function",
+        set: [
+            "reg=value",
+            "reg=value1",
+        ],
+        budget: 7,
+    },
+}
+
+$ damsel-cli emulate
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --function <FUNCTION>
+  <PROJECT>
+
+Usage: damsel-cli emulate --function <FUNCTION> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli emulate --function function
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+
+Usage: damsel-cli emulate --function <FUNCTION> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli emulate project
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --function <FUNCTION>
+
+Usage: damsel-cli emulate --function <FUNCTION> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli emulate project --function function --budget nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--budget <BUDGET>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli emulate project --function function --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli emulate --function <FUNCTION> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli emulate project --function function extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli emulate [OPTIONS] --function <FUNCTION> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli type project
+Cli {
+    format: Text,
+    pretty: false,
+    command: Type {
+        project: "project",
+        struct: None,
+        fields: [],
+        bind: [],
+        list: false,
+        import_dwarf: false,
+    },
+}
+
+$ damsel-cli type project --struct struct --field fields --field fields1 --bind reg=struct --bind reg=struct1 --list --import-dwarf
+Cli {
+    format: Text,
+    pretty: false,
+    command: Type {
+        project: "project",
+        struct: Some(
+            "struct",
+        ),
+        fields: [
+            "fields",
+            "fields1",
+        ],
+        bind: [
+            "reg=struct",
+            "reg=struct1",
+        ],
+        list: true,
+        import_dwarf: true,
+    },
+}
+
+$ damsel-cli type
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+
+Usage: damsel-cli type <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli type project --fields fields
+UnknownArgument, exit code 2
+error: unexpected argument '--fields' found
+
+  tip: a similar argument exists: '--field'
+
+Usage: damsel-cli type --field <FIELDS> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli type project --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli type <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli type project extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli type [OPTIONS] <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli refine project
+Cli {
+    format: Text,
+    pretty: false,
+    command: Refine {
+        project: "project",
+        apply: false,
+        llm: false,
+    },
+}
+
+$ damsel-cli refine project --apply --llm
+Cli {
+    format: Text,
+    pretty: false,
+    command: Refine {
+        project: "project",
+        apply: true,
+        llm: true,
+    },
+}
+
+$ damsel-cli refine
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+
+Usage: damsel-cli refine <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli refine project --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli refine <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli refine project extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli refine [OPTIONS] <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli query project
+Cli {
+    format: Text,
+    pretty: false,
+    command: Query {
+        project: "project",
+        from: None,
+        to: None,
+        callers_of: None,
+        taint_from: None,
+        taint_to: None,
+    },
+}
+
+$ damsel-cli query project --from source --to sink --callers-of callee --taint-from tainted --taint-to reached
+Cli {
+    format: Text,
+    pretty: false,
+    command: Query {
+        project: "project",
+        from: Some(
+            "source",
+        ),
+        to: Some(
+            "sink",
+        ),
+        callers_of: Some(
+            "callee",
+        ),
+        taint_from: Some(
+            "tainted",
+        ),
+        taint_to: Some(
+            "reached",
+        ),
+    },
+}
+
+$ damsel-cli query
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+
+Usage: damsel-cli query <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli query project --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli query <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli query project extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli query [OPTIONS] <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli match left right
+Cli {
+    format: Text,
+    pretty: false,
+    command: Match {
+        left: "left",
+        right: "right",
+        transfer: false,
+        fuzzy: false,
+        threshold: 0.7,
+        actor: None,
+    },
+}
+
+$ damsel-cli match left right --transfer --fuzzy --threshold 0.25 --actor actor
+Cli {
+    format: Text,
+    pretty: false,
+    command: Match {
+        left: "left",
+        right: "right",
+        transfer: true,
+        fuzzy: true,
+        threshold: 0.25,
+        actor: Some(
+            "actor",
+        ),
+    },
+}
+
+$ damsel-cli match
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <LEFT>
+  <RIGHT>
+
+Usage: damsel-cli match <LEFT> <RIGHT>
+
+For more information, try '--help'.
+
+$ damsel-cli match left
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <RIGHT>
+
+Usage: damsel-cli match <LEFT> <RIGHT>
+
+For more information, try '--help'.
+
+$ damsel-cli match left right --threshold nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--threshold <THRESHOLD>': invalid float literal
+
+For more information, try '--help'.
+
+$ damsel-cli match left right --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli match <LEFT> <RIGHT>
+
+For more information, try '--help'.
+
+$ damsel-cli match left right extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli match [OPTIONS] <LEFT> <RIGHT>
+
+For more information, try '--help'.
+
+$ damsel-cli timeline
+Cli {
+    format: Text,
+    pretty: false,
+    command: Timeline {
+        projects: [],
+    },
+}
+
+$ damsel-cli timeline one
+Cli {
+    format: Text,
+    pretty: false,
+    command: Timeline {
+        projects: [
+            "one",
+        ],
+    },
+}
+
+$ damsel-cli timeline projects projects1
+Cli {
+    format: Text,
+    pretty: false,
+    command: Timeline {
+        projects: [
+            "projects",
+            "projects1",
+        ],
+    },
+}
+
+$ damsel-cli timeline --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli timeline [OPTIONS] [PROJECTS]...
+
+For more information, try '--help'.
+
+$ damsel-cli diff left right
+Cli {
+    format: Text,
+    pretty: false,
+    command: Diff {
+        left: "left",
+        right: "right",
+        markdown: false,
+        html: false,
+        port: false,
+        pseudocode: false,
+    },
+}
+
+$ damsel-cli diff left right --markdown --html --port --pseudocode
+Cli {
+    format: Text,
+    pretty: false,
+    command: Diff {
+        left: "left",
+        right: "right",
+        markdown: true,
+        html: true,
+        port: true,
+        pseudocode: true,
+    },
+}
+
+$ damsel-cli diff
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <LEFT>
+  <RIGHT>
+
+Usage: damsel-cli diff <LEFT> <RIGHT>
+
+For more information, try '--help'.
+
+$ damsel-cli diff left
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <RIGHT>
+
+Usage: damsel-cli diff <LEFT> <RIGHT>
+
+For more information, try '--help'.
+
+$ damsel-cli diff left right --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli diff <LEFT> <RIGHT>
+
+For more information, try '--help'.
+
+$ damsel-cli diff left right extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli diff [OPTIONS] <LEFT> <RIGHT>
+
+For more information, try '--help'.
+
+$ damsel-cli serve
+Cli {
+    format: Text,
+    pretty: false,
+    command: Serve {
+        project: None,
+    },
+}
+
+$ damsel-cli serve --project project
+Cli {
+    format: Text,
+    pretty: false,
+    command: Serve {
+        project: Some(
+            "project",
+        ),
+    },
+}
+
+$ damsel-cli serve --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+Usage: damsel-cli serve [OPTIONS]
+
+For more information, try '--help'.
+
+$ damsel-cli serve extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli serve [OPTIONS]
+
+For more information, try '--help'.
+
+$ damsel-cli batch --inputs inputs --out out
+Cli {
+    format: Text,
+    pretty: false,
+    command: Batch {
+        inputs: "inputs",
+        out: "out",
+        fail_fast: false,
+    },
+}
+
+$ damsel-cli batch --inputs inputs --out out --fail-fast
+Cli {
+    format: Text,
+    pretty: false,
+    command: Batch {
+        inputs: "inputs",
+        out: "out",
+        fail_fast: true,
+    },
+}
+
+$ damsel-cli batch
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --inputs <INPUTS>
+  --out <OUT>
+
+Usage: damsel-cli batch --inputs <INPUTS> --out <OUT>
+
+For more information, try '--help'.
+
+$ damsel-cli batch --out out
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --inputs <INPUTS>
+
+Usage: damsel-cli batch --inputs <INPUTS> --out <OUT>
+
+For more information, try '--help'.
+
+$ damsel-cli batch --inputs inputs
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --out <OUT>
+
+Usage: damsel-cli batch --inputs <INPUTS> --out <OUT>
+
+For more information, try '--help'.
+
+$ damsel-cli batch --inputs inputs --out out --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+Usage: damsel-cli batch --inputs <INPUTS> --out <OUT>
+
+For more information, try '--help'.
+
+$ damsel-cli batch --inputs inputs --out out extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli batch [OPTIONS] --inputs <INPUTS> --out <OUT>
+
+For more information, try '--help'.
+
+$ damsel-cli decompile project
+Cli {
+    format: Text,
+    pretty: false,
+    command: Decompile {
+        project: "project",
+        function: None,
+        all: false,
+        out: None,
+        assert: [],
+    },
+}
+
+$ damsel-cli decompile project --function function --all --out out --assert reg=value --assert reg=value1
+Cli {
+    format: Text,
+    pretty: false,
+    command: Decompile {
+        project: "project",
+        function: Some(
+            "function",
+        ),
+        all: true,
+        out: Some(
+            "out",
+        ),
+        assert: [
+            "reg=value",
+            "reg=value1",
+        ],
+    },
+}
+
+$ damsel-cli decompile
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+
+Usage: damsel-cli decompile <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli decompile project --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli decompile <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli decompile project extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli decompile [OPTIONS] <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli summary project --function function
+Cli {
+    format: Text,
+    pretty: false,
+    command: Summary {
+        project: "project",
+        function: "function",
+        markdown: false,
+    },
+}
+
+$ damsel-cli summary project --function function --markdown
+Cli {
+    format: Text,
+    pretty: false,
+    command: Summary {
+        project: "project",
+        function: "function",
+        markdown: true,
+    },
+}
+
+$ damsel-cli summary
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --function <FUNCTION>
+  <PROJECT>
+
+Usage: damsel-cli summary --function <FUNCTION> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli summary --function function
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+
+Usage: damsel-cli summary --function <FUNCTION> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli summary project
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --function <FUNCTION>
+
+Usage: damsel-cli summary --function <FUNCTION> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli summary project --function function --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli summary --function <FUNCTION> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli summary project --function function extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli summary [OPTIONS] --function <FUNCTION> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli search project query
+Cli {
+    format: Text,
+    pretty: false,
+    command: Search {
+        project: "project",
+        query: "query",
+        kind: None,
+        limit: None,
+    },
+}
+
+$ damsel-cli search project query --kind kind --limit 7
+Cli {
+    format: Text,
+    pretty: false,
+    command: Search {
+        project: "project",
+        query: "query",
+        kind: Some(
+            "kind",
+        ),
+        limit: Some(
+            7,
+        ),
+    },
+}
+
+$ damsel-cli search
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+  <QUERY>
+
+Usage: damsel-cli search <PROJECT> <QUERY>
+
+For more information, try '--help'.
+
+$ damsel-cli search project
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <QUERY>
+
+Usage: damsel-cli search <PROJECT> <QUERY>
+
+For more information, try '--help'.
+
+$ damsel-cli search project query --limit nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--limit <LIMIT>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli search project query --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli search <PROJECT> <QUERY>
+
+For more information, try '--help'.
+
+$ damsel-cli search project query extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli search [OPTIONS] <PROJECT> <QUERY>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project
+Cli {
+    format: Text,
+    pretty: false,
+    command: Annotate {
+        project: "project",
+        function: None,
+        rename: None,
+        comment: None,
+        tag: None,
+        list: false,
+        undo: false,
+    },
+}
+
+$ damsel-cli annotate project --function target --rename rename --comment comment --tag tag --list --undo
+Cli {
+    format: Text,
+    pretty: false,
+    command: Annotate {
+        project: "project",
+        function: Some(
+            "target",
+        ),
+        rename: Some(
+            "rename",
+        ),
+        comment: Some(
+            "comment",
+        ),
+        tag: Some(
+            "tag",
+        ),
+        list: true,
+        undo: true,
+    },
+}
+
+$ damsel-cli annotate
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+
+Usage: damsel-cli annotate <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli annotate <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli annotate [OPTIONS] <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli strings project
+Cli {
+    format: Text,
+    pretty: false,
+    command: Strings {
+        project: "project",
+        name: None,
+        class: None,
+        min_len: None,
+        limit: None,
+    },
+}
+
+$ damsel-cli strings project --name name --class class --min-len 7 --limit 8
+Cli {
+    format: Text,
+    pretty: false,
+    command: Strings {
+        project: "project",
+        name: Some(
+            "name",
+        ),
+        class: Some(
+            "class",
+        ),
+        min_len: Some(
+            7,
+        ),
+        limit: Some(
+            8,
+        ),
+    },
+}
+
+$ damsel-cli strings
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+
+Usage: damsel-cli strings <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli strings project --min-len nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--min-len <MIN_LEN>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli strings project --limit nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--limit <LIMIT>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli strings project --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli strings <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli strings project extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli strings [OPTIONS] <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli xrefs project
+Cli {
+    format: Text,
+    pretty: false,
+    command: Xrefs {
+        project: "project",
+        to: None,
+        from: None,
+        kind: None,
+        limit: None,
+    },
+}
+
+$ damsel-cli xrefs project --to 4096 --from 4097 --kind kind --limit 9
+Cli {
+    format: Text,
+    pretty: false,
+    command: Xrefs {
+        project: "project",
+        to: Some(
+            4096,
+        ),
+        from: Some(
+            4097,
+        ),
+        kind: Some(
+            "kind",
+        ),
+        limit: Some(
+            9,
+        ),
+    },
+}
+
+$ damsel-cli xrefs project --to 0x1000 --from 0X2000
+Cli {
+    format: Text,
+    pretty: false,
+    command: Xrefs {
+        project: "project",
+        to: Some(
+            4096,
+        ),
+        from: Some(
+            8192,
+        ),
+        kind: None,
+        limit: None,
+    },
+}
+
+$ damsel-cli xrefs
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+
+Usage: damsel-cli xrefs <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli xrefs project --to nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--to <TO>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli xrefs project --from nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--from <FROM>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli xrefs project --limit nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--limit <LIMIT>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli xrefs project --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli xrefs <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli xrefs project extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli xrefs [OPTIONS] <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli cache
+DisplayHelpOnMissingArgumentOrSubcommand, exit code 2
+Usage: damsel-cli cache [OPTIONS] <COMMAND>
+
+Commands:
+  index             
+  a2s               Address → symbol from the persisted symbol index (instant; requires `cache index --symbols`)
+  s2a               Symbol name → cache addresses from the persisted symbol index (instant; requires `cache index --symbols`)
+  info              
+  images            
+  image             
+  exports           
+  lookup-address    
+  resolve-symbol    
+  image-deps        
+  dependents        
+  symbol-providers  
+  symbol-importers  
+  reexports         
+  sections          
+  symbols           
+  imports           
+  dyld              
+  objc              
+  disasm            
+  help              Print this message or the help of the given subcommand(s)
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --pretty           
+  -h, --help             Print help
+
+$ damsel-cli cache no-such-command
+InvalidSubcommand, exit code 2
+error: unrecognized subcommand 'no-such-command'
+
+Usage: damsel-cli cache [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+$ damsel-cli cache --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+Usage: damsel-cli cache [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+$ damsel-cli cache index cache
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Index {
+            cache: "cache",
+            symbols: false,
+        },
+    },
+}
+
+$ damsel-cli cache index cache --symbols
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Index {
+            cache: "cache",
+            symbols: true,
+        },
+    },
+}
+
+$ damsel-cli cache index
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <CACHE>
+
+Usage: damsel-cli cache index <CACHE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache index cache --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli cache index <CACHE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache index cache extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli cache index [OPTIONS] <CACHE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache a2s cache 4096
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: A2s {
+            cache: "cache",
+            vmaddr: 4096,
+        },
+    },
+}
+
+$ damsel-cli cache a2s cache 0x180000000
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: A2s {
+            cache: "cache",
+            vmaddr: 6442450944,
+        },
+    },
+}
+
+$ damsel-cli cache a2s
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <CACHE>
+  <VMADDR>
+
+Usage: damsel-cli cache a2s <CACHE> <VMADDR>
+
+For more information, try '--help'.
+
+$ damsel-cli cache a2s cache
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <VMADDR>
+
+Usage: damsel-cli cache a2s <CACHE> <VMADDR>
+
+For more information, try '--help'.
+
+$ damsel-cli cache a2s cache nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '<VMADDR>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli cache a2s cache 4096 --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli cache a2s <CACHE> <VMADDR>
+
+For more information, try '--help'.
+
+$ damsel-cli cache a2s cache 4096 extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli cache a2s [OPTIONS] <CACHE> <VMADDR>
+
+For more information, try '--help'.
+
+$ damsel-cli cache s2a cache name
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: S2a {
+            cache: "cache",
+            name: "name",
+            limit: None,
+        },
+    },
+}
+
+$ damsel-cli cache s2a cache name --limit 7
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: S2a {
+            cache: "cache",
+            name: "name",
+            limit: Some(
+                7,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache s2a
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <CACHE>
+  <NAME>
+
+Usage: damsel-cli cache s2a <CACHE> <NAME>
+
+For more information, try '--help'.
+
+$ damsel-cli cache s2a cache
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <NAME>
+
+Usage: damsel-cli cache s2a <CACHE> <NAME>
+
+For more information, try '--help'.
+
+$ damsel-cli cache s2a cache name --limit nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--limit <LIMIT>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli cache s2a cache name --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli cache s2a <CACHE> <NAME>
+
+For more information, try '--help'.
+
+$ damsel-cli cache s2a cache name extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli cache s2a [OPTIONS] <CACHE> <NAME>
+
+For more information, try '--help'.
+
+$ damsel-cli cache info cache
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Info {
+            cache: "cache",
+        },
+    },
+}
+
+$ damsel-cli cache info
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <CACHE>
+
+Usage: damsel-cli cache info <CACHE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache info cache --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli cache info <CACHE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache info cache extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli cache info [OPTIONS] <CACHE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache images cache
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Images {
+            cache: "cache",
+            name: None,
+            limit: None,
+            sort: Name,
+        },
+    },
+}
+
+$ damsel-cli cache images cache --name name --limit 7 --sort address
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Images {
+            cache: "cache",
+            name: Some(
+                "name",
+            ),
+            limit: Some(
+                7,
+            ),
+            sort: Address,
+        },
+    },
+}
+
+$ damsel-cli cache images cache --sort name
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Images {
+            cache: "cache",
+            name: None,
+            limit: None,
+            sort: Name,
+        },
+    },
+}
+
+$ damsel-cli cache images
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <CACHE>
+
+Usage: damsel-cli cache images <CACHE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache images cache --limit nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--limit <LIMIT>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli cache images cache --sort nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--sort <SORT>'
+  [possible values: name, address]
+
+For more information, try '--help'.
+
+$ damsel-cli cache images cache --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli cache images <CACHE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache images cache extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli cache images [OPTIONS] <CACHE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache image cache image
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Image {
+            cache: "cache",
+            image: "image",
+        },
+    },
+}
+
+$ damsel-cli cache image
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <CACHE>
+  <IMAGE>
+
+Usage: damsel-cli cache image <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache image cache
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <IMAGE>
+
+Usage: damsel-cli cache image <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache image cache image --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli cache image <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache image cache image extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli cache image [OPTIONS] <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache exports cache image
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Exports {
+            cache: "cache",
+            image: "image",
+            name: None,
+            kind: None,
+            flag: None,
+            sort: Address,
+        },
+    },
+}
+
+$ damsel-cli cache exports cache image --name name --kind regular --flag weak-definition --sort name
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Exports {
+            cache: "cache",
+            image: "image",
+            name: Some(
+                "name",
+            ),
+            kind: Some(
+                Regular,
+            ),
+            flag: Some(
+                WeakDefinition,
+            ),
+            sort: Name,
+        },
+    },
+}
+
+$ damsel-cli cache exports cache image --kind reexport --flag reexport --sort address
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Exports {
+            cache: "cache",
+            image: "image",
+            name: None,
+            kind: Some(
+                Reexport,
+            ),
+            flag: Some(
+                Reexport,
+            ),
+            sort: Address,
+        },
+    },
+}
+
+$ damsel-cli cache exports cache image --kind resolver --flag stub-and-resolver
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Exports {
+            cache: "cache",
+            image: "image",
+            name: None,
+            kind: Some(
+                Resolver,
+            ),
+            flag: Some(
+                StubAndResolver,
+            ),
+            sort: Address,
+        },
+    },
+}
+
+$ damsel-cli cache exports cache image --kind stub-and-resolver --flag thread-local
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Exports {
+            cache: "cache",
+            image: "image",
+            name: None,
+            kind: Some(
+                StubAndResolver,
+            ),
+            flag: Some(
+                ThreadLocal,
+            ),
+            sort: Address,
+        },
+    },
+}
+
+$ damsel-cli cache exports cache image --kind weak-definition --flag absolute
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Exports {
+            cache: "cache",
+            image: "image",
+            name: None,
+            kind: Some(
+                WeakDefinition,
+            ),
+            flag: Some(
+                Absolute,
+            ),
+            sort: Address,
+        },
+    },
+}
+
+$ damsel-cli cache exports cache image --kind absolute
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Exports {
+            cache: "cache",
+            image: "image",
+            name: None,
+            kind: Some(
+                Absolute,
+            ),
+            flag: None,
+            sort: Address,
+        },
+    },
+}
+
+$ damsel-cli cache exports cache image --kind thread-local
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Exports {
+            cache: "cache",
+            image: "image",
+            name: None,
+            kind: Some(
+                ThreadLocal,
+            ),
+            flag: None,
+            sort: Address,
+        },
+    },
+}
+
+$ damsel-cli cache exports cache image --kind unknown
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Exports {
+            cache: "cache",
+            image: "image",
+            name: None,
+            kind: Some(
+                Unknown,
+            ),
+            flag: None,
+            sort: Address,
+        },
+    },
+}
+
+$ damsel-cli cache exports
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <CACHE>
+  <IMAGE>
+
+Usage: damsel-cli cache exports <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache exports cache
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <IMAGE>
+
+Usage: damsel-cli cache exports <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache exports cache image --kind nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--kind <KIND>'
+  [possible values: regular, reexport, resolver, stub-and-resolver, weak-definition, absolute, thread-local, unknown]
+
+For more information, try '--help'.
+
+$ damsel-cli cache exports cache image --flag nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--flag <FLAG>'
+  [possible values: weak-definition, reexport, stub-and-resolver, thread-local, absolute]
+
+For more information, try '--help'.
+
+$ damsel-cli cache exports cache image --sort nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--sort <SORT>'
+  [possible values: address, name]
+
+For more information, try '--help'.
+
+$ damsel-cli cache exports cache image --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli cache exports <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache exports cache image extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli cache exports [OPTIONS] <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache lookup-address cache 4096
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: LookupAddress {
+            cache: "cache",
+            vmaddr: 4096,
+        },
+    },
+}
+
+$ damsel-cli cache lookup-address
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <CACHE>
+  <VMADDR>
+
+Usage: damsel-cli cache lookup-address <CACHE> <VMADDR>
+
+For more information, try '--help'.
+
+$ damsel-cli cache lookup-address cache
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <VMADDR>
+
+Usage: damsel-cli cache lookup-address <CACHE> <VMADDR>
+
+For more information, try '--help'.
+
+$ damsel-cli cache lookup-address cache nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '<VMADDR>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli cache lookup-address cache 4096 --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli cache lookup-address <CACHE> <VMADDR>
+
+For more information, try '--help'.
+
+$ damsel-cli cache lookup-address cache 4096 extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli cache lookup-address [OPTIONS] <CACHE> <VMADDR>
+
+For more information, try '--help'.
+
+$ damsel-cli cache resolve-symbol cache symbol
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: ResolveSymbol {
+            cache: "cache",
+            symbol: "symbol",
+            image: None,
+            limit: None,
+        },
+    },
+}
+
+$ damsel-cli cache resolve-symbol cache symbol --image image --limit 7
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: ResolveSymbol {
+            cache: "cache",
+            symbol: "symbol",
+            image: Some(
+                "image",
+            ),
+            limit: Some(
+                7,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache resolve-symbol
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <CACHE>
+  <SYMBOL>
+
+Usage: damsel-cli cache resolve-symbol <CACHE> <SYMBOL>
+
+For more information, try '--help'.
+
+$ damsel-cli cache resolve-symbol cache
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <SYMBOL>
+
+Usage: damsel-cli cache resolve-symbol <CACHE> <SYMBOL>
+
+For more information, try '--help'.
+
+$ damsel-cli cache resolve-symbol cache symbol --limit nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--limit <LIMIT>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli cache resolve-symbol cache symbol --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli cache resolve-symbol <CACHE> <SYMBOL>
+
+For more information, try '--help'.
+
+$ damsel-cli cache resolve-symbol cache symbol extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli cache resolve-symbol [OPTIONS] <CACHE> <SYMBOL>
+
+For more information, try '--help'.
+
+$ damsel-cli cache image-deps cache image
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: ImageDeps {
+            cache: "cache",
+            image: "image",
+            kind: All,
+            limit: None,
+        },
+    },
+}
+
+$ damsel-cli cache image-deps cache image --kind internal --limit 7
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: ImageDeps {
+            cache: "cache",
+            image: "image",
+            kind: Internal,
+            limit: Some(
+                7,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache image-deps cache image --kind external
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: ImageDeps {
+            cache: "cache",
+            image: "image",
+            kind: External,
+            limit: None,
+        },
+    },
+}
+
+$ damsel-cli cache image-deps cache image --kind all
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: ImageDeps {
+            cache: "cache",
+            image: "image",
+            kind: All,
+            limit: None,
+        },
+    },
+}
+
+$ damsel-cli cache image-deps
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <CACHE>
+  <IMAGE>
+
+Usage: damsel-cli cache image-deps <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache image-deps cache
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <IMAGE>
+
+Usage: damsel-cli cache image-deps <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache image-deps cache image --kind nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--kind <KIND>'
+  [possible values: internal, external, all]
+
+For more information, try '--help'.
+
+$ damsel-cli cache image-deps cache image --limit nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--limit <LIMIT>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli cache image-deps cache image --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli cache image-deps <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache image-deps cache image extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli cache image-deps [OPTIONS] <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache dependents cache image
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Dependents {
+            cache: "cache",
+            image: "image",
+            limit: None,
+        },
+    },
+}
+
+$ damsel-cli cache dependents cache image --limit 7
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Dependents {
+            cache: "cache",
+            image: "image",
+            limit: Some(
+                7,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache dependents
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <CACHE>
+  <IMAGE>
+
+Usage: damsel-cli cache dependents <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache dependents cache
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <IMAGE>
+
+Usage: damsel-cli cache dependents <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache dependents cache image --limit nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--limit <LIMIT>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli cache dependents cache image --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli cache dependents <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache dependents cache image extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli cache dependents [OPTIONS] <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache symbol-providers cache symbol
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: SymbolProviders {
+            cache: "cache",
+            symbol: "symbol",
+            image: None,
+            limit: None,
+        },
+    },
+}
+
+$ damsel-cli cache symbol-providers cache symbol --image image --limit 7
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: SymbolProviders {
+            cache: "cache",
+            symbol: "symbol",
+            image: Some(
+                "image",
+            ),
+            limit: Some(
+                7,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache symbol-providers
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <CACHE>
+  <SYMBOL>
+
+Usage: damsel-cli cache symbol-providers <CACHE> <SYMBOL>
+
+For more information, try '--help'.
+
+$ damsel-cli cache symbol-providers cache
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <SYMBOL>
+
+Usage: damsel-cli cache symbol-providers <CACHE> <SYMBOL>
+
+For more information, try '--help'.
+
+$ damsel-cli cache symbol-providers cache symbol --limit nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--limit <LIMIT>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli cache symbol-providers cache symbol --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli cache symbol-providers <CACHE> <SYMBOL>
+
+For more information, try '--help'.
+
+$ damsel-cli cache symbol-providers cache symbol extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli cache symbol-providers [OPTIONS] <CACHE> <SYMBOL>
+
+For more information, try '--help'.
+
+$ damsel-cli cache symbol-importers cache symbol
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: SymbolImporters {
+            cache: "cache",
+            symbol: "symbol",
+            image: None,
+            limit: None,
+        },
+    },
+}
+
+$ damsel-cli cache symbol-importers cache symbol --image image --limit 7
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: SymbolImporters {
+            cache: "cache",
+            symbol: "symbol",
+            image: Some(
+                "image",
+            ),
+            limit: Some(
+                7,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache symbol-importers
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <CACHE>
+  <SYMBOL>
+
+Usage: damsel-cli cache symbol-importers <CACHE> <SYMBOL>
+
+For more information, try '--help'.
+
+$ damsel-cli cache symbol-importers cache
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <SYMBOL>
+
+Usage: damsel-cli cache symbol-importers <CACHE> <SYMBOL>
+
+For more information, try '--help'.
+
+$ damsel-cli cache symbol-importers cache symbol --limit nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--limit <LIMIT>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli cache symbol-importers cache symbol --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli cache symbol-importers <CACHE> <SYMBOL>
+
+For more information, try '--help'.
+
+$ damsel-cli cache symbol-importers cache symbol extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli cache symbol-importers [OPTIONS] <CACHE> <SYMBOL>
+
+For more information, try '--help'.
+
+$ damsel-cli cache reexports cache image
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Reexports {
+            cache: "cache",
+            image: "image",
+            name: None,
+            limit: None,
+        },
+    },
+}
+
+$ damsel-cli cache reexports cache image --name name --limit 7
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Reexports {
+            cache: "cache",
+            image: "image",
+            name: Some(
+                "name",
+            ),
+            limit: Some(
+                7,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache reexports
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <CACHE>
+  <IMAGE>
+
+Usage: damsel-cli cache reexports <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache reexports cache
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <IMAGE>
+
+Usage: damsel-cli cache reexports <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache reexports cache image --limit nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--limit <LIMIT>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli cache reexports cache image --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli cache reexports <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache reexports cache image extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli cache reexports [OPTIONS] <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache sections cache image
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Sections {
+            cache: "cache",
+            image: "image",
+            executable_only: false,
+            segment: None,
+            name: None,
+            sort: None,
+        },
+    },
+}
+
+$ damsel-cli cache sections cache image --exec --segment segment --name name --sort address
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Sections {
+            cache: "cache",
+            image: "image",
+            executable_only: true,
+            segment: Some(
+                "segment",
+            ),
+            name: Some(
+                "name",
+            ),
+            sort: Some(
+                Address,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache sections cache image --sort name
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Sections {
+            cache: "cache",
+            image: "image",
+            executable_only: false,
+            segment: None,
+            name: None,
+            sort: Some(
+                Name,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache sections cache image --sort size
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Sections {
+            cache: "cache",
+            image: "image",
+            executable_only: false,
+            segment: None,
+            name: None,
+            sort: Some(
+                Size,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache sections
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <CACHE>
+  <IMAGE>
+
+Usage: damsel-cli cache sections <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache sections cache
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <IMAGE>
+
+Usage: damsel-cli cache sections <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache sections cache image --sort nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--sort <SORT>'
+  [possible values: address, name, size]
+
+For more information, try '--help'.
+
+$ damsel-cli cache sections cache image --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli cache sections <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache sections cache image extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli cache sections [OPTIONS] <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache symbols cache image
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Symbols {
+            cache: "cache",
+            image: "image",
+            defined: false,
+            global: false,
+            section: None,
+            name: None,
+            sort: None,
+        },
+    },
+}
+
+$ damsel-cli cache symbols cache image --defined --global --section section --name name --sort address
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Symbols {
+            cache: "cache",
+            image: "image",
+            defined: true,
+            global: true,
+            section: Some(
+                "section",
+            ),
+            name: Some(
+                "name",
+            ),
+            sort: Some(
+                Address,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache symbols cache image --sort name
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Symbols {
+            cache: "cache",
+            image: "image",
+            defined: false,
+            global: false,
+            section: None,
+            name: None,
+            sort: Some(
+                Name,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache symbols cache image --sort size
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Symbols {
+            cache: "cache",
+            image: "image",
+            defined: false,
+            global: false,
+            section: None,
+            name: None,
+            sort: Some(
+                Size,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache symbols
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <CACHE>
+  <IMAGE>
+
+Usage: damsel-cli cache symbols <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache symbols cache
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <IMAGE>
+
+Usage: damsel-cli cache symbols <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache symbols cache image --sort nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--sort <SORT>'
+  [possible values: address, name, size]
+
+For more information, try '--help'.
+
+$ damsel-cli cache symbols cache image --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli cache symbols <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache symbols cache image extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli cache symbols [OPTIONS] <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache imports cache image
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Imports {
+            cache: "cache",
+            image: "image",
+            dylib: None,
+            name: None,
+            lazy: false,
+            weak: false,
+            resolved: false,
+            sort: None,
+        },
+    },
+}
+
+$ damsel-cli cache imports cache image --dylib dylib --name name --lazy --weak --resolved --sort address
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Imports {
+            cache: "cache",
+            image: "image",
+            dylib: Some(
+                "dylib",
+            ),
+            name: Some(
+                "name",
+            ),
+            lazy: true,
+            weak: true,
+            resolved: true,
+            sort: Some(
+                Address,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache imports cache image --sort dylib
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Imports {
+            cache: "cache",
+            image: "image",
+            dylib: None,
+            name: None,
+            lazy: false,
+            weak: false,
+            resolved: false,
+            sort: Some(
+                Dylib,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache imports cache image --sort name
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Imports {
+            cache: "cache",
+            image: "image",
+            dylib: None,
+            name: None,
+            lazy: false,
+            weak: false,
+            resolved: false,
+            sort: Some(
+                Name,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache imports
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <CACHE>
+  <IMAGE>
+
+Usage: damsel-cli cache imports <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache imports cache
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <IMAGE>
+
+Usage: damsel-cli cache imports <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache imports cache image --sort nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--sort <SORT>'
+  [possible values: address, dylib, name]
+
+For more information, try '--help'.
+
+$ damsel-cli cache imports cache image --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli cache imports <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache imports cache image extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli cache imports [OPTIONS] <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache dyld cache image
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Dyld {
+            cache: "cache",
+            image: "image",
+            dylibs: false,
+            rpaths: false,
+            exports: false,
+            function_starts: false,
+            bindings: false,
+            stubs: false,
+            helpers: false,
+            name: None,
+            dylib: None,
+            source: None,
+            binding_kind: None,
+            stub_kind: None,
+            export_kind: None,
+            export_flag: None,
+            ordinal: None,
+            sort: None,
+        },
+    },
+}
+
+$ damsel-cli cache dyld cache image --dylibs --rpaths --exports --function-starts --bindings --stubs --helpers --name name --dylib dylib --source chained-fixup --binding-kind lazy --stub-kind lazy --export-kind regular --export-flag weak-definition --ordinal 7 --sort address
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Dyld {
+            cache: "cache",
+            image: "image",
+            dylibs: true,
+            rpaths: true,
+            exports: true,
+            function_starts: true,
+            bindings: true,
+            stubs: true,
+            helpers: true,
+            name: Some(
+                "name",
+            ),
+            dylib: Some(
+                "dylib",
+            ),
+            source: Some(
+                ChainedFixup,
+            ),
+            binding_kind: Some(
+                Lazy,
+            ),
+            stub_kind: Some(
+                Lazy,
+            ),
+            export_kind: Some(
+                Regular,
+            ),
+            export_flag: Some(
+                WeakDefinition,
+            ),
+            ordinal: Some(
+                7,
+            ),
+            sort: Some(
+                Address,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache dyld cache image --source indirect-symbol --binding-kind non-lazy --stub-kind non-lazy --export-kind reexport --export-flag reexport --sort name
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Dyld {
+            cache: "cache",
+            image: "image",
+            dylibs: false,
+            rpaths: false,
+            exports: false,
+            function_starts: false,
+            bindings: false,
+            stubs: false,
+            helpers: false,
+            name: None,
+            dylib: None,
+            source: Some(
+                IndirectSymbol,
+            ),
+            binding_kind: Some(
+                NonLazy,
+            ),
+            stub_kind: Some(
+                NonLazy,
+            ),
+            export_kind: Some(
+                Reexport,
+            ),
+            export_flag: Some(
+                Reexport,
+            ),
+            ordinal: None,
+            sort: Some(
+                Name,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache dyld cache image --source stub --binding-kind chained-fixup --export-kind resolver --export-flag stub-and-resolver --sort dylib
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Dyld {
+            cache: "cache",
+            image: "image",
+            dylibs: false,
+            rpaths: false,
+            exports: false,
+            function_starts: false,
+            bindings: false,
+            stubs: false,
+            helpers: false,
+            name: None,
+            dylib: None,
+            source: Some(
+                Stub,
+            ),
+            binding_kind: Some(
+                ChainedFixup,
+            ),
+            stub_kind: None,
+            export_kind: Some(
+                Resolver,
+            ),
+            export_flag: Some(
+                StubAndResolver,
+            ),
+            ordinal: None,
+            sort: Some(
+                Dylib,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache dyld cache image --source other --export-kind stub-and-resolver --export-flag thread-local --sort source
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Dyld {
+            cache: "cache",
+            image: "image",
+            dylibs: false,
+            rpaths: false,
+            exports: false,
+            function_starts: false,
+            bindings: false,
+            stubs: false,
+            helpers: false,
+            name: None,
+            dylib: None,
+            source: Some(
+                Other,
+            ),
+            binding_kind: None,
+            stub_kind: None,
+            export_kind: Some(
+                StubAndResolver,
+            ),
+            export_flag: Some(
+                ThreadLocal,
+            ),
+            ordinal: None,
+            sort: Some(
+                Source,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache dyld cache image --export-kind weak-definition --export-flag absolute
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Dyld {
+            cache: "cache",
+            image: "image",
+            dylibs: false,
+            rpaths: false,
+            exports: false,
+            function_starts: false,
+            bindings: false,
+            stubs: false,
+            helpers: false,
+            name: None,
+            dylib: None,
+            source: None,
+            binding_kind: None,
+            stub_kind: None,
+            export_kind: Some(
+                WeakDefinition,
+            ),
+            export_flag: Some(
+                Absolute,
+            ),
+            ordinal: None,
+            sort: None,
+        },
+    },
+}
+
+$ damsel-cli cache dyld cache image --export-kind absolute
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Dyld {
+            cache: "cache",
+            image: "image",
+            dylibs: false,
+            rpaths: false,
+            exports: false,
+            function_starts: false,
+            bindings: false,
+            stubs: false,
+            helpers: false,
+            name: None,
+            dylib: None,
+            source: None,
+            binding_kind: None,
+            stub_kind: None,
+            export_kind: Some(
+                Absolute,
+            ),
+            export_flag: None,
+            ordinal: None,
+            sort: None,
+        },
+    },
+}
+
+$ damsel-cli cache dyld cache image --export-kind thread-local
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Dyld {
+            cache: "cache",
+            image: "image",
+            dylibs: false,
+            rpaths: false,
+            exports: false,
+            function_starts: false,
+            bindings: false,
+            stubs: false,
+            helpers: false,
+            name: None,
+            dylib: None,
+            source: None,
+            binding_kind: None,
+            stub_kind: None,
+            export_kind: Some(
+                ThreadLocal,
+            ),
+            export_flag: None,
+            ordinal: None,
+            sort: None,
+        },
+    },
+}
+
+$ damsel-cli cache dyld cache image --export-kind unknown
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Dyld {
+            cache: "cache",
+            image: "image",
+            dylibs: false,
+            rpaths: false,
+            exports: false,
+            function_starts: false,
+            bindings: false,
+            stubs: false,
+            helpers: false,
+            name: None,
+            dylib: None,
+            source: None,
+            binding_kind: None,
+            stub_kind: None,
+            export_kind: Some(
+                Unknown,
+            ),
+            export_flag: None,
+            ordinal: None,
+            sort: None,
+        },
+    },
+}
+
+$ damsel-cli cache dyld
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <CACHE>
+  <IMAGE>
+
+Usage: damsel-cli cache dyld <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache dyld cache
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <IMAGE>
+
+Usage: damsel-cli cache dyld <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache dyld cache image --source nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--source <SOURCE>'
+  [possible values: chained-fixup, indirect-symbol, stub, other]
+
+For more information, try '--help'.
+
+$ damsel-cli cache dyld cache image --binding-kind nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--binding-kind <BINDING_KIND>'
+  [possible values: lazy, non-lazy, chained-fixup]
+
+For more information, try '--help'.
+
+$ damsel-cli cache dyld cache image --stub-kind nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--stub-kind <STUB_KIND>'
+  [possible values: lazy, non-lazy]
+
+For more information, try '--help'.
+
+$ damsel-cli cache dyld cache image --export-kind nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--export-kind <EXPORT_KIND>'
+  [possible values: regular, reexport, resolver, stub-and-resolver, weak-definition, absolute, thread-local, unknown]
+
+For more information, try '--help'.
+
+$ damsel-cli cache dyld cache image --export-flag nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--export-flag <EXPORT_FLAG>'
+  [possible values: weak-definition, reexport, stub-and-resolver, thread-local, absolute]
+
+For more information, try '--help'.
+
+$ damsel-cli cache dyld cache image --ordinal nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--ordinal <ORDINAL>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli cache dyld cache image --sort nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--sort <SORT>'
+  [possible values: address, name, dylib, source]
+
+For more information, try '--help'.
+
+$ damsel-cli cache dyld cache image --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli cache dyld <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache dyld cache image extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli cache dyld [OPTIONS] <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache objc cache image
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Objc {
+            cache: "cache",
+            image: "image",
+            detail: All,
+            owner: None,
+            name_source: None,
+            selector_source: None,
+            category_source: None,
+        },
+    },
+}
+
+$ damsel-cli cache objc cache image --detail summary --owner owner --name-source runtime --selector-source direct --category-source runtime-list
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Objc {
+            cache: "cache",
+            image: "image",
+            detail: Summary,
+            owner: Some(
+                "owner",
+            ),
+            name_source: Some(
+                Runtime,
+            ),
+            selector_source: Some(
+                Direct,
+            ),
+            category_source: Some(
+                RuntimeList,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache objc cache image --detail classes --name-source pointer-table --selector-source relative --category-source symbol-synthesis
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Objc {
+            cache: "cache",
+            image: "image",
+            detail: Classes,
+            owner: None,
+            name_source: Some(
+                PointerTable,
+            ),
+            selector_source: Some(
+                Relative,
+            ),
+            category_source: Some(
+                SymbolSynthesis,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache objc cache image --detail protocols --name-source legacy-pool --selector-source legacy-pool --category-source symbol-synthesis-with-lists
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Objc {
+            cache: "cache",
+            image: "image",
+            detail: Protocols,
+            owner: None,
+            name_source: Some(
+                LegacyPool,
+            ),
+            selector_source: Some(
+                LegacyPool,
+            ),
+            category_source: Some(
+                SymbolSynthesisWithLists,
+            ),
+        },
+    },
+}
+
+$ damsel-cli cache objc cache image --detail categories --name-source unresolved --selector-source unresolved
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Objc {
+            cache: "cache",
+            image: "image",
+            detail: Categories,
+            owner: None,
+            name_source: Some(
+                Unresolved,
+            ),
+            selector_source: Some(
+                Unresolved,
+            ),
+            category_source: None,
+        },
+    },
+}
+
+$ damsel-cli cache objc cache image --detail methods
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Objc {
+            cache: "cache",
+            image: "image",
+            detail: Methods,
+            owner: None,
+            name_source: None,
+            selector_source: None,
+            category_source: None,
+        },
+    },
+}
+
+$ damsel-cli cache objc cache image --detail properties
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Objc {
+            cache: "cache",
+            image: "image",
+            detail: Properties,
+            owner: None,
+            name_source: None,
+            selector_source: None,
+            category_source: None,
+        },
+    },
+}
+
+$ damsel-cli cache objc cache image --detail ivars
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Objc {
+            cache: "cache",
+            image: "image",
+            detail: Ivars,
+            owner: None,
+            name_source: None,
+            selector_source: None,
+            category_source: None,
+        },
+    },
+}
+
+$ damsel-cli cache objc cache image --detail all
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Objc {
+            cache: "cache",
+            image: "image",
+            detail: All,
+            owner: None,
+            name_source: None,
+            selector_source: None,
+            category_source: None,
+        },
+    },
+}
+
+$ damsel-cli cache objc
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <CACHE>
+  <IMAGE>
+
+Usage: damsel-cli cache objc <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache objc cache
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <IMAGE>
+
+Usage: damsel-cli cache objc <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache objc cache image --detail nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--detail <DETAIL>'
+  [possible values: summary, classes, protocols, categories, methods, properties, ivars, all]
+
+For more information, try '--help'.
+
+$ damsel-cli cache objc cache image --name-source nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--name-source <NAME_SOURCE>'
+  [possible values: runtime, pointer-table, legacy-pool, unresolved]
+
+For more information, try '--help'.
+
+$ damsel-cli cache objc cache image --selector-source nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--selector-source <SELECTOR_SOURCE>'
+  [possible values: direct, relative, legacy-pool, unresolved]
+
+For more information, try '--help'.
+
+$ damsel-cli cache objc cache image --category-source nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--category-source <CATEGORY_SOURCE>'
+  [possible values: runtime-list, symbol-synthesis, symbol-synthesis-with-lists]
+
+For more information, try '--help'.
+
+$ damsel-cli cache objc cache image --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli cache objc <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache objc cache image extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli cache objc [OPTIONS] <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --symbol symbol
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Disasm {
+            cache: "cache",
+            image: "image",
+            symbol: Some(
+                "symbol",
+            ),
+            swift_symbol: None,
+            addr: None,
+            section: None,
+            objc_owner: None,
+            objc_selector: None,
+            objc_method_kind: None,
+            count: None,
+            limit: None,
+            bytes: None,
+            from: None,
+            to: None,
+            no_annotations: false,
+            show_references: false,
+            show_values: false,
+            analysis: false,
+        },
+    },
+}
+
+$ damsel-cli cache disasm cache image --symbol symbol --count 7 --limit 8 --bytes 9 --from 0x1000 --to 0X2000 --no-annotations --show-references --show-values --analysis
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Disasm {
+            cache: "cache",
+            image: "image",
+            symbol: Some(
+                "symbol",
+            ),
+            swift_symbol: None,
+            addr: None,
+            section: None,
+            objc_owner: None,
+            objc_selector: None,
+            objc_method_kind: None,
+            count: Some(
+                7,
+            ),
+            limit: Some(
+                8,
+            ),
+            bytes: Some(
+                9,
+            ),
+            from: Some(
+                4096,
+            ),
+            to: Some(
+                8192,
+            ),
+            no_annotations: true,
+            show_references: true,
+            show_values: true,
+            analysis: true,
+        },
+    },
+}
+
+$ damsel-cli cache disasm cache image --swift-symbol swift_symbol
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Disasm {
+            cache: "cache",
+            image: "image",
+            symbol: None,
+            swift_symbol: Some(
+                "swift_symbol",
+            ),
+            addr: None,
+            section: None,
+            objc_owner: None,
+            objc_selector: None,
+            objc_method_kind: None,
+            count: None,
+            limit: None,
+            bytes: None,
+            from: None,
+            to: None,
+            no_annotations: false,
+            show_references: false,
+            show_values: false,
+            analysis: false,
+        },
+    },
+}
+
+$ damsel-cli cache disasm cache image --addr 4096
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Disasm {
+            cache: "cache",
+            image: "image",
+            symbol: None,
+            swift_symbol: None,
+            addr: Some(
+                4096,
+            ),
+            section: None,
+            objc_owner: None,
+            objc_selector: None,
+            objc_method_kind: None,
+            count: None,
+            limit: None,
+            bytes: None,
+            from: None,
+            to: None,
+            no_annotations: false,
+            show_references: false,
+            show_values: false,
+            analysis: false,
+        },
+    },
+}
+
+$ damsel-cli cache disasm cache image --addr 0x100003f00
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Disasm {
+            cache: "cache",
+            image: "image",
+            symbol: None,
+            swift_symbol: None,
+            addr: Some(
+                4294983424,
+            ),
+            section: None,
+            objc_owner: None,
+            objc_selector: None,
+            objc_method_kind: None,
+            count: None,
+            limit: None,
+            bytes: None,
+            from: None,
+            to: None,
+            no_annotations: false,
+            show_references: false,
+            show_values: false,
+            analysis: false,
+        },
+    },
+}
+
+$ damsel-cli cache disasm cache image --section section
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Disasm {
+            cache: "cache",
+            image: "image",
+            symbol: None,
+            swift_symbol: None,
+            addr: None,
+            section: Some(
+                "section",
+            ),
+            objc_owner: None,
+            objc_selector: None,
+            objc_method_kind: None,
+            count: None,
+            limit: None,
+            bytes: None,
+            from: None,
+            to: None,
+            no_annotations: false,
+            show_references: false,
+            show_values: false,
+            analysis: false,
+        },
+    },
+}
+
+$ damsel-cli cache disasm cache image --objc-selector selector --objc-owner Owner
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Disasm {
+            cache: "cache",
+            image: "image",
+            symbol: None,
+            swift_symbol: None,
+            addr: None,
+            section: None,
+            objc_owner: Some(
+                "Owner",
+            ),
+            objc_selector: Some(
+                "selector",
+            ),
+            objc_method_kind: None,
+            count: None,
+            limit: None,
+            bytes: None,
+            from: None,
+            to: None,
+            no_annotations: false,
+            show_references: false,
+            show_values: false,
+            analysis: false,
+        },
+    },
+}
+
+$ damsel-cli cache disasm cache image --objc-selector selector --objc-owner Owner --objc-method-kind instance
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Disasm {
+            cache: "cache",
+            image: "image",
+            symbol: None,
+            swift_symbol: None,
+            addr: None,
+            section: None,
+            objc_owner: Some(
+                "Owner",
+            ),
+            objc_selector: Some(
+                "selector",
+            ),
+            objc_method_kind: Some(
+                Instance,
+            ),
+            count: None,
+            limit: None,
+            bytes: None,
+            from: None,
+            to: None,
+            no_annotations: false,
+            show_references: false,
+            show_values: false,
+            analysis: false,
+        },
+    },
+}
+
+$ damsel-cli cache disasm cache image --objc-selector selector --objc-owner Owner --objc-method-kind class
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Disasm {
+            cache: "cache",
+            image: "image",
+            symbol: None,
+            swift_symbol: None,
+            addr: None,
+            section: None,
+            objc_owner: Some(
+                "Owner",
+            ),
+            objc_selector: Some(
+                "selector",
+            ),
+            objc_method_kind: Some(
+                Class,
+            ),
+            count: None,
+            limit: None,
+            bytes: None,
+            from: None,
+            to: None,
+            no_annotations: false,
+            show_references: false,
+            show_values: false,
+            analysis: false,
+        },
+    },
+}
+
+$ damsel-cli cache disasm cache image --symbol symbol --summary
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Disasm {
+            cache: "cache",
+            image: "image",
+            symbol: Some(
+                "symbol",
+            ),
+            swift_symbol: None,
+            addr: None,
+            section: None,
+            objc_owner: None,
+            objc_selector: None,
+            objc_method_kind: None,
+            count: None,
+            limit: None,
+            bytes: None,
+            from: None,
+            to: None,
+            no_annotations: false,
+            show_references: false,
+            show_values: false,
+            analysis: true,
+        },
+    },
+}
+
+$ damsel-cli cache disasm cache image --symbol symbol --objc-owner Owner
+Cli {
+    format: Text,
+    pretty: false,
+    command: Cache {
+        command: Disasm {
+            cache: "cache",
+            image: "image",
+            symbol: Some(
+                "symbol",
+            ),
+            swift_symbol: None,
+            addr: None,
+            section: None,
+            objc_owner: Some(
+                "Owner",
+            ),
+            objc_selector: None,
+            objc_method_kind: None,
+            count: None,
+            limit: None,
+            bytes: None,
+            from: None,
+            to: None,
+            no_annotations: false,
+            show_references: false,
+            show_values: false,
+            analysis: false,
+        },
+    },
+}
+
+$ damsel-cli cache disasm
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>>
+  <CACHE>
+  <IMAGE>
+
+Usage: damsel-cli cache disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm --symbol symbol
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <CACHE>
+  <IMAGE>
+
+Usage: damsel-cli cache disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache --symbol symbol
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <IMAGE>
+
+Usage: damsel-cli cache disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>>
+
+Usage: damsel-cli cache disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --symbol symbol --swift-symbol swift_symbol
+ArgumentConflict, exit code 2
+error: the argument '--symbol <SYMBOL>' cannot be used with '--swift-symbol <SWIFT_SYMBOL>'
+
+Usage: damsel-cli cache disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --symbol symbol --addr 4096
+ArgumentConflict, exit code 2
+error: the argument '--symbol <SYMBOL>' cannot be used with '--addr <ADDR>'
+
+Usage: damsel-cli cache disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --symbol symbol --section section
+ArgumentConflict, exit code 2
+error: the argument '--symbol <SYMBOL>' cannot be used with '--section <SECTION>'
+
+Usage: damsel-cli cache disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --symbol symbol --objc-selector selector --objc-owner Owner
+ArgumentConflict, exit code 2
+error: the argument '--symbol <SYMBOL>' cannot be used with '--objc-selector <OBJC_SELECTOR>'
+
+Usage: damsel-cli cache disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --swift-symbol swift_symbol --addr 4096
+ArgumentConflict, exit code 2
+error: the argument '--swift-symbol <SWIFT_SYMBOL>' cannot be used with '--addr <ADDR>'
+
+Usage: damsel-cli cache disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --swift-symbol swift_symbol --section section
+ArgumentConflict, exit code 2
+error: the argument '--swift-symbol <SWIFT_SYMBOL>' cannot be used with '--section <SECTION>'
+
+Usage: damsel-cli cache disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --swift-symbol swift_symbol --objc-selector selector --objc-owner Owner
+ArgumentConflict, exit code 2
+error: the argument '--swift-symbol <SWIFT_SYMBOL>' cannot be used with '--objc-selector <OBJC_SELECTOR>'
+
+Usage: damsel-cli cache disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --addr 4096 --section section
+ArgumentConflict, exit code 2
+error: the argument '--addr <ADDR>' cannot be used with '--section <SECTION>'
+
+Usage: damsel-cli cache disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --addr 4096 --objc-selector selector --objc-owner Owner
+ArgumentConflict, exit code 2
+error: the argument '--addr <ADDR>' cannot be used with '--objc-selector <OBJC_SELECTOR>'
+
+Usage: damsel-cli cache disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --section section --objc-selector selector --objc-owner Owner
+ArgumentConflict, exit code 2
+error: the argument '--section <SECTION>' cannot be used with '--objc-selector <OBJC_SELECTOR>'
+
+Usage: damsel-cli cache disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --objc-selector selector
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --objc-owner <OBJC_OWNER>
+
+Usage: damsel-cli cache disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --objc-owner Owner
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>>
+
+Usage: damsel-cli cache disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --objc-method-kind class
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --objc-owner <OBJC_OWNER>
+  <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>>
+
+Usage: damsel-cli cache disasm --objc-owner <OBJC_OWNER> --objc-method-kind <OBJC_METHOD_KIND> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --symbol symbol --objc-method-kind class
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --objc-owner <OBJC_OWNER>
+  --objc-selector <OBJC_SELECTOR>
+
+Usage: damsel-cli cache disasm --objc-owner <OBJC_OWNER> --objc-method-kind <OBJC_METHOD_KIND> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --addr nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--addr <ADDR>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --addr 0xzz
+ValueValidation, exit code 2
+error: invalid value '0xzz' for '--addr <ADDR>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --symbol symbol --objc-method-kind nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--objc-method-kind <OBJC_METHOD_KIND>'
+  [possible values: instance, class]
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --symbol symbol --count nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--count <COUNT>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --symbol symbol --limit nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--limit <LIMIT>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --symbol symbol --bytes nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--bytes <BYTES>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --symbol symbol --from nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--from <FROM>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --symbol symbol --to nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--to <TO>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --symbol symbol --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli cache disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli cache disasm cache image --symbol symbol extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli cache disasm [OPTIONS] <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <CACHE> <IMAGE>
+
+For more information, try '--help'.

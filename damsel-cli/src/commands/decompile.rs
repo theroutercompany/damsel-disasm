@@ -5,6 +5,7 @@ use super::common::{
     resolve_project_dir,
 };
 use crate::output;
+use clap::Args;
 use damsel_core::BinaryImage;
 use damsel_macho::disassemble_v2;
 use std::path::PathBuf;
@@ -196,6 +197,28 @@ fn steering_facts(
         written += 1;
     }
     Ok(written)
+}
+
+#[derive(Debug, Args)]
+#[group(id = "Decompile")]
+#[command(about = "Decompile a function to provenance-carrying pseudocode (Wave 6 D5)")]
+pub(crate) struct DecompileArgs {
+    pub(crate) project: PathBuf,
+    #[arg(long, help = "Function name or 0x address")]
+    pub(crate) function: Option<String>,
+    #[arg(long, help = "Decompile all functions (batch mode)")]
+    pub(crate) all: bool,
+    #[arg(
+        long,
+        help = "Output directory for --all (one .pseudo file per function)"
+    )]
+    pub(crate) out: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "REG=VALUE",
+        help = "Value assertion (steering): pin a register at a site, e.g. x8=0x1000 or x8@0x1004=0x1000; persisted as user_asserted facts"
+    )]
+    pub(crate) r#assert: Vec<String>,
 }
 
 pub(crate) fn handle_decompile(

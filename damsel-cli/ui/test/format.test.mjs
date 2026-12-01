@@ -123,3 +123,31 @@ test("recovered_values_show_hex", async () => {
   assert.match(operands, />16</);
   assert.doesNotMatch(operands, /0x10/);
 });
+
+test("exact_operand_values_show_decimal", async () => {
+  const { renderObjectBlock } = await loadApp();
+
+  // The server sends a 64-bit operand value as an exact hex string. It is a
+  // quantity, so it is shown in decimal, without loss above 2^53.
+  const operands = renderObjectBlock(
+    "Operands",
+    [
+      { type: "immediate_unsigned", value: "0x2a", value_hex: "0x2a" },
+      { type: "immediate_unsigned", value: "0xffffffffffffffff" },
+      { type: "immediate_signed", value: "-8" },
+      { type: "label", target: "0xfffffff007004108", display: "0x10" },
+    ],
+    [],
+    ["value"],
+  );
+  assert.match(operands, />42</);
+  assert.match(operands, />18446744073709551615</);
+  assert.match(operands, />-8</);
+  // Only the named keys: an address and a display text stay as they are.
+  assert.match(operands, />0xfffffff007004108</);
+  assert.match(operands, />0x2a</);
+  assert.match(operands, />0x10</);
+  // A recovered value keeps its hex form.
+  const recovered = renderObjectBlock("Recovered Values", [{ value: "0x100008000" }], ["value"]);
+  assert.match(recovered, />0x100008000</);
+});

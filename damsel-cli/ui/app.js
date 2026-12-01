@@ -87,6 +87,13 @@ const state = {
   pendingLocation: null,
   // The first key of a two-key shortcut, while the second is awaited.
   keyPrefix: null,
+  // How the page looks: address form, theme, font size, row density.
+  view: null,
+  // The text of the listing filter, and the filters saved under a name.
+  filter: "",
+  savedFilters: [],
+  // The operand whose uses are marked in the listing, as an `operandKey`.
+  highlight: null,
 };
 
 const elements = !inPage ? {} : {
@@ -122,6 +129,28 @@ const elements = !inPage ? {} : {
   recentList: document.getElementById("recent-list"),
   shortcutOverlay: document.getElementById("shortcut-overlay"),
   copyMenu: document.getElementById("copy-menu"),
+  filterInput: document.getElementById("filter-input"),
+  filterCount: document.getElementById("filter-count"),
+  filterName: document.getElementById("filter-name"),
+  filterSaved: document.getElementById("filter-saved"),
+  filterSave: document.getElementById("filter-save"),
+  filterRemove: document.getElementById("filter-remove"),
+  settingsButton: document.getElementById("settings-button"),
+  settingsPopover: document.getElementById("settings-popover"),
+  themeSelect: document.getElementById("theme-select"),
+  fontSizeSelect: document.getElementById("font-size-select"),
+  densitySelect: document.getElementById("density-select"),
+  addressModeSelect: document.getElementById("address-mode-select"),
+  previewPopover: document.getElementById("preview-popover"),
+  gotoOverlay: document.getElementById("goto-overlay"),
+  gotoForm: document.getElementById("goto-form"),
+  gotoInput: document.getElementById("goto-input"),
+  gotoSuggestions: document.getElementById("goto-suggestions"),
+  gotoMessage: document.getElementById("goto-message"),
+  hexButton: document.getElementById("hex-button"),
+  hexPane: document.getElementById("hex-pane"),
+  hexRows: document.getElementById("hex-rows"),
+  hexMessage: document.getElementById("hex-message"),
 };
 
 function currentTargetKind() {
@@ -268,6 +297,11 @@ function formatAddress(value) {
   }
 
   return `0x${bigint.toString(16)}`;
+}
+
+// An address in the form the user chose for display.
+function shownAddress(value) {
+  return displayAddress(value, state.view?.addressMode, state.sections);
 }
 
 function addressBigInt(value) {
@@ -499,6 +533,9 @@ function forgetImage() {
   state.disasm = null;
   state.selectedInstructionIndex = 0;
   state.recent = [];
+  state.highlight = null;
+  previews.clear();
+  hidePreview();
   forgetSession(pageStorage("sessionStorage"));
   populateSections();
   updateFileSummary();
@@ -518,6 +555,8 @@ function adoptImage(image) {
   state.sections = image.sections || [];
   state.defaultSection = image.defaultSection;
   state.recent = loadRecent(pageStorage("localStorage"), state.fileName);
+  state.highlight = null;
+  previews.clear();
   populateSections();
   updateFileSummary();
   renderRecent();
@@ -534,14 +573,17 @@ function populateSections() {
   }
 }
 
-async function fetchSymbolSuggestions() {
-  if (!state.imageId || !elements.symbolInput.value.trim()) {
-    elements.symbolSuggestions.innerHTML = "";
+async function fetchSymbolSuggestions(
+  input = elements.symbolInput,
+  list = elements.symbolSuggestions,
+) {
+  if (!state.imageId || !input.value.trim()) {
+    list.innerHTML = "";
     return;
   }
 
   const query = new URLSearchParams({
-    q: elements.symbolInput.value.trim(),
+    q: input.value.trim(),
     limit: "20",
   });
   const response = await apiFetch(`/api/images/${state.imageId}/symbols?${query.toString()}`);
@@ -550,11 +592,11 @@ async function fetchSymbolSuggestions() {
   }
 
   const payload = await response.json();
-  elements.symbolSuggestions.innerHTML = "";
+  list.innerHTML = "";
   for (const symbol of payload.symbols || []) {
     const option = document.createElement("option");
     option.value = symbol;
-    elements.symbolSuggestions.append(option);
+    list.append(option);
   }
 }
 
@@ -585,6 +627,9 @@ async function runDisasm() {
 
   state.disasm = payload;
   state.selectedInstructionIndex = 0;
+  // A new listing starts unfiltered, so that the place asked for shows.
+  state.filter = "";
+  elements.filterInput.value = "";
   renderDisasm();
   renderInspector();
   syncWorkbenchState();
@@ -765,6 +810,7 @@ function renderDisasm() {
         <td colspan="3">This target did not produce any decoded instructions.</td>
       </tr>
     `;
+    elements.filterCount.textContent = "";
     return;
   }
 
@@ -773,10 +819,36 @@ function renderDisasm() {
   elements.resultMeta.textContent = `${data.instruction_count} rows · ${data.stop_reason}${analysisMeta}`;
   elements.instructionRows.innerHTML = "";
 
+  const kept = filterInstructions(data.instructions, state.filter, state.sections);
+  const shown = new Set(kept);
+  // The selection, the inspector and the copies stay on a row that shows.
+  state.selectedInstructionIndex = selectionAfterFilter(kept, state.selectedInstructionIndex);
+  const filtering = state.filter.trim() !== "";
+  elements.filterCount.textContent = filtering
+    ? `${shown.size} of ${data.instructions.length} rows`
+    : "";
+  if (shown.size === 0) {
+    elements.instructionRows.innerHTML = `
+      <tr class="empty-row">
+        <td colspan="3">No row of this listing matches the filter.</td>
+      </tr>
+    `;
+    return;
+  }
+
   data.instructions.forEach((instruction, index) => {
+    if (!shown.has(index)) {
+      return;
+    }
     const row = document.createElement("tr");
     row.classList.toggle("is-selected", index === state.selectedInstructionIndex);
-    row.addEventListener("click", () => {
+    row.addEventListener("click", (event) => {
+      const operand = event.target instanceof Element ? event.target.closest(".operand") : null;
+      if (operand) {
+        // A second click on the marked operand takes the marks away.
+        const key = operand.dataset.operand;
+        state.highlight = state.highlight === key ? null : key;
+      }
       selectInstruction(index);
     });
     row.addEventListener("contextmenu", (event) => {
@@ -797,11 +869,11 @@ function renderDisasm() {
     const jumpChip = targetRef ? renderInstructionJumpChip(targetRef.target) : "";
 
     row.innerHTML = `
-      <td class="instruction-address mono">${formatAddress(instruction.address)}</td>
+      <td class="instruction-address mono" title="${escapeHtml(formatAddress(instruction.address))}">${escapeHtml(shownAddress(instruction.address))}</td>
       <td class="instruction-opcode mono">${formatAddress(instruction.opcode)}</td>
       <td>
         <div class="instruction-main">
-          <div class="instruction-rendered mono">${escapeHtml(instruction.rendered)}</div>
+          <div class="instruction-rendered mono">${renderRenderedText(instruction.rendered, state.highlight)}</div>
           ${jumpChip}
         </div>
       </td>
@@ -846,10 +918,12 @@ function renderInspector() {
     elements.inspectorTitle.textContent = "No selection";
     elements.inspectorContent.innerHTML =
       '<p class="inspector-empty">Select an instruction to inspect references and recovered values.</p>';
+    renderHex();
     return;
   }
+  renderHex();
 
-  elements.inspectorTitle.textContent = `${instruction.mnemonic} · ${formatAddress(
+  elements.inspectorTitle.textContent = `${instruction.mnemonic} · ${shownAddress(
     instruction.address,
   )}`;
 
@@ -861,7 +935,7 @@ function renderInspector() {
       ["Rendered", instruction.rendered],
     ]),
   );
-  blocks.push(renderObjectBlock("Operands", structuredOperandEntries(instruction)));
+  blocks.push(renderObjectBlock("Operands", structuredOperandEntries(instruction), [], ["value"]));
   blocks.push(renderReferenceBlock(instruction.references || []));
   blocks.push(renderObjectBlock("Annotations", instruction.annotations || []));
   blocks.push(renderObjectBlock("Recovered Values", instruction.recovered_values || [], ["value"]));
@@ -896,7 +970,7 @@ function renderInstructionJumpChip(value) {
     return "";
   }
 
-  return `<button class="instruction-target" type="button" data-target="${escapeHtml(label)}">jump ${escapeHtml(label)}</button>`;
+  return `<button class="instruction-target" type="button" data-target="${escapeHtml(label)}">jump ${escapeHtml(shownAddress(value))}</button>`;
 }
 
 function renderAnalysisBlock(analysis) {
@@ -1509,7 +1583,7 @@ function renderJumpButton(value) {
 
   return `
     <button class="jump-button mono" type="button" data-jump-target="${escapeHtml(label)}">
-      ${escapeHtml(label)}
+      ${escapeHtml(shownAddress(value))}
     </button>
   `;
 }
@@ -1563,9 +1637,19 @@ function renderReferenceBlock(references) {
   `;
 }
 
+// An exact unsigned value from the server ("0x..." string) in decimal. Any
+// other value is returned as it is.
+function exactDecimal(value) {
+  return typeof value === "string" && /^0x[0-9a-f]+$/i.test(value)
+    ? BigInt(value).toString(10)
+    : value;
+}
+
 // `hexKeys` names the keys of this block whose numbers are addresses even
-// though the key alone does not say so.
-function renderObjectBlock(title, entries, hexKeys = []) {
+// though the key alone does not say so. `decimalKeys` names the keys whose
+// values are quantities: the server sends a 64-bit one as an exact hex
+// string, and it is shown in decimal.
+function renderObjectBlock(title, entries, hexKeys = [], decimalKeys = []) {
   if (!entries.length) {
     return renderEmptyBlock(title, `No ${title.toLowerCase()} for the selected instruction.`);
   }
@@ -1583,7 +1667,12 @@ function renderObjectBlock(title, entries, hexKeys = []) {
                     ([key, value]) => `
                       <div class="detail-row">
                         <span class="detail-key">${escapeHtml(key)}</span>
-                        <span class="mono">${escapeHtml(formatValue(value, hexKeys.includes(key) ? "address" : key))}</span>
+                        <span class="mono">${escapeHtml(
+                          formatValue(
+                            decimalKeys.includes(key) ? exactDecimal(value) : value,
+                            hexKeys.includes(key) ? "address" : key,
+                          ),
+                        )}</span>
                       </div>
                     `,
                   )
@@ -1756,12 +1845,30 @@ function saveRecent(storage, fileName, list) {
   writeStored(storage, recentKey(fileName), list);
 }
 
+const ADDRESS_MODES = ["compact", "fixed", "relative"];
+const THEMES = ["dark", "light", "system"];
+const DENSITIES = ["comfortable", "compact"];
+const FONT_SIZES = [12, 13, 14, 15, 16, 17, 18];
+
 const DEFAULT_SETTINGS = Object.freeze({
   annotations: true,
   valueFlow: false,
   analysis: false,
   limit: "200",
+  addressMode: "compact",
+  theme: "dark",
+  fontSize: 15,
+  density: "comfortable",
+  hex: false,
 });
+
+// The stored fields that take one value of a list.
+const SETTING_CHOICES = {
+  addressMode: ADDRESS_MODES,
+  theme: THEMES,
+  fontSize: FONT_SIZES,
+  density: DENSITIES,
+};
 
 // Each stored field is used only if it has the right form.
 function loadSettings(storage) {
@@ -1770,7 +1877,7 @@ function loadSettings(storage) {
   if (stored === null || typeof stored !== "object" || Array.isArray(stored)) {
     return settings;
   }
-  for (const key of ["annotations", "valueFlow", "analysis"]) {
+  for (const key of ["annotations", "valueFlow", "analysis", "hex"]) {
     if (typeof stored[key] === "boolean") {
       settings[key] = stored[key];
     }
@@ -1778,12 +1885,492 @@ function loadSettings(storage) {
   if (typeof stored.limit === "string" && /^[1-9][0-9]{0,8}$/.test(stored.limit)) {
     settings.limit = stored.limit;
   }
+  for (const [key, choices] of Object.entries(SETTING_CHOICES)) {
+    if (choices.includes(stored[key])) {
+      settings[key] = stored[key];
+    }
+  }
   return settings;
 }
 
 function saveSettings(storage, settings) {
-  const { annotations, valueFlow, analysis, limit } = settings;
-  writeStored(storage, "damsel-settings", { annotations, valueFlow, analysis, limit });
+  const { annotations, valueFlow, analysis, limit, addressMode, theme, fontSize, density, hex } =
+    settings;
+  writeStored(storage, "damsel-settings", {
+    annotations,
+    valueFlow,
+    analysis,
+    limit,
+    addressMode,
+    theme,
+    fontSize,
+    density,
+    hex,
+  });
+}
+
+// --- How the page looks.
+
+// The theme, font size and row density to show. `prefersLight` is what the
+// browser asks for; the theme "system" follows it. A value out of range
+// gives the default.
+function appearanceTokens(settings, prefersLight) {
+  const pick = (key) =>
+    SETTING_CHOICES[key].includes(settings?.[key]) ? settings[key] : DEFAULT_SETTINGS[key];
+  const theme = pick("theme");
+  return {
+    theme: theme === "system" ? (prefersLight ? "light" : "dark") : theme,
+    fontSize: `${pick("fontSize")}px`,
+    density: pick("density"),
+  };
+}
+
+// Puts the tokens on the page; styles.css reads them.
+function applyAppearance(settings, { root, body, prefersLight }) {
+  const tokens = appearanceTokens(settings, prefersLight);
+  root.dataset.theme = tokens.theme;
+  body.dataset.theme = tokens.theme;
+  body.dataset.density = tokens.density;
+  root.style.setProperty("--base-font-size", tokens.fontSize);
+}
+
+// An address as the listing shows it: "compact" (0x1000), "fixed" (16 hex
+// digits) or "relative" (section+offset, for an address inside a section).
+// Only the display changes: jumps, links and copies use the full address.
+function displayAddress(value, mode, sections) {
+  const address = addressBigInt(value);
+  if (address === null) {
+    return "n/a";
+  }
+  if (mode === "fixed") {
+    return `0x${address.toString(16).padStart(16, "0")}`;
+  }
+  if (mode === "relative" && Array.isArray(sections)) {
+    for (const section of sections) {
+      const start = addressBigInt(section?.address);
+      const size = addressBigInt(section?.size);
+      const name = section?.shortName || section?.name;
+      if (start === null || size === null || typeof name !== "string" || name === "") {
+        continue;
+      }
+      if (address >= start && address - start < size) {
+        return `${name}+0x${(address - start).toString(16)}`;
+      }
+    }
+  }
+  return `0x${address.toString(16)}`;
+}
+
+// --- The go-to box.
+
+const INTEGER_TEXT = "(0x[0-9a-f][0-9a-f_]*|[0-9][0-9_]*)";
+const GOTO_SECTION = new RegExp(`^(.*\\S)\\s*:\\s*${INTEGER_TEXT}$`, "i");
+const GOTO_OFFSET = new RegExp(`^(.*\\S)\\s*\\+\\s*${INTEGER_TEXT}$`, "i");
+
+// Where a text of the go-to box leads: an address (hex, decimal, or
+// section:offset), a symbol with an offset, or an error with its reason.
+// A symbol still has to be looked up; see `gotoSymbolAddress`.
+function parseGoto(text, sections) {
+  const error = (message) => ({ kind: "error", message });
+  const typed = typeof text === "string" ? text.trim() : "";
+  if (typed === "") {
+    return error("Type an address, a symbol, symbol+offset or section:offset.");
+  }
+  if (/^[0-9]/.test(typed)) {
+    const address = formatAddress(typed);
+    if (address !== "n/a") {
+      return { kind: "address", address };
+    }
+    return error(
+      new RegExp(`^${INTEGER_TEXT}$`, "i").test(typed)
+        ? `${typed} does not fit in 64 bits.`
+        : `${typed} is not a number. A symbol cannot start with a digit.`,
+    );
+  }
+  const inSection = GOTO_SECTION.exec(typed);
+  if (inSection && Array.isArray(sections)) {
+    // The full name is exact. A short name can belong to several segments.
+    const named = sections.filter((candidate) => candidate?.name === inSection[1]);
+    const short = sections.filter((candidate) => candidate?.shortName === inSection[1]);
+    if (named.length === 0 && short.length > 1) {
+      return error(
+        `${inSection[1]} is in more than one segment: use ${short
+          .map((candidate) => candidate.name)
+          .join(" or ")}.`,
+      );
+    }
+    const section = named[0] ?? short[0];
+    const start = addressBigInt(section?.address);
+    const size = addressBigInt(section?.size);
+    const offset = addressBigInt(inSection[2]);
+    if (section && start !== null && size !== null) {
+      if (offset === null || offset >= size) {
+        return error(
+          `${inSection[2]} is past the end of ${inSection[1]} (0x${size.toString(16)} bytes).`,
+        );
+      }
+      return { kind: "address", address: `0x${(start + offset).toString(16)}` };
+    }
+  }
+  const withOffset = GOTO_OFFSET.exec(typed);
+  if (withOffset) {
+    const offset = addressBigInt(withOffset[2]);
+    if (offset === null) {
+      return error(`The offset ${withOffset[2]} does not fit in 64 bits.`);
+    }
+    return { kind: "symbol", name: withOffset[1], offset: `0x${offset.toString(16)}` };
+  }
+  return { kind: "symbol", name: typed, offset: "0x0" };
+}
+
+// The address of symbol+offset, given where the symbol starts. Null if the
+// start is not known or the sum does not fit in 64 bits.
+function gotoSymbolAddress(start, offset) {
+  const base = addressBigInt(start);
+  const added = addressBigInt(offset);
+  if (base === null || added === null) {
+    return null;
+  }
+  const sum = base + added;
+  return sum <= 0xffff_ffff_ffff_ffffn ? `0x${sum.toString(16)}` : null;
+}
+
+// --- The hex pane.
+
+const HEX_ROWS = 8;
+const HEX_ROW_BYTES = 16n;
+
+// The bytes to ask the hex route for, around `address`: rows that start on
+// 16-byte borders, two of them before the address, inside the section that
+// holds it. Null if no section does.
+function hexRequest(address, sections, rows = HEX_ROWS) {
+  const at = addressBigInt(address);
+  if (at === null || !Array.isArray(sections)) {
+    return null;
+  }
+  for (const section of sections) {
+    const start = addressBigInt(section?.address);
+    const size = addressBigInt(section?.size);
+    if (start === null || size === null || at < start || at - start >= size) {
+      continue;
+    }
+    let first = at - (at % HEX_ROW_BYTES) - 2n * HEX_ROW_BYTES;
+    if (first < start) {
+      first = start;
+    }
+    const left = start + size - first;
+    const wanted = BigInt(rows) * HEX_ROW_BYTES;
+    return { address: `0x${first.toString(16)}`, length: Number(left < wanted ? left : wanted) };
+  }
+  return null;
+}
+
+// True if the rows of `payload` hold every byte of the instruction at
+// `address`. Then the pane can mark it without asking the server again.
+function hexCovers(payload, address, size) {
+  const from = addressBigInt(address);
+  if (from === null || !Array.isArray(payload?.rows)) {
+    return false;
+  }
+  const length = Number.isInteger(Number(size)) && Number(size) > 0 ? BigInt(Number(size)) : 1n;
+  let next = null;
+  let reached = false;
+  for (const row of payload.rows) {
+    const start = addressBigInt(row?.address);
+    if (start === null || !Array.isArray(row.hex)) {
+      continue;
+    }
+    if (next !== null && start !== next) {
+      // A gap: only rows that follow one another count.
+      reached = false;
+    }
+    const end = start + BigInt(row.hex.length);
+    if (from >= start && from < end) {
+      reached = true;
+    }
+    if (reached && from + length <= end) {
+      return true;
+    }
+    next = end;
+  }
+  return false;
+}
+
+// The rows of the hex pane from an answer of the hex route. A byte is
+// `selected` if it belongs to the instruction `selection` ({address, size}).
+function hexView(payload, selection) {
+  if (!Array.isArray(payload?.rows)) {
+    return [];
+  }
+  const from = addressBigInt(selection?.address);
+  const size = Number(selection?.size);
+  const to = from !== null && Number.isInteger(size) && size > 0 ? from + BigInt(size) : null;
+  const rows = [];
+  for (const row of payload.rows) {
+    const start = addressBigInt(row?.address);
+    if (start === null || !Array.isArray(row.hex)) {
+      continue;
+    }
+    const ascii = typeof row.ascii === "string" ? row.ascii : "";
+    rows.push({
+      address: `0x${start.toString(16)}`,
+      bytes: row.hex.map((hex, index) => {
+        const at = start + BigInt(index);
+        return {
+          hex: typeof hex === "string" && /^[0-9a-f]{2}$/i.test(hex) ? hex : "??",
+          char: ascii[index] ?? ".",
+          selected: to !== null && at >= from && at < to,
+        };
+      }),
+    });
+  }
+  return rows;
+}
+
+// --- The listing filter.
+
+// The row to select when only the rows `kept` (indexes, in order) show:
+// the selected one if it shows, else the first that does, else none (-1).
+function selectionAfterFilter(kept, selected) {
+  if (kept.includes(selected)) {
+    return selected;
+  }
+  return kept.length ? kept[0] : -1;
+}
+
+// Every text of a row that the filter looks at, in lower case. The address
+// is there in each form the listing can show it in.
+function instructionSearchText(instruction, sections) {
+  const parts = [];
+  if (formatAddress(instruction.address) !== "n/a") {
+    for (const mode of ADDRESS_MODES) {
+      parts.push(displayAddress(instruction.address, mode, sections));
+    }
+  }
+  const collect = (value, key, depth) => {
+    if (typeof value === "string") {
+      parts.push(value);
+    } else if (typeof value === "number" && isAddressKey(key)) {
+      parts.push(formatValue(value, key));
+    } else if (Array.isArray(value) && depth < 4) {
+      value.forEach((item) => collect(item, key, depth + 1));
+    } else if (value !== null && typeof value === "object" && depth < 4) {
+      Object.entries(value).forEach(([name, item]) => collect(item, name, depth + 1));
+    }
+  };
+  for (const key of ["mnemonic", "rendered", "operands", "references", "annotations"]) {
+    collect(instruction[key], key, 0);
+  }
+  return parts.join("\n").toLowerCase();
+}
+
+// The indexes of the rows that hold every word of `query`, in any field and
+// in any order, without regard to case. An empty query keeps every row.
+function filterInstructions(instructions, query, sections) {
+  if (!Array.isArray(instructions)) {
+    return [];
+  }
+  const words = typeof query === "string" ? query.toLowerCase().split(/\s+/).filter(Boolean) : [];
+  const kept = [];
+  instructions.forEach((instruction, index) => {
+    if (words.length === 0) {
+      kept.push(index);
+      return;
+    }
+    if (instruction === null || typeof instruction !== "object") {
+      return;
+    }
+    const text = instructionSearchText(instruction, sections);
+    if (words.every((word) => text.includes(word))) {
+      kept.push(index);
+    }
+  });
+  return kept;
+}
+
+const FILTER_LIMIT = 20;
+
+function usableFilter(entry) {
+  return (
+    entry !== null &&
+    typeof entry === "object" &&
+    typeof entry.name === "string" &&
+    entry.name !== "" &&
+    typeof entry.query === "string" &&
+    entry.query !== ""
+  );
+}
+
+// The list with `query` saved under `name`. A name that is in the list keeps
+// its position; a new one goes to the end, and the oldest makes room. With
+// no name or no text the list is returned as it is.
+function saveFilter(list, name, query, cap = FILTER_LIMIT) {
+  const entry = {
+    name: typeof name === "string" ? name.trim() : "",
+    query: typeof query === "string" ? query.trim() : "",
+  };
+  if (!usableFilter(entry)) {
+    return list;
+  }
+  if (list.some((saved) => saved.name === entry.name)) {
+    return list.map((saved) => (saved.name === entry.name ? entry : saved));
+  }
+  return [...list, entry].slice(-cap);
+}
+
+function removeFilter(list, name) {
+  return list.filter((saved) => saved.name !== name);
+}
+
+function loadFilters(storage) {
+  const stored = readStored(storage, "damsel-filters");
+  if (!Array.isArray(stored)) {
+    return [];
+  }
+  return stored
+    .filter(usableFilter)
+    .map(({ name, query }) => ({ name, query }))
+    .slice(-FILTER_LIMIT);
+}
+
+function storeFilters(storage, list) {
+  writeStored(storage, "damsel-filters", list);
+}
+
+// --- Operand highlight.
+
+const REGISTER_NAMES = { fp: "x29", lr: "x30", wsp: "sp", sp: "sp", wzr: "xzr", xzr: "xzr" };
+
+// The name under which the uses of an operand are matched. The 32-bit and
+// 64-bit forms of an arm64 register are one register; any other name is
+// itself.
+function operandKey(token) {
+  const lower = token.toLowerCase();
+  const register = /^[wx]([0-9]|[12][0-9]|30)$/.exec(lower);
+  if (register) {
+    return `x${register[1]}`;
+  }
+  return Object.hasOwn(REGISTER_NAMES, lower) ? REGISTER_NAMES[lower] : token;
+}
+
+// The rendered text of an instruction in pieces. A piece with a `key` is a
+// register or a symbol name; the mnemonic, numbers and punctuation have none.
+// The pieces joined give the text again.
+function tokenizeRendered(text) {
+  if (typeof text !== "string" || text === "") {
+    return [];
+  }
+  const mnemonic = /^\s*\S+/.exec(text)?.[0] ?? "";
+  const tokens = mnemonic ? [{ text: mnemonic, key: null }] : [];
+  let plain = "";
+  const flush = () => {
+    if (plain) {
+      tokens.push({ text: plain, key: null });
+      plain = "";
+    }
+  };
+  // A number first, so that the letters of 0x1f are not taken for a name.
+  const piece = /[0-9][0-9A-Za-z_.]*|[A-Za-z_$][A-Za-z0-9_$.@]*/g;
+  const rest = text.slice(mnemonic.length);
+  let end = 0;
+  for (const match of rest.matchAll(piece)) {
+    plain += rest.slice(end, match.index);
+    end = match.index + match[0].length;
+    if (/^[0-9]/.test(match[0])) {
+      plain += match[0];
+    } else {
+      flush();
+      tokens.push({ text: match[0], key: operandKey(match[0]) });
+    }
+  }
+  plain += rest.slice(end);
+  flush();
+  return tokens;
+}
+
+// The rendered text as HTML, each operand in a span that can be clicked.
+// The uses of `highlighted` (an `operandKey`, or null) are marked.
+function renderRenderedText(text, highlighted) {
+  return tokenizeRendered(text)
+    .map((token) => {
+      if (token.key === null) {
+        return escapeHtml(token.text);
+      }
+      const marked = highlighted !== null && token.key === highlighted ? " is-highlighted" : "";
+      return `<span class="operand${marked}" data-operand="${escapeHtml(token.key)}">${escapeHtml(token.text)}</span>`;
+    })
+    .join("");
+}
+
+// --- Hover preview of a jump target.
+
+const PREVIEW_ROWS = 8;
+const PREVIEW_DELAY_MS = 300;
+
+// The decode request for the first rows at `address`.
+function previewRequest(address) {
+  return {
+    target: { kind: "address", value: address },
+    window: { limit: String(PREVIEW_ROWS) },
+    options: { includeAnnotations: false, includeValueFlow: false, includeAnalysis: false },
+  };
+}
+
+// Keeps the last answers of `fetchPreview`, one request per address: a
+// second `get` while the first is under way waits for the same answer. A
+// failure gives null and is not kept. The answer unused the longest is
+// dropped when more than `capacity` are held.
+function createPreviewCache(fetchPreview, capacity = 32) {
+  const held = new Map();
+  return {
+    get(value) {
+      const address = normalAddress(value);
+      if (address === null) {
+        return Promise.resolve(null);
+      }
+      let answer = held.get(address);
+      if (answer) {
+        held.delete(address);
+      } else {
+        answer = Promise.resolve()
+          .then(() => fetchPreview(address))
+          .catch(() => {
+            if (held.get(address) === answer) {
+              held.delete(address);
+            }
+            return null;
+          });
+      }
+      held.set(address, answer);
+      while (held.size > capacity) {
+        held.delete(held.keys().next().value);
+      }
+      return answer;
+    },
+    clear() {
+      held.clear();
+    },
+  };
+}
+
+// The rows of a preview: address and text of the first decoded rows.
+function previewLines(payload) {
+  const instructions = Array.isArray(payload?.instructions) ? payload.instructions : [];
+  const lines = [];
+  for (const instruction of instructions) {
+    const address = formatAddress(instruction?.address);
+    if (address === "n/a") {
+      continue;
+    }
+    lines.push({
+      address,
+      text: typeof instruction.rendered === "string" ? instruction.rendered : "",
+    });
+    if (lines.length === PREVIEW_ROWS) {
+      break;
+    }
+  }
+  return lines;
 }
 
 // Names one server launch without storing its token again. Image ids are
@@ -1880,7 +2467,22 @@ const SHORTCUTS = [
     action: "cancel",
     match: [{ key: "Escape" }],
     always: true,
-    description: "Cancel the running request and close this list or a menu",
+    description: "Cancel the running request, close this list or a menu, clear the marked operand",
+  },
+  {
+    action: "goto",
+    match: [{ key: "g" }],
+    description: "Go to an address, a symbol or section:offset",
+  },
+  {
+    action: "hex",
+    match: [{ key: "h" }],
+    description: "Show or hide the bytes around the selected row",
+  },
+  {
+    action: "filter",
+    match: [{ key: "/" }],
+    description: "Go to the filter of the listing",
   },
   {
     action: "copy-address",
@@ -2035,6 +2637,37 @@ function copyText(kind, instruction, { bytes = null, permalink = "" } = {}) {
   }
 }
 
+// A hex route answer with its `rows` of 16 bytes: {address, hex, ascii}.
+// The server sends the bytes once, in base64 (`data`), from `address`; the
+// rows are built here. An answer that has rows already passes through. A
+// damaged answer gets no rows.
+function expandHex(payload) {
+  if (!payload || typeof payload !== "object" || typeof payload.data !== "string") {
+    return payload;
+  }
+  const rows = [];
+  const start = addressBigInt(payload.address);
+  let binary = null;
+  try {
+    binary = start === null ? null : atob(payload.data);
+  } catch (error) {
+    binary = null;
+  }
+  if (binary !== null) {
+    for (let offset = 0; offset < binary.length; offset += 16) {
+      const hex = [];
+      let ascii = "";
+      for (const char of binary.slice(offset, offset + 16)) {
+        const byte = char.charCodeAt(0);
+        hex.push(byte.toString(16).padStart(2, "0"));
+        ascii += byte >= 0x20 && byte <= 0x7e ? char : ".";
+      }
+      rows.push({ address: `0x${(start + BigInt(offset)).toString(16)}`, hex, ascii });
+    }
+  }
+  return { ...payload, rows };
+}
+
 // The first `size` bytes of a hex route answer, or null if it has fewer.
 function bytesFromHexRows(payload, size) {
   if (!Number.isInteger(size) || size <= 0 || !Array.isArray(payload?.rows)) {
@@ -2162,7 +2795,7 @@ function installEventHandlers() {
       meta: event.metaKey,
       typing: isTextEntry(event.target),
       repeat: event.repeat,
-      modal: !elements.shortcutOverlay.hidden,
+      modal: !elements.shortcutOverlay.hidden || !elements.gotoOverlay.hidden,
       prefix: state.keyPrefix,
     });
     state.keyPrefix = prefix;
@@ -2208,8 +2841,13 @@ function installEventHandlers() {
   });
   elements.symbolInput.addEventListener("input", () => {
     clearTimeout(state.symbolLookupTimer);
-    state.symbolLookupTimer = window.setTimeout(fetchSymbolSuggestions, 180);
+    state.symbolLookupTimer = window.setTimeout(() => fetchSymbolSuggestions(), 180);
   });
+  installSettingsHandlers();
+  installFilterHandlers();
+  installPreviewHandlers();
+  installGotoHandlers();
+  elements.hexButton.addEventListener("click", toggleHex);
 }
 
 // `window.localStorage` and `window.sessionStorage` can throw on access.
@@ -2247,6 +2885,7 @@ function currentSettings() {
     valueFlow: elements.valueFlowToggle.checked,
     analysis: elements.analysisToggle.checked,
     limit: elements.limitInput.value.trim(),
+    ...state.view,
   };
 }
 
@@ -2255,6 +2894,506 @@ function applySettings(settings) {
   elements.valueFlowToggle.checked = settings.valueFlow;
   elements.analysisToggle.checked = settings.analysis;
   elements.limitInput.value = settings.limit;
+  state.view = {
+    addressMode: settings.addressMode,
+    theme: settings.theme,
+    fontSize: settings.fontSize,
+    density: settings.density,
+    hex: settings.hex,
+  };
+  elements.themeSelect.value = settings.theme;
+  elements.fontSizeSelect.value = String(settings.fontSize);
+  elements.densitySelect.value = settings.density;
+  elements.addressModeSelect.value = settings.addressMode;
+  showAppearance();
+}
+
+function prefersLight() {
+  return window.matchMedia?.("(prefers-color-scheme: light)").matches ?? false;
+}
+
+function showAppearance() {
+  applyAppearance(state.view, {
+    root: document.documentElement,
+    body: document.body,
+    prefersLight: prefersLight(),
+  });
+}
+
+function closeSettings() {
+  elements.settingsPopover.hidden = true;
+  elements.settingsButton.setAttribute("aria-expanded", "false");
+}
+
+function toggleSettings() {
+  const open = elements.settingsPopover.hidden;
+  elements.settingsPopover.hidden = !open;
+  elements.settingsButton.setAttribute("aria-expanded", String(open));
+  if (open) {
+    elements.themeSelect.focus();
+  }
+}
+
+function installSettingsHandlers() {
+  for (const size of FONT_SIZES) {
+    const option = document.createElement("option");
+    option.value = String(size);
+    option.textContent = `${size} px`;
+    elements.fontSizeSelect.append(option);
+  }
+  elements.settingsButton.addEventListener("click", toggleSettings);
+  const choices = [
+    [elements.themeSelect, "theme", String],
+    [elements.fontSizeSelect, "fontSize", Number],
+    [elements.densitySelect, "density", String],
+    [elements.addressModeSelect, "addressMode", String],
+  ];
+  for (const [select, key, read] of choices) {
+    select.addEventListener("change", () => {
+      state.view = { ...state.view, [key]: read(select.value) };
+      showAppearance();
+      saveSettings(pageStorage("localStorage"), currentSettings());
+      renderDisasm();
+      renderInspector();
+    });
+  }
+  window.matchMedia?.("(prefers-color-scheme: light)").addEventListener?.("change", showAppearance);
+  document.addEventListener("click", (event) => {
+    if (
+      !elements.settingsPopover.hidden &&
+      !elements.settingsPopover.contains(event.target) &&
+      !elements.settingsButton.contains(event.target)
+    ) {
+      closeSettings();
+    }
+  });
+}
+
+// --- The filter of the listing and its saved filters.
+
+function renderSavedFilters(selected = "") {
+  const first = document.createElement("option");
+  first.value = "";
+  first.textContent = state.savedFilters.length ? "Saved filters" : "None saved";
+  elements.filterSaved.replaceChildren(
+    first,
+    ...state.savedFilters.map((saved) => {
+      const option = document.createElement("option");
+      option.value = saved.name;
+      option.textContent = saved.name;
+      return option;
+    }),
+  );
+  elements.filterSaved.value = state.savedFilters.some((saved) => saved.name === selected)
+    ? selected
+    : "";
+  elements.filterSaved.disabled = state.savedFilters.length === 0;
+  elements.filterRemove.hidden = elements.filterSaved.value === "";
+}
+
+function setFilter(query) {
+  state.filter = query;
+  if (elements.filterInput.value !== query) {
+    elements.filterInput.value = query;
+  }
+  renderDisasm();
+  renderInspector();
+  syncWorkbenchState();
+}
+
+function installFilterHandlers() {
+  state.savedFilters = loadFilters(pageStorage("localStorage"));
+  renderSavedFilters();
+  elements.filterInput.addEventListener("input", () => {
+    if (elements.filterSaved.value !== "") {
+      // The text is no longer the recalled filter: a save must not replace it.
+      elements.filterName.value = "";
+      renderSavedFilters();
+    }
+    setFilter(elements.filterInput.value);
+  });
+  elements.filterSaved.addEventListener("change", () => {
+    const saved = state.savedFilters.find((entry) => entry.name === elements.filterSaved.value);
+    elements.filterRemove.hidden = !saved;
+    if (saved) {
+      elements.filterName.value = saved.name;
+      setFilter(saved.query);
+    }
+  });
+  const save = () => {
+    // Without a name the filter is saved under its own text.
+    const name = elements.filterName.value.trim() || state.filter.trim();
+    const next = saveFilter(state.savedFilters, name, state.filter);
+    if (next === state.savedFilters) {
+      elements.filterInput.focus();
+      return;
+    }
+    state.savedFilters = next;
+    storeFilters(pageStorage("localStorage"), next);
+    renderSavedFilters(name);
+  };
+  elements.filterSave.addEventListener("click", save);
+  elements.filterName.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      save();
+    }
+  });
+  elements.filterRemove.addEventListener("click", () => {
+    state.savedFilters = removeFilter(state.savedFilters, elements.filterSaved.value);
+    storeFilters(pageStorage("localStorage"), state.savedFilters);
+    elements.filterName.value = "";
+    renderSavedFilters();
+  });
+}
+
+// --- The go-to box.
+
+// `ticket` names the newest thing the user did in the box. An answer that
+// comes back for an older ticket is dropped.
+const gotoBox = { ticket: 0, opener: null };
+
+function openGoto() {
+  gotoBox.ticket += 1;
+  if (elements.gotoOverlay.hidden) {
+    gotoBox.opener = document.activeElement;
+  }
+  elements.gotoOverlay.hidden = false;
+  elements.gotoMessage.textContent = "";
+  elements.gotoInput.focus();
+  elements.gotoInput.select();
+}
+
+function closeGoto() {
+  gotoBox.ticket += 1;
+  if (elements.gotoOverlay.hidden) {
+    return;
+  }
+  elements.gotoOverlay.hidden = true;
+  // The focus goes back to where it was, not to a field that no longer shows.
+  elements.gotoInput.blur();
+  const opener = gotoBox.opener;
+  gotoBox.opener = null;
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus();
+  }
+}
+
+// Where `name` starts, from a decode of its first row. Null if the file has
+// no such symbol or the server cannot be asked.
+async function symbolStart(name) {
+  try {
+    const response = await apiFetch(`/api/images/${state.imageId}/disasm`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        target: { kind: "symbol", value: name },
+        window: { limit: "1" },
+        options: { includeAnnotations: false, includeValueFlow: false, includeAnalysis: false },
+      }),
+    });
+    if (!response.ok) {
+      return null;
+    }
+    const payload = await response.json();
+    return normalAddress(payload?.start_address ?? payload?.instructions?.[0]?.address);
+  } catch (error) {
+    return null;
+  }
+}
+
+async function submitGoto() {
+  const say = (message) => {
+    elements.gotoMessage.textContent = message;
+  };
+  if (!state.imageId) {
+    say("Load a binary first.");
+    return;
+  }
+  const place = parseGoto(elements.gotoInput.value, state.sections);
+  if (place.kind === "error") {
+    say(place.message);
+    return;
+  }
+  if (place.kind === "address") {
+    closeGoto();
+    await jumpToAddress(place.address);
+    return;
+  }
+  say("Looking up the symbol.");
+  gotoBox.ticket += 1;
+  const ticket = gotoBox.ticket;
+  const imageId = state.imageId;
+  const start = await symbolStart(place.name);
+  if (ticket !== gotoBox.ticket || imageId !== state.imageId) {
+    // The user typed, asked again, closed the box or loaded another file
+    // while the answer came.
+    return;
+  }
+  if (start === null) {
+    say(`No symbol ${place.name} could be decoded in this file.`);
+    return;
+  }
+  const address = gotoSymbolAddress(start, place.offset);
+  if (address === null) {
+    say(`${place.name}+${place.offset} does not fit in 64 bits.`);
+    return;
+  }
+  closeGoto();
+  if (place.offset !== "0x0") {
+    await jumpToAddress(address);
+    return;
+  }
+  // The symbol itself: decode it by name, so that the listing is titled so.
+  document.querySelector('input[name="target-kind"][value="symbol"]').checked = true;
+  updateTargetControls();
+  elements.symbolInput.value = place.name;
+  elements.fromInput.value = "";
+  elements.toInput.value = "";
+  await runDisasm();
+}
+
+function installGotoHandlers() {
+  elements.gotoForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    submitGoto();
+  });
+  let timer = null;
+  elements.gotoInput.addEventListener("input", () => {
+    gotoBox.ticket += 1;
+    elements.gotoMessage.textContent = "";
+    clearTimeout(timer);
+    // Names are suggested; a number or an offset needs none.
+    if (!/^[0-9]/.test(elements.gotoInput.value.trim())) {
+      timer = window.setTimeout(
+        () => fetchSymbolSuggestions(elements.gotoInput, elements.gotoSuggestions),
+        180,
+      );
+    }
+  });
+  elements.gotoOverlay.addEventListener("mousedown", (event) => {
+    if (event.target === elements.gotoOverlay) {
+      closeGoto();
+    }
+  });
+}
+
+// --- The hex pane.
+
+// The rows the pane holds, the image they are of, the request under way and
+// its number. An answer to an older request is dropped.
+const hexHeld = { imageId: null, payload: null, pending: null, sequence: 0 };
+
+function toggleHex() {
+  state.view = { ...state.view, hex: !state.view.hex };
+  saveSettings(pageStorage("localStorage"), currentSettings());
+  renderHex();
+}
+
+function drawHex(rows, message) {
+  elements.hexMessage.textContent = message;
+  elements.hexMessage.hidden = message === "";
+  elements.hexRows.replaceChildren(
+    ...rows.map((row) => {
+      const line = document.createElement("tr");
+      const address = line.insertCell();
+      address.className = "hex-address";
+      address.textContent = row.address;
+      const bytes = line.insertCell();
+      bytes.className = "hex-bytes";
+      const ascii = line.insertCell();
+      ascii.className = "hex-ascii";
+      for (const byte of row.bytes) {
+        for (const [cell, text] of [
+          [bytes, byte.hex],
+          [ascii, byte.char],
+        ]) {
+          const span = document.createElement("span");
+          span.textContent = text;
+          span.classList.toggle("is-selected", byte.selected);
+          cell.append(span);
+        }
+      }
+      return line;
+    }),
+  );
+}
+
+// Draws the pane from the rows that are held, for the row that is selected
+// now. False if the held rows do not hold that row's bytes.
+function drawHeldHex({ whatever = false } = {}) {
+  const instruction = state.disasm?.instructions?.[state.selectedInstructionIndex];
+  if (!state.imageId || !instruction) {
+    drawHex([], "Select a row to see its bytes.");
+    return true;
+  }
+  if (hexRequest(instruction.address, state.sections) === null) {
+    drawHex([], "This address is not inside a section of the file.");
+    return true;
+  }
+  const held = hexHeld.imageId === state.imageId ? hexHeld.payload : null;
+  if (!whatever && !hexCovers(held, instruction.address, instruction.size)) {
+    return false;
+  }
+  const rows = hexView(held, instruction);
+  drawHex(rows, rows.length ? "" : "The file holds no bytes for this address.");
+  return true;
+}
+
+// Shows the bytes around the selected row, if the pane is on. The server is
+// asked only when the selection leaves the rows that are held, and once per
+// window of rows.
+async function renderHex() {
+  const on = Boolean(state.view?.hex);
+  elements.hexPane.hidden = !on;
+  elements.hexButton.setAttribute("aria-pressed", String(on));
+  elements.body.dataset.hex = on ? "on" : "off";
+  if (!on || drawHeldHex()) {
+    return;
+  }
+  const instruction = state.disasm.instructions[state.selectedInstructionIndex];
+  const request = hexRequest(instruction.address, state.sections);
+  const imageId = state.imageId;
+  const key = `${imageId}:${request.address}:${request.length}`;
+  if (hexHeld.pending === key) {
+    // The answer under way is drawn for whatever row is selected by then.
+    return;
+  }
+  hexHeld.pending = key;
+  hexHeld.sequence += 1;
+  const sequence = hexHeld.sequence;
+  let payload = null;
+  try {
+    const response = await apiFetch(
+      `/api/images/${imageId}/hex?address=${request.address}&length=${request.length}`,
+    );
+    payload = response.ok ? expandHex(await response.json()) : null;
+  } catch (error) {
+    payload = null;
+  }
+  if (sequence !== hexHeld.sequence) {
+    // A newer request replaced this one.
+    return;
+  }
+  hexHeld.pending = null;
+  if (imageId !== state.imageId || !state.view?.hex) {
+    return;
+  }
+  if (payload === null) {
+    drawHex([], "The bytes could not be read.");
+    return;
+  }
+  hexHeld.imageId = imageId;
+  hexHeld.payload = payload;
+  // The selection may have moved while the answer came: draw the row that
+  // is selected now. If it left these rows, ask once more.
+  if (!drawHeldHex()) {
+    const now = state.disasm?.instructions?.[state.selectedInstructionIndex];
+    const again = now ? hexRequest(now.address, state.sections) : null;
+    if (again && `${imageId}:${again.address}:${again.length}` !== key) {
+      renderHex();
+    } else {
+      drawHeldHex({ whatever: true });
+    }
+  }
+}
+
+// --- Hover preview.
+
+async function fetchPreview(address) {
+  if (!state.imageId) {
+    throw new Error("no image");
+  }
+  const response = await apiFetch(`/api/images/${state.imageId}/disasm`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(previewRequest(address)),
+  });
+  if (response.status >= 400 && response.status < 500 && response.status !== 401) {
+    // Nothing decodes there. That answer is kept like any other, so that
+    // the address is not asked for again on every hover.
+    return { instructions: [] };
+  }
+  if (!response.ok) {
+    throw new Error(`preview: ${response.status}`);
+  }
+  return response.json();
+}
+
+const previews = createPreviewCache(fetchPreview);
+// The button the pointer or the focus rests on, and the timer of its preview.
+const preview = { anchor: null, timer: null };
+
+function hidePreview() {
+  clearTimeout(preview.timer);
+  preview.anchor = null;
+  preview.timer = null;
+  if (inPage) {
+    elements.previewPopover.hidden = true;
+  }
+}
+
+function previewAnchorOf(node) {
+  return node instanceof Element ? node.closest("[data-target], [data-jump-target]") : null;
+}
+
+function watchPreview(node) {
+  const anchor = previewAnchorOf(node);
+  if (anchor === preview.anchor) {
+    return;
+  }
+  hidePreview();
+  if (!anchor) {
+    return;
+  }
+  preview.anchor = anchor;
+  preview.timer = window.setTimeout(async () => {
+    const address = anchor.dataset.target ?? anchor.dataset.jumpTarget;
+    const payload = await previews.get(address);
+    if (preview.anchor === anchor && anchor.isConnected) {
+      showPreview(anchor, address, payload);
+    }
+  }, PREVIEW_DELAY_MS);
+}
+
+// Names and text of the binary go in as text, never as HTML.
+function showPreview(anchor, address, payload) {
+  const popover = elements.previewPopover;
+  const title = document.createElement("p");
+  title.className = "preview-title";
+  // The full address, and the section form when the target is in a section.
+  const relative = displayAddress(address, "relative", state.sections);
+  title.textContent = relative === address ? address : `${address} · ${relative}`;
+  const lines = previewLines(payload);
+  const body = document.createElement(lines.length ? "table" : "p");
+  if (lines.length) {
+    for (const line of lines) {
+      const row = body.insertRow();
+      const where = row.insertCell();
+      where.className = "preview-address";
+      where.textContent = shownAddress(line.address);
+      row.insertCell().textContent = line.text;
+    }
+  } else {
+    body.className = "preview-empty";
+    body.textContent = "No instructions could be decoded at this address.";
+  }
+  popover.replaceChildren(title, body);
+  popover.hidden = false;
+  const rect = anchor.getBoundingClientRect();
+  const { width, height } = popover.getBoundingClientRect();
+  const below = rect.bottom + 6;
+  const top = below + height + 4 <= window.innerHeight ? below : rect.top - height - 6;
+  popover.style.left = `${Math.max(4, Math.min(rect.left, window.innerWidth - width - 4))}px`;
+  popover.style.top = `${Math.max(4, top)}px`;
+}
+
+function installPreviewHandlers() {
+  document.addEventListener("mouseover", (event) => watchPreview(event.target));
+  document.addEventListener("focusin", (event) => watchPreview(event.target));
+  document.addEventListener("focusout", hidePreview);
+  document.addEventListener("mousedown", hidePreview);
+  document.addEventListener("scroll", hidePreview, true);
+  document.documentElement.addEventListener("mouseleave", hidePreview);
 }
 
 function persistSession() {
@@ -2358,9 +3497,23 @@ function runShortcut(action) {
     places.back();
   } else if (action === "forward") {
     places.forward();
+  } else if (action === "filter") {
+    elements.filterInput.focus();
+    elements.filterInput.select();
+  } else if (action === "goto") {
+    openGoto();
+  } else if (action === "hex") {
+    toggleHex();
   } else if (action === "cancel") {
     elements.shortcutOverlay.hidden = true;
+    closeGoto();
     elements.copyMenu.hidden = true;
+    closeSettings();
+    hidePreview();
+    if (state.highlight !== null) {
+      state.highlight = null;
+      renderDisasm();
+    }
     // With nothing in flight this does nothing.
     requests.cancel();
   } else if (action.startsWith("copy-")) {
@@ -2380,7 +3533,7 @@ async function fetchInstructionBytes(instruction) {
     const response = await apiFetch(
       `/api/images/${state.imageId}/hex?address=${address}&length=${size}`,
     );
-    return response.ok ? bytesFromHexRows(await response.json(), size) : null;
+    return response.ok ? bytesFromHexRows(expandHex(await response.json()), size) : null;
   } catch (error) {
     return null;
   }
@@ -2442,13 +3595,13 @@ async function restorePlace() {
 const places = inPage ? createNavigator(window, openLocation) : null;
 
 if (inPage) {
+  installEventHandlers();
   applySettings(loadSettings(pageStorage("localStorage")));
   updateTargetControls();
   updateFileSummary();
   renderDisasm();
   renderInspector();
   syncWorkbenchState();
-  installEventHandlers();
   restorePlace().catch(() => {
     // Stored state that cannot be used must not stop the page.
     forgetImage();
@@ -2586,12 +3739,38 @@ if (inPage) {
 
 // Pure helpers, for the tests in ui/test/. The page imports nothing from here.
 export {
+  HEX_ROWS,
+  gotoSymbolAddress,
+  hexCovers,
+  hexRequest,
+  hexView,
+  parseGoto,
+  ADDRESS_MODES,
   COPY_KINDS,
   DEFAULT_SETTINGS,
+  FILTER_LIMIT,
+  FONT_SIZES,
+  PREVIEW_ROWS,
   RECENT_LIMIT,
   SHORTCUTS,
   addressBigInt,
+  appearanceTokens,
+  applyAppearance,
+  createPreviewCache,
+  displayAddress,
+  filterInstructions,
+  loadFilters,
+  operandKey,
+  previewLines,
+  previewRequest,
+  removeFilter,
+  renderRenderedText,
+  saveFilter,
+  selectionAfterFilter,
+  storeFilters,
+  tokenizeRendered,
   bytesFromHexRows,
+  expandHex,
   copyText,
   createNavigator,
   createRequestSlot,

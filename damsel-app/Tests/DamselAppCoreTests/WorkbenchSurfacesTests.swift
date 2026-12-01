@@ -50,6 +50,30 @@ final class WorkbenchSurfacesTests: XCTestCase {
         XCTAssertEqual(payload.rows[0].numericAddress, 0x100000460)
     }
 
+    func testHexResponseDecodesCompactBytes() throws {
+        // 20 bytes from 0x100000480, in base64, as the server sends them.
+        let json = #"{"address":"0x100000480","section":"__TEXT:__text","length":20,"data":"/4MA0f17Aan9QwCRSGVsbG8AwAM="}"#
+        let payload = try JSONDecoder().decode(HexResponse.self, from: Data(json.utf8))
+        XCTAssertEqual(payload.section, "__TEXT:__text")
+        XCTAssertEqual(payload.length, 20)
+        XCTAssertEqual(payload.rows.count, 2)
+        XCTAssertEqual(payload.rows[0].address, "0x100000480")
+        XCTAssertEqual(payload.rows[0].hexText, "ff 83 00 d1 fd 7b 01 a9 fd 43 00 91 48 65 6c 6c")
+        XCTAssertEqual(payload.rows[0].ascii, ".....{...C..Hell")
+        XCTAssertEqual(payload.rows[1].address, "0x100000490")
+        XCTAssertEqual(payload.rows[1].hexText, "6f 00 c0 03")
+        XCTAssertEqual(payload.rows[1].ascii, "o...")
+        XCTAssertEqual(payload.rows[1].numericAddress, 0x100000490)
+
+        // The same bytes in the row form decode to the same value.
+        let rowForm = #"{"address":"0x100000480","section":"__TEXT:__text","length":20,"rows":[{"address":"0x100000480","hex":["ff","83","00","d1","fd","7b","01","a9","fd","43","00","91","48","65","6c","6c"],"ascii":".....{...C..Hell"},{"address":"0x100000490","hex":["6f","00","c0","03"],"ascii":"o..."}]}"#
+        XCTAssertEqual(try JSONDecoder().decode(HexResponse.self, from: Data(rowForm.utf8)), payload)
+
+        // Damaged base64 is a decoding error, not an empty view.
+        let damaged = #"{"address":"0x100000480","section":"s","length":1,"data":"!!!"}"#
+        XCTAssertThrowsError(try JSONDecoder().decode(HexResponse.self, from: Data(damaged.utf8)))
+    }
+
     // MARK: - CFG layout math
 
     func testLayoutLayersDiamondDeterministically() {

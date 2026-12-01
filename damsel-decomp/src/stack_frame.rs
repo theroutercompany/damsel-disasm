@@ -55,7 +55,7 @@ pub fn analyze_stack_frame(function: &IrFunction) -> StackFrameFacts {
                         }
                     }
                 }
-                IrStatement::Store { address, value } => {
+                IrStatement::Store { address, value, .. } => {
                     let Some(IrExpr::AddrOf { base, displacement }) = addr_of(address) else {
                         continue;
                     };

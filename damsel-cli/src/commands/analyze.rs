@@ -3,8 +3,8 @@ use super::common::{
     map_cache_error, map_store_error, project_dir_for, project_json, remove_project_dir,
     resolve_project_dir,
 };
-use crate::cli::ProjectCommand;
 use crate::output;
+use clap::{Args, Subcommand};
 use damsel_macho::{ingest_binary_image, ingest_projected_cache_image};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,24 @@ fn fresh_project_id() -> String {
 
 fn map_ingest_error(error: damsel_macho::IngestError) -> CliRunError {
     CliRunError::command("ingest_error", error.to_string())
+}
+
+#[derive(Debug, Args)]
+#[group(id = "Analyze")]
+#[command(
+    about = "Analyze a binary into a persistent project database (RE Power Wave 4)",
+    long_about = "Analyze a binary into a persistent project database.\n\nCreates `<target>.damsel/` next to the target with a SQLite store, ingests sections/symbols/imports/ObjC as seed facts, and prints a summary. Existing projects require `--refresh` to rebuild.\n\nWith `--image <selector>`, `path` is a dyld shared cache root and the selected projected image is analyzed instead (`<cache>.<image>.damsel/`)."
+)]
+pub(crate) struct AnalyzeArgs {
+    pub(crate) path: PathBuf,
+    #[arg(
+        long,
+        value_name = "SELECTOR",
+        help = "Analyze an image projected from a dyld shared cache (path is the cache root)"
+    )]
+    pub(crate) image: Option<String>,
+    #[arg(long, help = "Delete and rebuild an existing project directory")]
+    pub(crate) refresh: bool,
 }
 
 pub(crate) fn handle_analyze(
@@ -382,6 +400,18 @@ fn dir_is_writable(dir: &Path) -> bool {
     }
 }
 
+#[derive(Debug, Args)]
+#[group(id = "Batch")]
+#[command(about = "Batch-analyze a list of binaries, writing JSONL results (Wave 7)")]
+pub(crate) struct BatchArgs {
+    #[arg(long, help = "File with one binary path per line")]
+    pub(crate) inputs: PathBuf,
+    #[arg(long, help = "Output directory for per-target results")]
+    pub(crate) out: PathBuf,
+    #[arg(long, help = "Continue on per-target failures (default) or stop")]
+    pub(crate) fail_fast: bool,
+}
+
 pub(crate) fn handle_batch(
     inputs: PathBuf,
     out_dir: PathBuf,
@@ -683,6 +713,26 @@ fn handle_analyze_elf(
         println!("  strings     = {}", strings_outcome.strings);
     }
     Ok(())
+}
+
+#[derive(Debug, Args)]
+#[group(id = "Project")]
+#[command(about = "Inspect or export an analysis project database")]
+pub(crate) struct ProjectArgs {
+    #[command(subcommand)]
+    pub(crate) command: ProjectCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ProjectCommand {
+    #[command(about = "Show project metadata, sources, and fact counts")]
+    Show { project: PathBuf },
+    #[command(about = "Write the canonical deterministic export")]
+    Export {
+        project: PathBuf,
+        #[arg(long, help = "Output file (defaults to stdout, bytes verbatim)")]
+        out: Option<PathBuf>,
+    },
 }
 
 pub(crate) fn handle_project_command(

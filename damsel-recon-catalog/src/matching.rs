@@ -197,11 +197,19 @@ pub struct FuzzyMatch {
 /// (see [`similarity_upper_bound`]), pairs accept greedily by
 /// descending score (each function used at most once), and only pairs
 /// at or above `threshold` survive. Never guesses below the threshold.
+///
+/// A score is at most 1.0 and never NaN, so a threshold above 1.0 and a
+/// NaN threshold keep no pair: the result is empty and nothing is scored.
 pub fn match_fuzzy(
     left: &[(u64, usize, FuzzySignature, Option<String>)],
     right: &[(u64, usize, FuzzySignature, Option<String>)],
     threshold: f64,
 ) -> Vec<FuzzyMatch> {
+    // `score >= threshold` is false for every score that
+    // `sequence_similarity` can return.
+    if threshold > 1.0 || threshold.is_nan() {
+        return Vec::new();
+    }
     let left_sorted: Vec<Vec<u64>> = left.iter().map(|entry| sorted_tokens(&entry.2)).collect();
     let right_sorted: Vec<Vec<u64>> = right.iter().map(|entry| sorted_tokens(&entry.2)).collect();
     let mut rows = LcsRows::default();

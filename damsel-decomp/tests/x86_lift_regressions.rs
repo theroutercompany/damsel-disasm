@@ -9,8 +9,8 @@
 
 use damsel_core::decode_x86_64;
 use damsel_decomp::{
-    IrBinOp, IrExpr, IrFunction, IrStatement, IrTerminator, IrValue, build_ssa, lift_x86_64,
-    render_pseudocode,
+    IrBinOp, IrExpr, IrFunction, IrStatement, IrTerminator, IrValue, MemAccess, build_ssa,
+    lift_x86_64, render_pseudocode,
 };
 
 const BASE: u64 = 0x1000;
@@ -176,6 +176,7 @@ fn no_fabricated_x86_semantics() {
                 segment: "fs".to_string(),
                 displacement: 0x28,
             },
+            access: MemAccess::unsigned(8),
         }],
     );
     // RIP-relative operands address the next instruction plus the
@@ -185,6 +186,7 @@ fn no_fabricated_x86_semantics() {
         vec![IrStatement::Load {
             destination: "eax".to_string(),
             address: konst(BASE + 6 + 0x100),
+            access: MemAccess::unsigned(4),
         }],
     );
     assert_lifts_to(
@@ -192,6 +194,7 @@ fn no_fabricated_x86_semantics() {
         vec![IrStatement::Store {
             address: konst(BASE + 6 + 0x100),
             value: reg("eax"),
+            access: MemAccess::unsigned(4),
         }],
     );
     assert_lifts_to(
@@ -199,6 +202,7 @@ fn no_fabricated_x86_semantics() {
         vec![IrStatement::Load {
             destination: "eax".to_string(),
             address: konst(0x404000),
+            access: MemAccess::unsigned(4),
         }],
     );
     // Shift counts are masked to 5 bits (6 for 64-bit operands).
@@ -276,21 +280,25 @@ fn push_pop_adjust_rsp() {
             IrStatement::Store {
                 address: stack_slot(-8),
                 value: reg("rbp"),
+                access: MemAccess::unsigned(8),
             },
             assign("sp", bin(IrBinOp::Sub, reg("sp"), konst(8))),
             IrStatement::Store {
                 address: stack_slot(-8),
                 value: reg("rbx"),
+                access: MemAccess::unsigned(8),
             },
             assign("sp", bin(IrBinOp::Sub, reg("sp"), konst(8))),
             IrStatement::Load {
                 destination: "rbx".to_string(),
                 address: stack_slot(0),
+                access: MemAccess::unsigned(8),
             },
             assign("sp", bin(IrBinOp::Add, reg("sp"), konst(8))),
             IrStatement::Load {
                 destination: "rbp".to_string(),
                 address: stack_slot(0),
+                access: MemAccess::unsigned(8),
             },
             assign("sp", bin(IrBinOp::Add, reg("sp"), konst(8))),
         ],
@@ -308,6 +316,7 @@ fn push_pop_adjust_rsp() {
             IrStatement::Load {
                 destination: "rbp".to_string(),
                 address: stack_slot(0),
+                access: MemAccess::unsigned(8),
             },
             assign("sp", bin(IrBinOp::Add, reg("sp"), konst(8))),
         ],
@@ -319,6 +328,7 @@ fn push_pop_adjust_rsp() {
             IrStatement::Store {
                 address: stack_slot(-2),
                 value: reg("ax"),
+                access: MemAccess::unsigned(2),
             },
             assign("sp", bin(IrBinOp::Sub, reg("sp"), konst(2))),
         ],
@@ -331,11 +341,13 @@ fn push_pop_adjust_rsp() {
             IrStatement::Store {
                 address: stack_slot(-8),
                 value: reg("sp"),
+                access: MemAccess::unsigned(8),
             },
             assign("sp", bin(IrBinOp::Sub, reg("sp"), konst(8))),
             IrStatement::Load {
                 destination: "sp".to_string(),
                 address: stack_slot(0),
+                access: MemAccess::unsigned(8),
             },
         ],
     );

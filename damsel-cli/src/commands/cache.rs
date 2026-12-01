@@ -2,11 +2,16 @@ use super::common::{
     CliRunError, contains_case_insensitive, map_cache_error, project_json, sort_imports,
     sort_sections, sort_symbols,
 };
+use super::common::{ImportSortArg, SectionSortArg, SymbolSortArg, parse_address};
+use super::disasm::ObjcMethodKindArg;
 use super::disasm::{DisasmFlagArgs, execute_disassembly};
-use crate::cli::{
-    CacheCommand, CacheDependencyKindArg, CacheExportSortArg, CacheImageSortArg, DyldExportFlagArg,
+use super::image::{
+    DyldBindingKindArg, DyldExportFlagArg, DyldExportKindArg, DyldSortArg, DyldSourceArg,
+    DyldStubKindArg, ObjcCategorySourceArg, ObjcDetailArg, ObjcNameSourceArg,
+    ObjcSelectorSourceArg,
 };
 use crate::output;
+use clap::{ArgGroup, Args, Subcommand, ValueEnum};
 use damsel_core::{
     CacheDependentRecord, CacheImageDependencyRecord, CacheImageRecord, CacheLookupResult,
     CacheReexportRecord, CacheSymbolImporterRecord, CacheSymbolProviderRecord, DisassemblyAnalysis,
@@ -16,6 +21,270 @@ use damsel_core::{
 use damsel_macho::{SharedCacheSession, analyze_disassembly_with_image, inspect_shared_cache};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum CacheImageSortArg {
+    Name,
+    Address,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum CacheExportSortArg {
+    Address,
+    Name,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum CacheDependencyKindArg {
+    Internal,
+    External,
+    All,
+}
+
+#[derive(Debug, Args)]
+#[group(id = "Cache")]
+pub(crate) struct CacheArgs {
+    #[command(subcommand)]
+    pub(crate) command: CacheCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum CacheCommand {
+    Index {
+        cache: PathBuf,
+        /// Also index every image's symbols (address→name and name→address
+        /// across the whole cache) into the same `.didx`.
+        #[arg(long)]
+        symbols: bool,
+    },
+    /// Address → symbol from the persisted symbol index (instant; requires
+    /// `cache index --symbols`).
+    A2s {
+        cache: PathBuf,
+        #[arg(value_parser = parse_address)]
+        vmaddr: u64,
+    },
+    /// Symbol name → cache addresses from the persisted symbol index
+    /// (instant; requires `cache index --symbols`).
+    S2a {
+        cache: PathBuf,
+        name: String,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    Info {
+        cache: PathBuf,
+    },
+    Images {
+        cache: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long, value_enum, default_value_t = CacheImageSortArg::Name)]
+        sort: CacheImageSortArg,
+    },
+    Image {
+        cache: PathBuf,
+        image: String,
+    },
+    Exports {
+        cache: PathBuf,
+        image: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, value_enum)]
+        kind: Option<DyldExportKindArg>,
+        #[arg(long, value_enum)]
+        flag: Option<DyldExportFlagArg>,
+        #[arg(long, value_enum, default_value_t = CacheExportSortArg::Address)]
+        sort: CacheExportSortArg,
+    },
+    LookupAddress {
+        cache: PathBuf,
+        #[arg(value_parser = parse_address)]
+        vmaddr: u64,
+    },
+    ResolveSymbol {
+        cache: PathBuf,
+        symbol: String,
+        #[arg(long)]
+        image: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    ImageDeps {
+        cache: PathBuf,
+        image: String,
+        #[arg(long, value_enum, default_value_t = CacheDependencyKindArg::All)]
+        kind: CacheDependencyKindArg,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    Dependents {
+        cache: PathBuf,
+        image: String,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    SymbolProviders {
+        cache: PathBuf,
+        symbol: String,
+        #[arg(long)]
+        image: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    SymbolImporters {
+        cache: PathBuf,
+        symbol: String,
+        #[arg(long)]
+        image: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    Reexports {
+        cache: PathBuf,
+        image: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    Sections {
+        cache: PathBuf,
+        image: String,
+        #[arg(long = "exec")]
+        executable_only: bool,
+        #[arg(long)]
+        segment: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, value_enum)]
+        sort: Option<SectionSortArg>,
+    },
+    Symbols {
+        cache: PathBuf,
+        image: String,
+        #[arg(long)]
+        defined: bool,
+        #[arg(long)]
+        global: bool,
+        #[arg(long)]
+        section: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, value_enum)]
+        sort: Option<SymbolSortArg>,
+    },
+    Imports {
+        cache: PathBuf,
+        image: String,
+        #[arg(long)]
+        dylib: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        lazy: bool,
+        #[arg(long)]
+        weak: bool,
+        #[arg(long)]
+        resolved: bool,
+        #[arg(long, value_enum)]
+        sort: Option<ImportSortArg>,
+    },
+    Dyld {
+        cache: PathBuf,
+        image: String,
+        #[arg(long)]
+        dylibs: bool,
+        #[arg(long)]
+        rpaths: bool,
+        #[arg(long)]
+        exports: bool,
+        #[arg(long = "function-starts")]
+        function_starts: bool,
+        #[arg(long)]
+        bindings: bool,
+        #[arg(long)]
+        stubs: bool,
+        #[arg(long)]
+        helpers: bool,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        dylib: Option<String>,
+        #[arg(long, value_enum)]
+        source: Option<DyldSourceArg>,
+        #[arg(long, value_enum)]
+        binding_kind: Option<DyldBindingKindArg>,
+        #[arg(long, value_enum)]
+        stub_kind: Option<DyldStubKindArg>,
+        #[arg(long, value_enum)]
+        export_kind: Option<DyldExportKindArg>,
+        #[arg(long, value_enum)]
+        export_flag: Option<DyldExportFlagArg>,
+        #[arg(long)]
+        ordinal: Option<u32>,
+        #[arg(long, value_enum)]
+        sort: Option<DyldSortArg>,
+    },
+    Objc {
+        cache: PathBuf,
+        image: String,
+        #[arg(long, value_enum, default_value_t = ObjcDetailArg::All)]
+        detail: ObjcDetailArg,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long, value_enum)]
+        name_source: Option<ObjcNameSourceArg>,
+        #[arg(long, value_enum)]
+        selector_source: Option<ObjcSelectorSourceArg>,
+        #[arg(long, value_enum)]
+        category_source: Option<ObjcCategorySourceArg>,
+    },
+    #[command(group(
+        ArgGroup::new("target")
+            .args(["symbol", "swift_symbol", "addr", "section", "objc_selector"])
+            .required(true)
+    ))]
+    Disasm {
+        cache: PathBuf,
+        image: String,
+        #[arg(long)]
+        symbol: Option<String>,
+        #[arg(long = "swift-symbol")]
+        swift_symbol: Option<String>,
+        #[arg(long, value_parser = parse_address)]
+        addr: Option<u64>,
+        #[arg(long)]
+        section: Option<String>,
+        #[arg(long = "objc-owner", requires = "objc_selector")]
+        objc_owner: Option<String>,
+        #[arg(long = "objc-selector", requires = "objc_owner")]
+        objc_selector: Option<String>,
+        #[arg(long = "objc-method-kind", value_enum, requires = "objc_selector")]
+        objc_method_kind: Option<ObjcMethodKindArg>,
+        #[arg(long)]
+        count: Option<usize>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        bytes: Option<usize>,
+        #[arg(long, value_parser = parse_address)]
+        from: Option<u64>,
+        #[arg(long, value_parser = parse_address)]
+        to: Option<u64>,
+        #[arg(long)]
+        no_annotations: bool,
+        #[arg(long)]
+        show_references: bool,
+        #[arg(long)]
+        show_values: bool,
+        #[arg(long, alias = "summary")]
+        analysis: bool,
+    },
+}
 
 pub(crate) fn handle_cache_command(
     command: CacheCommand,

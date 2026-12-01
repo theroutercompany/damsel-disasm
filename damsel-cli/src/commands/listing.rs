@@ -1,9 +1,25 @@
 use super::common::{
     AnalysisProjectMetaShim, CliRunError, ProjectImageSource, analyzer_version, load_project_image,
-    map_store_error, project_image_source, project_json, resolve_project_dir,
+    map_store_error, parse_address, project_image_source, project_json, resolve_project_dir,
 };
 use crate::output;
+use clap::Args;
 use std::path::PathBuf;
+
+#[derive(Debug, Args)]
+#[group(id = "Search")]
+#[command(about = "Search functions, symbols, imports, sections, and strings")]
+pub(crate) struct SearchArgs {
+    pub(crate) project: PathBuf,
+    pub(crate) query: String,
+    #[arg(
+        long,
+        help = "Restrict to one kind (function, symbol, import, section, string)"
+    )]
+    pub(crate) kind: Option<String>,
+    #[arg(long, help = "Maximum rows to print")]
+    pub(crate) limit: Option<usize>,
+}
 
 pub(crate) fn handle_search(
     project: PathBuf,
@@ -181,6 +197,24 @@ pub(crate) fn handle_search(
     Ok(())
 }
 
+#[derive(Debug, Args)]
+#[group(id = "Strings")]
+#[command(about = "List strings harvested from an analyzed project")]
+pub(crate) struct StringsArgs {
+    pub(crate) project: PathBuf,
+    #[arg(
+        long,
+        help = "Filter by value substring (requires the target binary on disk)"
+    )]
+    pub(crate) name: Option<String>,
+    #[arg(long, help = "Filter by class (url, path, format, selector_like)")]
+    pub(crate) class: Option<String>,
+    #[arg(long, help = "Minimum value length in characters")]
+    pub(crate) min_len: Option<usize>,
+    #[arg(long, help = "Maximum rows to print")]
+    pub(crate) limit: Option<usize>,
+}
+
 pub(crate) fn handle_strings(
     project: PathBuf,
     name_filter: Option<String>,
@@ -309,6 +343,21 @@ pub(crate) fn handle_strings(
     Ok(())
 }
 
+#[derive(Debug, Args)]
+#[group(id = "Xrefs")]
+#[command(about = "Query stored cross-references by direction")]
+pub(crate) struct XrefsArgs {
+    pub(crate) project: PathBuf,
+    #[arg(long, value_parser = parse_address, help = "Target address (0x…); references TO it")]
+    pub(crate) to: Option<u64>,
+    #[arg(long, value_parser = parse_address, help = "Source address (0x…); references FROM it")]
+    pub(crate) from: Option<u64>,
+    #[arg(long, help = "Filter by xref kind (call, branch, data, import, …)")]
+    pub(crate) kind: Option<String>,
+    #[arg(long, help = "Maximum rows to print")]
+    pub(crate) limit: Option<usize>,
+}
+
 pub(crate) fn handle_xrefs(
     project: PathBuf,
     to: Option<u64>,
@@ -419,6 +468,17 @@ pub(crate) fn handle_xrefs(
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Args)]
+#[group(id = "Functions")]
+#[command(about = "List functions discovered in an analyzed project")]
+pub(crate) struct FunctionsArgs {
+    pub(crate) project: PathBuf,
+    #[arg(long, help = "Filter by name substring")]
+    pub(crate) name: Option<String>,
+    #[arg(long, help = "Maximum rows to print")]
+    pub(crate) limit: Option<usize>,
 }
 
 pub(crate) fn handle_functions(
