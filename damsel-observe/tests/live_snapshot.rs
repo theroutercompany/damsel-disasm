@@ -108,6 +108,70 @@ fn snapshot_of_this_process_lists_its_regions_and_a_parked_thread() {
     parked.join().expect("thread ends");
 }
 
+/// The kernel hands `/proc/<pid>/maps` out in pieces, and a process that
+/// maps and unmaps between two of them can print a line that begins
+/// inside the mapping printed before it. Threads of this process do that
+/// here while its map is read. The regions must still come out in order
+/// and apart: the address lookup searches them by start.
+#[test]
+fn a_map_that_changes_while_it_is_read_stays_in_order() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let changers: Vec<_> = (0..4u64)
+        .map(|seed| {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                // Reservations too large for the allocator to keep: each
+                // one is a mapping made and each drop a mapping removed.
+                // The pages are never touched.
+                let mut held: Vec<Vec<u8>> = Vec::new();
+                let mut state = seed + 1;
+                while !stop.load(Ordering::Relaxed) {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let size = (40 << 20) + ((state >> 33) as usize % (64 << 20));
+                    held.push(Vec::with_capacity(size));
+                    if held.len() > 4 {
+                        let at = (state >> 20) as usize % held.len();
+                        held.swap_remove(at);
+                    }
+                    // A thread: a stack mapped, guarded and unmapped.
+                    let _ = std::thread::spawn(|| {}).join();
+                }
+            })
+        })
+        .collect();
+
+    let pid = std::process::id();
+    let mut out_of_order = Vec::new();
+    for _ in 0..3000 {
+        let taken = snapshot(pid).expect("snapshot of this process");
+        if let Some(pair) = taken
+            .regions
+            .windows(2)
+            .find(|pair| pair[0].end > pair[1].start)
+        {
+            out_of_order.push(format!(
+                "{:#x}-{:#x} then {:#x}-{:#x}",
+                pair[0].start, pair[0].end, pair[1].start, pair[1].end
+            ));
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    for changer in changers {
+        changer.join().expect("changer ends");
+    }
+    assert!(
+        out_of_order.is_empty(),
+        "{} of 3000 snapshots had regions out of order, the first: {}",
+        out_of_order.len(),
+        out_of_order[0]
+    );
+}
+
 #[test]
 fn runtime_address_of_a_function_resolves_to_its_symbol_in_the_file() {
     let runtime = damsel_observe_test_anchor as extern "C" fn(u32) -> u32 as usize as u64;

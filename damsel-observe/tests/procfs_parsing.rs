@@ -367,6 +367,94 @@ mod bounded_maps {
         assert_eq!(read.notes.len(), 1, "{:?}", read.notes);
     }
 
+    fn span(start: u64, end: u64) -> String {
+        format!("{start:x}-{end:x} rw-p 00000000 00:00 0\n")
+    }
+
+    fn spans(read: &damsel_observe::procfs::MapsRead) -> Vec<(u64, u64)> {
+        read.regions
+            .iter()
+            .map(|region| (region.start, region.end))
+            .collect()
+    }
+
+    // The kernel hands the map out in pieces of about a page and the
+    // process can map and unmap between two of them, so a line can
+    // begin inside the mapping printed before it. The lines below are
+    // what a process printed whose mapping grew between two pieces.
+    #[test]
+    fn a_mapping_printed_again_after_it_grew_is_kept_once() {
+        let text = format!(
+            "{}{}{}{}",
+            span(0x1000, 0x2000),
+            span(0x7f03_970c_0000, 0x7f03_970c_3000),
+            span(0x7f03_970c_0000, 0x7f03_970c_7000),
+            span(0x7f03_970c_8000, 0x7f03_970c_9000),
+        );
+        let read = read_maps(text.as_bytes(), limits()).expect("reads");
+        assert_eq!(
+            spans(&read),
+            [
+                (0x1000, 0x2000),
+                (0x7f03_970c_0000, 0x7f03_970c_7000),
+                (0x7f03_970c_8000, 0x7f03_970c_9000)
+            ]
+        );
+        assert_eq!(read.notes.len(), 1, "{:?}", read.notes);
+        assert!(
+            read.notes[0].contains("changed while it was read") && read.notes[0].contains("1 line"),
+            "{:?}",
+            read.notes
+        );
+    }
+
+    #[test]
+    fn a_line_that_begins_inside_the_one_before_cuts_it_short() {
+        let text = format!("{}{}", span(0x1000, 0x4000), span(0x2000, 0x6000));
+        let read = read_maps(text.as_bytes(), limits()).expect("reads");
+        assert_eq!(spans(&read), [(0x1000, 0x2000), (0x2000, 0x6000)]);
+        assert_eq!(read.notes.len(), 1, "{:?}", read.notes);
+    }
+
+    #[test]
+    fn a_line_that_begins_before_several_earlier_ones_replaces_them() {
+        let text = format!(
+            "{}{}{}{}{}",
+            span(0x1000, 0x2000),
+            span(0x3000, 0x4000),
+            span(0x5000, 0x6000),
+            span(0x2800, 0x7000),
+            span(0x7000, 0x8000),
+        );
+        let read = read_maps(text.as_bytes(), limits()).expect("reads");
+        assert_eq!(
+            spans(&read),
+            [(0x1000, 0x2000), (0x2800, 0x7000), (0x7000, 0x8000)]
+        );
+        assert_eq!(read.notes.len(), 1, "{:?}", read.notes);
+
+        // Whatever the lines, the regions come out in order and apart:
+        // the address lookup searches them by start.
+        let mut text = String::new();
+        let mut state = 7u64;
+        for _ in 0..900 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let start = (state >> 40) % 4096 * 0x1000;
+            let pages = 1 + (state >> 20) % 64;
+            text.push_str(&span(start, start + pages * 0x1000));
+        }
+        let read = read_maps(text.as_bytes(), limits()).expect("reads");
+        assert!(!read.regions.is_empty());
+        assert!(read.regions.iter().all(|region| region.start < region.end));
+        assert!(
+            read.regions
+                .windows(2)
+                .all(|pair| pair[0].end <= pair[1].start)
+        );
+    }
+
     #[test]
     fn a_map_within_the_limits_reads_as_the_plain_parser_reads_it() {
         let read = read_maps(super::MAPS.as_bytes(), MapsLimits::default()).expect("reads");
