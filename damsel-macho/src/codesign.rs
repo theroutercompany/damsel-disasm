@@ -129,10 +129,11 @@ fn parse_entitlements_plist(xml: &[u8]) -> Vec<Entitlement> {
     let text = String::from_utf8_lossy(xml);
     let mut out = Vec::new();
     let mut rest = text.as_ref();
-    // Nesting depth in `<dict>`/`<array>` containers. The depth of the
-    // first key is the top level (a fragment may omit the outer `<dict>`).
+    // Nesting depth in `<dict>`/`<array>` containers. The top level is
+    // the outer `<dict>` (depth 1), or depth 0 for a fragment whose first
+    // key comes before any container.
     let mut depth = 0usize;
-    let mut top_depth = None;
+    let mut top_depth: Option<usize> = None;
     while let Some((tag, after_tag)) = next_plist_tag(rest) {
         rest = after_tag;
         match tag {
@@ -144,7 +145,7 @@ fn parse_entitlements_plist(xml: &[u8]) -> Vec<Entitlement> {
                 };
                 let key = rest[..end].trim().to_string();
                 rest = &rest[end + "</key>".len()..];
-                if *top_depth.get_or_insert(depth) != depth {
+                if *top_depth.get_or_insert(depth.min(1)) != depth {
                     continue;
                 }
                 let value = match next_plist_tag(rest) {
@@ -171,10 +172,22 @@ fn parse_entitlements_plist(xml: &[u8]) -> Vec<Entitlement> {
 }
 
 /// The next `<…>` tag of `text`: its inner text and the text after it.
-fn next_plist_tag(text: &str) -> Option<(&str, &str)> {
-    let start = text.find('<')?;
-    let end = start + text[start..].find('>')?;
-    Some((text[start + 1..end].trim(), &text[end + 1..]))
+/// A comment and a CDATA section are text, not tags: they are skipped
+/// whole, so markup characters inside them are never read as tags.
+fn next_plist_tag(mut text: &str) -> Option<(&str, &str)> {
+    loop {
+        text = &text[text.find('<')?..];
+        let skipped = [("<!--", "-->"), ("<![CDATA[", "]]>")]
+            .into_iter()
+            .find(|(open, _)| text.starts_with(open));
+        if let Some((open, close)) = skipped {
+            let body = &text[open.len()..];
+            text = &body[body.find(close)? + close.len()..];
+            continue;
+        }
+        let end = text.find('>')?;
+        return Some((text[1..end].trim(), &text[end + 1..]));
+    }
 }
 
 /// Parse a code-signature SuperBlob.

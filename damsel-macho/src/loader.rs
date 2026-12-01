@@ -44,7 +44,7 @@ fn load_from_source(
     bytes_arc: Arc<[u8]>,
 ) -> Result<BinaryImage> {
     let bytes: &[u8] = bytes_arc.as_ref();
-    let (slice, available_slices) = select_slice(bytes)?;
+    let (slice, mut available_slices) = select_slice(bytes)?;
     let slice_range = checked_range(slice.offset, slice.size, bytes.len() as u64)?;
     let slice_bytes = &bytes[slice_range];
     let object_file = object::File::parse(slice_bytes).map_err(|error| {
@@ -75,6 +75,14 @@ fn load_from_source(
 
     let architecture =
         map_selected_architecture(goblin_mach.header.cputype, goblin_mach.header.cpusubtype)?;
+    // A universal-file table can label a slice with another arm64 subtype
+    // than the slice's own header. The header describes the code, so the
+    // selected descriptor takes the architecture read from it.
+    for descriptor in &mut available_slices {
+        if descriptor.selected {
+            descriptor.architecture = architecture;
+        }
+    }
     let endianness = if goblin_mach.little_endian {
         Endianness::Little
     } else {
@@ -82,7 +90,7 @@ fn load_from_source(
     };
     let slice_len = slice_bytes.len() as u64;
     let segments = collect_segments(&object_file, slice_len);
-    let sections = collect_sections(&object_file, slice_len);
+    let sections = collect_sections(&object_file, slice_len, &segments);
     let symbols = collect_symbols(&object_file);
     let mut imports = collect_imports(&object_file, &goblin_mach)?;
     let relocations = collect_relocations(&object_file)?;
@@ -563,7 +571,11 @@ fn collect_segments<'a>(file: &object::File<'a, &'a [u8]>, file_len: u64) -> Vec
         .collect()
 }
 
-fn collect_sections<'a>(file: &object::File<'a, &'a [u8]>, file_len: u64) -> Vec<Section> {
+fn collect_sections<'a>(
+    file: &object::File<'a, &'a [u8]>,
+    file_len: u64,
+    segments: &[Segment],
+) -> Vec<Section> {
     file.sections()
         .map(|section| {
             let (raw_file_offset, raw_file_size) = section.file_range().unwrap_or((0, 0));
@@ -573,12 +585,17 @@ fn collect_sections<'a>(file: &object::File<'a, &'a [u8]>, file_len: u64) -> Vec
             } else {
                 Some(raw_file_offset)
             };
-            let executable = section.kind() == object::SectionKind::Text
-                || matches!(
-                    section.flags(),
-                    SectionFlags::MachO { flags }
-                        if flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS) != 0
-                );
+            // A zerofill section (`__bss`, `__common`, thread-local bss)
+            // has no file bytes. It is never code, whatever its attribute
+            // bits say.
+            let zerofill = section.file_range().is_none();
+            let executable = !zerofill
+                && (section.kind() == object::SectionKind::Text
+                    || matches!(
+                        section.flags(),
+                        SectionFlags::MachO { flags }
+                            if flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS) != 0
+                    ));
 
             Section {
                 segment_name: section
@@ -589,11 +606,11 @@ fn collect_sections<'a>(file: &object::File<'a, &'a [u8]>, file_len: u64) -> Vec
                     .to_string(),
                 name: section.name().unwrap_or_default().to_string(),
                 address: section.address(),
-                // A zerofill section (`__bss`, `__common`, thread-local
-                // bss) has no file bytes: it keeps its VM size. Any other
-                // section is clamped to the bytes the file holds.
-                size: if section.file_range().is_none() {
-                    section.size()
+                // A zerofill section keeps its VM size, up to the end of
+                // the segment that holds its address. Any other section
+                // is clamped to the bytes the file holds.
+                size: if zerofill {
+                    zerofill_size(section.address(), section.size(), segments)
                 } else {
                     section.size().min(file_size)
                 },
@@ -604,6 +621,22 @@ fn collect_sections<'a>(file: &object::File<'a, &'a [u8]>, file_len: u64) -> Vec
             }
         })
         .collect()
+}
+
+/// VM size of a zerofill section at `address`: its declared size, cut at
+/// the end of the segment that holds `address`, and 0 outside every
+/// segment.
+fn zerofill_size(address: u64, size: u64, segments: &[Segment]) -> u64 {
+    segments
+        .iter()
+        .filter_map(|segment| {
+            let end = segment.address.checked_add(segment.size)?;
+            (segment.address..end)
+                .contains(&address)
+                .then(|| size.min(end - address))
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 fn clamped_file_size(file_offset: u64, file_size: u64, file_len: u64) -> u64 {
@@ -661,10 +694,14 @@ fn collect_imports<'a>(
     file: &object::File<'a, &'a [u8]>,
     macho: &goblin::mach::MachO<'_>,
 ) -> Result<Vec<Import>> {
-    // An import without a library ordinal: in a flat-namespace image
-    // (no `MH_TWOLEVEL`) it names no library, so it gets the flat-lookup
-    // name and not the first linked library.
-    let dylib_fallback = if macho.header.flags & goblin::mach::header::MH_TWOLEVEL == 0 {
+    // An import without a library ordinal: in a linked flat-namespace
+    // image (`MH_DYLDLINK` without `MH_TWOLEVEL`) it names no library, so
+    // it gets the flat-lookup name and not the first linked library. An
+    // object file is not linked and keeps the old fallback.
+    let flags = macho.header.flags;
+    let flat_namespace = flags & goblin::mach::header::MH_DYLDLINK != 0
+        && flags & goblin::mach::header::MH_TWOLEVEL == 0;
+    let dylib_fallback = if flat_namespace {
         FLAT_LOOKUP_DYLIB
     } else {
         macho.libs.iter().skip(1).next().copied().unwrap_or("")
