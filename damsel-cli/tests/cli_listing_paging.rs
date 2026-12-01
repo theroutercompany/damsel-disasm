@@ -9,11 +9,9 @@
 //! the bytes the two print.
 //!
 //! No test uses a demangler of the host: `PATH` is a directory that is
-//! empty or holds a fake `llvm-cxxfilt` written by the test. The C++
-//! names of the synthetic project are real mangled names and the fake
-//! prints their real readable forms, so no expectation depends on how
-//! (or whether) C++ names are demangled: the two paths must agree either
-//! way.
+//! empty or holds a fake `llvm-cxxfilt` written by the test. No expected
+//! value holds a readable C++ name: with or without a C++ demangler the
+//! two paths must agree, and that is what the tests compare.
 
 use assert_cmd::Command;
 use damsel_project::nav::{self, NameKind, XrefTarget};
@@ -1230,17 +1228,19 @@ fn synthetic_project_pages_and_filters_agree() {
             ["function:0x1000000", "function:0x900", "function:0x9000"],
             "{body}"
         );
-        // Readable C++ names match, in one list.
-        let body = case.json(mode, &["search", "foo(int)", "--kind", "function"]);
+        // A name is also found through its readable form: this text is in
+        // the readable Swift name only.
+        let body = case.json(
+            mode,
+            &["search", "SwiftSample.public", "--kind", "function"],
+        );
         let names: Vec<&str> = body["results"]
             .as_array()
             .unwrap()
             .iter()
             .map(|row| row["name"].as_str().unwrap())
             .collect();
-        if cfg!(unix) {
-            assert_eq!(names, ["__Z3fooi", "_Afoo(int)"], "{body}");
-        }
+        assert_eq!(names, ["_$s17DamselSwiftSample9publicAddyS2iF"], "{body}");
     }
 
     // An index built in one go from the annotated project agrees too.
