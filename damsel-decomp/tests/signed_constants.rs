@@ -109,3 +109,12 @@ fn positive_constants_are_unchanged() {
     assert_relation(&x86_condition_line(&CMP_EAX_5, JL), "eax < 0x5");
     assert_relation(&x86_condition_line(&CMP_EAX_5, JE), "eax == 0x5");
 }
+
+#[test]
+fn equality_of_unknown_width_keeps_the_sign() {
+    // cmp dword ptr [rdi], -1; je. With no known width the literal
+    // cannot be truncated, so equality follows the signed form too.
+    let line = x86_condition_line(&[0x83, 0x3f, 0xff], JE);
+    assert!(!line.contains("0xffffffffffffffff"), "{line}");
+    assert!(line.contains("== -1"), "{line}");
+}
