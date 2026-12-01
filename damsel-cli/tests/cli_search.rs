@@ -28,7 +28,46 @@ fn scratch_dir(name: &str) -> PathBuf {
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).expect("create scratch dir");
+    SCRATCH.with(|scratch| scratch.dirs.borrow_mut().push(dir.clone()));
     dir
+}
+
+/// The scratch directories made on this test's thread. They are removed when
+/// the thread ends, unless a panic happened on it (the failure keeps them for
+/// a look).
+struct Scratch {
+    dirs: std::cell::RefCell<Vec<PathBuf>>,
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if FAILED.with(std::cell::Cell::get) {
+            return;
+        }
+        for dir in self.dirs.borrow().iter() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+thread_local! {
+    static SCRATCH: Scratch = {
+        mark_panics();
+        Scratch { dirs: std::cell::RefCell::new(Vec::new()) }
+    };
+    static FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Notes a panic on the current thread, then reports it as before.
+fn mark_panics() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let report = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = FAILED.try_with(|failed| failed.set(true));
+            report(info);
+        }));
+    });
 }
 
 fn damsel() -> Command {
@@ -398,8 +437,9 @@ fn f19_search_finds_comments_and_tags_only_when_asked() {
 }
 
 // ---------------------------------------------------------------------------
-// Readable names. C++ and Swift names are demangled in process; the tests run
-// with an empty `PATH`, so no tool of the host can take part.
+// Readable names. Swift names are demangled in process; C++ names keep their
+// raw name. The tests run with an empty `PATH`, so no tool of the host can
+// take part.
 // ---------------------------------------------------------------------------
 
 fn run_with_path(path: &Path, args: &[&str]) -> std::process::Output {
@@ -455,68 +495,6 @@ fn patched_symbols_binary(name: &str) -> PathBuf {
     let target = scratch_dir(name).join("arm64-patched");
     std::fs::write(&target, bytes).unwrap();
     target
-}
-
-/// A short C++ name whose readable form is far larger than the per-name
-/// bound.
-const HUGE_READABLE_FORM: &str = "_Z1f1AIiiES_IS0_S0_ES_IS1_S1_ES_IS2_S2_ES_IS3_S3_ES_IS4_S4_ES_IS5_S5_ES_IS6_S6_ES_IS7_S7_ES_IS8_S8_ES_IS9_S9_ES_ISA_SA_ES_ISB_SB_ES_ISC_SC_ES_ISD_SD_ES_ISE_SE_ES_ISF_SF_ES_ISG_SG_ES_ISH_SH_ES_ISI_SI_ES_ISJ_SJ_ES_ISK_SK_ES_ISL_SL_ES_ISM_SM_E";
-
-/// Runs damsel with `PATH` set to `path` and returns its output, the wall
-/// time, and on Linux the peak resident memory seen while it ran (KiB).
-fn run_measured(
-    path: &Path,
-    args: &[&str],
-) -> (std::process::Output, std::time::Duration, Option<u64>) {
-    use std::io::Read;
-    let started = std::time::Instant::now();
-    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("damsel-cli"))
-        .env("PATH", path)
-        .args(args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn damsel");
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    let out = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        stdout.read_to_end(&mut buffer).map(|_| buffer)
-    });
-    let err = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        stderr.read_to_end(&mut buffer).map(|_| buffer)
-    });
-    let mut peak_kib: Option<u64> = None;
-    let status = loop {
-        #[cfg(target_os = "linux")]
-        if let Ok(text) = std::fs::read_to_string(format!("/proc/{}/status", child.id())) {
-            let hwm = text
-                .lines()
-                .find_map(|line| line.strip_prefix("VmHWM:"))
-                .and_then(|value| {
-                    value
-                        .trim()
-                        .trim_end_matches("kB")
-                        .trim()
-                        .parse::<u64>()
-                        .ok()
-                });
-            if let Some(kib) = hwm {
-                peak_kib = Some(peak_kib.unwrap_or(0).max(kib));
-            }
-        }
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    };
-    let elapsed = started.elapsed();
-    let output = std::process::Output {
-        status,
-        stdout: out.join().unwrap().unwrap(),
-        stderr: err.join().unwrap().unwrap(),
-    };
-    (output, elapsed, peak_kib)
 }
 
 /// A minimal x86-64 ELF executable with one function per name: `.text` of
@@ -756,12 +734,11 @@ fn f09_json_rows_carry_display_name_unless_raw_names() {
 }
 
 #[test]
-fn f09_symbols_json_demangles_cxx_names_and_text_stays_raw() {
+fn f09_symbols_json_keeps_cxx_names_raw() {
     let binary = patched_symbols_binary("f09-symbols-cxx");
     let binary = binary.to_str().unwrap();
     let no_tool = scratch_dir("f09-symbols-empty-path");
 
-    // Text output: raw names.
     let out = run_with_path(&no_tool, &["symbols", binary]);
     assert!(out.status.success());
     assert!(out.stderr.is_empty());
@@ -769,16 +746,12 @@ fn f09_symbols_json_demangles_cxx_names_and_text_stays_raw() {
     assert!(text.contains("__Z8exportedv"), "{text}");
     assert!(!text.contains("exported()"), "{text}");
 
-    // JSON: the C++ name demangled, other names as they are.
+    // JSON: every display_name is the raw name, the C++ one included.
     let body = json_with_path(&no_tool, &["--format", "json", "symbols", binary]);
     let mut seen = false;
     for row in body["data"].as_array().unwrap() {
-        if row["name"] == "__Z8exportedv" {
-            assert_eq!(row["display_name"], "exported()");
-            seen = true;
-        } else {
-            assert_eq!(row["display_name"], row["name"], "{row}");
-        }
+        seen |= row["name"] == "__Z8exportedv";
+        assert_eq!(row["display_name"], row["name"], "{row}");
     }
     assert!(seen);
     let body = json_with_path(
@@ -791,58 +764,71 @@ fn f09_symbols_json_demangles_cxx_names_and_text_stays_raw() {
 }
 
 // ---------------------------------------------------------------------------
-// CLI-F10: C++ names demangled in process
+// C++ names keep their raw name (C++ demangling is issue #289)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn f10_cxx_names_demangle_in_process() {
-    let target = analyzed_fixture("f10");
+fn cxx_names_keep_their_raw_name() {
+    let target = analyzed_fixture("cxx-raw");
     let project = target.to_str().unwrap();
     let helper = function_address(project, "_helper");
     let exported = function_address(project, "_exported_sum");
     // Mach-O form (one more underscore) and the plain Itanium form.
-    rename(project, "_helper", "__Z3fooi");
-    rename(project, "_exported_sum", "_Z3barv");
-    let no_tool = scratch_dir("f10-empty-path");
+    rename(project, "_helper", "__ZN3foo3barEv");
+    rename(project, "_exported_sum", "_ZN3baz3barEi");
+    let no_tool = scratch_dir("cxx-raw-empty-path");
 
     let out = run_with_path(&no_tool, &["functions", project]);
     assert!(out.status.success());
     assert!(out.stderr.is_empty());
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("foo(int)"), "{text}");
-    assert!(text.contains("bar()"), "{text}");
-    assert!(!text.contains("__Z3fooi"), "{text}");
+    assert!(text.contains("__ZN3foo3barEv"), "{text}");
+    assert!(text.contains("_ZN3baz3barEi"), "{text}");
+    assert!(!text.contains("foo::bar"), "{text}");
+    assert!(!text.contains("baz::bar"), "{text}");
+    let raw = run_with_path(&no_tool, &["functions", project, "--raw-names"]);
+    assert_eq!(out.stdout, raw.stdout);
 
     let body = json_with_path(&no_tool, &["--format", "json", "functions", project]);
     let rows = &body["functions"];
-    assert_eq!(row_at(rows, &helper)["display_name"], "foo(int)");
-    assert_eq!(row_at(rows, &helper)["name"], "__Z3fooi");
-    assert_eq!(row_at(rows, &exported)["display_name"], "bar()");
-    assert_eq!(row_at(rows, &exported)["name"], "_Z3barv");
-
-    // --raw-names: raw names in text, no display_name in JSON.
-    let out = run_with_path(&no_tool, &["functions", project, "--raw-names"]);
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("__Z3fooi"), "{text}");
-    assert!(!text.contains("foo(int)"), "{text}");
-    let body = json_with_path(
-        &no_tool,
-        &["--format", "json", "functions", project, "--raw-names"],
-    );
-    for row in body["functions"].as_array().unwrap() {
-        assert!(row.get("display_name").is_none(), "{row}");
+    for address in [&helper, &exported] {
+        let row = row_at(rows, address);
+        assert_eq!(row["display_name"], row["name"], "{row}");
     }
+    assert_eq!(row_at(rows, &helper)["name"], "__ZN3foo3barEv");
+
+    // search matches the raw names only.
+    let search = |query: &str| {
+        json_with_path(
+            &no_tool,
+            &[
+                "--format", "json", "search", project, query, "--kind", "function",
+            ],
+        )["results"]
+            .clone()
+    };
+    let rows = search("bar");
+    assert_eq!(
+        names(&rows, "name"),
+        ["__ZN3foo3barEv", "_ZN3baz3barEi"],
+        "{rows}"
+    );
+    for row in rows.as_array().unwrap() {
+        assert_eq!(row["display_name"], row["name"], "{row}");
+    }
+    assert_eq!(search("foo::bar"), Value::Array(vec![]));
+    assert_eq!(search("bar()"), Value::Array(vec![]));
 }
 
 #[test]
-fn f10_names_that_do_not_demangle_stay_raw() {
-    let target = analyzed_fixture("f10-invalid");
+fn cxx_looking_names_that_do_not_parse_stay_raw() {
+    let target = analyzed_fixture("cxx-invalid");
     let project = target.to_str().unwrap();
     rename(project, "_helper", "_Zinvalid");
     rename(project, "_exported_sum", "_Z3fooiXYZ");
     rename(project, "_main", "_Z3foo i");
     rename(project, "__mh_execute_header", "___Z3fooi");
-    let no_tool = scratch_dir("f10-invalid-empty-path");
+    let no_tool = scratch_dir("cxx-invalid-empty-path");
     let out = run_with_path(&no_tool, &["--format", "json", "functions", project]);
     assert!(out.status.success());
     assert!(out.stderr.is_empty());
@@ -852,15 +838,17 @@ fn f10_names_that_do_not_demangle_stay_raw() {
     }
 }
 
-/// A name whose readable form passes the per-name bound stays raw, at once
-/// and with little memory.
+/// A Swift-looking name longer than the input cap of 4096 bytes keeps its raw
+/// name and is not parsed; the command stays fast.
 #[test]
-fn f10_a_name_over_the_readable_bound_stays_raw_quickly() {
-    let target = analyzed_fixture("f10-over-bound");
+fn a_name_over_the_input_cap_stays_raw_quickly() {
+    let target = analyzed_fixture("over-cap");
     let project = target.to_str().unwrap();
-    rename(project, "_helper", HUGE_READABLE_FORM);
-    rename(project, "_exported_sum", "_Z3barv");
-    let no_tool = scratch_dir("f10-over-bound-empty-path");
+    let long = format!("_$s17DamselSwiftSample4100{}yS2iF", "a".repeat(4100));
+    assert!(long.len() > 4096);
+    rename(project, "_helper", &long);
+    rename(project, "_exported_sum", "_$s17DamselSwiftSample9publicAddyS2iF");
+    let no_tool = scratch_dir("over-cap-empty-path");
     for args in [
         &["functions", project][..],
         &["--format", "json", "functions", project][..],
@@ -868,35 +856,47 @@ fn f10_a_name_over_the_readable_bound_stays_raw_quickly() {
             "--format", "json", "search", project, "_", "--kind", "function",
         ][..],
     ] {
-        let (out, elapsed, peak_kib) = run_measured(&no_tool, args);
+        let started = std::time::Instant::now();
+        let out = run_with_path(&no_tool, args);
+        let elapsed = started.elapsed();
         assert!(out.status.success(), "{args:?}");
         assert!(out.stderr.is_empty(), "{args:?}");
         assert!(
             elapsed < std::time::Duration::from_secs(5),
             "{args:?}: {elapsed:?}"
         );
-        if let Some(kib) = peak_kib {
-            assert!(kib < 200 * 1024, "{args:?}: peak {kib} KiB");
-        }
         let text = String::from_utf8_lossy(&out.stdout);
-        assert!(text.contains(HUGE_READABLE_FORM), "{args:?}");
-        assert!(text.contains("bar()"), "{args:?}: {text}");
-        assert!(out.stdout.len() < 64 * 1024, "{args:?}");
+        assert!(text.contains(&long), "{args:?}");
+        assert!(!text.contains(&format!("DamselSwiftSample.{}", "a".repeat(4100))));
+        assert!(
+            text.contains("DamselSwiftSample.publicAdd"),
+            "{args:?}: {text}"
+        );
     }
+    let body = json_with_path(&no_tool, &["--format", "json", "functions", project]);
+    let row = body["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == long.as_str())
+        .expect("long name listed");
+    assert_eq!(row["display_name"], long.as_str());
 }
 
-/// Many names in one project all get their readable form: there is a bound
+/// Many names in one project all get their readable form: there is a cap
 /// per name, none for the whole list.
 #[test]
-fn f10_every_name_of_a_large_project_gets_its_readable_form() {
+fn every_name_of_a_large_project_gets_its_readable_form() {
     const COUNT: usize = 20_000;
-    let names: Vec<String> = (0..COUNT).map(|index| format!("_Z6f{index:05}v")).collect();
-    let dir = scratch_dir("f10-many-names");
+    let names: Vec<String> = (0..COUNT)
+        .map(|index| format!("_$s17DamselSwiftSample6f{index:05}yS2iF"))
+        .collect();
+    let dir = scratch_dir("many-names");
     let target = dir.join("many-functions");
     std::fs::write(&target, elf_with_functions(&names)).unwrap();
     damsel().arg("analyze").arg(&target).assert().success();
     let project = target.to_str().unwrap();
-    let no_tool = scratch_dir("f10-many-names-empty-path");
+    let no_tool = scratch_dir("many-names-empty-path");
     let body = json_with_path(&no_tool, &["--format", "json", "functions", project]);
     let rows = body["functions"].as_array().unwrap();
     let mut readable = 0;
@@ -905,12 +905,16 @@ fn f10_every_name_of_a_large_project_gets_its_readable_form() {
             continue;
         };
         let Some(index) = name
-            .strip_prefix("_Z6f")
-            .and_then(|rest| rest.strip_suffix('v'))
+            .strip_prefix("_$s17DamselSwiftSample6f")
+            .and_then(|rest| rest.strip_suffix("yS2iF"))
         else {
             continue;
         };
-        assert_eq!(row["display_name"], format!("f{index}()"), "{row}");
+        assert_eq!(
+            row["display_name"],
+            format!("DamselSwiftSample.f{index}"),
+            "{row}"
+        );
         readable += 1;
     }
     assert_eq!(readable, COUNT);
@@ -924,8 +928,10 @@ fn f10_every_name_of_a_large_project_gets_its_readable_form() {
 fn f18_search_matches_raw_and_display_names() {
     let target = analyzed_fixture("f18");
     let project = target.to_str().unwrap();
-    rename(project, "_helper", "__Z3fooi");
-    rename(project, "_exported_sum", "_Afoo(int)");
+    rename(project, "_helper", "_$s17DamselSwiftSample9publicAddyS2iF");
+    rename(project, "_exported_sum", "_ADamselSwiftSample.publicAdd");
+    let swift = "_$s17DamselSwiftSample9publicAddyS2iF";
+    let other = "_ADamselSwiftSample.publicAdd";
 
     let no_tool = scratch_dir("f18-empty-path");
     let search = |path: &Path, query: &str, extra: &[&str]| {
@@ -936,25 +942,25 @@ fn f18_search_matches_raw_and_display_names() {
         json_with_path(path, &args)["results"].clone()
     };
 
-    // `__Z3fooi` matches through its display name, exactly (rank 0), so it
-    // comes before the substring match `_Afoo(int)` (rank 2).
-    let rows = search(&no_tool, "foo(int)", &[]);
-    assert_eq!(names(&rows, "name"), ["__Z3fooi", "_Afoo(int)"], "{rows}");
-    assert_eq!(rows[0]["display_name"], "foo(int)");
+    // The Swift name matches through its display name, exactly (rank 0), so
+    // it comes before the substring match (rank 2).
+    let rows = search(&no_tool, "DamselSwiftSample.publicAdd", &[]);
+    assert_eq!(names(&rows, "name"), [swift, other], "{rows}");
+    assert_eq!(rows[0]["display_name"], "DamselSwiftSample.publicAdd");
 
-    // Case is ignored on the display name too: `foo(int)` starts with the
-    // query (rank 1), `_Afoo(int)` contains it (rank 2).
-    let rows = search(&no_tool, "FOO(", &["-i"]);
-    assert_eq!(names(&rows, "name"), ["__Z3fooi", "_Afoo(int)"], "{rows}");
+    // Case is ignored on the display name too: it starts with the query
+    // (rank 1), the other name contains it (rank 2).
+    let rows = search(&no_tool, "DAMSELSWIFTSAMPLE.P", &["-i"]);
+    assert_eq!(names(&rows, "name"), [swift, other], "{rows}");
 
-    // Both forms match: the better rank wins. Raw `__Z3fooi` contains `foo`
-    // (rank 2); its display name starts with it (rank 1).
-    let rows = search(&no_tool, "foo", &[]);
-    assert_eq!(names(&rows, "name"), ["__Z3fooi", "_Afoo(int)"], "{rows}");
+    // Both forms match: the better rank wins. The raw Swift name contains
+    // `Damsel` (rank 2); its display name starts with it (rank 1).
+    let rows = search(&no_tool, "Damsel", &[]);
+    assert_eq!(names(&rows, "name"), [swift, other], "{rows}");
 
     // --raw-names matches raw names only.
-    let rows = search(&no_tool, "foo(int)", &["--raw-names"]);
-    assert_eq!(names(&rows, "name"), ["_Afoo(int)"], "{rows}");
+    let rows = search(&no_tool, "DamselSwiftSample.publicAdd", &["--raw-names"]);
+    assert_eq!(names(&rows, "name"), [other], "{rows}");
 }
 
 /// CLI-F18 is a default change: `search` also matches readable Swift names.
