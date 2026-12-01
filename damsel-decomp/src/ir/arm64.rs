@@ -335,11 +335,8 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                 // Pointer-authentication sign/verify and branch targets:
                 // LR transform only, no dataflow effect on the modeled
                 // function body — the standard decompiler treatment (and
-                // the arm64e entry marker). Provenance keeps the site.
-                statements.push(IrStatement::Assign {
-                    destination: "_nop".to_string(),
-                    expression: IrExpr::Value(IrValue::Const(0)),
-                });
+                // the arm64e entry marker). The marker keeps the site.
+                statements.push(super::elided_marker(&lower, site));
             }
             "blr" | "blraa" | "blraaz" | "blrab" | "blrabz" => {
                 // Indirect call through a register (arm64e-authenticated

@@ -126,6 +126,24 @@ fn operands_at_branch(
     let opaque = has_unknown_leaf(flags_expression);
     let mut state = FlagOperands::Live;
     for (index, statement) in later.iter().enumerate() {
+        // An instruction left out of the body writes no register, except
+        // that signing and authenticating change the link register.
+        if let Some((mnemonic, _)) = crate::ir::elided_instruction(statement) {
+            let signs_link_register = mnemonic.starts_with("pac") || mnemonic.starts_with("aut");
+            if signs_link_register
+                && operands
+                    .iter()
+                    .any(|operand| matches!(*operand, "lr" | "x30" | "w30"))
+            {
+                return FlagOperands::Dead;
+            }
+            if let (true, FlagOperands::Result(register)) = (signs_link_register, &state) {
+                if matches!(register.as_str(), "lr" | "x30" | "w30") {
+                    return FlagOperands::Dead;
+                }
+            }
+            continue;
+        }
         let (destination, stores_result) = match statement {
             IrStatement::Assign {
                 destination,

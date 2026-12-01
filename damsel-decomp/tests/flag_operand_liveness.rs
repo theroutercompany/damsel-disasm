@@ -197,3 +197,22 @@ fn instruction_with_unlisted_register_writes_ends_the_condition() {
         );
     }
 }
+#[test]
+fn link_register_signing_ends_a_condition_on_the_link_register() {
+    const CMP_X30_X1: [u8; 4] = [0xdf, 0x03, 0x01, 0xeb]; // cmp x30, x1
+    const CMP_X0_X1: [u8; 4] = [0x1f, 0x00, 0x01, 0xeb]; // cmp x0, x1
+    const PACIASP: [u8; 4] = [0x3f, 0x23, 0x03, 0xd5]; // paciasp
+    const AUTIASP: [u8; 4] = [0xbf, 0x23, 0x03, 0xd5]; // autiasp
+    const AUTIBSP: [u8; 4] = [0xff, 0x23, 0x03, 0xd5]; // autibsp
+    const NOP: [u8; 4] = [0x1f, 0x20, 0x03, 0xd5]; // nop
+    for signing in [PACIASP, AUTIASP, AUTIBSP] {
+        let line = arm64_condition_line(&[CMP_X30_X1, signing], B_EQ);
+        assert!(line.contains("flags:"), "{line}");
+        // Other registers are not affected.
+        let line = arm64_condition_line(&[CMP_X0_X1, signing], B_EQ);
+        assert!(line.contains("x0 == x1"), "{line}");
+    }
+    // A no-op changes nothing.
+    let line = arm64_condition_line(&[CMP_X30_X1, NOP], B_EQ);
+    assert!(line.contains("lr == x1"), "{line}");
+}
