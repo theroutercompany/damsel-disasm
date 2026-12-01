@@ -85,3 +85,42 @@ fn arguments_past_x7_are_marked_as_on_the_stack() {
         lines.join("\n")
     );
 }
+
+#[test]
+fn stub_without_a_selector_keeps_its_form() {
+    for stub in [
+        "_objc_msgSend",
+        "_objc_msgSendSuper2",
+        "_objc_msgSendSuper2$init",
+    ] {
+        let lines = lines(&LOAD_THEN_SEND, 0x1004, stub);
+        assert!(
+            has(&lines, &format!("objc:{stub}(x0, x1);")),
+            "{}",
+            lines.join("\n")
+        );
+    }
+}
+
+#[test]
+fn selector_that_does_not_print_as_one_keeps_its_form() {
+    for stub in [
+        "_objc_msgSend$",
+        "_objc_msgSend$a b:",
+        "_objc_msgSend$:x",
+        "_objc_msgSend$]; f(:",
+    ] {
+        let lines = lines(&LOAD_THEN_SEND, 0x1004, stub);
+        assert!(
+            has(&lines, &format!("objc:{stub}(x0, x1);")),
+            "{}",
+            lines.join("\n")
+        );
+    }
+}
+
+#[test]
+fn unnamed_keyword_after_the_first_is_kept() {
+    let lines = lines(&LOAD_THEN_SEND, 0x1004, "_objc_msgSend$at::");
+    assert!(has(&lines, "[x0 at:arg2 :arg3];"), "{}", lines.join("\n"));
+}

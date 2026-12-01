@@ -784,7 +784,10 @@ fn render_statement(statement: &IrStatement) -> (String, Vec<String>) {
             IrCallTarget::Named { name, .. } => (format!("{name}();"), Vec::new()),
             IrCallTarget::Register(register) => (format!("call_via_{register}();"), Vec::new()),
             IrCallTarget::Unknown(via) if via.starts_with("objc:") => {
-                (format!("{via}(x0, x1);"), Vec::new())
+                match objc_message_send(via) {
+                    Some(send) => (send, Vec::new()),
+                    None => (format!("{via}(x0, x1);"), Vec::new()),
+                }
             }
             IrCallTarget::Unknown(via) => (
                 format!("call_unknown({via});"),
@@ -796,6 +799,42 @@ fn render_statement(statement: &IrStatement) -> (String, Vec<String>) {
             vec![format!("no v1 semantics for `{mnemonic}`")],
         ),
     }
+}
+
+/// The message send a call through a selector stub makes, as text:
+/// `[x0 setName:x2 age:x3];`. The stub is `_objc_msgSend$<selector>`;
+/// it loads the selector itself, the receiver is in `x0`, and each
+/// colon of the selector takes one argument, `x2` first. Arguments are
+/// read as integer registers (a floating-point or struct argument is
+/// passed elsewhere), and those past `x7` are on the stack. `None` for
+/// any other name, among them the variants whose receiver is not `x0`.
+fn objc_message_send(via: &str) -> Option<String> {
+    let selector = via.strip_prefix("objc:_objc_msgSend$")?;
+    let printable = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+    };
+    let register = |name: String| render_expr(&IrExpr::Value(IrValue::Register(name)));
+    let receiver = register("x0".to_string());
+    let Some(keywords) = selector.strip_suffix(':') else {
+        return printable(selector).then(|| format!("[{receiver} {selector}];"));
+    };
+    let mut send = format!("[{receiver}");
+    for (index, keyword) in keywords.split(':').enumerate() {
+        // `a::` is a selector too: a part after the first may be empty.
+        if !(printable(keyword) || index > 0 && keyword.is_empty()) {
+            return None;
+        }
+        let argument = match index {
+            0..=5 => register(format!("x{}", index + 2)),
+            _ => "/* stack */".to_string(),
+        };
+        send.push_str(&format!(" {keyword}:{argument}"));
+    }
+    send.push_str("];");
+    Some(send)
 }
 
 fn render_terminator(
