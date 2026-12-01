@@ -4,8 +4,10 @@
 //! one thread. `image::PROJECT_LOADS` counts the loads of that thread.
 
 use super::image::PROJECT_LOADS;
+use super::project_images::{MAX_PROJECT_IMAGES, ProjectImages};
 use super::{
-    AppState, ImageStore, project_cfg, project_pseudocode, project_resolve, project_strings,
+    AppState, ImageStore, bind_project, project_cfg, project_pseudocode, project_resolve,
+    project_strings,
 };
 use crate::output::{OutputFormat, OutputSettings};
 use axum::extract::{Path, Query, State};
@@ -16,11 +18,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-/// The state of a server started without `--project`.
+/// The state of a server started without `--project`. The tests ask for a
+/// binary as soon as they wrote it, so this server keeps the image of a
+/// file that changed just now; `project_images` tests that a server does
+/// not.
 fn unbound_state() -> AppState {
     AppState {
         store: Arc::new(ImageStore::new()),
         project: Arc::new(serde_json::Value::Null),
+        project_images: Arc::new(ProjectImages::without_settle_time()),
     }
 }
 
@@ -263,4 +269,57 @@ fn a_changed_file_is_loaded_again_and_the_answer_follows_it() {
     let last = strings(&state, &project);
     assert_eq!(loads() - before, 1);
     assert!(has(&last, NEW_TEXT), "{}", text(&last));
+}
+
+/// The server keeps `MAX_PROJECT_IMAGES` projects: one more drops the
+/// least recently used, which is loaded again when it is asked for.
+#[test]
+fn the_least_recently_used_project_is_loaded_again() {
+    let state = unbound_state();
+    let bytes = fixture("elf-x86_64-sample");
+    let projects: Vec<Project> = (0..=MAX_PROJECT_IMAGES)
+        .map(|n| Project::new(&format!("bound-{n}"), "elf-x86_64-sample", &bytes))
+        .collect();
+    let ask = |project: &Project| {
+        let answer = resolve(&state, project, "0x2012d0");
+        assert_eq!(answer.0, StatusCode::OK, "{}", text(&answer));
+        answer
+    };
+
+    let before = loads();
+    let cold: Vec<Answer> = projects.iter().map(ask).collect();
+    assert_eq!(loads() - before, projects.len() as u64);
+    // Every project but the first is kept.
+    let warm: Vec<Answer> = projects.iter().skip(1).map(ask).collect();
+    assert_eq!(loads() - before, projects.len() as u64);
+    assert_eq!(cold[1..], warm[..]);
+    assert_eq!(ask(&projects[0]), cold[0]);
+    assert_eq!(loads() - before, projects.len() as u64 + 1);
+}
+
+/// A server bound to a project answers that project from the image it
+/// loaded when it started: no request loads the binary again, and the
+/// answers are those of a server that is not bound.
+#[test]
+fn a_bound_project_is_answered_from_its_image() {
+    for (name, function, address) in [
+        ("arm64-symbolized", "_main", "0x1000004b8"),
+        ("elf-x86_64-sample", "sum_to", "0x2012d0"),
+    ] {
+        let mut project = Project::new(&format!("pinned-{name}"), name, &fixture(name));
+        let unbound = every_route(&unbound_state(), &project, function, address);
+
+        let store = ImageStore::new();
+        let bound = bind_project(&store, std::path::Path::new(&project.id)).expect("bind");
+        // The id of a bound project is its full path.
+        project.id = bound["id"].as_str().expect("project id").to_string();
+        let state = AppState {
+            store: Arc::new(store),
+            project: Arc::new(bound),
+            project_images: Arc::new(ProjectImages::without_settle_time()),
+        };
+        let before = loads();
+        assert_eq!(every_route(&state, &project, function, address), unbound);
+        assert_eq!(loads() - before, 0, "{name}");
+    }
 }

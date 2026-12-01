@@ -115,7 +115,7 @@ impl ServedImage {
 
     /// The image of a project that was analysed from an ELF file; `None`
     /// for any other project.
-    pub(super) fn elf_of_project(project_dir: &Path) -> Result<Option<Self>, CliRunError> {
+    fn elf_of_project(project_dir: &Path) -> Result<Option<Self>, CliRunError> {
         #[cfg(test)]
         PROJECT_LOADS.with(|loads| loads.set(loads.get() + 1));
         let Some(crate::ProjectImageSource::File(target)) =
