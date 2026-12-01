@@ -99,6 +99,7 @@ pub fn build_ssa(function: &IrFunction) -> SsaReport {
                 IrStatement::Load {
                     destination,
                     address,
+                    ..
                 } => {
                     *defs.entry(destination.clone()).or_insert(0) += 1;
                     read_registers(address, &mut |r| {
@@ -106,7 +107,7 @@ pub fn build_ssa(function: &IrFunction) -> SsaReport {
                         use_blocks.entry(r.to_string()).or_default().push(block.id);
                     });
                 }
-                IrStatement::Store { address, value } => {
+                IrStatement::Store { address, value, .. } => {
                     for expr in [address, value] {
                         read_registers(expr, &mut |r| {
                             *uses.entry(r.to_string()).or_insert(0) += 1;
@@ -230,6 +231,7 @@ fn rename_statement(
         IrStatement::Load {
             destination,
             address,
+            access,
         } => {
             let version = versions.entry(destination.clone()).or_insert(0);
             *version += 1;
@@ -237,11 +239,17 @@ fn rename_statement(
             IrStatement::Load {
                 destination: renamed_dest,
                 address: rename_expr(address, versions, false),
+                access: *access,
             }
         }
-        IrStatement::Store { address, value } => IrStatement::Store {
+        IrStatement::Store {
+            address,
+            value,
+            access,
+        } => IrStatement::Store {
             address: rename_expr(address, versions, false),
             value: rename_expr(value, versions, false),
+            access: *access,
         },
         other => other.clone(),
     }

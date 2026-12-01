@@ -1,6 +1,6 @@
 use super::{
     IrBinOp, IrBlock, IrCallTarget, IrCondition, IrExpr, IrFunction, IrStatement, IrTerminator,
-    IrValue, memory_expr_from, operand_expr, register_of,
+    IrValue, MemAccess, memory_expr_from, operand_expr, register_of,
 };
 use damsel_core::{DecodedInstruction, Operand};
 
@@ -63,6 +63,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                     statements.push(IrStatement::Load {
                         destination: temp.to_string(),
                         address: address.clone(),
+                        access: MemAccess::UNKNOWN,
                     });
                     statements.push(IrStatement::Store {
                         address,
@@ -71,6 +72,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                             lhs: Box::new(IrExpr::Value(IrValue::Register(temp.to_string()))),
                             rhs: Box::new(value),
                         },
+                        access: MemAccess::UNKNOWN,
                     });
                     return;
                 }
@@ -124,18 +126,20 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                 }
             }
             "stp" | "stp.nu" => {
-                // Pair store: reg1 at [base+d], reg2 at [base+d+8].
+                // Pair store: reg1 at [base+d], reg2 at [base+d+width].
                 // The pre-index writeback's sp adjustment is tracked by
                 // the stack-frame analyzer via the explicit sub/add sp.
                 if let Some(IrExpr::AddrOf { base, displacement }) = memory_expr(instruction) {
                     for (index, operand) in instruction.operands.iter().take(2).enumerate() {
                         if let Some(register) = register_of(operand) {
+                            let access = register_access(&register);
                             statements.push(IrStatement::Store {
                                 address: IrExpr::AddrOf {
                                     base: base.clone(),
-                                    displacement: displacement + 8 * index as i64,
+                                    displacement: displacement + pair_stride(access) * index as i64,
                                 },
                                 value: IrExpr::Value(IrValue::Register(register)),
+                                access,
                             });
                         }
                     }
@@ -152,12 +156,14 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                 if let Some(IrExpr::AddrOf { base, displacement }) = memory_expr(instruction) {
                     for (index, operand) in instruction.operands.iter().take(2).enumerate() {
                         if let Some(register) = register_of(operand) {
+                            let access = register_access(&register);
                             statements.push(IrStatement::Load {
                                 destination: register,
                                 address: IrExpr::AddrOf {
                                     base: base.clone(),
-                                    displacement: displacement + 8 * index as i64,
+                                    displacement: displacement + pair_stride(access) * index as i64,
                                 },
+                                access,
                             });
                         }
                     }
@@ -212,16 +218,18 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                 }
             }
             "ldr" | "ldur" | "ldrb" | "ldurb" | "ldrsb" | "ldursb" | "ldrh" | "ldurh" | "ldrsh"
-            | "ldursh" | "ldrsw" | "ldurw" | "ldar" | "ldarb" | "ldarh" | "ldxr" | "ldxrb"
-            | "ldxrh" => {
-                // Byte/half/word loads share the Load model; the width is
-                // type information (feature 7), not control flow. The
-                // acquire/exclusive flavors differ in ordering only.
+            | "ldursh" | "ldrsw" | "ldursw" | "ldurw" | "ldar" | "ldarb" | "ldarh" | "ldxr"
+            | "ldxrb" | "ldxrh" => {
+                // Byte/half/word loads share the Load model and carry
+                // their width and signedness. The acquire/exclusive
+                // flavors differ in ordering only.
                 if let Some(dst) = destination.clone() {
                     if let Some(address) = memory_expr(instruction) {
+                        let access = mnemonic_access(&lower, &dst);
                         statements.push(IrStatement::Load {
                             destination: dst,
                             address,
+                            access,
                         });
                     } else {
                         *unknowns += 1;
@@ -236,7 +244,18 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
             | "stxr" | "stxrb" | "stxrh" => {
                 if let Some(address) = memory_expr(instruction) {
                     let value = operand_expr(instruction.operands.first());
-                    statements.push(IrStatement::Store { address, value });
+                    let access = instruction
+                        .operands
+                        .first()
+                        .and_then(register_of)
+                        .map_or(MemAccess::UNKNOWN, |register| {
+                            mnemonic_access(&lower, &register)
+                        });
+                    statements.push(IrStatement::Store {
+                        address,
+                        value,
+                        access,
+                    });
                 } else {
                     *unknowns += 1;
                     statements.push(IrStatement::Unknown {
@@ -712,4 +731,57 @@ fn branch_target(instruction: &DecodedInstruction) -> Option<&u64> {
         damsel_core::Reference::Branch { target } => Some(target),
         _ => None,
     })
+}
+
+/// Access width of a plain load or store of `register`: the register's
+/// own width. Unknown for a name that is not an arm64 register.
+fn register_access(register: &str) -> MemAccess {
+    if matches!(register, "sp" | "fp" | "lr" | "xzr") {
+        return MemAccess::unsigned(8);
+    }
+    if register == "wzr" || register == "wsp" {
+        return MemAccess::unsigned(4);
+    }
+    let mut chars = register.chars();
+    let class = chars.next();
+    let number = chars.as_str();
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return MemAccess::UNKNOWN;
+    }
+    match class {
+        Some('b') => MemAccess::unsigned(1),
+        Some('h') => MemAccess::unsigned(2),
+        Some('w' | 's') => MemAccess::unsigned(4),
+        Some('x' | 'd') => MemAccess::unsigned(8),
+        Some('q') => MemAccess::unsigned(16),
+        _ => MemAccess::UNKNOWN,
+    }
+}
+
+/// Access width of a single-register load or store: the mnemonic's
+/// size suffix when it has one, else the width of `register`.
+fn mnemonic_access(mnemonic: &str, register: &str) -> MemAccess {
+    match mnemonic {
+        "ldrsb" | "ldursb" => MemAccess::signed(1),
+        "ldrsh" | "ldursh" => MemAccess::signed(2),
+        "ldrsw" | "ldursw" => MemAccess::signed(4),
+        "ldrb" | "ldurb" | "ldarb" | "ldxrb" | "strb" | "sturb" | "stlrb" | "stxrb" => {
+            MemAccess::unsigned(1)
+        }
+        "ldrh" | "ldurh" | "ldarh" | "ldxrh" | "strh" | "sturh" | "stlrh" | "stxrh" => {
+            MemAccess::unsigned(2)
+        }
+        // `stxr` lists its status register first, so the first register
+        // does not give the width of the stored value.
+        "stxr" => MemAccess::UNKNOWN,
+        _ => register_access(register),
+    }
+}
+
+/// Distance between the two slots of a pair access.
+fn pair_stride(access: MemAccess) -> i64 {
+    match access.bytes {
+        0 => 8,
+        bytes => i64::from(bytes),
+    }
 }

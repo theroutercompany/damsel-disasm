@@ -42,7 +42,7 @@ fn x86_blob_lifts_call_and_return() {
     let texts: Vec<&str> = pseudocode.lines.iter().map(|l| l.text.as_str()).collect();
     assert!(texts.iter().any(|t| t.contains(&format!("sub_{:x}", 0x40 + helper))));
     assert!(texts.iter().any(|t| *t == "return;"));
-    assert!(texts.iter().any(|t| t.contains("&sp")), "push/pop render as stack ops");
+    assert!(texts.iter().any(|t| t.contains("*(uint64_t *)(sp")), "push/pop render as stack ops");
 }
 
 #[test]
@@ -109,10 +109,10 @@ fn push_pop_model_as_stack_stores() {
         .flat_map(|b| b.statements.iter())
         .collect();
     assert!(statements.iter().any(|s| matches!(s,
-        IrStatement::Store { address: IrExpr::AddrOf { base, displacement: -8, .. }, value }
+        IrStatement::Store { address: IrExpr::AddrOf { base, displacement: -8, .. }, value, .. }
             if base == "sp")), "push modeled, got {statements:?}");
     assert!(statements.iter().any(|s| matches!(s,
-        IrStatement::Load { destination, address: IrExpr::AddrOf { base, displacement: 0, .. } }
+        IrStatement::Load { destination, address: IrExpr::AddrOf { base, displacement: 0, .. }, .. }
             if base == "sp" && destination == "rbp")), "pop modeled");
     assert_eq!(function.unknown_count, 0, "push/pop no longer blanket-unknown");
 }
