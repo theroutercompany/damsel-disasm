@@ -33,7 +33,7 @@ pub(crate) struct ObserveArgs {
 pub(crate) enum ObserveCommand {
     /// One snapshot of a running process: modules, threads, memory
     #[command(
-        long_about = "One snapshot of a running process: its modules, its threads, and a summary of its memory.\n\nEvery mapped file is listed as a module with its extent, its load bias, and whether the file now at that path is the file that is mapped. A file that was deleted or replaced on disk is listed with that reason, and nothing is placed in it. A module file over 1 GiB is listed as over the limit and not read, and so is a file that would take the files read for one snapshot past 4 GiB. The symbol tables kept for one snapshot stay within 1 GiB: a file past that, or one whose symbol table claims more names than the file can hold, is listed without symbols, and addresses in it are placed without a function name.\n\nEvery thread is listed with its state and CPU time. For a thread that waits in a system call the output gives the call number and the place it was called from: module, static address, and function. The function name comes from the project beside the module (`<file>.damsel`) or from a project given with `--project`, and otherwise from the symbol table of the file. The output says which.\n\nThe memory summary lists the mappings that can be written and executed, and the executable mappings with no file on disk behind them.\n\nReads `/proc/<PID>` only: the process is not stopped and no tracer is attached. Where the kernel hides thread positions from this user, `observe check` says why.\n\nExit codes:\n  0 => success\n  1 => typed command error (`process_not_found`, `permission_denied`, `unsupported_platform`, `project_not_found`)\n  2 => argument parsing failure"
+        long_about = "One snapshot of a running process: its modules, its threads, and a summary of its memory.\n\nEvery mapped file is listed as a module with its extent, its load bias, and whether the file now at that path is the file that is mapped. Only a regular file is opened. The memory map is read up to 256 MiB; a path over 16 KiB, or past 64 MiB of paths, is left out and no file is read for it; the notes say so. A file that was deleted or replaced on disk is listed with that reason, and nothing is placed in it. A module file over 1 GiB is listed as over the limit and not read, and so is a file that would take the files read for one snapshot past 4 GiB. The symbol tables kept for one snapshot stay within 1 GiB: a file past that, or one whose symbol table claims more names than the file can hold, is listed without symbols, and addresses in it are placed without a function name.\n\nEvery thread is listed with its state and CPU time. For a thread that waits in a system call the output gives the call number and the place it was called from: module, static address, and function. The function name comes from the project beside the module (`<file>.damsel`), when it belongs to this user and no other user can change the directories it is in, or from a project given with `--project`, and otherwise from the symbol table of the file. The output says which.\n\nThe memory summary lists the mappings that can be written and executed, and the executable mappings with no file on disk behind them.\n\nReads `/proc/<PID>` only: the process is not stopped and no tracer is attached. Where the kernel hides thread positions from this user, `observe check` says why.\n\nExit codes:\n  0 => success\n  1 => typed command error (`process_not_found`, `permission_denied`, `unsupported_platform`, `project_not_found`)\n  2 => argument parsing failure"
     )]
     Snapshot {
         /// Process id
@@ -136,8 +136,29 @@ fn owned_by(path: &Path, uid: Option<u32>) -> bool {
 /// looked at; in a directory another user can change, that user could
 /// put another project there in between.
 pub(crate) fn trusted_dir(dir: &Path, uid: Option<u32>) -> bool {
-    let _ = dir;
-    uid.is_some()
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some(uid) = uid else {
+            return false;
+        };
+        let Ok(real) = std::fs::canonicalize(dir) else {
+            return false;
+        };
+        real.ancestors().all(|component| {
+            std::fs::symlink_metadata(component).is_ok_and(|metadata| {
+                let owner_trusted = metadata.uid() == uid || metadata.uid() == 0;
+                let others_write = metadata.mode() & 0o022 != 0;
+                let sticky = metadata.mode() & 0o1000 != 0;
+                metadata.is_dir() && owner_trusted && (!others_write || sticky)
+            })
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, uid);
+        false
+    }
 }
 
 /// Text that the observed process or its files chose, made safe to
@@ -145,7 +166,26 @@ pub(crate) fn trusted_dir(dir: &Path, uid: Option<u32>) -> bool {
 /// returns, newlines) and the characters that reorder text on screen
 /// are written as escapes.
 pub(crate) fn shown(text: &str) -> std::borrow::Cow<'_, str> {
-    std::borrow::Cow::Borrowed(text)
+    let unsafe_char = |character: char| {
+        character.is_control()
+            || matches!(character, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    if !text.chars().any(unsafe_char) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for character in text.chars() {
+        if unsafe_char(character) {
+            if (character as u32) < 0x80 {
+                out.push_str(&format!("\\x{:02x}", character as u32));
+            } else {
+                out.push_str(&format!("\\u{{{:x}}}", character as u32));
+            }
+        } else {
+            out.push(character);
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// The project to ask for the names of `module`, and what to say when

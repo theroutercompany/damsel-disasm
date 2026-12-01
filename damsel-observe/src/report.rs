@@ -5,7 +5,7 @@
 use crate::elf::SymbolIndex;
 use crate::model::{Backing, MemoryRegion, ProcessSnapshot, ThreadActivity, ThreadState};
 use crate::resolve::{
-    ModuleLayout, ResolveError, load_biases, region_containing, resolve,
+    MAX_SEGMENTS, ModuleLayout, ResolveError, load_biases, region_containing, resolve,
 };
 use serde::{Serialize, Serializer};
 use std::collections::HashMap;
@@ -288,7 +288,12 @@ impl Placing {
             .iter()
             .filter(|segment| segment.file_size > 0)
             .count();
-        let segments = segments as u64;
+        // A table the resolver refuses costs it nothing.
+        let segments = if segments > MAX_SEGMENTS {
+            0
+        } else {
+            segments as u64
+        };
         let cost = segments
             .saturating_mul(segments)
             .max(1)
@@ -590,13 +595,19 @@ pub fn build_report(snapshot: &ProcessSnapshot, loader: &mut dyn ModuleLoader) -
     let mut without_bias = 0_usize;
     for module in &modules.list {
         let image = module.file.image.as_ref();
-        let detail = module.file.detail.clone();
+        let mut detail = module.file.detail.clone();
         let load_biases = match image {
             Some(image) if placing.take(&image.layout, module.mappings) => {
                 load_biases(&module.regions, module.first, &image.layout)
             }
             Some(_) => {
                 without_bias += 1;
+                let skipped =
+                    "no load bias: the limit of work for placing addresses in one snapshot was reached";
+                detail = Some(match detail {
+                    Some(detail) => format!("{detail}; {skipped}"),
+                    None => skipped.to_string(),
+                });
                 Vec::new()
             }
             None => Vec::new(),

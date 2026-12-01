@@ -118,7 +118,7 @@ fn fit(
 /// Most segments with file bytes that a table may have. Real files
 /// have a handful. Placing the segments costs time that grows with the
 /// square of their number, so a crafted table is refused instead.
-const MAX_SEGMENTS: usize = 1024;
+pub(crate) const MAX_SEGMENTS: usize = 1024;
 
 /// The segments of `layout` that have bytes in the file, refused when
 /// there are none or too many.

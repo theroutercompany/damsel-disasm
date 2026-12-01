@@ -139,13 +139,94 @@ pub fn read_maps(
     mut reader: impl std::io::BufRead,
     limits: MapsLimits,
 ) -> Result<MapsRead, MapsReadError> {
-    let _ = limits;
-    let mut text = String::new();
-    std::io::Read::read_to_string(&mut reader, &mut text)?;
-    Ok(MapsRead {
-        regions: parse_maps(&text)?,
-        notes: Vec::new(),
-    })
+    use std::io::BufRead as _;
+    let mut regions = Vec::new();
+    let mut long_lines = 0u64;
+    let mut over_budget = 0u64;
+    let mut path_bytes = 0u64;
+    let mut total = 0u64;
+    let mut cut = false;
+    let mut line = Vec::new();
+    let mut number = 0usize;
+    loop {
+        line.clear();
+        let read = std::io::Read::take(
+            &mut reader as &mut dyn std::io::BufRead,
+            limits.line_bytes as u64 + 1,
+        )
+        .read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        number += 1;
+        total = total.saturating_add(read as u64);
+        let mut long = false;
+        if line.last() != Some(&b'\n') && line.len() > limits.line_bytes {
+            long = true;
+            // Skip the rest of the line.
+            loop {
+                let available = reader.fill_buf()?;
+                if available.is_empty() {
+                    break;
+                }
+                let (used, done) = match available.iter().position(|byte| *byte == b'\n') {
+                    Some(at) => (at + 1, true),
+                    None => (available.len(), false),
+                };
+                reader.consume(used);
+                total = total.saturating_add(used as u64);
+                if done {
+                    break;
+                }
+            }
+        }
+        if total > limits.total_bytes || regions.len() >= limits.regions {
+            cut = true;
+            break;
+        }
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim_end_matches('\n');
+        let mut region = if long {
+            long_lines += 1;
+            // The fields come first and are short: keep them.
+            let fields: Vec<&str> = text.splitn(6, ' ').take(5).collect();
+            parse_maps_line(&format!("{} {PATH_LEFT_OUT}", fields.join(" ")))
+                .map_err(|reason| error("maps", number, reason))?
+        } else {
+            parse_maps_line(text).map_err(|reason| error("maps", number, reason))?
+        };
+        if let Backing::File(path) = &region.backing {
+            path_bytes = path_bytes.saturating_add(path.len() as u64);
+            if path_bytes > limits.path_bytes {
+                over_budget += 1;
+                region.backing = Backing::Named(PATH_LEFT_OUT.to_string());
+                region.deleted = false;
+            }
+        }
+        regions.push(region);
+    }
+    let mut notes = Vec::new();
+    if long_lines > 0 {
+        notes.push(format!(
+            "{long_lines} lines of the memory map are longer than {} bytes; their paths are left out and no file is read for them",
+            limits.line_bytes
+        ));
+    }
+    if over_budget > 0 {
+        notes.push(format!(
+            "the paths of the memory map take more than {} MiB together; {over_budget} paths past that are left out and no file is read for them",
+            limits.path_bytes >> 20
+        ));
+    }
+    if cut {
+        notes.push(format!(
+            "the memory map is longer than {} MiB or {} regions; only the first {} regions were read",
+            limits.total_bytes >> 20,
+            limits.regions,
+            regions.len()
+        ));
+    }
+    Ok(MapsRead { regions, notes })
 }
 
 fn parse_maps_line(line: &str) -> Result<MemoryRegion, String> {

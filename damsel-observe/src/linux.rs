@@ -234,15 +234,21 @@ enum Opened {
 /// nothing (`O_PATH`); the handle is looked at, and only a regular file
 /// is opened for reading, through the handle itself.
 fn open_regular(path: &str) -> std::io::Result<Opened> {
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(PATH_ONLY)
+        .open(path)?;
+    let looked = handle.metadata()?;
+    if !looked.is_file() {
+        return Ok(Opened::Other(looked));
+    }
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(NO_WAIT | NO_TERMINAL)
-        .open(path)?;
+        .open(format!("/proc/self/fd/{}", handle.as_raw_fd()))?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Ok(Opened::Other(metadata));
-    }
     Ok(Opened::File(file, metadata))
 }
 
