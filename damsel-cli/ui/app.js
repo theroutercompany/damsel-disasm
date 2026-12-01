@@ -3727,16 +3727,23 @@ function xrefPlace(from, functions, notes) {
   if (address === null || !Array.isArray(functions)) {
     return null;
   }
-  let found = null;
-  for (const entry of functions) {
-    if (BigInt(entry.address) > BigInt(address)) {
-      break;
+  // The list is in address order: a halving search, since a long list of
+  // references asks this once per entry.
+  const at = BigInt(address);
+  let low = 0;
+  let high = functions.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (BigInt(functions[middle].address) <= at) {
+      low = middle + 1;
+    } else {
+      high = middle;
     }
-    found = entry;
   }
-  if (found === null) {
+  if (low === 0) {
     return null;
   }
+  const found = functions[low - 1];
   const name = notes?.get(found.address)?.rename ?? found.name ?? `sub_${found.address.slice(2)}`;
   const offset = `0x${(BigInt(address) - BigInt(found.address)).toString(16)}`;
   return {
@@ -3745,6 +3752,12 @@ function xrefPlace(from, functions, notes) {
     offset,
     text: whereText({ name, offset, section: null }),
   };
+}
+
+// Whether Escape closes the references: only when the press has nothing
+// else to do. `busy` lists what else is open or running, each true or false.
+function escapeClosesReferences(busy) {
+  return !Object.values(busy ?? {}).some(Boolean);
 }
 
 // The entry to go to from entry `at` of `count` (`direction` 1 for next,
@@ -4980,8 +4993,23 @@ function runShortcut(action) {
   } else if (action === "previous-reference") {
     stepXref(-1);
   } else if (action === "cancel") {
+    // One press closes one layer: the references only when nothing else
+    // is open or running and the key is not for a text field.
+    const alone = escapeClosesReferences({
+      help: !elements.shortcutOverlay.hidden,
+      goto: !elements.gotoOverlay.hidden,
+      note: !elements.noteOverlay.hidden,
+      copy: !elements.copyMenu.hidden,
+      settings: !elements.settingsPopover.hidden,
+      preview: preview.anchor !== null,
+      highlight: state.highlight !== null,
+      request: elements.body.dataset.phase !== "idle",
+      typing: isTextEntry(document.activeElement),
+    });
     elements.shortcutOverlay.hidden = true;
-    closeXrefs();
+    if (alone) {
+      closeXrefs();
+    }
     closeGoto();
     closeNote();
     elements.copyMenu.hidden = true;
@@ -5313,6 +5341,7 @@ export {
   xrefList,
   xrefPlace,
   xrefStep,
+  escapeClosesReferences,
   projectSummary,
   placeAfterStart,
   loadSettings,

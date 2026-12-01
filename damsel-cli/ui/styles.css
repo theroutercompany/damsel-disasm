@@ -1497,6 +1497,10 @@ body[data-density="compact"] #instruction-rows .label-row td {
   display: none;
 }
 
+.xref-wider[hidden] {
+  display: none;
+}
+
 .xref-wider {
   width: auto;
   max-width: 100%;

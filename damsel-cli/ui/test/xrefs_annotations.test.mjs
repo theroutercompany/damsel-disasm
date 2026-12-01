@@ -375,3 +375,34 @@ test("xref_drawer_steps", async () => {
     assert.notEqual(using[0].description, "");
   }
 });
+
+test("escape_closes_one_layer", async () => {
+  const { escapeClosesReferences, xrefPlace, functionList } = await loadApp();
+  // Nothing else open or running: the press closes the references.
+  assert.equal(escapeClosesReferences({ help: false, note: false, request: false }), true);
+  assert.equal(escapeClosesReferences({}), true);
+  // Anything else takes the press and the list stays.
+  for (const other of ["help", "goto", "note", "copy", "settings", "request", "typing"]) {
+    assert.equal(escapeClosesReferences({ help: false, [other]: true }), false, other);
+  }
+
+  // The function of an entry among many functions, the ends included.
+  const functions = functionList({
+    functions: Array.from({ length: 1000 }, (_, index) => ({
+      address: `0x${(0x1000 + index * 0x10).toString(16)}`,
+      name: `f${index}`,
+    })),
+  });
+  assert.equal(xrefPlace("0xfff", functions, null), null);
+  assert.equal(xrefPlace("0x1000", functions, null).text, "f0");
+  assert.equal(xrefPlace("0x100c", functions, null).text, "f0+0xc");
+  assert.equal(xrefPlace("0x2a34", functions, null).text, "f419+0x4");
+  assert.equal(xrefPlace("0xffffffffffffffff", functions, null).name, "f999");
+});
+
+test("hidden_wider_control_is_not_drawn", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const styles = await readFile(new URL("../styles.css", import.meta.url), "utf8");
+  // `.recent-item` sets a display, which would show a hidden button.
+  assert.match(styles, /\.xref-wider\[hidden\]\s*\{\s*display:\s*none;/);
+});
