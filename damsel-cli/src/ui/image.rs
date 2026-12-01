@@ -7,14 +7,67 @@
 
 use super::{ApiError, DisasmOptions, DisasmWindow, TargetKind};
 use crate::{CliRunError, map_macho_error, output, parse_address};
-use damsel_core::{Annotation, Architecture, BinaryImage, Reference};
+use damsel_core::{Annotation, Architecture, BinaryImage, DecodedInstruction, Reference};
 use damsel_elf::{ElfImage, ElfSymbol};
 use serde_json::json;
 use std::borrow::Cow;
 use std::path::Path;
 
-/// Most bytes of code the server lifts as one ELF function.
-const MAX_FUNCTION_BYTES: u64 = 1 << 20;
+/// The most code the server lifts and renders as one function: bytes,
+/// instructions and basic blocks.
+///
+/// The server answers one request at a time, and the cost of rendering
+/// grows much faster than the function (#277): with the cube of the block
+/// count where every block branches back to one header. Without limits a
+/// megabyte of branches keeps the server busy for many minutes. At these
+/// limits the slowest function found renders in about a second in a
+/// release build (0.7 s for 2048 such blocks, 1.0 s with 14000 more
+/// instructions). The largest functions of `bash` and of glibc are well
+/// inside them: 38 KiB, about 10000 instructions and 1628 blocks.
+pub(super) const MAX_FUNCTION_BYTES: u64 = 64 << 10;
+pub(super) const MAX_FUNCTION_INSTRUCTIONS: usize = 16 << 10;
+pub(super) const MAX_FUNCTION_BLOCKS: usize = 2048;
+
+/// The refusal of a function over the limits; `found` says what it has.
+fn function_too_large(start: u64, found: String) -> CliRunError {
+    CliRunError::command(
+        "function_too_large",
+        format!(
+            "the function at {start:#x} has {found}; the server decompiles a function of up \
+             to {MAX_FUNCTION_BYTES:#x} bytes, {MAX_FUNCTION_INSTRUCTIONS} instructions and \
+             {MAX_FUNCTION_BLOCKS} blocks"
+        ),
+    )
+}
+
+/// Lift the instructions of one function, for the decompile and cfg
+/// routes of either format. More instructions or more blocks than the
+/// limits is a `function_too_large`: the count of instructions is checked
+/// before the lift, the count of blocks before anything renders them.
+pub(super) fn lift_within_limits(
+    architecture: Architecture,
+    instructions: &[DecodedInstruction],
+) -> Result<damsel_decomp::IrFunction, CliRunError> {
+    let start = instructions.first().map_or(0, |first| first.address);
+    if instructions.len() > MAX_FUNCTION_INSTRUCTIONS {
+        // A caller may have stopped decoding one past the limit.
+        return Err(function_too_large(
+            start,
+            format!("more than {MAX_FUNCTION_INSTRUCTIONS} instructions"),
+        ));
+    }
+    let lifted = match architecture {
+        Architecture::X86_64 => damsel_decomp::lift_x86_64(instructions),
+        Architecture::Arm64 | Architecture::Arm64e => damsel_decomp::lift_arm64(instructions),
+    };
+    if lifted.blocks.len() > MAX_FUNCTION_BLOCKS {
+        return Err(function_too_large(
+            start,
+            format!("{} blocks", lifted.blocks.len()),
+        ));
+    }
+    Ok(lifted)
+}
 
 /// An image the server holds.
 pub(super) enum ServedImage {
@@ -255,13 +308,17 @@ pub(super) fn default_upload_name(bytes: &[u8]) -> &'static str {
     }
 }
 
-/// Load an ELF. The server reads little-endian ELF64 for x86_64 and arm64;
-/// a file of another class, byte order or machine is refused with the
-/// reason before the loader sees it: `unsupported_input` for a 32-bit or
-/// big-endian file, `unsupported_architecture` for another machine.
+/// Load an ELF. The server reads linked little-endian ELF64 files for
+/// x86_64 and arm64; a file of another class, byte order, machine or kind
+/// is refused with the reason before the loader sees it:
+/// `unsupported_input` for a 32-bit or big-endian file and for an object
+/// file that is not linked, `unsupported_architecture` for another
+/// machine.
 fn load_elf(label: String, bytes: Vec<u8>) -> Result<ElfImage, CliRunError> {
     const EI_CLASS: usize = 4;
     const EI_DATA: usize = 5;
+    const E_TYPE: usize = 0x10;
+    const ET_REL: u16 = 1;
     const E_MACHINE: usize = 0x12;
     const EM_X86_64: u16 = 62;
     const EM_AARCH64: u16 = 183;
@@ -279,20 +336,40 @@ fn load_elf(label: String, bytes: Vec<u8>) -> Result<ElfImage, CliRunError> {
             )));
         }
     }
-    if bytes.get(EI_DATA).is_some_and(|data| *data != 1) {
-        return Err(unsupported(
-            "big-endian ELF is not supported; damsel reads little-endian ELF64".into(),
-        ));
+    match bytes.get(EI_DATA) {
+        Some(1) | None => {}
+        Some(2) => {
+            return Err(unsupported(
+                "big-endian ELF is not supported; damsel reads little-endian ELF64".into(),
+            ));
+        }
+        Some(order) => {
+            return Err(unsupported(format!(
+                "ELF with unknown byte order {order} is not supported; damsel reads \
+                 little-endian ELF64"
+            )));
+        }
     }
-    let machine = bytes
-        .get(E_MACHINE..E_MACHINE + 2)
-        .map(|machine| u16::from_le_bytes([machine[0], machine[1]]));
-    if let Some(machine) = machine
+    let half = |at: usize| {
+        bytes
+            .get(at..at + 2)
+            .map(|half| u16::from_le_bytes([half[0], half[1]]))
+    };
+    if let Some(machine) = half(E_MACHINE)
         && !matches!(machine, EM_X86_64 | EM_AARCH64)
     {
         return Err(CliRunError::command(
             "unsupported_architecture",
             format!("unsupported ELF machine {machine}; damsel reads ELF64 for x86_64 and arm64"),
+        ));
+    }
+    // The sections of an object file all have the address 0 until it is
+    // linked: there is no place in it that a listing could name.
+    if half(E_TYPE) == Some(ET_REL) {
+        return Err(unsupported(
+            "an ELF object file that is not linked (ET_REL) is not supported; damsel reads \
+             executables and shared objects"
+                .into(),
         ));
     }
     damsel_elf::load_bytes(Some(label), bytes).map_err(|error| {
@@ -412,7 +489,11 @@ fn elf_payload(image_id: &str, file_name: &str, image: &ElfImage) -> serde_json:
 }
 
 /// The symbols of an ELF image that name a place in it: defined, named,
-/// and not an AArch64 mapping symbol (`$x`, `$d`, `$x.<n>`).
+/// not an AArch64 mapping symbol (`$x`, `$d`, `$x.<n>`), and at an
+/// address inside a section of the image summary. The value of a file
+/// name or an absolute symbol is no address, and that of a thread-local
+/// symbol is an offset into the TLS block; the resolve route has the same
+/// rule (`ServedImage::symbol_addresses`).
 fn elf_symbols(image: &ElfImage) -> impl Iterator<Item = &ElfSymbol> {
     let mapping = |name: &str| {
         ["$x", "$d"].iter().any(|prefix| {
@@ -420,10 +501,16 @@ fn elf_symbols(image: &ElfImage) -> impl Iterator<Item = &ElfSymbol> {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
         })
     };
-    image
-        .symbols
+    let places: Vec<std::ops::Range<u64>> = elf_regions(image)
         .iter()
-        .filter(move |symbol| symbol.defined && !symbol.name.is_empty() && !mapping(&symbol.name))
+        .map(|region| region.address..region.end())
+        .collect();
+    image.symbols.iter().filter(move |symbol| {
+        symbol.defined
+            && !symbol.name.is_empty()
+            && !mapping(&symbol.name)
+            && places.iter().any(|place| place.contains(&symbol.address))
+    })
 }
 
 /// The symbol a name stands for. An ELF can define one name at several
@@ -449,11 +536,7 @@ pub(super) fn elf_symbol_address(image: &ElfImage, name: &str) -> Option<u64> {
 /// symbol there when the image has one, else at the next symbol of the
 /// section, else at the end of the section.
 fn elf_symbol_end(image: &ElfImage, start: u64, region: &Region<'_>) -> u64 {
-    let size = elf_symbols(image)
-        .filter(|symbol| symbol.address == start)
-        .map(|symbol| symbol.size)
-        .max()
-        .unwrap_or(0);
+    let size = elf_symbol_size(image, start);
     let end = if size > 0 {
         start.saturating_add(size)
     } else {
@@ -466,17 +549,33 @@ fn elf_symbol_end(image: &ElfImage, start: u64, region: &Region<'_>) -> u64 {
     end.min(region.end())
 }
 
+/// The largest size the image has for a symbol at `start`; 0 for none.
+fn elf_symbol_size(image: &ElfImage, start: u64) -> u64 {
+    elf_symbols(image)
+        .filter(|symbol| symbol.address == start)
+        .map(|symbol| symbol.size)
+        .max()
+        .unwrap_or(0)
+}
+
 /// The file bytes of an ELF image from `address`, at most `length` of
-/// them: fewer where the file bytes of the `PT_LOAD` segment end, and none
-/// where no segment maps the address.
+/// them: fewer where the file bytes of the `PT_LOAD` segment end or the
+/// file itself ends before them, and none where no segment maps the
+/// address.
 fn elf_bytes(image: &ElfImage, address: u64, length: usize) -> &[u8] {
+    let file_length = image.slice_bytes().len() as u64;
     let available = image
         .segments
         .iter()
         .filter(|segment| segment.kind == "load")
         .find_map(|segment| {
             let offset = address.checked_sub(segment.address)?;
-            (offset < segment.file_size).then(|| segment.file_size - offset)
+            let in_segment = segment
+                .file_size
+                .checked_sub(offset)
+                .filter(|left| *left > 0)?;
+            let in_file = file_length.saturating_sub(segment.file_offset.saturating_add(offset));
+            Some(in_segment.min(in_file))
         })
         .unwrap_or(0);
     let length = length.min(usize::try_from(available).unwrap_or(usize::MAX));
@@ -587,17 +686,19 @@ pub(super) fn elf_disassembly(
     };
     // Rows start before `stop`.
     let stop = end.min(window_end.unwrap_or(u64::MAX));
+    let arm64 = matches!(
+        image.architecture,
+        Architecture::Arm64 | Architecture::Arm64e
+    );
 
-    // The bytes to decode. An instruction that starts before the end of a
-    // byte window can end after it, so the read goes one instruction
-    // further, never past the target.
-    let longest: usize = match image.architecture {
-        Architecture::X86_64 => 15,
-        Architecture::Arm64 | Architecture::Arm64e => 4,
-    };
+    // The bytes to decode. An x86_64 instruction that starts before the
+    // end of a byte window can end after it, so the read goes one
+    // instruction further, never past the target. An arm64 instruction
+    // that the window cuts is not listed, as in a Mach-O listing.
+    let longest: usize = if arm64 { 4 } else { 15 };
     let read_end = match window_end {
-        Some(_) => stop.saturating_add(longest as u64 - 1).min(end),
-        None => stop,
+        Some(_) if !arm64 => stop.saturating_add(longest as u64 - 1).min(end),
+        _ => stop,
     };
     let mut length = usize::try_from(read_end.saturating_sub(start)).unwrap_or(usize::MAX);
     if let Some(limit) = limit {
@@ -613,25 +714,37 @@ pub(super) fn elf_disassembly(
     let mut instructions = image
         .decode(code, start)
         .map_err(|error| CliRunError::command("decode_error", format!("decode error: {error}")))?;
-    instructions.retain(|instruction| instruction.address < stop);
+    let after = |instruction: &DecodedInstruction| {
+        instruction
+            .address
+            .saturating_add(u64::from(instruction.size))
+    };
+    instructions.retain(|instruction| {
+        if arm64 {
+            after(instruction) <= stop
+        } else {
+            instruction.address < stop
+        }
+    });
     if let Some(limit) = limit {
         instructions.truncate(limit);
     }
 
-    let end_address = instructions.last().map_or(start, |instruction| {
-        instruction
-            .address
-            .saturating_add(u64::from(instruction.size))
-    });
+    let end_address = instructions.last().map_or(start, after);
     let decoded_bytes = usize::try_from(end_address.saturating_sub(start)).unwrap_or(usize::MAX);
-    // The same names as the Mach-O route's stop reasons.
+    // The window is used up when the rows reach its end, or when less
+    // than one arm64 instruction of it is left.
+    let reached = end_address >= stop
+        || (arm64 && window_end.is_some() && stop - end_address < longest as u64);
+    // The same names as the Mach-O route's stop reasons, for the same
+    // ends: a window that reaches past its target is clipped.
     let stop_reason = if limit.is_some_and(|limit| instructions.len() >= limit) {
         "InstructionLimitReached"
-    } else if end_address >= stop {
-        if window_end.is_some_and(|window_end| window_end < end) {
-            "ByteLimitReached"
-        } else {
-            "TargetRangeEnd"
+    } else if reached {
+        match window_end {
+            Some(window_end) if window_end > end => "WindowClipped",
+            Some(_) => "ByteLimitReached",
+            None => "TargetRangeEnd",
         }
     } else if start.saturating_add(code.len() as u64) < stop {
         // The file's bytes end before the target does.
@@ -669,10 +782,6 @@ pub(super) fn elf_disassembly(
         }
     }
 
-    let arm64 = matches!(
-        image.architecture,
-        Architecture::Arm64 | Architecture::Arm64e
-    );
     let analysis = (options.include_analysis && arm64).then(|| {
         damsel_macho::analyze_disassembly(target.clone(), start, end_address, &instructions)
     });
@@ -745,15 +854,26 @@ pub(super) fn elf_hex(
 
 /// The function of an ELF image that starts at `start`, lifted.
 ///
-/// With the stored bound of a project (`bound`: its exclusive end and the
-/// start of the next function, if any) it ends like `decompile --all` ends
-/// it: at the end of the bound, extended to the next function start or
-/// the end of the section, because recovery ends a bound at the first
-/// return and blocks the function branches to can follow it. With no
-/// bound it ends with its symbol (see `elf_symbol_end`).
+/// Where it ends:
+///
+/// 1. Where the image has a size for the symbol at `start`: after it.
+/// 2. Else, with the stored bound of a project (`bound`: its exclusive
+///    end and the start of the next function, if any): at the next
+///    function start or the end of the section, or at the end of the
+///    bound if that is further. The bound alone is not taken for the end:
+///    a bound of an older analysis ends at the first return, and a newer
+///    one still does where nothing says that the function goes on.
+/// 3. Else at the next symbol of the section or the end of the section
+///    (see `elf_symbol_end`).
+///
+/// A function that is over the limits that way (`lift_within_limits`)
+/// and has a stored bound that ends earlier is lifted to the end of the
+/// bound instead: a function that may be cut is better than none. The
+/// answer has no member that could say so; a cut function ends in a
+/// block with the terminator `window_end` unless the cut is at a return.
 ///
 /// Errors: `address_not_mapped` for a start in no section,
-/// `function_too_large` for more than `MAX_FUNCTION_BYTES` of code, and
+/// `function_too_large` for a function over the limits, and
 /// `function_not_found` where the file holds no bytes for it.
 pub(super) fn elf_function(
     image: &ElfImage,
@@ -766,20 +886,29 @@ pub(super) fn elf_function(
         .find(|region| region.holds(start))
         .ok_or_else(|| address_not_mapped(start))?;
     let end = match bound {
-        Some((bound_end, next_start)) => {
+        Some((bound_end, next_start)) if elf_symbol_size(image, start) == 0 => {
             bound_end.max(next_start.map_or(region.end(), |next| next.min(region.end())))
         }
-        None => elf_symbol_end(image, start, region),
+        _ => elf_symbol_end(image, start, region),
     };
+    match elf_lift(image, start, end) {
+        Err(error) if error.code == "function_too_large" => match bound {
+            Some((bound_end, _)) if bound_end < end => elf_lift(image, start, bound_end),
+            _ => Err(error),
+        },
+        lifted => lifted,
+    }
+}
+
+/// The code of an ELF image from `start` to `end`, lifted as one function.
+fn elf_lift(
+    image: &ElfImage,
+    start: u64,
+    end: u64,
+) -> Result<damsel_decomp::IrFunction, CliRunError> {
     let length = end.saturating_sub(start);
     if length > MAX_FUNCTION_BYTES {
-        return Err(CliRunError::command(
-            "function_too_large",
-            format!(
-                "the code at {start:#x} runs for {length:#x} bytes before a symbol or a bound \
-                 ends it; the server decompiles up to {MAX_FUNCTION_BYTES:#x} bytes"
-            ),
-        ));
+        return Err(function_too_large(start, format!("{length:#x} bytes")));
     }
     let code = elf_bytes(image, start, usize::try_from(length).unwrap_or(usize::MAX));
     let instructions = image
@@ -791,10 +920,7 @@ pub(super) fn elf_function(
             format!("function bytes at {start:#x} are unreadable"),
         ));
     }
-    Ok(match image.architecture {
-        Architecture::X86_64 => damsel_decomp::lift_x86_64(&instructions),
-        Architecture::Arm64 | Architecture::Arm64e => damsel_decomp::lift_arm64(&instructions),
-    })
+    lift_within_limits(image.architecture, &instructions)
 }
 
 /// The function a target of the decompile and cfg image routes names,

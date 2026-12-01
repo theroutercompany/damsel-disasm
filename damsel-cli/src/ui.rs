@@ -981,6 +981,7 @@ async fn project_pseudocode(
     }
     let project_dir = std::path::PathBuf::from(&project_id);
     let image = crate::load_project_image(&project_dir).map_err(ApiError::from)?;
+    check_macho_function(&image, project_function_target(&function))?;
     let decompiled = crate::decompile_project_function(&image, &function).map_err(|error| {
         let status = if matches!(error.code, "function_not_found" | "symbol_not_found") {
             StatusCode::NOT_FOUND
@@ -1057,9 +1058,10 @@ fn bound_image(state: &AppState, project_id: &str) -> Option<Arc<ServedImage>> {
 /// caller serves from the Mach-O image.
 ///
 /// The function is the current name of a function of the project, else
-/// `0x` and an address, else a defined symbol of the image. With a stored
-/// bound it ends like `decompile --all` ends it, else with its symbol; see
-/// `image::elf_function`. An unknown name is a 404 `function_not_found`.
+/// `0x` and an address, else a defined symbol of the image. It ends with
+/// the size of its symbol, else at the next function start or the end of
+/// its section; see `image::elf_function`, also for a function over the
+/// limits. An unknown name is a 404 `function_not_found`.
 fn elf_project_function(
     state: &AppState,
     project_id: &str,
@@ -1086,8 +1088,9 @@ fn elf_project_function(
         .or_else(typed)
         .or_else(|| image::elf_symbol_address(image, selector))
         .ok_or_else(|| ApiError::not_found("function_not_found", selector.to_string()))?;
-    // A stored bound is not the function's end: it ends at the first
-    // return. The function runs on to the next function start, and the
+    // A stored bound alone is not the function's end: the bounds of an
+    // older analysis end at the first return. Where the image has no size
+    // for the function it runs on to the next function start, and the
     // starts are those of `decompile --all`: a function with a name or
     // with a stored bound.
     let bounds = stored_bounds(&store)?;
@@ -1143,16 +1146,9 @@ async fn project_cfg(
     }
     let project_dir = std::path::PathBuf::from(&project_id);
     let image = crate::load_project_image(&project_dir).map_err(ApiError::from)?;
-    let selector = function
-        .strip_prefix("0x")
-        .map(|hex| {
-            u64::from_str_radix(hex, 16)
-                .map(damsel_core::DisassemblyTarget::Address)
-                .unwrap_or_else(|_| damsel_core::DisassemblyTarget::Symbol(function.clone()))
-        })
-        .unwrap_or_else(|| damsel_core::DisassemblyTarget::Symbol(function.clone()));
+    check_macho_function(&image, project_function_target(&function))?;
     let request = damsel_core::DisassemblyRequestV2 {
-        target: selector,
+        target: project_function_target(&function),
         range: None,
         limit: damsel_core::DisassemblyLimit::Unlimited,
         options: damsel_core::DisassemblyOptions {
@@ -1168,6 +1164,42 @@ async fn project_cfg(
     let lifted = damsel_decomp::lift_arm64(&result.instructions);
 
     Ok(Json(cfg_payload(&function, &lifted)).into_response())
+}
+
+/// What a project route's `{function}` names in a Mach-O image: `0x` and
+/// an address, else a symbol.
+fn project_function_target(function: &str) -> damsel_core::DisassemblyTarget {
+    function
+        .strip_prefix("0x")
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .map(damsel_core::DisassemblyTarget::Address)
+        .unwrap_or_else(|| damsel_core::DisassemblyTarget::Symbol(function.to_string()))
+}
+
+/// Refuse a Mach-O function over the limits of `image::lift_within_limits`
+/// with `function_too_large`, before a route lifts and renders it (#277).
+/// The decode stops one instruction past the limit. `Ok(true)` is a
+/// function that decodes and is inside the limits. A target that does
+/// not decode is `Ok(false)`: the route answers its own error for it.
+fn check_macho_function(
+    image: &BinaryImage,
+    target: damsel_core::DisassemblyTarget,
+) -> Result<bool, ApiError> {
+    let request = damsel_core::DisassemblyRequestV2 {
+        target,
+        range: None,
+        limit: damsel_core::DisassemblyLimit::Instructions(image::MAX_FUNCTION_INSTRUCTIONS + 1),
+        options: damsel_core::DisassemblyOptions {
+            include_annotations: false,
+            include_value_flow: false,
+        },
+    };
+    match damsel_macho::disassemble_v2(image, &request) {
+        Ok(result) => image::lift_within_limits(image.architecture(), &result.instructions)
+            .map(|_| !result.instructions.is_empty())
+            .map_err(lift_failure),
+        Err(_) => Ok(false),
+    }
 }
 
 /// The control-flow graph of a lifted function as the cfg routes answer
@@ -2149,9 +2181,25 @@ fn lift_image_function(
         ),
         _ => request.target.value.clone(),
     };
-    let decompiled = crate::decompile_project_function(image, &selector).map_err(lift_failure)?;
-    // Re-lift for the IR function (decompile_project_function returns
-    // rendered pseudocode; the CFG needs blocks).
+    // A selector that is `0x` and no hex number is an error of the
+    // decompile command; any other is the target the command decodes.
+    let checked = match selector.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16)
+            .ok()
+            .map(damsel_core::DisassemblyTarget::Address),
+        None => Some(damsel_core::DisassemblyTarget::Symbol(selector.clone())),
+    };
+    let decodes = match checked {
+        Some(target) => check_macho_function(image, target)?,
+        None => false,
+    };
+    if !decodes {
+        // The error of the decompile command for this selector. For a
+        // function that decodes inside the limits the command would only
+        // render pseudocode that both routes drop.
+        crate::decompile_project_function(image, &selector).map_err(lift_failure)?;
+    }
+    // Lift for the IR function: the pseudocode and the CFG need blocks.
     let request_v2 = damsel_core::DisassemblyRequestV2 {
         target: match request.target.kind {
             TargetKind::Address => damsel_core::DisassemblyTarget::Address(
@@ -2166,7 +2214,6 @@ fn lift_image_function(
             include_value_flow: false,
         },
     };
-    let _ = &decompiled;
     let result = damsel_macho::disassemble_v2(image, &request_v2)
         .map_err(|_| ApiError::not_found("function_not_found", request.target.value.clone()))?;
     if result.instructions.is_empty() {
@@ -2175,7 +2222,7 @@ fn lift_image_function(
             request.target.value.clone(),
         ));
     }
-    Ok(damsel_decomp::lift_arm64(&result.instructions))
+    image::lift_within_limits(image.architecture(), &result.instructions).map_err(lift_failure)
 }
 
 /// POST /api/images/{id}/decompile — pseudocode for an uploaded image
