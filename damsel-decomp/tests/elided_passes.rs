@@ -124,3 +124,35 @@ fn loop_without_a_counted_statement_ends_at_the_budget() {
         assert!(trace.steps.is_empty(), "{:?}", trace.steps);
     }
 }
+
+#[test]
+fn loop_with_an_uncounted_block_keeps_the_whole_step_budget() {
+    // add x0, x0, #1; b .+4; nop; b .-12: one counted statement and one
+    // block without any per lap.
+    let function = lift(&[
+        [0x00, 0x04, 0x00, 0x91],
+        [0x01, 0x00, 0x00, 0x14],
+        NOP,
+        [0xfd, 0xff, 0xff, 0x17],
+    ]);
+    let initial = BTreeMap::from([("x0".to_string(), 0u64)]);
+    for budget in [5usize, 10, 50] {
+        let run = function.clone();
+        let start = initial.clone();
+        let (trace, outcome) = within_seconds(20, move || record_trace(&run, &start, budget));
+        let EmulationOutcome::BudgetExhausted { steps, .. } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(steps, budget);
+        assert_eq!(trace.steps.len(), budget);
+        for step in &trace.steps {
+            let state = trace.state_at(&function, step.step, &initial);
+            assert_eq!(
+                state.registers.get("x0"),
+                step.registers_written.get("x0"),
+                "replay of step {} at budget {budget}",
+                step.step
+            );
+        }
+    }
+}
