@@ -80,6 +80,7 @@ pub fn demangle(mangled: &str) -> Option<Demangled> {
         .strip_prefix('V')
         .or_else(|| after_first.strip_prefix('C'))
         .or_else(|| after_first.strip_prefix('O'))
+        .or_else(|| after_first.strip_prefix('P'))
     {
         if let Some((member, rest)) = parse_identifier(stripped) {
             (member, format!("{module}.{first}.{member}"), rest)
@@ -95,15 +96,68 @@ pub fn demangle(mangled: &str) -> Option<Demangled> {
     let is_thunk =
         type_section.contains("FfA") || type_section.contains("TW") || type_section.contains("TJ");
 
-    // Extend display with common accessor suffixes.
-    let display = if type_section.ends_with("vg") {
-        format!("{display}.getter")
-    } else if type_section.ends_with("vs") {
-        format!("{display}.setter")
-    } else if type_section.ends_with("fC") {
+    // The demangler reads the context and the entity's identifier only.
+    // Where what follows shows that the identifier read last is not the
+    // entity, there is no readable name rather than a wrong one:
+    let (entity, thunk) = thunk_kind(type_section);
+    let thunk = thunk.or_else(|| is_thunk.then(|| "thunk".to_string()));
+    // a static member ends in `Z` after its kind;
+    let entity = entity.strip_suffix('Z').unwrap_or(entity);
+    let initializer = entity.ends_with("fC") || entity.ends_with("fc");
+    // an operator's identifier is a code for its characters (`2eeoi` is
+    // `==`), not its name;
+    if ["oi", "op", "oP"]
+        .iter()
+        .any(|kind| type_section.starts_with(kind))
+    {
+        return None;
+    }
+    let mut member_read = true;
+    let mut type_entity = None;
+    let mut bytes = type_section.bytes();
+    match (bytes.next(), bytes.next()) {
+        // a type marker followed by another identifier: a member of a
+        // nested type, which was not read;
+        (Some(b'V' | b'C' | b'O' | b'P'), Some(b'0'..=b'9')) => return None,
+        // a type marker with no member after it: the entity is the
+        // type's initializer, or something the compiler made for the
+        // type (metadata, witnesses, value operations), not the type;
+        (Some(b'V' | b'C' | b'O' | b'P'), _) => {
+            member_read = false;
+            if !initializer && thunk.is_none() {
+                type_entity = Some(type_entity_kind(entity));
+            }
+        }
+        // an extension (`E`) context, or a local entity (`L_`), names a
+        // member that was not read.
+        (Some(b'E' | b'L'), _) => return None,
+        _ => {}
+    }
+    if has_local_marker(type_section) {
+        return None;
+    }
+
+    // Extend display with common accessor suffixes. Without a member the
+    // accessor belongs to a member that was not read, so none is named.
+    let display = if let Some(kind) = type_entity {
+        format!("{display} ({kind})")
+    } else if initializer {
         format!("{display}(init)")
+    } else if !member_read {
+        display
+    } else if entity.ends_with("vg") {
+        format!("{display}.getter")
+    } else if entity.ends_with("vs") {
+        format!("{display}.setter")
+    } else if entity.ends_with("vM") {
+        format!("{display}.modify")
     } else {
         display
+    };
+    // A thunk is not the function it belongs to.
+    let display = match thunk {
+        Some(kind) => format!("{display} ({kind})"),
+        None => display,
     };
 
     Some(Demangled {
@@ -114,10 +168,88 @@ pub fn demangle(mangled: &str) -> Option<Demangled> {
     })
 }
 
-/// Parse a length-prefixed identifier: `<len><name>`.
+/// The entity part of a type section and what kind of thunk the
+/// section's suffix makes it, if any: `fA<n>_` default argument, `Tj`
+/// dispatch thunk, `TW` protocol witness.
+fn thunk_kind(type_section: &str) -> (&str, Option<String>) {
+    if let Some(at) = type_section.rfind("fA") {
+        let index = &type_section[at + 2..];
+        if let Some(digits) = index.strip_suffix('_')
+            && digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            // `fA_` is argument 0 and `fA<n>_` argument n + 1.
+            let argument = if digits.is_empty() {
+                Some(0)
+            } else {
+                digits.parse::<u64>().ok().and_then(|n| n.checked_add(1))
+            };
+            if let Some(argument) = argument {
+                return (
+                    &type_section[..at],
+                    Some(format!("default argument {argument}")),
+                );
+            }
+        }
+    }
+    if let Some(entity) = type_section.strip_suffix("Tj") {
+        return (entity, Some("dispatch thunk".to_string()));
+    }
+    if let Some(entity) = type_section.strip_suffix("TW") {
+        return (entity, Some("protocol witness".to_string()));
+    }
+    if let Some(entity) = type_section.strip_suffix("Tq") {
+        return (entity, Some("method descriptor".to_string()));
+    }
+    if let Some(entity) = type_section.strip_suffix("Tn") {
+        return (entity, Some("conformance descriptor".to_string()));
+    }
+    (type_section, None)
+}
+
+/// What the compiler made for a type, from the suffix of a name that
+/// names the type and no member.
+fn type_entity_kind(entity: &str) -> &'static str {
+    const KINDS: &[(&str, &str)] = &[
+        ("fD", "deallocating deinit"),
+        ("fd", "deinit"),
+        ("Ma", "metadata accessor"),
+        ("Mn", "type descriptor"),
+        ("McMK", "conformance descriptor"),
+        ("Mc", "conformance descriptor"),
+        ("WP", "witness table"),
+        ("WV", "value witness table"),
+        ("N", "type metadata"),
+    ];
+    if let Some((_, kind)) = KINDS.iter().find(|(suffix, _)| entity.ends_with(suffix)) {
+        return kind;
+    }
+    let operation = entity.len().checked_sub(3).and_then(|at| entity.get(at..));
+    if operation.is_some_and(|tail| tail.starts_with("WO")) {
+        return "outlined copy or destroy";
+    }
+    "compiler-generated"
+}
+
+/// A local entity is spelled `L_` or `L<digits>_` after its identifier.
+fn has_local_marker(mangled: &str) -> bool {
+    let bytes = mangled.as_bytes();
+    bytes.iter().enumerate().any(|(index, &byte)| {
+        byte == b'L' && {
+            let digits = bytes[index + 1..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            bytes.get(index + 1 + digits) == Some(&b'_')
+        }
+    })
+}
+
+/// Parse a length-prefixed identifier: `<len><name>`. A length that
+/// starts with `0` is a word-substituted spelling (`06appendC0` is
+/// `appendInterpolation`), which this reader does not expand.
 fn parse_identifier(input: &str) -> Option<(&str, &str)> {
     let digits: String = input.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
+    if digits.is_empty() || digits.starts_with('0') {
         return None;
     }
     let len: usize = digits.parse().ok()?;
@@ -174,7 +306,7 @@ mod tests {
     fn demangles_swift_module_print() {
         // `_$ss5print_...` — module Swift, function print
         let d = demangle("_$ss5print_9separator10terminatoryypd_S2StFfA0_").unwrap();
-        assert_eq!(d.display, "Swift.print");
+        assert_eq!(d.display, "Swift.print (default argument 1)");
         assert_eq!(d.module, "Swift");
         assert_eq!(d.name, "print");
         assert!(d.is_thunk); // default argument thunk
