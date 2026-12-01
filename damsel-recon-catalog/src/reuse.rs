@@ -422,6 +422,17 @@ pub fn fingerprint_from_instructions(
 mod instruction_tests {
     use super::*;
 
+    /// An indirect arm64 call is a call, as an x86_64 `call rax` is.
+    #[test]
+    fn indirect_arm64_calls_count() {
+        let instructions: Vec<(String, Vec<u64>)> =
+            ["bl", "blr", "blraa", "blraaz", "blrab", "blrabz", "br", "b"]
+                .iter()
+                .map(|mnemonic| (mnemonic.to_string(), vec![]))
+                .collect();
+        assert_eq!(fingerprint_from_instructions(&instructions).call_count, 6);
+    }
+
     #[test]
     fn extracts_constants_and_calls() {
         let instructions = vec![

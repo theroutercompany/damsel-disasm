@@ -578,3 +578,50 @@ pub(crate) fn handle_corpus_export(
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use damsel_core::{Architecture, DisassemblyLimit, DisassemblyOptions};
+
+    /// The immediates of arm64 instruction words, in order.
+    fn arm64_immediates(words: &[u32]) -> Vec<u64> {
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let instructions = damsel_core::decode_aarch64_with_limit(
+            &bytes,
+            0x1000,
+            DisassemblyLimit::Unlimited,
+            DisassemblyOptions::default(),
+        )
+        .expect("arm64 words decode");
+        assert_eq!(instructions.len(), words.len());
+        super::fingerprint_instructions(Architecture::Arm64, &instructions)
+            .into_iter()
+            .flat_map(|(_, immediates)| immediates)
+            .collect()
+    }
+
+    /// `mov w0, #0xbeef; movk w0, #0xdead, lsl #16` builds one constant.
+    #[test]
+    fn arm64_wide_move_pair_is_one_constant() {
+        assert_eq!(arm64_immediates(&[0x5297_dde0, 0x72bb_d5a0]), [0xdead_beef]);
+    }
+
+    /// `mov w0, #-1` and `mov x0, #-1` (both `movn`) are all ones in the
+    /// width of the register.
+    #[test]
+    fn arm64_inverted_move_is_all_ones_of_its_width() {
+        assert_eq!(arm64_immediates(&[0x1280_0000]), [0xffff_ffff]);
+        assert_eq!(arm64_immediates(&[0x9280_0000]), [u64::MAX]);
+    }
+
+    /// A `movk` on another register starts nothing and joins nothing: it
+    /// gives the bits it writes.
+    #[test]
+    fn arm64_keep_move_on_another_register_stands_alone() {
+        // mov w0, #0xbeef; movk w1, #0xdead, lsl #16
+        assert_eq!(
+            arm64_immediates(&[0x5297_dde0, 0x72bb_d5a1]),
+            [0xbeef, 0xdead_0000]
+        );
+    }
+}
