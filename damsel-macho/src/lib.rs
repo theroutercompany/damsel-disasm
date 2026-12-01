@@ -16,7 +16,7 @@ pub use analysis::{
     RecoveryOutcome, StringsError, StringsOutcome, XrefError, XrefOutcome, harvest_strings,
     harvest_xrefs, harvest_xrefs_and_recover, ingest_binary_image,
     ingest_binary_image_with_options, ingest_projected_cache_image,
-    ingest_projected_cache_image_with_options, recover_functions,
+    ingest_projected_cache_image_with_options, macho_content_identity, recover_functions,
 };
 pub use cache_index::{
     CacheIndexStats, IndexedSymbol, SymbolIndexStats, build_index, build_symbol_index,

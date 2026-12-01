@@ -11,6 +11,10 @@ protocol WorkbenchAPIClient: AnyObject {
     func decompile(imageId: String, request payload: DisasmAPIRequest) async throws -> PseudocodeResponse
     func cfg(imageId: String, request payload: DisasmAPIRequest) async throws -> CfgResponse
     func hex(imageId: String, address: String?, length: Int) async throws -> HexResponse
+    /// What the server was started with: the project it is bound to.
+    func serverSession() async throws -> SessionResponse
+    /// The functions of a project that `query` asks for, in address order.
+    func projectFunctions(projectId: String, query: ProjectFunctionsQuery) async throws -> [ProjectFunction]
 }
 
 extension WorkbenchAPIClient {
@@ -30,6 +34,16 @@ extension WorkbenchAPIClient {
     }
 
     public func hex(imageId: String, address: String?, length: Int) async throws -> HexResponse {
+        throw DamselClientError.invalidResponse
+    }
+
+    /// Project routes: a client that knows no projects refuses, as for
+    /// the surface routes above.
+    func serverSession() async throws -> SessionResponse {
+        throw DamselClientError.invalidResponse
+    }
+
+    func projectFunctions(projectId: String, query: ProjectFunctionsQuery) async throws -> [ProjectFunction] {
         throw DamselClientError.invalidResponse
     }
 }
@@ -173,6 +187,48 @@ public final class DamselAPIClient {
         }
         return try await send(URLRequest(url: url), as: HexResponse.self)
     }
+
+    public func serverSession() async throws -> SessionResponse {
+        try await send(URLRequest(url: try apiURL("api/session")), as: SessionResponse.self)
+    }
+
+    public func projectFunctions(
+        projectId: String,
+        query: ProjectFunctionsQuery
+    ) async throws -> [ProjectFunction] {
+        let url = try apiURL(Self.projectFunctionsPath(projectId: projectId, query: query))
+        return try await send(URLRequest(url: url), as: ProjectFunctionsResponse.self).functions
+    }
+
+    /// The path and the query of the functions route, relative to the
+    /// server URL. The project id is the full path of a directory, so it
+    /// is sent as one path segment.
+    static func projectFunctionsPath(projectId: String, query: ProjectFunctionsQuery) throws -> String {
+        let project = uriComponent(projectId)
+        guard !project.isEmpty else {
+            throw DamselClientError.invalidURL("project id")
+        }
+        var items = ["limit=\(query.limit)"]
+        if let from = query.from {
+            items.append("from=\(AddressValue(from).requestString)")
+        }
+        if let name = query.name, !name.isEmpty {
+            items.append("name=\(uriComponent(name))")
+        }
+        return "api/projects/\(project)/functions?\(items.joined(separator: "&"))"
+    }
+
+    /// Percent-encodes a value the way `encodeURIComponent` does in the
+    /// web UI: everything but ASCII letters, digits and `-_.!~*'()`. A
+    /// `/` becomes `%2F`, so a path stays one path segment, and a `+`
+    /// becomes `%2B`, so the server does not read it as a space.
+    static func uriComponent(_ value: String) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: uriComponentAllowed) ?? ""
+    }
+
+    private static let uriComponentAllowed = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()"
+    )
 
     private func postJSON<Body: Encodable, Response: Decodable>(
         _ url: URL,
