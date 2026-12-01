@@ -209,3 +209,224 @@ test("settings_apply_tokens", async () => {
   assert.equal(body.dataset.density, "compact");
   assert.equal(properties.get("--base-font-size"), "13px");
 });
+
+// --- WEB-F20: the strings browser of a bound project.
+
+test("strings_browser_pages", async () => {
+  const { stringsRequest, stringsPage, stringsHeld, STRINGS_PAGE, STRINGS_HELD, STRING_CLASSES } =
+    await loadApp();
+
+  // One page at a time from the server, never all of them; a page goes on
+  // after the last address of the one before and keeps the class asked for.
+  assert.equal(STRINGS_PAGE, 200);
+  assert.ok(STRINGS_PAGE <= 1000, "the server cuts a page at 1000");
+  assert.equal(
+    stringsRequest("/projects/a b.damsel", {}),
+    "/api/projects/%2Fprojects%2Fa%20b.damsel/strings?limit=200",
+  );
+  assert.equal(
+    stringsRequest("p", { after: "0x1036", cls: "format" }),
+    "/api/projects/p/strings?limit=200&after=0x1036&class=format",
+  );
+  assert.equal(
+    stringsRequest("p", { after: "0X00FFFFFFF007004000", cls: "", limit: 5 }),
+    "/api/projects/p/strings?limit=5&after=0xfffffff007004000",
+  );
+  // What is no address or no class is not sent.
+  assert.equal(stringsRequest("p", { after: "main", cls: "a&b=c" }), "/api/projects/p/strings?limit=200");
+  assert.deepEqual(STRING_CLASSES.map((entry) => entry.value), ["url", "path", "format", "selector_like"]);
+  for (const entry of STRING_CLASSES) {
+    assert.equal(typeof entry.label, "string");
+  }
+
+  // The answer of the route, as the page keeps it.
+  const answer = {
+    count: 3,
+    total: 546,
+    next: "0x1036",
+    strings: [
+      {
+        address: "0x1001",
+        kind: "utf8",
+        object: "string:0x1001",
+        text: "__libc_start_main",
+        truncated: false,
+        length: 17,
+        encoding: "utf8",
+        class: null,
+        section: ".dynstr",
+      },
+      { address: "0xFFFFFFF007004000", text: "https://example.com/x", truncated: true, class: "url", section: "__TEXT:__cstring", encoding: "utf8", length: 4000 },
+      { address: "0x1036", text: null, truncated: false, class: "path", section: null },
+      { address: "nowhere", text: "dropped" },
+      null,
+    ],
+  };
+  const page = stringsPage(answer);
+  assert.equal(page.next, "0x1036");
+  assert.equal(page.total, 546);
+  assert.deepEqual(
+    page.strings.map((entry) => [entry.address, entry.text, entry.truncated, entry.section, entry.class]),
+    [
+      ["0x1001", "__libc_start_main", false, ".dynstr", null],
+      ["0xfffffff007004000", "https://example.com/x", true, "__TEXT:__cstring", "url"],
+      ["0x1036", null, false, null, "path"],
+    ],
+  );
+  // The last page has no next; an answer of another form is no page.
+  assert.equal(stringsPage({ ...answer, next: null }).next, null);
+  assert.equal(stringsPage({ ...answer, total: "many" }).total, null);
+  for (const unusable of [null, undefined, "x", {}, { strings: "x" }]) {
+    assert.equal(stringsPage(unusable), null);
+  }
+
+  // Pages add up in address order; a row the panel has is not added twice.
+  const row = (n) => ({ address: `0x${(0x1000 + n).toString(16)}`, text: `s${n}` });
+  let held = stringsHeld(null, { strings: [row(1), row(2)], next: "0x1002", total: 5 });
+  assert.deepEqual(held.rows.map((entry) => entry.text), ["s1", "s2"]);
+  assert.equal(held.dropped, 0);
+  held = stringsHeld(held, { strings: [row(2), row(3)], next: null, total: 5 });
+  assert.deepEqual(held.rows.map((entry) => entry.text), ["s1", "s2", "s3"]);
+  // The panel holds a bounded window: the oldest rows make room and are counted.
+  assert.equal(STRINGS_HELD, 2000);
+  let window = null;
+  for (let start = 0; start < 2400; start += 200) {
+    window = stringsHeld(window, {
+      strings: Array.from({ length: 200 }, (_, n) => row(start + n)),
+      next: null,
+      total: 2400,
+    });
+  }
+  assert.equal(window.rows.length, STRINGS_HELD);
+  assert.equal(window.dropped, 400);
+  assert.equal(window.rows[0].text, "s400");
+  assert.equal(window.rows.at(-1).text, "s2399");
+  assert.equal(stringsHeld(null, { strings: [row(1), row(2), row(3)] }, 2).dropped, 1);
+});
+
+test("strings_browser_shows_hostile_text_as_text", async () => {
+  const { stringDisplay } = await loadApp();
+
+  assert.equal(stringDisplay("hello"), "hello");
+  assert.equal(stringDisplay("hello", true), "hello…");
+  assert.equal(stringDisplay(null), null);
+  assert.equal(stringDisplay(7), null);
+  // Markup stays characters: the page writes this with textContent.
+  assert.equal(stringDisplay("<img src=x onerror=alert(1)>"), "<img src=x onerror=alert(1)>");
+  // Control characters and characters that reorder or hide text are shown
+  // as escapes, so that a string cannot look like another one.
+  assert.equal(stringDisplay("a\nb\tc\rd"), "a\\nb\\tc\\rd");
+  assert.equal(stringDisplay("x\u0000y\u001b[2Jz\u007f"), "x\\u{0}y\\u{1b}[2Jz\\u{7f}");
+  assert.equal(stringDisplay("abc\u202edcba"), "abc\\u{202e}dcba");
+  assert.equal(stringDisplay("a\u200bb\u2066c\u2069\ufeff"), "a\\u{200b}b\\u{2066}c\\u{2069}\\u{feff}");
+  // A backslash in the string is doubled, so an escape is never ambiguous.
+  assert.equal(stringDisplay("C:\\n"), "C:\\\\n");
+  // Ordinary text of other scripts is left as it is.
+  assert.equal(stringDisplay("grüße 日本 \u{1f600}"), "grüße 日本 \u{1f600}");
+
+  // The panel draws its rows with text nodes only.
+  const { readFile } = await import("node:fs/promises");
+  const script = await readFile(new URL("../app.js", import.meta.url), "utf8");
+  const start = script.indexOf("function renderStrings(");
+  assert.ok(start >= 0, "app.js has renderStrings");
+  const body = script.slice(start, script.indexOf("\nfunction ", start + 1));
+  assert.doesNotMatch(body, /innerHTML|insertAdjacentHTML|outerHTML/);
+  assert.match(body, /textContent/);
+});
+
+test("strings_browser_filters_loaded_rows", async () => {
+  const { filterStrings, stringsStatus } = await loadApp();
+
+  const rows = [
+    { address: "0x1001", text: "__libc_start_main", section: ".dynstr", class: null },
+    { address: "0x19658", text: "sort_files", section: ".rodata", class: null },
+    { address: "0x197e0", text: "usage: %s [OPTION]", section: ".rodata", class: "format" },
+    { address: "0x19800", text: null, section: ".rodata", class: "path" },
+    { address: "0x19900", text: "two\nlines", section: ".rodata", class: null },
+  ];
+  assert.deepEqual(filterStrings(rows, ""), [0, 1, 2, 3, 4]);
+  assert.deepEqual(filterStrings(rows, "  "), [0, 1, 2, 3, 4]);
+  assert.deepEqual(filterStrings(rows, null), [0, 1, 2, 3, 4]);
+  // Text, address, section and class; every word, in any order and case.
+  assert.deepEqual(filterStrings(rows, "SORT"), [1]);
+  assert.deepEqual(filterStrings(rows, "0x1965"), [1]);
+  assert.deepEqual(filterStrings(rows, "dynstr"), [0]);
+  assert.deepEqual(filterStrings(rows, "format"), [2]);
+  assert.deepEqual(filterStrings(rows, "rodata %s"), [2]);
+  assert.deepEqual(filterStrings(rows, "%s rodata"), [2]);
+  assert.deepEqual(filterStrings(rows, "path"), [3]);
+  assert.deepEqual(filterStrings(rows, "nothing-here"), []);
+  // The text matches as the panel shows it.
+  assert.deepEqual(filterStrings(rows, "two\\nlines"), [4]);
+
+  // The status says what is loaded and that the filter is on loaded rows only.
+  assert.equal(
+    stringsStatus({ held: 200, dropped: 0, total: 546, shown: 200, filter: "" }),
+    "Strings 1–200 of 546",
+  );
+  assert.equal(
+    stringsStatus({ held: 2000, dropped: 400, total: 2400, shown: 12, filter: "sort" }),
+    "Strings 401–2400 of 2400 · 12 of the 2000 loaded match the filter",
+  );
+  assert.equal(
+    stringsStatus({ held: 3, dropped: 0, total: 3, shown: 3, filter: "", cls: "format" }),
+    "Format strings 1–3 of 3",
+  );
+  assert.equal(stringsStatus({ held: 0, dropped: 0, total: 0, shown: 0, filter: "" }), "The project has no strings.");
+  assert.equal(
+    stringsStatus({ held: 0, dropped: 0, total: 0, shown: 0, filter: "", cls: "url" }),
+    "The project has no URL strings.",
+  );
+  // Without a total from the server the count of loaded rows is still said.
+  assert.equal(stringsStatus({ held: 5, dropped: 0, total: null, shown: 5, filter: "" }), "Strings 1–5");
+});
+
+test("strings_browser_keys_and_used_by", async () => {
+  const { shortcutAction, SHORTCUTS, shortcutKeys, stringsStep, usedByText, xrefList } = await loadApp();
+
+  // `s` shows or hides the panel; it waits like the other keys.
+  const strings = SHORTCUTS.find((shortcut) => shortcut.action === "strings");
+  assert.ok(strings, "a shortcut opens the strings");
+  assert.deepEqual(shortcutKeys(strings), ["s"]);
+  assert.match(strings.description, /project only/);
+  assert.equal(shortcutAction("s").action, "strings");
+  assert.equal(shortcutAction("S").action, "strings");
+  assert.equal(shortcutAction("s", { typing: true }).action, null);
+  assert.equal(shortcutAction("s", { modal: true }).action, null);
+  assert.equal(shortcutAction("s", { ctrl: true }).action, null);
+  assert.equal(shortcutAction("s", { meta: true }).action, null);
+  // No other shortcut uses the key.
+  assert.equal(SHORTCUTS.filter((shortcut) => shortcut.match[0].key === "s").length, 1);
+
+  // Moving in the list: arrows, page keys and the ends.
+  assert.equal(stringsStep(10, 3, "ArrowDown"), 4);
+  assert.equal(stringsStep(10, 9, "ArrowDown"), 9);
+  assert.equal(stringsStep(10, 3, "ArrowUp"), 2);
+  assert.equal(stringsStep(10, 0, "ArrowUp"), 0);
+  assert.equal(stringsStep(10, 3, "Home"), 0);
+  assert.equal(stringsStep(10, 3, "End"), 9);
+  assert.equal(stringsStep(30, 3, "PageDown", 10), 13);
+  assert.equal(stringsStep(30, 25, "PageDown", 10), 29);
+  assert.equal(stringsStep(30, 5, "PageUp", 10), 0);
+  // Nothing selected yet: the first row.
+  assert.equal(stringsStep(10, -1, "ArrowDown"), 0);
+  assert.equal(stringsStep(10, -1, "ArrowUp"), 0);
+  assert.equal(stringsStep(0, -1, "ArrowDown"), null);
+  assert.equal(stringsStep(10, 3, "x"), null);
+
+  // The used-by count is the number of places the xrefs route lists.
+  const answer = {
+    xrefs: [
+      { from: "0xf896", kind: "data", to: "data:0x19648" },
+      { from: "0xF896", kind: "read", to: "data:0x19648" },
+      { from: "0x58bf", kind: "data", to: "data:0x19648" },
+    ],
+  };
+  assert.equal(xrefList(answer).length, 2);
+  assert.equal(usedByText(2), "2 uses");
+  assert.equal(usedByText(1), "1 use");
+  assert.equal(usedByText(0), "no uses");
+  // Not counted yet, or the count failed.
+  assert.equal(usedByText(undefined), "");
+  assert.equal(usedByText(null), "");
+});
