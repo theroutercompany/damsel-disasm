@@ -2,6 +2,7 @@ import Foundation
 
 public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case openBinary = "app.open_binary"
+    case openProject = "app.open_project"
     case showCommandPalette = "app.show_command_palette"
     case revealBinary = "app.reveal_binary"
     case copyBinaryPath = "app.copy_binary_path"
@@ -25,6 +26,7 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case showGraph = "view.show_graph"
     case showHex = "view.show_hex"
     case togglePseudocodeSplit = "view.toggle_pseudocode_split"
+    case toggleSymbolLabels = "view.toggle_symbol_labels"
     case copySelectedAddress = "edit.copy_selected_address"
     case copySelectedInstruction = "edit.copy_selected_instruction"
     case copySelectedRow = "edit.copy_selected_row"
@@ -167,6 +169,15 @@ public enum DamselCommandRegistry {
             menuPath: ["File"],
             shortcut: DamselCommandShortcut("o"),
             notificationName: .damselOpenBinaryCommand
+        ),
+        // Opens the folder of an analysed project, which `damsel analyze`
+        // writes. The image and the functions come from the project.
+        DamselCommandDescriptor(
+            id: .openProject,
+            title: "Open Project...",
+            menuPath: ["File"],
+            shortcut: DamselCommandShortcut("o", modifiers: [.command, .shift]),
+            notificationName: .damselOpenProjectCommand
         ),
         DamselCommandDescriptor(
             id: .showCommandPalette,
@@ -313,6 +324,12 @@ public enum DamselCommandRegistry {
             menuPath: ["View"],
             shortcut: DamselCommandShortcut("2", modifiers: [.command, .option])
         ),
+        // Shows the label lines of the listing, or hides them (MAC-F13).
+        DamselCommandDescriptor(
+            id: .toggleSymbolLabels,
+            title: "Show Symbol Labels",
+            menuPath: ["View"]
+        ),
         DamselCommandDescriptor(
             id: .copySelectedAddress,
             title: "Copy Selected Address",
@@ -384,6 +401,7 @@ public enum NavigationGesture {
 
 public extension Notification.Name {
     static let damselOpenBinaryCommand = Notification.Name("DamselOpenBinaryCommand")
+    static let damselOpenProjectCommand = Notification.Name("DamselOpenProjectCommand")
     static let damselShowCommandPaletteCommand = Notification.Name("DamselShowCommandPaletteCommand")
     static let damselRunDisassemblyCommand = Notification.Name("DamselRunDisassemblyCommand")
     static let damselFocusInstructionFilterCommand = Notification.Name("DamselFocusInstructionFilterCommand")

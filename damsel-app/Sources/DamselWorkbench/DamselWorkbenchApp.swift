@@ -82,6 +82,9 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         if commandID == .togglePseudocodeSplit {
             menuItem.state = store.showsPseudocodeBesideListing ? .on : .off
         }
+        if commandID == .toggleSymbolLabels {
+            menuItem.state = store.showsSymbolLabels ? .on : .off
+        }
         menuItem.toolTip = availability.disabledReason
         return availability.isEnabled
     }
@@ -89,6 +92,11 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     @objc private func openBinary(_ sender: Any?) {
         openMainWindow()
         NotificationCenter.default.post(name: .damselOpenBinaryCommand, object: nil)
+    }
+
+    @objc private func openProject(_ sender: Any?) {
+        openMainWindow()
+        NotificationCenter.default.post(name: .damselOpenProjectCommand, object: nil)
     }
 
     @objc private func showCommandPalette(_ sender: Any?) {
@@ -172,6 +180,11 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     @objc private func togglePseudocodeSplit(_ sender: Any?) {
         openMainWindow()
         store.togglePseudocodeSplit()
+    }
+
+    @objc private func toggleSymbolLabels(_ sender: Any?) {
+        openMainWindow()
+        store.toggleSymbolLabels()
     }
 
     /// Mouse buttons 4 and 5 and the swipe gesture go back and forward
@@ -366,6 +379,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     private func fileMenu() -> NSMenu {
         let menu = NSMenu(title: "File")
         menu.addItem(commandMenuItem(.openBinary, action: #selector(openBinary(_:))))
+        menu.addItem(commandMenuItem(.openProject, action: #selector(openProject(_:))))
         let openRecent = menu.addItem(withTitle: "Open Recent", action: nil, keyEquivalent: "")
         openRecentMenu.delegate = self
         openRecent.submenu = openRecentMenu
@@ -438,6 +452,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         }
         menu.addItem(.separator())
         menu.addItem(commandMenuItem(.togglePseudocodeSplit, action: #selector(togglePseudocodeSplit(_:))))
+        menu.addItem(commandMenuItem(.toggleSymbolLabels, action: #selector(toggleSymbolLabels(_:))))
         return menu
     }
 

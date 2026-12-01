@@ -149,6 +149,25 @@ fn session_lists_project() {
             .is_some_and(|rows| !rows.is_empty())
     );
 
+    // The resolve route reads the bound project's image, which the server
+    // holds, and answers the section an address is in.
+    let resolved: Value = server
+        .client()
+        .get(format!(
+            "{}/api/projects/{}/resolve",
+            server.base_url,
+            full.to_string_lossy().replace('/', "%2F")
+        ))
+        .query(&[("expr", "_main+4")])
+        .send()
+        .expect("resolve request")
+        .json()
+        .expect("resolve json");
+    assert_eq!(resolved["address"], "0x1000004bc", "{resolved}");
+    assert_eq!(resolved["function"]["name"], "_main");
+    assert_eq!(resolved["function"]["offset"], "0x4");
+    assert_eq!(resolved["section"], "__TEXT:__text");
+
     // The session is as private as every other API route.
     let anonymous = Client::new()
         .get(format!("{}/api/session", server.base_url))
