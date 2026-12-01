@@ -7,7 +7,9 @@
 //! is next to each case. They go through the real decoder, lift, renderer
 //! and emulator.
 
-use damsel_decomp::{EmulationOutcome, Emulator, IrFunction, analyze_stack_frame, lift_arm64};
+use damsel_decomp::{
+    EmulationOutcome, Emulator, IrFunction, analyze_stack_frame, lift_arm64, record_trace,
+};
 
 const RET: [u8; 4] = [0xc0, 0x03, 0x5f, 0xd6]; // ret
 
@@ -277,4 +279,33 @@ fn fp_arithmetic_is_unknown_op() {
             ]
         );
     }
+}
+
+#[test]
+fn trace_follows_an_indexed_store() {
+    // str x9, [x10, x11, lsl #3]; mov x0, #1
+    let function = arm64(&[[0x49, 0x79, 0x2b, 0xf8], [0x20, 0x00, 0x80, 0xd2]]);
+    let registers = [("x9", 0x55u64), ("x10", 0x4000), ("x11", 2)]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .collect();
+    let (trace, outcome) = record_trace(&function, &registers, 100);
+    assert!(
+        matches!(outcome, EmulationOutcome::Returned { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(trace.steps.len(), 2, "{trace:#?}");
+    assert_eq!(
+        trace.steps[0].memory_writes.get(&0x4010),
+        Some(&0x55u64.to_le_bytes().to_vec())
+    );
+}
+
+#[test]
+fn writeback_with_the_base_as_the_stored_register_is_unknown() {
+    // str w0, [x0, #4]! (.inst 0xb8004c00): the result is not defined.
+    assert_eq!(
+        lines([0x00, 0x4c, 0x00, 0xb8]),
+        ["/* unknown: str */", "x0 = unknown(str);"]
+    );
 }

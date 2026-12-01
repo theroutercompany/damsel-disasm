@@ -13,9 +13,11 @@ use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StackFrameFacts {
-    /// `sub sp, sp, #N` in the prologue (frame allocation).
+    /// Bytes the first sp-lowering block takes off sp: `sub sp, sp, #N`
+    /// plus pushes and pre-indexed stores (frame allocation).
     pub frame_size: Option<u64>,
-    /// Matching `add sp, sp, #N` in the epilogue when present.
+    /// Bytes the last sp-raising block gives back: `add sp, sp, #N` plus
+    /// pops and post-indexed loads, when present.
     pub epilogue_restore: Option<u64>,
     /// Saved registers (fp/lr/x29/x30/x19..x28) stored to sp/fp slots.
     pub saved_registers: Vec<String>,

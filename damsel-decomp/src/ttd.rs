@@ -340,6 +340,24 @@ fn eval_simple(emulator: &Emulator, expression: &IrExpr) -> Result<u64, String> 
                     .ok_or_else(|| format!("uninitialized base: {base}"))?;
                 return Ok(base_value.wrapping_add_signed(*displacement));
             }
+            if let IrExpr::IndexedAddr {
+                base,
+                index,
+                scale,
+                displacement,
+            } = expression
+            {
+                let register = |name: &String| {
+                    emulator
+                        .registers
+                        .get(name)
+                        .copied()
+                        .ok_or_else(|| format!("uninitialized register: {name}"))
+                };
+                return Ok(register(base)?
+                    .wrapping_add(register(index)?.wrapping_mul(*scale))
+                    .wrapping_add_signed(*displacement));
+            }
             if let IrExpr::Select { condition, .. } = expression {
                 return Err(format!("select with unresolved condition ({condition})"));
             }

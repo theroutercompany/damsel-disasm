@@ -935,7 +935,7 @@ fn memory_operand(instruction: &DecodedInstruction) -> Option<MemoryOperand> {
     if instruction.operands[..position]
         .iter()
         .filter_map(register_of)
-        .any(|register| &register == base)
+        .any(|register| same_general_register(&register, base))
     {
         return None;
     }
@@ -988,6 +988,23 @@ fn branch_target(instruction: &DecodedInstruction) -> Option<&u64> {
         damsel_core::Reference::Branch { target } => Some(target),
         _ => None,
     })
+}
+
+/// Whether two names are the same general register at any width
+/// (`w0` and `x0`, `wsp` and `sp`).
+fn same_general_register(a: &str, b: &str) -> bool {
+    fn number(name: &str) -> &str {
+        match name {
+            "wsp" => "sp",
+            "fp" => "29",
+            "lr" => "30",
+            _ => name
+                .strip_prefix(['w', 'x'])
+                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .unwrap_or(name),
+        }
+    }
+    number(a) == number(b)
 }
 
 /// Access width of a plain load or store of `register`: the register's
