@@ -130,10 +130,10 @@ impl Emulator {
         // block; branches within the window are followed when resolvable.
         let mut block_index = 0usize;
         let mut steps = 0usize;
-        // A block may hold no counted statement, so block entries have
-        // their own bound: a loop over such blocks ends at the budget too.
-        let block_budget = self.step_budget.saturating_add(function.blocks.len());
-        let mut block_entries = 0usize;
+        // A block may hold no counted statement. Entering more blocks in
+        // a row than the function has, without one step, is a loop that
+        // would never reach the step budget.
+        let mut entries_without_step = 0usize;
         loop {
             let Some(block) = function.blocks.get(block_index) else {
                 return EmulationOutcome::Returned {
@@ -141,8 +141,8 @@ impl Emulator {
                     registers: self.registers.clone(),
                 };
             };
-            block_entries += 1;
-            if block_entries > block_budget {
+            entries_without_step += 1;
+            if entries_without_step > function.blocks.len() {
                 return EmulationOutcome::BudgetExhausted {
                     steps,
                     pc: block.start_address,
@@ -159,6 +159,7 @@ impl Emulator {
                     };
                 }
                 steps += 1;
+                entries_without_step = 0;
                 match self.exec_statement(statement) {
                     Ok(()) => {}
                     Err(what) => {

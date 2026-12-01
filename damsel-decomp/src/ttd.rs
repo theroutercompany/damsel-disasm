@@ -161,14 +161,13 @@ pub fn record_trace(
     let mut block_index = 0usize;
     let mut registers_before = initial_registers.clone();
 
-    let block_budget = step_budget.saturating_add(function.blocks.len());
-    let mut block_entries = 0usize;
+    let mut entries_without_step = 0usize;
     'outer: loop {
         let Some(block) = function.blocks.get(block_index) else {
             break;
         };
-        block_entries += 1;
-        if block_entries > block_budget {
+        entries_without_step += 1;
+        if entries_without_step > function.blocks.len() {
             break;
         }
         for statement in &block.statements {
@@ -216,6 +215,7 @@ pub fn record_trace(
             trace.steps.push(step);
             trace.total_writes = replay_emulator.memory.writes().len();
             step_count += 1;
+            entries_without_step = 0;
         }
 
         match &block.terminator {
