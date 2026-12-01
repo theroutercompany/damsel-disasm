@@ -132,6 +132,24 @@ pub struct NameHit {
     pub address: Option<u64>,
 }
 
+/// One row of the name table, as [`Nav::names`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameRow {
+    /// Position in the list; pass the last one back as `after`.
+    pub id: i64,
+    pub kind: NameKind,
+    pub name: String,
+    /// Set for functions.
+    pub address: Option<u64>,
+}
+
+/// A row limit as SQLite takes it. A count above `i64::MAX` would wrap
+/// to a negative number, which SQLite reads as "no limit" only by
+/// accident of the cast.
+fn sql_limit(limit: usize) -> i64 {
+    i64::try_from(limit).unwrap_or(i64::MAX)
+}
+
 const FUNCTION_COLUMNS: &str =
     "f.addr, f.name, f.seeds, f.bound, f.size, f.callers, f.callees, f.source_id";
 
@@ -498,19 +516,29 @@ impl Nav {
         class: Option<&str>,
         limit: usize,
     ) -> Result<Vec<NavString>, StoreError> {
-        let mut statement = self.conn.prepare_cached(
-            "SELECT addr, encoding, len, class FROM nav_string
-             WHERE (?1 IS NULL OR addr > ?1) AND (?2 IS NULL OR class = ?2)
-             ORDER BY addr LIMIT ?3",
-        )?; // few rows per project: no separate seek form
-        let rows = statement.query_map(params![after.map(key_of), class, limit as i64], |r| {
-            Ok(NavString {
-                address: address_of(r.get(0)?),
-                encoding: r.get(1)?,
-                len: r.get::<_, i64>(2)? as u64,
-                class: r.get(3)?,
-            })
+        // Two statements: with `?1 IS NULL OR addr > ?1` the planner
+        // walks from the first row on every page.
+        let mut statement = self.conn.prepare_cached(match after {
+            None => {
+                "SELECT addr, encoding, len, class FROM nav_string
+                 WHERE ?1 IS NULL AND (?2 IS NULL OR class = ?2)
+                 ORDER BY addr LIMIT ?3"
+            }
+            Some(_) => {
+                "SELECT addr, encoding, len, class FROM nav_string
+                 WHERE addr > ?1 AND (?2 IS NULL OR class = ?2)
+                 ORDER BY addr LIMIT ?3"
+            }
         })?;
+        let rows =
+            statement.query_map(params![after.map(key_of), class, sql_limit(limit)], |r| {
+                Ok(NavString {
+                    address: address_of(r.get(0)?),
+                    encoding: r.get(1)?,
+                    len: r.get::<_, i64>(2)? as u64,
+                    class: r.get(3)?,
+                })
+            })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -542,6 +570,38 @@ impl Nav {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Every searchable name in id order: up to `limit` after id `after`,
+    /// optionally of one kind. The ids of one index state do not change;
+    /// a rename of a function gives its name a new id.
+    pub fn names(
+        &self,
+        kind: Option<NameKind>,
+        after: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<NameRow>, StoreError> {
+        let mut statement = self.conn.prepare_cached(
+            "SELECT id, kind, name, addr FROM nav_name
+             WHERE id > ?1 AND (?2 IS NULL OR kind = ?2)
+             ORDER BY id LIMIT ?3",
+        )?;
+        let rows = statement.query_map(
+            params![
+                after.unwrap_or(i64::MIN),
+                kind.map(NameKind::code),
+                sql_limit(limit)
+            ],
+            |r| {
+                Ok(NameRow {
+                    id: r.get(0)?,
+                    kind: NameKind::from_code(r.get(1)?),
+                    name: r.get(2)?,
+                    address: r.get::<_, Option<i64>>(3)?.map(address_of),
+                })
+            },
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Names that contain `query` (case-sensitive), best first: equal,
     /// then prefix, then substring; then by kind and name. Up to `limit`,
     /// optionally of one kind.
@@ -564,7 +624,7 @@ impl Nav {
              ORDER BY rank, n.kind, n.name, n.addr LIMIT ?3"
         );
         let kind = kind.map(NameKind::code);
-        let limit = limit as i64;
+        let limit = sql_limit(limit);
         let mut values: Vec<&dyn ToSql> = vec![&query, &kind, &limit];
         if let Some(fts) = &fts {
             values.push(fts);

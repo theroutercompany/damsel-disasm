@@ -35,14 +35,14 @@ mod build;
 mod query;
 
 pub use query::{
-    FunctionCursor, NameHit, NameKind, NavAnnotation, NavFunction, NavString, NavXref, XrefCursor,
-    XrefTarget,
+    FunctionCursor, NameHit, NameKind, NameRow, NavAnnotation, NavFunction, NavString, NavXref,
+    XrefCursor, XrefTarget,
 };
 
 use crate::object::ObjectId;
 use crate::store::StoreError;
 use crate::store::sqlite::SqliteStore;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -54,6 +54,14 @@ pub const NAV_FILE: &str = "nav.db";
 /// An open, fresh navigation index.
 pub struct Nav {
     conn: Connection,
+}
+
+impl Nav {
+    /// The key of the project state this index was built from, or last
+    /// patched to. Two reads that see the same key saw the same rows.
+    pub fn state_key(&self) -> Result<String, StoreError> {
+        Ok(nav_key(&self.conn)?.unwrap_or_default())
+    }
 }
 
 /// What [`open`] had to do.
@@ -121,6 +129,50 @@ pub fn open(store: &SqliteStore) -> Result<(Nav, NavStatus), StoreError> {
     ensure(store, false)
 }
 
+/// The index of `store`'s project if it exists and matches the project,
+/// `None` otherwise. Never builds or repairs an index, never creates a
+/// file, and never waits for a busy one: for a reader that has another
+/// way to answer.
+pub fn open_fresh(store: &SqliteStore) -> Result<Option<Nav>, StoreError> {
+    let Some(path) = nav_path(store) else {
+        return Ok(None);
+    };
+    let wanted = store_key(store)?;
+    // Without the create flag a missing file stays missing.
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let fresh = (|| -> Result<Option<Connection>, rusqlite::Error> {
+        let conn = Connection::open_with_flags(&path, flags)?;
+        // rusqlite opens with a wait of its own.
+        conn.busy_timeout(Duration::ZERO)?;
+        let has_meta: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nav_meta')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_meta {
+            return Ok(None);
+        }
+        let key: Option<String> = conn
+            .query_row("SELECT value FROM nav_meta WHERE key = 'key'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok((key.as_deref() == Some(wanted.as_str())).then_some(conn))
+    })();
+    match fresh {
+        Ok(Some(conn)) => {
+            // Later reads wait like those of any other index connection.
+            conn.busy_timeout(BUSY_WAIT)?;
+            Ok(Some(Nav { conn }))
+        }
+        // Missing, locked, not a database, or of another layout: not
+        // ready, whatever the reason.
+        Ok(None) | Err(_) => Ok(None),
+    }
+}
+
 /// Build the index again whatever its state. For writers that add facts
 /// without logging an event (an analysis run).
 pub fn rebuild(store: &SqliteStore) -> Result<Nav, StoreError> {
@@ -166,8 +218,7 @@ fn connect(path: &Path) -> Result<Connection, StoreError> {
     loop {
         match conn.pragma_update(None, "journal_mode", "WAL") {
             Err(rusqlite::Error::SqliteFailure(error, _))
-                if error.code == rusqlite::ErrorCode::DatabaseBusy
-                    && Instant::now() < deadline =>
+                if error.code == rusqlite::ErrorCode::DatabaseBusy && Instant::now() < deadline =>
             {
                 std::thread::sleep(Duration::from_millis(1));
             }
