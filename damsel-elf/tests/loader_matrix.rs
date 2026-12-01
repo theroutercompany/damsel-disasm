@@ -265,3 +265,45 @@ fn load_via_file_path_matches_bytes() {
     assert_eq!(from_file.sections, from_bytes.sections);
     assert_eq!(from_file.symbols.len(), from_bytes.symbols.len());
 }
+
+/// Give the first PT_LOAD program header of `bytes` a memory size that is
+/// `extra` bytes larger than its file size (a `.bss` tail). Returns
+/// `(p_filesz, p_memsz)` of that header.
+fn grow_first_load_in_memory(bytes: &mut [u8], extra: u64) -> (u64, u64) {
+    let read_u64 = |bytes: &[u8], at: usize| {
+        u64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight bytes"))
+    };
+    let phoff = read_u64(bytes, 0x20) as usize;
+    let phnum = u16::from_le_bytes([bytes[0x38], bytes[0x39]]) as usize;
+    for index in 0..phnum {
+        let base = phoff + index * 56;
+        let p_type = u32::from_le_bytes(bytes[base..base + 4].try_into().expect("four bytes"));
+        if p_type == 1 {
+            let filesz = read_u64(bytes, base + 32);
+            let memsz = filesz + extra;
+            bytes[base + 40..base + 48].copy_from_slice(&memsz.to_le_bytes());
+            return (filesz, memsz);
+        }
+    }
+    panic!("no PT_LOAD program header");
+}
+
+/// One file loaded with and without its section header table lists the
+/// same segments, and `size` is the size in memory on both paths.
+#[test]
+fn segments_agree_with_and_without_section_headers() {
+    let mut with_sections = synth::shared_object();
+    let (_filesz, memsz) = grow_first_load_in_memory(&mut with_sections, 0x300);
+    let mut without_sections = synth::elf_nosections();
+    grow_first_load_in_memory(&mut without_sections, 0x300);
+
+    let sectionful = load_bytes(Some("so".into()), with_sections).expect("with sections");
+    let sectionless = load_bytes(Some("so".into()), without_sections).expect("without sections");
+    assert!(!sectionful.sections.is_empty());
+    assert!(sectionless.sections.is_empty());
+
+    assert_eq!(sectionful.segments, sectionless.segments);
+    let kinds: Vec<&str> = sectionful.segments.iter().map(|s| s.kind.as_str()).collect();
+    assert_eq!(kinds, ["load", "dynamic", "note"]);
+    assert_eq!(sectionful.segments[0].size, memsz, "size is p_memsz");
+}
