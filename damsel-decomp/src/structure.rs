@@ -187,13 +187,13 @@ pub fn render_condition_text(condition: &ResolvedCondition) -> String {
             // A bare relation reads as signed (unsigned ones carry the
             // casts above), so a constant prints as the signed value of
             // the compare's width, never as a wide unsigned literal.
-            // Equality at 32 or 64 bits (or unknown width) does not
+            // Equality at a known width of 32 or 64 bits does not
             // depend on signedness: there the constant stays hex,
             // truncated to the width, so magic numbers stay readable.
             None => {
                 let bits = compare_width(lhs, rhs);
                 let hex_equality =
-                    matches!(op.as_str(), "==" | "!=") && !matches!(bits, Some(8 | 16));
+                    matches!(op.as_str(), "==" | "!=") && matches!(bits, Some(32 | 64));
                 let side = |operand: &str| {
                     if hex_equality {
                         truncated_constant(operand, bits.unwrap_or(64))
