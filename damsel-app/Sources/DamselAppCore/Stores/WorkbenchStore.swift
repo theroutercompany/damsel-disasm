@@ -4790,11 +4790,23 @@ extension WorkbenchStore {
         await loadProjectStrings()
     }
 
-    /// Goes to the address of a string on the jump path: a row of the
-    /// listing is selected in place, any other address is decoded, and
-    /// the place it left becomes a Back entry. The string becomes the
-    /// selected string, also when the jump did not happen. Returns false
-    /// when the jump did not happen.
+    /// What a click or Return on a row of the Strings navigator does:
+    /// selects the string and lists the references to it in the
+    /// References panel. The listing stays where it is, because the
+    /// address of a string holds data, not code; Next Reference goes to
+    /// the code that uses the string. Returns true when the panel shows
+    /// the answer of the server.
+    @discardableResult
+    public func selectProjectString(_ string: ProjectString) async -> Bool {
+        await showReferencesToString(string)
+    }
+
+    /// Jump to Address in the menu of a row: goes to the address of a
+    /// string on the jump path. A row of the listing is selected in
+    /// place, any other address is decoded, and the place it left
+    /// becomes a Back entry. The string becomes the selected string,
+    /// also when the jump did not happen. Returns false when the jump
+    /// did not happen.
     @discardableResult
     public func openProjectString(_ string: ProjectString) async -> Bool {
         selectedProjectStringAddress = string.address

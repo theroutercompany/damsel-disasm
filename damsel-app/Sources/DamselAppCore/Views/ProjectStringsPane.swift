@@ -33,9 +33,11 @@ struct ProjectNavigatorPane: View {
 /// and starts again from the first page. The filter field narrows the
 /// loaded rows.
 ///
-/// A row goes to the address of its string on the jump path, so Back
-/// returns. Its menu lists the references to the string in the
-/// References panel.
+/// A click on a row, or Return on it, selects the string and lists the
+/// references to it in the References panel; Next Reference then goes to
+/// the code that uses it. The address of a string holds data, so a row
+/// does not decode it as code: Jump to Address in the menu of the row
+/// goes there on the jump path, and Back returns.
 struct ProjectStringsPane: View {
     @ObservedObject var store: WorkbenchStore
 
@@ -84,11 +86,11 @@ struct ProjectStringsPane: View {
                         ProjectStringRow(
                             string: string,
                             isSelected: store.selectedProjectStringAddress == string.address,
-                            open: {
-                                Task { await store.openProjectString(string) }
+                            listXrefs: {
+                                Task { await store.selectProjectString(string) }
                             },
-                            showXrefs: {
-                                Task { await store.showReferencesToString(string) }
+                            jump: {
+                                Task { await store.openProjectString(string) }
                             }
                         )
                     }
@@ -117,6 +119,13 @@ struct ProjectStringsPane: View {
         .onChange(of: store.project?.id) { _, _ in
             // Another project starts with an empty list.
             loadIfNeeded()
+        }
+        .onChange(of: store.projectStringsLoad) { _, load in
+            // The same project opened again empties the list too, and
+            // its id does not change.
+            if load == .idle {
+                loadIfNeeded()
+            }
         }
     }
 
@@ -187,19 +196,21 @@ struct ProjectStringsPane: View {
 private struct ProjectStringRow: View {
     let string: ProjectString
     let isSelected: Bool
-    let open: () -> Void
-    let showXrefs: () -> Void
+    /// Selects the string and lists the references to it.
+    let listXrefs: () -> Void
+    /// Goes to the address of the string on the jump path.
+    let jump: () -> Void
 
     private var addressText: String {
         DamselFormat.address(string.address)
     }
 
     private var helpText: String {
-        let jump = "Jump to \(addressText)"
+        let action = "List the references to the string at \(addressText)"
         guard let text = string.text else {
-            return "\(jump)\nThe image holds no text at the address."
+            return "\(action)\nThe image holds no text at the address."
         }
-        return "\(jump)\n\(text)"
+        return "\(action)\n\(text)"
     }
 
     private var spokenText: String {
@@ -207,7 +218,7 @@ private struct ProjectStringRow: View {
     }
 
     var body: some View {
-        Button(action: open) {
+        Button(action: listXrefs) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(ProjectStringList.displayText(for: string))
                     .font(.system(.caption, design: .monospaced))
@@ -229,9 +240,13 @@ private struct ProjectStringRow: View {
         .buttonStyle(.plain)
         .help(helpText)
         .accessibilityLabel(spokenText)
+        .onKeyPress(.return) {
+            listXrefs()
+            return .handled
+        }
         .contextMenu {
-            Button("Go to String", action: open)
-            Button("Xrefs to String", action: showXrefs)
+            Button("List Xrefs", action: listXrefs)
+            Button("Jump to Address", action: jump)
         }
     }
 }

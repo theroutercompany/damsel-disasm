@@ -466,6 +466,38 @@ final class StringNavigatorTests: XCTestCase {
         XCTAssertEqual(requests.filter { $0.after == stringAddress(199) }.count, 2)
     }
 
+    /// The same project opened again empties the list. The navigator
+    /// asks again when the list is back to not asked, also when the
+    /// project id did not change.
+    @MainActor
+    func testSameProjectOpenedAgainListsItsStringsAgain() async throws {
+        let servers = StringsServers()
+        let (store, _) = try await openedStore(servers)
+        await store.showStrings()
+        await store.setProjectStringClass("format")
+        XCTAssertEqual(store.projectStrings.count, 50)
+
+        await store.openProject(URL(fileURLWithPath: stringsProjectPath))
+
+        XCTAssertEqual(store.project?.id, stringsProjectPath)
+        XCTAssertEqual(store.projectStringsLoad, .idle)
+        XCTAssertEqual(store.projectStrings, [])
+        XCTAssertNil(store.projectStringClass, "the class starts again too")
+        XCTAssertEqual(store.projectNavigator, .strings, "the navigator stays")
+
+        await store.loadProjectStringsIfNeeded()
+        let reopened = try XCTUnwrap(servers.client(ofProject: stringsProjectPath))
+        let requests = await reopened.stringRequests
+        XCTAssertEqual(requests, [ProjectStringsQuery(limit: 200)])
+        XCTAssertEqual(store.projectStringsLoad, .loaded)
+        XCTAssertEqual(store.projectStrings.count, 200)
+
+        // Asked once: loaded or loading, the list is not asked again.
+        await store.loadProjectStringsIfNeeded()
+        let again = await reopened.stringRequests
+        XCTAssertEqual(again.count, 1)
+    }
+
     @MainActor
     func testWithoutAProjectNothingIsAsked() async {
         let client = MinimalStringsClient()
@@ -508,7 +540,43 @@ final class StringNavigatorTests: XCTestCase {
     // MARK: - Jump and references
 
     @MainActor
-    func testSelectingAStringJumpsAndBackReturns() async throws {
+    func testSelectingAStringListsItsXrefsAndLeavesTheListing() async throws {
+        let servers = StringsServers()
+        let (store, client) = try await openedStore(servers)
+        await store.showStrings()
+        let string = store.projectStrings[2]
+        let listed = store.visibleInstructions.map(\.address)
+        XCTAssertEqual(store.selectedInstruction?.address, Self.helper)
+
+        // A click on the row: the address holds data, so it is not
+        // decoded; the References panel lists the code that uses it.
+        let shown = await store.selectProjectString(string)
+
+        XCTAssertTrue(shown)
+        XCTAssertEqual(store.selectedProjectStringAddress, string.address)
+        XCTAssertEqual(store.references?.target, string.address)
+        XCTAssertEqual(store.references?.load, .loaded)
+        XCTAssertEqual(store.selectedInstruction?.address, Self.helper, "the listing stays")
+        XCTAssertEqual(store.visibleInstructions.map(\.address), listed)
+        XCTAssertEqual(store.backAddressRoutes, [])
+        let requests = await client.xrefRequests
+        XCTAssertEqual(requests, [string.address])
+
+        // Next Reference goes to the code that uses the string, and Back
+        // returns.
+        let stepped = await store.selectReference(.next)
+        XCTAssertTrue(stepped)
+        XCTAssertEqual(store.selectedInstruction?.address, 0x1000004c0)
+        XCTAssertEqual(store.backAddressRoutes, [Self.helper])
+        await store.navigateBack()
+        XCTAssertEqual(store.selectedInstruction?.address, Self.helper)
+        XCTAssertEqual(store.selectedProjectStringAddress, string.address, "Back keeps the selected string")
+    }
+
+    /// Jump to Address in the menu of a row goes to the string on the
+    /// jump path, and Back returns.
+    @MainActor
+    func testJumpToAddressOfAStringAndBackReturns() async throws {
         let servers = StringsServers()
         let (store, _) = try await openedStore(servers)
         await store.showStrings()
