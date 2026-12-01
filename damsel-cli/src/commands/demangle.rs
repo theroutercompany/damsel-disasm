@@ -206,12 +206,16 @@ fn run_cxx_tool(names: &[String]) -> Option<Vec<String>> {
         end_tool(&mut child, false);
         return None;
     };
+    // A tool that stops reading closes the pipe: the write fails with EPIPE
+    // and the result is discarded. That failure must never end the process
+    // with SIGPIPE (see `no_sigpipe_on_tool_stdin`).
+    if !no_sigpipe_on_tool_stdin(&stdin) {
+        end_tool(&mut child, false);
+        return None;
+    }
     let mut input = names.join("\n");
     input.push('\n');
     std::thread::spawn(move || {
-        // A tool that stops reading closes the pipe: the write fails with
-        // EPIPE and the result is discarded. SIGPIPE is blocked in this thread
-        // only, so that failure can never end the process.
         block_sigpipe_in_this_thread();
         let _ = stdin.write_all(input.as_bytes());
     });
@@ -273,11 +277,35 @@ fn end_tool(child: &mut Child, reaped: bool) {
     }
 }
 
-/// Blocks SIGPIPE for the calling thread. The binary keeps the default
-/// action (end the process) so that a closed stdout ends it quietly; a
-/// failed write to the tool, in this thread, must not.
+/// Keeps a failed write to the tool's stdin from raising SIGPIPE, without
+/// changing the process-wide action: the binary keeps the default action
+/// (end the process) so that a closed stdout ends it quietly.
+///
+/// On Apple platforms the kernel posts that SIGPIPE to the process, so any
+/// thread with it unblocked would take it; the pipe itself is marked instead
+/// (`F_SETNOSIGPIPE`), and a write to it returns EPIPE and raises nothing.
+/// `false` when the mark cannot be set (the tool run then counts as failed).
+/// Elsewhere SIGPIPE goes to the writing thread, which blocks it
+/// (`block_sigpipe_in_this_thread`).
+#[cfg(target_vendor = "apple")]
+fn no_sigpipe_on_tool_stdin(stdin: &std::process::ChildStdin) -> bool {
+    use std::os::fd::AsRawFd;
+    /// `F_SETNOSIGPIPE` from `<sys/fcntl.h>`; not in the `libc` crate for
+    /// Apple targets.
+    const F_SETNOSIGPIPE: libc::c_int = 73;
+    // SAFETY: fcntl on a descriptor owned by `stdin`, which outlives the call.
+    unsafe { libc::fcntl(stdin.as_raw_fd(), F_SETNOSIGPIPE, 1) != -1 }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn no_sigpipe_on_tool_stdin(_stdin: &std::process::ChildStdin) -> bool {
+    true
+}
+
+/// Blocks SIGPIPE for the calling thread, where a failed write raises it on
+/// Linux. Not needed on Apple platforms (see `no_sigpipe_on_tool_stdin`).
 fn block_sigpipe_in_this_thread() {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     // SAFETY: the set is initialised by sigemptyset before use, and
     // pthread_sigmask changes only this thread's mask.
     unsafe {
