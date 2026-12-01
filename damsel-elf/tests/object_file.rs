@@ -312,3 +312,147 @@ fn arm64_object_functions_and_calls() {
     assert_eq!(instructions.len(), 2, "{instructions:?}");
     assert!(references.is_empty(), "{references:?}");
 }
+
+// ---------------------------------------------------------------------
+// Crafted variants of the x86_64 fixture. Its `.symtab` is at file
+// offset 0x120 (24-byte entries: name, info, other, shndx, value, size)
+// and its `.rela.text` at 0x1e0 (24-byte entries: offset, info, addend).
+
+const SYMTAB: usize = 0x120;
+const RELA_TEXT: usize = 0x1e0;
+const SHN_ABS: u16 = 0xfff1;
+
+fn x86_64_fixture() -> Vec<u8> {
+    std::fs::read(fixture("elf-object-x86_64.o")).expect("fixture")
+}
+
+fn load_crafted(bytes: Vec<u8>) -> ElfImage {
+    damsel_elf::load_bytes(Some("crafted.o".into()), bytes).expect("loads")
+}
+
+/// The call targets of `h`.
+fn h_call_targets(image: &ElfImage) -> Vec<u64> {
+    let h = image.read_at_vaddr(X86_64_H, 36).expect("bytes of h");
+    call_targets(image, h, X86_64_H)
+}
+
+/// An absolute symbol's value is not an address of the layout: it is no
+/// function, it names no call target, and a relocation against it is not
+/// applied.
+#[test]
+fn absolute_symbol_is_not_a_place_in_the_layout() {
+    let mut bytes = x86_64_fixture();
+    // Symbol 1 (`elf-object.c`, STT_FILE, SHN_ABS, before `f` in the
+    // table) becomes an untyped absolute symbol whose value is the
+    // address `f` is laid out at.
+    let symbol = SYMTAB + 24;
+    assert_eq!(bytes[symbol + 6..symbol + 8], SHN_ABS.to_le_bytes());
+    bytes[symbol + 4] = 0; // STB_LOCAL, STT_NOTYPE
+    bytes[symbol + 8..symbol + 16].copy_from_slice(&X86_64_F.to_le_bytes());
+    // The call to `ext` is made a call to that symbol.
+    let info = RELA_TEXT + 2 * 24 + 8;
+    bytes[info + 4..info + 8].copy_from_slice(&1u32.to_le_bytes());
+    let image = load_crafted(bytes);
+
+    let absolute = image
+        .symbols
+        .iter()
+        .find(|symbol| symbol.name == "elf-object.c")
+        .expect("the symbol is listed");
+    assert!(!absolute.is_text, "{absolute:?}");
+    assert_eq!(image.target_names().name_at(X86_64_F), Some("f"));
+    // Only the call to `f` has a target.
+    assert_eq!(h_call_targets(&image), vec![X86_64_F]);
+    assert!(
+        image
+            .problems
+            .contains(&"relocations_unapplied|count=1".to_string()),
+        "{:?}",
+        image.problems
+    );
+}
+
+/// A relocation field that runs past the end of its section is counted
+/// as not applied for the part inside the section.
+#[test]
+fn field_that_crosses_the_section_end_is_unapplied() {
+    let mut bytes = x86_64_fixture();
+    // The third entry becomes an R_X86_64_64 (8 bytes) three bytes
+    // before the end of `.text`.
+    let entry = RELA_TEXT + 2 * 24;
+    bytes[entry..entry + 8].copy_from_slice(&0x2eu64.to_le_bytes());
+    bytes[entry + 8..entry + 12].copy_from_slice(&1u32.to_le_bytes());
+    let image = load_crafted(bytes);
+    assert!(
+        image
+            .problems
+            .contains(&"relocations_unapplied|count=1".to_string()),
+        "{:?}",
+        image.problems
+    );
+}
+
+/// The section header table of `bytes` moved to the end of the file,
+/// followed by `extra` more headers.
+fn with_more_sections(bytes: &[u8], extra: &[[u8; 64]]) -> Vec<u8> {
+    let shoff = u64::from_le_bytes(bytes[0x28..0x30].try_into().unwrap()) as usize;
+    let shnum = u16::from_le_bytes(bytes[0x3c..0x3e].try_into().unwrap()) as usize;
+    let mut out = bytes.to_vec();
+    let new_shoff = out.len();
+    out.extend_from_slice(&bytes[shoff..shoff + shnum * 64]);
+    for header in extra {
+        out.extend_from_slice(header);
+    }
+    out[0x28..0x30].copy_from_slice(&(new_shoff as u64).to_le_bytes());
+    out[0x3c..0x3e].copy_from_slice(&((shnum + extra.len()) as u16).to_le_bytes());
+    out
+}
+
+/// Many relocation sections can name the same entries. The loader reads
+/// a bounded number of entries; past that it applies nothing, says so,
+/// and no instruction keeps a target read from a placeholder.
+#[test]
+fn relocation_sections_that_share_entries_are_bounded() {
+    let bytes = x86_64_fixture();
+    let shoff = u64::from_le_bytes(bytes[0x28..0x30].try_into().unwrap()) as usize;
+    // Section 2 is `.rela.text`.
+    // The copies also take in the two entries of `.rela.eh_frame`, which
+    // follow in the file: five entries for each 64-byte header.
+    let mut rela_text: [u8; 64] = bytes[shoff + 2 * 64..shoff + 3 * 64].try_into().unwrap();
+    rela_text[0x20..0x28].copy_from_slice(&0x78u64.to_le_bytes());
+    let crafted = with_more_sections(&bytes, &vec![rela_text; 4000]);
+    assert!(crafted.len() < 300 * 1024);
+    let image = load_crafted(crafted);
+    assert!(
+        image
+            .problems
+            .iter()
+            .any(|problem| problem.starts_with("relocations_over_budget|")),
+        "{:?}",
+        image.problems
+    );
+    assert_eq!(h_call_targets(&image), Vec::<u64>::new());
+    // The bytes are the file's: nothing was written.
+    let h = image.read_at_vaddr(X86_64_H, 36).expect("bytes of h");
+    assert_eq!(h, &X86_64_TEXT[13..]);
+}
+
+/// Two laid-out sections over the same file bytes: a relocation of one
+/// would change the other, so none is applied.
+#[test]
+fn sections_that_share_file_bytes_are_not_relocated() {
+    let mut bytes = x86_64_fixture();
+    let shoff = u64::from_le_bytes(bytes[0x28..0x30].try_into().unwrap()) as usize;
+    // `.data` (section 3) is moved onto the first bytes of `.text`.
+    let data = shoff + 3 * 64;
+    bytes[data + 0x18..data + 0x20].copy_from_slice(&0x48u64.to_le_bytes());
+    let image = load_crafted(bytes);
+    assert!(
+        image
+            .problems
+            .contains(&"object_sections_share_bytes".to_string()),
+        "{:?}",
+        image.problems
+    );
+    assert_eq!(h_call_targets(&image), Vec::<u64>::new());
+}

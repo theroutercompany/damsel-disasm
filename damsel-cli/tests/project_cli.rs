@@ -573,6 +573,42 @@ fn calls(line: &str, name: &str) -> bool {
 /// itself on arm64. The pseudocode of `h` names its callees, `f` (defined
 /// in the file) and `ext` (defined elsewhere), and never the instruction
 /// that the zero field points at.
+/// An instruction of an object file whose relocation the loader does not
+/// apply holds a placeholder: the pseudocode must show it as unknown and
+/// not print an address computed from the zero field.
+#[test]
+fn decompile_elf_object_file_does_not_read_an_unrelocated_operand() {
+    let dir = smoke_dir("decompile-elf-object-unapplied");
+    let target = dir.join("unapplied.o");
+    let mut bytes = std::fs::read(repo_root().join("fixtures/bin/elf-object-x86_64.o")).unwrap();
+    // `.text` is at 0x40. `f` has `add eax, [rip + g]` at 0x6
+    // (`03 05` and a zero field at 0x8), made `mov eax, [rip + g]` here.
+    assert_eq!(bytes[0x46..0x48], [0x03, 0x05]);
+    bytes[0x46] = 0x8b;
+    // `.rela.text` is at 0x1e0; its first entry is the R_X86_64_PC32 of
+    // `g - 4` at 0x8. Type 9 is R_X86_64_GOTPCREL, which is not applied.
+    let r_type = 0x1e0 + 8;
+    assert_eq!(bytes[r_type..r_type + 4], 2u32.to_le_bytes());
+    bytes[r_type..r_type + 4].copy_from_slice(&9u32.to_le_bytes());
+    std::fs::write(&target, bytes).unwrap();
+    damsel().arg("analyze").arg(&target).assert().success();
+
+    for arguments in [vec!["--function", "f"], vec!["--all"]] {
+        let out = damsel()
+            .arg("decompile")
+            .arg(&target)
+            .args(&arguments)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        // The zero field reads as the address of the next instruction.
+        assert!(!text.contains("0x100c"), "{arguments:?}: {text}");
+        assert!(text.contains("unknown: mov"), "{arguments:?}: {text}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn decompile_elf_object_file_names_callees() {
     // h calls at 0x1019 and 0x1022 (x86_64), whose zero fields point at
