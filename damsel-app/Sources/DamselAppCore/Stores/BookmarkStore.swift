@@ -261,7 +261,8 @@ public struct BookmarkStore: Sendable {
         }
     }
 
-    /// Nil when the file exists and cannot be read.
+    /// Nil when the file exists and cannot be read, or cannot be decoded
+    /// and cannot be moved to the backup.
     private func readFile() -> StoredFile? {
         guard let data = try? Data(contentsOf: fileURL) else {
             return FileManager.default.fileExists(atPath: fileURL.path) ? nil : StoredFile()
@@ -270,7 +271,12 @@ public struct BookmarkStore: Sendable {
             // The file stays for the user under another name. An older
             // backup makes room for it.
             try? FileManager.default.removeItem(at: backupURL)
-            try? FileManager.default.moveItem(at: fileURL, to: backupURL)
+            do {
+                try FileManager.default.moveItem(at: fileURL, to: backupURL)
+            } catch {
+                // Without a backup the file is not replaced.
+                return nil
+            }
             return StoredFile()
         }
         return file

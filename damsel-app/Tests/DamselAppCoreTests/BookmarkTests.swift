@@ -303,6 +303,27 @@ final class BookmarkTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: store.backupURL.path))
     }
 
+    /// A damaged file that cannot be moved to the backup is not replaced.
+    func testDamagedFileWithoutABackupIsNotReplaced() throws {
+        let directory = try makeTemporaryDirectory()
+        let store = BookmarkStore(directory: directory)
+        let key = BookmarkFileKey(path: "/tmp/a.out", size: 100, modifiedMilliseconds: 1)
+        // A backup that cannot be removed: a directory that is not
+        // writable and holds a file.
+        try FileManager.default.createDirectory(at: store.backupURL, withIntermediateDirectories: true)
+        try Data([0]).write(to: store.backupURL.appendingPathComponent("held"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: store.backupURL.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: store.backupURL.path)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        try Data("damaged file".utf8).write(to: store.fileURL)
+
+        XCTAssertTrue(store.load(for: key).isEmpty)
+        XCTAssertFalse(store.save(BookmarkList([Bookmark(address: Self.b4, name: "kept out")]), for: key))
+        XCTAssertEqual(try Data(contentsOf: store.fileURL), Data("damaged file".utf8))
+    }
+
     func testFailedSaveReportsFalse() throws {
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -586,6 +607,23 @@ final class BookmarkTests: XCTestCase {
         XCTAssertEqual(store.instructionFilterText, "")
         XCTAssertEqual(store.selectedInstructionAddress, Self.b4)
         XCTAssertEqual(store.backAddressRoutes, [])
+    }
+
+    /// A filter that stays through the decode must not hide the bookmark.
+    @MainActor
+    func testStepOutsideTheListingClearsAFilterThatHidesTheBookmark() async throws {
+        let store = WorkbenchStore(client: BookmarkClient(), loadedImage: bookmarkSampleImage())
+        try await store.runDisassembly()
+        XCTAssertTrue(store.toggleBookmark(on: store.visibleInstructions[1]))
+        await store.jump(to: 0x100000600)
+        store.instructionFilterText = "ret"
+        XCTAssertEqual(store.visibleInstructions.map(\.address), [])
+
+        let stepped = await store.selectBookmark(.previous)
+        XCTAssertTrue(stepped)
+        XCTAssertEqual(store.disassembly?.instructions.map(\.address), [Self.b4])
+        XCTAssertEqual(store.instructionFilterText, "")
+        XCTAssertEqual(store.selectedInstructionAddress, Self.b4)
     }
 
     /// A bookmark outside the listing is decoded, as any other jump.

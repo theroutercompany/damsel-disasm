@@ -860,7 +860,18 @@ public final class WorkbenchStore: ObservableObject {
             selectionRevealRequest += 1
             return selectInstruction(row)
         }
-        return await jumpReportingResult(to: target.address)
+        guard await jumpReportingResult(to: target.address) else {
+            return false
+        }
+        // The filter stays through a decode and can hide the bookmark
+        // in the new listing.
+        if let row = disassembly?.instructions.first(where: { $0.address == target.address }),
+           !visibleInstructions.contains(where: { $0.address == target.address }) {
+            clearInstructionFilter()
+            selectionRevealRequest += 1
+            selectInstruction(row)
+        }
+        return true
     }
 
     /// Writes the bookmarks of the loaded binary. A failed write keeps
