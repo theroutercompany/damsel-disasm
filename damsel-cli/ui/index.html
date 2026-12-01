@@ -112,11 +112,13 @@
               </div>
               <p class="xref-target mono" id="calls-target"></p>
               <div class="calls-tabs" role="tablist" aria-label="Direction of the calls">
-                <button class="tool-button" id="calls-callers" type="button" role="tab" aria-selected="true" aria-controls="calls-tree">Callers</button>
-                <button class="tool-button" id="calls-callees" type="button" role="tab" aria-selected="false" aria-controls="calls-tree" tabindex="-1">Callees</button>
+                <button class="tool-button" id="calls-callers" type="button" role="tab" aria-selected="true" aria-controls="calls-panel">Callers</button>
+                <button class="tool-button" id="calls-callees" type="button" role="tab" aria-selected="false" aria-controls="calls-panel" tabindex="-1">Callees</button>
               </div>
               <p class="xref-message" id="calls-message" role="status" aria-live="polite"></p>
-              <ul class="calls-tree" id="calls-tree" role="tree" tabindex="0" aria-labelledby="calls-title"></ul>
+              <div id="calls-panel" role="tabpanel" aria-labelledby="calls-callers">
+                <ul class="calls-tree" id="calls-tree" role="tree" tabindex="0" aria-labelledby="calls-title"></ul>
+              </div>
             </section>
 
             <section class="pane-section" id="bookmark-section" hidden>

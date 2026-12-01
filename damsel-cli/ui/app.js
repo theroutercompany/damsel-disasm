@@ -210,6 +210,7 @@ const elements = !inPage ? {} : {
   callsCallers: document.getElementById("calls-callers"),
   callsCallees: document.getElementById("calls-callees"),
   callsMessage: document.getElementById("calls-message"),
+  callsPanel: document.getElementById("calls-panel"),
   callsTree: document.getElementById("calls-tree"),
 };
 
@@ -4973,6 +4974,8 @@ function createCallGraph(fetchPage, { onChange = () => {}, memory = 32, held = 5
   let dir = "callers";
   let generation = 0;
   let controller = null;
+  // The keys of the answers the tree showed when its rows were last made.
+  let shown = new Set();
 
   const keyOf = (address) => `${project}\n${address}\n${dir}`;
   const treeKey = () => `${project}\n${root?.address}`;
@@ -5059,12 +5062,17 @@ function createCallGraph(fetchPage, { onChange = () => {}, memory = 32, held = 5
       entry.unresolved = page.unresolved;
       entry.loaded = true;
     }
-    for (const [old, kept] of cache) {
-      if (cache.size <= held) {
-        break;
-      }
-      if (!kept.loading && old !== key) {
-        cache.delete(old);
+    if (cache.size > held) {
+      // What the tree shows is never dropped: its rows would stay on
+      // "Reading" with nobody to ask again.
+      rows();
+      for (const [old, kept] of cache) {
+        if (cache.size <= held) {
+          break;
+        }
+        if (!kept.loading && old !== key && !shown.has(old)) {
+          cache.delete(old);
+        }
       }
     }
     onChange();
@@ -5082,9 +5090,11 @@ function createCallGraph(fetchPage, { onChange = () => {}, memory = 32, held = 5
     }
     const open = openRows();
     const out = [];
+    shown = new Set();
     const walk = (address, path, depth, above) => {
       const parent = path.join("/");
       const key = keyOf(address);
+      shown.add(key);
       const entry = cache.get(key);
       if (entry) {
         // Kept longest: what is in view.
@@ -5288,6 +5298,35 @@ function callTreeKey(rows, at, key, { shift = false } = {}) {
   }
 }
 
+// What a key does on a direction tab: "switch" to the other tab for a
+// bare arrow, null for anything else. With Alt, Ctrl or Meta the press is
+// not the tab's, so Alt+← and Alt+→ stay Back and Forward.
+function callTabKey(key, { alt = false, ctrl = false, meta = false } = {}) {
+  if (alt || ctrl || meta) {
+    return null;
+  }
+  return key === "ArrowLeft" || key === "ArrowRight" ? "switch" : null;
+}
+
+// The id of the row the keys act on once the tree is drawn again: `active`
+// while `rows` still has it as a row to stop at. Else the row at the place
+// `active` had in `before`, or the nearest one to stop at above it, so that
+// after Load more or a read that worked the keys go on from the first new
+// row. With no such row, the first one to stop at; null for none.
+function callActiveRow(before, rows, active) {
+  const usable = (row) => ["edge", "more", "error"].includes(row?.kind);
+  if (rows.some((row) => usable(row) && row.id === active)) {
+    return active;
+  }
+  const place = active === null ? -1 : before.findIndex((row) => row.id === active);
+  for (let index = Math.min(place, rows.length - 1); index >= 0; index -= 1) {
+    if (usable(rows[index])) {
+      return rows[index].id;
+    }
+  }
+  return rows.find(usable)?.id ?? null;
+}
+
 // The name of the section that holds `address`, or null.
 function sectionNameAt(address, sections) {
   const at = addressBigInt(address);
@@ -5463,6 +5502,9 @@ function renderCalls() {
     [elements.callsCallees, "callees"],
   ]) {
     tab.setAttribute("aria-selected", String(value === dir));
+    if (value === dir) {
+      elements.callsPanel.setAttribute("aria-labelledby", tab.id);
+    }
     tab.tabIndex = value === dir ? 0 : -1;
   }
   const notes = projectShown() ? state.notes : null;
@@ -5475,11 +5517,8 @@ function renderCalls() {
     elements.callsMessage.textContent = callsSummary(callGraph.entry(root.address), dir);
   }
   const rows = callGraph.rows();
+  callBox.active = callActiveRow(callBox.rows, rows, callBox.active);
   callBox.rows = rows;
-  const stops = rows.filter((row) => ["edge", "more", "error"].includes(row.kind));
-  if (!stops.some((row) => row.id === callBox.active)) {
-    callBox.active = stops[0]?.id ?? null;
-  }
   elements.callsTree.replaceChildren(...rows.map((row, index) => drawCallRow(row, index, dir, notes)));
   markActiveCall({ scroll: false });
 }
@@ -5679,7 +5718,12 @@ function installCallsHandlers() {
   for (const tab of tabs) {
     tab.addEventListener("click", () => choose(tab));
     tab.addEventListener("keydown", (event) => {
-      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      const step = callTabKey(event.key, {
+        alt: event.altKey,
+        ctrl: event.ctrlKey,
+        meta: event.metaKey,
+      });
+      if (step === "switch") {
         event.preventDefault();
         event.stopPropagation();
         const other = tabs[1 - tabs.indexOf(tab)];
@@ -7081,6 +7125,8 @@ export {
   callgraphRequest,
   callName,
   callTreeKey,
+  callTabKey,
+  callActiveRow,
   callsSummary,
   callsText,
   createCallGraph,
