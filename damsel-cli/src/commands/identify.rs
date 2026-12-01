@@ -721,4 +721,25 @@ mod tests {
             [0xbeef, 0xdead_0000]
         );
     }
+
+    /// The decoder names `x29` and `x30` as `fp` and `lr`; a constant
+    /// built in one of them is still one constant.
+    #[test]
+    fn arm64_wide_move_pair_in_frame_or_link_register_is_one_constant() {
+        // mov x30, #0xbeef; movk x30, #0xdead, lsl #16
+        assert_eq!(arm64_immediates(&[0xd297_ddfe, 0xf2bb_d5be]), [0xdead_beef]);
+        // mov x29, #0xbeef; movk x29, #0xdead, lsl #16
+        assert_eq!(arm64_immediates(&[0xd297_ddfd, 0xf2bb_d5bd]), [0xdead_beef]);
+    }
+
+    /// Two constants built in turn on two registers are two constants.
+    #[test]
+    fn arm64_wide_moves_in_turn_on_two_registers_are_two_constants() {
+        // mov x0, #0xbeef; mov x1, #0xbeef;
+        // movk x0, #0xdead, lsl #16; movk x1, #0xdead, lsl #16
+        assert_eq!(
+            arm64_immediates(&[0xd297_dde0, 0xd297_dde1, 0xf2bb_d5a0, 0xf2bb_d5a1]),
+            [0xdead_beef, 0xdead_beef]
+        );
+    }
 }
