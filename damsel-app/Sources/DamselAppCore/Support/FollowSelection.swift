@@ -3,7 +3,8 @@ import Foundation
 /// The function that holds the selected instruction, as far as the data
 /// the app has tells (MAC-F08).
 public struct SelectionFunction: Equatable, Sendable {
-    /// The start address of the function.
+    /// The start address of the function. A follow reload sends it with
+    /// the symbol, because two functions can have one name.
     public let start: UInt64
     /// The symbol at the start, nil when the listing names none. The
     /// pseudocode and the graph are loaded by this symbol only, because

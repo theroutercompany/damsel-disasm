@@ -190,7 +190,8 @@ final class SurfaceSyncTests: XCTestCase {
     @MainActor
     func testFollowOffLoadsNothing() async throws {
         let client = SyncClient()
-        let store = try await followStore(client, gate: DelayGate())
+        let gate = DelayGate()
+        let store = try await followStore(client, gate: gate)
         let rows = try XCTUnwrap(store.disassembly).instructions
 
         store.preferences.setFollowsSelection(false)
@@ -201,9 +202,98 @@ final class SurfaceSyncTests: XCTestCase {
         XCTAssertEqual(decompiles.count, 0)
 
         store.preferences.setFollowsSelection(true)
+        // Turned on, the setting starts a wait of its own.
+        let wait = try XCTUnwrap(store.followSelectionTask)
         await store.followSelectionNow()
         decompiles = await client.decompileRequests
         XCTAssertEqual(decompiles.map(\.target.value), ["_b"])
+
+        // That wait finds the pseudocode loaded.
+        try await waitUntil { gate.waitingCount == 1 }
+        gate.releaseAll()
+        await wait.value
+        decompiles = await client.decompileRequests
+        XCTAssertEqual(decompiles.count, 1)
+    }
+
+    /// The Settings window changes the preference only. Turned on there,
+    /// the setting starts the wait, and the pseudocode on screen loads
+    /// the function of the selection without another change of the
+    /// selection. Turned off, it ends a wait that runs.
+    @MainActor
+    func testTurningFollowOnInSettingsLoadsWithoutASelectionChange() async throws {
+        let client = SyncClient()
+        let gate = DelayGate()
+        let store = try await followStore(client, gate: gate)
+        let rows = try XCTUnwrap(store.disassembly).instructions
+
+        store.preferences.setFollowsSelection(false)
+        store.selectInstruction(rows[3])
+        XCTAssertNil(store.followSelectionTask, "no wait starts while the setting is off")
+
+        store.preferences.setFollowsSelection(true)
+        let task = try XCTUnwrap(store.followSelectionTask, "the setting starts the wait")
+        try await waitUntil { gate.waitingCount == 1 }
+        gate.releaseAll()
+        await task.value
+        let decompiles = await client.decompileRequests
+        XCTAssertEqual(decompiles.map(\.target.value), ["_b"])
+        XCTAssertEqual(store.pseudocode?.function, "_b")
+
+        store.selectInstruction(rows[5])
+        XCTAssertNotNil(store.followSelectionTask)
+        store.preferences.setFollowsSelection(false)
+        XCTAssertNil(store.followSelectionTask, "turned off, the setting ends the wait")
+    }
+
+    /// Two functions can have one name, at two addresses. Moving from
+    /// one into the other loads the pseudocode and the graph again, and
+    /// each request carries the start of its function in `window.from`,
+    /// which tells the server which of the two is meant.
+    @MainActor
+    func testFollowTellsFunctionsOfOneNameApart() async throws {
+        let client = SyncClient(repeatsName: true)
+        let store = WorkbenchStore(client: client, loadedImage: syncImage())
+        store.followSelectionDelay = {}
+        try await store.runDisassembly()
+        let rows = try XCTUnwrap(store.disassembly).instructions
+        XCTAssertEqual(store.selectionFunction, SelectionFunction(start: 0x1000, symbol: "_a"))
+
+        store.showSurface(.pseudocode)
+        await store.followSelectionNow()
+        store.selectInstruction(rows[4])
+        XCTAssertEqual(store.selectionFunction, SelectionFunction(start: 0x1010, symbol: "_a"))
+        await store.followSelectionNow()
+        var decompiles = await client.decompileRequests
+        XCTAssertEqual(decompiles.map(\.target.value), ["_a", "_a"])
+        XCTAssertEqual(decompiles.map(\.window.from), ["0x1000", "0x1010"])
+        XCTAssertEqual(store.pseudocode?.function, "_a")
+
+        // Inside the second function nothing is loaded again.
+        store.selectInstruction(rows[5])
+        await store.followSelectionNow()
+        decompiles = await client.decompileRequests
+        XCTAssertEqual(decompiles.count, 2)
+
+        // Back in the first function, its pseudocode is loaded again.
+        store.selectInstruction(rows[1])
+        await store.followSelectionNow()
+        decompiles = await client.decompileRequests
+        XCTAssertEqual(decompiles.map(\.window.from), ["0x1000", "0x1010", "0x1000"])
+
+        store.showSurface(.graph)
+        await store.followSelectionNow()
+        XCTAssertEqual(store.cfg?.blocks.first?.address, "0x1000")
+        XCTAssertEqual(store.markedGraphBlockAddress, "0x1004")
+        store.selectInstruction(rows[5])
+        XCTAssertNil(store.markedGraphBlockAddress, "the graph shows the other function of the name")
+        await store.followSelectionNow()
+        let graphs = await client.cfgRequests
+        XCTAssertEqual(graphs.map(\.target.value), ["_a", "_a"])
+        XCTAssertEqual(graphs.map(\.window.from), ["0x1000", "0x1010"])
+        XCTAssertEqual(store.cfg?.blocks.first?.address, "0x1010")
+        XCTAssertEqual(store.markedGraphBlockAddress, "0x1014")
+        XCTAssertNil(store.bannerMessage)
     }
 
     /// Only a surface that is on screen is loaded.
@@ -288,6 +378,58 @@ final class SurfaceSyncTests: XCTestCase {
         XCTAssertEqual(store.pseudocode?.function, "_b")
         let decompiles = await client.decompileRequests
         XCTAssertEqual(decompiles.map(\.target.value), ["_a", "_b"])
+    }
+
+    /// An answer that is dropped changes nothing. The selection leaves
+    /// the function on screen and comes back before the other function
+    /// answers: the session keeps the function the surface shows, and
+    /// the status does not name the other one.
+    @MainActor
+    func testDroppedAnswerLeavesWhatTheSurfaceShows() async throws {
+        for surface in [WorkbenchStore.SurfaceMode.pseudocode, .graph] {
+            let client = SyncClient(holding: ["_a"])
+            let gate = DelayGate()
+            let store = WorkbenchStore(client: client, loadedImage: syncImage())
+            store.followSelectionDelay = { await gate.wait() }
+            // The session needs the file of the binary.
+            await store.loadFile(URL(fileURLWithPath: "/fixtures/session-binary"))
+            let rows = try XCTUnwrap(store.disassembly).instructions
+            store.showSurface(surface)
+
+            store.selectInstruction(rows[3])
+            let shown = try XCTUnwrap(store.followSelectionTask)
+            try await waitUntil { gate.waitingCount == 1 }
+            gate.releaseAll()
+            await shown.value
+            let shownTarget = StoredSession.Target(kind: .symbol, value: "_b")
+            XCTAssertEqual(store.currentSession?.surfaceTarget, shownTarget, surface.rawValue)
+            XCTAssertEqual(store.statusText, "Loaded _b", surface.rawValue)
+
+            // Into `_a`, whose answer waits, and back into `_b`.
+            store.selectInstruction(rows[1])
+            let left = try XCTUnwrap(store.followSelectionTask)
+            try await waitUntil { gate.waitingCount == 1 }
+            gate.releaseAll()
+            try await waitUntilHeld("_a", by: client)
+            store.selectInstruction(rows[3])
+            let back = try XCTUnwrap(store.followSelectionTask)
+            await client.release("_a")
+            await left.value
+
+            let function = surface == .pseudocode ? store.pseudocode?.function : store.cfg?.function
+            XCTAssertEqual(function, "_b", surface.rawValue)
+            XCTAssertEqual(store.currentSession?.surfaceTarget, shownTarget, surface.rawValue)
+            XCTAssertEqual(store.statusText, "Loaded _b", surface.rawValue)
+            XCTAssertNil(store.bannerMessage, surface.rawValue)
+
+            // The wait after the way back finds the function on screen.
+            try await waitUntil { gate.waitingCount == 1 }
+            gate.releaseAll()
+            await back.value
+            let decompiles = await client.decompileRequests
+            let graphs = await client.cfgRequests
+            XCTAssertEqual((decompiles + graphs).map(\.target.value), ["_b", "_a"], surface.rawValue)
+        }
     }
 
     /// A newer reload cancels the one that still runs, and the cancelled
@@ -741,6 +883,18 @@ final class SurfaceSyncTests: XCTestCase {
         XCTFail("The condition did not come true")
     }
 
+    /// Waits until the stand-in holds the answer for `target`.
+    @MainActor
+    private func waitUntilHeld(_ target: String, by client: SyncClient) async throws {
+        for _ in 0..<2_000 {
+            if await client.isHolding(target) {
+                return
+            }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        XCTFail("The request for \(target) did not come")
+    }
+
     private func syncRows(labelled: Bool = true) throws -> [InstructionRow] {
         try JSONDecoder().decode([InstructionRow].self, from: Data(syncRowsJSON(labelled: labelled).utf8))
     }
@@ -793,11 +947,15 @@ private func syncBlock(_ id: Int, _ address: String, terminator: String, targets
 }
 
 /// Six rows from 0x1000 to 0x1014. Labelled, 0x1000 starts `_a`,
-/// 0x1008 starts `_b` and 0x1010 starts `_c`.
-private func syncRowsJSON(labelled: Bool) -> String {
-    let labels: [UInt64: String] = labelled
+/// 0x1008 starts `_b` and 0x1010 starts `_c`. With `repeatsName` the
+/// function at 0x1010 is a second `_a`.
+private func syncRowsJSON(labelled: Bool, repeatsName: Bool = false) -> String {
+    var labels: [UInt64: String] = labelled
         ? [0x1000: "[\"_a\"]", 0x1008: "[\"_b\"]", 0x1010: "[\"\", \"_c\"]"]
         : [:]
+    if repeatsName {
+        labels[0x1010] = "[\"_a\"]"
+    }
     let mnemonics: [UInt64: String] = [0x1004: "ret", 0x100c: "ret", 0x1014: "ret"]
     var rows: [String] = []
     var address: UInt64 = 0x1000
@@ -833,10 +991,12 @@ private func syncImage(id: String = "sync") -> ImageUploadResponse {
 }
 
 /// The graph of `_a`, `_b` or `_c`: two blocks at the two rows of the
-/// function, the first going to the second.
-private func syncGraph(function: String) -> CfgResponse {
+/// function, the first going to the second. As for the server, `from`
+/// is the start of the function that is meant.
+private func syncGraph(function: String, from: String? = nil) -> CfgResponse {
     let starts: [String: UInt64] = ["_a": 0x1000, "_b": 0x1008, "_c": 0x1010]
-    let start = starts[function] ?? 0x1000
+    let asked = from.flatMap { AddressValue(text: $0)?.rawValue }
+    let start = asked ?? starts[function] ?? 0x1000
     let first = "0x" + String(start, radix: 16)
     let second = "0x" + String(start + 4, radix: 16)
     return CfgResponse(
@@ -877,7 +1037,8 @@ private final class DelayGate {
 /// Answers each decode with the six sample rows, each decompile with a
 /// line that names the target and each graph with `syncGraph`, and keeps
 /// the requests. A decompile or a graph can wait until it is released
-/// or cancelled. Each upload answers another image.
+/// or cancelled. Each upload answers another image. With `repeatsName`
+/// the rows name two functions `_a`.
 private actor SyncClient: WorkbenchAPIClient {
     private(set) var disassemblyRequests: [DisasmAPIRequest] = []
     private(set) var decompileRequests: [DisasmAPIRequest] = []
@@ -885,13 +1046,15 @@ private actor SyncClient: WorkbenchAPIClient {
     /// The targets of the requests that were cancelled while they waited.
     private(set) var cancelled: [String] = []
     private let labelled: Bool
+    private let repeatsName: Bool
     private var held: Set<String>
     private var waiting: Set<String> = []
     private var uploads = 0
 
-    init(holding targets: Set<String> = [], labelled: Bool = true) {
+    init(holding targets: Set<String> = [], labelled: Bool = true, repeatsName: Bool = false) {
         held = targets
         self.labelled = labelled
+        self.repeatsName = repeatsName
     }
 
     func isHolding(_ target: String) -> Bool {
@@ -920,7 +1083,7 @@ private actor SyncClient: WorkbenchAPIClient {
           "end_address": 4120,
           "instruction_count": 6,
           "stop_reason": "limit",
-          "instructions": \(syncRowsJSON(labelled: labelled))
+          "instructions": \(syncRowsJSON(labelled: labelled, repeatsName: repeatsName))
         }
         """
         return try JSONDecoder().decode(DisassemblyResponse.self, from: Data(json.utf8))
@@ -941,7 +1104,7 @@ private actor SyncClient: WorkbenchAPIClient {
         cfgRequests.append(payload)
         let target = payload.target.value
         try await waitWhileHeld(target)
-        return syncGraph(function: target)
+        return syncGraph(function: target, from: payload.window.from)
     }
 
     private func waitWhileHeld(_ target: String) async throws {

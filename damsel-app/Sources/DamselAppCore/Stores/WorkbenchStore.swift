@@ -258,6 +258,12 @@ public final class WorkbenchStore: ObservableObject {
     /// for, and the place of the bytes the Hex surface shows, as their
     /// requests had them. The session keeps what is shown (MAC-F12).
     private var shownSurfaceTargets: [SurfaceMode: DisasmTarget] = [:]
+    /// The start address of the function the pseudocode and the graph on
+    /// screen were asked for, when a follow reload asked for them
+    /// (MAC-F08). Two functions can have one name, and the start tells
+    /// them apart. Nil for a surface that was asked for by its target
+    /// alone.
+    private var shownFunctionStarts: [SurfaceMode: UInt64] = [:]
     private var shownHexPlace: (address: String?, length: Int)?
     private var lastDisassemblyRequest: DisasmAPIRequest?
     private var activeAddressRoute: UInt64?
@@ -364,8 +370,10 @@ public final class WorkbenchStore: ObservableObject {
         observePreferences()
     }
 
-    /// Follows the preferences (MAC-F21): announces each change, and
-    /// puts the default limit in a limit field the user has not edited.
+    /// Follows the preferences (MAC-F21): announces each change, puts
+    /// the default limit in a limit field the user has not edited, and
+    /// starts or ends the wait of Follow the Selection when that setting
+    /// changes.
     private func observePreferences() {
         preferences.objectWillChange
             .sink { [weak self] _ in
@@ -381,6 +389,20 @@ public final class WorkbenchStore: ObservableObject {
                 // A preference changes on the main actor.
                 MainActor.assumeIsolated {
                     self.applyDefaultLimit(limit)
+                }
+            }
+            .store(in: &preferenceObservations)
+        // Follow the Selection can change in the Settings window, which
+        // knows the preferences only (MAC-F08). The first value is the
+        // stored one, which is no change.
+        preferences.$followsSelection
+            .dropFirst()
+            .sink { [weak self] follows in
+                guard let self else {
+                    return
+                }
+                MainActor.assumeIsolated {
+                    self.scheduleFollowSelection(follows: follows)
                 }
             }
             .store(in: &preferenceObservations)
@@ -1073,10 +1095,10 @@ public final class WorkbenchStore: ObservableObject {
     private var followLoadsInFlight: [SurfaceMode: FollowLoad] = [:]
     private var followLoadCount = 0
 
-    /// A follow reload: the symbol it loads, and a number that tells it
-    /// from an older reload of the same symbol.
+    /// A follow reload: the function it loads, and a number that tells
+    /// it from an older reload of the same function.
     private struct FollowLoad: Equatable {
-        let symbol: String
+        let function: SelectionFunction
         let id: Int
     }
 
@@ -1103,10 +1125,26 @@ public final class WorkbenchStore: ObservableObject {
     /// True when the pseudocode is the pseudocode of the function that
     /// holds the selected instruction.
     private var pseudocodeBelongsToSelection: Bool {
-        guard let function = pseudocode?.function, let symbol = selectionFunction?.symbol else {
+        guard let function = selectionFunction else {
             return false
         }
-        return function == symbol
+        return surfaceShows(.pseudocode, function, shownName: pseudocode?.function)
+    }
+
+    /// True when `surface`, whose answer names `shownName` as its
+    /// function, shows `function`. The name must be the symbol of the
+    /// function. Two functions can have one name, so after a follow
+    /// reload the start it asked for must be the start of the function
+    /// too. An answer that was asked for by the name alone has no start,
+    /// and the name decides.
+    private func surfaceShows(_ surface: SurfaceMode, _ function: SelectionFunction, shownName: String?) -> Bool {
+        guard let symbol = function.symbol, shownName == symbol else {
+            return false
+        }
+        guard let start = shownFunctionStarts[surface] else {
+            return true
+        }
+        return start == function.start
     }
 
     /// True while the pseudocode shows: on its surface or beside the
@@ -1116,7 +1154,8 @@ public final class WorkbenchStore: ObservableObject {
     }
 
     /// Turns Follow the Selection on or off. Turned on, it loads what the
-    /// selection needs at once.
+    /// selection needs at once, as it does when the Settings window turns
+    /// it on.
     public func toggleFollowSelection() {
         preferences.setFollowsSelection(!preferences.followsSelection)
         scheduleFollowSelection()
@@ -1128,9 +1167,16 @@ public final class WorkbenchStore: ObservableObject {
     /// changes loads once. Nothing waits while the setting is off or
     /// neither surface is on screen.
     public func scheduleFollowSelection() {
+        scheduleFollowSelection(follows: preferences.followsSelection)
+    }
+
+    /// Starts the wait when `follows`, the setting, is on. A change of
+    /// the setting passes the new value: the preference announces a
+    /// change before it holds that value.
+    private func scheduleFollowSelection(follows: Bool) {
         followSelectionTask?.cancel()
         followSelectionTask = nil
-        guard preferences.followsSelection,
+        guard follows,
               loadedImage != nil,
               isPseudocodeOnScreen || surfaceMode == .graph
         else {
@@ -1158,26 +1204,26 @@ public final class WorkbenchStore: ObservableObject {
 
     /// Loads the pseudocode and the graph that are on screen for the
     /// function that holds the selected instruction, when they show
-    /// another function. Nothing is loaded while the setting is off, for
-    /// a surface that is not on screen, and when the function or its
-    /// symbol cannot be told.
+    /// another function, also another function of the same name. Nothing
+    /// is loaded while the setting is off, for a surface that is not on
+    /// screen, and when the function or its symbol cannot be told.
     func followSelectionNow() async {
         guard preferences.followsSelection, loadedImage != nil else {
             return
         }
-        guard let symbol = selectionFunction?.symbol else {
+        guard let function = selectionFunction, let symbol = function.symbol else {
             return
         }
         if isPseudocodeOnScreen,
-           pseudocode?.function != symbol,
-           followLoadsInFlight[.pseudocode]?.symbol != symbol,
+           !surfaceShows(.pseudocode, function, shownName: pseudocode?.function),
+           followLoadsInFlight[.pseudocode]?.function != function,
            !splitDecompilesItself(symbol) {
-            await followPseudocode(symbol)
+            await followPseudocode(function, symbol: symbol)
         }
         if surfaceMode == .graph,
-           cfg?.function != symbol,
-           followLoadsInFlight[.graph]?.symbol != symbol {
-            await followGraph(symbol)
+           !surfaceShows(.graph, function, shownName: cfg?.function),
+           followLoadsInFlight[.graph]?.function != function {
+            await followGraph(function, symbol: symbol)
         }
     }
 
@@ -1187,9 +1233,9 @@ public final class WorkbenchStore: ObservableObject {
         isPseudocodeSplitVisible && splitAutomaticTarget?.value == symbol
     }
 
-    private func beginFollowLoad(_ surface: SurfaceMode, _ symbol: String) -> FollowLoad {
+    private func beginFollowLoad(_ surface: SurfaceMode, _ function: SelectionFunction) -> FollowLoad {
         followLoadCount += 1
-        let load = FollowLoad(symbol: symbol, id: followLoadCount)
+        let load = FollowLoad(function: function, id: followLoadCount)
         followLoadsInFlight[surface] = load
         return load
     }
@@ -1205,21 +1251,29 @@ public final class WorkbenchStore: ObservableObject {
     }
 
     // A follow reload does not mark the store busy: it was not asked
-    // for, and Back and the other commands stay open while it runs.
-    private func followPseudocode(_ symbol: String) async {
-        let load = beginFollowLoad(.pseudocode, symbol)
+    // for, and Back and the other commands stay open while it runs. It
+    // asks for `symbol`, the symbol of `function`, and sends the start of
+    // the function with it, which tells the server which function of that
+    // name is meant.
+    private func followPseudocode(_ function: SelectionFunction, symbol: String) async {
+        let load = beginFollowLoad(.pseudocode, function)
         defer {
             if followLoadsInFlight[.pseudocode] == load {
                 followLoadsInFlight[.pseudocode] = nil
             }
         }
         let target = (kind: TargetKind.symbol, value: symbol)
-        await loadFunctionSurface(.pseudocode, target: target, marksBusy: false) { client, imageId, request in
+        await loadFunctionSurface(
+            .pseudocode,
+            target: target,
+            functionStart: function.start,
+            marksBusy: false
+        ) { client, imageId, request in
             try await client.decompile(imageId: imageId, request: request)
         } into: { (payload: PseudocodeResponse) in
             // An answer for a function the selection has left is dropped.
-            guard self.selectionFunction?.symbol == symbol else {
-                return
+            guard self.selectionFunction == function else {
+                return false
             }
             self.pseudocode = payload
             // It is the pseudocode of the listing when the listing is the
@@ -1228,25 +1282,32 @@ public final class WorkbenchStore: ObservableObject {
             self.pseudocodeListingTarget = listing?.kind == .symbol && listing?.value == symbol
                 ? self.disassembly?.target
                 : nil
+            return true
         }
     }
 
-    private func followGraph(_ symbol: String) async {
-        let load = beginFollowLoad(.graph, symbol)
+    private func followGraph(_ function: SelectionFunction, symbol: String) async {
+        let load = beginFollowLoad(.graph, function)
         defer {
             if followLoadsInFlight[.graph] == load {
                 followLoadsInFlight[.graph] = nil
             }
         }
         let target = (kind: TargetKind.symbol, value: symbol)
-        await loadFunctionSurface(.graph, target: target, marksBusy: false) { client, imageId, request in
+        await loadFunctionSurface(
+            .graph,
+            target: target,
+            functionStart: function.start,
+            marksBusy: false
+        ) { client, imageId, request in
             try await client.cfg(imageId: imageId, request: request)
         } into: { (payload: CfgResponse) in
-            guard self.selectionFunction?.symbol == symbol else {
-                return
+            guard self.selectionFunction == function else {
+                return false
             }
             self.cfg = payload
             self.selectedGraphBlockAddress = nil
+            return true
         }
     }
 
@@ -1273,13 +1334,14 @@ public final class WorkbenchStore: ObservableObject {
         return CfgNavigation.blockAddress(holding: address, in: graph, inFunction: graphBelongsToSelection(graph))
     }
 
-    /// True when `graph` is the graph of the function that holds the
-    /// selected instruction: by its symbol, or by its start address.
+    /// True when `graph`, the graph on screen, is the graph of the
+    /// function that holds the selected instruction: by its symbol, or
+    /// by its start address.
     private func graphBelongsToSelection(_ graph: CfgResponse) -> Bool {
         guard let function = selectionFunction else {
             return false
         }
-        if let symbol = function.symbol, graph.function == symbol {
+        if surfaceShows(.graph, function, shownName: graph.function) {
             return true
         }
         guard graph.function.hasPrefix("0x"), let start = UInt64(graph.function.stripHexPrefix, radix: 16) else {
@@ -2707,10 +2769,15 @@ public final class WorkbenchStore: ObservableObject {
         }
     }
 
-    private func surfaceRequest(kind: TargetKind, value: String) -> DisasmAPIRequest {
+    /// The request of the pseudocode and the graph routes. With
+    /// `functionStart` it carries that address as `window.from`: in an
+    /// image that has several symbols of the name, the server answers the
+    /// one that starts there. Without such a symbol the server answers as
+    /// it does without the address.
+    private func surfaceRequest(kind: TargetKind, value: String, functionStart: UInt64? = nil) -> DisasmAPIRequest {
         DisasmAPIRequest(
             target: DisasmTarget(kind: kind, value: value),
-            window: DisasmWindow(),
+            window: DisasmWindow(from: functionStart.map { AddressValue($0).requestString }),
             options: DisasmOptions(includeAnnotations: false, includeValueFlow: false, includeAnalysis: false)
         )
     }
@@ -2762,6 +2829,7 @@ public final class WorkbenchStore: ObservableObject {
         } into: { payload in
             self.pseudocode = payload
             self.pseudocodeListingTarget = recordedTarget
+            return true
         }
     }
 
@@ -2775,15 +2843,25 @@ public final class WorkbenchStore: ObservableObject {
     private func loadGraph(target: (kind: TargetKind, value: String)?) async {
         await loadFunctionSurface(.graph, target: target) { client, imageId, request in
             try await client.cfg(imageId: imageId, request: request)
-        } into: { self.cfg = $0 }
+        } into: { payload in
+            self.cfg = payload
+            return true
+        }
     }
 
+    /// Asks `fetch` for the function of `target`, or of the target of
+    /// the controls when it is nil. `functionStart` is the start address
+    /// of that function when the caller knows it, see `surfaceRequest`.
+    /// `assign` takes the answer and returns true, or returns false when
+    /// it drops the answer. A dropped answer changes nothing: the surface
+    /// still shows what it showed, so its target and the status stay.
     private func loadFunctionSurface<T: Sendable>(
         _ surface: SurfaceMode,
         target requestedTarget: (kind: TargetKind, value: String)? = nil,
+        functionStart: UInt64? = nil,
         marksBusy: Bool = true,
         fetch: @escaping @MainActor (any WorkbenchAPIClient, String, DisasmAPIRequest) async throws -> T,
-        into assign: (T) -> Void
+        into assign: (T) -> Bool
     ) async {
         guard loadedImage != nil else {
             bannerMessage = "Load a Mach-O first."
@@ -2793,12 +2871,15 @@ public final class WorkbenchStore: ObservableObject {
             bannerMessage = "Enter a symbol or address target for this surface."
             return
         }
-        let request = surfaceRequest(kind: target.kind, value: target.value)
+        let request = surfaceRequest(kind: target.kind, value: target.value, functionStart: functionStart)
         await loadSurface(surface, marksBusy: marksBusy) { client, imageId in
             try await fetch(client, imageId, request)
         } apply: { payload in
-            assign(payload)
+            guard assign(payload) else {
+                return
+            }
             shownSurfaceTargets[surface] = request.target
+            shownFunctionStarts[surface] = functionStart
             statusText = "Loaded \(request.target.value)"
         }
     }
@@ -3899,6 +3980,7 @@ public final class WorkbenchStore: ObservableObject {
         cfg = nil
         hexData = nil
         shownSurfaceTargets.removeAll()
+        shownFunctionStarts.removeAll()
         shownHexPlace = nil
         hexHighlight = nil
         latestSurfaceRequests.removeAll()
