@@ -144,6 +144,10 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
+- The decompiler's emulator no longer panics (debug build) or wraps
+  without notice (release build) on a multi-byte load or store within a
+  few bytes of the top of the address space. The access wraps around to
+  address 0 as the machine's does.
 - ELF object files (ET_REL, the output of `cc -c`, not linked) give a
   usable project: every defined function is a function, and its code
   lists, decompiles and serves. The loader lays the allocated sections

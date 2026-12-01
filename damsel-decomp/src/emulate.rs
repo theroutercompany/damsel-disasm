@@ -70,13 +70,18 @@ impl Memory {
         self.written.insert(address, value);
     }
 
+    /// Multi-byte accesses wrap at 2^64 as the machine's address
+    /// arithmetic does (as `AddrOf` and `IndexedAddr` already do): a
+    /// read or write near the top continues at address 0.
     pub fn read_bytes(&self, address: u64, len: usize) -> Option<Vec<u8>> {
-        (0..len).map(|i| self.read_u8(address + i as u64)).collect()
+        (0..len)
+            .map(|i| self.read_u8(address.wrapping_add(i as u64)))
+            .collect()
     }
 
     pub fn write_bytes(&mut self, address: u64, bytes: &[u8]) {
         for (i, byte) in bytes.iter().enumerate() {
-            self.write_u8(address + i as u64, *byte);
+            self.write_u8(address.wrapping_add(i as u64), *byte);
         }
     }
 
