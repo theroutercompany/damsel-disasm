@@ -93,7 +93,10 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
             section_budget.skip();
             continue;
         }
-        let name_bytes = section.name_bytes().unwrap_or(&[]);
+        let Ok(name_bytes) = section.name_bytes() else {
+            section_budget.scan_failed();
+            continue;
+        };
         section_budget.scanned(name_bytes.len() + 1);
         if name_bytes.is_empty() || std::str::from_utf8(name_bytes).is_err() {
             continue;
@@ -164,7 +167,10 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
                 budget.skip();
                 continue;
             }
-            let Ok(name_bytes) = symbol.name_bytes() else { continue };
+            let Ok(name_bytes) = symbol.name_bytes() else {
+                budget.scan_failed();
+                continue;
+            };
             budget.scanned(name_bytes.len() + 1);
             if name_bytes.is_empty() {
                 continue;
@@ -231,7 +237,10 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
             dynamic_budget.skip();
             continue;
         }
-        let Ok(value_bytes) = entry.string(dynamic_table.strings()) else { continue };
+        let Ok(value_bytes) = entry.string(dynamic_table.strings()) else {
+            dynamic_budget.scan_failed();
+            continue;
+        };
         dynamic_budget.scanned(value_bytes.len() + 1);
         if std::str::from_utf8(value_bytes).is_err() {
             continue;

@@ -167,6 +167,13 @@ impl NameBudget {
         self.scan_left = self.scan_left.saturating_sub(bytes);
     }
 
+    /// Record a read that failed. How far it ran is not known (it may
+    /// have run to the end of its table), so each one is charged a fixed
+    /// share of the allowance.
+    pub(crate) fn scan_failed(&mut self) {
+        self.scanned(self.limit / 32 + 1);
+    }
+
     /// True when no more strings may be read.
     pub(crate) fn scan_spent(&self) -> bool {
         self.scan_left == 0
