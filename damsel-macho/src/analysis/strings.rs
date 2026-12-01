@@ -54,14 +54,19 @@ pub fn harvest_strings(
         let mut cursor = start;
         while cursor < end {
             let address = cursor;
-            let Some((encoding, value, consumed)) = read_string(image, cursor, end, is_utf16)
-            else {
+            // A string that is not kept (empty, not printable) is skipped
+            // past its terminator; only a missing terminator ends the
+            // section.
+            let Some(run) = read_string(image, cursor, end, is_utf16) else {
                 break;
             };
-            if consumed == 0 {
+            if run.consumed == 0 {
                 break;
             }
-            cursor = cursor.saturating_add(consumed);
+            cursor = cursor.saturating_add(run.consumed);
+            let Some((encoding, value)) = run.value else {
+                continue;
+            };
             if value.chars().count() < MIN_LEN {
                 continue;
             }
@@ -91,24 +96,47 @@ pub fn harvest_strings(
     Ok(outcome)
 }
 
+/// One zero-terminated run of a string section: how many bytes it
+/// takes with its terminator, and its text when it is a printable string.
+struct StringRun {
+    consumed: u64,
+    value: Option<(&'static str, String)>,
+}
+
+/// The run at `address`, or `None` when no terminator is left before
+/// `end` (or the bytes cannot be read).
 fn read_string(
     image: &damsel_core::BinaryImage,
     address: u64,
     end: u64,
     utf16: bool,
-) -> Option<(&'static str, String, u64)> {
+) -> Option<StringRun> {
+    let section = image
+        .sections()
+        .iter()
+        .find(|s| address >= s.address && address < s.address.saturating_add(s.size))?;
+    // Only bytes the file holds: a section larger than its file data
+    // ends where the data ends.
+    let readable_end = end.min(section.address.saturating_add(section.file_size));
+    let file_offset = section.file_offset? + (address - section.address);
+    let bytes = image.bytes_for_file_range(file_offset, readable_end.checked_sub(address)?)?;
+    let printable = |value: &str| {
+        value
+            .chars()
+            .all(|ch| ch.is_ascii_graphic() || ch == ' ' || ch == ':')
+    };
     if !utf16 {
-        let value = image.read_c_string_at_address(address, (end - address) as usize)?;
-        let consumed = value.len() as u64 + 1;
-        Some(("utf8", value, consumed))
+        let length = bytes.iter().position(|&byte| byte == 0)?;
+        let value = std::str::from_utf8(&bytes[..length])
+            .ok()
+            .filter(|value| !value.is_empty() && printable(value))
+            .map(|value| ("utf8", value.to_string()));
+        Some(StringRun {
+            consumed: length as u64 + 1,
+            value,
+        })
     } else {
         // UTF-16LE: zero-terminated 16-bit units (Mach-O __ustring).
-        let section = image
-            .sections()
-            .iter()
-            .find(|s| address >= s.address && address < s.address.saturating_add(s.size))?;
-        let file_offset = section.file_offset? + (address - section.address);
-        let bytes = image.bytes_for_file_range(file_offset, (end - address) as u64)?;
         let mut units: Vec<u16> = Vec::new();
         let mut index = 0usize;
         while index + 1 < bytes.len() {
@@ -116,13 +144,11 @@ fn read_string(
             index += 2;
             if unit == 0 {
                 let value = String::from_utf16_lossy(&units);
-                let printable = value
-                    .chars()
-                    .all(|ch| ch.is_ascii_graphic() || ch == ' ' || ch == ':');
-                if printable && !units.is_empty() {
-                    return Some(("utf16le", value, index as u64));
-                }
-                return None;
+                let value = (!units.is_empty() && printable(&value)).then(|| ("utf16le", value));
+                return Some(StringRun {
+                    consumed: index as u64,
+                    value,
+                });
             }
             units.push(unit);
         }
