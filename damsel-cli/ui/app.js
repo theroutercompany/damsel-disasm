@@ -74,6 +74,13 @@ const state = {
   lastRunClickCount: null,
   // The File behind `imageId`, kept so that it can be loaded again.
   file: null,
+  // The last places of this file, newest first.
+  recent: [],
+  // A place to open once an image is loaded: from the URL, or from a
+  // restored session whose image the server no longer holds.
+  pendingLocation: null,
+  // The first key of a two-key shortcut, while the second is awaited.
+  keyPrefix: null,
 };
 
 const elements = !inPage ? {} : {
@@ -105,6 +112,10 @@ const elements = !inPage ? {} : {
   listingPane: document.querySelector(".canvas-pane"),
   inspectorPane: document.querySelector(".inspector-pane"),
   controlsPane: document.querySelector(".controls-pane"),
+  recentSection: document.getElementById("recent-section"),
+  recentList: document.getElementById("recent-list"),
+  shortcutOverlay: document.getElementById("shortcut-overlay"),
+  copyMenu: document.getElementById("copy-menu"),
 };
 
 function currentTargetKind() {
@@ -444,15 +455,7 @@ async function loadImage(file) {
   // Loading the same file again keeps the section that was selected.
   const keptSection = file === state.file ? elements.sectionSelect.value : null;
   state.file = file;
-  state.imageId = payload.imageId;
-  state.fileName = payload.fileName;
-  state.architecture = payload.architecture;
-  state.entryPoint = payload.entryPoint;
-  state.sections = payload.sections || [];
-  state.defaultSection = payload.defaultSection;
-  populateSections();
-  updateFileSummary();
-  syncWorkbenchState();
+  adoptImage(payload);
 
   if (keptSection && state.sections.some((section) => section.name === keptSection)) {
     elements.sectionSelect.value = keptSection;
@@ -461,7 +464,31 @@ async function loadImage(file) {
   }
 
   pulseSurface(elements.controlsPane);
-  await runDisasm();
+  persistSession();
+  // A link that was opened before any image was loaded names its place.
+  const pending = state.pendingLocation;
+  state.pendingLocation = null;
+  if (pending !== null) {
+    await jumpToAddress(pending);
+  } else {
+    await runDisasm();
+  }
+}
+
+// Takes an upload answer, or the same data restored after a reload, as the
+// loaded image.
+function adoptImage(image) {
+  state.imageId = image.imageId;
+  state.fileName = image.fileName;
+  state.architecture = image.architecture;
+  state.entryPoint = image.entryPoint;
+  state.sections = image.sections || [];
+  state.defaultSection = image.defaultSection;
+  state.recent = loadRecent(pageStorage("localStorage"), state.fileName);
+  populateSections();
+  updateFileSummary();
+  renderRecent();
+  syncWorkbenchState();
 }
 
 function populateSections() {
@@ -502,7 +529,7 @@ async function runDisasm() {
   const validation = validateInputs();
   if (validation) {
     setBanner(validation);
-    return;
+    return false;
   }
 
   const payload = await requests.run("decoding", (request) =>
@@ -520,7 +547,7 @@ async function runDisasm() {
     ),
   );
   if (payload === null) {
-    return;
+    return false;
   }
 
   state.disasm = payload;
@@ -530,6 +557,8 @@ async function runDisasm() {
   syncWorkbenchState();
   pulseSurface(elements.listingPane);
   pulseSurface(elements.inspectorPane);
+  recordPlace();
+  return true;
 }
 
 // Send the upload or decode `request`. Resolves to the parsed response, or
@@ -715,10 +744,12 @@ function renderDisasm() {
     const row = document.createElement("tr");
     row.classList.toggle("is-selected", index === state.selectedInstructionIndex);
     row.addEventListener("click", () => {
-      state.selectedInstructionIndex = index;
-      renderDisasm();
-      renderInspector();
-      syncWorkbenchState();
+      selectInstruction(index);
+    });
+    row.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      selectInstruction(index);
+      showCopyMenu(event.clientX, event.clientY);
     });
 
     const targetRef = (instruction.references || []).find(
@@ -1543,7 +1574,7 @@ async function jumpToAddress(target) {
   const targetBigInt = addressBigInt(label);
   if (targetBigInt === null) {
     setBanner("Cannot jump to an invalid address.");
-    return;
+    return false;
   }
 
   document.querySelector('input[name="target-kind"][value="address"]').checked = true;
@@ -1554,8 +1585,384 @@ async function jumpToAddress(target) {
   if (to !== null && to <= targetBigInt) {
     elements.toInput.value = "";
   }
-  await runDisasm();
+  return runDisasm();
 }
+
+// --- Keeping the place: the location in the URL, history, the recent list,
+// copy, shortcuts and restored state. Every helper takes its window or
+// storage as an argument; only the wiring further down touches the page.
+
+const LOCATION_PREFIX = "#/a/";
+
+// "#/a/0x100000460" for an address, "" for anything that is no address.
+function formatLocationHash(address) {
+  const label = formatAddress(address);
+  return label === "n/a" ? "" : `${LOCATION_PREFIX}${label}`;
+}
+
+// The address of a location fragment in its normal form, or null. The
+// session token fragment ("#token=...") is no location.
+function parseLocationHash(hash) {
+  if (typeof hash !== "string" || !hash.startsWith(LOCATION_PREFIX)) {
+    return null;
+  }
+  const text = hash.slice(LOCATION_PREFIX.length).toLowerCase();
+  if (!/^0x[0-9a-f]+$/.test(text)) {
+    return null;
+  }
+  const label = formatAddress(text);
+  return label === "n/a" ? null : label;
+}
+
+function normalAddress(value) {
+  return parseLocationHash(formatLocationHash(value));
+}
+
+// Jump history on the browser's own history, so that the back and forward
+// buttons of the browser and of the mouse work. `onLocation` is called when
+// the user moves to an entry; `visit` records a place the page went to.
+function createNavigator(win, onLocation) {
+  const current = () => {
+    const entry = win.history.state;
+    const fromState = entry && typeof entry === "object" ? normalAddress(entry.address) : null;
+    return fromState ?? parseLocationHash(win.location.hash);
+  };
+  win.addEventListener("popstate", () => {
+    const address = current();
+    if (address !== null) {
+      onLocation(address);
+    }
+  });
+  return {
+    current,
+    visit(address) {
+      const place = normalAddress(address);
+      const now = current();
+      if (place === null || place === now) {
+        return;
+      }
+      const url = win.location.pathname + win.location.search + formatLocationHash(place);
+      if (now === null) {
+        // The entry the page was opened with has no place yet.
+        win.history.replaceState({ address: place }, "", url);
+      } else {
+        win.history.pushState({ address: place }, "", url);
+      }
+    },
+    back: () => win.history.back(),
+    forward: () => win.history.forward(),
+  };
+}
+
+const RECENT_LIMIT = 50;
+
+// A new list with `entry` first. A place that was already listed moves to
+// the front; the list never grows past `cap`.
+function recordRecent(list, entry, cap = RECENT_LIMIT) {
+  const address = normalAddress(entry?.address);
+  if (address === null) {
+    return list;
+  }
+  const place = { address, label: String(entry.label ?? ""), time: entry.time };
+  return [place, ...list.filter((other) => other.address !== address)].slice(0, cap);
+}
+
+// Storage can be missing, full, or refuse every call. A read then gives
+// null and a write does nothing.
+function readStored(storage, key) {
+  try {
+    const raw = storage.getItem(key);
+    return raw === null ? null : JSON.parse(raw);
+  } catch (error) {
+    return null;
+  }
+}
+
+function writeStored(storage, key, value) {
+  try {
+    storage.setItem(key, JSON.stringify(value));
+  } catch (error) {
+    // The page works without it; the place is just not kept.
+  }
+}
+
+function recentKey(fileName) {
+  return `damsel-recent:${fileName}`;
+}
+
+function loadRecent(storage, fileName) {
+  const stored = readStored(storage, recentKey(fileName));
+  if (!Array.isArray(stored)) {
+    return [];
+  }
+  return stored
+    .filter(
+      (entry) =>
+        entry !== null &&
+        typeof entry === "object" &&
+        typeof entry.address === "string" &&
+        normalAddress(entry.address) === entry.address &&
+        typeof entry.label === "string" &&
+        Number.isFinite(entry.time),
+    )
+    .map(({ address, label, time }) => ({ address, label, time }))
+    .slice(0, RECENT_LIMIT);
+}
+
+function saveRecent(storage, fileName, list) {
+  writeStored(storage, recentKey(fileName), list);
+}
+
+const DEFAULT_SETTINGS = Object.freeze({
+  annotations: true,
+  valueFlow: false,
+  analysis: false,
+  limit: "200",
+});
+
+// Each stored field is used only if it has the right form.
+function loadSettings(storage) {
+  const stored = readStored(storage, "damsel-settings");
+  const settings = { ...DEFAULT_SETTINGS };
+  if (stored === null || typeof stored !== "object" || Array.isArray(stored)) {
+    return settings;
+  }
+  for (const key of ["annotations", "valueFlow", "analysis"]) {
+    if (typeof stored[key] === "boolean") {
+      settings[key] = stored[key];
+    }
+  }
+  if (typeof stored.limit === "string" && /^[1-9][0-9]{0,8}$/.test(stored.limit)) {
+    settings.limit = stored.limit;
+  }
+  return settings;
+}
+
+function saveSettings(storage, settings) {
+  const { annotations, valueFlow, analysis, limit } = settings;
+  writeStored(storage, "damsel-settings", { annotations, valueFlow, analysis, limit });
+}
+
+// Names one server launch without storing its token again. Image ids are
+// only valid for the launch that gave them out.
+function launchTag(token) {
+  if (typeof token !== "string" || token === "") {
+    return null;
+  }
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < token.length; index += 1) {
+    hash = Math.imul(hash ^ token.charCodeAt(index), 0x01000193) >>> 0;
+  }
+  return hash.toString(16);
+}
+
+function usableImage(image) {
+  return (
+    image !== null &&
+    typeof image === "object" &&
+    typeof image.imageId === "string" &&
+    image.imageId !== "" &&
+    typeof image.fileName === "string" &&
+    typeof image.architecture === "string" &&
+    Array.isArray(image.sections)
+  );
+}
+
+// The image this tab had loaded and the place it was at, for a reload.
+function saveSession(storage, token, { image, location }) {
+  const launch = launchTag(token);
+  if (launch !== null) {
+    writeStored(storage, "damsel-session", { launch, image, location });
+  }
+}
+
+function loadSession(storage, token) {
+  const launch = launchTag(token);
+  const stored = readStored(storage, "damsel-session");
+  if (
+    launch === null ||
+    stored === null ||
+    typeof stored !== "object" ||
+    stored.launch !== launch ||
+    !usableImage(stored.image)
+  ) {
+    return null;
+  }
+  return { image: stored.image, location: normalAddress(stored.location) };
+}
+
+// One table for the key handler and for the list that `?` shows. `match`
+// is the key, or the two keys in a row, that start the action. `always`
+// marks a key that also works while the user types in a field.
+const SHORTCUTS = [
+  {
+    action: "help",
+    keys: ["?"],
+    match: [{ key: "?" }],
+    description: "Show or hide this list",
+  },
+  {
+    action: "back",
+    keys: ["Alt", "←"],
+    match: [{ key: "ArrowLeft", alt: true }],
+    description: "Go back to the previous location",
+  },
+  {
+    action: "forward",
+    keys: ["Alt", "→"],
+    match: [{ key: "ArrowRight", alt: true }],
+    description: "Go forward again",
+  },
+  {
+    action: "cancel",
+    keys: ["Esc"],
+    match: [{ key: "Escape" }],
+    always: true,
+    description: "Cancel the running request and close this list or a menu",
+  },
+  {
+    action: "copy-address",
+    keys: ["c", "a"],
+    match: [{ key: "c" }, { key: "a" }],
+    description: "Copy the address of the selected row",
+  },
+  {
+    action: "copy-instruction",
+    keys: ["c", "i"],
+    match: [{ key: "c" }, { key: "i" }],
+    description: "Copy the instruction text",
+  },
+  {
+    action: "copy-row",
+    keys: ["c", "r"],
+    match: [{ key: "c" }, { key: "r" }],
+    description: "Copy the whole row",
+  },
+  {
+    action: "copy-bytes",
+    keys: ["c", "b"],
+    match: [{ key: "c" }, { key: "b" }],
+    description: "Copy the bytes of the instruction",
+  },
+  {
+    action: "copy-c-array",
+    keys: ["c", "c"],
+    match: [{ key: "c" }, { key: "c" }],
+    description: "Copy the bytes as a C array",
+  },
+  {
+    action: "copy-permalink",
+    keys: ["c", "p"],
+    match: [{ key: "c" }, { key: "p" }],
+    description: "Copy a link to the selected row",
+  },
+];
+
+// What a key press starts. `prefix` is the first key of a two-key shortcut
+// that was pressed just before, or null; the result carries the prefix to
+// keep for the next press.
+function shortcutAction(
+  key,
+  { alt = false, ctrl = false, meta = false, typing = false, prefix = null } = {},
+) {
+  const none = { action: null, prefix: null };
+  if (ctrl || meta) {
+    return none;
+  }
+  for (const shortcut of SHORTCUTS) {
+    if (typing && !shortcut.always) {
+      continue;
+    }
+    const [first, second] = shortcut.match;
+    if (second) {
+      if (prefix === first.key && !alt && key === second.key) {
+        return { action: shortcut.action, prefix: null };
+      }
+    } else if (
+      (prefix === null || shortcut.always) &&
+      key === first.key &&
+      Boolean(first.alt) === alt
+    ) {
+      return { action: shortcut.action, prefix: null };
+    }
+  }
+  const startsPair = SHORTCUTS.some(
+    (shortcut) => shortcut.match.length === 2 && shortcut.match[0].key === key,
+  );
+  if (!typing && prefix === null && !alt && startsPair) {
+    return { action: null, prefix: key };
+  }
+  return none;
+}
+
+function renderShortcutOverlay() {
+  const rows = SHORTCUTS.map(
+    (shortcut) => `
+      <div class="shortcut-row">
+        <dt>${shortcut.keys.map((key) => `<kbd>${escapeHtml(key)}</kbd>`).join(" ")}</dt>
+        <dd>${escapeHtml(shortcut.description)}</dd>
+      </div>`,
+  ).join("");
+  return `
+    <div class="shortcut-panel">
+      <h2>Keyboard shortcuts</h2>
+      <dl>${rows}</dl>
+      <p class="shortcut-hint">Shortcuts do not act while a text field has the focus.</p>
+    </div>`;
+}
+
+const COPY_KINDS = ["address", "instruction", "row", "bytes", "c-array", "permalink"];
+const COPY_LABELS = {
+  address: "address",
+  instruction: "instruction",
+  row: "row",
+  bytes: "bytes",
+  "c-array": "C array",
+  permalink: "link",
+};
+
+// The text to copy for a row, or null when the row has nothing of that
+// kind. `bytes` are the instruction's bytes as two-digit hex strings.
+function copyText(kind, instruction, { bytes = null, permalink = "" } = {}) {
+  if (instruction === null || typeof instruction !== "object") {
+    return null;
+  }
+  const address = formatAddress(instruction.address);
+  if (address === "n/a") {
+    return null;
+  }
+  const rendered = typeof instruction.rendered === "string" ? instruction.rendered : "";
+  const haveBytes =
+    Array.isArray(bytes) &&
+    bytes.length > 0 &&
+    bytes.every((byte) => typeof byte === "string" && /^[0-9a-f]{2}$/.test(byte));
+  switch (kind) {
+    case "address":
+      return address;
+    case "instruction":
+      return rendered === "" ? null : rendered;
+    case "row":
+      return `${address}  ${formatAddress(instruction.opcode)}  ${rendered}`;
+    case "bytes":
+      return haveBytes ? bytes.join(" ") : null;
+    case "c-array":
+      return haveBytes ? `{ ${bytes.map((byte) => `0x${byte}`).join(", ")} }` : null;
+    case "permalink":
+      return typeof permalink === "string" && permalink !== "" ? permalink : null;
+    default:
+      return null;
+  }
+}
+
+// The first `size` bytes of a hex route answer, or null if it has fewer.
+function bytesFromHexRows(payload, size) {
+  if (!Number.isInteger(size) || size <= 0 || !Array.isArray(payload?.rows)) {
+    return null;
+  }
+  const bytes = payload.rows.flatMap((row) => (Array.isArray(row?.hex) ? row.hex : []));
+  return bytes.length >= size ? bytes.slice(0, size) : null;
+}
+
 
 // Keys whose numeric value is an address. Other integers are counts, sizes
 // or signed values and stay decimal. Exact strings from the server ("0x..."
@@ -1668,9 +2075,52 @@ function installEventHandlers() {
     }
   });
   document.addEventListener("keydown", (event) => {
-    // With nothing in flight this does nothing.
-    if (event.key === "Escape") {
-      requests.cancel();
+    const { action, prefix } = shortcutAction(event.key, {
+      alt: event.altKey,
+      ctrl: event.ctrlKey,
+      meta: event.metaKey,
+      typing: isTextEntry(event.target),
+      prefix: state.keyPrefix,
+    });
+    state.keyPrefix = prefix;
+    if (action === null) {
+      return;
+    }
+    if (action !== "cancel") {
+      event.preventDefault();
+    }
+    runShortcut(action);
+  });
+  for (const input of [
+    elements.annotationsToggle,
+    elements.valueFlowToggle,
+    elements.analysisToggle,
+    elements.limitInput,
+  ]) {
+    input.addEventListener("change", () => {
+      saveSettings(pageStorage("localStorage"), currentSettings());
+    });
+  }
+  elements.shortcutOverlay.addEventListener("click", (event) => {
+    if (event.target === elements.shortcutOverlay) {
+      elements.shortcutOverlay.hidden = true;
+    }
+  });
+  for (const kind of COPY_KINDS) {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "copy-menu-item";
+    item.setAttribute("role", "menuitem");
+    item.textContent = `Copy ${COPY_LABELS[kind]}`;
+    item.addEventListener("click", () => {
+      elements.copyMenu.hidden = true;
+      copySelected(kind);
+    });
+    elements.copyMenu.append(item);
+  }
+  document.addEventListener("click", (event) => {
+    if (!elements.copyMenu.hidden && !elements.copyMenu.contains(event.target)) {
+      elements.copyMenu.hidden = true;
     }
   });
   elements.symbolInput.addEventListener("input", () => {
@@ -1679,13 +2129,239 @@ function installEventHandlers() {
   });
 }
 
+// `window.localStorage` and `window.sessionStorage` can throw on access.
+function pageStorage(name) {
+  try {
+    return window[name];
+  } catch (error) {
+    return null;
+  }
+}
+
+// A field in which a key press is text, not a shortcut.
+function isTextEntry(target) {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+  if (target.isContentEditable || target.tagName === "TEXTAREA" || target.tagName === "SELECT") {
+    return true;
+  }
+  return (
+    target.tagName === "INPUT" && !["checkbox", "radio", "button", "file"].includes(target.type)
+  );
+}
+
+function selectInstruction(index) {
+  state.selectedInstructionIndex = index;
+  renderDisasm();
+  renderInspector();
+  syncWorkbenchState();
+}
+
+function currentSettings() {
+  return {
+    annotations: elements.annotationsToggle.checked,
+    valueFlow: elements.valueFlowToggle.checked,
+    analysis: elements.analysisToggle.checked,
+    limit: elements.limitInput.value.trim(),
+  };
+}
+
+function applySettings(settings) {
+  elements.annotationsToggle.checked = settings.annotations;
+  elements.valueFlowToggle.checked = settings.valueFlow;
+  elements.analysisToggle.checked = settings.analysis;
+  elements.limitInput.value = settings.limit;
+}
+
+function persistSession() {
+  if (!state.imageId) {
+    return;
+  }
+  saveSession(pageStorage("sessionStorage"), sessionToken, {
+    image: {
+      imageId: state.imageId,
+      fileName: state.fileName,
+      architecture: state.architecture,
+      entryPoint: state.entryPoint,
+      sections: state.sections,
+      defaultSection: state.defaultSection,
+    },
+    location: places.current(),
+  });
+}
+
+// After a decode: the place goes into the URL, the history and the recent
+// list, and is kept for a reload.
+function recordPlace() {
+  const data = state.disasm;
+  const address = normalAddress(data?.start_address ?? data?.instructions?.[0]?.address);
+  if (address === null) {
+    return;
+  }
+  places.visit(address);
+  state.pendingLocation = null;
+  state.recent = recordRecent(state.recent, {
+    address,
+    label: typeof data.target === "string" ? data.target : "",
+    time: Date.now(),
+  });
+  saveRecent(pageStorage("localStorage"), state.fileName, state.recent);
+  renderRecent();
+  persistSession();
+}
+
+function renderRecent() {
+  elements.recentSection.hidden = state.recent.length === 0;
+  elements.recentList.replaceChildren(
+    ...state.recent.map((place) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "recent-item";
+      button.title = new Date(place.time).toLocaleString();
+      const address = document.createElement("span");
+      address.className = "mono";
+      address.textContent = place.address;
+      // A jump to an address has the address itself as its target name.
+      const label = document.createElement("span");
+      label.className = "recent-label";
+      label.textContent = place.label === place.address ? "" : place.label;
+      const time = document.createElement("time");
+      time.className = "recent-time";
+      time.dateTime = new Date(place.time).toISOString();
+      time.textContent = new Date(place.time).toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      button.append(address, label, time);
+      button.addEventListener("click", () => {
+        jumpToAddress(place.address);
+      });
+      const item = document.createElement("li");
+      item.append(button);
+      return item;
+    }),
+  );
+}
+
+// Opens a place the user moved to with back, forward or a pasted link.
+function openLocation(address) {
+  if (!state.imageId) {
+    state.pendingLocation = address;
+    return;
+  }
+  jumpToAddress(address);
+}
+
+function toggleShortcutOverlay() {
+  if (elements.shortcutOverlay.hidden) {
+    elements.shortcutOverlay.innerHTML = renderShortcutOverlay();
+  }
+  elements.shortcutOverlay.hidden = !elements.shortcutOverlay.hidden;
+}
+
+function showCopyMenu(x, y) {
+  elements.copyMenu.hidden = false;
+  const { width, height } = elements.copyMenu.getBoundingClientRect();
+  elements.copyMenu.style.left = `${Math.max(0, Math.min(x, window.innerWidth - width - 4))}px`;
+  elements.copyMenu.style.top = `${Math.max(0, Math.min(y, window.innerHeight - height - 4))}px`;
+  elements.copyMenu.querySelector("button")?.focus();
+}
+
+function runShortcut(action) {
+  if (action === "help") {
+    toggleShortcutOverlay();
+  } else if (action === "back") {
+    places.back();
+  } else if (action === "forward") {
+    places.forward();
+  } else if (action === "cancel") {
+    elements.shortcutOverlay.hidden = true;
+    elements.copyMenu.hidden = true;
+    // With nothing in flight this does nothing.
+    requests.cancel();
+  } else if (action.startsWith("copy-")) {
+    copySelected(action.slice("copy-".length));
+  }
+}
+
+// The exact bytes of an instruction, from the hex route. The opcode field
+// of a row is not enough: an x86 instruction can be longer than it holds.
+async function fetchInstructionBytes(instruction) {
+  const address = formatAddress(instruction.address);
+  const size = Number(instruction.size);
+  if (address === "n/a" || !Number.isInteger(size) || size <= 0) {
+    return null;
+  }
+  try {
+    const response = await apiFetch(
+      `/api/images/${state.imageId}/hex?address=${address}&length=${size}`,
+    );
+    return response.ok ? bytesFromHexRows(await response.json(), size) : null;
+  } catch (error) {
+    return null;
+  }
+}
+
+async function copySelected(kind) {
+  const instruction = state.disasm?.instructions?.[state.selectedInstructionIndex];
+  if (!instruction) {
+    setBanner("Select a row to copy from.", "info");
+    return;
+  }
+  const needsBytes = kind === "bytes" || kind === "c-array";
+  const hash = formatLocationHash(instruction.address);
+  const text = copyText(kind, instruction, {
+    bytes: needsBytes ? await fetchInstructionBytes(instruction) : null,
+    permalink:
+      hash === "" ? "" : window.location.origin + window.location.pathname + window.location.search + hash,
+  });
+  if (text === null) {
+    setBanner(`This row has no ${COPY_LABELS[kind]} to copy.`, "info");
+    return;
+  }
+  try {
+    await window.navigator.clipboard.writeText(text);
+    setBanner(`Copied the ${COPY_LABELS[kind]}.`, "info");
+  } catch (error) {
+    setBanner("The browser did not allow writing to the clipboard.");
+  }
+}
+
+// After a reload in the same tab: the image the server still holds and the
+// place the tab was at. A place in the URL wins over the stored one.
+async function restorePlace() {
+  const fromUrl = places.current();
+  const session = loadSession(pageStorage("sessionStorage"), sessionToken);
+  if (session === null) {
+    state.pendingLocation = fromUrl;
+    return;
+  }
+  adoptImage(session.image);
+  if (session.image.defaultSection) {
+    elements.sectionSelect.value = session.image.defaultSection;
+  }
+  const place = fromUrl ?? session.location;
+  if (place === null) {
+    await runDisasm();
+    return;
+  }
+  // If the server no longer holds the image, the place waits for the file.
+  state.pendingLocation = place;
+  await jumpToAddress(place);
+}
+
+const places = inPage ? createNavigator(window, openLocation) : null;
+
 if (inPage) {
+  applySettings(loadSettings(pageStorage("localStorage")));
   updateTargetControls();
   updateFileSummary();
   renderDisasm();
   renderInspector();
   syncWorkbenchState();
   installEventHandlers();
+  restorePlace();
 }
 
 // --- Project Functions Panel (RE Power Wave 7) ---
@@ -1819,16 +2495,34 @@ if (inPage) {
 
 // Pure helpers, for the tests in ui/test/. The page imports nothing from here.
 export {
+  COPY_KINDS,
+  DEFAULT_SETTINGS,
+  RECENT_LIMIT,
+  SHORTCUTS,
   addressBigInt,
+  bytesFromHexRows,
+  copyText,
+  createNavigator,
   createRequestSlot,
   describeRequestFailure,
   escapeHtml,
   formatAddress,
+  formatLocationHash,
   formatValue,
   installTokenRefresh,
   isKeyRepeatActivation,
+  loadRecent,
+  loadSession,
+  loadSettings,
+  parseLocationHash,
   readSessionToken,
+  recordRecent,
   renderObjectBlock,
+  renderShortcutOverlay,
   runClickAction,
   runControlState,
+  saveRecent,
+  saveSession,
+  saveSettings,
+  shortcutAction,
 };
