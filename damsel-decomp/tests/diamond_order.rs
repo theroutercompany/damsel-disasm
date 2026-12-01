@@ -122,7 +122,10 @@ fn arm64_arms_continue_at_the_block_where_they_meet() {
     // The block at 0x1020 is next in the listing, so the jump to the
     // meeting block has to be said.
     assert_eq!(lines[end + 1], "goto L_1028;", "{listing}");
-    assert!(line_of(&lines, "L_1028:") < line_of(&lines, "w0 = w3;"), "{listing}");
+    assert!(
+        line_of(&lines, "L_1028:") < line_of(&lines, "w0 = w3;"),
+        "{listing}"
+    );
 }
 
 #[test]
@@ -130,7 +133,10 @@ fn arm64_no_jump_when_the_meeting_block_is_next() {
     let lines = arm64(&ARM64_MERGE_NEXT);
     let listing = lines.join("\n");
     let condition = line_of(&lines, "if (w0 == 0x1) {");
-    assert!(line_of(&lines, "w3 = *(uint32_t *)(x2);") < condition, "{listing}");
+    assert!(
+        line_of(&lines, "w3 = *(uint32_t *)(x2);") < condition,
+        "{listing}"
+    );
     let end = end_of_if_else(&lines);
     assert_eq!(lines[end + 1], "w0 = w3;", "{listing}");
     assert!(!listing.contains("goto"), "{listing}");
@@ -141,8 +147,14 @@ fn x86_64_condition_block_runs_before_the_if_and_arms_continue_at_the_merge() {
     let lines = x86_64(&X86_64_MERGE_NOT_NEXT);
     let listing = lines.join("\n");
     let condition = line_of(&lines, "if (edi == 0x1) {");
-    assert!(line_of(&lines, "ecx = *(uint32_t *)(rdx);") < condition, "{listing}");
-    assert!(line_of(&lines, "*(uint32_t *)(rdx) = esi;") < condition, "{listing}");
+    assert!(
+        line_of(&lines, "ecx = *(uint32_t *)(rdx);") < condition,
+        "{listing}"
+    );
+    assert!(
+        line_of(&lines, "*(uint32_t *)(rdx) = esi;") < condition,
+        "{listing}"
+    );
     let end = end_of_if_else(&lines);
     assert_eq!(lines[end + 1], "goto L_101e;", "{listing}");
 }

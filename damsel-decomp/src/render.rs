@@ -315,10 +315,24 @@ fn render_pseudocode_impl(
         rendered_blocks.insert(diamond.else_block);
     }
 
-    for block in &function.blocks {
+    for (position, block) in function.blocks.iter().enumerate() {
         // Diamond cond block: structured if/else with arm bodies.
         if let Some(diamond) = diamonds.iter().find(|d| d.cond_block == block.id) {
             block_starts.push((block.start_address, lines.len()));
+            // The block's own statements run before its branch, so
+            // they come before the `if`.
+            for statement in &block.statements {
+                if crate::ir::elided_instruction(statement).is_some() {
+                    continue;
+                }
+                let (text, warnings) = render_statement(statement);
+                lines.push(PseudocodeLine {
+                    indent: 1,
+                    text,
+                    source_addresses: vec![block.start_address],
+                    warnings,
+                });
+            }
             let condition_text = crate::structure::render_condition_text(&diamond.condition);
             lines.push(PseudocodeLine {
                 indent: 1,
@@ -365,18 +379,19 @@ fn render_pseudocode_impl(
                 source_addresses: vec![block.start_address],
                 warnings: Vec::new(),
             });
-            // The cond block's own statements rendered below continue
-            // through the normal path; skip re-rendering its goto line.
-            for statement in &block.statements {
-                if crate::ir::elided_instruction(statement).is_some() {
-                    continue;
-                }
-                let (text, warnings) = render_statement(statement);
+            // Both arms end in a jump to the merge block. When that
+            // block is the next one in the listing the code falls
+            // into it; when another block comes first, say the jump.
+            let next_in_listing = function.blocks[position + 1..]
+                .iter()
+                .find(|later| !rendered_blocks.contains(&later.id))
+                .map(|later| later.start_address);
+            if next_in_listing != Some(diamond.merge_address) {
                 lines.push(PseudocodeLine {
                     indent: 1,
-                    text,
+                    text: format!("goto sub_{:x};", diamond.merge_address),
                     source_addresses: vec![block.start_address],
-                    warnings,
+                    warnings: Vec::new(),
                 });
             }
             continue;

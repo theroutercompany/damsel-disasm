@@ -105,6 +105,11 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
+- Pseudocode if/else: the statements of the block that holds the
+  condition are printed before the `if`, in the order the code runs
+  (they were printed after the closing brace). When the two arms meet
+  at a block that is not the next one in the listing, a `goto` to that
+  block follows the if/else.
 - Mach-O indirect-symbol attribution now treats library ordinals as one-based,
   handles self-prefixed library lists, and tolerates duplicate same-dylib import
   rows in projected dyld-cache images.
