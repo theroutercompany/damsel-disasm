@@ -397,7 +397,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                     });
                 } else if let Some(target) = call_target {
                     statements.push(IrStatement::Call {
-                        target: IrCallTarget::Function(target),
+                        target: super::direct_call_target(instruction, target),
                         site,
                     });
                 } else {

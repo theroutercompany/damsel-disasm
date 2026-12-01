@@ -97,11 +97,10 @@ fn named_call_keeps_its_instruction_address() {
     );
 }
 
-#[test]
-fn x86_callee_names_from_annotations() {
-    // call .+1; ret; ret, decoded at 0x1000 by the real decoder. The
-    // x86 disassembly paths attach no symbol to a call today, so the
-    // test adds the annotation a symbolizer would attach.
+/// `call .+1; ret; ret` at 0x1000 from the real decoder, with the
+/// annotation a symbolizer would attach to the call. The x86 disassembly
+/// paths attach no symbol to a call today.
+fn x86_calls_with_symbol(address: u64, name: &str) -> Vec<String> {
     let mut instructions =
         damsel_core::decode_x86_64(&[0xe8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0xc3], 0x1000, None)
             .unwrap();
@@ -109,10 +108,46 @@ fn x86_callee_names_from_annotations() {
     instructions[0]
         .annotations
         .push(damsel_core::Annotation::TargetSymbol {
-            address: 0x1006,
-            name: "helper".to_string(),
+            address,
+            name: name.to_string(),
         });
     let function = lift_x86_64(&instructions);
-    let calls = call_lines(&render_pseudocode(&function, Some("f")));
-    assert_eq!(calls, ["helper();"]);
+    call_lines(&render_pseudocode(&function, Some("f")))
+}
+
+#[test]
+fn x86_callee_names_from_annotations() {
+    assert_eq!(x86_calls_with_symbol(0x1006, "helper"), ["helper();"]);
+}
+
+#[test]
+fn call_without_a_name_keeps_the_address_form() {
+    let instructions =
+        damsel_core::decode_x86_64(&[0xe8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0xc3], 0x1000, None)
+            .unwrap();
+    let calls = call_lines(&render_pseudocode(&lift_x86_64(&instructions), Some("f")));
+    assert_eq!(calls, ["sub_1006();"]);
+    // A symbol of another address does not name this call.
+    assert_eq!(x86_calls_with_symbol(0x2000, "other"), ["sub_1006();"]);
+}
+
+#[test]
+fn name_that_is_not_one_identifier_is_not_printed() {
+    // Symbol names come from the analysed file.
+    for name in [
+        "",
+        "a b",
+        "f(); g",
+        "x */ y",
+        "line\nbreak",
+        "sub_2000",
+        "call_via_x8",
+        "9lives",
+    ] {
+        assert_eq!(
+            x86_calls_with_symbol(0x1006, name),
+            ["sub_1006();"],
+            "name {name:?}"
+        );
+    }
 }

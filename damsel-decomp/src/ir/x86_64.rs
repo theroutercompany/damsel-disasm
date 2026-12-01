@@ -379,7 +379,9 @@ fn lift_instruction(
         }
         "call" | "lcall" => {
             let target = instruction.references.iter().find_map(|r| match r {
-                damsel_core::Reference::Call { target } => Some(IrCallTarget::Function(*target)),
+                damsel_core::Reference::Call { target } => {
+                    Some(super::direct_call_target(instruction, *target))
+                }
                 damsel_core::Reference::IndirectCall { via } => {
                     Some(IrCallTarget::Unknown(via.clone()))
                 }
