@@ -30,6 +30,17 @@ GitHub prerelease conventions:
   `damsel_macho::macho_content_identity` compute the same string for a
   loaded image, so a reader can check a file against a project. Stores
   made earlier have no identity and count as unknown.
+- Live observation, first commands (Linux): `damsel observe snapshot <pid>`
+  lists the modules, threads and memory of a running process and places
+  every waiting thread in a module and a function, named by the project
+  beside the module (`<file>.damsel`, or `--project`) and otherwise by the
+  file's ELF symbols. A file that was deleted or replaced on disk is
+  reported and nothing is placed in it; a module file over 1 GiB (or past
+  4 GiB for one snapshot) is reported as over the limit and not read,
+  and the symbol tables kept for one snapshot stay within 1 GiB.
+  `damsel observe check` reports the tracing tools on `PATH`, the kernel
+  settings that limit an unprivileged user, and what they allow; inside a
+  user namespace it counts capabilities for that namespace only.
 - MCP server-side caches (stores, project images, shared-cache sessions)
   and in-process `damsel_decompile` that resolves project names — renames
   included — to addresses; repeated agent decompiles on a cache project

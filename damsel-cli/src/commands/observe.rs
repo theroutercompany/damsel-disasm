@@ -1,0 +1,680 @@
+//! `damsel observe`: a running process in the terms of the static
+//! analysis.
+//!
+//! The collection is `damsel-observe`. This module adds what belongs to
+//! the command line: the names a project has for the functions of a
+//! module, and the text output.
+
+use super::common::{
+    AnalysisProjectMetaShim, CliRunError, analyzer_version, project_dir_for, project_json,
+    resolve_project_dir,
+};
+use crate::output;
+use clap::{Args, Subcommand};
+use damsel_observe::{
+    Access, FunctionName, KernelSettings, ModuleReport, NameSource, ObserveError, ProcessReport,
+    ProjectUse, RegionNote, ThreadReport, ThreadState, ToolReport, ToolState,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Args)]
+#[group(id = "Observe")]
+#[command(
+    about = "Observe a running process (Linux)",
+    long_about = "Observe a running process in the terms of the static analysis.\n\n`observe snapshot <PID>` reads the memory map and the threads of a process once and places every waiting thread in a module and a function. `observe check` reports which tracing tools are installed and what the kernel settings allow this user to observe.\n\nLinux only. Nothing is changed in the observed process, and no kernel setting is changed."
+)]
+pub(crate) struct ObserveArgs {
+    #[command(subcommand)]
+    pub(crate) command: ObserveCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ObserveCommand {
+    /// One snapshot of a running process: modules, threads, memory
+    #[command(
+        long_about = "One snapshot of a running process: its modules, its threads, and a summary of its memory.\n\nEvery mapped file is listed as a module with its extent, its load bias, and whether the file now at that path is the file that is mapped. A file that was deleted or replaced on disk is listed with that reason, and nothing is placed in it. A module file over 1 GiB is listed as over the limit and not read, and so is a file that would take the files read for one snapshot past 4 GiB. The symbol tables kept for one snapshot stay within 1 GiB: a file past that, or one whose symbol table claims more names than the file can hold, is listed without symbols, and addresses in it are placed without a function name.\n\nEvery thread is listed with its state and CPU time. For a thread that waits in a system call the output gives the call number and the place it was called from: module, static address, and function. The function name comes from the project beside the module (`<file>.damsel`) or from a project given with `--project`, and otherwise from the symbol table of the file. The output says which.\n\nThe memory summary lists the mappings that can be written and executed, and the executable mappings with no file on disk behind them.\n\nReads `/proc/<PID>` only: the process is not stopped and no tracer is attached. Where the kernel hides thread positions from this user, `observe check` says why.\n\nExit codes:\n  0 => success\n  1 => typed command error (`process_not_found`, `permission_denied`, `unsupported_platform`, `project_not_found`)\n  2 => argument parsing failure"
+    )]
+    Snapshot {
+        /// Process id
+        pid: u32,
+        /// Project to take function names from, for the module with the
+        /// project's file name; may be given more than once
+        #[arg(long = "project", value_name = "PROJECT")]
+        projects: Vec<PathBuf>,
+    },
+    /// Report the tracing tools installed and what the kernel allows
+    #[command(
+        long_about = "Report what this machine allows for observation.\n\nLists the tracing tools found on `PATH` with their versions (strace, perf, bpftrace, gdb, lldb, frida, valgrind, rr, uftrace), the kernel settings `kernel.perf_event_paranoid` and `kernel.yama.ptrace_scope`, the rights of this user, and from those what may be observed and the command that allows what is refused. Inside a user namespace other than the initial one (a rootless container, `unshare -r`) the capabilities of this process count for the processes of that namespace only.\n\nRuns nothing but each tool with its version flag. Changes no setting. Exits with 0 whatever it finds."
+    )]
+    Check,
+}
+
+pub(crate) fn handle_observe(
+    command: ObserveCommand,
+    output_settings: &output::OutputSettings,
+) -> Result<(), CliRunError> {
+    match command {
+        ObserveCommand::Snapshot { pid, projects } => {
+            handle_snapshot(pid, &projects, output_settings)
+        }
+        ObserveCommand::Check => {
+            handle_check(output_settings);
+            Ok(())
+        }
+    }
+}
+
+fn map_observe_error(error: ObserveError) -> CliRunError {
+    let message = error.to_string();
+    match error {
+        ObserveError::UnsupportedPlatform => CliRunError::command("unsupported_platform", message),
+        ObserveError::ProcessNotFound { .. } => CliRunError::command("process_not_found", message),
+        ObserveError::PermissionDenied { .. } => CliRunError::command(
+            "permission_denied",
+            format!(
+                "{message}: the process belongs to another user, or the kernel restricts who may inspect it; `damsel observe check` reports what this user may read"
+            ),
+        ),
+        ObserveError::Io { .. } => CliRunError::command("observe_read_error", message),
+        ObserveError::Parse(_) => CliRunError::command("observe_parse_error", message),
+    }
+}
+
+/// A project named with `--project`.
+struct GivenProject {
+    dir: PathBuf,
+    /// Name of the file the project is for: the directory name without
+    /// `.damsel`.
+    file_name: Option<String>,
+    used: bool,
+}
+
+/// How far a project is known to describe the mapped file. A project
+/// does not record the identity of the file it was made from yet, so
+/// the match is by path or by file name.
+const IDENTITY_UNVERIFIED: &str = "unverified";
+
+fn same_file_on_disk(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+/// Whether `path` itself (a link is not followed) belongs to user `uid`.
+fn owned_by(path: &Path, uid: Option<u32>) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::symlink_metadata(path), uid) {
+            (Ok(metadata), Some(uid)) => metadata.uid() == uid,
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, uid);
+        false
+    }
+}
+
+/// The project to ask for the names of `module`, and what to say when
+/// it is not used after all.
+///
+/// A project named with `--project` is used for the module with its
+/// file name. Otherwise the project beside the module is used when it
+/// belongs to user `own_uid` and is not older than the file.
+fn project_of(
+    module: &ModuleReport,
+    given: &mut [GivenProject],
+    own_uid: Option<u32>,
+) -> Option<ProjectUse> {
+    let opened_at = module.opened_at.as_deref()?;
+    if !module.image {
+        return None;
+    }
+    let path = Path::new(&module.path);
+    let file_name = path.file_name()?.to_str()?;
+    let project_use = |dir: &Path, used: bool, detail: &str| ProjectUse {
+        path: dir.display().to_string(),
+        used,
+        identity: IDENTITY_UNVERIFIED,
+        detail: Some(detail.to_string()),
+    };
+
+    if let Some(project) = given
+        .iter_mut()
+        .find(|project| project.file_name.as_deref() == Some(file_name))
+    {
+        project.used = true;
+        return Some(project_use(
+            &project.dir,
+            true,
+            "given on the command line, matched by file name",
+        ));
+    }
+
+    let beside = project_dir_for(path);
+    let store = beside.join("project.db");
+    if !store.is_file() {
+        return None;
+    }
+    // The path of the memory map is a path of the observed process. A
+    // project beside that path here is about the mapped file only when
+    // the path names the same file here.
+    if !same_file_on_disk(path, Path::new(opened_at)) {
+        return None;
+    }
+    // The directory of the observed program belongs to whoever runs
+    // that program. A project found there is opened, and its index is
+    // written, with the rights of this process: only a project of this
+    // user is taken without being named.
+    if !(owned_by(&beside, own_uid) && owned_by(&store, own_uid)) {
+        return Some(project_use(
+            &beside,
+            false,
+            "the project belongs to another user; name it with `--project` to use it",
+        ));
+    }
+    let modified = |path: &Path| std::fs::metadata(path).and_then(|metadata| metadata.modified());
+    if let (Ok(file), Ok(project)) = (modified(path), modified(&store))
+        && file > project
+    {
+        return Some(project_use(
+            &beside,
+            false,
+            "the project is older than the file: the file changed after the project was last written; `damsel analyze --refresh` makes a new one",
+        ));
+    }
+    Some(project_use(&beside, true, "beside the file"))
+}
+
+/// Replace the names of the threads in `module` by the project's:
+/// the recovered function that contains the address, under the name
+/// the analyst gave it.
+/// Open the navigation index of the project at `project_dir`. This
+/// builds the index when it is missing or stale.
+fn open_project(project_dir: &Path) -> Result<damsel_project::nav::Nav, String> {
+    use damsel_project::{Create, open_store};
+
+    let meta = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
+    let store = open_store(&project_dir.join("project.db"), Create::Existing, &meta)
+        .map_err(|error| error.to_string())?;
+    let (nav, _) = damsel_project::nav::open(&store).map_err(|error| error.to_string())?;
+    Ok(nav)
+}
+
+/// Name the threads at `placed` with the functions of a project.
+fn apply_project_names(
+    nav: &damsel_project::nav::Nav,
+    placed: &[usize],
+    threads: &mut [ThreadReport],
+) -> Result<(), String> {
+    for index in placed {
+        let Some(place) = threads[*index].place.as_mut() else {
+            continue;
+        };
+        let Some(address) = place.static_address else {
+            continue;
+        };
+        let Some(start) = nav
+            .function_containing(address)
+            .map_err(|error| error.to_string())?
+        else {
+            continue;
+        };
+        let name = nav
+            .function_at(start)
+            .map_err(|error| error.to_string())?
+            .and_then(|function| function.name);
+        place.function = Some(FunctionName {
+            name,
+            address: start,
+            offset: address - start,
+            source: NameSource::Project,
+        });
+    }
+    Ok(())
+}
+
+fn add_project_names(report: &mut ProcessReport, projects: &[PathBuf]) -> Result<(), CliRunError> {
+    let mut given = projects
+        .iter()
+        .map(|project| {
+            let dir = resolve_project_dir(project)?;
+            let file_name = dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(".damsel"))
+                .map(str::to_string);
+            Ok(GivenProject {
+                dir,
+                file_name,
+                used: false,
+            })
+        })
+        .collect::<Result<Vec<_>, CliRunError>>()?;
+
+    let own_uid = KernelSettings::read().effective_uid;
+    let ProcessReport {
+        modules, threads, ..
+    } = report;
+    // The observed process chooses how many modules and threads there
+    // are: the threads are sorted by module once, and a project is
+    // opened once however many modules it is used for.
+    let mut placed: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, thread) in threads.iter().enumerate() {
+        if let Some(place) = &thread.place
+            && let (Some(module), Some(_)) = (&place.module, place.static_address)
+        {
+            placed.entry(module.clone()).or_default().push(index);
+        }
+    }
+    let mut opened: HashMap<String, Result<damsel_project::nav::Nav, String>> = HashMap::new();
+    for module in modules.iter_mut() {
+        let Some(mut project) = project_of(module, &mut given, own_uid) else {
+            continue;
+        };
+        if project.used {
+            let named = match opened
+                .entry(project.path.clone())
+                .or_insert_with(|| open_project(Path::new(&project.path)))
+            {
+                Ok(nav) => apply_project_names(
+                    nav,
+                    placed.get(&module.path).map_or(&[], Vec::as_slice),
+                    threads,
+                ),
+                Err(error) => Err(error.clone()),
+            };
+            if let Err(error) = named {
+                project.used = false;
+                project.detail = Some(format!("the project could not be read: {error}"));
+            }
+        }
+        module.project = Some(project);
+    }
+
+    for project in given.iter().filter(|project| !project.used) {
+        report.notes.push(match &project.file_name {
+            Some(file_name) => format!(
+                "project {} was not used: no file named `{file_name}` is mapped and readable in this process",
+                project.dir.display()
+            ),
+            None => format!(
+                "project {} was not used: its directory name does not end in `.damsel`, so the file it is for is not known",
+                project.dir.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn handle_snapshot(
+    pid: u32,
+    projects: &[PathBuf],
+    output_settings: &output::OutputSettings,
+) -> Result<(), CliRunError> {
+    let mut report = damsel_observe::report(pid).map_err(map_observe_error)?;
+    add_project_names(&mut report, projects)?;
+
+    if output_settings.format == output::OutputFormat::Json {
+        let mut value = serde_json::to_value(&report).unwrap_or_default();
+        if let Some(object) = value.as_object_mut() {
+            object.insert("command".to_string(), "observe snapshot".into());
+        }
+        println!("{}", project_json(value));
+    } else {
+        print!("{}", snapshot_text(&report));
+    }
+    Ok(())
+}
+
+/// A byte count in the largest binary unit that keeps it above 1.
+fn size_text(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+fn state_text(state: ThreadState) -> String {
+    match state {
+        ThreadState::Running => "running".to_string(),
+        ThreadState::Sleeping => "sleeping".to_string(),
+        ThreadState::Uninterruptible => "uninterruptible".to_string(),
+        ThreadState::Stopped => "stopped".to_string(),
+        ThreadState::TracingStop => "tracing stop".to_string(),
+        ThreadState::Zombie => "zombie".to_string(),
+        ThreadState::Dead => "dead".to_string(),
+        ThreadState::Idle => "idle".to_string(),
+        ThreadState::Other(letter) => format!("state {letter}"),
+    }
+}
+
+fn function_text(function: &FunctionName) -> String {
+    let name = function
+        .name
+        .clone()
+        .unwrap_or_else(|| format!("sub_{:x}", function.address));
+    format!("{name}+{:#x}", function.offset)
+}
+
+fn place_text(thread: &ThreadReport) -> Option<String> {
+    let Some(place) = &thread.place else {
+        return match thread.activity {
+            "unknown" => Some("position not shown by the kernel".to_string()),
+            _ => None,
+        };
+    };
+    let address = thread.program_counter.unwrap_or_default();
+    if let Some(unresolved) = &place.unresolved {
+        return Some(format!(
+            "at {address:#x}  not placed ({}): {}",
+            unresolved.reason, unresolved.detail
+        ));
+    }
+    let module = place.module.as_deref().unwrap_or("?");
+    let static_address = place.static_address.unwrap_or_default();
+    Some(match &place.function {
+        Some(function) => format!(
+            "at {} in {module} ({static_address:#x})  [{}]",
+            function_text(function),
+            match function.source {
+                NameSource::ElfSymbols => "elf symbols",
+                NameSource::Project => "project",
+            }
+        ),
+        None => format!("at {static_address:#x} in {module}  [no name]"),
+    })
+}
+
+fn region_lines(out: &mut String, title: &str, regions: &[RegionNote]) {
+    if regions.is_empty() {
+        out.push_str(&format!("  {title}: none\n"));
+        return;
+    }
+    out.push_str(&format!("  {title}: {}\n", regions.len()));
+    for region in regions {
+        out.push_str(&format!(
+            "    {:#x}-{:#x}  {}  {}  {}\n",
+            region.start,
+            region.end,
+            region.permissions,
+            size_text(region.end.saturating_sub(region.start)),
+            region.backing
+        ));
+    }
+}
+
+fn snapshot_text(report: &ProcessReport) -> String {
+    let mut out = format!("process {} {}\n", report.pid, report.name);
+    if let Some(executable) = &report.executable {
+        out.push_str(&format!("  executable: {executable}\n"));
+    }
+
+    out.push_str(&format!("threads: {}\n", report.threads.len()));
+    for thread in &report.threads {
+        let mut line = format!(
+            "  {}  {}  {}  cpu ticks {} user {} system",
+            thread.tid,
+            thread.name,
+            state_text(thread.state),
+            thread.user_ticks,
+            thread.system_ticks
+        );
+        if let Some(number) = thread.syscall {
+            line.push_str(&format!("  syscall {number}"));
+        }
+        out.push_str(&line);
+        out.push('\n');
+        if let Some(place) = place_text(thread) {
+            out.push_str(&format!("      {place}\n"));
+        }
+    }
+
+    out.push_str(&format!("modules: {}\n", report.modules.len()));
+    for module in &report.modules {
+        out.push_str(&format!("  {}\n", module.path));
+        let mut line = format!(
+            "      {:#x}-{:#x}  {} in {} mappings",
+            module.start,
+            module.end,
+            size_text(module.mapped_bytes),
+            module.mappings
+        );
+        match module.load_biases.as_slice() {
+            [] => {}
+            [bias] => line.push_str(&format!("  bias {bias:#x}")),
+            several => line.push_str(&format!(
+                "  loaded {} times, biases {}",
+                several.len(),
+                several
+                    .iter()
+                    .map(|bias| format!("{bias:#x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )),
+        }
+        line.push_str(match module.file {
+            damsel_observe::FileState::Same => "  file same",
+            damsel_observe::FileState::Replaced => "  file replaced",
+            damsel_observe::FileState::Deleted => "  file deleted",
+            damsel_observe::FileState::Unreadable => "  file unreadable",
+            damsel_observe::FileState::OverLimit => "  file over limit",
+        });
+        if module.image {
+            line.push_str(&format!("  {} symbols", module.symbols));
+        }
+        out.push_str(&line);
+        out.push('\n');
+        if let Some(detail) = &module.detail {
+            out.push_str(&format!("      {detail}\n"));
+        }
+        if let Some(project) = &module.project {
+            out.push_str(&format!(
+                "      project {} ({}, identity {})\n",
+                project.path,
+                if project.used { "used" } else { "not used" },
+                project.identity
+            ));
+            if let Some(detail) = project.detail.as_deref().filter(|_| !project.used) {
+                out.push_str(&format!("      {detail}\n"));
+            }
+        }
+    }
+
+    let memory = &report.memory;
+    out.push_str(&format!(
+        "memory: {} mapped\n",
+        size_text(memory.total_bytes)
+    ));
+    out.push_str(&format!(
+        "  file {}  heap {}  stack {}  anonymous {}  kernel {}  other {}\n",
+        size_text(memory.file_bytes),
+        size_text(memory.heap_bytes),
+        size_text(memory.stack_bytes),
+        size_text(memory.anonymous_bytes),
+        size_text(memory.kernel_bytes),
+        size_text(memory.other_bytes)
+    ));
+    region_lines(
+        &mut out,
+        "writable and executable",
+        &memory.writable_executable,
+    );
+    region_lines(
+        &mut out,
+        "executable with no file on disk",
+        &memory.executable_without_file,
+    );
+
+    if !report.notes.is_empty() {
+        out.push_str("notes:\n");
+        for note in &report.notes {
+            out.push_str(&format!("  {note}\n"));
+        }
+    }
+    out
+}
+
+fn handle_check(output_settings: &output::OutputSettings) {
+    let tools = damsel_observe::check_tools(std::env::var_os("PATH").as_deref());
+    let settings = KernelSettings::read();
+    let collector = cfg!(target_os = "linux");
+    let access = collector.then(|| damsel_observe::access(&settings));
+
+    if output_settings.format == output::OutputFormat::Json {
+        let value = serde_json::json!({
+            "command": "observe check",
+            "platform": { "os": std::env::consts::OS, "collector": collector },
+            "tools": tools,
+            "kernel": settings,
+            "access": access,
+        });
+        println!("{}", project_json(value));
+    } else {
+        print!("{}", check_text(&tools, &settings, access.as_ref()));
+    }
+}
+
+fn check_text(tools: &[ToolReport], settings: &KernelSettings, access: Option<&Access>) -> String {
+    let mut out = String::from("tools:\n");
+    for tool in tools {
+        let state = match tool.state {
+            ToolState::Found => tool.version.clone().unwrap_or_default(),
+            ToolState::Missing => "missing".to_string(),
+            ToolState::Unusable => "unusable".to_string(),
+        };
+        out.push_str(&format!("  {:<9} {:<9} ", tool.name, state));
+        match tool.state {
+            ToolState::Found => {
+                out.push_str(&format!(
+                    "{}\n                      for: {}\n",
+                    tool.path.as_deref().unwrap_or("?"),
+                    tool.purpose
+                ));
+            }
+            ToolState::Missing => {
+                out.push_str(&format!(
+                    "{}\n                      for: {}\n",
+                    tool.install_hint, tool.purpose
+                ));
+            }
+            ToolState::Unusable => {
+                out.push_str(&format!(
+                    "{}: {}\n                      {}\n                      for: {}\n",
+                    tool.path.as_deref().unwrap_or("?"),
+                    tool.detail.as_deref().unwrap_or("no version"),
+                    tool.install_hint,
+                    tool.purpose
+                ));
+            }
+        }
+    }
+
+    let Some(access) = access else {
+        out.push_str(&format!(
+            "no collector for {} yet: `damsel observe` reads Linux processes only\n",
+            std::env::consts::OS
+        ));
+        return out;
+    };
+
+    let setting = |value: Option<String>| value.unwrap_or_else(|| "not present".to_string());
+    out.push_str("kernel:\n");
+    out.push_str(&format!(
+        "  kernel.perf_event_paranoid = {}\n",
+        setting(settings.perf_event_paranoid.map(|value| value.to_string()))
+    ));
+    out.push_str(&format!(
+        "  kernel.yama.ptrace_scope = {}\n",
+        setting(settings.ptrace_scope.map(|value| value.to_string()))
+    ));
+    out.push_str(&format!(
+        "  effective user id = {}  capabilities = {}\n",
+        setting(settings.effective_uid.map(|value| value.to_string())),
+        setting(settings.capabilities.map(|value| format!("{value:#x}")))
+    ));
+    out.push_str(&format!(
+        "  user namespace = {}\n",
+        match settings.initial_user_namespace {
+            Some(true) => "the initial one",
+            Some(false) => "not the initial one: capabilities hold inside it only",
+            None => "not known",
+        }
+    ));
+
+    out.push_str(&format!(
+        "tier: {}\n",
+        match access.tier {
+            damsel_observe::Tier::Unprivileged => "unprivileged",
+            damsel_observe::Tier::Privileged => "privileged",
+        }
+    ));
+    for ability in &access.abilities {
+        out.push_str(&format!(
+            "  {}  {}\n       {}\n",
+            if ability.allowed { "yes" } else { "no " },
+            ability.what,
+            ability.reason
+        ));
+        if let Some(unlock) = &ability.unlock {
+            out.push_str(&format!("       to allow it: {unlock}\n"));
+        }
+    }
+    if let Some(next) = &access.next_tier {
+        out.push_str(&format!("next tier: {next}\n"));
+    }
+    out
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::owned_by;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn ownership_is_of_the_path_itself_and_unknown_users_own_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "damsel-observe-owner-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create");
+        let own = std::fs::metadata(&dir).expect("metadata").uid();
+        assert!(owned_by(&dir, Some(own)));
+        assert!(!owned_by(&dir, Some(own.wrapping_add(1))));
+        assert!(!owned_by(&dir, None));
+        assert!(!owned_by(&dir.join("missing"), Some(own)));
+
+        // A link to a directory of another user is this user's link:
+        // the link is what is looked at, and what it points to is not
+        // taken for this user's.
+        let other = std::fs::metadata("/").expect("metadata").uid();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink("/", &link).expect("link");
+        assert!(owned_by(&link, Some(own)));
+        if other != own {
+            assert!(!owned_by(std::path::Path::new("/"), Some(own)));
+        }
+        std::fs::remove_dir_all(&dir).expect("remove");
+    }
+}

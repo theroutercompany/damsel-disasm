@@ -466,6 +466,7 @@ dependencies = [
  "damsel-decomp",
  "damsel-elf",
  "damsel-macho",
+ "damsel-observe",
  "damsel-project",
  "damsel-recon-catalog",
  "insta",

@@ -17,7 +17,9 @@ mod error;
 mod linux;
 mod model;
 pub mod procfs;
+mod report;
 mod resolve;
+mod tools;
 
 pub use elf::{SymbolHit, SymbolIndex, module_layout};
 pub use error::ObserveError;
@@ -25,8 +27,18 @@ pub use model::{
     Backing, BlockedSyscall, MemoryRegion, Permissions, ProcessSnapshot, ThreadActivity,
     ThreadSnapshot, ThreadState,
 };
+pub use report::{
+    FileState, FunctionName, MemorySummary, ModuleFile, ModuleImage, ModuleLoader, ModuleReport,
+    NameSource, Place, ProcessReport, ProjectUse, RegionNote, ThreadReport, Unresolved,
+    build_report,
+};
 pub use resolve::{
-    LoadSegment, ModuleLayout, ResolveError, StaticLocation, region_containing, resolve,
+    LoadSegment, ModuleLayout, ResolveError, StaticLocation, load_biases, region_containing,
+    resolve,
+};
+pub use tools::{
+    Ability, Access, KernelSettings, Tier, ToolReport, ToolState, access, check_tools,
+    parse_tool_version, tool_names,
 };
 
 /// Read the memory map and the threads of process `pid` once.
@@ -38,6 +50,25 @@ pub fn snapshot(pid: u32) -> Result<ProcessSnapshot, ObserveError> {
     #[cfg(target_os = "linux")]
     {
         linux::snapshot(pid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        Err(ObserveError::UnsupportedPlatform)
+    }
+}
+
+/// One snapshot of process `pid` in the terms of the files it runs:
+/// its modules, its threads placed in a module and a function of the
+/// module's symbol table, and a summary of its memory.
+///
+/// A module file is opened through the root directory of the process
+/// first, then by its plain path, and is read only when it is the file
+/// that is mapped (see [`FileState`]).
+pub fn report(pid: u32) -> Result<ProcessReport, ObserveError> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::report(pid)
     }
     #[cfg(not(target_os = "linux"))]
     {

@@ -64,6 +64,15 @@ damsel annotate <project> --list   # List annotations
 damsel annotate <project> --undo   # Undo newest (set DAMSEL_ACTOR)
 ```
 
+### Running Processes (Linux)
+```sh
+damsel observe snapshot <pid>     # Modules, threads and memory of a running
+                                  #   process; each waiting thread placed in
+                                  #   a function (project names, else ELF symbols)
+damsel observe check              # Tracing tools installed, kernel settings,
+                                  #   and what they allow this user to observe
+```
+
 ### Mach-O Specific
 ```sh
 damsel info|sections|symbols|imports|relocs|dyld|slices|objc <binary>
