@@ -2,8 +2,8 @@
 //! "Recovery Worker").
 //!
 //! From each seeded address, linear-decode the function window and record
-//! the first hard terminator (`Return`/`Trap`, or an unconditional
-//! transfer whose successor is outside the window) as the bound. Rank-6
+//! as the bound the first hard terminator (a return or a trap) that no
+//! earlier direct branch of the function passes. Rank-6
 //! discovery promotes observed direct-call targets that validate by
 //! decoding. Overlaps become `function_problem` facts, never silent
 //! merges.
@@ -21,7 +21,7 @@ use crate::MachoError;
 use crate::disasm::{AnnotationIndex, disassemble_v2_with_index};
 use damsel_core::{
     DecodedInstruction, DisassemblyLimit, DisassemblyOptions, DisassemblyRequestV2,
-    DisassemblyTarget,
+    DisassemblyTarget, Operand,
 };
 use damsel_project::{AnalysisFact, Confidence, FactKind, FactProvenance, ObjectId, TypedStore};
 use rayon::prelude::*;
@@ -68,8 +68,27 @@ pub(crate) fn recovery_request(start: u64, end: u64) -> DisassemblyRequestV2 {
     }
 }
 
-/// First hard terminator within `[start, window_end)` ends the function
-/// (v1 policy); otherwise the seed boundary or section end wins.
+/// The target of a direct branch that stays in the function: `b`,
+/// `b.<cond>`, `cbz`, `cbnz`, `tbz`, `tbnz`. Calls are not branches here.
+fn direct_branch_target(instruction: &DecodedInstruction, lower: &str) -> Option<u64> {
+    let is_branch = matches!(lower, "b" | "cbz" | "cbnz" | "tbz" | "tbnz")
+        || lower.starts_with("b.")
+        || lower.starts_with("bc.");
+    if !is_branch {
+        return None;
+    }
+    match instruction.operands.last()? {
+        Operand::Label(target) | Operand::ImmediateUnsigned(target) => Some(*target),
+        _ => None,
+    }
+}
+
+/// A hard terminator (`ret` or a trap) within `[start, window_end)` ends
+/// the function unless an instruction before it branches forward past
+/// it: compilers place blocks after the return that the function still
+/// reaches (overflow traps, cold paths, shared exits). The bound then
+/// runs to the terminator that no earlier branch passes. Without one,
+/// the seed boundary or section end wins.
 pub(crate) fn recover_bound(
     instructions: &[DecodedInstruction],
     start: u64,
@@ -80,16 +99,28 @@ pub(crate) fn recover_bound(
     let begin = instructions.partition_point(|instruction| instruction.address < start);
     let mut bound_end = None;
     let mut stop_reason = "seed_boundary";
+    // The farthest address in the window that a branch seen so far goes to.
+    let mut farthest_target = start;
     for instruction in &instructions[begin..] {
         if instruction.address >= window_end {
             break;
         }
         let lower = instruction.mnemonic.to_ascii_lowercase();
+        if let Some(target) = direct_branch_target(instruction, &lower)
+            && target > instruction.address
+            && target < window_end
+        {
+            farthest_target = farthest_target.max(target);
+        }
         let is_return = matches!(lower.as_str(), "ret" | "retab" | "retaa" | "braa" | "brab")
             || lower.starts_with("ret");
         let is_trap = matches!(lower.as_str(), "brk" | "hlt" | "udf");
         if is_return || is_trap {
-            bound_end = Some(instruction.address + instruction.size as u64);
+            let end = instruction.address + instruction.size as u64;
+            if farthest_target >= end {
+                continue;
+            }
+            bound_end = Some(end);
             stop_reason = if is_return { "return" } else { "trap" };
             break;
         }
