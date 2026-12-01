@@ -113,6 +113,7 @@ public struct ContentView: View {
                 isPresented: $isCommandPalettePresented,
                 performCommand: performPaletteCommand,
                 jumpToAddress: jumpToAddress,
+                jumpToSymbol: jumpToSymbol,
                 openSection: openSection,
                 selectInstruction: selectInstruction
             )
@@ -279,11 +280,17 @@ public struct ContentView: View {
             }
         case .goToGraphBlock:
             Task { _ = await store.openSelectedGraphBlock() }
+        case .showStrings, .stringXrefs:
+            performStringsCommand(commandID)
         }
     }
 
     private func jumpToAddress(_ address: UInt64) {
         Task { await store.jump(to: address) }
+    }
+
+    private func jumpToSymbol(_ name: String) {
+        Task { await store.jumpToSymbol(name) }
     }
 
     private func openSection(_ sectionName: String) {
@@ -465,6 +472,22 @@ private struct WindowMetadataBridge: NSViewRepresentable {
 
             window.representedURL = fileURL
             window.title = DamselFormat.workbenchWindowTitle(fileName: fileName)
+        }
+    }
+}
+
+// MARK: - Strings navigator (MAC-F27)
+
+extension ContentView {
+    /// Runs Show Strings or Xrefs to Selected String from the palette.
+    fileprivate func performStringsCommand(_ commandID: DamselCommandID) {
+        switch commandID {
+        case .showStrings:
+            Task { await store.showStrings() }
+        case .stringXrefs:
+            Task { await store.showReferencesToSelectedString() }
+        default:
+            break
         }
     }
 }

@@ -18,6 +18,7 @@ if (inPage) {
       state.notes = new Map();
       state.functions = [];
       forgetStrings();
+      forgetCalls();
       forgetImage();
       restorePlace().catch(() => forgetImage());
     }
@@ -94,7 +95,6 @@ const state = {
   lastFileName: null,
   disasm: null,
   selectedInstructionIndex: 0,
-  symbolLookupTimer: null,
   // The `detail` of the last click on the run button that was acted on.
   lastRunClickCount: null,
   // The File behind `imageId`, kept so that it can be loaded again.
@@ -124,7 +124,9 @@ const elements = !inPage ? {} : {
   banner: document.getElementById("banner"),
   sectionSelect: document.getElementById("section-select"),
   symbolInput: document.getElementById("symbol-input"),
+  symbolSuggest: document.getElementById("symbol-suggest"),
   symbolSuggestions: document.getElementById("symbol-suggestions"),
+  symbolCount: document.getElementById("symbol-count"),
   addressInput: document.getElementById("address-input"),
   fromInput: document.getElementById("from-input"),
   toInput: document.getElementById("to-input"),
@@ -174,7 +176,9 @@ const elements = !inPage ? {} : {
   gotoOverlay: document.getElementById("goto-overlay"),
   gotoForm: document.getElementById("goto-form"),
   gotoInput: document.getElementById("goto-input"),
+  gotoSuggest: document.getElementById("goto-suggest"),
   gotoSuggestions: document.getElementById("goto-suggestions"),
+  gotoCount: document.getElementById("goto-count"),
   gotoMessage: document.getElementById("goto-message"),
   noteOverlay: document.getElementById("note-overlay"),
   noteForm: document.getElementById("note-form"),
@@ -202,6 +206,15 @@ const elements = !inPage ? {} : {
   stringsList: document.getElementById("strings-list"),
   stringsMore: document.getElementById("strings-more"),
   stringsFirst: document.getElementById("strings-first"),
+  callsButton: document.getElementById("calls-button"),
+  callsSection: document.getElementById("calls-section"),
+  callsClose: document.getElementById("calls-close"),
+  callsTarget: document.getElementById("calls-target"),
+  callsCallers: document.getElementById("calls-callers"),
+  callsCallees: document.getElementById("calls-callees"),
+  callsMessage: document.getElementById("calls-message"),
+  callsPanel: document.getElementById("calls-panel"),
+  callsTree: document.getElementById("calls-tree"),
 };
 
 function currentTargetKind() {
@@ -321,6 +334,7 @@ function pulseSurface(node) {
 
 function updateFileSummary() {
   elements.stringsButton.hidden = state.project === null;
+  elements.callsButton.hidden = state.project === null;
   const label = elements.fileSummary.querySelector(".summary-label");
   const value = elements.fileSummary.querySelector(".summary-value");
 
@@ -622,7 +636,11 @@ function forgetImage() {
   state.recent = [];
   state.bookmarks = [];
   state.highlight = null;
+  // The names held are those of the file that goes.
+  suggest.symbol?.clear();
+  suggest.goto?.clear();
   closeXrefs();
+  forgetCalls();
   previews.clear();
   hidePreview();
   forgetSession(pageStorage("sessionStorage"));
@@ -648,7 +666,11 @@ function adoptImage(image) {
   state.recent = loadRecent(pageStorage("localStorage"), state.fileName);
   state.bookmarks = loadBookmarks(pageStorage("localStorage"), state.fileName);
   state.highlight = null;
+  // The names held are those of the file that goes.
+  suggest.symbol?.clear();
+  suggest.goto?.clear();
   closeXrefs();
+  forgetCalls();
   previews.clear();
   populateSections();
   updateFileSummary();
@@ -667,32 +689,320 @@ function populateSections() {
   }
 }
 
-async function fetchSymbolSuggestions(
-  input = elements.symbolInput,
-  list = elements.symbolSuggestions,
-) {
-  if (!state.imageId || !input.value.trim()) {
-    list.innerHTML = "";
-    return;
-  }
+// --- The ranked symbol search.
 
-  const query = new URLSearchParams({
-    q: input.value.trim(),
-    limit: "20",
+// Rows of one answer, and the wait after a key before the server is asked.
+const SYMBOL_SEARCH_LIMIT = 50;
+const SYMBOL_SEARCH_DELAY = 180;
+
+// `name` cut into the parts a search matched and the parts between them:
+// `[{ text, marked }]`, in order, which join to `name`. `ranges` are the
+// server's `[start, end)` pairs, counted in characters (Unicode scalar
+// values), not in UTF-16 code units. A pair that is malformed, empty, past
+// the end of the name or that starts before the end of the pair before it
+// is ignored.
+function matchParts(name, ranges) {
+  if (typeof name !== "string" || name === "") {
+    return [];
+  }
+  const characters = Array.from(name);
+  const parts = [];
+  const add = (from, to, marked) => {
+    if (to <= from) {
+      return;
+    }
+    const text = characters.slice(from, to).join("");
+    const last = parts[parts.length - 1];
+    if (last !== undefined && last.marked === marked) {
+      last.text += text;
+    } else {
+      parts.push({ text, marked });
+    }
+  };
+  let done = 0;
+  for (const range of Array.isArray(ranges) ? ranges : []) {
+    if (!Array.isArray(range) || range.length !== 2) {
+      continue;
+    }
+    const [start, end] = range;
+    if (
+      !Number.isInteger(start) ||
+      !Number.isInteger(end) ||
+      start < done ||
+      end <= start ||
+      end > characters.length
+    ) {
+      continue;
+    }
+    add(done, start, false);
+    add(start, end, true);
+    done = end;
+  }
+  add(done, characters.length, false);
+  return parts;
+}
+
+// The request for the symbols of image `imageId` that `query` is a
+// subsequence of, best first.
+function symbolSearchRequest(imageId, query, limit = SYMBOL_SEARCH_LIMIT) {
+  const params = new URLSearchParams({
+    q: String(query).trim(),
+    mode: "fuzzy",
+    limit: String(limit),
   });
-  const response = await apiFetch(`/api/images/${state.imageId}/symbols?${query.toString()}`);
-  if (!response.ok) {
-    return;
-  }
+  return `/api/images/${encodeURIComponent(imageId)}/symbols?${params}`;
+}
 
-  const payload = await response.json();
-  list.innerHTML = "";
-  for (const symbol of payload.symbols || []) {
-    const option = document.createElement("option");
-    option.value = symbol;
-    list.append(option);
+// The answer to `symbolSearchRequest` as the page holds it: `{ rows: [{
+// name, ranges }], total, truncated }`, the rows in the server's order.
+// `total` is how many names match in all, `truncated` that the server did
+// not match every name of the file. Null for anything else.
+function symbolSearchAnswer(payload) {
+  if (payload === null || typeof payload !== "object" || !Array.isArray(payload.symbols)) {
+    return null;
+  }
+  const rows = [];
+  for (const symbol of payload.symbols) {
+    const name = symbol !== null && typeof symbol === "object" ? symbol.name : null;
+    if (typeof name === "string" && name !== "") {
+      rows.push({ name, ranges: Array.isArray(symbol.ranges) ? symbol.ranges : [] });
+    }
+  }
+  const total =
+    Number.isInteger(payload.total) && payload.total >= rows.length ? payload.total : rows.length;
+  return { rows, total, truncated: payload.truncated === true };
+}
+
+// The line under the list: how many names match, and what is left out.
+function symbolCountText(answer) {
+  if (answer === null || typeof answer !== "object" || !Array.isArray(answer.rows)) {
+    return "";
+  }
+  const shown = answer.rows.length;
+  const total = answer.total;
+  let text;
+  if (total === 0) {
+    text = "No name matches.";
+  } else if (shown < total) {
+    text = `The best ${shown} of ${total} names that match.`;
+  } else {
+    text = total === 1 ? "1 name matches." : `${total} names match.`;
+  }
+  return answer.truncated ? `${text} Not every name of the file was searched.` : text;
+}
+
+// The row a key moves to in a list of `count` suggestions from row `at`,
+// or null for a key that is the field's own (Home and End move the caret).
+function suggestStep(count, at, key) {
+  return ["ArrowDown", "ArrowUp", "PageDown", "PageUp"].includes(key)
+    ? stringsStep(count, at, key)
+    : null;
+}
+
+// The search behind one field. `type(text)` is called for each change of
+// the field: the server is asked through `ask(query, signal)` once no key
+// has come for `delay` ms, and `show(answer, query)` is told the answer
+// only if nothing was typed meanwhile; a request still in flight is given
+// up. An empty query, a failure and an `ask` with no answer show null.
+// `cancel()` gives up the wait and the request and shows nothing.
+function createSymbolSearch({
+  ask,
+  show,
+  delay = SYMBOL_SEARCH_DELAY,
+  timers = { set: (work, ms) => setTimeout(work, ms), clear: (id) => clearTimeout(id) },
+}) {
+  let sequence = 0;
+  let timer = null;
+  let request = null;
+  const drop = () => {
+    sequence += 1;
+    if (timer !== null) {
+      timers.clear(timer);
+      timer = null;
+    }
+    request?.abort();
+    request = null;
+  };
+  return {
+    type(text) {
+      drop();
+      const query = typeof text === "string" ? text.trim() : "";
+      if (query === "") {
+        show(null, "");
+        return;
+      }
+      const mine = sequence;
+      timer = timers.set(async () => {
+        timer = null;
+        const controller = new AbortController();
+        request = controller;
+        let answer = null;
+        try {
+          answer = (await ask(query, controller.signal)) ?? null;
+        } catch (error) {
+          answer = null;
+        }
+        if (mine !== sequence) {
+          return;
+        }
+        request = null;
+        show(answer, query);
+      }, delay);
+    },
+    cancel: drop,
+  };
+}
+
+// The ranked symbols of the loaded file for `query`, or null when the file
+// was replaced while the answer came or the server refused.
+async function askSymbols(query, signal) {
+  const imageId = state.imageId;
+  if (!imageId) {
+    return null;
+  }
+  const response = await apiFetch(symbolSearchRequest(imageId, query), { signal });
+  if (!response.ok) {
+    return null;
+  }
+  const answer = symbolSearchAnswer(await response.json());
+  return imageId === state.imageId ? answer : null;
+}
+
+// `name` into `node`, the matched characters in <mark>. The name is the
+// file's own text: it goes in as text nodes, never as markup.
+function appendMatchParts(node, name, ranges) {
+  for (const part of matchParts(name, ranges)) {
+    const text = document.createTextNode(part.text);
+    if (part.marked) {
+      const mark = document.createElement("mark");
+      mark.className = "suggest-match";
+      mark.append(text);
+      node.append(mark);
+    } else {
+      node.append(text);
+    }
   }
 }
+
+// The list of suggestions under the text field `input`: `box` holds the
+// `list` of rows and the `count` line. The keys are those of a native
+// suggestion list: the arrows and page keys choose a row, Enter puts the
+// chosen name into the field, Escape closes the list. `wanted(text)` says
+// whether the text is a name to search for; `onPick` is told of a choice.
+function createSuggestBox({ input, box, list, count, wanted = () => true, onPick = () => {} }) {
+  let rows = [];
+  let active = null;
+  const rowId = (index) => `${list.id}-${index}`;
+  const setActive = (index) => {
+    if (active !== null) {
+      list.children[active]?.setAttribute("aria-selected", "false");
+    }
+    active = index;
+    const row = index === null ? null : list.children[index];
+    if (row) {
+      row.setAttribute("aria-selected", "true");
+      row.scrollIntoView({ block: "nearest" });
+      input.setAttribute("aria-activedescendant", row.id);
+    } else {
+      input.removeAttribute("aria-activedescendant");
+    }
+  };
+  const setOpen = (open) => {
+    box.hidden = !open;
+    input.setAttribute("aria-expanded", String(open && rows.length > 0));
+    if (!open) {
+      setActive(null);
+    }
+  };
+  const show = (answer) => {
+    setActive(null);
+    rows = answer === null ? [] : answer.rows;
+    list.replaceChildren(
+      ...rows.map((row, index) => {
+        const item = document.createElement("li");
+        item.id = rowId(index);
+        item.className = "suggest-row mono";
+        item.setAttribute("role", "option");
+        item.setAttribute("aria-selected", "false");
+        appendMatchParts(item, row.name, row.ranges);
+        return item;
+      }),
+    );
+    list.hidden = rows.length === 0;
+    list.scrollTop = 0;
+    count.textContent = symbolCountText(answer);
+    // An answer for a field the user has left is held but not opened.
+    setOpen(answer !== null && document.activeElement === input);
+  };
+  const search = createSymbolSearch({ ask: askSymbols, show });
+  const clear = () => {
+    search.cancel();
+    show(null);
+  };
+  const pick = (index) => {
+    const row = rows[index];
+    if (row === undefined) {
+      return;
+    }
+    input.value = row.name;
+    clear();
+    onPick(row.name);
+  };
+  input.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+    if (event.key === "Escape") {
+      if (!box.hidden) {
+        // One press closes one layer: the list, not what is under it.
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(false);
+      }
+      return;
+    }
+    if (event.key === "Enter") {
+      if (!box.hidden && active !== null) {
+        event.preventDefault();
+        pick(active);
+      }
+      return;
+    }
+    if (box.hidden) {
+      // The arrows bring back a list that Escape closed.
+      if (rows.length > 0 && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+        event.preventDefault();
+        setOpen(true);
+      }
+      return;
+    }
+    const next = suggestStep(rows.length, active, event.key);
+    if (next !== null) {
+      event.preventDefault();
+      setActive(next);
+    }
+  });
+  input.addEventListener("blur", () => setOpen(false));
+  // A press in the list must not take the focus from the field.
+  box.addEventListener("mousedown", (event) => event.preventDefault());
+  list.addEventListener("click", (event) => {
+    const item = event.target instanceof Element ? event.target.closest(".suggest-row") : null;
+    const index = item === null ? -1 : Array.prototype.indexOf.call(list.children, item);
+    if (index >= 0) {
+      pick(index);
+    }
+  });
+  return {
+    // The field changed.
+    type() {
+      search.type(wanted(input.value) ? input.value : "");
+    },
+    clear,
+  };
+}
+
+// The suggestion lists of the symbol field and of the go-to box.
+const suggest = { symbol: null, goto: null };
 
 async function runDisasm() {
   const validation = validateInputs();
@@ -1074,10 +1384,12 @@ function renderInspector() {
       '<p class="inspector-empty">Select an instruction to inspect references and recovered values.</p>';
     renderHex();
     renderPseudocode();
+    followCalls();
     return;
   }
   renderHex();
   renderPseudocode();
+  followCalls();
 
   elements.inspectorTitle.textContent = `${instruction.mnemonic} · ${shownAddress(
     instruction.address,
@@ -1935,6 +2247,13 @@ function createNavigator(win, onLocation) {
       } else {
         win.history.pushState({ address: place }, "", url);
       }
+    },
+    // A jump inside the listing, from the row `from` to the row `to`,
+    // with no decode: both are places, so that back returns to the row
+    // that was left and not to the decode before it.
+    hop(from, to) {
+      this.visit(from);
+      this.visit(to);
     },
     back: () => win.history.back(),
     forward: () => win.history.forward(),
@@ -2847,6 +3166,12 @@ const SHORTCUTS = [
       "Show or hide the strings of the project (project only); in the list, Enter goes to a string and x lists its uses",
   },
   {
+    action: "calls",
+    match: [{ key: "k" }],
+    description:
+      "Show or hide the callers and callees of the function of the selected row (project only); in the list, → opens a row, Enter goes to a function and Shift+Enter to its first call",
+  },
+  {
     action: "next-reference",
     match: [{ key: "." }],
     description: "Go to the next reference of the list",
@@ -3282,10 +3607,13 @@ function installEventHandlers() {
       elements.copyMenu.hidden = true;
     }
   });
-  elements.symbolInput.addEventListener("input", () => {
-    clearTimeout(state.symbolLookupTimer);
-    state.symbolLookupTimer = window.setTimeout(() => fetchSymbolSuggestions(), 180);
+  suggest.symbol = createSuggestBox({
+    input: elements.symbolInput,
+    box: elements.symbolSuggest,
+    list: elements.symbolSuggestions,
+    count: elements.symbolCount,
   });
+  elements.symbolInput.addEventListener("input", () => suggest.symbol.type());
   installSettingsHandlers();
   installFilterHandlers();
   installPreviewHandlers();
@@ -3293,13 +3621,15 @@ function installEventHandlers() {
   installNoteHandlers();
   installXrefHandlers();
   installStringsHandlers();
+  installCallsHandlers();
   elements.hexButton.addEventListener("click", toggleHex);
   installPseudocodeHandlers();
 }
 
 // The elements that take Space themselves: on them it presses, selects or
 // types, and never toggles the bookmark of the listing's row.
-const SPACE_KEEPERS = "button, a, input, select, summary, [role='button'], [role='listbox']";
+const SPACE_KEEPERS =
+  "button, a, input, select, summary, [role='button'], [role='listbox'], [role='tree']";
 
 // `window.localStorage` and `window.sessionStorage` can throw on access.
 function pageStorage(name) {
@@ -3521,6 +3851,7 @@ function closeGoto() {
     return;
   }
   elements.gotoOverlay.hidden = true;
+  suggest.goto?.clear();
   // The focus goes back to where it was, not to a field that no longer shows.
   elements.gotoInput.blur();
   const opener = gotoBox.opener;
@@ -4868,6 +5199,900 @@ function installStringsHandlers() {
   document.addEventListener("scroll", placeStrings, { capture: true, passive: true });
 }
 
+// --- The callers and callees of the function at the cursor (WEB-F26).
+
+// The edges asked of the server at a time; the route cuts a page at 1000.
+const CALLS_PAGE = 100;
+// The most characters of a name a row shows; the rest is cut with "…".
+const CALL_NAME_CHARS = 200;
+// How long the cursor rests in a function before its calls are read, so
+// that a cursor moving across functions asks the server nothing.
+const CALLS_SETTLE_MS = 250;
+const CALL_DIRS = ["callers", "callees"];
+
+// The URL of one page of the callgraph route: the callers or the callees
+// (`dir`) of the function that starts at `fn` ("0x..."), after the edge
+// `after` (the `next` of the page before, or null for the first page).
+// Null for a function that is no address or an unknown direction.
+function callgraphRequest(projectId, fn, dir, after = null, limit = CALLS_PAGE) {
+  const address = typeof fn === "string" && /^0x[0-9a-f]+$/i.test(fn) ? normalAddress(fn) : null;
+  if (address === null || !CALL_DIRS.includes(dir)) {
+    return null;
+  }
+  const query = new URLSearchParams({ fn: address, dir, limit: String(limit) });
+  const from = after === null ? null : normalAddress(after);
+  if (from !== null) {
+    query.set("after", from);
+  }
+  return `/api/projects/${encodeURIComponent(projectId)}/callgraph?${query}`;
+}
+
+// A page of the callgraph route as the panel keeps it: `{ function, dir,
+// edges, next, total, unresolved }`, each edge `{ address, name, calls,
+// sites }` with addresses as "0x..." in lower case and `name` null when the
+// server has none (a stub). Entries the page cannot use are left out; an
+// answer of another form is null.
+function callgraphPage(answer) {
+  if (answer === null || typeof answer !== "object" || !Array.isArray(answer.edges)) {
+    return null;
+  }
+  const count = (value) => (Number.isSafeInteger(value) && value >= 0 ? value : null);
+  const name = (value) => (typeof value === "string" && value !== "" ? value : null);
+  const edges = [];
+  for (const entry of answer.edges) {
+    const address = normalAddress(entry?.address);
+    if (address === null) {
+      continue;
+    }
+    const sites = (Array.isArray(entry.sites) ? entry.sites : [])
+      .map((site) => normalAddress(site))
+      .filter((site) => site !== null);
+    edges.push({ address, name: name(entry.name), calls: count(entry.calls) ?? sites.length, sites });
+  }
+  return {
+    function: { address: normalAddress(answer.function?.address), name: name(answer.function?.name) },
+    dir: CALL_DIRS.includes(answer.dir) ? answer.dir : null,
+    edges,
+    next: normalAddress(answer.next),
+    total: count(answer.total),
+    unresolved: count(answer.unresolved) ?? 0,
+  };
+}
+
+// The calls of the functions the panel has read, and the tree it shows.
+// `fetchPage(url, signal)` reads one page and resolves to `{ page }` (a
+// `callgraphPage`) or `{ failure }` (a message). Every answer is kept per
+// project, function and direction, so a function is read once. The tree
+// is the callers or callees of `root`; a row opens one level at a time,
+// and the rows that are open are kept per root and direction. Moving to
+// another root or direction, or closing, aborts the reads on their way and
+// drops their answers. `onChange` is called when the rows may differ.
+function createCallGraph(fetchPage, { onChange = () => {}, memory = 32, held = 512 } = {}) {
+  const cache = new Map();
+  const trees = new Map();
+  let project = null;
+  let root = null;
+  let dir = "callers";
+  let generation = 0;
+  let controller = null;
+  // The keys of the answers the tree showed when its rows were last made.
+  let shown = new Set();
+
+  const keyOf = (address) => `${project}\n${address}\n${dir}`;
+  const treeKey = () => `${project}\n${root?.address}`;
+  const openRows = () => trees.get(treeKey())?.[dir] ?? new Set();
+
+  function bump() {
+    generation += 1;
+    controller?.abort();
+    controller = typeof AbortController === "function" ? new AbortController() : null;
+    // What was on its way is read again when it is asked for again.
+    for (const [key, entry] of cache) {
+      if (entry.loading) {
+        entry.loading = false;
+        if (!entry.loaded) {
+          cache.delete(key);
+        }
+      }
+    }
+  }
+
+  function remember() {
+    const key = treeKey();
+    const tree = trees.get(key) ?? { callers: new Set(), callees: new Set() };
+    trees.delete(key);
+    trees.set(key, tree);
+    while (trees.size > memory) {
+      trees.delete(trees.keys().next().value);
+    }
+  }
+
+  // Reads the first page of `address`, or with `more` the page after the
+  // edges held. A failed read is read again only with `retry`.
+  async function ensure(address, { more = false, retry = false } = {}) {
+    if (project === null || root === null) {
+      return false;
+    }
+    const key = keyOf(address);
+    let entry = cache.get(key);
+    if (entry?.loading) {
+      return false;
+    }
+    if (more ? !(entry?.loaded && entry.next !== null) : entry && (entry.loaded || !retry)) {
+      return false;
+    }
+    const url = callgraphRequest(project, address, dir, more ? entry.next : null);
+    if (url === null) {
+      return false;
+    }
+    if (!entry) {
+      entry = { loaded: false, loading: false, edges: [], next: null, total: null, unresolved: 0, failure: null };
+      cache.set(key, entry);
+    }
+    entry.loading = true;
+    entry.failure = null;
+    const ticket = generation;
+    onChange();
+    let result = null;
+    try {
+      result = await fetchPage(url, controller?.signal);
+    } catch (error) {
+      // An abort or no server: the failure below, unless it is dropped.
+    }
+    if (ticket !== generation) {
+      // The cursor, the direction or the panel moved on.
+      return false;
+    }
+    entry.loading = false;
+    const page = result?.page ?? null;
+    if (page === null) {
+      entry.failure =
+        typeof result?.failure === "string" && result.failure !== ""
+          ? result.failure
+          : "The server could not be reached.";
+    } else {
+      let last = entry.edges.length > 0 ? BigInt(entry.edges.at(-1).address) : null;
+      for (const edge of page.edges) {
+        if (last === null || BigInt(edge.address) > last) {
+          entry.edges.push(edge);
+          last = BigInt(edge.address);
+        }
+      }
+      entry.next = page.next;
+      entry.total = page.total ?? entry.total;
+      entry.unresolved = page.unresolved;
+      entry.loaded = true;
+    }
+    if (cache.size > held) {
+      // What the tree shows is never dropped: its rows would stay on
+      // "Reading" with nobody to ask again.
+      rows();
+      for (const [old, kept] of cache) {
+        if (cache.size <= held) {
+          break;
+        }
+        if (!kept.loading && old !== key && !shown.has(old)) {
+          cache.delete(old);
+        }
+      }
+    }
+    onChange();
+    return true;
+  }
+
+  // The rows of the tree, top to bottom: `edge` rows (a function, `path`
+  // the addresses from the root's edge down to it, `cycle` when it is
+  // already above it), and under a function `loading`, `error`, `none`,
+  // `more` and `unresolved` rows. `parent` names the path of the function
+  // a row is under ("" for the root).
+  function rows() {
+    if (project === null || root === null) {
+      return [];
+    }
+    const open = openRows();
+    const out = [];
+    shown = new Set();
+    const walk = (address, path, depth, above) => {
+      const parent = path.join("/");
+      const key = keyOf(address);
+      shown.add(key);
+      const entry = cache.get(key);
+      if (entry) {
+        // Kept longest: what is in view.
+        cache.delete(key);
+        cache.set(key, entry);
+      }
+      if (!entry || (!entry.loaded && entry.loading)) {
+        out.push({ kind: "loading", id: `l:${parent}`, parent, depth, address, pending: !entry });
+        return;
+      }
+      if (!entry.loaded) {
+        out.push({ kind: "error", id: `x:${parent}`, parent, depth, address, failure: entry.failure ?? "" });
+        return;
+      }
+      if (entry.edges.length === 0) {
+        out.push({ kind: "none", id: `n:${parent}`, parent, depth });
+      }
+      for (const edge of entry.edges) {
+        const edgePath = [...path, edge.address];
+        const pathKey = edgePath.join("/");
+        const cycle = above.has(edge.address);
+        const expanded = !cycle && open.has(pathKey);
+        out.push({
+          kind: "edge",
+          id: `e:${pathKey}`,
+          path: edgePath,
+          parent,
+          depth,
+          address: edge.address,
+          name: edge.name,
+          calls: edge.calls,
+          sites: edge.sites,
+          cycle,
+          expanded,
+        });
+        if (expanded) {
+          walk(edge.address, edgePath, depth + 1, new Set([...above, edge.address]));
+        }
+      }
+      if (entry.failure !== null) {
+        out.push({ kind: "error", id: `x:${parent}`, parent, depth, address, failure: entry.failure });
+      } else if (entry.next !== null) {
+        out.push({ kind: "more", id: `m:${parent}`, parent, depth, address, loading: entry.loading });
+      }
+      if (entry.unresolved > 0) {
+        out.push({ kind: "unresolved", id: `u:${parent}`, parent, depth, count: entry.unresolved });
+      }
+    };
+    walk(root.address, [], 1, new Set([root.address]));
+    return out;
+  }
+
+  // Reads what the tree shows and nobody has asked for yet.
+  function fill() {
+    for (const row of rows()) {
+      if (row.kind === "loading" && row.pending) {
+        ensure(row.address);
+      }
+    }
+  }
+
+  return {
+    // The tree of `next` (`{ address, name }`, or null for no function) in
+    // `projectId`. Without `fetch` nothing is read until `fill`.
+    show(projectId, next, { fetch = true } = {}) {
+      const address = next === null || next === undefined ? null : normalAddress(next.address);
+      const same = projectId === project && address === (root?.address ?? null);
+      if (!same) {
+        bump();
+        project = projectId;
+        root = address === null ? null : { address, name: next.name ?? null };
+        if (root !== null) {
+          remember();
+        }
+      } else if (root !== null) {
+        root.name = next.name ?? root.name;
+      }
+      if (fetch) {
+        fill();
+      }
+      if (!same) {
+        onChange();
+      }
+    },
+    setDir(next) {
+      if (!CALL_DIRS.includes(next) || next === dir) {
+        return;
+      }
+      bump();
+      dir = next;
+      fill();
+      onChange();
+    },
+    // Opens the row at `path`, or closes it. A cycle row does not open.
+    toggle(path) {
+      if (root === null || !Array.isArray(path) || path.length === 0) {
+        return;
+      }
+      const address = path.at(-1);
+      if (new Set([root.address, ...path.slice(0, -1)]).has(address)) {
+        return;
+      }
+      const open = trees.get(treeKey())?.[dir];
+      if (!open) {
+        return;
+      }
+      const key = path.join("/");
+      if (open.has(key)) {
+        open.delete(key);
+        onChange();
+        return;
+      }
+      open.add(key);
+      onChange();
+      ensure(address, { retry: true });
+    },
+    more(address) {
+      return ensure(address, { more: true });
+    },
+    retry(address) {
+      const entry = cache.get(keyOf(address));
+      return ensure(address, { more: Boolean(entry?.loaded), retry: true });
+    },
+    fill,
+    rows,
+    entry(address) {
+      return cache.get(keyOf(address)) ?? null;
+    },
+    view() {
+      return { project, root, dir };
+    },
+    close() {
+      bump();
+      root = null;
+    },
+    forget() {
+      bump();
+      cache.clear();
+      trees.clear();
+      project = null;
+      root = null;
+    },
+  };
+}
+
+// What a key does in the tree from row `at` of `rows`: `{ move }` to
+// another row, or `{ act, index }` (expand, collapse, open, site, more,
+// retry). Only function, Load more and error rows are stopped at. Null for
+// a key that does nothing.
+function callTreeKey(rows, at, key, { shift = false } = {}) {
+  const usable = (index) => ["edge", "more", "error"].includes(rows[index]?.kind);
+  const stops = rows.map((_, index) => index).filter(usable);
+  if (stops.length === 0) {
+    return null;
+  }
+  const from = usable(at) ? at : -1;
+  const row = rows[from];
+  switch (key) {
+    case "ArrowDown":
+      // From a row that is no stop (one being read): the nearest stop on
+      // that side.
+      return {
+        move: at < 0 ? stops[0] : (stops.find((index) => index > at) ?? (from < 0 ? stops.at(-1) : from)),
+      };
+    case "ArrowUp":
+      return {
+        move: at < 0 ? stops[0] : (stops.findLast((index) => index < at) ?? (from < 0 ? stops[0] : from)),
+      };
+    case "Home":
+      return { move: stops[0] };
+    case "End":
+      return { move: stops.at(-1) };
+    case "ArrowRight": {
+      if (row?.kind !== "edge" || row.cycle) {
+        return null;
+      }
+      if (!row.expanded) {
+        return { act: "expand", index: from };
+      }
+      const pathKey = row.path.join("/");
+      const child = stops.find((index) => index > from && rows[index].parent === pathKey);
+      return child === undefined ? null : { move: child };
+    }
+    case "ArrowLeft": {
+      if (!row) {
+        return null;
+      }
+      if (row.kind === "edge" && row.expanded) {
+        return { act: "collapse", index: from };
+      }
+      const parent = rows.findIndex((entry) => entry.kind === "edge" && entry.id === `e:${row.parent}`);
+      return parent < 0 ? null : { move: parent };
+    }
+    case "Enter":
+      if (row?.kind === "edge") {
+        return { act: shift ? "site" : "open", index: from };
+      }
+      if (row?.kind === "more") {
+        return { act: "more", index: from };
+      }
+      if (row?.kind === "error") {
+        return { act: "retry", index: from };
+      }
+      return null;
+    default:
+      return null;
+  }
+}
+
+// What a key does on a direction tab: "switch" to the other tab for a
+// bare arrow, null for anything else. With Alt, Ctrl or Meta the press is
+// not the tab's, so Alt+← and Alt+→ stay Back and Forward.
+function callTabKey(key, { alt = false, ctrl = false, meta = false } = {}) {
+  if (alt || ctrl || meta) {
+    return null;
+  }
+  return key === "ArrowLeft" || key === "ArrowRight" ? "switch" : null;
+}
+
+// The id of the row the keys act on once the tree is drawn again: `active`
+// while `rows` still has it as a row to stop at. Else the row at the place
+// `active` had in `before`, or the nearest one to stop at above it, so that
+// after Load more or a read that worked the keys go on from the first new
+// row. With no such row, the first one to stop at; null for none. A
+// Reading row at the place is the one row that is kept without being a
+// stop.
+function callActiveRow(before, rows, active) {
+  const usable = (row) => ["edge", "more", "error"].includes(row?.kind);
+  if (rows.some((row) => usable(row) && row.id === active)) {
+    return active;
+  }
+  const place = active === null ? -1 : before.findIndex((row) => row.id === active);
+  if (place >= 0 && rows[place]?.kind === "loading") {
+    // The row is being read again: the Reading row holds the place until
+    // the rows that are read, or the error row, take it over.
+    return rows[place].id;
+  }
+  for (let index = Math.min(place, rows.length - 1); index >= 0; index -= 1) {
+    if (usable(rows[index])) {
+      return rows[index].id;
+    }
+  }
+  return rows.find(usable)?.id ?? null;
+}
+
+// The name of the section that holds `address`, or null.
+function sectionNameAt(address, sections) {
+  const at = addressBigInt(address);
+  if (at === null) {
+    return null;
+  }
+  const holder = (Array.isArray(sections) ? sections : []).find((section) => {
+    const start = addressBigInt(formatAddress(section?.address));
+    const size = addressBigInt(formatAddress(section?.size));
+    return start !== null && size !== null && at >= start && at < start + size;
+  });
+  return typeof holder?.name === "string" ? holder.name : null;
+}
+
+// What a row calls a function: `{ text, kind }`. The project's rename wins
+// (kind "rename"), else the server's name ("name"); both are the binary's
+// or the user's text, cut and shown with hidden characters escaped. With
+// no name, a function in a stub or PLT section is "stub 0x..." ("stub"),
+// any other "sub_..." ("sub").
+function callName(edge, notes, sections) {
+  const address = normalAddress(edge?.address);
+  const rename = address === null ? null : (notes?.get(address)?.rename ?? null);
+  const renamed = typeof rename === "string" && rename !== "";
+  const raw = renamed ? rename : edge?.name;
+  if (typeof raw === "string" && raw !== "") {
+    const characters = Array.from(raw);
+    return {
+      text: stringDisplay(
+        characters.slice(0, CALL_NAME_CHARS).join(""),
+        characters.length > CALL_NAME_CHARS,
+      ),
+      kind: renamed ? "rename" : "name",
+    };
+  }
+  if (address === null) {
+    return { text: "", kind: "sub" };
+  }
+  const section = sectionNameAt(address, sections);
+  if (section !== null && /plt|stub/i.test(section)) {
+    return { text: `stub ${address}`, kind: "stub" };
+  }
+  return { text: `sub_${address.slice(2)}`, kind: "sub" };
+}
+
+function callsText(count) {
+  return `${count} ${count === 1 ? "call" : "calls"}`;
+}
+
+// The line for the call sites with no function at the other end.
+function unresolvedText(count, dir) {
+  return dir === "callers"
+    ? `${callsText(count)} from code in no known function`
+    : `${callsText(count)} through a register or to no known function`;
+}
+
+// The status line of the panel for the root's answer `entry`.
+function callsSummary(entry, dir) {
+  if (entry === null || (!entry.loaded && entry.loading)) {
+    return "Reading the calls…";
+  }
+  if (!entry.loaded) {
+    return "";
+  }
+  const total = entry.total ?? entry.edges.length;
+  const noun = dir === "callers" ? "caller" : "callee";
+  let text = `${total} ${noun}${total === 1 ? "" : "s"}`;
+  if (entry.edges.length < total) {
+    text += ` · ${entry.edges.length} loaded`;
+  }
+  return text;
+}
+
+// The panel as the page has it: `rows` the rows drawn, `active` the id of
+// the row the keys act on, `seen` the function of the cursor the panel was
+// last set to (undefined while closed).
+// `pin` is a function the panel sent the listing to: `{ address, name,
+// until, landed }`, kept while the cursor is on it.
+const callBox = { rows: [], active: null, seen: undefined, timer: null, opener: null, pin: null };
+
+async function fetchCallPage(url, signal) {
+  const response = await apiFetch(url, { signal });
+  if (!response.ok) {
+    return { failure: await refusal(response) };
+  }
+  const page = callgraphPage(await response.json());
+  return page === null ? { failure: "The server did not answer with calls." } : { page };
+}
+
+const callGraph = inPage ? createCallGraph(fetchCallPage, { onChange: () => renderCalls() }) : null;
+
+function callsOpen() {
+  return !elements.callsSection.hidden;
+}
+
+// One row of the tree, every part written as text.
+function drawCallRow(row, index, dir, notes) {
+  const item = document.createElement("li");
+  item.id = `calls-row-${index}`;
+  item.className = `calls-row is-${row.kind}`;
+  item.dataset.index = String(index);
+  item.style.setProperty("--depth", String(Math.min(row.depth - 1, 12)));
+  item.setAttribute("role", "treeitem");
+  item.setAttribute("aria-level", String(row.depth));
+  const part = (className, text, name = null) => {
+    const span = document.createElement("span");
+    span.className = className;
+    span.textContent = text;
+    if (name !== null) {
+      span.dataset.part = name;
+    }
+    return span;
+  };
+  if (row.kind === "edge") {
+    const label = callName(row, notes, state.sections);
+    item.classList.toggle("is-cycle", row.cycle);
+    if (!row.cycle) {
+      item.setAttribute("aria-expanded", String(row.expanded));
+    }
+    const toggle = part("calls-toggle", row.cycle ? "↻" : row.expanded ? "▾" : "▸", "toggle");
+    toggle.title = row.cycle
+      ? "Already above in this tree: not opened again"
+      : row.expanded
+        ? "Close (←)"
+        : `Show its ${dir} (→)`;
+    const name = part(`calls-name mono is-${label.kind}`, label.text, "open");
+    const count = part("calls-count", `×${row.calls}`);
+    count.title = callsText(row.calls);
+    item.append(toggle, name, count);
+    const site = row.sites[0] ?? null;
+    if (site !== null) {
+      const button = part("calls-site mono", "site", "site");
+      button.title = `Go to the first call, at ${site} (Shift+Enter)`;
+      item.append(button);
+    }
+    item.title = [
+      label.text,
+      row.address,
+      callsText(row.calls),
+      site === null ? "" : `first call at ${site}`,
+      row.cycle ? "already above in this tree" : "",
+    ]
+      .filter((text) => text !== "")
+      .join(" · ");
+    return item;
+  }
+  if (row.kind === "loading") {
+    item.append(part("calls-note", "Reading…"));
+  } else if (row.kind === "none") {
+    item.append(
+      part("calls-note", row.depth === 1 ? `The project knows no ${dir} of this function.` : `No ${dir}.`),
+    );
+  } else if (row.kind === "error") {
+    item.append(part("calls-note", `The calls could not be read. ${row.failure} Enter tries again.`, "retry"));
+  } else if (row.kind === "more") {
+    item.append(part("calls-more", row.loading ? "Reading more…" : "Load more", "more"));
+  } else if (row.kind === "unresolved") {
+    item.append(part("calls-note", unresolvedText(row.count, dir)));
+  }
+  if (!["more", "error"].includes(row.kind)) {
+    item.setAttribute("aria-disabled", "true");
+  }
+  return item;
+}
+
+// Draws the panel again from the graph; the row the keys act on stays.
+function renderCalls() {
+  if (!callsOpen()) {
+    return;
+  }
+  const { root, dir } = callGraph.view();
+  for (const [tab, value] of [
+    [elements.callsCallers, "callers"],
+    [elements.callsCallees, "callees"],
+  ]) {
+    tab.setAttribute("aria-selected", String(value === dir));
+    if (value === dir) {
+      elements.callsPanel.setAttribute("aria-labelledby", tab.id);
+    }
+    tab.tabIndex = value === dir ? 0 : -1;
+  }
+  const notes = projectShown() ? state.notes : null;
+  if (root === null) {
+    elements.callsTarget.textContent = "";
+    elements.callsMessage.textContent = "The selected row is in no function the project knows.";
+  } else {
+    const name = callName(root, notes, state.sections).text;
+    elements.callsTarget.textContent = `${dir === "callers" ? "Callers" : "Callees"} of ${name} · ${root.address}`;
+    elements.callsMessage.textContent = callsSummary(callGraph.entry(root.address), dir);
+  }
+  const rows = callGraph.rows();
+  callBox.active = callActiveRow(callBox.rows, rows, callBox.active);
+  callBox.rows = rows;
+  elements.callsTree.replaceChildren(...rows.map((row, index) => drawCallRow(row, index, dir, notes)));
+  markActiveCall({ scroll: false });
+}
+
+function markActiveCall({ scroll = true } = {}) {
+  let current = null;
+  callBox.rows.forEach((row, index) => {
+    const item = document.getElementById(`calls-row-${index}`);
+    const active = row.id === callBox.active;
+    item?.classList.toggle("is-active", active);
+    item?.setAttribute("aria-selected", String(active));
+    if (active) {
+      current = item;
+    }
+  });
+  if (current) {
+    elements.callsTree.setAttribute("aria-activedescendant", current.id);
+    if (scroll) {
+      revealInList(elements.callsTree, current);
+    }
+  } else {
+    elements.callsTree.removeAttribute("aria-activedescendant");
+  }
+}
+
+// Does `act` on row `index`: open or close it, go to the function or to
+// its first call, read more, or read again.
+function callAct(act, index) {
+  const row = callBox.rows[index];
+  if (!row) {
+    return;
+  }
+  callBox.active = row.id;
+  if (act === "expand" || act === "collapse") {
+    if (row.kind === "edge" && !row.cycle && row.expanded === (act === "collapse")) {
+      callGraph.toggle(row.path);
+    }
+  } else if (act === "open") {
+    goToCall(row.address, { address: row.address, name: row.name });
+  } else if (act === "site") {
+    if (row.sites?.[0]) {
+      goToCall(row.sites[0]);
+    } else {
+      setBanner("No call site is known for this row.", "info");
+    }
+  } else if (act === "more") {
+    callGraph.more(row.address);
+  } else if (act === "retry") {
+    callGraph.retry(row.address);
+  }
+  markActiveCall();
+}
+
+// The listing goes to `address`; the panel then follows the cursor. With
+// `pin`, `address` is a function the tree named: the panel shows it even
+// where the project's function list puts the row in another (a stub).
+function goToCall(address, pin = null) {
+  if (!projectShown()) {
+    return;
+  }
+  callBox.pin = pin === null ? null : { ...pin, until: Date.now() + 5000, landed: false };
+  const rowAddress = () =>
+    normalAddress(
+      formatAddress(state.disasm?.instructions?.[state.selectedInstructionIndex]?.address),
+    );
+  const from = rowAddress();
+  showAddress(address);
+  if (rowAddress() === address) {
+    // The listing had the row: no decode records the place, so the row
+    // left and the row reached go into the history here.
+    places.hop(from, address);
+  } else {
+    // A decode is on its way and records where it lands.
+    places.visit(from);
+  }
+}
+
+// The function of the cursor for the panel, `{ address, name }`, or null.
+function cursorFunction() {
+  const where = selectedWhere();
+  const start = where?.start ?? null;
+  const pin = callBox.pin;
+  if (pin !== null) {
+    const instruction = state.disasm?.instructions?.[state.selectedInstructionIndex];
+    const row = normalAddress(formatAddress(instruction?.address));
+    if (row === pin.address || start === pin.address) {
+      pin.landed = true;
+      return { address: pin.address, name: pin.name };
+    }
+    // A jump on its way has not reached the row yet.
+    if (pin.landed || Date.now() > pin.until) {
+      callBox.pin = null;
+    }
+  }
+  return start === null ? null : { address: start, name: where.name };
+}
+
+// The panel shows the calls of the function the cursor is in. Drawing is
+// at once and from what is held; the read waits until the cursor rests.
+function followCalls() {
+  if (!inPage || !callsOpen() || !projectShown()) {
+    return;
+  }
+  const next = cursorFunction();
+  const start = next?.address ?? null;
+  if (start === callBox.seen) {
+    return;
+  }
+  callBox.seen = start;
+  callBox.active = null;
+  callGraph.show(state.project.id, next, { fetch: false });
+  renderCalls();
+  clearTimeout(callBox.timer);
+  callBox.timer = window.setTimeout(() => callGraph.fill(), CALLS_SETTLE_MS);
+}
+
+// `k` or the Calls button: shows the panel, or hides it.
+function toggleCalls() {
+  if (callsOpen()) {
+    closeCalls();
+    return;
+  }
+  if (!projectShown()) {
+    setBanner(
+      state.project === null
+        ? "Calls are read from a project. Start the server with --project to use them."
+        : `Calls belong to the project ${state.project.name}; another file is loaded.`,
+      "info",
+    );
+    return;
+  }
+  callBox.opener = document.activeElement;
+  elements.callsSection.hidden = false;
+  elements.callsButton.setAttribute("aria-pressed", "true");
+  callBox.seen = undefined;
+  followCalls();
+  // Opened on purpose: read at once.
+  clearTimeout(callBox.timer);
+  callGraph.fill();
+  elements.callsSection.scrollIntoView({ block: "nearest" });
+  elements.callsTree.focus({ preventScroll: true });
+}
+
+function closeCalls() {
+  clearTimeout(callBox.timer);
+  callBox.seen = undefined;
+  if (!callsOpen()) {
+    callGraph?.close();
+    return;
+  }
+  const inside = elements.callsSection.contains(document.activeElement);
+  elements.callsSection.hidden = true;
+  elements.callsButton.setAttribute("aria-pressed", "false");
+  // An answer still on its way is for a panel that is gone.
+  callGraph.close();
+  callBox.rows = [];
+  callBox.active = null;
+  elements.callsTree.replaceChildren();
+  const opener = callBox.opener;
+  callBox.opener = null;
+  if (!inside) {
+    return;
+  }
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus({ preventScroll: true });
+  } else {
+    document.activeElement.blur();
+  }
+}
+
+// What Escape does with the focus in the panel: closes it. Returns false
+// when the focus is elsewhere.
+function escapeInCalls() {
+  if (!callsOpen() || !elements.callsSection.contains(document.activeElement)) {
+    return false;
+  }
+  closeCalls();
+  return true;
+}
+
+// The image or the project the page shows changed: what the panel holds
+// is of another.
+function forgetCalls() {
+  closeCalls();
+  callGraph?.forget();
+}
+
+function installCallsHandlers() {
+  elements.callsButton.addEventListener("click", toggleCalls);
+  elements.callsClose.addEventListener("click", closeCalls);
+  const tabs = [elements.callsCallers, elements.callsCallees];
+  const choose = (tab) => {
+    callBox.active = null;
+    callGraph.setDir(tab === elements.callsCallers ? "callers" : "callees");
+    renderCalls();
+  };
+  for (const tab of tabs) {
+    tab.addEventListener("click", () => choose(tab));
+    tab.addEventListener("keydown", (event) => {
+      const step = callTabKey(event.key, {
+        alt: event.altKey,
+        ctrl: event.ctrlKey,
+        meta: event.metaKey,
+      });
+      if (step === "switch") {
+        event.preventDefault();
+        event.stopPropagation();
+        const other = tabs[1 - tabs.indexOf(tab)];
+        other.focus();
+        choose(other);
+      }
+    });
+  }
+  elements.callsTree.addEventListener("click", (event) => {
+    const item = event.target.closest(".calls-row");
+    const index = item ? Number(item.dataset.index) : -1;
+    const row = callBox.rows[index];
+    if (!row) {
+      return;
+    }
+    elements.callsTree.focus({ preventScroll: true });
+    const part = event.target.closest("[data-part]")?.dataset.part ?? null;
+    if (row.kind === "edge") {
+      if (part === "toggle") {
+        callAct(row.expanded ? "collapse" : "expand", index);
+      } else if (part === "site") {
+        callAct("site", index);
+      } else {
+        callAct("open", index);
+      }
+    } else if (row.kind === "more" || row.kind === "error") {
+      callAct(row.kind === "more" ? "more" : "retry", index);
+    }
+  });
+  elements.callsTree.addEventListener("keydown", (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+    if (event.key === " ") {
+      // Space is the tree's: it never toggles the listing's bookmark.
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    const at = callBox.rows.findIndex((row) => row.id === callBox.active);
+    const step = callTreeKey(callBox.rows, at, event.key, { shift: event.shiftKey });
+    if (step === null) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    if ("move" in step) {
+      callBox.active = callBox.rows[step.move].id;
+      markActiveCall();
+    } else {
+      callAct(step.act, step.index);
+    }
+  });
+}
+
 // --- Renames, comments and tags of the bound project.
 
 // True while the listing shows the image of the bound project: the only
@@ -5054,8 +6279,9 @@ async function refreshNotes() {
     renderDisasm();
     renderInspector();
   }
-  // A rename shows in the list of references too.
+  // A rename shows in the list of references and the calls too.
   renderXrefs();
+  renderCalls();
 }
 
 const noteBox = { kind: "rename", target: null, opener: null, busy: false };
@@ -5212,18 +6438,22 @@ function installGotoHandlers() {
     event.preventDefault();
     submitGoto();
   });
-  let timer = null;
-  elements.gotoInput.addEventListener("input", () => {
+  const typed = () => {
     gotoBox.ticket += 1;
     elements.gotoMessage.textContent = "";
-    clearTimeout(timer);
+  };
+  suggest.goto = createSuggestBox({
+    input: elements.gotoInput,
+    box: elements.gotoSuggest,
+    list: elements.gotoSuggestions,
+    count: elements.gotoCount,
     // Names are suggested; a number or an offset needs none.
-    if (!/^[0-9]/.test(elements.gotoInput.value.trim())) {
-      timer = window.setTimeout(
-        () => fetchSymbolSuggestions(elements.gotoInput, elements.gotoSuggestions),
-        180,
-      );
-    }
+    wanted: (text) => !/^[0-9]/.test(text.trim()),
+    onPick: typed,
+  });
+  elements.gotoInput.addEventListener("input", () => {
+    typed();
+    suggest.goto.type();
   });
   elements.gotoOverlay.addEventListener("mousedown", (event) => {
     if (event.target === elements.gotoOverlay) {
@@ -5835,6 +7065,8 @@ function runShortcut(action) {
     openXrefs();
   } else if (action === "strings") {
     toggleStrings();
+  } else if (action === "calls") {
+    toggleCalls();
   } else if (action === "next-reference") {
     stepXref(1);
   } else if (action === "previous-reference") {
@@ -5855,11 +7087,20 @@ function runShortcut(action) {
     // With the focus in the strings panel the press is the panel's: it
     // clears the panel's filter or closes the panel.
     const strings = escapeClosesReferences(busy) && escapeInStrings();
+    // The same for the calls panel; else the references close first, then
+    // the calls.
+    const calls = !strings && escapeClosesReferences(busy) && escapeInCalls();
     const alone =
-      !strings && escapeClosesReferences({ ...busy, typing: isTextEntry(document.activeElement) });
+      !strings &&
+      !calls &&
+      escapeClosesReferences({ ...busy, typing: isTextEntry(document.activeElement) });
     elements.shortcutOverlay.hidden = true;
     if (alone) {
-      closeXrefs();
+      if (xrefsOpen()) {
+        closeXrefs();
+      } else {
+        closeCalls();
+      }
     }
     closeGoto();
     closeNote();
@@ -6126,6 +7367,14 @@ if (inPage) {
 
 // Pure helpers, for the tests in ui/test/. The page imports nothing from here.
 export {
+  SYMBOL_SEARCH_DELAY,
+  SYMBOL_SEARCH_LIMIT,
+  createSymbolSearch,
+  matchParts,
+  suggestStep,
+  symbolCountText,
+  symbolSearchAnswer,
+  symbolSearchRequest,
   HEX_ROWS,
   gotoSymbolAddress,
   hexCovers,
@@ -6197,6 +7446,17 @@ export {
   xrefStep,
   escapeClosesReferences,
   SPACE_KEEPERS,
+  CALLS_PAGE,
+  callgraphPage,
+  callgraphRequest,
+  callName,
+  callTreeKey,
+  callTabKey,
+  callActiveRow,
+  callsSummary,
+  callsText,
+  createCallGraph,
+  unresolvedText,
   STRINGS_HELD,
   STRINGS_PAGE,
   stringRowParts,

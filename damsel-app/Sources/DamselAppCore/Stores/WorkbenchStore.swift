@@ -164,6 +164,30 @@ public final class WorkbenchStore: ObservableObject {
     /// How far the first page of the Functions list is. The list says
     /// so while it has no rows.
     @Published public private(set) var projectFunctionsLoad: ProjectFunctionsLoad = .loaded
+    // MARK: Strings navigator state (MAC-F27)
+    /// The list at the bottom of the control pane: the functions or the
+    /// strings of the open project.
+    @Published public var projectNavigator: ProjectNavigator = .functions
+    /// The rows of the Strings navigator: the pages the server was asked
+    /// for so far, in address order.
+    @Published public private(set) var projectStrings: [ProjectString] = []
+    /// How many strings of the class the project has, on every page. Nil
+    /// before the first answer.
+    @Published public private(set) var projectStringsTotal: Int?
+    /// The address to ask the next page after, nil on the last page.
+    @Published public private(set) var projectStringsNext: UInt64?
+    /// How far the Strings navigator is. A refusal keeps the rows that
+    /// were loaded.
+    @Published public private(set) var projectStringsLoad: ProjectStringsLoad = .idle
+    /// The `after` of the page request that runs, nil while none runs.
+    @Published public private(set) var loadingStringsPageAfter: UInt64?
+    /// The text of the filter field of the Strings navigator. It narrows
+    /// the loaded rows, the server is not asked.
+    @Published public var stringFilterText = ""
+    /// The class the server is asked for, nil for every class.
+    @Published public private(set) var projectStringClass: String?
+    /// The string that was gone to or listed the references of last.
+    @Published public private(set) var selectedProjectStringAddress: UInt64?
     /// The renames and the comments of the open project, by the start
     /// address of their function (MAC-F14). They are read with the
     /// project and again after each edit.
@@ -190,6 +214,10 @@ public final class WorkbenchStore: ObservableObject {
     /// Counts the requests for the first page of the Functions list. An
     /// answer for an older request is dropped.
     private var projectFunctionsGeneration = 0
+    /// Counts the requests for a first page of strings, and the images
+    /// and projects that were shown. An answer for an older count is
+    /// dropped (MAC-F27).
+    private var projectStringsRequestID = 0
     /// Counts the project opens. A newer open ends an older one that
     /// still waits for its server.
     private var projectOpenID = 0
@@ -228,6 +256,9 @@ public final class WorkbenchStore: ObservableObject {
     /// leaves functions out between its rows, and then it does not tell
     /// which function holds an address.
     private var listedFunctionsNameFilter: String?
+    /// The first page the Functions list was last asked for, nil before
+    /// the list of the project was asked for.
+    private var askedFunctionsQuery: ProjectFunctionsQuery?
     private var client: (any WorkbenchAPIClient)?
     private var bootstrapTask: Task<URL, Error>?
     /// The server exited while `bootstrap` was still finishing its start.
@@ -902,6 +933,8 @@ public final class WorkbenchStore: ObservableObject {
         case .graphSuccessorBlock, .graphPredecessorBlock, .graphNextBlockInLayer, .graphPreviousBlockInLayer,
              .goToGraphBlock:
             return graphCommandAvailability(commandID)
+        case .showStrings, .stringXrefs:
+            return stringsCommandAvailability(commandID)
         }
     }
 
@@ -1839,6 +1872,7 @@ public final class WorkbenchStore: ObservableObject {
             return
         }
         projectFunctionsLoad = .loading
+        askedFunctionsQuery = ProjectFunctionList.query(filter: functionFilterText)
         await bootstrap()
         guard let client else {
             // The server did not start, and `bootstrap` said why.
@@ -1850,6 +1884,9 @@ public final class WorkbenchStore: ObservableObject {
             return
         }
         let query = ProjectFunctionList.query(filter: functionFilterText)
+        if generation == projectFunctionsGeneration {
+            askedFunctionsQuery = query
+        }
         let nameEdits = functionNameEditCount
         do {
             let answer = try await client.projectFunctions(projectId: opened.id, query: query)
@@ -1875,6 +1912,26 @@ public final class WorkbenchStore: ObservableObject {
             projectFunctionsLoad = .failed
             bannerMessage = error.localizedDescription
         }
+    }
+
+    /// Asks for the Functions list again when the filter field has a
+    /// text the list was not asked for. The Functions pane calls this
+    /// when it shows: it gives up its waiting request when it goes
+    /// away, so a text typed just before the Strings navigator showed
+    /// was never asked for. A list that failed is asked for again too.
+    public func resumeProjectFunctionsFilter() async {
+        guard project != nil, let asked = askedFunctionsQuery else {
+            // The list of a project is asked for when the project opens.
+            return
+        }
+        // A request that did not answer is made again: one that ended
+        // with the pane fails the list for the text it was asked for.
+        guard ProjectFunctionList.query(filter: functionFilterText) != asked
+            || projectFunctionsLoad == .failed
+        else {
+            return
+        }
+        await loadProjectFunctions()
     }
 
     /// Adds the next page of the Functions list: the functions after
@@ -3081,6 +3138,104 @@ public final class WorkbenchStore: ObservableObject {
         symbolSuggestions = []
     }
 
+    // MARK: - Symbols in the command palette (MAC-F02)
+
+    /// Waits for the typing in the palette to pause before the symbols
+    /// are asked for. A test puts a wait in its place that it ends
+    /// itself.
+    var paletteSymbolDelay: @MainActor @Sendable () async -> Void = {
+        _ = try? await Task.sleep(nanoseconds: DamselCommandPalette.symbolSearchDelayNanoseconds)
+    }
+    /// The wait and the request for the newest palette text. A newer
+    /// text cancels it.
+    private(set) var paletteSymbolTask: Task<Void, Never>?
+    /// The newest answer that the palette lists, for its own text and
+    /// binary only.
+    @Published private var paletteSymbolAnswer: PaletteSymbolAnswer?
+    /// Counts the palette texts, so an answer for an older text is
+    /// dropped.
+    private var paletteSymbolGeneration = 0
+
+    /// The symbols the server answered for the palette text `query` of
+    /// the binary on screen, empty before the answer and for any other
+    /// text or binary.
+    public func paletteSymbols(for query: String) -> [String] {
+        guard let answer = paletteSymbolAnswer,
+              let text = DamselCommandPalette.symbolSearchText(query),
+              answer.text == text,
+              answer.imageId == loadedImage?.imageId
+        else {
+            return []
+        }
+        return answer.names
+    }
+
+    /// Asks the symbols route for the palette text once the typing
+    /// pauses. A newer text cancels the wait and the request of the
+    /// older one. Nothing is asked without a binary and for a text that
+    /// `DamselCommandPalette.symbolSearchText` refuses.
+    public func searchPaletteSymbols(_ query: String) {
+        paletteSymbolTask?.cancel()
+        paletteSymbolTask = nil
+        paletteSymbolGeneration += 1
+        let generation = paletteSymbolGeneration
+        guard let text = DamselCommandPalette.symbolSearchText(query),
+              let imageId = loadedImage?.imageId,
+              client != nil
+        else {
+            return
+        }
+        if let answer = paletteSymbolAnswer, answer.text == text, answer.imageId == imageId {
+            // The palette lists this answer already.
+            return
+        }
+        let delay = paletteSymbolDelay
+        paletteSymbolTask = Task { [weak self] in
+            guard !Task.isCancelled else {
+                return
+            }
+            await delay()
+            guard !Task.isCancelled, let self else {
+                return
+            }
+            await self.fetchPaletteSymbols(text, imageId: imageId, generation: generation)
+        }
+    }
+
+    /// Ends the wait and the request of the palette and forgets its
+    /// symbols, when the palette closes or another binary is loaded.
+    public func endPaletteSymbolSearch() {
+        paletteSymbolTask?.cancel()
+        paletteSymbolTask = nil
+        paletteSymbolGeneration += 1
+        paletteSymbolAnswer = nil
+    }
+
+    /// A refused or failed request lists no symbols and shows no
+    /// banner.
+    private func fetchPaletteSymbols(_ text: String, imageId: String, generation: Int) async {
+        guard let client, loadedImage?.imageId == imageId else {
+            return
+        }
+        let names: [String]
+        do {
+            names = try await client.symbolSuggestions(
+                imageId: imageId,
+                query: text,
+                limit: DamselCommandPalette.symbolLimit
+            )
+        } catch {
+            names = []
+        }
+        guard !Task.isCancelled,
+              generation == paletteSymbolGeneration,
+              loadedImage?.imageId == imageId
+        else {
+            return
+        }
+        paletteSymbolAnswer = PaletteSymbolAnswer(imageId: imageId, text: text, names: names)
+    }
+
     @discardableResult
     public func selectInstruction(_ instruction: InstructionRow, recordsNavigation: Bool = false) -> Bool {
         guard disassembly?.instructions.contains(where: { $0.address == instruction.address }) == true else {
@@ -3126,6 +3281,41 @@ public final class WorkbenchStore: ObservableObject {
 
     public func jump(to address: UInt64) async {
         await jumpReportingResult(to: address)
+    }
+
+    /// Decodes a symbol on the jump path (MAC-F02): the controls show
+    /// the symbol, and the place the jump left becomes a Back entry.
+    /// Returns false when the decode failed or a newer one replaced it.
+    @discardableResult
+    public func jumpToSymbol(_ name: String) async -> Bool {
+        let source = activeAddressRoute
+        guard await decodeRoute(DisasmTarget(kind: .symbol, value: name)) else {
+            return false
+        }
+        // The listing starts at the symbol. A row selected before stays
+        // selected when the listing holds it, so the jump selects the
+        // symbol itself.
+        if let first = disassembly?.instructions.first {
+            let hidden = !visibleInstructions.contains(where: { $0.address == first.address })
+            if hidden {
+                // The filter stays through a decode and hides the
+                // symbol in the new listing.
+                clearInstructionFilter()
+            }
+            // The table shows the row again, also when it was selected
+            // already and the user scrolled away from it.
+            selectionRevealRequest += 1
+            // Clearing the filter can select the first row by itself.
+            // That selection is not a place yet, so the row is selected
+            // here again and the jump has a destination for Back.
+            if hidden || selectedInstructionAddress != first.address {
+                selectInstruction(first)
+            }
+        }
+        if let destination = activeAddressRoute {
+            pushAddressRouteForNavigation(from: source, to: destination, clearsForward: true)
+        }
+        return true
     }
 
     @discardableResult
@@ -3986,6 +4176,9 @@ public final class WorkbenchStore: ObservableObject {
         references = nil
         referencesRequestID += 1
         listedFunctionsNameFilter = nil
+        askedFunctionsQuery = nil
+        // The strings belong to the project that was shown.
+        resetProjectStrings()
         targetKind = .section
         selectedSection = upload.defaultSection ?? upload.sections.first?.name ?? ""
         symbolText = ""
@@ -3996,6 +4189,7 @@ public final class WorkbenchStore: ObservableObject {
         limitFollowsDefault = true
         applyDefaultLimit(preferences.defaultDecodeLimit)
         symbolSuggestions = []
+        endPaletteSymbolSearch()
         instructionFilterText = ""
         endFollowSelection()
         disassembly = nil
@@ -4465,5 +4659,231 @@ public struct WorkbenchValidationError: LocalizedError, Equatable, Sendable {
 
     public var errorDescription: String? {
         message
+    }
+}
+
+// MARK: - Strings navigator (MAC-F27)
+
+@MainActor
+extension WorkbenchStore {
+    /// The rows the Strings navigator shows: the loaded rows the filter
+    /// text keeps.
+    public var visibleProjectStrings: [ProjectString] {
+        ProjectStringList.filter(projectStrings, by: stringFilterText)
+    }
+
+    /// The count beside the title of the Strings navigator.
+    public var projectStringsCountText: String {
+        let filtered = !stringFilterText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return ProjectStringList.countText(
+            shown: filtered ? visibleProjectStrings.count : projectStrings.count,
+            loaded: projectStrings.count,
+            total: projectStringsTotal,
+            filtered: filtered
+        )
+    }
+
+    /// Shows the Strings navigator and asks for its first page when the
+    /// open project was not asked yet.
+    public func showStrings() async {
+        projectNavigator = .strings
+        await loadProjectStringsIfNeeded()
+    }
+
+    /// Asks for the first page of strings when the open project was not
+    /// asked yet. The navigator calls this when it is shown.
+    public func loadProjectStringsIfNeeded() async {
+        guard project != nil, projectStringsLoad == .idle else {
+            return
+        }
+        await loadProjectStrings()
+    }
+
+    /// Asks the server for the first page of strings of the class of the
+    /// picker, in place of the rows that were listed. Without an open
+    /// project the list is empty. An answer that arrives after a newer
+    /// request, or after another project or binary was opened, is
+    /// dropped. A refusal shows the message of the server in the
+    /// navigator.
+    public func loadProjectStrings() async {
+        projectStringsRequestID += 1
+        let requestID = projectStringsRequestID
+        projectStrings = []
+        projectStringsTotal = nil
+        projectStringsNext = nil
+        loadingStringsPageAfter = nil
+        guard let opened = project else {
+            projectStringsLoad = .idle
+            return
+        }
+        projectStringsLoad = .loading
+        await bootstrap()
+        guard requestID == projectStringsRequestID, project?.id == opened.id else {
+            return
+        }
+        guard let client else {
+            projectStringsLoad = .failed(ProjectStringList.noServerMessage)
+            return
+        }
+        let query = ProjectStringList.query(stringClass: projectStringClass)
+        do {
+            let answer = try await client.projectStrings(projectId: opened.id, query: query)
+            guard requestID == projectStringsRequestID, project?.id == opened.id else {
+                return
+            }
+            projectStrings = ProjectStringList.page(answer.strings, after: nil)
+            projectStringsTotal = answer.total
+            projectStringsNext = answer.next
+            projectStringsLoad = .loaded
+        } catch {
+            guard requestID == projectStringsRequestID, project?.id == opened.id else {
+                return
+            }
+            projectStringsLoad = .failed(error.localizedDescription)
+        }
+    }
+
+    /// Adds the next page of strings: those after `next` of the last
+    /// answer. Nothing is asked on the last page, while the first page
+    /// loads, or while the same page is asked for already. A page that
+    /// arrives after the list started again, or after another project
+    /// or binary was opened, is dropped. A refusal keeps the rows.
+    public func loadMoreProjectStrings() async {
+        guard let opened = project,
+              let client,
+              let after = projectStringsNext,
+              loadingStringsPageAfter != after
+        else {
+            return
+        }
+        switch projectStringsLoad {
+        case .loaded:
+            break
+        case .failed:
+            // Try Again after a refused page.
+            guard !projectStrings.isEmpty else {
+                return
+            }
+        case .idle, .loading:
+            return
+        }
+        let requestID = projectStringsRequestID
+        loadingStringsPageAfter = after
+        projectStringsLoad = .loaded
+        let query = ProjectStringList.query(stringClass: projectStringClass, after: after)
+        do {
+            let answer = try await client.projectStrings(projectId: opened.id, query: query)
+            guard requestID == projectStringsRequestID,
+                  project?.id == opened.id,
+                  projectStringsNext == after
+            else {
+                return
+            }
+            loadingStringsPageAfter = nil
+            projectStrings += ProjectStringList.page(answer.strings, after: projectStrings.last?.address)
+            projectStringsTotal = answer.total
+            projectStringsNext = answer.next
+            projectStringsLoad = .loaded
+        } catch {
+            guard requestID == projectStringsRequestID,
+                  project?.id == opened.id,
+                  projectStringsNext == after
+            else {
+                return
+            }
+            loadingStringsPageAfter = nil
+            projectStringsLoad = .failed(error.localizedDescription)
+        }
+    }
+
+    /// Asks again for the page that was refused: the first page when no
+    /// row is listed, the next page otherwise.
+    public func retryProjectStrings() async {
+        if projectStrings.isEmpty {
+            await loadProjectStrings()
+        } else {
+            await loadMoreProjectStrings()
+        }
+    }
+
+    /// Lists the strings of the class `value` (every class for nil or
+    /// an empty text), from the first page. The class that is listed
+    /// asks nothing.
+    public func setProjectStringClass(_ value: String?) async {
+        let chosen: String? = (value?.isEmpty ?? true) ? nil : value
+        guard chosen != projectStringClass || projectStringsLoad == .idle else {
+            return
+        }
+        projectStringClass = chosen
+        await loadProjectStrings()
+    }
+
+    /// What a click or Return on a row of the Strings navigator does:
+    /// selects the string and lists the references to it in the
+    /// References panel. The listing stays where it is, because the
+    /// address of a string holds data, not code; Next Reference goes to
+    /// the code that uses the string. Returns true when the panel shows
+    /// the answer of the server.
+    @discardableResult
+    public func selectProjectString(_ string: ProjectString) async -> Bool {
+        await showReferencesToString(string)
+    }
+
+    /// Jump to Address in the menu of a row: goes to the address of a
+    /// string on the jump path. A row of the listing is selected in
+    /// place, any other address is decoded, and the place it left
+    /// becomes a Back entry. The string becomes the selected string,
+    /// also when the jump did not happen. Returns false when the jump
+    /// did not happen.
+    @discardableResult
+    public func openProjectString(_ string: ProjectString) async -> Bool {
+        selectedProjectStringAddress = string.address
+        return await jumpReportingResult(to: string.address)
+    }
+
+    /// Lists the references to the address of a string in the
+    /// References panel, and selects the string. Returns true when the
+    /// panel shows the answer of the server.
+    @discardableResult
+    public func showReferencesToString(_ string: ProjectString) async -> Bool {
+        selectedProjectStringAddress = string.address
+        return await showReferences(to: string.address)
+    }
+
+    /// Lists the references to the selected string. Returns false
+    /// without one.
+    @discardableResult
+    public func showReferencesToSelectedString() async -> Bool {
+        guard let address = selectedProjectStringAddress else {
+            return false
+        }
+        return await showReferences(to: address)
+    }
+
+    /// Whether Show Strings or Xrefs to Selected String can run, and
+    /// why not.
+    fileprivate func stringsCommandAvailability(_ commandID: DamselCommandID) -> DamselCommandAvailability {
+        guard project != nil else {
+            return .disabled(ProjectStringList.needsProjectReason)
+        }
+        if commandID == .stringXrefs, selectedProjectStringAddress == nil {
+            return .disabled(ProjectStringList.noSelectionReason)
+        }
+        return .enabled
+    }
+
+    /// Empties the Strings navigator for another image or project. An
+    /// answer that is still on its way is dropped. The navigator that
+    /// was chosen stays.
+    fileprivate func resetProjectStrings() {
+        projectStringsRequestID += 1
+        projectStrings = []
+        projectStringsTotal = nil
+        projectStringsNext = nil
+        projectStringsLoad = .idle
+        loadingStringsPageAfter = nil
+        stringFilterText = ""
+        projectStringClass = nil
+        selectedProjectStringAddress = nil
     }
 }

@@ -33,6 +33,7 @@ pub use model::{
     ObjcPropertyRecord, ObjcProtocolRecord, ObjcSelectorSource, Operand, Platform,
     ProjectedBinaryImage, ProjectedImageProvenance, RecoveredValue, RecoveredValueKind,
     RecoveredValueSource, Reference, Relocation, RelocationEncodingId, RelocationKindId,
+    UNAPPLIED_RELOCATION,
     RelocationTargetKind, Section, SectionKind, Segment, SharedCache, SharedCacheBuilder,
     SharedCacheHeader, SharedCacheMapping, SharedCacheMember, SharedCacheMemberRole,
     SharedCacheSource, SharedCacheValidationError, SliceDescriptor, SliceInfo, StubEntry,

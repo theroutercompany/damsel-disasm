@@ -795,33 +795,132 @@ fn unsupported_elf_is_refused() {
 /// `damsel analyze` takes an object file that is not linked (ET_REL), so
 /// the server serves the project made from one: `ui --project` starts, the
 /// image routes list its sections and the project routes answer.
+///
+/// The file is real compiler output (`fixtures/bin/elf-object-x86_64.o`,
+/// from `fixtures/src/elf-object.c`): `f` at `.text` + 0 and `h` at
+/// `.text` + 0xd, which calls `f` and the undefined `ext`. The loader lays
+/// `.text` out at 0x1000 and gives `ext` a slot after the sections, at
+/// 0x10b0; the calls are relocated to them.
 #[test]
 fn elf_object_file_project_is_served() {
-    let mut object_file = shared_object();
-    object_file[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
+    let object_file = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/bin/elf-object-x86_64.o"),
+    )
+    .expect("object file fixture");
     let scratch = Scratch::new("object");
-    let project = scratch.analyze("fake.o", &object_file);
+    let project = scratch.analyze("elf-object-x86_64.o", &object_file);
     let server = UiServer::spawn(&["--project".as_ref(), project.as_os_str()]);
 
     let (status, session) = server.get("/api/session");
     assert_eq!(status, 200, "{session}");
     let image = &session["project"]["image"];
     let image_id = image["imageId"].as_str().expect("image id");
+    assert_eq!(image["defaultSection"], ".text", "{image}");
+    assert_eq!(
+        image["sections"][0],
+        json!({
+            "name": ".text",
+            "shortName": ".text",
+            "segmentName": "",
+            "address": "0x1000",
+            "size": "0x31",
+            "executable": true,
+        }),
+        "{image}"
+    );
+
+    // `.text` lists with rows: `f`, then `h` with its two calls.
     let (status, section) = server.listing(image_id, "section", ".text", json!({}));
     assert_eq!(status, 200, "{section}");
     assert_eq!(section["target"], ".text");
-    assert_eq!(mnemonics(&section)[0], "push", "{section}");
+    assert_eq!(section["start_address"], "0x1000");
+    assert_eq!(section["end_address"], "0x1031");
+    assert_eq!(
+        mnemonics(&section),
+        [
+            "endbr64", "mov", "add", "ret", // f
+            "endbr64", "push", "push", "sub", "mov", "call", "mov", "mov", "call", "lea", "add",
+            "pop", "pop", "ret", // h
+        ],
+        "{section}"
+    );
+    let rows = section["instructions"].as_array().expect("rows");
+    assert_eq!(rows[0]["address"], "0x1000");
+    assert_eq!(rows[0]["labels"], json!(["f"]));
+    assert_eq!(rows[4]["address"], "0x100d");
+    assert_eq!(rows[4]["labels"], json!(["h"]));
+    for (row, target, name) in [(&rows[9], "0x1000", "f"), (&rows[12], "0x10b0", "ext")] {
+        assert_eq!(
+            row["references"],
+            json!([{ "type": "call", "target": target }]),
+            "{row}"
+        );
+        assert!(
+            row["annotations"].as_array().is_some_and(|annotations| {
+                annotations.iter().any(|annotation| {
+                    annotation["type"] == "target_symbol" && annotation["name"] == name
+                })
+            }),
+            "{row}"
+        );
+    }
 
     let id = encode_segment(&project.canonicalize().expect("project path"));
     let (status, functions) = server.get(&format!("/api/projects/{id}/functions"));
     assert_eq!(status, 200, "{functions}");
-    let (status, cfg) = server.get(&format!("/api/projects/{id}/cfg/exported_func"));
+    for (address, name) in [("0x1000", "f"), ("0x100d", "h")] {
+        assert!(
+            functions["functions"].as_array().is_some_and(|list| list
+                .iter()
+                .any(|function| { function["address"] == address && function["name"] == name })),
+            "{functions}"
+        );
+    }
+    let (status, cfg) = server.get(&format!("/api/projects/{id}/cfg/h"));
     assert_eq!(status, 200, "{cfg}");
+    assert_eq!(cfg["blocks"][0]["address"], "0x100d", "{cfg}");
     // An upload of an object file stays refused (`unsupported_elf_is_refused`);
     // an upload of these same bytes answers with the bound project's image.
-    let (status, body) = server.upload("fake.o", object_file);
+    let (status, body) = server.upload("elf-object-x86_64.o", object_file);
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["imageId"], image_id, "{body}");
+}
+
+/// An absolute symbol of an object file whose value equals an address of
+/// the layout labels no row and names no call target.
+#[test]
+fn elf_object_file_absolute_symbol_is_no_label() {
+    let mut object_file = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/bin/elf-object-x86_64.o"),
+    )
+    .expect("object file fixture");
+    // `.symtab` is at 0x120. Symbol 1 (`elf-object.c`, STT_FILE, SHN_ABS)
+    // becomes an untyped absolute symbol with the value 0x1000, where `f`
+    // is laid out.
+    let symbol = 0x120 + 24;
+    assert_eq!(object_file[symbol + 6..symbol + 8], 0xfff1u16.to_le_bytes());
+    object_file[symbol + 4] = 0;
+    object_file[symbol + 8..symbol + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+    let scratch = Scratch::new("object-absolute");
+    let project = scratch.analyze("absolute.o", &object_file);
+    let server = UiServer::spawn(&["--project".as_ref(), project.as_os_str()]);
+    let (status, session) = server.get("/api/session");
+    assert_eq!(status, 200, "{session}");
+    let image_id = session["project"]["image"]["imageId"]
+        .as_str()
+        .expect("image id");
+    let (status, section) = server.listing(image_id, "section", ".text", json!({}));
+    assert_eq!(status, 200, "{section}");
+    let rows = section["instructions"].as_array().expect("rows");
+    assert_eq!(rows[0]["labels"], json!(["f"]), "{}", rows[0]);
+    let names: Vec<&str> = rows[9]["annotations"]
+        .as_array()
+        .expect("annotations of the call to f")
+        .iter()
+        .filter(|annotation| annotation["type"] == "target_symbol")
+        .filter_map(|annotation| annotation["name"].as_str())
+        .collect();
+    assert_eq!(names, ["f"], "{}", rows[9]);
 }
 
 /// Where `elf_with_code` maps its code.

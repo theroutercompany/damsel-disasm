@@ -32,6 +32,8 @@ protocol WorkbenchAPIClient: AnyObject {
     /// The references to `address` that a project knows, in the order
     /// of the server.
     func projectXrefs(projectId: String, to address: UInt64) async throws -> [ProjectXref]
+    /// One page of the strings of a project, in address order (MAC-F27).
+    func projectStrings(projectId: String, query: ProjectStringsQuery) async throws -> ProjectStringsResponse
 }
 
 extension WorkbenchAPIClient {
@@ -84,6 +86,16 @@ extension WorkbenchAPIClient {
     }
 
     func projectXrefs(projectId: String, to address: UInt64) async throws -> [ProjectXref] {
+        throw DamselClientError.invalidResponse
+    }
+}
+
+// MARK: - Strings navigator (MAC-F27)
+
+extension WorkbenchAPIClient {
+    /// A client that knows no strings route refuses, as for the project
+    /// routes above.
+    func projectStrings(projectId: String, query: ProjectStringsQuery) async throws -> ProjectStringsResponse {
         throw DamselClientError.invalidResponse
     }
 }
@@ -448,5 +460,36 @@ private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate {
 private extension Data {
     mutating func appendUTF8(_ value: String) {
         append(Data(value.utf8))
+    }
+}
+
+// MARK: - Strings navigator (MAC-F27)
+
+extension DamselAPIClient {
+    public func projectStrings(
+        projectId: String,
+        query: ProjectStringsQuery
+    ) async throws -> ProjectStringsResponse {
+        let url = try apiURL(Self.projectStringsPath(projectId: projectId, query: query))
+        return try await send(URLRequest(url: url), as: ProjectStringsResponse.self)
+    }
+
+    /// The path and the query of the strings route, relative to the
+    /// server URL. The project id is one path segment, as on the
+    /// functions route. `after` is `0x` and hex digits, which the server
+    /// reads as hex.
+    static func projectStringsPath(projectId: String, query: ProjectStringsQuery) throws -> String {
+        let project = uriComponent(projectId)
+        guard !project.isEmpty else {
+            throw DamselClientError.invalidURL("project id")
+        }
+        var items = ["limit=\(query.limit)"]
+        if let after = query.after {
+            items.append("after=\(AddressValue(after).requestString)")
+        }
+        if let stringClass = query.stringClass, !stringClass.isEmpty {
+            items.append("class=\(uriComponent(stringClass))")
+        }
+        return "api/projects/\(project)/strings?\(items.joined(separator: "&"))"
     }
 }

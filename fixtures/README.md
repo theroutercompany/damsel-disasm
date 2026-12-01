@@ -21,6 +21,9 @@ Fixture inventory (checked in under `fixtures/bin`):
 - `malformed-stub-helper-size`: malformed stub metadata fixture with invalid helper/stub sizing.
 - `malformed-stub-reserved2`: malformed stub metadata fixture with broken `reserved2`/helper opcode expectations.
 - `malformed-truncated`: intentionally truncated Mach-O for failure-path tests.
+- `elf-object-x86_64.o`: x86_64 ELF relocatable object (ET_REL, `gcc -c`
+  output, never linked) used for object-file layout and call relocations.
+- `elf-object-arm64.o`: the same source as an arm64 ELF relocatable object.
 
 Sources:
 - `src/hello.c` builds the symbolized/stripped/universal C fixtures.
@@ -33,6 +36,18 @@ Sources:
 - `src/semantic-switch.c` builds the semantic-analysis fixture.
 - `src/dup-alpha.c`, `src/dup-beta.c`, and `src/duplicate-symbol-main.c` build the duplicate-symbol fixture.
 - `src/swift-sample.swift` builds the Swift symbol-entrypoint fixture.
+- `src/elf-object.c` builds the two ELF object files. They are built on a
+  Linux host (the rebuild script below is macOS-only and does not make
+  them), from `fixtures/src`, and checked in as built:
+  - `elf-object-x86_64.o`: `gcc -O1 -fPIE -fcf-protection=full -c
+    elf-object.c -o ../bin/elf-object-x86_64.o` with GCC 13.3.0 (Ubuntu
+    13.3.0-6ubuntu2~24.04.1).
+  - `elf-object-arm64.o`: `clang --target=aarch64-linux-gnu -O1 -fPIE -c
+    elf-object.c -o ../bin/elf-object-arm64.o` with clang 18.1.3 (Ubuntu
+    1ubuntu1); no arm64 GCC cross compiler was at hand.
+  Another compiler or version lays the code out differently, and the tests
+  name exact addresses and bytes: rebuild only to change the fixture, and
+  update the tests and the manifest hashes with it.
 
 Script usage:
 - `fixtures/build-fixtures.sh`: rebuild fixtures (`macOS` + Xcode tooling only).

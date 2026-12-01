@@ -27,6 +27,7 @@ damsel functions <project>        # List discovered functions
 damsel xrefs <project> --to 0x…   # Cross-references (both directions)
 damsel strings <project>          # Harvested strings
 damsel search <project> <query>   # Unified search (functions/symbols/imports/strings)
+DAMSEL_NAV_INDEX=off damsel functions <project>  # Listings read nav.db; off: facts only, require: index or error
 ```
 
 ### Decompiler
@@ -62,6 +63,15 @@ damsel annotate <project> --function _main --rename main_entry
                                    # User rename (comment/tag too)
 damsel annotate <project> --list   # List annotations
 damsel annotate <project> --undo   # Undo newest (set DAMSEL_ACTOR)
+```
+
+### Running Processes (Linux)
+```sh
+damsel observe snapshot <pid>     # Modules, threads and memory of a running
+                                  #   process; each waiting thread placed in
+                                  #   a function (project names, else ELF symbols)
+damsel observe check              # Tracing tools installed, kernel settings,
+                                  #   and what they allow this user to observe
 ```
 
 ### Mach-O Specific
