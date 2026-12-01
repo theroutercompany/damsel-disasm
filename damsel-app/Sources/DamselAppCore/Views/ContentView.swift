@@ -252,6 +252,12 @@ public struct ContentView: View {
             Task { await store.selectBookmark(.next) }
         case .previousBookmark:
             Task { await store.selectBookmark(.previous) }
+        case .showReferences:
+            Task { await store.showReferencesToSelection() }
+        case .nextReference:
+            Task { await store.selectReference(.next) }
+        case .previousReference:
+            Task { await store.selectReference(.previous) }
         case .undoAnnotation:
             Task { await store.undoAnnotation() }
         case .redoAnnotation:

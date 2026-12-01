@@ -29,6 +29,9 @@ protocol WorkbenchAPIClient: AnyObject {
     /// Takes back the newest annotation of the actor of the server and
     /// answers it, nil when there is nothing to take back.
     func undoProjectAnnotation(projectId: String) async throws -> ProjectAnnotation?
+    /// The references to `address` that a project knows, in the order
+    /// of the server.
+    func projectXrefs(projectId: String, to address: UInt64) async throws -> [ProjectXref]
 }
 
 extension WorkbenchAPIClient {
@@ -77,6 +80,10 @@ extension WorkbenchAPIClient {
     }
 
     func undoProjectAnnotation(projectId: String) async throws -> ProjectAnnotation? {
+        throw DamselClientError.invalidResponse
+    }
+
+    func projectXrefs(projectId: String, to address: UInt64) async throws -> [ProjectXref] {
         throw DamselClientError.invalidResponse
     }
 }
@@ -290,6 +297,23 @@ public final class DamselAPIClient {
             throw DamselClientError.invalidURL("project id")
         }
         return "api/projects/\(project)/annotations" + (undo ? "/undo" : "")
+    }
+
+    public func projectXrefs(projectId: String, to address: UInt64) async throws -> [ProjectXref] {
+        let url = try apiURL(Self.projectXrefsPath(projectId: projectId, to: address))
+        return try await send(URLRequest(url: url), as: ProjectXrefsResponse.self).xrefs
+    }
+
+    /// The path and the query of the xrefs route, relative to the server
+    /// URL. The project id is one path segment, as on the functions
+    /// route. The address is `0x` and hex digits, which the server reads
+    /// as hex.
+    static func projectXrefsPath(projectId: String, to address: UInt64) throws -> String {
+        let project = uriComponent(projectId)
+        guard !project.isEmpty else {
+            throw DamselClientError.invalidURL("project id")
+        }
+        return "api/projects/\(project)/xrefs?to=\(AddressValue(address).requestString)"
     }
 
     /// Percent-encodes a value the way `encodeURIComponent` does in the
