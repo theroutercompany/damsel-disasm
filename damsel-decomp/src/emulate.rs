@@ -130,6 +130,10 @@ impl Emulator {
         // block; branches within the window are followed when resolvable.
         let mut block_index = 0usize;
         let mut steps = 0usize;
+        // A block may hold no counted statement, so block entries have
+        // their own bound: a loop over such blocks ends at the budget too.
+        let block_budget = self.step_budget.saturating_add(function.blocks.len());
+        let mut block_entries = 0usize;
         loop {
             let Some(block) = function.blocks.get(block_index) else {
                 return EmulationOutcome::Returned {
@@ -137,6 +141,13 @@ impl Emulator {
                     registers: self.registers.clone(),
                 };
             };
+            block_entries += 1;
+            if block_entries > block_budget {
+                return EmulationOutcome::BudgetExhausted {
+                    steps,
+                    pc: block.start_address,
+                };
+            }
             for statement in &block.statements {
                 if crate::ir::elided_instruction(statement).is_some() {
                     continue;
