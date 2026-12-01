@@ -151,3 +151,34 @@ fn unmodelled_instruction_kills_only_what_it_writes() {
     let line = arm64_condition_line(&[CMP_X8_4, SMULH_X8_X9_X10], B_LT);
     assert_condition(&line, "flags:b.lt");
 }
+
+#[test]
+fn instruction_with_unlisted_register_writes_ends_the_condition() {
+    // Each of these writes a general register that is not its first
+    // operand, or not an operand at all. The condition must not name the
+    // compared registers after it.
+    const CMP_X17_X1: [u8; 4] = [0x3f, 0x02, 0x01, 0xeb]; // cmp x17, x1
+    const CMP_X30_X1: [u8; 4] = [0xdf, 0x03, 0x01, 0xeb]; // cmp x30, x1
+    const CMP_X0_X1: [u8; 4] = [0x1f, 0x00, 0x01, 0xeb]; // cmp x0, x1
+    const CMP_X0_X20: [u8; 4] = [0x1f, 0x00, 0x14, 0xeb]; // cmp x0, x20
+    const CMP_X16_X20: [u8; 4] = [0x1f, 0x02, 0x14, 0xeb]; // cmp x16, x20
+    const SUBS_X6_X6_1: [u8; 4] = [0xc6, 0x04, 0x00, 0xf1]; // subs x6, x6, #1
+    let cases: [(&str, [u8; 4], [u8; 4], [u8; 4]); 9] = [
+        ("pacia1716", CMP_X17_X1, [0x1f, 0x21, 0x03, 0xd5], B_EQ),
+        ("autia1716", CMP_X17_X1, [0x9f, 0x21, 0x03, 0xd5], B_EQ),
+        ("xpaclri", CMP_X30_X1, [0xff, 0x20, 0x03, 0xd5], B_EQ),
+        ("paciaz", CMP_X30_X1, [0x1f, 0x23, 0x03, 0xd5], B_EQ),
+        ("ld64b x0, [x9]", CMP_X0_X1, [0x20, 0xd1, 0x3f, 0xf8], B_EQ),
+        ("st64bv x0, x2, [x9]", CMP_X0_X20, [0x22, 0xb1, 0x20, 0xf8], B_EQ),
+        ("cpyfm [x5]!, [x0]!, x6!", CMP_X0_X1, [0xc5, 0x04, 0x40, 0x19], B_EQ),
+        ("setm [x0]!, x6!, x7", SUBS_X6_X6_1, [0xc0, 0x44, 0xc7, 0x19], B_NE),
+        ("chkfeat x16", CMP_X16_X20, [0x1f, 0x25, 0x03, 0xd5], B_EQ),
+    ];
+    for (assembly, flags, writer, branch) in cases {
+        let line = arm64_condition_line(&[flags, writer], branch);
+        assert!(
+            line.contains("flags:"),
+            "condition resolved across `{assembly}`: {line}"
+        );
+    }
+}
