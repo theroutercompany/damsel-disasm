@@ -53,7 +53,7 @@ pub use structure::{
 };
 pub use summary::{
     CallSite, FunctionSummaryReport, SummaryError, render_summary_markdown, summarize_function,
-    summarize_named,
+    summarize_from_index, summarize_named, summarize_named_indexed,
 };
 pub use taint::{IntraSummary, TaintEngine, TaintHop, summarize};
 pub use ttd::{Trace, TraceStep, record_trace};

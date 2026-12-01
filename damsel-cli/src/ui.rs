@@ -1,5 +1,5 @@
 use crate::{CliRunError, DisasmFlagArgs, execute_disassembly, output, parse_address};
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, RawQuery, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -285,7 +285,7 @@ async fn project_decompile(
         }
         .into_response();
     };
-    match damsel_decomp::summarize_named(&store, source.source_id, &function) {
+    match damsel_decomp::summarize_named_indexed(&store, source.source_id, &function) {
         Ok(report) => Json(json!({ "summary": report })).into_response(),
         Err(e) => ApiError {
             status: StatusCode::NOT_FOUND,
@@ -366,6 +366,101 @@ fn scanned_xrefs_to(
 struct SymbolQuery {
     q: Option<String>,
     limit: Option<usize>,
+    mode: Option<String>,
+}
+
+/// How a name search matches: `substring` (the default) keeps names that
+/// contain the query; `fuzzy` ranks names the query is a subsequence of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchMode {
+    Substring,
+    Fuzzy,
+}
+
+impl SearchMode {
+    fn parse(mode: Option<&str>) -> Result<Self, ApiError> {
+        match mode {
+            None | Some("substring") => Ok(Self::Substring),
+            Some("fuzzy") => Ok(Self::Fuzzy),
+            Some(_) => Err(CliRunError::invalid_args(
+                "unknown `mode`; known modes: substring, fuzzy",
+            )
+            .into()),
+        }
+    }
+}
+
+/// Results of a fuzzy search when the request names no `limit`.
+const DEFAULT_FUZZY_RESULTS: usize = 50;
+/// The most results of one fuzzy search; a larger `limit` is cut to it.
+const MAX_FUZZY_RESULTS: usize = 500;
+
+/// The matcher of a fuzzy search for `query`, trimmed. A query over
+/// [`damsel_project::nav::fuzzy::MAX_QUERY_CHARS`] characters is refused.
+fn fuzzy_matcher(query: &str) -> Result<damsel_project::nav::fuzzy::FuzzyMatcher, ApiError> {
+    damsel_project::nav::fuzzy::FuzzyMatcher::new(query.trim())
+        .map_err(|error| CliRunError::invalid_args(error.to_string()).into())
+}
+
+/// The `limit` of a fuzzy search: 50 by default, between 1 and 500.
+fn fuzzy_limit(limit: Option<usize>) -> usize {
+    limit
+        .unwrap_or(DEFAULT_FUZZY_RESULTS)
+        .clamp(1, MAX_FUZZY_RESULTS)
+}
+
+/// A searchable name's kind and, for a function, address: what a fuzzy
+/// hit carries besides its name, and what orders equal names.
+type NameTag = (Option<damsel_project::nav::NameKind>, Option<u64>);
+
+/// True when the query string of a request is UTF-8 once its percent
+/// escapes are decoded. The query extractor puts U+FFFD where it is
+/// not; the fuzzy mode refuses such a request.
+fn query_is_utf8(raw: Option<&str>) -> bool {
+    let raw = raw.unwrap_or_default().as_bytes();
+    let hex = |digit: u8| char::from(digit).to_digit(16).map(|value| value as u8);
+    let mut decoded = Vec::with_capacity(raw.len());
+    let mut at = 0;
+    while at < raw.len() {
+        let escaped = match raw[at..] {
+            [b'%', high, low, ..] => hex(high).zip(hex(low)),
+            _ => None,
+        };
+        match escaped {
+            Some((high, low)) => {
+                decoded.push(high << 4 | low);
+                at += 3;
+            }
+            None => {
+                decoded.push(raw[at]);
+                at += 1;
+            }
+        }
+    }
+    std::str::from_utf8(&decoded).is_ok()
+}
+
+/// Rank `names` against the query of `matcher` within the bounds of
+/// [`damsel_project::nav::fuzzy::RankLimits::new`]: at most 2^20 names
+/// read, a fixed number of placement steps shared by the matches, and
+/// `limit` results. The members every fuzzy answer has, without its
+/// list: `mode`, `count`, `total` and `truncated`; and the hits.
+fn fuzzy_rank<'a>(
+    matcher: &mut damsel_project::nav::fuzzy::FuzzyMatcher,
+    names: impl Iterator<Item = (&'a str, NameTag)>,
+    limit: usize,
+) -> (
+    serde_json::Map<String, serde_json::Value>,
+    Vec<damsel_project::nav::fuzzy::RankedName<'a, NameTag>>,
+) {
+    use damsel_project::nav::fuzzy::{RankLimits, rank};
+    let ranking = rank(matcher, names, RankLimits::new(limit));
+    let mut answer = serde_json::Map::new();
+    answer.insert("mode".into(), json!("fuzzy"));
+    answer.insert("count".into(), json!(ranking.hits.len()));
+    answer.insert("total".into(), json!(ranking.total));
+    answer.insert("truncated".into(), json!(ranking.truncated));
+    (answer, ranking.hits)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1029,7 +1124,9 @@ async fn favicon() -> Response {
 ///
 /// For a project analysed from an ELF the function is `0x` and an address,
 /// the current name of a function of the project, or a symbol of the
-/// image; see `elf_project_function` for where it ends.
+/// image; see `elf_project_function` for where it ends. For a Mach-O
+/// project it is `0x` and an address or a symbol of the image; see
+/// `MachoFunction` for where it ends.
 async fn project_pseudocode(
     State(state): State<AppState>,
     Path((project_id, function)): Path<(String, String)>,
@@ -1049,8 +1146,9 @@ async fn project_pseudocode(
             .into_response());
         }
     };
-    check_macho_function(image, project_function_target(&function))?;
-    let decompiled = crate::decompile_project_function(image, &function).map_err(|error| {
+    let sized = MachoFunction::new(image, project_function_target(&function), Some(&project_id))?;
+    let sized = fit_macho_function(image, sized)?;
+    let decompiled = sized.decompile(image, &function).map_err(|error| {
         let status = if matches!(error.code, "function_not_found" | "symbol_not_found") {
             StatusCode::NOT_FOUND
         } else {
@@ -1153,7 +1251,18 @@ fn elf_project_function(
     // starts are those of `decompile --all`: a function with a name or
     // with a stored bound.
     let bounds = stored_bounds(&store)?;
-    let bound = bounds.get(&start).map(|end| {
+    let bound = bound_and_next_start(&functions, &bounds, start);
+    image::elf_function(image, start, bound).map_err(lift_failure)
+}
+
+/// The stored bound of the function at `start`, if it has one: its
+/// exclusive end, and the next function start above `start`, if any.
+fn bound_and_next_start(
+    functions: &[damsel_project::FunctionSummary],
+    bounds: &std::collections::BTreeMap<u64, u64>,
+    start: u64,
+) -> Option<(u64, Option<u64>)> {
+    bounds.get(&start).map(|end| {
         let next = functions
             .iter()
             .filter(|function| function.name.is_some())
@@ -1162,8 +1271,20 @@ fn elf_project_function(
             .filter(|address| *address > start)
             .min();
         (*end, next)
-    });
-    image::elf_function(image, start, bound).map_err(lift_failure)
+    })
+}
+
+/// `bound_and_next_start` for the function at `start` of a project. The
+/// starts are those of `elf_project_function`: a function with a name or
+/// with a stored bound.
+fn project_bound(project_id: &str, start: u64) -> Result<Option<(u64, Option<u64>)>, ApiError> {
+    let store = project_store(project_id)?;
+    let bounds = stored_bounds(&store)?;
+    if !bounds.contains_key(&start) {
+        return Ok(None);
+    }
+    let functions = damsel_project::function_summaries(&store).map_err(store_failure)?;
+    Ok(bound_and_next_start(&functions, &bounds, start))
 }
 
 /// The stored bounds of a project's functions: the exclusive end by start
@@ -1206,17 +1327,9 @@ async fn project_cfg(
             return Ok(Json(cfg_payload(&function, &lifted)).into_response());
         }
     };
-    check_macho_function(image, project_function_target(&function))?;
-    let request = damsel_core::DisassemblyRequestV2 {
-        target: project_function_target(&function),
-        range: None,
-        limit: damsel_core::DisassemblyLimit::Unlimited,
-        options: damsel_core::DisassemblyOptions {
-            include_annotations: false,
-            include_value_flow: false,
-        },
-    };
-    let result = damsel_macho::disassemble_v2(image, &request)
+    let sized = MachoFunction::new(image, project_function_target(&function), Some(&project_id))?;
+    let sized = fit_macho_function(image, sized)?;
+    let result = damsel_macho::disassemble_v2(image, &sized.request(None))
         .map_err(|_| ApiError::not_found("function_not_found", function.clone()))?;
     if result.instructions.is_empty() {
         return Err(ApiError::not_found("function_not_found", function));
@@ -1236,29 +1349,209 @@ fn project_function_target(function: &str) -> damsel_core::DisassemblyTarget {
         .unwrap_or_else(|| damsel_core::DisassemblyTarget::Symbol(function.to_string()))
 }
 
+/// The function of a Mach-O image that a target of the pseudocode and cfg
+/// routes names, and where it ends.
+///
+/// 1. A symbol: the engine's window for the symbol (`disassemble_v2`): its
+///    size, else up to the next defined symbol of its section, else to the
+///    end of the section.
+/// 2. An address where a defined symbol starts: that same window (see
+///    `macho_symbol_window`), so a function is the same by its name and by
+///    its start address. A stored bound is not asked: a bound of an older
+///    analysis ends at the first return.
+/// 3. In a project, any other address where a function with a stored
+///    bound starts: as on ELF (`image::elf_function`), at the next
+///    function start or the end of the section, or at the end of the
+///    bound if that is further; and at the end of the bound where the
+///    function is over the limits that way (`fit_macho_function`).
+/// 4. Any other address: the engine's window for an address, the rest of
+///    its section.
+struct MachoFunction {
+    target: damsel_core::DisassemblyTarget,
+    /// The symbol that starts at an address target (2): the name the
+    /// function's pseudocode is rendered with.
+    symbol: Option<String>,
+    /// The length in bytes of a function the server sizes itself (2, 3).
+    /// Without it the engine's window for the target applies (1, 4).
+    length: Option<u64>,
+    /// The length to the end of a stored bound that ends before `length`
+    /// does (3).
+    bound_length: Option<u64>,
+}
+
+impl MachoFunction {
+    /// The function `target` names; `project_id` for a project route.
+    fn new(
+        image: &BinaryImage,
+        target: damsel_core::DisassemblyTarget,
+        project_id: Option<&str>,
+    ) -> Result<Self, ApiError> {
+        let mut function = Self {
+            target,
+            symbol: None,
+            length: None,
+            bound_length: None,
+        };
+        let damsel_core::DisassemblyTarget::Address(start) = function.target else {
+            return Ok(function);
+        };
+        let Some(section) = image.containing_section(start) else {
+            return Ok(function);
+        };
+        if let Some((symbol, length)) = macho_symbol_window(image, section, start) {
+            function.symbol = Some(symbol.name.clone());
+            function.length = Some(length);
+        } else if let Some(project_id) = project_id
+            && let Some((bound_end, next_start)) = project_bound(project_id, start)?
+        {
+            let section_end = section.address.saturating_add(section.size);
+            let end = bound_end.max(next_start.map_or(section_end, |next| next.min(section_end)));
+            function.length = Some(end.saturating_sub(start));
+            function.bound_length = (bound_end < end).then(|| bound_end.saturating_sub(start));
+        }
+        Ok(function)
+    }
+
+    /// The start and the length in bytes of a function the server sizes
+    /// itself.
+    fn window(&self) -> Option<(u64, usize)> {
+        match (&self.target, self.length) {
+            (damsel_core::DisassemblyTarget::Address(start), Some(length)) => {
+                Some((*start, usize::try_from(length).unwrap_or(usize::MAX)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The function decompiled as the decompile command does it: its
+    /// pseudocode, or the error of the command. `selector` is what the
+    /// request names the function with.
+    ///
+    /// A function the server sizes itself is decoded in its window only,
+    /// under the name of its symbol if it has one, also where the window
+    /// does not decode: a window shorter than an instruction is no
+    /// function, by its start address as by its name. The engine's window
+    /// for the address is the rest of the section, which nothing has
+    /// checked against the limits.
+    fn decompile(
+        &self,
+        image: &BinaryImage,
+        selector: &str,
+    ) -> Result<crate::commands::decompile::DecompiledFunction, CliRunError> {
+        match self.window() {
+            Some((start, length)) => crate::decompile_project_window(
+                image,
+                start,
+                length,
+                self.symbol.as_deref().unwrap_or(selector),
+            ),
+            None => crate::decompile_project_function(image, selector),
+        }
+    }
+
+    /// The engine request that decodes the function, without annotations;
+    /// with `cap`, at most that many instructions of it.
+    fn request(&self, cap: Option<usize>) -> damsel_core::DisassemblyRequestV2 {
+        let limit = match (self.window(), cap) {
+            // The engine takes four bytes for an instruction where it
+            // turns a count into a window, too.
+            (Some((_, length)), Some(cap)) => {
+                damsel_core::DisassemblyLimit::Bytes(length.min(cap.saturating_mul(4)))
+            }
+            (Some((_, length)), None) => damsel_core::DisassemblyLimit::Bytes(length),
+            (None, Some(cap)) => damsel_core::DisassemblyLimit::Instructions(cap),
+            (None, None) => damsel_core::DisassemblyLimit::Unlimited,
+        };
+        damsel_core::DisassemblyRequestV2 {
+            target: self.target.clone(),
+            range: None,
+            limit,
+            options: damsel_core::DisassemblyOptions {
+                include_annotations: false,
+                include_value_flow: false,
+            },
+        }
+    }
+}
+
+/// A defined symbol that starts at `start`, an address of `section`, and
+/// the length in bytes of the engine's window for a symbol there (see
+/// `damsel_macho::disassemble_v2`): its size, else up to the next defined
+/// symbol of the section, else to the end of the section, and never past
+/// the end of the section. Of several symbols at `start`, the first of the
+/// symbol table with a size, else the first. `None` where no defined
+/// symbol starts at `start`.
+fn macho_symbol_window<'a>(
+    image: &'a BinaryImage,
+    section: &damsel_core::Section,
+    start: u64,
+) -> Option<(&'a damsel_core::Symbol, u64)> {
+    let mut at_start = image
+        .symbols()
+        .iter()
+        .filter(|symbol| symbol.defined && symbol.address == start);
+    let first = at_start.next()?;
+    let symbol = match first.size {
+        0 => at_start.find(|symbol| symbol.size > 0).unwrap_or(first),
+        _ => first,
+    };
+    let section_end = section.address.saturating_add(section.size);
+    let end = match symbol.size {
+        0 => {
+            let section_name = section.full_name();
+            let mut next = section_end;
+            for candidate in image.symbols() {
+                if candidate.defined
+                    && candidate.address > start
+                    && candidate.address < next
+                    && image
+                        .containing_section(candidate.address)
+                        .is_some_and(|section| section.full_name() == section_name)
+                {
+                    next = candidate.address;
+                }
+            }
+            next
+        }
+        size => start.saturating_add(size).min(section_end),
+    };
+    Some((symbol, end.saturating_sub(start)))
+}
+
 /// Refuse a Mach-O function over the limits of `image::lift_within_limits`
 /// with `function_too_large`, before a route lifts and renders it (#277).
 /// The decode stops one instruction past the limit. `Ok(true)` is a
 /// function that decodes and is inside the limits. A target that does
 /// not decode is `Ok(false)`: the route answers its own error for it.
-fn check_macho_function(
-    image: &BinaryImage,
-    target: damsel_core::DisassemblyTarget,
-) -> Result<bool, ApiError> {
-    let request = damsel_core::DisassemblyRequestV2 {
-        target,
-        range: None,
-        limit: damsel_core::DisassemblyLimit::Instructions(image::MAX_FUNCTION_INSTRUCTIONS + 1),
-        options: damsel_core::DisassemblyOptions {
-            include_annotations: false,
-            include_value_flow: false,
-        },
-    };
+fn check_macho_function(image: &BinaryImage, function: &MachoFunction) -> Result<bool, ApiError> {
+    let request = function.request(Some(image::MAX_FUNCTION_INSTRUCTIONS + 1));
     match damsel_macho::disassemble_v2(image, &request) {
         Ok(result) => image::lift_within_limits(image.architecture(), &result.instructions)
             .map(|_| !result.instructions.is_empty())
             .map_err(lift_failure),
         Err(_) => Ok(false),
+    }
+}
+
+/// `check_macho_function` for a function that is cut at the end of its
+/// stored bound where it is over the limits and the bound ends earlier,
+/// as on ELF: a function that may be cut is better than none. Returns the
+/// function as the route decodes it. A function that does not decode is
+/// returned too: the route answers its own error for it.
+fn fit_macho_function(
+    image: &BinaryImage,
+    mut function: MachoFunction,
+) -> Result<MachoFunction, ApiError> {
+    match check_macho_function(image, &function) {
+        Err(error) if error.error.code == "function_too_large" => {
+            let Some(bound_length) = function.bound_length.take() else {
+                return Err(error);
+            };
+            function.length = Some(bound_length);
+            check_macho_function(image, &function)?;
+            Ok(function)
+        }
+        checked => checked.map(|_| function),
     }
 }
 
@@ -1417,11 +1710,20 @@ async fn project_search(
     State(_state): State<AppState>,
     Path(project_id): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
+    RawQuery(raw_query): RawQuery,
 ) -> Response {
     let db = match project_db(&project_id) {
         Ok(db) => db,
         Err(error) => return error.into_response(),
     };
+    match SearchMode::parse(query.get("mode").map(String::as_str)) {
+        Ok(SearchMode::Substring) => {}
+        Ok(SearchMode::Fuzzy) if !query_is_utf8(raw_query.as_deref()) => {
+            return bad_request("invalid_args", "the query is not valid UTF-8");
+        }
+        Ok(SearchMode::Fuzzy) => return project_fuzzy_search(&db, &query),
+        Err(error) => return error.into_response(),
+    }
     let Some(q) = query.get("q") else {
         return bad_request("invalid_args", "missing `q` parameter");
     };
@@ -1443,6 +1745,133 @@ async fn project_search(
         .map(|f| json!({ "kind": "function", "name": f.name, "address": format!("{:#x}", f.address) }))
         .collect();
     Json(json!({ "results": results, "count": results.len() })).into_response()
+}
+
+/// `search?mode=fuzzy`: the functions, symbols and imports of a project
+/// ranked by [`damsel_project::nav::fuzzy`], each with its kind, name,
+/// address (functions only), score and matched ranges:
+///
+/// ```json
+/// { "mode": "fuzzy",
+///   "results": [{ "kind": "function", "name": "malloc", "address": "0x..",
+///                 "score": 56, "ranges": [[0, 1], [2, 3], [5, 6]] }],
+///   "count": 1, "total": 1, "truncated": false }
+/// ```
+///
+/// `ranges` are `[start, end)` positions of the matched characters in
+/// `name`, counted in Unicode scalar values: not bytes, not UTF-16 code
+/// units (see [`damsel_project::nav::fuzzy`]). `total` counts every
+/// match; `limit` (default 50, at most 500) cuts the list. Equal scores
+/// order by the shorter name, the name, the kind, the address.
+///
+/// The work is bounded: the query has at most 128 characters and must be
+/// UTF-8 (else 400), a name is matched on its first 1024 characters, and
+/// at most 2^20 names are matched, the first in kind, name and address
+/// order; `truncated` says that a project has more.
+///
+/// The names come from the navigation index when it matches the project,
+/// else from the facts, with the same answer; this route never builds or
+/// writes the index.
+fn project_fuzzy_search(db: &std::path::Path, query: &HashMap<String, String>) -> Response {
+    let limit = match query.get("limit").map(|text| text.parse::<usize>()) {
+        None => None,
+        Some(Ok(limit)) => Some(limit),
+        Some(Err(_)) => return bad_request("invalid_args", "invalid `limit`"),
+    };
+    let mut matcher = match fuzzy_matcher(query.get("q").map_or("", String::as_str)) {
+        Ok(matcher) => matcher,
+        Err(error) => return error.into_response(),
+    };
+    let names = if matcher.is_empty() {
+        Vec::new()
+    } else {
+        let Ok(store) =
+            damsel_project::open_store(db, damsel_project::Create::Existing, &open_meta())
+        else {
+            return unknown_project().into_response();
+        };
+        let indexed = match damsel_project::nav::open_fresh(&store) {
+            Ok(Ok(nav)) => indexed_names(&nav).ok(),
+            Ok(Err(_)) | Err(_) => None,
+        };
+        match indexed {
+            Some(names) => names,
+            None => match scanned_names(&store) {
+                Ok(names) => names,
+                Err(_) => return internal_error("store_error", "failed to read facts"),
+            },
+        }
+    };
+    // More names than one search reads: the index and the facts list
+    // them in different orders, so a common order decides which are read.
+    let mut names = names;
+    if names.len() > damsel_project::nav::fuzzy::MAX_RANK_NAMES {
+        names.sort_unstable();
+        names.dedup();
+    }
+    let (mut answer, hits) = fuzzy_rank(
+        &mut matcher,
+        names
+            .iter()
+            .map(|(kind, name, address)| (name.as_str(), (Some(*kind), *address))),
+        fuzzy_limit(limit),
+    );
+    let results: Vec<_> = hits
+        .into_iter()
+        .map(|hit| {
+            let (kind, address) = hit.tag;
+            json!({
+                "kind": kind.map(|kind| kind.as_str()),
+                "name": hit.name,
+                "address": address.map(|address| format!("{address:#x}")),
+                "score": hit.score,
+                "ranges": hit.ranges,
+            })
+        })
+        .collect();
+    answer.insert("results".into(), json!(results));
+    Json(answer).into_response()
+}
+
+/// A searchable name of a project: its kind, text and, for a function,
+/// address.
+type ProjectName = (damsel_project::nav::NameKind, String, Option<u64>);
+
+/// The function, symbol and import names of the navigation index.
+fn indexed_names(
+    nav: &damsel_project::nav::Nav,
+) -> Result<Vec<ProjectName>, damsel_project::StoreError> {
+    use damsel_project::nav::NameKind;
+    Ok(nav
+        .names(None, None, usize::MAX)?
+        .into_iter()
+        .filter(|row| row.kind != NameKind::Section)
+        .map(|row| (row.kind, row.name, row.address))
+        .collect())
+}
+
+/// The names [`indexed_names`] lists, from the facts: the current name
+/// of each function, and the object key of each symbol and import.
+fn scanned_names(
+    store: &damsel_project::StoreHandle,
+) -> Result<Vec<ProjectName>, damsel_project::StoreError> {
+    use damsel_project::nav::NameKind;
+    let mut names: Vec<ProjectName> = damsel_project::function_summaries(store)?
+        .into_iter()
+        .filter_map(|f| Some((NameKind::Function, f.name?, Some(f.address))))
+        .collect();
+    for fact in damsel_project::ProjectStore::facts_of_kinds(store, &["symbol", "import"])? {
+        let Some(object) = &fact.object_id else {
+            continue;
+        };
+        let kind = match (fact.kind.as_str(), object.kind()) {
+            ("symbol", "symbol") => NameKind::Symbol,
+            ("import", "import") => NameKind::Import,
+            _ => continue,
+        };
+        names.push((kind, object.key().to_string(), None));
+    }
+    Ok(names)
 }
 
 /// The most characters of a string's text the strings route answers.
@@ -2148,7 +2577,7 @@ async fn project_summary(
     let Some(source) = sources.first() else {
         return not_found("project_not_found", "project has no sources");
     };
-    match damsel_decomp::summarize_named(&store, source.source_id, &function) {
+    match damsel_decomp::summarize_named_indexed(&store, source.source_id, &function) {
         Ok(report) => Json(json!({ "summary": serde_json::to_value(&report).unwrap_or_default() }))
             .into_response(),
         Err(e) => not_found("function_not_found", &e.to_string()),
@@ -2826,12 +3255,51 @@ fn image_payload(image_id: &str, file_name: &str, image: &BinaryImage) -> serde_
     })
 }
 
+/// GET /api/images/{id}/symbols?q=&limit=&mode= — the symbol names of an
+/// image that match `q`.
+///
+/// Without `mode` (or with `mode=substring`): the names that contain `q`
+/// without regard to ASCII case, names that start with it first, then in
+/// lower-case order; `limit` is 20 by default, at most 50. The answer is
+/// `{ "symbols": ["name", ..] }`.
+///
+/// With `mode=fuzzy`: the names `q` is a subsequence of, ranked by
+/// [`damsel_project::nav::fuzzy`]; `limit` is 50 by default, at most 500:
+///
+/// ```json
+/// { "mode": "fuzzy",
+///   "symbols": [{ "name": "malloc", "score": 56,
+///                 "ranges": [[0, 1], [2, 3], [5, 6]] }],
+///   "count": 1, "total": 1, "truncated": false }
+/// ```
+///
+/// `ranges` are `[start, end)` positions of the matched characters in
+/// `name`, counted in Unicode scalar values: not bytes, not UTF-16 code
+/// units. Equal scores order by the shorter name, then by name. `total`
+/// counts every distinct match. The work is bounded as for
+/// `project_fuzzy_search`; of more than 2^20 symbols the first in symbol
+/// table order are matched and `truncated` is true.
 async fn symbol_suggestions(
     State(state): State<AppState>,
     Path(image_id): Path<String>,
     Query(query): Query<SymbolQuery>,
+    RawQuery(raw_query): RawQuery,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let stored = lookup_image(&state, &image_id)?;
+    if SearchMode::parse(query.mode.as_deref())? == SearchMode::Fuzzy {
+        if !query_is_utf8(raw_query.as_deref()) {
+            return Err(CliRunError::invalid_args("the query is not valid UTF-8").into());
+        }
+        let mut matcher = fuzzy_matcher(query.q.as_deref().unwrap_or_default())?;
+        let names = stored.image.symbol_names().map(|name| (name, (None, None)));
+        let (mut answer, hits) = fuzzy_rank(&mut matcher, names, fuzzy_limit(query.limit));
+        let symbols: Vec<_> = hits
+            .into_iter()
+            .map(|hit| json!({ "name": hit.name, "score": hit.score, "ranges": hit.ranges }))
+            .collect();
+        answer.insert("symbols".into(), json!(symbols));
+        return Ok(Json(answer.into()));
+    }
     let needle = query.q.unwrap_or_default().trim().to_string();
     let limit = query.limit.unwrap_or(20).clamp(1, 50);
     if needle.is_empty() {
@@ -2863,11 +3331,14 @@ async fn symbol_suggestions(
 ///
 /// For an ELF image the function ends with its symbol, and `window.from`
 /// tells which symbol is meant when several addresses have the name; see
-/// `image::elf_target_function`.
+/// `image::elf_target_function`. For a Mach-O image see `MachoFunction`.
+///
+/// Returns the function, and for a Mach-O address where a symbol starts
+/// the name of that symbol: the function's name in its pseudocode.
 fn lift_image_function(
     stored: &StoredImageHandle,
     request: &DisasmApiRequest,
-) -> Result<damsel_decomp::IrFunction, ApiError> {
+) -> Result<(damsel_decomp::IrFunction, Option<String>), ApiError> {
     let image = match &*stored.image {
         ServedImage::MachO(image) => image,
         ServedImage::Elf(image) => {
@@ -2877,6 +3348,7 @@ fn lift_image_function(
                 &request.target.value,
                 request.window.from,
             )
+            .map(|lifted| (lifted, None))
             .map_err(lift_failure);
         }
     };
@@ -2900,32 +3372,36 @@ fn lift_image_function(
             .map(damsel_core::DisassemblyTarget::Address),
         None => Some(damsel_core::DisassemblyTarget::Symbol(selector.clone())),
     };
-    let decodes = match checked {
-        Some(target) => check_macho_function(image, target)?,
+    let checked = match checked {
+        Some(target) => Some(MachoFunction::new(image, target, None)?),
+        None => None,
+    };
+    let decodes = match &checked {
+        Some(checked) => check_macho_function(image, checked)?,
         None => false,
     };
     if !decodes {
         // The error of the decompile command for this selector. For a
         // function that decodes inside the limits the command would only
         // render pseudocode that both routes drop.
-        crate::decompile_project_function(image, &selector).map_err(lift_failure)?;
+        match &checked {
+            Some(checked) => checked.decompile(image, &selector),
+            None => crate::decompile_project_function(image, &selector),
+        }
+        .map_err(lift_failure)?;
     }
     // Lift for the IR function: the pseudocode and the CFG need blocks.
-    let request_v2 = damsel_core::DisassemblyRequestV2 {
-        target: match request.target.kind {
-            TargetKind::Address => damsel_core::DisassemblyTarget::Address(
-                parse_address(&request.target.value).unwrap_or_default(),
-            ),
-            _ => damsel_core::DisassemblyTarget::Symbol(request.target.value.clone()),
-        },
-        range: None,
-        limit: damsel_core::DisassemblyLimit::Unlimited,
-        options: damsel_core::DisassemblyOptions {
-            include_annotations: false,
-            include_value_flow: false,
-        },
+    let target = match request.target.kind {
+        TargetKind::Address => damsel_core::DisassemblyTarget::Address(
+            parse_address(&request.target.value).unwrap_or_default(),
+        ),
+        _ => damsel_core::DisassemblyTarget::Symbol(request.target.value.clone()),
     };
-    let result = damsel_macho::disassemble_v2(image, &request_v2)
+    let sized = match checked {
+        Some(checked) if checked.target == target => checked,
+        _ => MachoFunction::new(image, target, None)?,
+    };
+    let result = damsel_macho::disassemble_v2(image, &sized.request(None))
         .map_err(|_| ApiError::not_found("function_not_found", request.target.value.clone()))?;
     if result.instructions.is_empty() {
         return Err(ApiError::not_found(
@@ -2933,7 +3409,9 @@ fn lift_image_function(
             request.target.value.clone(),
         ));
     }
-    image::lift_within_limits(image.architecture(), &result.instructions).map_err(lift_failure)
+    image::lift_within_limits(image.architecture(), &result.instructions)
+        .map(|lifted| (lifted, sized.symbol))
+        .map_err(lift_failure)
 }
 
 /// POST /api/images/{id}/decompile — pseudocode for an uploaded image
@@ -2945,8 +3423,9 @@ async fn decompile_image(
 ) -> Result<Response, ApiError> {
     let stored = lookup_image(&state, &image_id)?;
     let selector = request.target.value.clone();
-    let lifted = lift_image_function(&stored, &request)?;
-    let pseudocode = damsel_decomp::render_pseudocode(&lifted, Some(&selector));
+    let (lifted, symbol) = lift_image_function(&stored, &request)?;
+    let name = symbol.as_deref().unwrap_or(&selector);
+    let pseudocode = damsel_decomp::render_pseudocode(&lifted, Some(name));
     Ok(Json(json!({
         "function": selector,
         "unknownCount": lifted.unknown_count,
@@ -2964,7 +3443,7 @@ async fn cfg_image(
 ) -> Result<Response, ApiError> {
     let stored = lookup_image(&state, &image_id)?;
     let selector = request.target.value.clone();
-    let lifted = lift_image_function(&stored, &request)?;
+    let (lifted, _) = lift_image_function(&stored, &request)?;
     Ok(Json(cfg_payload(&selector, &lifted)).into_response())
 }
 

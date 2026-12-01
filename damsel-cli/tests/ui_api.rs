@@ -2419,3 +2419,107 @@ fn ui_project_callgraph_same_in_every_index_state() {
         );
     }
 }
+
+/// The names of a fuzzy answer's `member` rows, with their ranges.
+fn fuzzy_names(answer: &Value, member: &str) -> Vec<(String, Value)> {
+    answer[member]
+        .as_array()
+        .unwrap_or_else(|| panic!("`{member}` is a list: {answer}"))
+        .iter()
+        .map(|row| {
+            assert!(row["score"].is_i64(), "{row}");
+            (
+                row["name"].as_str().expect("name").to_string(),
+                row["ranges"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// `mode=fuzzy` on a Mach-O: the image route ranks the image's symbols
+/// and the project search route ranks the project's functions and
+/// imports, with the same answer whether the navigation index is
+/// current, missing or rebuilt. A leading `_` does not keep a name from
+/// being an exact or prefix match.
+#[test]
+fn ui_symbols_fuzzy_mach_o() {
+    let server = UiServer::spawn();
+    let client = server.client();
+    let upload = upload_fixture(&client, &server, "arm64-symbolized");
+    let image_id = upload["imageId"].as_str().expect("image id");
+    let symbols = |query: &str| {
+        let response = client
+            .get(format!(
+                "{}/api/images/{image_id}/symbols?{query}",
+                server.base_url
+            ))
+            .send()
+            .expect("symbols request");
+        assert!(response.status().is_success(), "{query}: {response:?}");
+        parse_json(response)
+    };
+    let answer = symbols("q=hlp&mode=fuzzy");
+    assert_eq!(
+        fuzzy_names(&answer, "symbols"),
+        [("_helper".to_string(), serde_json::json!([[1, 2], [3, 5]]))],
+        "{answer}"
+    );
+    let answer = symbols("q=main&mode=fuzzy");
+    assert_eq!(
+        fuzzy_names(&answer, "symbols")[0],
+        ("_main".to_string(), serde_json::json!([[1, 5]])),
+        "{answer}"
+    );
+
+    let project = XrefProject::new(
+        "fuzzy-macho",
+        "arm64-symbolized",
+        &std::fs::read(fixture("arm64-symbolized")).expect("read fixture"),
+    );
+    let answers = || {
+        ["search?q=m&mode=fuzzy", "search?q=pts&mode=fuzzy"]
+            .map(|route| project.get(&server, route))
+    };
+    let indexed = answers();
+    let names: Vec<String> = fuzzy_names(&indexed[0], "results")
+        .into_iter()
+        .map(|row| row.0)
+        .collect();
+    assert_eq!(
+        names,
+        ["_main", "__mh_execute_header", "_exported_sum"],
+        "{}",
+        indexed[0]
+    );
+    assert_eq!(indexed[0]["results"][0]["kind"], "function");
+    assert_eq!(indexed[0]["results"][0]["address"], "0x1000004b8");
+    // `_puts` (a run after `_`) before the scattered `_exported_sum`.
+    assert_eq!(
+        indexed[1]["results"][0],
+        serde_json::json!({
+            "kind": "import", "name": "_puts", "address": null,
+            "score": indexed[1]["results"][0]["score"], "ranges": [[1, 2], [3, 5]],
+        })
+    );
+    assert_eq!(
+        fuzzy_names(&indexed[1], "results")[1],
+        (
+            "_exported_sum".to_string(),
+            serde_json::json!([[3, 4], [6, 7], [10, 11]])
+        ),
+        "{}",
+        indexed[1]
+    );
+    assert_eq!(indexed[1]["total"], 2, "{}", indexed[1]);
+    assert_eq!(indexed[1]["truncated"], false, "{}", indexed[1]);
+    assert_eq!(answer["truncated"], false, "{answer}");
+    project.remove_index();
+    assert_eq!(answers(), indexed, "no index");
+    assert!(
+        !project.index_file().exists(),
+        "the route does not create the index"
+    );
+    let report = project.cli(&["--format", "json", "index"]);
+    assert!(report.contains("\"rebuilt\""), "{report}");
+    assert_eq!(answers(), indexed, "rebuilt index");
+}

@@ -15,5 +15,5 @@ use commands::common::{
     CliRunError, ProjectImageSource, is_elf_file, load_project_image, map_macho_error,
     parse_address, project_image_source, resolve_project_dir,
 };
-use commands::decompile::decompile_project_function;
+use commands::decompile::{decompile_project_function, decompile_project_window};
 use commands::disasm::{DisasmFlagArgs, execute_disassembly};
