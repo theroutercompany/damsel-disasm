@@ -779,21 +779,158 @@ fn bounds_sharing_a_start_use_the_widest_like_the_call_graph() {
 }
 
 #[test]
-fn an_index_built_inside_a_rolled_back_batch_is_not_fresh_afterwards() {
+fn a_build_inside_an_open_batch_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let (_, mut store) = project(dir.path());
-    drop(nav::open(&store).unwrap());
+    let (held, _) = nav::open(&store).unwrap();
 
     store.begin_batch().unwrap();
+    // Nothing written yet: the index still matches and opens.
+    assert_eq!(nav::open(&store).unwrap().1, NavStatus::Fresh);
     rename(&mut store, "function:0x1000", "ghost");
-    drop(nav::open(&store).unwrap());
+    // A build now would put uncommitted rows into the shared file.
+    assert!(nav::open(&store).is_err());
+    assert!(nav::rebuild(&store).is_err());
+    assert_eq!(name_at(&held, 0x1000).as_deref(), Some("_fn_alloc_00"));
     store.rollback_batch().unwrap();
+    assert_eq!(name_at(&held, 0x1000).as_deref(), Some("_fn_alloc_00"));
 
     // The next committed write reuses the rolled-back event number.
     rename(&mut store, "function:0x1100", "kept");
     let (index, _) = nav::open(&store).unwrap();
     assert_eq!(name_at(&index, 0x1000).as_deref(), Some("_fn_alloc_00"));
     assert_eq!(name_at(&index, 0x1100).as_deref(), Some("kept"));
+}
+
+fn second_source(store: &mut StoreHandle, label: &str) -> i64 {
+    store
+        .add_source(SourceRecord {
+            source_id: 0,
+            kind: AnalysisSourceKind::MachOImage,
+            label: Some(label.to_string()),
+            content_hash: Some(label.to_string()),
+            parent_source_id: None,
+            address_spaces: vec![AddressSpaceId::new(damsel_project::names::IMAGE_VMADDR)],
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_function_row_shows_the_widest_bound_whatever_the_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, mut store) = project(dir.path());
+    // 0x1000 has 0x1000-0x1080 already; a wider one, then a narrower one.
+    let wide = second_source(&mut store, "wide");
+    put(
+        &mut store,
+        wide,
+        "function:0x1000",
+        "function_bound",
+        "0x1000-0x10c0|stop=return",
+    );
+    let narrow = second_source(&mut store, "narrow");
+    put(
+        &mut store,
+        narrow,
+        "function:0x1000",
+        "function_bound",
+        "0x1000-0x1040|stop=return",
+    );
+    let (index, _) = nav::open(&store).unwrap();
+    let row = index.function_at(0x1000).unwrap().unwrap();
+    assert_eq!(row.size, Some(0xc0));
+    assert_eq!(row.bound.as_deref(), Some("0x1000-0x10c0|stop=return"));
+    assert_eq!(index.function_containing(0x10a0).unwrap(), Some(0x1000));
+}
+
+#[test]
+fn a_name_on_another_spelling_survives_a_later_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, mut store) = project(dir.path());
+    drop(nav::open(&store).unwrap());
+    let spelled = ObjectId::parse("function:0x01000").unwrap();
+    put_annotation(
+        &mut store,
+        &spelled,
+        AnnotationKind::Rename,
+        "padded",
+        "tester",
+    )
+    .unwrap();
+    drop(nav::open(&store).unwrap());
+    // A tag through the usual spelling must not lose the rename.
+    put_annotation(
+        &mut store,
+        &ObjectId::parse("function:0x1000").unwrap(),
+        AnnotationKind::Tag,
+        "hot",
+        "tester",
+    )
+    .unwrap();
+    let (index, _) = nav::open(&store).unwrap();
+    let patched = name_at(&index, 0x1000);
+    drop(index);
+    assert_eq!(patched, name_at(&nav::rebuild(&store).unwrap(), 0x1000));
+    assert_eq!(patched.as_deref(), Some("padded"));
+}
+
+#[test]
+fn a_removal_that_retires_no_event_still_makes_the_index_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, mut store) = project(dir.path());
+    // An object only the second source holds, renamed there.
+    let later = second_source(&mut store, "later");
+    put(
+        &mut store,
+        later,
+        "function:0x9900",
+        "seed",
+        "function_starts",
+    );
+    rename(&mut store, "function:0x9900", "old_name");
+    // The first source comes to own it too; a second rename lands there
+    // and retires the first rename's event, whose fact stays.
+    put(&mut store, 1, "function:0x9900", "seed", "function_starts");
+    rename(&mut store, "function:0x9900", "new_name");
+    drop(nav::rebuild(&store).unwrap());
+
+    let listed = |store: &StoreHandle| -> Vec<(String, String)> {
+        let mut rows: Vec<_> = list_annotations(store)
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.object_id.as_str().to_string(), a.value))
+            .collect();
+        rows.sort();
+        rows
+    };
+    let indexed = |store: &StoreHandle| -> Vec<(String, String)> {
+        let (index, _) = nav::open(store).unwrap();
+        let mut rows: Vec<_> = index
+            .annotations()
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.object, a.value))
+            .collect();
+        rows.sort();
+        rows
+    };
+    assert_eq!(indexed(&store), listed(&store));
+    assert_eq!(listed(&store).len(), 2, "both rename facts exist");
+
+    store.begin_batch().unwrap();
+    assert!(
+        remove_annotation(
+            &mut store,
+            &ObjectId::parse("function:0x9900").unwrap(),
+            AnnotationKind::Rename,
+            "old_name",
+            "tester",
+        )
+        .unwrap()
+    );
+    store.commit_batch().unwrap();
+    assert_eq!(listed(&store).len(), 1);
+    assert_eq!(indexed(&store), listed(&store));
 }
 
 #[test]
