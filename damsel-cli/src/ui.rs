@@ -228,11 +228,17 @@ async fn project_xrefs(
         }
         .into_response();
     };
-    // The navigation index answers this from an indexed table. It is
-    // derived data: if it cannot be opened or read, the facts answer.
-    let indexed = damsel_project::nav::open(&store)
-        .and_then(|(nav, _)| indexed_xrefs_to(&nav, to_addr))
-        .ok();
+    // The navigation index answers this from an indexed table when it
+    // matches the project. `analyze` and `index` build it; this reader
+    // never does: it creates no index file, rebuilds no stale one and
+    // waits for no build, so it takes no write lock and adds no writer
+    // for a refresh of the project to meet (a refresh can still fail
+    // once while any reader has the project open, #292). A missing,
+    // stale, busy or unreadable index leaves the answer to the facts.
+    let indexed = match damsel_project::nav::open_fresh(&store) {
+        Ok(Ok(nav)) => indexed_xrefs_to(&nav, to_addr).ok(),
+        Ok(Err(_)) | Err(_) => None,
+    };
     let xrefs = match indexed {
         Some(xrefs) => xrefs,
         None => match scanned_xrefs_to(&store, to_addr) {

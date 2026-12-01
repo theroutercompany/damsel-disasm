@@ -900,7 +900,7 @@ fn ui_project_xrefs_and_strings_answers_are_pinned() {
         "count": 1,
         "xrefs": [{ "from": "0x100000488", "kind": "call", "to": "function:0x1000004a0" }],
     });
-    // Twice: the second request finds the index the first one built.
+    // Twice: a request leaves the project as it found it.
     for _ in 0..2 {
         let (status, xrefs) = get("xrefs?to=0x1000004a0");
         assert!(status.is_success());
