@@ -147,5 +147,44 @@ fn non_manglings_have_no_reading() {
         ("$sSCTMn", None),
         ("_$s", None),
         ("_main", None),
+        // Cut-off manglings that the demangler reads as a bare word.
+        ("_$s4main3foo", None),
+        ("_$s4main", None),
     ]);
+}
+
+/// An extension member is declared in the extending module, not in the
+/// module of the type it extends (`So` is the Objective-C import module
+/// `__C`, never `Swift`). The reading says so as Swift prints it.
+#[test]
+fn extension_members_name_their_module() {
+    check(&[
+        (
+            "_$sSo6UIViewC5MyAppE5shakeyyF",
+            Some("(extension in MyApp):__C.UIView.shake() -> ()"),
+        ),
+        (
+            "_$sSi4mainE3fooyyF",
+            Some("(extension in main):Swift.Int.foo() -> ()"),
+        ),
+    ]);
+    let read = swift::demangle("_$sSo6UIViewC5MyAppE5shakeyyF").unwrap();
+    assert_ne!(read.module, "Swift");
+    assert!(read.is_thunk, "not a plain declaration of UIView");
+}
+
+/// Async resume partials and merged functions are not the function they
+/// come from, though Swift's short form prints only its name.
+#[test]
+fn hidden_markers_are_not_plain_declarations() {
+    for mangled in [
+        "_$s4main3fooyyYaFTQ0_",
+        "_$s4main3fooyyYaFTY0_",
+        "_$s4main3fooyyFTm",
+    ] {
+        let read = swift::demangle(mangled).unwrap();
+        assert!(read.is_thunk, "{mangled}");
+        assert_ne!(read.display, "main.foo", "{mangled}");
+    }
+    check(&[("_$s4main3fooyyFTm", Some("merged main.foo() -> ()"))]);
 }
