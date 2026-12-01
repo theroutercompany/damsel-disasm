@@ -428,26 +428,229 @@ fn refresh_refuses_an_unknown_file_beside_the_index() {
     }
 }
 
-#[test]
-fn refresh_refuses_an_index_without_a_store() {
-    let (_dir, target) = macho_target("guard-no-store");
+/// Name and size of every entry of `dir`, sorted by name.
+fn dir_listing(dir: &Path) -> Vec<(String, u64)> {
+    let mut entries: Vec<(String, u64)> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            (name, entry.metadata().unwrap().len())
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+/// The bytes of a navigation index as `analyze` leaves it: a project is
+/// analyzed in a directory of its own and its `nav.db` is read once the
+/// command has closed it.
+fn real_index_bytes(name: &str) -> Vec<u8> {
+    let (_dir, target) = macho_target(name);
+    analyze(&target, &[]);
+    let project = project_of(&target);
+    assert!(
+        !project.join("nav.db-wal").exists(),
+        "the index is not folded into nav.db"
+    );
+    let bytes = std::fs::read(project.join("nav.db")).unwrap();
+    assert!(bytes.starts_with(b"SQLite format 3\0"));
+    bytes
+}
+
+/// A project directory built by hand beside a copy of the fixture: no
+/// `analyze` has run in it.
+fn hand_built_project(name: &str, files: &[(&str, &[u8])]) -> (ScratchDir, PathBuf, PathBuf) {
+    let (dir, target) = macho_target(name);
     let project = project_of(&target);
     std::fs::create_dir(&project).unwrap();
-    std::fs::write(project.join("nav.db"), b"").unwrap();
-    std::fs::write(project.join("nav.db-wal"), b"").unwrap();
+    for (file, bytes) in files {
+        std::fs::write(project.join(file), bytes).unwrap();
+    }
+    (dir, target, project)
+}
 
+/// `analyze --refresh` succeeds and the project then lists its functions.
+fn assert_refresh_rebuilds(target: &Path, project: &Path, state: &str) {
     let out = damsel()
         .arg("analyze")
-        .arg(&target)
+        .arg(target)
         .arg("--refresh")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert!(out.status.success(), "{state}: {}", error_text(&out));
+    let out = damsel()
+        .arg("functions")
+        .arg(project)
+        .arg("--format")
+        .arg("json")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{state}: {}", error_text(&out));
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(body["count"].as_u64().unwrap() > 0, "{state}: {body}");
+    assert_index_matches_store(project);
+}
+
+/// `analyze --refresh` answers `not_a_project` and leaves every file of
+/// the directory as it was, byte for byte.
+fn assert_refresh_refuses(target: &Path, project: &Path, state: &str) {
+    let before: Vec<(String, Vec<u8>)> = dir_listing(project)
+        .into_iter()
+        .map(|(name, _)| {
+            let bytes = std::fs::read(project.join(&name)).unwrap();
+            (name, bytes)
+        })
+        .collect();
+    let out = damsel()
+        .arg("analyze")
+        .arg(target)
+        .arg("--refresh")
+        .output()
+        .unwrap();
     let text = error_text(&out);
-    assert!(text.contains("not_a_project"), "got: {text}");
-    assert!(text.contains("holds no damsel project.db"), "got: {text}");
-    assert!(project.join("nav.db").exists(), "nav.db was deleted");
-    assert!(!project.join("project.db").exists());
+    assert_eq!(out.status.code(), Some(1), "{state}: {text}");
+    assert!(text.contains("error [not_a_project]"), "{state}: {text}");
+    let after: Vec<(String, Vec<u8>)> = dir_listing(project)
+        .into_iter()
+        .map(|(name, _)| {
+            let bytes = std::fs::read(project.join(&name)).unwrap();
+            (name, bytes)
+        })
+        .collect();
+    assert!(after == before, "{state}: the directory changed");
+}
+
+/// What a reader that raced a refresh leaves: an index of the deleted
+/// project beside an empty `project.db`. The next refresh takes the
+/// directory back.
+#[test]
+fn refresh_replaces_an_index_beside_an_empty_store() {
+    let index = real_index_bytes("orphan-empty-store-src");
+    let (_dir, target, project) = hand_built_project(
+        "orphan-empty-store",
+        &[("project.db", b""), ("nav.db", &index)],
+    );
+    assert_refresh_rebuilds(&target, &project, "index beside an empty store");
+}
+
+/// The same index with no `project.db` at all.
+#[test]
+fn refresh_replaces_an_index_without_a_store() {
+    let index = real_index_bytes("orphan-no-store-src");
+    let (_dir, target, project) = hand_built_project("orphan-no-store", &[("nav.db", &index)]);
+    assert_refresh_rebuilds(&target, &project, "index without a store");
+}
+
+/// Both states again with the index's three side files, which belong to
+/// the index beside them whatever they hold.
+#[test]
+fn refresh_replaces_an_orphan_index_with_its_side_files() {
+    let index = real_index_bytes("orphan-side-src");
+    for store in [None, Some(&b""[..])] {
+        let mut files: Vec<(&str, &[u8])> = vec![
+            ("nav.db", &index),
+            ("nav.db-wal", b"log"),
+            ("nav.db-shm", b"shared"),
+            ("nav.db-journal", b"journal"),
+        ];
+        files.extend(store.map(|bytes| ("project.db", bytes)));
+        let state = format!("index and side files, store: {store:?}");
+        let (_dir, target, project) = hand_built_project("orphan-side", &files);
+        assert_refresh_rebuilds(&target, &project, &state);
+    }
+}
+
+/// An index file that a build created and never wrote to holds nothing.
+/// Beside it only side files without data of their own are taken: the
+/// rebuildable `-shm`, and an empty `-wal` or `-journal`.
+#[test]
+fn refresh_replaces_an_empty_index_file() {
+    for store in [None, Some(&b""[..])] {
+        for side in [false, true] {
+            let mut files: Vec<(&str, &[u8])> = vec![("nav.db", b"")];
+            if side {
+                files.extend([
+                    ("nav.db-wal", &b""[..]),
+                    ("nav.db-shm", b"shared"),
+                    ("nav.db-journal", b""),
+                ]);
+            }
+            files.extend(store.map(|bytes| ("project.db", bytes)));
+            let state = format!("empty nav.db, side files: {side}, store: {store:?}");
+            let (_dir, target, project) = hand_built_project("orphan-empty-index", &files);
+            assert_refresh_rebuilds(&target, &project, &state);
+        }
+    }
+}
+
+/// A `nav.db` that is not a navigation index is a file damsel did not
+/// write: beside an empty store, and beside none, the directory is refused
+/// and the file is intact. So is a write-ahead log with content beside an
+/// index file that holds nothing: the log cannot be told from another
+/// program's.
+#[test]
+fn refresh_refuses_a_foreign_index_file() {
+    // A valid SQLite database that is not an index: a project store.
+    let store_bytes = {
+        let (_dir, target) = macho_target("foreign-src");
+        analyze(&target, &[]);
+        std::fs::read(project_of(&target).join("project.db")).unwrap()
+    };
+    assert!(store_bytes.starts_with(b"SQLite format 3\0"));
+    let garbage = [0xAAu8; 8192];
+    let foreign: [(&str, Vec<(&str, &[u8])>); 5] = [
+        ("a few other bytes", vec![("nav.db", b"index")]),
+        ("two pages of other bytes", vec![("nav.db", &garbage)]),
+        ("another database", vec![("nav.db", &store_bytes)]),
+        (
+            "a log with content beside an empty nav.db",
+            vec![("nav.db", b""), ("nav.db-wal", b"log")],
+        ),
+        (
+            "a journal with content and no nav.db",
+            vec![("nav.db-journal", b"journal")],
+        ),
+    ];
+    for (what, files) in &foreign {
+        for store in [None, Some(&b""[..])] {
+            let mut files = files.clone();
+            files.extend(store.map(|bytes| ("project.db", bytes)));
+            let state = format!("{what}, store: {store:?}");
+            let (_dir, target, project) = hand_built_project("foreign", &files);
+            assert_refresh_refuses(&target, &project, &state);
+        }
+    }
+}
+
+/// A `nav.db` that is a link is never read through or deleted here, even
+/// when it points at a real index.
+#[cfg(unix)]
+#[test]
+fn refresh_refuses_a_linked_index_without_a_store() {
+    let index = real_index_bytes("orphan-link-src");
+    for store in [None, Some(&b""[..])] {
+        let files: Vec<(&str, &[u8])> = store
+            .map(|bytes| ("project.db", bytes))
+            .into_iter()
+            .collect();
+        let (dir, target, project) = hand_built_project("orphan-link", &files);
+        let elsewhere = dir.join("elsewhere.db");
+        std::fs::write(&elsewhere, &index).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, project.join("nav.db")).unwrap();
+        assert_refresh_refuses(
+            &target,
+            &project,
+            &format!("linked index, store: {store:?}"),
+        );
+        assert!(
+            std::fs::symlink_metadata(project.join("nav.db"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), index);
+    }
 }
 
 #[test]
@@ -474,6 +677,154 @@ fn refresh_refuses_an_index_beside_an_empty_store() {
         project.join("project.db").exists(),
         "project.db was deleted"
     );
+}
+
+/// A read command on a directory that holds no project fails with
+/// `project_not_found` and creates nothing there: not an empty
+/// `project.db`, and no index beside one. Run on an empty directory and on
+/// one whose `project.db` has no bytes.
+#[test]
+fn read_commands_leave_a_directory_without_a_project_alone() {
+    let commands: [&[&str]; 9] = [
+        &["functions", "<dir>"],
+        &["xrefs", "<dir>", "--to", "0x100000460"],
+        &["strings", "<dir>"],
+        &["search", "<dir>", "x"],
+        &["index", "<dir>"],
+        &["index", "<dir>", "--force"],
+        &["project", "show", "<dir>"],
+        &["functions", "<dir>", "--format", "json"],
+        &["index", "<dir>", "--format", "json"],
+    ];
+    for files in [&[][..], &[("project.db", &b""[..])]] {
+        let (_dir, _target, project) = hand_built_project("no-project", files);
+        let before = dir_listing(&project);
+        for command in commands {
+            let argv: Vec<&std::ffi::OsStr> = command
+                .iter()
+                .map(|arg| match *arg {
+                    "<dir>" => project.as_os_str(),
+                    other => other.as_ref(),
+                })
+                .collect();
+            let out = damsel().args(&argv).output().unwrap();
+            let text = error_text(&out);
+            assert_eq!(out.status.code(), Some(1), "{command:?}: {text}");
+            assert!(text.contains("project_not_found"), "{command:?}: {text}");
+            assert_eq!(
+                dir_listing(&project),
+                before,
+                "{command:?} changed the directory"
+            );
+        }
+    }
+}
+
+/// `damsel index --force` opens a project, and the project's store is
+/// then taken away before the index is built, as a refresh that runs
+/// beside it does: deleted, or deleted and left as an empty `project.db`
+/// by a failed analysis. The command must fail with `project_not_found`
+/// and leave no index in a directory that holds no project; the next
+/// refresh works.
+///
+/// The order is fixed, not raced. A second project directory whose
+/// `nav.db` is a link to the first one's index is built in this process
+/// with a name display that blocks: that build holds the index's write
+/// lock. The command is started, its open of the store is seen (the
+/// store's `-shm` appears), the store is taken away, and only then is the
+/// lock released.
+#[cfg(unix)]
+#[test]
+fn index_leaves_nothing_when_the_store_goes_away() {
+    use std::sync::Mutex;
+    use std::sync::mpsc;
+
+    for empty_store in [false, true] {
+        let state = format!("store left empty: {empty_store}");
+        let (dir, target) = macho_target("index-store-gone");
+        analyze(&target, &[]);
+        let project = project_of(&target);
+        assert_eq!(
+            dir_listing(&project)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>(),
+            ["nav.db", "project.db"]
+        );
+
+        let holder_project = dir.join("holder.damsel");
+        std::fs::create_dir(&holder_project).unwrap();
+        std::fs::copy(
+            project.join("project.db"),
+            holder_project.join("project.db"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(project.join("nav.db"), holder_project.join("nav.db")).unwrap();
+        let (locked_tx, locked_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let gate = Mutex::new(Some((locked_tx, release_rx)));
+            let render = |_: &str| -> Option<String> {
+                if let Some((locked, release)) = gate.lock().unwrap().take() {
+                    locked.send(()).unwrap();
+                    let _ = release.recv_timeout(Duration::from_secs(120));
+                }
+                None
+            };
+            let display = nav::NameDisplay {
+                id: "hold",
+                render: &render,
+            };
+            let store = open_project(&holder_project);
+            drop(nav::rebuild_with(&store, &display).expect("build through the link"));
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(120))
+            .expect("the build in this process asked for no name");
+
+        let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("damsel-cli"))
+            .arg("index")
+            .arg("--force")
+            .arg(&project)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !project.join("project.db-shm").exists() {
+            assert!(
+                child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                "{state}: the command did not open the store"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // It has the store open and waits for the index.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "{state}: the command did not wait for the index"
+        );
+        for name in ["project.db", "project.db-wal", "project.db-shm"] {
+            let _ = std::fs::remove_file(project.join(name));
+        }
+        if empty_store {
+            std::fs::write(project.join("project.db"), b"").unwrap();
+        }
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        let out = child.wait_with_output().unwrap();
+        let text = error_text(&out);
+        let left: Vec<String> = dir_listing(&project)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(out.status.code(), Some(1), "{state}: {text}; left {left:?}");
+        assert!(text.contains("project_not_found"), "{state}: {text}");
+        let expected: &[&str] = if empty_store { &["project.db"] } else { &[] };
+        assert_eq!(left, expected, "{state}");
+        assert_refresh_rebuilds(&target, &project, &state);
+    }
 }
 
 /// Runs `analyze --refresh` again and again while three other processes
