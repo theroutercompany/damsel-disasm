@@ -1131,7 +1131,11 @@ fn ui_project_resolve_address_and_expr() {
     let project_id = encode_segment(&project.display().to_string());
     let url = format!("{}/api/projects/{project_id}/resolve", server.base_url);
     let resolve = |query: &[(&str, &str)]| {
-        let response = client.get(&url).query(query).send().expect("resolve request");
+        let response = client
+            .get(&url)
+            .query(query)
+            .send()
+            .expect("resolve request");
         (response.status().as_u16(), parse_json(response))
     };
     let answer = |query: &[(&str, &str)]| {
@@ -1281,11 +1285,7 @@ fn ui_project_resolve_address_and_expr() {
     // An offset that leaves the 64-bit address space.
     refused(&[("expr", "0xffffffffffffffff+1")], 400, "invalid_args");
     refused(&[("expr", "0x10-0x11")], 400, "invalid_args");
-    refused(
-        &[("expr", "_main+0xffffffffffffffff")],
-        400,
-        "invalid_args",
-    );
+    refused(&[("expr", "_main+0xffffffffffffffff")], 400, "invalid_args");
     // An expression over the length limit.
     let long = format!("_main+{}", "0".repeat(1024));
     refused(&[("expr", &long)], 400, "invalid_args");
