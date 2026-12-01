@@ -10,7 +10,7 @@
 //!
 //! Fact vocabulary (`recovery_v1`):
 //! - `function_bound` on `function:<start>` → `0xSTART-0xEND|stop=<reason>`
-//!   (`return` | `trap` | `seed_boundary` | `section_end`), confidence
+//!   (`return` | `trap` | `jump` | `seed_boundary` | `section_end`), confidence
 //!   `strong` for rank-1..5 seeds, `inferred` for rank-6 call targets.
 //! - `seed` on new rank-6 functions → `call_target`.
 //! - `function_problem` → `overlap|<other function id>|<range>`.
