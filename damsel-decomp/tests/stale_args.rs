@@ -81,8 +81,53 @@ fn arm64_register_changed_in_a_loop_is_not_the_argument_at_its_top() {
     let listing = lines.join("\n");
     // The second time round x0 holds what the loop wrote.
     assert!(has(&lines, "x3 = (x0 + 0x1);"), "{listing}");
-    // x2 is never written: it stays the argument in expressions.
+    // No read of x0 in the loop is the argument for certain.
     assert!(!listing.contains("arg0"), "{listing}");
+}
+
+#[test]
+fn arm64_loop_that_starts_inside_a_block_is_followed() {
+    #[rustfmt::skip]
+    let lines = arm64(&[
+        0x91000423, // 1000: add  x3, x1, #0x1
+        0x91000404, // 1004: add  x4, x0, #0x1
+        0xaa0403e0, // 1008: mov  x0, x4
+        0xb5ffffc2, // 100c: cbnz x2, 0x1004
+        0xd65f03c0, // 1010: ret
+    ]);
+    let listing = lines.join("\n");
+    // The branch goes back into the middle of the block; the second
+    // time round x0 holds what the loop wrote.
+    assert!(has(&lines, "x4 = (x0 + 0x1);"), "{listing}");
+}
+
+#[test]
+fn arm64_join_inside_a_block_sees_the_write_on_one_path() {
+    #[rustfmt::skip]
+    let lines = arm64(&[
+        0xb4000062, // 1000: cbz  x2, 0x100c
+        0xd28000a0, // 1004: mov  x0, #0x5
+        0x14000003, // 1008: b    0x1014
+        0x91000423, // 100c: add  x3, x1, #0x1
+        0x91000424, // 1010: add  x4, x1, #0x1
+        0xaa0003e5, // 1014: mov  x5, x0
+        0xd65f03c0, // 1018: ret
+    ]);
+    let listing = lines.join("\n");
+    assert!(has(&lines, "x5 = x0;"), "{listing}");
+}
+
+#[test]
+fn arm64_block_that_no_branch_reaches_assumes_nothing() {
+    #[rustfmt::skip]
+    let lines = arm64(&[
+        0xd65f03c0, // 1000: ret
+        0xaa0003e5, // 1004: mov  x5, x0
+        0xd65f03c0, // 1008: ret
+    ]);
+    let listing = lines.join("\n");
+    // Reached from somewhere unknown, such as a jump table.
+    assert!(has(&lines, "x5 = x0;"), "{listing}");
 }
 
 #[test]
