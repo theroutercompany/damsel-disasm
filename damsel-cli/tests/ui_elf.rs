@@ -454,41 +454,74 @@ fn shared_object_two_returns() -> Vec<u8> {
     bytes
 }
 
-/// A stored bound ends at the first return of its function. The project
-/// routes do not take it for the function's end: the pseudocode and the
-/// graph of a function with two returns hold the code after the first.
+/// The shared object with a function whose symbol has no size and whose
+/// code goes on after its only reachable return: `exported_func` returns
+/// at 0xea, and the block at 0xeb follows.
+fn shared_object_code_after_return() -> Vec<u8> {
+    let mut bytes = shared_object();
+    let code: [u8; 16] = [
+        0x85, 0xff, // 0xe8 test edi, edi
+        0xc3, // 0xea ret
+        0xb8, 0x01, 0x00, 0x00, 0x00, // 0xeb mov eax, 1
+        0xc3, // 0xf0 ret
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, // 0xf1 nop
+        0xc3, // 0xf7 ret
+    ];
+    bytes[0xe8..0xf8].copy_from_slice(&code);
+    let symbol: Vec<u8> = [0xe8u64, 15].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let at = bytes
+        .windows(symbol.len())
+        .position(|window| window == symbol)
+        .expect("the exported_func symbol");
+    bytes[at + 8..at + 16].copy_from_slice(&0u64.to_le_bytes());
+    bytes
+}
+
+/// A stored bound can end at the first return of its function: every
+/// bound of an older analysis does, and a newer one does where neither a
+/// symbol size nor a branch says that the function goes on. The project
+/// routes do not take such a bound for the function's end: the pseudocode
+/// and the graph hold the code after the first return.
 #[test]
 fn elf_project_function_runs_past_its_first_return() {
-    let scratch = Scratch::new("returns");
-    let project = scratch.analyze("two-returns", &shared_object_two_returns());
-    let server = UiServer::spawn(&["--project".as_ref(), project.as_os_str()]);
-    let id = encode_segment(&project.canonicalize().expect("project path"));
+    for (tag, bytes, after_return) in [
+        // The size of the symbol ends the function.
+        ("two-returns", shared_object_two_returns(), "0xef"),
+        // No size: the function runs to the end of its section.
+        ("no-size", shared_object_code_after_return(), "0xeb"),
+    ] {
+        let scratch = Scratch::new(tag);
+        let project = scratch.analyze(tag, &bytes);
+        let server = UiServer::spawn(&["--project".as_ref(), project.as_os_str()]);
+        let id = encode_segment(&project.canonicalize().expect("project path"));
 
-    for selector in ["exported_func", "0xe8"] {
-        let (status, cfg) = server.get(&format!("/api/projects/{id}/cfg/{selector}"));
-        assert_eq!(status, 200, "{cfg}");
-        let blocks: Vec<&str> = cfg["blocks"]
-            .as_array()
-            .expect("blocks")
-            .iter()
-            .map(|block| block["address"].as_str().expect("block address"))
-            .collect();
-        assert_eq!(blocks[0], "0xe8", "{cfg}");
-        assert!(blocks.contains(&"0xef"), "{selector}: {cfg}");
+        for selector in ["exported_func", "0xe8"] {
+            let (status, cfg) = server.get(&format!("/api/projects/{id}/cfg/{selector}"));
+            assert_eq!(status, 200, "{tag}: {cfg}");
+            let blocks: Vec<&str> = cfg["blocks"]
+                .as_array()
+                .expect("blocks")
+                .iter()
+                .map(|block| block["address"].as_str().expect("block address"))
+                .collect();
+            assert_eq!(blocks[0], "0xe8", "{tag}: {cfg}");
+            assert!(blocks.contains(&after_return), "{tag} {selector}: {cfg}");
 
-        let (status, pseudocode) = server.get(&format!("/api/projects/{id}/pseudocode/{selector}"));
-        assert_eq!(status, 200, "{pseudocode}");
-        let text: Vec<&str> = pseudocode["lines"]
-            .as_array()
-            .expect("lines")
-            .iter()
-            .map(|line| line["text"].as_str().expect("line text"))
-            .collect();
-        // `mov eax, 1` of the block after the first return.
-        assert!(
-            text.iter().any(|line| line.contains("eax = 0x1")),
-            "{selector}: {text:?}"
-        );
+            let (status, pseudocode) =
+                server.get(&format!("/api/projects/{id}/pseudocode/{selector}"));
+            assert_eq!(status, 200, "{tag}: {pseudocode}");
+            let text: Vec<&str> = pseudocode["lines"]
+                .as_array()
+                .expect("lines")
+                .iter()
+                .map(|line| line["text"].as_str().expect("line text"))
+                .collect();
+            // `mov eax, 1` of the block after the first return.
+            assert!(
+                text.iter().any(|line| line.contains("eax = 0x1")),
+                "{tag} {selector}: {text:?}"
+            );
+        }
     }
 }
 
@@ -682,8 +715,9 @@ fn elf_listing_errors_are_plain() {
     assert_eq!(body["code"], "no_file_bytes", "{body}");
 }
 
-/// A 32-bit ELF, a big-endian ELF and an ELF for another machine are
-/// refused with the reason, on upload and for `--project`.
+/// A 32-bit ELF, a big-endian ELF, an object file that is not linked and
+/// an ELF for another machine are refused with the reason, on upload and
+/// for `--project`.
 #[test]
 fn unsupported_elf_is_refused() {
     let server = UiServer::spawn(&[]);
@@ -691,12 +725,20 @@ fn unsupported_elf_is_refused() {
     class32[4] = 1;
     let mut big_endian = shared_object();
     big_endian[5] = 2;
+    let mut no_byte_order = shared_object();
+    no_byte_order[5] = 0;
+    // `e_type` 1 is ET_REL: the sections of an object file have no
+    // addresses yet.
+    let mut object_file = shared_object();
+    object_file[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
     let mut riscv = shared_object();
     riscv[0x12..0x14].copy_from_slice(&243u16.to_le_bytes());
 
     for (bytes, code, reason) in [
         (class32.clone(), "unsupported_input", "32-bit ELF"),
         (big_endian, "unsupported_input", "big-endian ELF"),
+        (no_byte_order, "unsupported_input", "unknown byte order"),
+        (object_file, "unsupported_input", "object file"),
         (riscv, "unsupported_architecture", "ELF machine 243"),
     ] {
         let (status, body) = server.upload("other.elf", bytes);
@@ -748,4 +790,367 @@ fn unsupported_elf_is_refused() {
         stderr.contains("unsupported_input") && stderr.contains("32-bit ELF"),
         "stderr: {stderr}"
     );
+}
+
+/// Where `elf_with_code` maps its code.
+const CODE_BASE: u64 = 0x10000;
+const EM_X86_64: u16 = 62;
+const EM_AARCH64: u16 = 183;
+
+/// An ELF64 with one executable `PT_LOAD` segment that maps `code` at
+/// `CODE_BASE`. With `symbols` (name, address, size) the file has `.text`
+/// over the code and a `.symtab` with those functions; with none it has
+/// no section headers.
+fn elf_with_code(machine: u16, code: &[u8], symbols: &[(&str, u64, u64)]) -> Vec<u8> {
+    const OFFSET: usize = 0x1000;
+    let words = |values: &[u64]| -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    };
+    // What follows the code, and the place and count of the section headers.
+    let mut tail = Vec::new();
+    let mut headers = (0u64, 0u16, 0u16);
+    if !symbols.is_empty() {
+        // `.text` is name 1, `.symtab` 7, `.strtab` 15, `.shstrtab` 23.
+        let shstrtab = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
+        let mut strtab = vec![0u8];
+        let mut symtab = vec![0u8; 24];
+        for (name, address, size) in symbols {
+            symtab.extend((strtab.len() as u32).to_le_bytes());
+            symtab.extend([0x12, 0]); // STB_GLOBAL | STT_FUNC
+            symtab.extend(1u16.to_le_bytes()); // in `.text`
+            symtab.extend(words(&[*address, *size]));
+            strtab.extend(name.as_bytes());
+            strtab.push(0);
+        }
+        let symtab_at = OFFSET + code.len();
+        let strtab_at = symtab_at + symtab.len();
+        let shstrtab_at = strtab_at + strtab.len();
+        let section = |name: u32, kind: u32, fields: [u64; 4], link: u32, entry: u64| {
+            let mut header = Vec::new();
+            header.extend(name.to_le_bytes());
+            header.extend(kind.to_le_bytes());
+            header.extend(words(&fields)); // flags, address, offset, size
+            header.extend(link.to_le_bytes());
+            header.extend(1u32.to_le_bytes()); // info
+            header.extend(words(&[1, entry])); // alignment, entry size
+            header
+        };
+        let size = |length: usize| length as u64;
+        headers = (size(shstrtab_at + shstrtab.len()), 5, 4);
+        tail.extend(&symtab);
+        tail.extend(&strtab);
+        tail.extend(shstrtab);
+        tail.extend([0u8; 64]);
+        tail.extend(section(
+            1,
+            1,
+            [6, CODE_BASE, size(OFFSET), size(code.len())],
+            0,
+            0,
+        ));
+        tail.extend(section(
+            7,
+            2,
+            [0, 0, size(symtab_at), size(symtab.len())],
+            3,
+            24,
+        ));
+        tail.extend(section(
+            15,
+            3,
+            [0, 0, size(strtab_at), size(strtab.len())],
+            0,
+            0,
+        ));
+        tail.extend(section(
+            23,
+            3,
+            [0, 0, size(shstrtab_at), size(shstrtab.len())],
+            0,
+            0,
+        ));
+    }
+    let (section_headers_at, section_count, names_index) = headers;
+    let mut file = b"\x7fELF\x02\x01\x01\0".to_vec();
+    file.extend([0u8; 8]);
+    file.extend(3u16.to_le_bytes()); // ET_DYN
+    file.extend(machine.to_le_bytes());
+    file.extend(1u32.to_le_bytes());
+    file.extend(words(&[CODE_BASE, 64, section_headers_at])); // entry, phoff, shoff
+    file.extend(0u32.to_le_bytes());
+    for half in [64u16, 56, 1, 64, section_count, names_index] {
+        file.extend(half.to_le_bytes());
+    }
+    // PT_LOAD, readable and executable.
+    file.extend(1u32.to_le_bytes());
+    file.extend(5u32.to_le_bytes());
+    let length = code.len() as u64;
+    file.extend(words(&[
+        OFFSET as u64,
+        CODE_BASE,
+        CODE_BASE,
+        length,
+        length,
+        0x1000,
+    ]));
+    file.resize(OFFSET, 0);
+    file.extend(code);
+    file.extend(tail);
+    file
+}
+
+/// x86_64 code of `count` blocks: `je` to the next instruction, `count - 1`
+/// times, and a `ret`.
+fn branches_x86(count: usize) -> Vec<u8> {
+    let mut code = [0x74, 0x00].repeat(count - 1);
+    code.push(0xc3);
+    code
+}
+
+/// The answer of a decompile or cfg request must come in this time. A
+/// function over the limits is refused before the work; without the
+/// limits these requests take from seconds to many minutes.
+const REFUSAL_TIME: Duration = Duration::from_secs(10);
+
+fn assert_too_large(what: &str, status: u16, body: &Value, started: Instant) {
+    assert!(
+        started.elapsed() < REFUSAL_TIME,
+        "{what}: answered after {:?}",
+        started.elapsed()
+    );
+    assert_eq!(status, 400, "{what}: {body}");
+    assert_eq!(body["code"], "function_too_large", "{what}: {body}");
+    // The message says the limits.
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("2048 blocks")),
+        "{what}: {body}"
+    );
+}
+
+/// One request must not keep the server busy for long: it serves one
+/// request at a time. A function with more code, instructions or blocks
+/// than the server decompiles is refused with `function_too_large`, at
+/// once, and the next request is answered.
+#[test]
+fn elf_function_over_the_limits_is_refused() {
+    let server = UiServer::spawn(&[]);
+    let arm64 = |word: u32, count: usize| word.to_le_bytes().repeat(count);
+    let mut pushes = [0x50].repeat(20_000); // push rax
+    pushes.push(0xc3);
+    // movabs rax, 0: ten bytes each.
+    let wide = [0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0].repeat(13_200);
+    for (what, machine, code) in [
+        ("blocks, x86_64", EM_X86_64, branches_x86(8192)),
+        // cbz x0, the next instruction
+        ("blocks, arm64", EM_AARCH64, arm64(0xb400_0020, 8192)),
+        ("instructions", EM_X86_64, pushes),
+        ("bytes", EM_X86_64, wide),
+        ("1 MiB of branches", EM_X86_64, branches_x86(1 << 19)),
+        (
+            "1 MiB of branches, arm64",
+            EM_AARCH64,
+            arm64(0xb400_0020, 1 << 18),
+        ),
+    ] {
+        let (status, image) = server.upload("dense.elf", elf_with_code(machine, &code, &[]));
+        assert_eq!(status, 200, "{what}: {image}");
+        let image_id = image["imageId"].as_str().expect("image id");
+        let target = json!({ "target": { "kind": "address", "value": "0x10000" } });
+        for route in ["decompile", "cfg"] {
+            let started = Instant::now();
+            let (status, body) = server.post(&format!("/api/images/{image_id}/{route}"), &target);
+            assert_too_large(&format!("{what}, {route}"), status, &body, started);
+            let (status, session) = server.get("/api/session");
+            assert_eq!(status, 200, "{what}, after {route}: {session}");
+        }
+    }
+
+    // A function inside the limits is still answered.
+    let (status, image) = server.upload(
+        "inside.elf",
+        elf_with_code(EM_X86_64, &branches_x86(2000), &[]),
+    );
+    assert_eq!(status, 200, "{image}");
+    let image_id = image["imageId"].as_str().expect("image id");
+    let target = json!({ "target": { "kind": "address", "value": "0x10000" } });
+    let (status, cfg) = server.post(&format!("/api/images/{image_id}/cfg"), &target);
+    assert_eq!(status, 200, "{cfg}");
+    assert_eq!(cfg["blocks"].as_array().map(Vec::len), Some(2000), "{cfg}");
+    let (status, pseudocode) = server.post(&format!("/api/images/{image_id}/decompile"), &target);
+    assert_eq!(status, 200, "{pseudocode}");
+}
+
+/// The project routes refuse a function over the limits the same way.
+#[test]
+fn elf_project_function_over_the_limits_is_refused() {
+    let code = branches_x86(8192);
+    let scratch = Scratch::new("dense");
+    let project = scratch.analyze(
+        "dense",
+        &elf_with_code(
+            EM_X86_64,
+            &code,
+            &[("dense_function", CODE_BASE, code.len() as u64)],
+        ),
+    );
+    let server = UiServer::spawn(&["--project".as_ref(), project.as_os_str()]);
+    let id = encode_segment(&project.canonicalize().expect("project path"));
+    for route in [
+        "cfg/dense_function",
+        "pseudocode/dense_function",
+        "cfg/0x10000",
+        "pseudocode/0x10000",
+    ] {
+        let started = Instant::now();
+        let (status, body) = server.get(&format!("/api/projects/{id}/{route}"));
+        assert_too_large(route, status, &body, started);
+        let (status, session) = server.get("/api/session");
+        assert_eq!(status, 200, "after {route}: {session}");
+    }
+}
+
+/// A short function with a long stretch of the section after it and no
+/// other function there. With a size for its symbol the function ends
+/// there. With none, the stretch is more than the server decompiles, and
+/// the function ends with its stored bound: a function that may be cut is
+/// better than none.
+#[test]
+fn elf_project_function_before_a_gap_is_served() {
+    // test edi, edi; je 0x10007; xor eax, eax; ret; mov eax, 1; ret
+    let function = [
+        0x85, 0xff, 0x74, 0x03, 0x31, 0xc0, 0xc3, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3,
+    ];
+    let mut code = function.to_vec();
+    code.resize(function.len() + (128 << 10), 0);
+    for (tag, size) in [("sized", function.len() as u64), ("unsized", 0)] {
+        let scratch = Scratch::new(&format!("gap-{tag}"));
+        let project = scratch.analyze(
+            "gap",
+            &elf_with_code(EM_X86_64, &code, &[("only_function", CODE_BASE, size)]),
+        );
+        let server = UiServer::spawn(&["--project".as_ref(), project.as_os_str()]);
+        let id = encode_segment(&project.canonicalize().expect("project path"));
+        for selector in ["only_function", "0x10000"] {
+            let (status, cfg) = server.get(&format!("/api/projects/{id}/cfg/{selector}"));
+            assert_eq!(status, 200, "{tag} {selector}: {cfg}");
+            let blocks: Vec<&str> = cfg["blocks"]
+                .as_array()
+                .expect("blocks")
+                .iter()
+                .map(|block| block["address"].as_str().expect("block address"))
+                .collect();
+            // Both returns, and nothing of the stretch after them.
+            assert_eq!(
+                blocks,
+                ["0x10000", "0x10004", "0x10007"],
+                "{tag} {selector}"
+            );
+            let (status, pseudocode) =
+                server.get(&format!("/api/projects/{id}/pseudocode/{selector}"));
+            assert_eq!(status, 200, "{tag} {selector}: {pseudocode}");
+            let lines = pseudocode["lines"].as_array().expect("lines");
+            assert!(lines.len() < 20, "{tag} {selector}: {} lines", lines.len());
+            assert!(
+                lines.iter().any(|line| line["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("eax = 0x1"))),
+                "{tag} {selector}: {pseudocode}"
+            );
+        }
+    }
+}
+
+/// A symbol whose value is not an address of the image (a file name, an
+/// absolute or thread-local symbol) is not a name of a place: it is not
+/// suggested, labels no row and is no listing target.
+#[test]
+fn elf_symbols_outside_the_image_are_not_names() {
+    let server = UiServer::spawn(&[]);
+    let code = [0x90, 0xc3]; // nop; ret
+    let (status, image) = server.upload(
+        "names.elf",
+        elf_with_code(
+            EM_X86_64,
+            &code,
+            &[("start_here", CODE_BASE, 2), ("prog.c", 0, 0)],
+        ),
+    );
+    assert_eq!(status, 200, "{image}");
+    let image_id = image["imageId"].as_str().expect("image id");
+    let (status, symbols) = server.get(&format!("/api/images/{image_id}/symbols?q=prog"));
+    assert_eq!(status, 200, "{symbols}");
+    assert_eq!(symbols["symbols"], json!([]));
+    let (status, symbols) = server.get(&format!("/api/images/{image_id}/symbols?q=start"));
+    assert_eq!(status, 200, "{symbols}");
+    assert_eq!(symbols["symbols"], json!(["start_here"]));
+    let (status, listing) = server.listing(image_id, "symbol", "prog.c", json!({}));
+    assert_eq!(status, 400, "{listing}");
+    assert_eq!(listing["code"], "symbol_not_found", "{listing}");
+}
+
+/// A window of an ELF listing ends like a window of a Mach-O listing.
+#[test]
+fn elf_window_ends_like_a_mach_o_window() {
+    let server = UiServer::spawn(&[]);
+
+    // arm64: an instruction that the window cuts is not listed.
+    let (status, image) = server.upload("libfake-arm64.so", shared_object_arm64());
+    assert_eq!(status, 200, "{image}");
+    let image_id = image["imageId"].as_str().expect("image id");
+    let (status, cut) = server.listing(image_id, "section", ".text", json!({ "bytes": 6 }));
+    assert_eq!(status, 200, "{cut}");
+    assert_eq!(mnemonics(&cut), ["stp"]);
+    assert_eq!(cut["decoded_bytes"], 4);
+    assert_eq!(cut["end_address"], "0xec");
+    assert_eq!(cut["window_end"], "0xee");
+    assert_eq!(cut["stop_reason"], "ByteLimitReached");
+    let (status, whole) = server.listing(image_id, "section", ".text", json!({ "bytes": 8 }));
+    assert_eq!(status, 200, "{whole}");
+    assert_eq!(mnemonics(&whole), ["stp", "bl"]);
+    assert_eq!(whole["stop_reason"], "ByteLimitReached");
+
+    // A window that reaches past the target is clipped, and says so.
+    let (status, image) = server.upload("libfake.so.1", shared_object());
+    assert_eq!(status, 200, "{image}");
+    let image_id = image["imageId"].as_str().expect("image id");
+    for (window, reason) in [
+        (json!({ "to": "0x200" }), "WindowClipped"),
+        (json!({ "bytes": 64 }), "WindowClipped"),
+        (json!({ "to": "0xf8" }), "ByteLimitReached"),
+        (json!({}), "TargetRangeEnd"),
+    ] {
+        let (status, listing) = server.listing(image_id, "section", ".text", window.clone());
+        assert_eq!(status, 200, "{window}: {listing}");
+        assert_eq!(listing["end_address"], "0xf8", "{window}");
+        assert_eq!(listing["stop_reason"], reason, "{window}");
+    }
+}
+
+/// A file that ends before its segment does: the bytes that are there
+/// are listed.
+#[test]
+fn elf_cut_short_is_listed_to_its_end() {
+    let server = UiServer::spawn(&[]);
+    let code = [0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3]; // push; mov; pop; ret
+    let mut bytes = elf_with_code(EM_X86_64, &code, &[]);
+    // `p_filesz` and `p_memsz` of the one segment say 0x100 bytes.
+    bytes[0x60..0x68].copy_from_slice(&0x100u64.to_le_bytes());
+    bytes[0x68..0x70].copy_from_slice(&0x100u64.to_le_bytes());
+    let (status, image) = server.upload("cut.elf", bytes);
+    assert_eq!(status, 200, "{image}");
+    let image_id = image["imageId"].as_str().expect("image id");
+    let (status, listing) = server.listing(image_id, "section", "load@0x10000", json!({}));
+    assert_eq!(status, 200, "{listing}");
+    assert_eq!(mnemonics(&listing), ["push", "mov", "pop", "ret"]);
+    assert_eq!(listing["stop_reason"], "InputExhausted");
+    let (status, hex) = server.get(&format!(
+        "/api/images/{image_id}/hex?address=0x10000&length=64"
+    ));
+    assert_eq!(status, 200, "{hex}");
+    assert_eq!(base64_decode(hex["data"].as_str().expect("data")), code);
 }
