@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use damsel_core::StubKind;
 use damsel_macho::{load, load_bytes, read_codesign_path};
 
 fn fixture(name: &str) -> PathBuf {
@@ -219,4 +220,36 @@ fn nested_entitlements_skipped() {
             ("com.example.damsel.last", "after-nested"),
         ]
     );
+}
+
+#[test]
+fn chained_fixup_stub_selects_pointer_slot() {
+    // Test for current behaviour. `puts` is bound through a lazy pointer
+    // and a non-lazy GOT entry, and three imports share one library
+    // ordinal. The load succeeds and the stub of `puts` resolves to the
+    // lazy pointer, not to the GOT entry.
+    let image = load(fixture("lazy-got-sample")).expect("load fixture");
+    let slots: Vec<(u64, bool)> = image
+        .imports()
+        .iter()
+        .filter(|import| import.name == "_puts")
+        .map(|import| (import.address.expect("bound"), import.is_lazy))
+        .collect();
+    let lazy = slots.iter().find(|(_, lazy)| *lazy).expect("lazy slot").0;
+    let got = slots.iter().find(|(_, lazy)| !*lazy).expect("GOT slot").0;
+    assert_ne!(lazy, got);
+
+    let stubs = &image.dyld().stubs;
+    assert_eq!(stubs.len(), 3, "{stubs:#?}");
+    let stub = stubs
+        .iter()
+        .find(|stub| stub.name.as_deref() == Some("_puts"))
+        .expect("stub of puts");
+    assert_eq!(stub.stub_kind, StubKind::Lazy);
+    assert_eq!(stub.pointer_address, Some(lazy));
+    assert_eq!(
+        stub.pointer_section.as_deref(),
+        Some("__DATA:__la_symbol_ptr")
+    );
+    assert_eq!(stub.dylib.as_deref(), Some("/usr/lib/libSystem.B.dylib"));
 }

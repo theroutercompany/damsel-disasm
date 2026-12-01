@@ -1,4 +1,4 @@
-use crate::dyld::{DyldAnalysis, collect_dyld_metadata, detect_platform};
+use crate::dyld::{DyldAnalysis, FLAT_LOOKUP_DYLIB, collect_dyld_metadata, detect_platform};
 use crate::errors::{MachoError, Result};
 use crate::objc::collect_objc_metadata;
 use damsel_core::{
@@ -100,7 +100,7 @@ fn load_from_source(
         BinaryFormat::MachO,
         architecture,
         endianness,
-        Some(goblin_mach.entry),
+        declared_entry_point(&goblin_mach),
         platform,
         slice,
         available_slices,
@@ -113,6 +113,23 @@ fn load_from_source(
         dyld.metadata,
         bytes_arc,
     ))
+}
+
+/// The entry point, when the file declares one. goblin reports 0 for a
+/// file with neither `LC_MAIN` nor `LC_UNIXTHREAD` (a dylib, a bundle, an
+/// object file); that is not an entry point.
+fn declared_entry_point(macho: &goblin::mach::MachO<'_>) -> Option<u64> {
+    use goblin::mach::load_command::CommandVariant;
+    macho
+        .load_commands
+        .iter()
+        .any(|command| {
+            matches!(
+                command.command,
+                CommandVariant::Main(_) | CommandVariant::Unixthread(_)
+            )
+        })
+        .then_some(macho.entry)
 }
 
 fn select_slice(bytes: &[u8]) -> Result<(SliceInfo, Vec<SliceDescriptor>)> {
@@ -220,79 +237,52 @@ fn choose_fat_arch<Fat: FatArch>(arches: &[Fat], bytes: &[u8]) -> Result<SliceIn
         ));
     }
 
-    let mut saw_arm64_candidate = false;
-    let mut best_valid: Option<(u8, usize, SliceInfo)> = None;
-    let mut best_invalid: Option<(u8, usize, MachoError)> = None;
-
-    for (index, arch) in arches.iter().enumerate() {
-        if arch.architecture() != object::Architecture::Aarch64 {
-            continue;
-        }
-        saw_arm64_candidate = true;
-
-        let subtype = arch.cpusubtype() & !CPU_SUBTYPE_MASK;
-        let rank = arm64_subtype_rank(subtype);
-        let (offset, size) = arch.file_range();
-        match validate_fat_slice_range(offset, size, file_len) {
-            Ok(()) => {
-                let slice = SliceInfo {
-                    offset,
-                    size,
-                    is_universal: true,
-                    cpu_subtype: subtype,
-                };
-                match validate_arm64_slice_parseability(bytes, &slice) {
-                    Ok(()) => {
-                        let should_replace = match &best_valid {
-                            None => true,
-                            Some((best_rank, best_index, _)) => {
-                                rank > *best_rank || (rank == *best_rank && index < *best_index)
-                            }
-                        };
-                        if should_replace {
-                            best_valid = Some((rank, index, slice));
-                        }
-                    }
-                    Err(error) => {
-                        let should_replace = match &best_invalid {
-                            None => true,
-                            Some((best_rank, best_index, _)) => {
-                                rank > *best_rank || (rank == *best_rank && index < *best_index)
-                            }
-                        };
-                        if should_replace {
-                            best_invalid = Some((rank, index, error));
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                let should_replace = match &best_invalid {
-                    None => true,
-                    Some((best_rank, best_index, _)) => {
-                        rank > *best_rank || (rank == *best_rank && index < *best_index)
-                    }
-                };
-                if should_replace {
-                    best_invalid = Some((rank, index, error));
-                }
-            }
-        }
-    }
-
-    if let Some((_rank, _index, slice)) = best_valid {
-        return Ok(slice);
-    }
-    if !saw_arm64_candidate {
+    // Candidates in preference order: higher subtype rank first, then
+    // table order. The first candidate that validates is the selection,
+    // and a (offset, size) range that failed is not parsed again, so the
+    // full check runs at most once for each distinct slice.
+    let mut candidates = arches
+        .iter()
+        .enumerate()
+        .filter(|(_, arch)| arch.architecture() == object::Architecture::Aarch64)
+        .map(|(index, arch)| {
+            let subtype = arch.cpusubtype() & !CPU_SUBTYPE_MASK;
+            (arm64_subtype_rank(subtype), index, subtype, arch.file_range())
+        })
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
         return Err(MachoError::MissingArm64SliceInUniversal);
     }
-    if let Some((_rank, _index, error)) = best_invalid {
-        return Err(error);
+    candidates.sort_by_key(|(rank, index, _, _)| (std::cmp::Reverse(*rank), *index));
+
+    let mut first_error: Option<MachoError> = None;
+    let mut rejected_ranges = BTreeSet::<(u64, u64)>::new();
+    for (_rank, _index, subtype, (offset, size)) in candidates {
+        if rejected_ranges.contains(&(offset, size)) {
+            continue;
+        }
+        let slice = SliceInfo {
+            offset,
+            size,
+            is_universal: true,
+            cpu_subtype: subtype,
+        };
+        let checked = validate_fat_slice_range(offset, size, file_len)
+            .and_then(|()| validate_arm64_slice_parseability(bytes, &slice));
+        match checked {
+            Ok(()) => return Ok(slice),
+            Err(error) => {
+                rejected_ranges.insert((offset, size));
+                first_error.get_or_insert(error);
+            }
+        }
     }
 
-    Err(MachoError::MalformedFatBinary(
-        "universal binary contains no usable arm64/arm64e slices".to_string(),
-    ))
+    Err(first_error.unwrap_or_else(|| {
+        MachoError::MalformedFatBinary(
+            "universal binary contains no usable arm64/arm64e slices".to_string(),
+        )
+    }))
 }
 
 fn validate_arm64_slice_parseability(bytes: &[u8], slice: &SliceInfo) -> Result<()> {
@@ -511,7 +501,10 @@ fn collect_fat_slice_descriptors<Fat: FatArch>(
                 is_universal: true,
                 cpu_subtype: arch.cpusubtype() & !CPU_SUBTYPE_MASK,
                 architecture,
-                selected: offset == selected.offset
+                // Only an arm64 entry can be the selection; an entry of
+                // another CPU type may name the same range and subtype.
+                selected: arch.architecture() == object::Architecture::Aarch64
+                    && offset == selected.offset
                     && size == selected.size
                     && (arch.cpusubtype() & !CPU_SUBTYPE_MASK) == selected.cpu_subtype,
             })
@@ -526,6 +519,8 @@ fn collect_fat_slice_descriptors<Fat: FatArch>(
             descriptor.cpu_subtype,
         )
     });
+    // Table entries that repeat one slice exactly are one slice.
+    descriptors.dedup();
     descriptors
 }
 
@@ -594,7 +589,14 @@ fn collect_sections<'a>(file: &object::File<'a, &'a [u8]>, file_len: u64) -> Vec
                     .to_string(),
                 name: section.name().unwrap_or_default().to_string(),
                 address: section.address(),
-                size: section.size().min(file_size),
+                // A zerofill section (`__bss`, `__common`, thread-local
+                // bss) has no file bytes: it keeps its VM size. Any other
+                // section is clamped to the bytes the file holds.
+                size: if section.file_range().is_none() {
+                    section.size()
+                } else {
+                    section.size().min(file_size)
+                },
                 file_offset,
                 file_size,
                 kind: format!("{:?}", section.kind()),
@@ -659,7 +661,14 @@ fn collect_imports<'a>(
     file: &object::File<'a, &'a [u8]>,
     macho: &goblin::mach::MachO<'_>,
 ) -> Result<Vec<Import>> {
-    let dylib_fallback = macho.libs.iter().skip(1).next().copied().unwrap_or("");
+    // An import without a library ordinal: in a flat-namespace image
+    // (no `MH_TWOLEVEL`) it names no library, so it gets the flat-lookup
+    // name and not the first linked library.
+    let dylib_fallback = if macho.header.flags & goblin::mach::header::MH_TWOLEVEL == 0 {
+        FLAT_LOOKUP_DYLIB
+    } else {
+        macho.libs.iter().skip(1).next().copied().unwrap_or("")
+    };
     let mut imports = BTreeMap::<(String, String, Option<u64>), Import>::new();
 
     for import in macho.imports().map_err(|error| {

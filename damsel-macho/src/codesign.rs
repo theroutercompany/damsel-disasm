@@ -121,54 +121,60 @@ fn code_signature_range(image: &BinaryImage) -> Result<Option<(u64, u64)>, Macho
 }
 
 /// Parse an entitlements plist (XML) into key/value pairs. Best-effort:
-/// `<key>` followed by `<string>`/`<true/>`/`<false/>`/`<integer>`/other
-/// simple tags; anything else records the tag name.
+/// a top-level `<key>` followed by `<string>`/`<true/>`/`<false/>`/
+/// `<integer>` records that value; a key whose value is a dictionary, an
+/// array or another tag records the marker `(value)`. Keys inside a nested
+/// dictionary belong to that value and are not entitlements of the binary.
 fn parse_entitlements_plist(xml: &[u8]) -> Vec<Entitlement> {
     let text = String::from_utf8_lossy(xml);
     let mut out = Vec::new();
     let mut rest = text.as_ref();
-    while let Some(start) = rest.find("<key>") {
-        let after_key = &rest[start + 5..];
-        let Some(end) = after_key.find("</key>") else {
-            break;
-        };
-        let key = after_key[..end].trim().to_string();
-        rest = &after_key[end + 6..];
-        let value = if rest.trim_start().starts_with("<string>") {
-            let tail = rest.trim_start();
-            let value_start = &tail["<string>".len()..];
-            match value_start.find("</string>") {
-                Some(stop) => {
-                    let value = value_start[..stop].to_string();
-                    rest = &value_start[stop + 9..];
-                    value
+    // Nesting depth in `<dict>`/`<array>` containers. The depth of the
+    // first key is the top level (a fragment may omit the outer `<dict>`).
+    let mut depth = 0usize;
+    let mut top_depth = None;
+    while let Some((tag, after_tag)) = next_plist_tag(rest) {
+        rest = after_tag;
+        match tag {
+            "dict" | "array" => depth += 1,
+            "/dict" | "/array" => depth = depth.saturating_sub(1),
+            "key" => {
+                let Some(end) = rest.find("</key>") else {
+                    break;
+                };
+                let key = rest[..end].trim().to_string();
+                rest = &rest[end + "</key>".len()..];
+                if *top_depth.get_or_insert(depth) != depth {
+                    continue;
                 }
-                None => break,
-            }
-        } else if rest.trim_start().starts_with("<true/>") {
-            "true".to_string()
-        } else if rest.trim_start().starts_with("<false/>") {
-            "false".to_string()
-        } else if rest.trim_start().starts_with("<integer>") {
-            let tail = rest.trim_start();
-            let value_start = &tail["<integer>".len()..];
-            match value_start.find("</integer>") {
-                Some(stop) => {
-                    let value = value_start[..stop].to_string();
-                    rest = &value_start[stop + 10..];
-                    value
+                let value = match next_plist_tag(rest) {
+                    Some((element @ ("string" | "integer"), body)) => {
+                        let Some(stop) = body.find(&format!("</{element}>")) else {
+                            break;
+                        };
+                        rest = &body[stop + element.len() + 3..];
+                        body[..stop].to_string()
+                    }
+                    Some(("true/", _)) => "true".to_string(),
+                    Some(("false/", _)) => "false".to_string(),
+                    // Arrays/dicts and unknown tags collapse to a marker.
+                    _ => "(value)".to_string(),
+                };
+                if !key.is_empty() {
+                    out.push(Entitlement { key, value });
                 }
-                None => break,
             }
-        } else {
-            // Arrays/dicts and unknown tags collapse to a marker.
-            "(value)".to_string()
-        };
-        if !key.is_empty() {
-            out.push(Entitlement { key, value });
+            _ => {}
         }
     }
     out
+}
+
+/// The next `<…>` tag of `text`: its inner text and the text after it.
+fn next_plist_tag(text: &str) -> Option<(&str, &str)> {
+    let start = text.find('<')?;
+    let end = start + text[start..].find('>')?;
+    Some((text[start + 1..end].trim(), &text[end + 1..]))
 }
 
 /// Parse a code-signature SuperBlob.
