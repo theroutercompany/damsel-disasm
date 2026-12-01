@@ -50,6 +50,21 @@ public enum DamselFormat {
         return AddressValue(value).displayString
     }
 
+    /// An address as text for the screen, with its hex digits in the
+    /// case the user chose (MAC-F21). The prefix stays `0x`. `address`
+    /// stays the text of requests, copies, routes and search.
+    public static func displayAddress(_ value: UInt64?, case addressCase: AddressCase) -> String {
+        guard let value else {
+            return address(nil)
+        }
+        switch addressCase {
+        case .lower:
+            return address(value)
+        case .upper:
+            return "0x" + String(value, radix: 16, uppercase: true)
+        }
+    }
+
     public static func instructionRow(_ instruction: InstructionRow) -> String {
         let opcode = address(instruction.opcode)
         return "\(address(instruction.address))  \(opcode)  \(instruction.rendered)"

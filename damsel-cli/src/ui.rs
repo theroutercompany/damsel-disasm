@@ -228,32 +228,24 @@ async fn project_xrefs(
         }
         .into_response();
     };
-    let Ok(facts) = damsel_project::ProjectStore::facts(&store) else {
-        return ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            error: crate::output::ErrorResponse {
-                code: "store_error",
-                message: "failed to read facts".into(),
-                details: None,
-            },
-        }
-        .into_response();
+    // The navigation index answers this from an indexed table when it
+    // matches the project. `analyze` and `index` build it; this reader
+    // never does: it creates no index file, rebuilds no stale one and
+    // waits for no build, so it takes no write lock and adds no writer
+    // for a refresh of the project to meet (a refresh can still fail
+    // once while any reader has the project open, #292). A missing,
+    // stale, busy or unreadable index leaves the answer to the facts.
+    let indexed = match damsel_project::nav::open_fresh(&store) {
+        Ok(Ok(nav)) => indexed_xrefs_to(&nav, to_addr).ok(),
+        Ok(Err(_)) | Err(_) => None,
     };
-    let xrefs: Vec<_> = facts
-        .iter()
-        .filter(|f| f.kind.as_str() == "xref")
-        .filter_map(|f| {
-            let object = f.object_id.as_ref()?;
-            if object.kind() != "instruction" { return None; }
-            let from = u64::from_str_radix(object.key().trim_start_matches("0x"), 16).ok()?;
-            let (_, target) = f.payload.split_once("|to=")?;
-            let (_, addr) = target.split_once(':')?;
-            let target_addr = u64::from_str_radix(addr.trim_start_matches("0x"), 16).ok()?;
-            if target_addr == to_addr {
-                Some(json!({ "from": format!("{from:#x}"), "kind": f.payload.split('|').next().unwrap_or(""), "to": target }))
-            } else { None }
-        })
-        .collect();
+    let xrefs = match indexed {
+        Some(xrefs) => xrefs,
+        None => match scanned_xrefs_to(&store, to_addr) {
+            Ok(xrefs) => xrefs,
+            Err(_) => return internal_error("store_error", "failed to read facts"),
+        },
+    };
     Json(json!({ "xrefs": xrefs, "count": xrefs.len() })).into_response()
 }
 
@@ -307,6 +299,69 @@ async fn project_decompile(
         }
         .into_response(),
     }
+}
+
+/// Every reference to `to` from an instruction, in instruction order, read
+/// from the navigation index.
+fn indexed_xrefs_to(
+    nav: &damsel_project::nav::Nav,
+    to: u64,
+) -> Result<Vec<serde_json::Value>, damsel_project::StoreError> {
+    const PAGE: usize = 4096;
+    let target = damsel_project::nav::XrefTarget::Address(to);
+    let mut xrefs = Vec::new();
+    let mut after = None;
+    loop {
+        let page = nav.xrefs_to(&target, None, after, PAGE)?;
+        after = page.last().map(|xref| xref.cursor);
+        let full = page.len() == PAGE;
+        xrefs.extend(page.into_iter().map(|xref| {
+            json!({
+                "from": format!("{:#x}", xref.from),
+                "kind": xref.kind,
+                "to": xref.target,
+            })
+        }));
+        if !full {
+            return Ok(xrefs);
+        }
+    }
+}
+
+/// The same answer as [`indexed_xrefs_to`], from the `xref` facts: a target
+/// counts only when it is spelled as an address (`kind:0x...`), and the same
+/// reference recorded by two sources is one row.
+fn scanned_xrefs_to(
+    store: &damsel_project::StoreHandle,
+    to: u64,
+) -> Result<Vec<serde_json::Value>, damsel_project::StoreError> {
+    let facts = damsel_project::ProjectStore::facts_of_kinds(store, &["xref"])?;
+    let mut xrefs: Vec<(u64, serde_json::Value)> = facts
+        .iter()
+        .filter_map(|f| {
+            let object = f.object_id.as_ref()?;
+            if object.kind() != "instruction" {
+                return None;
+            }
+            let from = u64::from_str_radix(object.key().trim_start_matches("0x"), 16).ok()?;
+            let (_, target) = f.payload.split_once("|to=")?;
+            let (_, addr) = target.split_once(':')?;
+            let target_addr = u64::from_str_radix(addr.strip_prefix("0x")?, 16).ok()?;
+            (target_addr == to).then(|| {
+                (
+                    from,
+                    json!({
+                        "from": format!("{from:#x}"),
+                        "kind": f.payload.split('|').next().unwrap_or(""),
+                        "to": target,
+                    }),
+                )
+            })
+        })
+        .collect();
+    xrefs.sort_by_key(|(from, _)| *from);
+    xrefs.dedup();
+    Ok(xrefs.into_iter().map(|(_, xref)| xref).collect())
 }
 
 #[derive(Debug, Deserialize)]
@@ -625,6 +680,7 @@ async fn run_async(
             post(undo_annotation),
         )
         .route("/api/projects/{project_id}/strings", get(project_strings))
+        .route("/api/projects/{project_id}/resolve", get(project_resolve))
         .route(
             "/api/projects/{project_id}/summary/{function}",
             get(project_summary),
@@ -1224,12 +1280,11 @@ async fn project_strings(
     let Ok(store) = damsel_project::open_store(&db, damsel_project::Create::Existing, &meta) else {
         return unknown_project().into_response();
     };
-    let Ok(facts) = damsel_project::ProjectStore::facts(&store) else {
+    let Ok(facts) = damsel_project::ProjectStore::facts_of_kinds(&store, &["string"]) else {
         return internal_error("store_error", "failed to read facts");
     };
     let strings: Vec<_> = facts
         .iter()
-        .filter(|f| f.kind.as_str() == "string")
         .filter_map(|f| {
             let object = f.object_id.as_ref()?;
             let address = u64::from_str_radix(object.key().trim_start_matches("0x"), 16).ok()?;
@@ -1272,6 +1327,456 @@ async fn project_summary(
             .into_response(),
         Err(e) => not_found("function_not_found", &e.to_string()),
     }
+}
+
+/// The longest `expr` the resolve route reads, in bytes.
+const MAX_RESOLVE_EXPR_BYTES: usize = 1024;
+
+/// GET /api/projects/{id}/resolve?address=0x.. or ?expr=.. — where an
+/// address is: the function that holds it, the offset into the function,
+/// the segment and the section.
+///
+/// `expr` is an address, a name, or one of them and `+` or `-` an offset.
+/// Addresses and offsets are `0x` hex or decimal. A name is the current
+/// name of a function (a rename included), else the symbol name of a
+/// renamed function, else a defined symbol of the image.
+///
+/// The answer:
+///
+/// ```json
+/// { "address": "0x..",
+///   "function": { "address": "0x..", "name": ..|null, "rename": ..|null,
+///                 "offset": "0x.." } | null,
+///   "segment": ..|null, "section": ..|null }
+/// ```
+///
+/// `name` is the symbol table's name and `rename` the project's rename,
+/// each null when there is none. `section` is the section's full name, as
+/// in the image payload (`__TEXT:__text`; `.text` in an ELF image). An ELF
+/// segment has no name: `segment` is `load` inside a `PT_LOAD` segment. An
+/// address in a segment but in no function or no section answers 200 with
+/// those members null. An address outside every segment and section of
+/// the image is a 404 `address_unmapped`: there is nothing to show at it.
+///
+/// Cost: one read of the seed and annotation facts (the same read as the
+/// functions route), and the image for the segments and sections, which
+/// the store does not hold in a form that needs no scan of all facts. The
+/// bound project's image is already loaded; any other project's binary is
+/// loaded for the request, like the pseudocode route does. The route
+/// writes nothing and does not open the navigation index.
+async fn project_resolve(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    // The parameters are checked before anything is read.
+    let invalid = |message: String| ApiError::from(CliRunError::invalid_args(message));
+    let (address, expr) = match (query.get("address"), query.get("expr")) {
+        (Some(text), None) | (None, Some(text)) if text.len() > MAX_RESOLVE_EXPR_BYTES => {
+            return Err(invalid(format!(
+                "the parameter is longer than {MAX_RESOLVE_EXPR_BYTES} bytes"
+            )));
+        }
+        (Some(address), None) => (Some(address), None),
+        (None, Some(expr)) if expr.trim().is_empty() => {
+            return Err(invalid("`expr` is empty".into()));
+        }
+        (None, Some(expr)) => (None, Some(expr)),
+        _ => return Err(invalid("pass exactly one of `address` and `expr`".into())),
+    };
+    let address = match address {
+        Some(text) => Some(resolve_number(text).ok_or_else(|| {
+            invalid("`address` must be 0x and hex digits, or decimal digits".into())
+        })?),
+        None => None,
+    };
+
+    let store = project_store(&project_id)?;
+    let mut functions = damsel_project::function_summaries(&store).map_err(store_failure)?;
+    // Sorted by address, then source: of two sources with a function at
+    // one address, the lowest source's function answers.
+    functions.dedup_by_key(|function| function.address);
+    let image = resolve_image(&state, &project_id)?;
+
+    let address = match (address, expr) {
+        (Some(address), _) => address,
+        (None, Some(expr)) => resolve_expr(expr, &|name| resolve_name(&functions, &image, name))?,
+        (None, None) => unreachable!("one of the two parameters is set"),
+    };
+
+    let section = image.section(address);
+    let segment = image
+        .segment(address)
+        .or_else(|| section.as_ref().and_then(|section| section.segment.clone()))
+        .filter(|name| !name.is_empty());
+    if segment.is_none() && section.is_none() {
+        return Err(ApiError::not_found(
+            "address_unmapped",
+            format!("{address:#x} is not inside any segment"),
+        ));
+    }
+
+    // The function that starts last at or before the address. Where the
+    // image has a size for the symbol at the start (ELF), the function
+    // ends at start + size. Otherwise it is taken to reach the next
+    // function start or the end of the section its start is in, whichever
+    // comes first. The stored bounds (`function_bound`) are not used: a
+    // bound ends at the first terminator, so the code of the function
+    // after its first return lies past it.
+    let index = functions.partition_point(|function| function.address <= address);
+    let function = index
+        .checked_sub(1)
+        .map(|index| &functions[index])
+        .filter(|function| {
+            let start = function.address;
+            match image.symbol_size(start) {
+                0 => {
+                    start == address
+                        || section
+                            .as_ref()
+                            .is_some_and(|section| section.range.contains(&start))
+                }
+                size => address - start < size,
+            }
+        });
+
+    Ok(Json(json!({
+        "address": format!("{address:#x}"),
+        "function": function.map(|function| {
+            // A rename that repeats the symbol's name reads as no rename.
+            let rename = function
+                .name
+                .as_ref()
+                .filter(|name| function.symbol_name.as_ref() != Some(name));
+            json!({
+                "address": format!("{:#x}", function.address),
+                "name": function.symbol_name,
+                "rename": rename,
+                "offset": format!("{:#x}", address - function.address),
+            })
+        }),
+        "segment": segment,
+        "section": section.map(|section| section.name),
+    })))
+}
+
+/// A number of the resolve route: `0x` and hex digits, or decimal digits,
+/// with no sign.
+fn resolve_number(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let (digits, radix) = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => (hex, 16),
+        None => (text, 10),
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(digits, radix).ok()
+}
+
+/// The image a resolve request reads segments, sections and symbols from.
+/// Local to the resolve route: the other project routes load Mach-O only.
+enum ResolveImage {
+    MachO(Arc<BinaryImage>),
+    Elf(Box<damsel_elf::ElfImage>),
+}
+
+/// The section that holds an address.
+struct ResolveSection {
+    /// The full name: `__TEXT:__text`, or `.text` in an ELF image.
+    name: String,
+    /// The segment the section names (Mach-O).
+    segment: Option<String>,
+    range: std::ops::Range<u64>,
+}
+
+impl ResolveImage {
+    fn section(&self, address: u64) -> Option<ResolveSection> {
+        match self {
+            Self::MachO(image) => image
+                .containing_section(address)
+                .map(|section| ResolveSection {
+                    name: section.full_name(),
+                    segment: Some(section.segment_name.clone()),
+                    range: section.address..section.address.saturating_add(section.size),
+                }),
+            // ELF sections can share an address: `.tbss` takes no bytes
+            // of the image's memory and lies over the section after it
+            // (`.init_array`), and a section that is not allocated has
+            // no address at all. Only allocated sections count; of two
+            // that hold the address, `.tbss` comes last, and a section
+            // with a known content kind comes before one without. The
+            // ELF image has no flag for TLS or no-bits sections, so the
+            // name stands in for it.
+            Self::Elf(image) => image
+                .sections
+                .iter()
+                .filter(|section| section.allocated)
+                .map(|section| {
+                    (
+                        section,
+                        section.address..section.address.saturating_add(section.size),
+                    )
+                })
+                .filter(|(_, range)| range.contains(&address))
+                .min_by_key(|(section, _)| {
+                    (
+                        section.name == ".tbss" || section.name.starts_with(".tbss."),
+                        section.kind == "other",
+                    )
+                })
+                .map(|(section, range)| ResolveSection {
+                    name: section.name.clone(),
+                    segment: None,
+                    range,
+                }),
+        }
+    }
+
+    /// The name of the segment that holds an address. An ELF segment has
+    /// no name: its kind is the answer, and only `load` segments map
+    /// addresses.
+    fn segment(&self, address: u64) -> Option<String> {
+        let holds = |start: u64, size: u64| (start..start.saturating_add(size)).contains(&address);
+        match self {
+            Self::MachO(image) => image
+                .segments()
+                .iter()
+                .find(|segment| holds(segment.address, segment.size))
+                .map(|segment| segment.name.clone()),
+            Self::Elf(image) => image
+                .segments
+                .iter()
+                .find(|segment| segment.kind == "load" && holds(segment.address, segment.size))
+                .map(|segment| segment.kind.clone()),
+        }
+    }
+
+    /// The largest size the image has for a defined symbol at `address`;
+    /// 0 when it has none (Mach-O symbols have no size).
+    fn symbol_size(&self, address: u64) -> u64 {
+        let sizes: Box<dyn Iterator<Item = u64> + '_> = match self {
+            Self::MachO(image) => Box::new(
+                image
+                    .symbols()
+                    .iter()
+                    .filter(move |symbol| symbol.defined && symbol.address == address)
+                    .map(|symbol| symbol.size),
+            ),
+            Self::Elf(image) => Box::new(
+                image
+                    .symbols
+                    .iter()
+                    .filter(move |symbol| symbol.defined && symbol.address == address)
+                    .map(|symbol| symbol.size),
+            ),
+        };
+        sizes.max().unwrap_or(0)
+    }
+
+    /// The addresses of the defined symbols with this name. An ELF symbol
+    /// counts only when its address lies in an allocated section: the
+    /// value of a TLS symbol is an offset into the TLS block and that of
+    /// an absolute symbol is no address.
+    fn symbol_addresses(&self, name: &str) -> Vec<u64> {
+        match self {
+            Self::MachO(image) => image
+                .symbols()
+                .iter()
+                .filter(|symbol| symbol.defined && symbol.name == name)
+                .map(|symbol| symbol.address)
+                .collect(),
+            Self::Elf(image) => image
+                .symbols
+                .iter()
+                .filter(|symbol| symbol.defined && symbol.name == name)
+                .map(|symbol| symbol.address)
+                .filter(|address| {
+                    image.sections.iter().any(|section| {
+                        section.allocated
+                            && (section.address..section.address.saturating_add(section.size))
+                                .contains(address)
+                    })
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The image of a project for the resolve route: the bound project's
+/// image, which the server holds, or the project's binary loaded now.
+fn resolve_image(state: &AppState, project_id: &str) -> Result<ResolveImage, ApiError> {
+    if state.project["id"].as_str() == Some(project_id)
+        && let Some(image_id) = state.project["image"]["imageId"].as_str()
+        && let Some(stored) = state.store.get(image_id)
+    {
+        return Ok(ResolveImage::MachO(stored.image));
+    }
+    // The store opened but its binary cannot be read.
+    let failure = |error: CliRunError| {
+        let status = if error.code == "project_not_found" {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        ApiError {
+            status,
+            error: error.to_error_response(),
+        }
+    };
+    let project_dir = std::path::Path::new(project_id);
+    if let Some(crate::ProjectImageSource::File(target)) =
+        crate::project_image_source(project_dir).map_err(failure)?
+        && crate::is_elf_file(&target)
+    {
+        return damsel_elf::load(&target)
+            .map(|image| ResolveImage::Elf(Box::new(image)))
+            .map_err(|error| {
+                failure(CliRunError::command("unsupported_input", error.to_string()))
+            });
+    }
+    crate::load_project_image(project_dir)
+        .map(|image| ResolveImage::MachO(Arc::new(image)))
+        .map_err(failure)
+}
+
+/// The address a name stands for, or `None` for a name the project does
+/// not know. The current names of the functions come first (a rename is
+/// the current name), then the symbol names of renamed functions, then
+/// the defined symbols of the image. Like the annotation routes, a name
+/// that several addresses share in the first group that has it is refused
+/// (`ambiguous_function`) and not guessed.
+fn resolve_name(
+    functions: &[damsel_project::FunctionSummary],
+    image: &ResolveImage,
+    name: &str,
+) -> Result<Option<u64>, ApiError> {
+    // The one address of a group of candidates; none; or the refusal.
+    let one = |mut addresses: Vec<u64>| -> Result<Option<u64>, ApiError> {
+        addresses.sort_unstable();
+        addresses.dedup();
+        match addresses.as_slice() {
+            [] => Ok(None),
+            [address] => Ok(Some(*address)),
+            many => {
+                let shown: Vec<String> = many
+                    .iter()
+                    .take(8)
+                    .map(|address| format!("{address:#x}"))
+                    .collect();
+                Err(ApiError {
+                    status: StatusCode::BAD_REQUEST,
+                    error: output::ErrorResponse {
+                        code: "ambiguous_function",
+                        message: format!(
+                            "the name is at {} addresses; pass one of them",
+                            many.len()
+                        ),
+                        details: Some(shown.join(", ")),
+                    },
+                })
+            }
+        }
+    };
+    let functions_named = |name_of: fn(&damsel_project::FunctionSummary) -> Option<&str>| {
+        functions
+            .iter()
+            .filter(|function| name_of(function) == Some(name))
+            .map(|function| function.address)
+            .collect::<Vec<_>>()
+    };
+    if let Some(address) = one(functions_named(|function| function.name.as_deref()))? {
+        return Ok(Some(address));
+    }
+    if let Some(address) = one(functions_named(|function| function.symbol_name.as_deref()))? {
+        return Ok(Some(address));
+    }
+    one(image.symbol_addresses(name))
+}
+
+/// The address of a resolve expression. `name` answers a name's address.
+fn resolve_expr(
+    expr: &str,
+    name: &dyn Fn(&str) -> Result<Option<u64>, ApiError>,
+) -> Result<u64, ApiError> {
+    let invalid = |message: &str| ApiError::from(CliRunError::invalid_args(message));
+    let unknown = || ApiError::not_found("symbol_not_found", "the project has no such name");
+    // A number: `0x` and hex digits, or decimal digits. A rename may not
+    // start with `0x`, so that form is never a name.
+    let hex_led = |text: &str| text.starts_with("0x") || text.starts_with("0X");
+    let number_led = |text: &str| {
+        hex_led(text) || (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    let number =
+        |text: &str| resolve_number(text).ok_or_else(|| invalid("invalid number in `expr`"));
+
+    let expr = expr.trim();
+    if expr.is_empty() {
+        return Err(invalid("`expr` is empty"));
+    }
+    // A name can hold `+`, `-` and spaces (`-[Foo bar]`, `operator+`), so
+    // the whole text is tried as a name before it is split.
+    if !number_led(expr)
+        && let Some(address) = name(expr)?
+    {
+        return Ok(address);
+    }
+    // A sign and a number is not an address.
+    if let Some(rest) = expr.strip_prefix(['+', '-'])
+        && number_led(rest.trim())
+    {
+        return Err(invalid("`expr` starts with an operator"));
+    }
+    // The offset follows the last `+` or `-`. A `+` that the client did
+    // not percent-encode arrives as a space, so white space before a
+    // number reads as `+`. The answer is the base, the offset and whether
+    // the operator is `-`.
+    let offset_led = |text: &str| text.trim_start().starts_with(|c: char| c.is_ascii_digit());
+    let split = |text: &'_ str| -> Result<Option<(usize, usize, bool)>, ApiError> {
+        let operator = text
+            .char_indices()
+            .rev()
+            .find(|(index, c)| *index > 0 && matches!(c, '+' | '-'));
+        Ok(match operator {
+            Some((index, _)) if text[index + 1..].trim().is_empty() => {
+                return Err(invalid("`expr` ends with an operator"));
+            }
+            Some((index, c)) if offset_led(&text[index + 1..]) => {
+                Some((index, index + 1, c == '-'))
+            }
+            _ => text
+                .char_indices()
+                .rev()
+                .find(|(_, c)| c.is_whitespace())
+                .filter(|(index, _)| offset_led(&text[*index..]))
+                .map(|(index, _)| (index, index, false)),
+        })
+    };
+    let Some((base_end, offset_start, minus)) = split(expr)? else {
+        return if number_led(expr) {
+            number(expr)
+        } else {
+            Err(unknown())
+        };
+    };
+    let (base, offset) = (expr[..base_end].trim(), number(&expr[offset_start..])?);
+    let base = if number_led(base) {
+        number(base)?
+    } else if let Some(address) = name(base)? {
+        address
+    } else if base.ends_with(['+', '-']) || split(base)?.is_some() {
+        // `_main+-4`, `_main++4`, `_main+4+4`: one operator and one
+        // offset, no more.
+        return Err(invalid("`expr` takes one offset"));
+    } else {
+        return Err(unknown());
+    };
+    let address = if minus {
+        base.checked_sub(offset)
+    } else {
+        base.checked_add(offset)
+    };
+    address.ok_or_else(|| invalid("`expr` leaves the 64-bit address space"))
 }
 
 fn open_meta() -> damsel_project::AnalysisProjectMeta {
