@@ -64,6 +64,14 @@ final class SessionRestoreTests: XCTestCase {
             route: StoredSession.Route(kind: .address, value: "0x100000500", bytes: "0x20")
         )
         XCTAssertEqual(StoredSession.decode(try XCTUnwrap(bytes.encoded())), bytes)
+        let pseudocode = StoredSession(
+            kind: .binary,
+            path: "/damsel-tests/bin/hello",
+            route: StoredSession.Route(kind: .section, value: "__TEXT:__text", limit: 1000),
+            surface: "pseudocode",
+            surfaceTarget: StoredSession.Target(kind: .symbol, value: "_helper")
+        )
+        XCTAssertEqual(StoredSession.decode(try XCTUnwrap(pseudocode.encoded())), pseudocode)
 
         // An address above 2^53 is kept as exact hex text.
         let text = String(decoding: data, as: UTF8.self)
@@ -145,6 +153,24 @@ final class SessionRestoreTests: XCTestCase {
             StoredSession.decode(Data(window.utf8))?.route,
             StoredSession.Route(kind: .section, value: "__TEXT:__text", limit: 64, from: nil, to: "0x1000", bytes: "0x20")
         )
+
+        // The Hex place reads as request text and a decimal length; a
+        // surface target of an unknown kind is left out.
+        let shown: String = #"{"version":1,"kind":"binary","path":"/damsel-tests/bin/hello","#
+            + #""surface":"hex","filter":"","back":[],"forward":[],"#
+            + #""hexAddress":"4096","hexLength":"0x40","surfaceTarget":{"kind":"function","value":"_main"}}"#
+        let shownSession = StoredSession.decode(Data(shown.utf8))
+        XCTAssertEqual(shownSession?.hexAddress, "0x1000")
+        XCTAssertEqual(shownSession?.hexLength, "64")
+        XCTAssertNil(shownSession?.surfaceTarget)
+        let empty: String = #"{"version":1,"kind":"binary","path":"/damsel-tests/bin/hello","#
+            + #""surface":"hex","filter":"","back":[],"forward":[],"#
+            + #""hexAddress":"zz","hexLength":"0","surfaceTarget":{"kind":"symbol","value":""}}"#
+        let emptySession = StoredSession.decode(Data(empty.utf8))
+        XCTAssertNotNil(emptySession)
+        XCTAssertNil(emptySession?.hexAddress)
+        XCTAssertNil(emptySession?.hexLength)
+        XCTAssertNil(emptySession?.surfaceTarget)
 
         // A value of another type under the key reads as none.
         defaults.set("hello", forKey: StoredSession.defaultsKey)
@@ -239,6 +265,13 @@ final class SessionRestoreTests: XCTestCase {
         XCTAssertNil(store.bannerMessage)
         XCTAssertFalse(store.isBusy)
         XCTAssertEqual(StoredSession.read(from: defaults), stored, "what is shown is stored again")
+
+        // A Hex place typed but not loaded is not what is shown.
+        store.hexAddressText = "0x100000480"
+        store.hexLengthText = "16"
+        store.saveSession()
+        XCTAssertEqual(StoredSession.read(from: defaults)?.hexAddress, "0x100000470")
+        XCTAssertEqual(StoredSession.read(from: defaults)?.hexLength, "64")
 
         await store.navigateBack()
         XCTAssertEqual(store.disassembly?.target, "0x100000460")
@@ -471,6 +504,87 @@ final class SessionRestoreTests: XCTestCase {
         XCTAssertEqual(saved.route, StoredSession.Route(kind: .section, value: "__TEXT:__text", limit: 1000))
         XCTAssertEqual(saved.back, [])
         XCTAssertEqual(saved.filter, "")
+    }
+
+    /// A row selected in the first listing while the stored place
+    /// decodes is newer than the stored view: the restore ends, and the
+    /// stored row, filter, stacks and surface are not put back.
+    @MainActor
+    func testRowSelectedWhileThePlaceDecodesEndsTheRestore() async throws {
+        let binary = try makeBinary()
+        StoredSession(
+            kind: .binary,
+            path: binary.path,
+            route: StoredSession.Route(kind: .address, value: "0x100000500", limit: 64),
+            selectedAddress: 0x100000504,
+            surface: "graph",
+            filter: "nop",
+            back: [0x100000700],
+            forward: [0x100000800],
+            surfaceTarget: StoredSession.Target(kind: .address, value: "0x100000500")
+        ).save(to: defaults)
+        let servers = SessionServers()
+        servers.heldTargets = ["0x100000500"]
+        let store = makeStore(servers)
+
+        let restore = Task { await store.restoreSessionAtLaunch(openedFile: false) }
+        let placeWaits = await waitUntil {
+            await servers.firstClient?.isWaiting("0x100000500") ?? false
+        }
+        XCTAssertTrue(placeWaits)
+        let row = try XCTUnwrap(store.disassembly?.instructions.first(where: { $0.address == 0x100000464 }))
+        XCTAssertTrue(store.selectInstruction(row))
+
+        await servers.firstClient?.release("0x100000500")
+        let outcome = await restore.value
+
+        XCTAssertEqual(outcome, .interrupted)
+        XCTAssertEqual(store.disassembly?.target, "0x100000500", "the decode itself was not superseded")
+        XCTAssertNotEqual(store.selectedInstructionAddress, 0x100000504)
+        XCTAssertEqual(store.instructionFilterText, "")
+        XCTAssertEqual(store.backAddressRoutes, [])
+        XCTAssertEqual(store.forwardAddressRoutes, [])
+        XCTAssertEqual(store.surfaceMode, .disassembly)
+        let client = try XCTUnwrap(servers.firstClient)
+        let graphs = await client.cfgRequests
+        XCTAssertEqual(graphs.count, 0)
+    }
+
+    /// A filter typed while the stored place decodes ends the restore
+    /// the same way, and the typed filter stays.
+    @MainActor
+    func testFilterTypedWhileThePlaceDecodesEndsTheRestore() async throws {
+        let binary = try makeBinary()
+        StoredSession(
+            kind: .binary,
+            path: binary.path,
+            route: StoredSession.Route(kind: .address, value: "0x100000500", limit: 64),
+            selectedAddress: 0x100000504,
+            surface: "graph",
+            back: [0x100000700],
+            surfaceTarget: StoredSession.Target(kind: .address, value: "0x100000500")
+        ).save(to: defaults)
+        let servers = SessionServers()
+        servers.heldTargets = ["0x100000500"]
+        let store = makeStore(servers)
+
+        let restore = Task { await store.restoreSessionAtLaunch(openedFile: false) }
+        let placeWaits = await waitUntil {
+            await servers.firstClient?.isWaiting("0x100000500") ?? false
+        }
+        XCTAssertTrue(placeWaits)
+        store.instructionFilterText = "nop"
+
+        await servers.firstClient?.release("0x100000500")
+        let outcome = await restore.value
+
+        XCTAssertEqual(outcome, .interrupted)
+        XCTAssertEqual(store.instructionFilterText, "nop")
+        XCTAssertEqual(store.backAddressRoutes, [])
+        XCTAssertEqual(store.surfaceMode, .disassembly)
+        let client = try XCTUnwrap(servers.firstClient)
+        let graphs = await client.cfgRequests
+        XCTAssertEqual(graphs.count, 0)
     }
 
     /// A jump that ends while the restored place still decodes wins: the
@@ -710,7 +824,8 @@ final class SessionRestoreTests: XCTestCase {
             kind: .binary,
             path: binary.path,
             route: StoredSession.Route(kind: .symbol, value: "_main", limit: 64),
-            surface: "pseudocode"
+            surface: "pseudocode",
+            surfaceTarget: StoredSession.Target(kind: .symbol, value: "_main")
         ).save(to: defaults)
         let servers = SessionServers()
         let store = makeStore(servers)
@@ -726,9 +841,14 @@ final class SessionRestoreTests: XCTestCase {
         XCTAssertEqual(store.pseudocode?.function, "_main")
         XCTAssertNil(store.bannerMessage)
         XCTAssertFalse(store.isBusy)
+        XCTAssertEqual(
+            StoredSession.read(from: defaults)?.surfaceTarget,
+            StoredSession.Target(kind: .symbol, value: "_main")
+        )
     }
 
-    /// The Graph surface is asked again for the restored listing.
+    /// The Graph surface is asked again for the function it showed,
+    /// which is not the function of the listing.
     @MainActor
     func testRestoredGraphSurfaceIsLoaded() async throws {
         let binary = try makeBinary()
@@ -736,7 +856,8 @@ final class SessionRestoreTests: XCTestCase {
             kind: .binary,
             path: binary.path,
             route: StoredSession.Route(kind: .address, value: "0x100000500", limit: 64),
-            surface: "graph"
+            surface: "graph",
+            surfaceTarget: StoredSession.Target(kind: .symbol, value: "_helper")
         ).save(to: defaults)
         let servers = SessionServers()
         let store = makeStore(servers)
@@ -747,9 +868,64 @@ final class SessionRestoreTests: XCTestCase {
         XCTAssertEqual(store.surfaceMode, .graph)
         let client = try XCTUnwrap(servers.firstClient)
         let graphs = await client.cfgRequests
-        XCTAssertEqual(graphs.map(\.target.value), ["0x100000500"])
-        XCTAssertEqual(store.cfg?.function, "0x100000500")
+        XCTAssertEqual(graphs.map(\.target.kind), [.symbol])
+        XCTAssertEqual(graphs.map(\.target.value), ["_helper"])
+        XCTAssertEqual(store.cfg?.function, "_helper")
+        XCTAssertEqual(store.disassembly?.target, "0x100000500")
         XCTAssertNil(store.bannerMessage)
+
+        // A surface that showed nothing stays empty.
+        StoredSession(
+            kind: .binary,
+            path: binary.path,
+            route: StoredSession.Route(kind: .address, value: "0x100000500", limit: 64),
+            surface: "graph"
+        ).save(to: defaults)
+        let emptyServers = SessionServers()
+        let empty = makeStore(emptyServers)
+        let emptyOutcome = await empty.restoreSessionAtLaunch(openedFile: false)
+        XCTAssertEqual(emptyOutcome, .restored)
+        XCTAssertEqual(empty.surfaceMode, .graph)
+        let emptyClient = try XCTUnwrap(emptyServers.firstClient)
+        let noGraphs = await emptyClient.cfgRequests
+        XCTAssertEqual(noGraphs.count, 0)
+        XCTAssertNil(empty.cfg)
+    }
+
+    /// Pseudocode of another function than the listing's, decompiled
+    /// without a new listing, is stored with that function and comes
+    /// back with it.
+    @MainActor
+    func testPseudocodeOfAnotherFunctionComesBack() async throws {
+        let binary = try makeBinary()
+        let first = makeStore(SessionServers())
+        let none = await first.restoreSessionAtLaunch(openedFile: false)
+        XCTAssertEqual(none, .nothingStored)
+        await first.loadFile(binary)
+        first.targetKind = .symbol
+        first.symbolText = "_helper"
+        first.showSurface(.pseudocode)
+        await first.loadPseudocode()
+        XCTAssertEqual(first.pseudocode?.function, "_helper")
+        XCTAssertEqual(first.disassembly?.target, "__TEXT:__text", "the listing was not refreshed")
+        first.saveSession()
+        let saved = try XCTUnwrap(StoredSession.read(from: defaults))
+        XCTAssertEqual(saved.route?.kind, .section)
+        XCTAssertEqual(saved.surfaceTarget, StoredSession.Target(kind: .symbol, value: "_helper"))
+
+        let servers = SessionServers()
+        let store = makeStore(servers)
+        let outcome = await store.restoreSessionAtLaunch(openedFile: false)
+
+        XCTAssertEqual(outcome, .restored)
+        let client = try XCTUnwrap(servers.firstClient)
+        let decodes = await client.disassemblyRequests
+        XCTAssertEqual(decodes.map(\.target.value), ["__TEXT:__text"])
+        let decompiles = await client.decompileRequests
+        XCTAssertEqual(decompiles.map(\.target.value), ["_helper"])
+        XCTAssertEqual(store.pseudocode?.function, "_helper")
+        XCTAssertEqual(store.disassembly?.target, "__TEXT:__text")
+        XCTAssertEqual(StoredSession.read(from: defaults), saved)
     }
 
     /// Cancel while the restored surface loads drops its answer, as for
@@ -761,7 +937,8 @@ final class SessionRestoreTests: XCTestCase {
             kind: .binary,
             path: binary.path,
             route: StoredSession.Route(kind: .symbol, value: "_main", limit: 64),
-            surface: "pseudocode"
+            surface: "pseudocode",
+            surfaceTarget: StoredSession.Target(kind: .symbol, value: "_main")
         ).save(to: defaults)
         let servers = SessionServers()
         servers.heldTargets = ["decompile"]

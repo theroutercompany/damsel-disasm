@@ -247,6 +247,11 @@ public final class WorkbenchStore: ObservableObject {
     /// listing that was on screen. The split shows pseudocode only
     /// beside its own listing (MAC-F07).
     private var pseudocodeListingTarget: String?
+    /// The function the pseudocode and the graph on screen were asked
+    /// for, and the place of the bytes the Hex surface shows, as their
+    /// requests had them. The session keeps what is shown (MAC-F12).
+    private var shownSurfaceTargets: [SurfaceMode: DisasmTarget] = [:]
+    private var shownHexPlace: (address: String?, length: Int)?
     private var lastDisassemblyRequest: DisasmAPIRequest?
     private var activeAddressRoute: UInt64?
     /// The controls a running jump replaced, keyed by the jump's
@@ -285,11 +290,15 @@ public final class WorkbenchStore: ObservableObject {
     /// launch, also when it was gone. Its path stays out of the
     /// diagnostics report.
     private var storedSessionLocation: URL?
-    /// The load and decode counts and the selected row right after the
-    /// first listing of the newest open came on screen. The restore of
-    /// the last session goes on only while they are unchanged, so Cancel
-    /// or a click while the open still reads the project ends it.
+    /// The load and decode counts, the selected row and what the user
+    /// can change right after the first listing of the newest open came
+    /// on screen. The restore of the last session goes on only while
+    /// they are unchanged, so Cancel or a click while the open still
+    /// reads the project ends it.
     private var firstListingMark: ListingMark?
+    /// Counts the rows selected, by a click, a key or a jump inside the
+    /// listing. The restore of the last session ends after one.
+    private var selectionActions = 0
 
     public init(
         serverProcess: DamselServerProcess = DamselServerProcess(),
@@ -2373,15 +2382,37 @@ public final class WorkbenchStore: ObservableObject {
     /// for that listing, so a listing that comes later, or pseudocode of
     /// another target, never counts as belonging (MAC-F07).
     private func loadPseudocode(listingTarget: DisasmTarget?) async {
-        let target: (kind: TargetKind, value: String)?
-        let recordedTarget: String?
         if let listingTarget {
-            target = (kind: listingTarget.kind, value: listingTarget.value)
-            recordedTarget = disassembly?.target
+            await requestPseudocode(
+                (kind: listingTarget.kind, value: listingTarget.value),
+                recordedTarget: disassembly?.target
+            )
         } else {
-            target = functionTarget
-            recordedTarget = controlsDecompileTheListing ? disassembly?.target : nil
+            await requestPseudocode(
+                functionTarget,
+                recordedTarget: controlsDecompileTheListing ? disassembly?.target : nil
+            )
         }
+    }
+
+    /// Decompiles the function the Pseudocode surface of the restored
+    /// session showed. It belongs to the listing only when the controls
+    /// decompile that same function for the listing.
+    private func loadRestoredPseudocode(_ target: DisasmTarget) async {
+        let controls = functionTarget
+        let ofListing = controlsDecompileTheListing
+            && controls?.kind == target.kind
+            && controls?.value == target.value
+        await requestPseudocode(
+            (kind: target.kind, value: target.value),
+            recordedTarget: ofListing ? disassembly?.target : nil
+        )
+    }
+
+    private func requestPseudocode(
+        _ target: (kind: TargetKind, value: String)?,
+        recordedTarget: String?
+    ) async {
         await loadFunctionSurface(.pseudocode, target: target) { client, imageId, request in
             try await client.decompile(imageId: imageId, request: request)
         } into: { payload in
@@ -2392,7 +2423,13 @@ public final class WorkbenchStore: ObservableObject {
 
     /// Load the graph surface (plan feature 20c).
     public func loadCfg() async {
-        await loadFunctionSurface(.graph) { client, imageId, request in
+        await loadGraph(target: nil)
+    }
+
+    /// Asks the graph of `target`, or of the target of the controls when
+    /// it is nil.
+    private func loadGraph(target: (kind: TargetKind, value: String)?) async {
+        await loadFunctionSurface(.graph, target: target) { client, imageId, request in
             try await client.cfg(imageId: imageId, request: request)
         } into: { self.cfg = $0 }
     }
@@ -2416,6 +2453,7 @@ public final class WorkbenchStore: ObservableObject {
             try await fetch(client, imageId, request)
         } apply: { payload in
             assign(payload)
+            shownSurfaceTargets[surface] = request.target
             statusText = "Loaded \(request.target.value)"
         }
     }
@@ -2441,6 +2479,7 @@ public final class WorkbenchStore: ObservableObject {
             try await client.hex(imageId: imageId, address: address, length: length)
         } apply: { hex in
             hexData = hex
+            shownHexPlace = (address: address, length: length)
             // The server caps the length and stops at the section end.
             statusText = hex.length < length
                 ? "Hex \(hex.address) · \(hex.length) of \(length) bytes"
@@ -2598,6 +2637,7 @@ public final class WorkbenchStore: ObservableObject {
         if recordsNavigation {
             pushActiveAddressRouteForNavigation(to: instruction.address)
         }
+        selectionActions += 1
         selectedInstructionAddress = instruction.address
         recordRecentAddressRoute(instruction.address)
         return true
@@ -3107,17 +3147,26 @@ public final class WorkbenchStore: ObservableObject {
                 bytes: request.window.bytes
             )
         }
-        // The place of the Hex surface is kept while it is shown.
+        // What the surface on screen shows, as it was asked for: the
+        // fields may hold text that was never loaded.
         var hexAddress: String?
         var hexLength: String?
-        if surfaceMode == .hex {
-            let address = hexAddressText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let length = hexLengthText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !address.isEmpty {
-                hexAddress = address
+        var surfaceTarget: StoredSession.Target?
+        switch surfaceMode {
+        case .disassembly:
+            break
+        case .pseudocode:
+            if pseudocode != nil, let target = shownSurfaceTargets[.pseudocode] {
+                surfaceTarget = StoredSession.Target(kind: target.kind, value: target.value)
             }
-            if !length.isEmpty {
-                hexLength = length
+        case .graph:
+            if cfg != nil, let target = shownSurfaceTargets[.graph] {
+                surfaceTarget = StoredSession.Target(kind: target.kind, value: target.value)
+            }
+        case .hex:
+            if hexData != nil, let place = shownHexPlace {
+                hexAddress = place.address
+                hexLength = String(place.length)
             }
         }
         return StoredSession(
@@ -3130,7 +3179,8 @@ public final class WorkbenchStore: ObservableObject {
             back: backAddressRoutes,
             forward: forwardAddressRoutes,
             hexAddress: hexAddress,
-            hexLength: hexLength
+            hexLength: hexLength,
+            surfaceTarget: surfaceTarget
         )
     }
 
@@ -3229,6 +3279,8 @@ public final class WorkbenchStore: ObservableObject {
             let target = DisasmTarget(kind: route.kind, value: route.value)
             // A listing without a limit comes back without one.
             let limit = route.limit.map { String($0) } ?? ""
+            let userBefore = currentUserMark
+            let decodesBefore = disassemblyRequestID
             let decoded = await decodeRoute(
                 target,
                 limitText: limit,
@@ -3236,7 +3288,15 @@ public final class WorkbenchStore: ObservableObject {
                 toText: route.to ?? "",
                 bytesText: route.bytes ?? ""
             )
-            guard decoded else {
+            // The first listing stays usable while the place decodes. A
+            // row selected in it, a filter typed, another surface, a jump
+            // or Cancel is newer than the stored view, so the restore
+            // ends there. The decode of the restore is the only one.
+            guard decoded,
+                  disassemblyRequestID == decodesBefore + 1,
+                  runningDecodeID == nil,
+                  currentUserMark == userBefore
+            else {
                 return .interrupted
             }
         }
@@ -3245,12 +3305,15 @@ public final class WorkbenchStore: ObservableObject {
         return .restored
     }
 
-    /// Loads the content of the restored Pseudocode, Graph or Hex
-    /// surface, as its own button does: opening the image emptied it.
-    /// It starts right after the stored view was put back, with nothing
-    /// in between, and Cancel drops its answer as it drops the answer of
-    /// the button. A surface the user chose while the session reopened
-    /// is left to the user.
+    /// Loads what the restored Pseudocode, Graph or Hex surface showed,
+    /// through the load path of its own button: opening the image
+    /// emptied it. The function or the bytes are the stored ones, which
+    /// can differ from the listing; a surface that showed nothing stays
+    /// empty. It starts right after the stored view was put back, with
+    /// nothing in between, and its request is taken before its first
+    /// suspension. Cancel drops its answer as it drops the answer of the
+    /// button. Nothing of the session is applied after it, so a newer
+    /// action of the user has nothing left to protect.
     private func loadRestoredSurface(of session: StoredSession) async {
         guard let stored = SurfaceMode(rawValue: session.surface), stored == surfaceMode else {
             return
@@ -3259,22 +3322,21 @@ public final class WorkbenchStore: ObservableObject {
         case .disassembly:
             return
         case .pseudocode:
-            guard functionTarget != nil else {
+            guard let target = session.surfaceTarget else {
                 return
             }
-            await loadPseudocode()
+            await loadRestoredPseudocode(DisasmTarget(kind: target.kind, value: target.value))
         case .graph:
-            guard functionTarget != nil else {
+            guard let target = session.surfaceTarget else {
                 return
             }
-            await loadCfg()
+            await loadGraph(target: (kind: target.kind, value: target.value))
         case .hex:
-            if let address = session.hexAddress {
-                hexAddressText = address
+            guard let length = session.hexLength else {
+                return
             }
-            if let length = session.hexLength {
-                hexLengthText = length
-            }
+            hexAddressText = session.hexAddress ?? ""
+            hexLengthText = length
             await loadHex()
         }
     }
@@ -3307,15 +3369,48 @@ public final class WorkbenchStore: ObservableObject {
         return target.kind == .section && target.value == firstSection
     }
 
-    /// The counts and the selection that `firstListingMark` compares.
-    private struct ListingMark: Equatable {
+    /// What the user can change while the session reopens: another
+    /// load or open, Cancel (it counts as a load), a row selected, the
+    /// filter, the surface, the Back and Forward stacks and the Hex
+    /// fields. The restore compares it after each suspension and ends
+    /// when it changed. Decodes are not in it, because the restore
+    /// decodes itself; it counts them on its own.
+    private struct UserMark: Equatable {
         let loads: Int
+        let opens: Int
+        let selections: Int
+        let filter: String
+        let surface: SurfaceMode
+        let back: [UInt64]
+        let forward: [UInt64]
+        let hexAddress: String
+        let hexLength: String
+    }
+
+    private var currentUserMark: UserMark {
+        UserMark(
+            loads: loadRequestID,
+            opens: projectOpenID,
+            selections: selectionActions,
+            filter: instructionFilterText,
+            surface: surfaceMode,
+            back: backAddressRoutes,
+            forward: forwardAddressRoutes,
+            hexAddress: hexAddressText,
+            hexLength: hexLengthText
+        )
+    }
+
+    /// What the user can change, the decode count and the selected row,
+    /// as `firstListingMark` compares them.
+    private struct ListingMark: Equatable {
+        let user: UserMark
         let decodes: Int
         let selection: UInt64?
     }
 
     private var currentListingMark: ListingMark {
-        ListingMark(loads: loadRequestID, decodes: disassemblyRequestID, selection: selectedInstructionAddress)
+        ListingMark(user: currentUserMark, decodes: disassemblyRequestID, selection: selectedInstructionAddress)
     }
 
     /// True when the listing on screen is the listing of `route`.
@@ -3444,6 +3539,8 @@ public final class WorkbenchStore: ObservableObject {
         pseudocodeListingTarget = nil
         cfg = nil
         hexData = nil
+        shownSurfaceTargets.removeAll()
+        shownHexPlace = nil
         hexHighlight = nil
         latestSurfaceRequests.removeAll()
         lastDisassemblyRequest = nil

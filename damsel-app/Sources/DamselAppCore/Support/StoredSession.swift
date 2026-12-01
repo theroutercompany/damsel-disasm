@@ -39,6 +39,18 @@ public struct StoredSession: Equatable, Sendable {
         }
     }
 
+    /// The function the Pseudocode or the Graph surface shows, which
+    /// can be another one than the listing's.
+    public struct Target: Equatable, Sendable {
+        public var kind: TargetKind
+        public var value: String
+
+        public init(kind: TargetKind, value: String) {
+            self.kind = kind
+            self.value = value
+        }
+    }
+
     /// The version this app writes. Data of another version, and data
     /// without a version, counts as no session.
     public static let version = 1
@@ -56,10 +68,14 @@ public struct StoredSession: Equatable, Sendable {
     public var filter: String
     public var back: [UInt64]
     public var forward: [UInt64]
-    /// The address and the length of the Hex surface, kept while the
-    /// Hex surface is shown. Nil for an empty field.
+    /// The address and the length of the bytes the Hex surface shows,
+    /// kept while it is shown. The length is nil when it shows none, and
+    /// the address is nil for bytes from the start of the image.
     public var hexAddress: String?
     public var hexLength: String?
+    /// The function the Pseudocode or the Graph surface shows, kept
+    /// while it is shown. Nil when it shows none.
+    public var surfaceTarget: Target?
 
     public init(
         kind: Kind,
@@ -71,7 +87,8 @@ public struct StoredSession: Equatable, Sendable {
         back: [UInt64] = [],
         forward: [UInt64] = [],
         hexAddress: String? = nil,
-        hexLength: String? = nil
+        hexLength: String? = nil,
+        surfaceTarget: Target? = nil
     ) {
         self.kind = kind
         self.path = Self.normalizedPath(path)
@@ -83,6 +100,7 @@ public struct StoredSession: Equatable, Sendable {
         self.forward = forward
         self.hexAddress = hexAddress
         self.hexLength = hexLength
+        self.surfaceTarget = surfaceTarget
     }
 
     /// The path without the slashes at its end, so a path that was
@@ -148,7 +166,8 @@ public struct StoredSession: Equatable, Sendable {
             back: back.map { Self.addressText($0) },
             forward: forward.map { Self.addressText($0) },
             hexAddress: hexAddress,
-            hexLength: hexLength
+            hexLength: hexLength,
+            surfaceTarget: surfaceTarget.map { WireTarget(kind: $0.kind.rawValue, value: $0.value) }
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -158,9 +177,10 @@ public struct StoredSession: Equatable, Sendable {
     /// The session in `data`, nil when it cannot be read: data that is
     /// not a session of this version, a kind or a target kind this app
     /// does not know, or a path that is not absolute. An address that
-    /// is not a number is left out, and so is a From, To or Bytes that
-    /// is not one. Data from before From, To, Bytes and the Hex fields
-    /// were kept reads as a session without them.
+    /// is not a number is left out, and so is a From, To, Bytes, Hex
+    /// address or Hex length that is not one, and a surface target this
+    /// app does not know. Data from before these fields were kept reads
+    /// as a session without them.
     public static func decode(_ data: Data) -> StoredSession? {
         guard let wire = try? JSONDecoder().decode(Wire.self, from: data),
               wire.version == version,
@@ -193,8 +213,9 @@ public struct StoredSession: Equatable, Sendable {
             filter: wire.filter,
             back: wire.back.compactMap { Self.address($0) },
             forward: wire.forward.compactMap { Self.address($0) },
-            hexAddress: wire.hexAddress,
-            hexLength: wire.hexLength
+            hexAddress: wire.hexAddress.flatMap { Self.windowText($0) },
+            hexLength: wire.hexLength.flatMap { Self.lengthText($0) },
+            surfaceTarget: wire.surfaceTarget.flatMap { Self.target($0) }
         )
     }
 
@@ -232,6 +253,22 @@ public struct StoredSession: Equatable, Sendable {
         AddressValue(text: text)?.requestString
     }
 
+    /// A length as decimal text, nil when the text is not a number
+    /// above 0.
+    private static func lengthText(_ text: String) -> String? {
+        guard let value = AddressValue(text: text)?.rawValue, value > 0 else {
+            return nil
+        }
+        return String(value)
+    }
+
+    private static func target(_ stored: WireTarget) -> Target? {
+        guard let kind = TargetKind(rawValue: stored.kind), !stored.value.isEmpty else {
+            return nil
+        }
+        return Target(kind: kind, value: stored.value)
+    }
+
     /// The JSON form. A field that is missing makes the whole session
     /// unreadable, except the optional ones.
     private struct Wire: Codable {
@@ -246,6 +283,12 @@ public struct StoredSession: Equatable, Sendable {
         var forward: [String]
         var hexAddress: String?
         var hexLength: String?
+        var surfaceTarget: WireTarget?
+    }
+
+    private struct WireTarget: Codable {
+        var kind: String
+        var value: String
     }
 
     private struct WireRoute: Codable {
