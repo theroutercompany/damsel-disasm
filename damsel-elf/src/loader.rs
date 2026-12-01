@@ -10,7 +10,7 @@ use crate::image::{ElfDynamicEntry, ElfImage, ElfSection, ElfSegment, ElfSymbol}
 use damsel_core::Architecture;
 use object::elf::FileHeader64;
 use object::read::elf::{ElfFile, FileHeader};
-use object::{Endianness, Object, ObjectSection, ObjectSegment, ObjectSymbol};
+use object::{Endianness, Object, ObjectSection, ObjectSymbol};
 use std::path::Path;
 use thiserror::Error;
 
@@ -82,24 +82,6 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
 
     let file = ElfFile::<Header, _>::parse(bytes.as_slice())
         .map_err(|e| ElfError::Malformed(e.to_string()))?;
-
-    // Segments via typed headers (raw p_* fields).
-    let mut segments = Vec::new();
-    for segment in file.segments() {
-        let (executable, writable) = match segment.flags() {
-            object::SegmentFlags::Elf { p_flags } => (p_flags & 1 != 0, p_flags & 2 != 0),
-            _ => (false, false),
-        };
-        let kind = "load"; // PT type refinement lands with the PT_DYNAMIC walker unit
-        segments.push(ElfSegment {
-            kind: kind.to_string(),
-            executable,
-            writable,
-            address: segment.address(),
-            size: segment.size(),
-            file_offset: segment.file_range().0,
-        });
-    }
 
     let mut sections = Vec::new();
     for section in file.sections() {
@@ -239,6 +221,7 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
         header.e_phnum(endian),
     )
     .unwrap_or_default();
+    let segments = segments_from_program_headers(&raw_segments);
     let relocations = crate::walker::walk_relocations(
         bytes.as_slice(),
         &raw_segments,
@@ -280,6 +263,34 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
     })
 }
 
+/// The segment list of an image: one entry per program header, in table
+/// order. Both loader paths use it, so the list does not depend on
+/// whether the file has section headers.
+fn segments_from_program_headers(raw: &[crate::walker::RawSegment]) -> Vec<ElfSegment> {
+    raw.iter()
+        .map(|segment| {
+            let kind = match segment.p_type {
+                object::elf::PT_LOAD => "load",
+                object::elf::PT_DYNAMIC => "dynamic",
+                object::elf::PT_NOTE => "note",
+                object::elf::PT_INTERP => "interp",
+                object::elf::PT_GNU_EH_FRAME => "eh_frame_hdr",
+                object::elf::PT_PHDR => "phdr",
+                _ => "other",
+            };
+            ElfSegment {
+                kind: kind.to_string(),
+                executable: segment.p_flags & 1 != 0,
+                writable: segment.p_flags & 2 != 0,
+                address: segment.p_vaddr,
+                size: segment.p_memsz,
+                file_size: segment.p_filesz,
+                file_offset: segment.p_offset,
+            }
+        })
+        .collect()
+}
+
 fn build_segment_only(
     label: Option<String>,
     architecture: Architecture,
@@ -293,26 +304,7 @@ fn build_segment_only(
     let raw = crate::walker::parse_segments(bytes, phoff, phnum)
         .ok_or_else(|| ElfError::Malformed("program headers out of range".to_string()))?;
 
-    let mut segments = Vec::new();
-    for segment in &raw {
-        let kind = match segment.p_type {
-            object::elf::PT_LOAD => "load",
-            object::elf::PT_DYNAMIC => "dynamic",
-            object::elf::PT_NOTE => "note",
-            object::elf::PT_INTERP => "interp",
-            object::elf::PT_GNU_EH_FRAME => "eh_frame_hdr",
-            object::elf::PT_PHDR => "phdr",
-            _ => "other",
-        };
-        segments.push(ElfSegment {
-            kind: kind.to_string(),
-            executable: segment.p_flags & 1 != 0,
-            writable: segment.p_flags & 2 != 0,
-            address: segment.p_vaddr,
-            size: segment.p_filesz,
-            file_offset: segment.p_offset,
-        });
-    }
+    let segments = segments_from_program_headers(&raw);
 
     let walked = crate::walker::walk_dynamic(bytes, &raw);
     let (symbols, dynsym_by_index, dynamic, problems) = match walked {

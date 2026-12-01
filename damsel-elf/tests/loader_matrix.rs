@@ -293,7 +293,7 @@ fn grow_first_load_in_memory(bytes: &mut [u8], extra: u64) -> (u64, u64) {
 #[test]
 fn segments_agree_with_and_without_section_headers() {
     let mut with_sections = synth::shared_object();
-    let (_filesz, memsz) = grow_first_load_in_memory(&mut with_sections, 0x300);
+    let (filesz, memsz) = grow_first_load_in_memory(&mut with_sections, 0x300);
     let mut without_sections = synth::elf_nosections();
     grow_first_load_in_memory(&mut without_sections, 0x300);
 
@@ -306,4 +306,6 @@ fn segments_agree_with_and_without_section_headers() {
     let kinds: Vec<&str> = sectionful.segments.iter().map(|s| s.kind.as_str()).collect();
     assert_eq!(kinds, ["load", "dynamic", "note"]);
     assert_eq!(sectionful.segments[0].size, memsz, "size is p_memsz");
+    assert_eq!(sectionful.segments[0].file_size, filesz, "file_size is p_filesz");
+    assert_eq!(memsz, filesz + 0x300);
 }

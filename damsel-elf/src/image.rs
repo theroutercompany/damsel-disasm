@@ -142,12 +142,19 @@ impl ElfImage {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElfSegment {
-    /// PT_LOAD etc. kind name (`load`, `dynamic`, `note`, `interp`).
+    /// Program header type name: `load`, `dynamic`, `note`, `interp`,
+    /// `eh_frame_hdr`, `phdr`, or `other`.
     pub kind: String,
     pub executable: bool,
     pub writable: bool,
+    /// Virtual address (`p_vaddr`).
     pub address: u64,
+    /// Size in memory (`p_memsz`). Larger than `file_size` when the
+    /// segment has a zero-filled tail (`.bss`).
     pub size: u64,
+    /// Size in the file (`p_filesz`).
+    pub file_size: u64,
+    /// Offset in the file (`p_offset`).
     pub file_offset: u64,
 }
 
