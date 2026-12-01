@@ -397,6 +397,7 @@ test("restore_state_try_catch", async () => {
     theme: "light",
     fontSize: 13,
     density: "compact",
+    hex: true,
   };
   saveSettings(storage, settings);
   assert.deepEqual(loadSettings(storage), settings);

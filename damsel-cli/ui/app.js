@@ -142,6 +142,15 @@ const elements = !inPage ? {} : {
   densitySelect: document.getElementById("density-select"),
   addressModeSelect: document.getElementById("address-mode-select"),
   previewPopover: document.getElementById("preview-popover"),
+  gotoOverlay: document.getElementById("goto-overlay"),
+  gotoForm: document.getElementById("goto-form"),
+  gotoInput: document.getElementById("goto-input"),
+  gotoSuggestions: document.getElementById("goto-suggestions"),
+  gotoMessage: document.getElementById("goto-message"),
+  hexButton: document.getElementById("hex-button"),
+  hexPane: document.getElementById("hex-pane"),
+  hexRows: document.getElementById("hex-rows"),
+  hexMessage: document.getElementById("hex-message"),
 };
 
 function currentTargetKind() {
@@ -564,14 +573,17 @@ function populateSections() {
   }
 }
 
-async function fetchSymbolSuggestions() {
-  if (!state.imageId || !elements.symbolInput.value.trim()) {
-    elements.symbolSuggestions.innerHTML = "";
+async function fetchSymbolSuggestions(
+  input = elements.symbolInput,
+  list = elements.symbolSuggestions,
+) {
+  if (!state.imageId || !input.value.trim()) {
+    list.innerHTML = "";
     return;
   }
 
   const query = new URLSearchParams({
-    q: elements.symbolInput.value.trim(),
+    q: input.value.trim(),
     limit: "20",
   });
   const response = await apiFetch(`/api/images/${state.imageId}/symbols?${query.toString()}`);
@@ -580,11 +592,11 @@ async function fetchSymbolSuggestions() {
   }
 
   const payload = await response.json();
-  elements.symbolSuggestions.innerHTML = "";
+  list.innerHTML = "";
   for (const symbol of payload.symbols || []) {
     const option = document.createElement("option");
     option.value = symbol;
-    elements.symbolSuggestions.append(option);
+    list.append(option);
   }
 }
 
@@ -906,8 +918,10 @@ function renderInspector() {
     elements.inspectorTitle.textContent = "No selection";
     elements.inspectorContent.innerHTML =
       '<p class="inspector-empty">Select an instruction to inspect references and recovered values.</p>';
+    renderHex();
     return;
   }
+  renderHex();
 
   elements.inspectorTitle.textContent = `${instruction.mnemonic} · ${shownAddress(
     instruction.address,
@@ -1830,6 +1844,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   theme: "dark",
   fontSize: 15,
   density: "comfortable",
+  hex: false,
 });
 
 // The stored fields that take one value of a list.
@@ -1847,7 +1862,7 @@ function loadSettings(storage) {
   if (stored === null || typeof stored !== "object" || Array.isArray(stored)) {
     return settings;
   }
-  for (const key of ["annotations", "valueFlow", "analysis"]) {
+  for (const key of ["annotations", "valueFlow", "analysis", "hex"]) {
     if (typeof stored[key] === "boolean") {
       settings[key] = stored[key];
     }
@@ -1864,7 +1879,7 @@ function loadSettings(storage) {
 }
 
 function saveSettings(storage, settings) {
-  const { annotations, valueFlow, analysis, limit, addressMode, theme, fontSize, density } =
+  const { annotations, valueFlow, analysis, limit, addressMode, theme, fontSize, density, hex } =
     settings;
   writeStored(storage, "damsel-settings", {
     annotations,
@@ -1875,6 +1890,7 @@ function saveSettings(storage, settings) {
     theme,
     fontSize,
     density,
+    hex,
   });
 }
 
@@ -1928,6 +1944,130 @@ function displayAddress(value, mode, sections) {
     }
   }
   return `0x${address.toString(16)}`;
+}
+
+// --- The go-to box.
+
+const INTEGER_TEXT = "(0x[0-9a-f_]+|[0-9][0-9_]*)";
+const GOTO_SECTION = new RegExp(`^(.*\\S)\\s*:\\s*${INTEGER_TEXT}$`, "i");
+const GOTO_OFFSET = new RegExp(`^(.*\\S)\\s*\\+\\s*${INTEGER_TEXT}$`, "i");
+
+// Where a text of the go-to box leads: an address (hex, decimal, or
+// section:offset), a symbol with an offset, or an error with its reason.
+// A symbol still has to be looked up; see `gotoSymbolAddress`.
+function parseGoto(text, sections) {
+  const error = (message) => ({ kind: "error", message });
+  const typed = typeof text === "string" ? text.trim() : "";
+  if (typed === "") {
+    return error("Type an address, a symbol, symbol+offset or section:offset.");
+  }
+  if (/^[0-9]/.test(typed)) {
+    const address = formatAddress(typed);
+    if (address !== "n/a") {
+      return { kind: "address", address };
+    }
+    return error(
+      new RegExp(`^${INTEGER_TEXT}$`, "i").test(typed)
+        ? `${typed} does not fit in 64 bits.`
+        : `${typed} is not a number. A symbol cannot start with a digit.`,
+    );
+  }
+  const inSection = GOTO_SECTION.exec(typed);
+  if (inSection && Array.isArray(sections)) {
+    const section = sections.find(
+      (candidate) => candidate?.name === inSection[1] || candidate?.shortName === inSection[1],
+    );
+    const start = addressBigInt(section?.address);
+    const size = addressBigInt(section?.size);
+    const offset = addressBigInt(inSection[2]);
+    if (section && start !== null && size !== null) {
+      if (offset === null || offset >= size) {
+        return error(
+          `${inSection[2]} is past the end of ${inSection[1]} (0x${size.toString(16)} bytes).`,
+        );
+      }
+      return { kind: "address", address: `0x${(start + offset).toString(16)}` };
+    }
+  }
+  const withOffset = GOTO_OFFSET.exec(typed);
+  const offset = withOffset ? addressBigInt(withOffset[2]) : null;
+  if (offset !== null) {
+    return { kind: "symbol", name: withOffset[1], offset: `0x${offset.toString(16)}` };
+  }
+  return { kind: "symbol", name: typed, offset: "0x0" };
+}
+
+// The address of symbol+offset, given where the symbol starts. Null if the
+// start is not known or the sum does not fit in 64 bits.
+function gotoSymbolAddress(start, offset) {
+  const base = addressBigInt(start);
+  const added = addressBigInt(offset);
+  if (base === null || added === null) {
+    return null;
+  }
+  const sum = base + added;
+  return sum <= 0xffff_ffff_ffff_ffffn ? `0x${sum.toString(16)}` : null;
+}
+
+// --- The hex pane.
+
+const HEX_ROWS = 8;
+const HEX_ROW_BYTES = 16n;
+
+// The bytes to ask the hex route for, around `address`: rows that start on
+// 16-byte borders, two of them before the address, inside the section that
+// holds it. Null if no section does.
+function hexRequest(address, sections, rows = HEX_ROWS) {
+  const at = addressBigInt(address);
+  if (at === null || !Array.isArray(sections)) {
+    return null;
+  }
+  for (const section of sections) {
+    const start = addressBigInt(section?.address);
+    const size = addressBigInt(section?.size);
+    if (start === null || size === null || at < start || at - start >= size) {
+      continue;
+    }
+    let first = at - (at % HEX_ROW_BYTES) - 2n * HEX_ROW_BYTES;
+    if (first < start) {
+      first = start;
+    }
+    const left = start + size - first;
+    const wanted = BigInt(rows) * HEX_ROW_BYTES;
+    return { address: `0x${first.toString(16)}`, length: Number(left < wanted ? left : wanted) };
+  }
+  return null;
+}
+
+// The rows of the hex pane from an answer of the hex route. A byte is
+// `selected` if it belongs to the instruction `selection` ({address, size}).
+function hexView(payload, selection) {
+  if (!Array.isArray(payload?.rows)) {
+    return [];
+  }
+  const from = addressBigInt(selection?.address);
+  const size = Number(selection?.size);
+  const to = from !== null && Number.isInteger(size) && size > 0 ? from + BigInt(size) : null;
+  const rows = [];
+  for (const row of payload.rows) {
+    const start = addressBigInt(row?.address);
+    if (start === null || !Array.isArray(row.hex)) {
+      continue;
+    }
+    const ascii = typeof row.ascii === "string" ? row.ascii : "";
+    rows.push({
+      address: `0x${start.toString(16)}`,
+      bytes: row.hex.map((hex, index) => {
+        const at = start + BigInt(index);
+        return {
+          hex: typeof hex === "string" && /^[0-9a-f]{2}$/i.test(hex) ? hex : "??",
+          char: ascii[index] ?? ".",
+          selected: to !== null && at >= from && at < to,
+        };
+      }),
+    });
+  }
+  return rows;
 }
 
 // --- The listing filter.
@@ -2273,6 +2413,16 @@ const SHORTCUTS = [
     description: "Cancel the running request, close this list or a menu, clear the marked operand",
   },
   {
+    action: "goto",
+    match: [{ key: "g" }],
+    description: "Go to an address, a symbol or section:offset",
+  },
+  {
+    action: "hex",
+    match: [{ key: "h" }],
+    description: "Show or hide the bytes around the selected row",
+  },
+  {
     action: "filter",
     match: [{ key: "/" }],
     description: "Go to the filter of the listing",
@@ -2603,11 +2753,13 @@ function installEventHandlers() {
   });
   elements.symbolInput.addEventListener("input", () => {
     clearTimeout(state.symbolLookupTimer);
-    state.symbolLookupTimer = window.setTimeout(fetchSymbolSuggestions, 180);
+    state.symbolLookupTimer = window.setTimeout(() => fetchSymbolSuggestions(), 180);
   });
   installSettingsHandlers();
   installFilterHandlers();
   installPreviewHandlers();
+  installGotoHandlers();
+  elements.hexButton.addEventListener("click", toggleHex);
 }
 
 // `window.localStorage` and `window.sessionStorage` can throw on access.
@@ -2659,6 +2811,7 @@ function applySettings(settings) {
     theme: settings.theme,
     fontSize: settings.fontSize,
     density: settings.density,
+    hex: settings.hex,
   };
   elements.themeSelect.value = settings.theme;
   elements.fontSizeSelect.value = String(settings.fontSize);
@@ -2803,6 +2956,202 @@ function installFilterHandlers() {
     elements.filterName.value = "";
     renderSavedFilters();
   });
+}
+
+// --- The go-to box.
+
+function openGoto() {
+  elements.gotoOverlay.hidden = false;
+  elements.gotoMessage.textContent = "";
+  elements.gotoInput.focus();
+  elements.gotoInput.select();
+}
+
+function closeGoto() {
+  elements.gotoOverlay.hidden = true;
+}
+
+// Where `name` starts, from a decode of its first row. Null if the file has
+// no such symbol or the server cannot be asked.
+async function symbolStart(name) {
+  try {
+    const response = await apiFetch(`/api/images/${state.imageId}/disasm`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        target: { kind: "symbol", value: name },
+        window: { limit: "1" },
+        options: { includeAnnotations: false, includeValueFlow: false, includeAnalysis: false },
+      }),
+    });
+    if (!response.ok) {
+      return null;
+    }
+    const payload = await response.json();
+    return normalAddress(payload?.start_address ?? payload?.instructions?.[0]?.address);
+  } catch (error) {
+    return null;
+  }
+}
+
+async function submitGoto() {
+  const say = (message) => {
+    elements.gotoMessage.textContent = message;
+  };
+  if (!state.imageId) {
+    say("Load a binary first.");
+    return;
+  }
+  const place = parseGoto(elements.gotoInput.value, state.sections);
+  if (place.kind === "error") {
+    say(place.message);
+    return;
+  }
+  if (place.kind === "address") {
+    closeGoto();
+    await jumpToAddress(place.address);
+    return;
+  }
+  say("Looking up the symbol.");
+  const imageId = state.imageId;
+  const start = await symbolStart(place.name);
+  if (imageId !== state.imageId || elements.gotoOverlay.hidden) {
+    // Another file was loaded, or the box was closed, while the answer came.
+    return;
+  }
+  if (start === null) {
+    say(`This file has no symbol ${place.name}.`);
+    return;
+  }
+  const address = gotoSymbolAddress(start, place.offset);
+  if (address === null) {
+    say(`${place.name}+${place.offset} does not fit in 64 bits.`);
+    return;
+  }
+  closeGoto();
+  if (place.offset !== "0x0") {
+    await jumpToAddress(address);
+    return;
+  }
+  // The symbol itself: decode it by name, so that the listing is titled so.
+  document.querySelector('input[name="target-kind"][value="symbol"]').checked = true;
+  updateTargetControls();
+  elements.symbolInput.value = place.name;
+  elements.fromInput.value = "";
+  elements.toInput.value = "";
+  await runDisasm();
+}
+
+function installGotoHandlers() {
+  elements.gotoForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    submitGoto();
+  });
+  let timer = null;
+  elements.gotoInput.addEventListener("input", () => {
+    elements.gotoMessage.textContent = "";
+    clearTimeout(timer);
+    // Names are suggested; a number or an offset needs none.
+    if (!/^[0-9]/.test(elements.gotoInput.value.trim())) {
+      timer = window.setTimeout(
+        () => fetchSymbolSuggestions(elements.gotoInput, elements.gotoSuggestions),
+        180,
+      );
+    }
+  });
+  elements.gotoOverlay.addEventListener("mousedown", (event) => {
+    if (event.target === elements.gotoOverlay) {
+      closeGoto();
+    }
+  });
+}
+
+// --- The hex pane.
+
+// The last answer of the hex route, and the request it answers.
+const hexHeld = { key: null, payload: null, wanted: null };
+
+function toggleHex() {
+  state.view = { ...state.view, hex: !state.view.hex };
+  saveSettings(pageStorage("localStorage"), currentSettings());
+  renderHex();
+}
+
+function drawHex(rows, message) {
+  elements.hexMessage.textContent = message;
+  elements.hexMessage.hidden = message === "";
+  elements.hexRows.replaceChildren(
+    ...rows.map((row) => {
+      const line = document.createElement("tr");
+      const address = line.insertCell();
+      address.className = "hex-address";
+      address.textContent = row.address;
+      const bytes = line.insertCell();
+      bytes.className = "hex-bytes";
+      const ascii = line.insertCell();
+      ascii.className = "hex-ascii";
+      for (const byte of row.bytes) {
+        for (const [cell, text] of [
+          [bytes, byte.hex],
+          [ascii, byte.char],
+        ]) {
+          const span = document.createElement("span");
+          span.textContent = text;
+          span.classList.toggle("is-selected", byte.selected);
+          cell.append(span);
+        }
+      }
+      return line;
+    }),
+  );
+}
+
+// Shows the bytes around the selected row, if the pane is on. The bytes are
+// asked for again only when the selection leaves the rows that are held.
+async function renderHex() {
+  const on = Boolean(state.view?.hex);
+  elements.hexPane.hidden = !on;
+  elements.hexButton.setAttribute("aria-pressed", String(on));
+  if (!on) {
+    return;
+  }
+  const instruction = state.disasm?.instructions?.[state.selectedInstructionIndex];
+  if (!state.imageId || !instruction) {
+    hexHeld.wanted = null;
+    drawHex([], "Select a row to see its bytes.");
+    return;
+  }
+  const request = hexRequest(instruction.address, state.sections);
+  if (request === null) {
+    hexHeld.wanted = null;
+    drawHex([], "This address is not inside a section of the file.");
+    return;
+  }
+  const key = `${state.imageId}:${request.address}:${request.length}`;
+  hexHeld.wanted = key;
+  if (hexHeld.key !== key) {
+    let payload = null;
+    try {
+      const response = await apiFetch(
+        `/api/images/${state.imageId}/hex?address=${request.address}&length=${request.length}`,
+      );
+      payload = response.ok ? await response.json() : null;
+    } catch (error) {
+      payload = null;
+    }
+    if (hexHeld.wanted !== key) {
+      // The selection moved on while the answer came.
+      return;
+    }
+    if (payload === null) {
+      hexHeld.key = null;
+      drawHex([], "The bytes could not be read.");
+      return;
+    }
+    hexHeld.key = key;
+    hexHeld.payload = payload;
+  }
+  drawHex(hexView(hexHeld.payload, instruction), "");
 }
 
 // --- Hover preview.
@@ -3008,8 +3357,13 @@ function runShortcut(action) {
   } else if (action === "filter") {
     elements.filterInput.focus();
     elements.filterInput.select();
+  } else if (action === "goto") {
+    openGoto();
+  } else if (action === "hex") {
+    toggleHex();
   } else if (action === "cancel") {
     elements.shortcutOverlay.hidden = true;
+    closeGoto();
     elements.copyMenu.hidden = true;
     closeSettings();
     hidePreview();
@@ -3242,6 +3596,11 @@ if (inPage) {
 
 // Pure helpers, for the tests in ui/test/. The page imports nothing from here.
 export {
+  HEX_ROWS,
+  gotoSymbolAddress,
+  hexRequest,
+  hexView,
+  parseGoto,
   ADDRESS_MODES,
   COPY_KINDS,
   DEFAULT_SETTINGS,

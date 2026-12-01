@@ -1044,13 +1044,13 @@ code,
 }
 
 #filter-name {
-  flex: 0 1 8rem;
+  flex: 0 1 7rem;
   width: auto;
   min-width: 5rem;
 }
 
 #filter-saved {
-  flex: 0 1 11rem;
+  flex: 0 1 9rem;
   width: auto;
   min-width: 6rem;
 }
@@ -1076,11 +1076,15 @@ code,
 
 .tool-button[hidden],
 .settings-popover[hidden],
+.goto-overlay[hidden],
+.hex-pane[hidden],
+.hex-message[hidden],
 .preview-popover[hidden] {
   display: none;
 }
 
 .tool-button:hover,
+.tool-button[aria-pressed="true"],
 .tool-button[aria-expanded="true"] {
   background: var(--hover-strong);
   border-color: var(--interactive);
@@ -1186,4 +1190,101 @@ body[data-density="compact"] .instruction-target {
   min-height: 20px;
   padding: 0 6px;
   font-size: 0.76rem;
+}
+
+/* The go-to box. */
+.goto-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  align-items: start;
+  justify-items: center;
+  padding-top: 18vh;
+  background: rgba(0, 0, 0, 0.4);
+}
+
+.goto-panel {
+  display: grid;
+  gap: 8px;
+  width: min(34rem, calc(100vw - 32px));
+  padding: 16px 18px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--background-weak);
+  box-shadow: 0 8px 24px var(--shadow);
+}
+
+.goto-message {
+  min-height: 1.3em;
+  margin: 0;
+  color: var(--warning);
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
+/* The bytes around the selected row. */
+/* It floats at the bottom of the window, so that it stays in view while
+   the listing scrolls. */
+.hex-pane {
+  position: fixed;
+  z-index: 15;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100vw - 32px);
+  padding: 10px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--background-weak);
+  box-shadow: 0 8px 24px var(--shadow);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+}
+
+.hex-pane table {
+  width: auto;
+}
+
+.hex-pane td {
+  padding: 1px 18px 1px 0;
+  border: 0;
+  white-space: pre;
+  color: var(--text-strong);
+}
+
+.hex-pane .hex-address {
+  color: var(--text-muted);
+}
+
+.hex-bytes span {
+  padding: 0 0.3em;
+}
+
+.hex-bytes span:nth-child(8) {
+  margin-right: 0.6em;
+}
+
+.hex-pane span.is-selected {
+  background: var(--highlight);
+  box-shadow: 0 1px 0 0 var(--highlight-edge);
+}
+
+.hex-message {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.hex-pane tbody tr,
+.hex-pane tbody tr:hover {
+  background: none;
+  cursor: default;
+}
+
+@media (max-width: 80rem) {
+  /* Above the status and load widgets, which take the bottom here. */
+  .hex-pane {
+    bottom: 11rem;
+  }
 }
