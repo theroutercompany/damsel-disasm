@@ -38,11 +38,12 @@ pub fn resolve_condition(function: &IrFunction, block_id: usize) -> ResolvedCond
         return ResolvedCondition::Unresolved("not-cond".to_string());
     };
     // Find the last flags assignment in the block.
-    let last_flags =
-        block.statements.iter().rev().find(
-            |s| matches!(s, IrStatement::Assign { destination, .. } if destination == "flags"),
-        );
-    let Some(IrStatement::Assign { expression, .. }) = last_flags else {
+    let Some(flags_index) = block.statements.iter().rposition(
+        |s| matches!(s, IrStatement::Assign { destination, .. } if destination == "flags"),
+    ) else {
+        return ResolvedCondition::Unresolved(condition_raw(condition));
+    };
+    let IrStatement::Assign { expression, .. } = &block.statements[flags_index] else {
         return ResolvedCondition::Unresolved(condition_raw(condition));
     };
     let IrExpr::BinOp { op, lhs, rhs } = expression else {
@@ -50,6 +51,26 @@ pub fn resolve_condition(function: &IrFunction, block_id: usize) -> ResolvedCond
     };
     let (lhs, rhs) = (render_operand(lhs), render_operand(rhs));
     let mnemonic = condition_raw(condition);
+    // The condition names the operands, so they must still hold the
+    // compared values at the branch.
+    match operands_at_branch(
+        expression,
+        [&lhs, &rhs],
+        &block.statements[flags_index + 1..],
+    ) {
+        FlagOperands::Live => {}
+        // The result was written over an operand (`subs w0, w0, #1`):
+        // equality tests that register against zero. The old value is
+        // gone, so an ordered relation cannot be rendered.
+        FlagOperands::Result(register) => {
+            return match mnemonic.as_str() {
+                "je" | "b.eq" => rel(register, "==", "0".to_string()),
+                "jne" | "b.ne" => rel(register, "!=", "0".to_string()),
+                _ => ResolvedCondition::Unresolved(mnemonic),
+            };
+        }
+        FlagOperands::Dead => return ResolvedCondition::Unresolved(mnemonic),
+    }
     match (op, mnemonic.as_str()) {
         (IrBinOp::Sub, "je") | (IrBinOp::Sub, "b.eq") => rel(lhs, "==", rhs),
         (IrBinOp::Sub, "jne") | (IrBinOp::Sub, "b.ne") => rel(lhs, "!=", rhs),
@@ -61,8 +82,13 @@ pub fn resolve_condition(function: &IrFunction, block_id: usize) -> ResolvedCond
         (IrBinOp::Sub, "jbe") | (IrBinOp::Sub, "b.ls") => rel(lhs, "<=u", rhs),
         (IrBinOp::Sub, "ja") | (IrBinOp::Sub, "b.hi") => rel(lhs, ">u", rhs),
         (IrBinOp::Sub, "jae") | (IrBinOp::Sub, "b.hs") => rel(lhs, ">=u", rhs),
-        (IrBinOp::Add, "b.eq") => rel(lhs, "==", rhs),
-        (IrBinOp::Add, "b.ne") => rel(lhs, "!=", rhs),
+        // Flags of a sum (`cmn`, `adds`): equal means the sum is zero.
+        (IrBinOp::Add, "je") | (IrBinOp::Add, "b.eq") => {
+            rel(format!("{lhs} + {rhs}"), "==", "0".to_string())
+        }
+        (IrBinOp::Add, "jne") | (IrBinOp::Add, "b.ne") => {
+            rel(format!("{lhs} + {rhs}"), "!=", "0".to_string())
+        }
         (IrBinOp::And, "je") | (IrBinOp::And, "b.eq") => ResolvedCondition::Mask {
             lhs,
             rhs,
@@ -75,6 +101,147 @@ pub fn resolve_condition(function: &IrFunction, block_id: usize) -> ResolvedCond
         },
         _ => ResolvedCondition::Unresolved(mnemonic),
     }
+}
+
+/// What the operand registers of a flags expression hold at the branch.
+enum FlagOperands {
+    /// No later statement wrote them.
+    Live,
+    /// A later statement stored the flags expression itself into this
+    /// register, over one of the operands, and nothing wrote it since.
+    Result(String),
+    /// A later statement wrote one of them, or may have (a call).
+    Dead,
+}
+
+/// Follow the statements between the flags assignment and the branch.
+fn operands_at_branch(
+    flags_expression: &IrExpr,
+    operands: [&str; 2],
+    later: &[IrStatement],
+) -> FlagOperands {
+    // An unmodelled operand hides the registers it reads, so a later
+    // statement with the same expression is the flags result only when
+    // it directly follows the flags assignment.
+    let opaque = has_unknown_leaf(flags_expression);
+    let mut state = FlagOperands::Live;
+    for (index, statement) in later.iter().enumerate() {
+        let (destination, stores_result) = match statement {
+            IrStatement::Assign {
+                destination,
+                expression,
+            } => (
+                destination,
+                expression == flags_expression && (index == 0 || !opaque),
+            ),
+            IrStatement::Load { destination, .. } => (destination, false),
+            // An instruction without modelled semantics: the lift emits
+            // an assignment for each register it writes, so the marker
+            // itself writes nothing. The exceptions write registers the
+            // lift cannot list.
+            IrStatement::Unknown { mnemonic, .. } if writes_unlisted_registers(mnemonic) => {
+                return FlagOperands::Dead;
+            }
+            IrStatement::Store { .. } | IrStatement::Unknown { .. } => continue,
+            IrStatement::Call { .. } => return FlagOperands::Dead,
+        };
+        state = match state {
+            FlagOperands::Live => {
+                if !operands
+                    .iter()
+                    .any(|operand| registers_alias(operand, destination))
+                {
+                    FlagOperands::Live
+                } else if stores_result {
+                    FlagOperands::Result(destination.clone())
+                } else {
+                    return FlagOperands::Dead;
+                }
+            }
+            FlagOperands::Result(register) => {
+                if registers_alias(&register, destination) {
+                    return FlagOperands::Dead;
+                }
+                FlagOperands::Result(register)
+            }
+            FlagOperands::Dead => return FlagOperands::Dead,
+        };
+    }
+    state
+}
+
+/// Instructions without a lifted model whose register writes are not
+/// all visible in their decoded operands: memory copy and set (every
+/// address and count register), 64-byte loads and stores, pointer
+/// authentication (implicit x16, x17 or the link register), and hints,
+/// which stand for any instruction the decoder does not name.
+fn writes_unlisted_registers(mnemonic: &str) -> bool {
+    let mnemonic = mnemonic.to_ascii_lowercase();
+    let memory_set =
+        mnemonic.starts_with("set") && !matches!(mnemonic.as_str(), "setf8" | "setf16");
+    memory_set
+        || mnemonic == "hint"
+        || ["cpy", "ld64b", "st64b", "pac", "aut", "xpac"]
+            .iter()
+            .any(|prefix| mnemonic.starts_with(prefix))
+}
+
+fn has_unknown_leaf(expression: &IrExpr) -> bool {
+    match expression {
+        IrExpr::Value(IrValue::Unknown(_)) => true,
+        IrExpr::Value(_) => false,
+        IrExpr::BinOp { lhs, rhs, .. } => has_unknown_leaf(lhs) || has_unknown_leaf(rhs),
+        _ => true,
+    }
+}
+
+/// True when two register names share storage (`w0`/`x0`, `al`/`rax`).
+/// Names that are not general registers alias only themselves.
+fn registers_alias(a: &str, b: &str) -> bool {
+    match (register_family(a), register_family(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// The full register a general register name is part of.
+fn register_family(name: &str) -> Option<&str> {
+    let numbered = |prefix: char| {
+        name.strip_prefix(prefix)
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    // arm64; `sp` is also the IR name of the x86_64 stack pointer.
+    if let Some(number) = numbered('x').or_else(|| numbered('w')) {
+        return Some(match number {
+            "29" => "fp",
+            "30" => "lr",
+            other => other,
+        });
+    }
+    Some(match name {
+        "fp" | "lr" => name,
+        "xzr" | "wzr" => "zr",
+        "sp" | "wsp" | "rsp" | "esp" | "spl" => "sp",
+        "rax" | "eax" | "ax" | "al" | "ah" => "a",
+        "rbx" | "ebx" | "bx" | "bl" | "bh" => "b",
+        "rcx" | "ecx" | "cx" | "cl" | "ch" => "c",
+        "rdx" | "edx" | "dx" | "dl" | "dh" => "d",
+        "rsi" | "esi" | "si" | "sil" => "si",
+        "rdi" | "edi" | "di" | "dil" => "di",
+        "rbp" | "ebp" | "bp" | "bpl" => "bp",
+        _ => {
+            // r8..r15 with an optional d/w/b suffix.
+            let digits = name.strip_prefix('r')?;
+            let end = digits
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(digits.len());
+            let number: u32 = digits[..end].parse().ok()?;
+            if !(8..=15).contains(&number) || !matches!(&digits[end..], "" | "d" | "w" | "b") {
+                return None;
+            }
+            &name[..1 + end]
+        }
+    })
 }
 
 fn rel(lhs: String, op: &str, rhs: String) -> ResolvedCondition {
