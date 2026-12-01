@@ -1176,6 +1176,11 @@ fn ui_project_resolve_address_and_expr() {
     ] {
         assert_eq!(answer(&[("expr", expr)]), in_main, "{expr}");
     }
+    // The longest expression the route reads is 1024 bytes.
+    let padded = |len: usize| format!("_main+0x{}24", "0".repeat(len - "_main+0x24".len()));
+    assert_eq!(padded(1024).len(), 1024);
+    assert_eq!(answer(&[("expr", &padded(1024))]), in_main);
+    refused(&[("expr", &padded(1025))], 400, "invalid_args");
     // A `+` that was not percent-encoded reaches the server as a space.
     let unencoded = client
         .get(format!("{url}?expr=_main+0x24"))
@@ -1282,6 +1287,14 @@ fn ui_project_resolve_address_and_expr() {
     refused(&[("expr", "_main+")], 400, "invalid_args");
     refused(&[("expr", "_main+0xzz")], 400, "invalid_args");
     refused(&[("expr", "0xzz")], 400, "invalid_args");
+    refused(&[("address", "+4294968540")], 400, "invalid_args");
+    refused(&[("address", "0x+1000004dc")], 400, "invalid_args");
+    let long_address = format!("0x{}", "0".repeat(1024));
+    refused(&[("address", &long_address)], 400, "invalid_args");
+    // One base, one operator, one offset.
+    for expr in ["-4", "+4", "_main+-4", "_main++4", "_main+4+4", "_main-4-4"] {
+        refused(&[("expr", expr)], 400, "invalid_args");
+    }
     // An offset that leaves the 64-bit address space.
     refused(&[("expr", "0xffffffffffffffff+1")], 400, "invalid_args");
     refused(&[("expr", "0x10-0x11")], 400, "invalid_args");
@@ -1311,4 +1324,194 @@ fn ui_project_resolve_address_and_expr() {
         .expect("unknown project");
     assert_eq!(missing.status().as_u16(), 404);
     assert_eq!(parse_json(missing)["code"], "project_not_found");
+}
+
+/// A scratch directory of one resolve test, removed when the test ends.
+struct ResolveDir(PathBuf);
+
+impl ResolveDir {
+    fn new(tag: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("damsel-ui-resolve-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        Self(dir)
+    }
+
+    /// Analyze `bytes` as a file named `name`; answers the resolve URL of
+    /// the project.
+    fn project(&self, server: &UiServer, name: &str, bytes: &[u8]) -> String {
+        let target = self.0.join(name);
+        std::fs::write(&target, bytes).expect("write target");
+        let status = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+            .arg("analyze")
+            .arg(&target)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run analyze");
+        assert!(status.success(), "analyze failed for {name}");
+        format!(
+            "{}/api/projects/{}/resolve",
+            server.base_url,
+            encode_segment(&format!("{}.damsel", target.display()))
+        )
+    }
+}
+
+impl Drop for ResolveDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn resolve_at(client: &Client, url: &str, query: &[(&str, &str)]) -> (u16, Value) {
+    let response = client
+        .get(url)
+        .query(query)
+        .send()
+        .expect("resolve request");
+    (response.status().as_u16(), parse_json(response))
+}
+
+/// A name that two functions have is refused, with both addresses.
+#[test]
+fn ui_project_resolve_refuses_an_ambiguous_name() {
+    let server = UiServer::spawn();
+    let client = server.client();
+    let dir = ResolveDir::new("ambiguous");
+    let bytes = std::fs::read(fixture("arm64-stripped")).expect("fixture");
+    let url = dir.project(&server, "arm64-stripped", &bytes);
+    let renamed = client
+        .post(url.replace("/resolve", "/annotations"))
+        .json(&serde_json::json!({ "function": "0x1000004a0", "kind": "rename", "value": "_main" }))
+        .send()
+        .expect("rename");
+    assert!(renamed.status().is_success(), "{renamed:?}");
+
+    for expr in ["_main", "_main+4"] {
+        let (status, body) = resolve_at(&client, &url, &[("expr", expr)]);
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(body["code"], "ambiguous_function", "{body}");
+        assert_eq!(body["details"], "0x1000004a0, 0x1000004b8", "{body}");
+    }
+    // Each of them still resolves by address.
+    let (status, body) = resolve_at(&client, &url, &[("address", "0x1000004a0")]);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["function"]["rename"], "_main");
+}
+
+/// A data symbol of the image is a name: it resolves to its address, in
+/// no function.
+#[test]
+fn ui_project_resolve_a_data_symbol() {
+    let server = UiServer::spawn();
+    let client = server.client();
+    let dir = ResolveDir::new("data");
+    let bytes = std::fs::read(fixture("objc-sample")).expect("fixture");
+    let url = dir.project(&server, "objc-sample", &bytes);
+    let (status, body) = resolve_at(&client, &url, &[("expr", "_OBJC_CLASS_$_Greeter")]);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "address": "0x1000086a0",
+            "function": null,
+            "segment": "__DATA",
+            "section": "__DATA:__objc_data",
+        })
+    );
+}
+
+/// A function ends where its stored bound ends, not at the next function.
+#[test]
+fn ui_project_resolve_honours_the_stored_function_bound() {
+    let server = UiServer::spawn();
+    let client = server.client();
+    let dir = ResolveDir::new("bound");
+    let bytes = std::fs::read(fixture("swift-sample")).expect("fixture");
+    let url = dir.project(&server, "swift-sample", &bytes);
+    // The bound of the function at 0x100000840 is 0x100000840-0x10000086c;
+    // the next function starts at 0x100000870.
+    let (status, last) = resolve_at(&client, &url, &[("address", "0x100000868")]);
+    assert_eq!(status, 200, "{last}");
+    assert_eq!(last["function"]["address"], "0x100000840");
+    assert_eq!(last["function"]["offset"], "0x28");
+    let (status, past) = resolve_at(&client, &url, &[("address", "0x10000086c")]);
+    assert_eq!(status, 200, "{past}");
+    assert!(past["function"].is_null(), "{past}");
+    assert_eq!(past["section"], "__TEXT:__text");
+    let (status, next) = resolve_at(&client, &url, &[("address", "0x100000870")]);
+    assert_eq!(status, 200, "{next}");
+    assert_eq!(next["function"]["address"], "0x100000870");
+    assert_eq!(next["function"]["offset"], "0x0");
+}
+
+/// ELF projects resolve: sections and the `load` segment come from the
+/// ELF image, and a symbol's size ends its function.
+#[test]
+fn ui_project_resolve_elf() {
+    let server = UiServer::spawn();
+    let client = server.client();
+    let dir = ResolveDir::new("elf");
+
+    // A shared object with a `PT_LOAD` segment: `exported_func` at 0xe8,
+    // stored bound 0xe8-0xf3, `.text` 0xe8-0xf8.
+    let shared = dir.project(&server, "libfake.so.1", &damsel_elf::synth::shared_object());
+    let (status, body) = resolve_at(&client, &shared, &[("expr", "exported_func+4")]);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "address": "0xec",
+            "function": {
+                "address": "0xe8",
+                "name": "exported_func",
+                "rename": null,
+                "offset": "0x4",
+            },
+            "segment": "load",
+            "section": ".text",
+        })
+    );
+    let (status, same) = resolve_at(&client, &shared, &[("address", "0xec")]);
+    assert_eq!((status, &same), (200, &body));
+    let (status, padding) = resolve_at(&client, &shared, &[("address", "0xf4")]);
+    assert_eq!(status, 200, "{padding}");
+    assert!(padding["function"].is_null(), "{padding}");
+    assert_eq!(padding["section"], ".text");
+    let (status, outside) = resolve_at(&client, &shared, &[("address", "0x100000")]);
+    assert_eq!(status, 404, "{outside}");
+    assert_eq!(outside["code"], "address_unmapped");
+
+    // A static executable with no program headers and no stored bounds:
+    // `main_func` at 0x40 and `helper_func` at 0x4f. The size of
+    // `main_func` is set to 11 here, so 0x4b to 0x4e are in no function.
+    let mut bytes = damsel_elf::synth::static_exec();
+    let symbol: Vec<u8> = [0x40u64, 15].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let at = bytes
+        .windows(symbol.len())
+        .position(|window| window == symbol)
+        .expect("the main_func symbol");
+    bytes[at + 8..at + 16].copy_from_slice(&11u64.to_le_bytes());
+    let fixed = dir.project(&server, "static-exec", &bytes);
+    let function_at = |address: &str| {
+        let (status, body) = resolve_at(&client, &fixed, &[("address", address)]);
+        assert_eq!(status, 200, "{address}: {body}");
+        assert_eq!(body["section"], ".text", "{address}: {body}");
+        assert!(body["segment"].is_null(), "{address}: {body}");
+        body["function"].clone()
+    };
+    assert_eq!(
+        function_at("0x4a"),
+        serde_json::json!({
+            "address": "0x40",
+            "name": "main_func",
+            "rename": null,
+            "offset": "0xa",
+        })
+    );
+    assert!(function_at("0x4b").is_null());
+    assert!(function_at("0x4e").is_null());
+    assert_eq!(function_at("0x4f")["name"], "helper_func");
 }
