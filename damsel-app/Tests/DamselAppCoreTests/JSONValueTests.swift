@@ -74,7 +74,7 @@ final class JSONValueTests: XCTestCase {
             {
               "address": \(address),
               "size": 4,
-              "opcode": 2449473544,
+              "opcode": 2457862632,
               "mnemonic": "mov",
               "operands": ["x8", "#-16"],
               "structured_operands": [
@@ -90,7 +90,7 @@ final class JSONValueTests: XCTestCase {
             }
             """)
             XCTAssertEqual(row.address, 0x1_0000_3f40, address)
-            XCTAssertEqual(row.opcode, 2_449_473_544, address)
+            XCTAssertEqual(row.opcode, 0x9280_01e8, address)
             XCTAssertEqual(row.operands, ["x8", "#-16"], address)
             XCTAssertEqual(row.structuredOperands?.count, 2, address)
             XCTAssertTrue(InstructionFilter.matches(row, query: query), address)

@@ -14,11 +14,12 @@ struct WireUInt64: Decodable, Equatable, Sendable {
             value = number
             return
         }
-        let text = try container.decode(String.self)
-        guard let parsed = WireUInt64.parse(text) else {
+        guard let text = try? container.decode(String.self),
+              let parsed = WireUInt64.parse(text)
+        else {
             throw DecodingError.dataCorruptedError(
                 in: container,
-                debugDescription: "not an unsigned 64-bit integer: \(text)"
+                debugDescription: "expected an unsigned 64-bit integer, as a number or as a hex or decimal string"
             )
         }
         value = parsed

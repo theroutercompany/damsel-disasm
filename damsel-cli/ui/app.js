@@ -796,7 +796,7 @@ function renderInspector() {
   blocks.push(renderObjectBlock("Operands", structuredOperandEntries(instruction)));
   blocks.push(renderReferenceBlock(instruction.references || []));
   blocks.push(renderObjectBlock("Annotations", instruction.annotations || []));
-  blocks.push(renderObjectBlock("Recovered Values", instruction.recovered_values || []));
+  blocks.push(renderObjectBlock("Recovered Values", instruction.recovered_values || [], ["value"]));
   if (data.analysis) {
     blocks.push(renderAnalysisBlock(data.analysis));
   }
@@ -1495,7 +1495,9 @@ function renderReferenceBlock(references) {
   `;
 }
 
-function renderObjectBlock(title, entries) {
+// `hexKeys` names the keys of this block whose numbers are addresses even
+// though the key alone does not say so.
+function renderObjectBlock(title, entries, hexKeys = []) {
   if (!entries.length) {
     return renderEmptyBlock(title, `No ${title.toLowerCase()} for the selected instruction.`);
   }
@@ -1513,7 +1515,7 @@ function renderObjectBlock(title, entries) {
                     ([key, value]) => `
                       <div class="detail-row">
                         <span class="detail-key">${escapeHtml(key)}</span>
-                        <span class="mono">${escapeHtml(formatValue(value, key))}</span>
+                        <span class="mono">${escapeHtml(formatValue(value, hexKeys.includes(key) ? "address" : key))}</span>
                       </div>
                     `,
                   )
@@ -1564,6 +1566,8 @@ function isAddressKey(key) {
     (key === "address" ||
       key === "target" ||
       key === "table_base" ||
+      key === "base" ||
+      key === "target_stub" ||
       key === "pointer" ||
       key.endsWith("_address") ||
       key.endsWith("_pointer"))
@@ -1824,6 +1828,7 @@ export {
   installTokenRefresh,
   isKeyRepeatActivation,
   readSessionToken,
+  renderObjectBlock,
   runClickAction,
   runControlState,
 };
