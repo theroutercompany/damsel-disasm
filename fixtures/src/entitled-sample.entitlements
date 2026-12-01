@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<key>com.example.damsel.nested</key>
+	<dict>
+		<key>inner-flag</key>
+		<true/>
+		<key>inner-name</key>
+		<string>value</string>
+	</dict>
+	<key>com.apple.security.cs.allow-jit</key>
+	<false/>
+	<key>com.example.damsel.groups</key>
+	<array>
+		<string>group.one</string>
+		<dict>
+			<key>array-inner</key>
+			<true/>
+		</dict>
+	</array>
+	<key>com.example.damsel.last</key>
+	<string>after-nested</string>
+</dict>
+</plist>

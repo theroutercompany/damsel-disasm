@@ -447,6 +447,18 @@ build_fixtures() {
     "$SRC/lazy-got-sample.c" \
     -o "$BIN/lazy-got-sample"
 
+  # Ad-hoc signed with an entitlements file that nests a dictionary and an
+  # array, for the entitlement reader.
+  "$CLANG" \
+    -arch arm64 \
+    -isysroot "$SDKROOT" \
+    -mmacosx-version-min=13.0 \
+    "$SRC/hello.c" \
+    -o "$BIN/entitled-sample"
+  /usr/bin/codesign --force --sign - \
+    --entitlements "$SRC/entitled-sample.entitlements" \
+    "$BIN/entitled-sample"
+
   "$CLANG" \
     -arch arm64 \
     -isysroot "$SDKROOT" \
