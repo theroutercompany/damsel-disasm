@@ -169,13 +169,13 @@ struct CFGCanvasView: View {
                         if let block = cfg.blocks.first(where: { $0.address == placement.blockAddress }) {
                             blockView(block)
                                 .onTapGesture(count: 2) { open(block) }
-                                .help("Double-click to open this block in the disassembly")
                                 .accessibilityElement(children: .ignore)
                                 .accessibilityLabel(
                                     CfgAccessibility.label(for: block, edges: cfg.edges, backEdgeIDs: backEdgeIDs)
                                 )
                                 .accessibilityAddTraits(.isButton)
                                 .accessibilityAction { open(block) }
+                                .help("Double-click to open this block in the disassembly")
                                 .position(
                                     x: CfgLayout.origin(for: placement).x + CfgLayout.blockWidth / 2,
                                     y: CfgLayout.origin(for: placement).y + CfgLayout.blockHeight / 2

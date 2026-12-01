@@ -121,7 +121,8 @@ public enum CfgLayout {
 
     /// The ids of the edges that close a loop: an edge to a block that
     /// the depth-first walk from the entry block has entered and not yet
-    /// left. An edge from a block to itself is one of them.
+    /// left. An edge from a block to itself is one of them, and so is
+    /// every edge to the entry block, which stays in the first column.
     public static func backEdgeIDs(for response: CfgResponse) -> Set<String> {
         depthFirstWalk(of: response).backEdgeIDs
     }
@@ -142,6 +143,7 @@ public enum CfgLayout {
             walk.outgoing[edge.from, default: []].append(edge)
         }
 
+        let entry = response.blocks.first?.address
         var entered: Set<String> = []
         var finished: Set<String> = []
         for root in response.blocks.map(\.address) where !entered.contains(root) {
@@ -161,7 +163,7 @@ public enum CfgLayout {
                 if !entered.contains(edge.to) {
                     entered.insert(edge.to)
                     stack.append((address: edge.to, next: 0))
-                } else if !finished.contains(edge.to) {
+                } else if !finished.contains(edge.to) || edge.to == entry {
                     walk.backEdgeIDs.insert(edge.id)
                 }
             }

@@ -73,6 +73,21 @@ final class PaletteAndGraphTests: XCTestCase {
         }
     }
 
+    /// A block that the entry does not reach, with an edge to the entry,
+    /// must not move the entry out of the first column.
+    func testEdgeIntoTheEntryKeepsTheEntryFirst() {
+        let response = CfgResponse(
+            function: "orphan",
+            blocks: [
+                block(0, "0xa", targets: []),
+                block(1, "0xb", targets: ["0xa"]),
+            ],
+            edges: [CfgEdge(from: "0xb", to: "0xa", kind: "taken")]
+        )
+
+        XCTAssertEqual(CfgLayout.placements(for: response).map(\.column), [0, 0])
+    }
+
     // MARK: - Graph loop edges and spoken summaries (MAC-D15, MAC-D18)
 
     func testLoopClosingEdgesAreReported() {
@@ -173,6 +188,10 @@ final class PaletteAndGraphTests: XCTestCase {
         XCTAssertTrue(DamselCommandPalette.isCommandWordQuery("address", title: "Copy Selected Address"))
         XCTAssertTrue(DamselCommandPalette.isCommandWordQuery("disas", title: "Disassemble"))
         XCTAssertTrue(DamselCommandPalette.isCommandWordQuery("Copy  Route", title: "Copy Selected Route"))
+        // A symbol or a route is not a command word.
+        XCTAssertFalse(DamselCommandPalette.isCommandWordQuery("_open", title: "Open Binary..."))
+        XCTAssertFalse(DamselCommandPalette.isCommandWordQuery("objc.copy", title: "Copy Binary Path"))
+        XCTAssertFalse(DamselCommandPalette.isCommandWordQuery("block:back", title: "Back"))
     }
 
     // MARK: - Palette keyboard selection (MAC-F03)

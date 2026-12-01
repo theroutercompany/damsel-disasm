@@ -171,7 +171,11 @@ struct CommandPaletteView: View {
             let modifiers = event.modifierFlags.intersection([.shift, .option, .control, .command])
             // The palette is a sheet. A key for any other window passes
             // through, also if this monitor outlives the palette.
+            // While an input method composes text, the two keys choose a
+            // candidate.
+            let composing = (event.window?.firstResponder as? NSTextView)?.hasMarkedText() == true
             guard event.window?.sheetParent != nil,
+                  !composing,
                   modifiers.isEmpty,
                   let delta = PaletteSelection.moveDelta(forKeyCode: event.keyCode)
             else {

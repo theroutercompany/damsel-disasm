@@ -116,7 +116,12 @@ public extension DamselCommandPalette {
     /// Short queries are excluded (under 3 characters for words, under 4
     /// for the start of the title), because they are more often a
     /// mnemonic or part of a symbol name, for example `in` or `add`.
+    /// A query written like a symbol or a route (`_open`, `objc.copy`,
+    /// `block:1`) is never a command word.
     static func isCommandWordQuery(_ query: String, title: String) -> Bool {
+        guard !query.contains(where: { "_.:@".contains($0) }) else {
+            return false
+        }
         let normalizedQuery = SearchText.normalize(query)
         let normalizedTitle = SearchText.normalize(title)
         guard !normalizedQuery.isEmpty else {
