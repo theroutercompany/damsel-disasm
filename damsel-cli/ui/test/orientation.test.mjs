@@ -135,3 +135,34 @@ test("function_of_another_section_is_not_named", async () => {
   // Without sections there is nothing to bound it with.
   assert.equal(whereAmI(rows, 0, [], functions, new Map()).name, "_main");
 });
+
+// An ELF image: section names have no segment part, and code can be in
+// several sections (`.plt`, `.text`).
+test("function_offset_header_elf", async () => {
+  const { whereAmI, whereText, displayAddress, parseGoto } = await loadApp();
+  const elfSections = [
+    { name: ".plt", shortName: ".plt", segmentName: "", address: "0x401020", size: "0x30" },
+    { name: ".text", shortName: ".text", segmentName: "", address: "0x401050", size: "0x1a0" },
+  ];
+  const rows = [
+    { address: "0x401136", size: 1, labels: ["main"] },
+    { address: "0x401137", size: 3, labels: [] },
+    { address: "0x40113a", size: 5, labels: [] },
+  ];
+  const where = whereAmI(rows, 2, elfSections, null, new Map());
+  assert.deepEqual(where, { name: "main", start: "0x401136", offset: "0x4", section: ".text" });
+  assert.equal(whereText(where), "main+0x4 · .text");
+  // With a project: the function list decides.
+  const functions = [{ address: "0x401136", name: "main" }];
+  assert.equal(whereAmI(rows, 1, elfSections, functions, new Map()).offset, "0x1");
+  // A row in `.plt` is not in the function above it in `.text`.
+  assert.deepEqual(whereAmI([{ address: "0x401030", labels: [] }], 0, elfSections, functions, new Map()), {
+    name: null,
+    start: null,
+    offset: null,
+    section: ".plt",
+  });
+  // The other places a section name shows or is typed.
+  assert.equal(displayAddress("0x40113a", "relative", elfSections), ".text+0xea");
+  assert.deepEqual(parseGoto(".text:0x10", elfSections), { kind: "address", address: "0x401060" });
+});

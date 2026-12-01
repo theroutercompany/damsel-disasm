@@ -18,6 +18,8 @@ damsel-recon-catalog = { path = "../damsel-recon-catalog" }
 damsel-elf = { path = "../damsel-elf" }
 damsel-observe = { path = "../damsel-observe" }
 damsel-project = { path = "../damsel-project" }
+regex.workspace = true
+regex-syntax.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

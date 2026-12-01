@@ -471,6 +471,8 @@ dependencies = [
  "damsel-recon-catalog",
  "insta",
  "predicates",
+ "regex",
+ "regex-syntax",
  "reqwest",
  "serde",
  "serde_json",

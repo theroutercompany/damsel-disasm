@@ -566,6 +566,43 @@ fn section_disasm_is_capped() {
     assert_eq!(disasm(json!({ "limit": 8 }))["instruction_count"], 8);
 }
 
+/// A function too large to decompile in a moment is refused. The server
+/// answers one request at a time, and the cost of rendering grows much
+/// faster than the function (#277), so one such request would keep every
+/// other one waiting.
+#[test]
+fn branch_dense_function_is_refused() {
+    let server = UiServer::spawn();
+    let client = server.client();
+    // 20000 times `cbz x0, <the next instruction>`: a block each.
+    let mut bytes = macho_with_large_text(20_000);
+    for word in bytes[0x1000..].chunks_exact_mut(4) {
+        word.copy_from_slice(&0xb400_0020_u32.to_le_bytes());
+    }
+    let image_id = legitimate_upload(&server, bytes);
+    for route in ["decompile", "cfg"] {
+        let started = Instant::now();
+        let response = client
+            .post(server.url(&format!("/api/images/{image_id}/{route}")))
+            .json(&json!({ "target": { "kind": "address", "value": "0x100001000" } }))
+            .send()
+            .expect(route);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{route}: answered after {:?}",
+            started.elapsed()
+        );
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{route}");
+        let body = json_body(response);
+        assert_eq!(body["code"], "function_too_large", "{route}: {body}");
+        let session = client
+            .get(server.url("/api/session"))
+            .send()
+            .expect("session");
+        assert_eq!(session.status(), StatusCode::OK, "after {route}");
+    }
+}
+
 /// WEB-D16: error responses must not leak memory. A leaked error code
 /// costs one small heap block (16 to 32 bytes), so 50k errors grow the
 /// server by at least 800 KiB; without the leak the growth stays near zero.
