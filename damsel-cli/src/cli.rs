@@ -1168,6 +1168,19 @@ pub fn main() {
     }
 }
 
+/// Test hook: the clap definition of the whole command line.
+#[doc(hidden)]
+pub fn clap_command() -> clap::Command {
+    <Cli as clap::CommandFactory>::command()
+}
+
+/// Test hook: parses `argv` as the binary does and returns the `Debug` text
+/// of the parsed value, or the clap error.
+#[doc(hidden)]
+pub fn parse_to_debug(argv: &[&str]) -> Result<String, clap::Error> {
+    Cli::try_parse_from(argv).map(|cli| format!("{cli:#?}"))
+}
+
 /// Rust starts with SIGPIPE ignored, so a write to a closed pipe returns
 /// `BrokenPipe` and `println!` panics (`damsel symbols x | head -1` exited
 /// 101). The default action ends the process on that write instead, silently,
