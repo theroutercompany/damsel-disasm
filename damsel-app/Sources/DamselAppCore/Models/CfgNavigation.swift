@@ -1,16 +1,17 @@
 import Foundation
 
-/// A move of the selected block of the graph (MAC-F09). Down and Up go
-/// along the edges, Left and Right between the blocks of one layer: the
-/// blocks at one depth, which the layout puts in one column.
+/// A move of the selected block of the graph (MAC-F09). The layout puts
+/// each layer, the blocks at one depth, in a column, and the columns go
+/// from left to right. So Right and Left go along the edges, Down and Up
+/// between the blocks of one column.
 public enum CfgMove: String, CaseIterable, Sendable {
-    /// Down: to a successor.
+    /// Right: to a successor.
     case successor
-    /// Up: to a predecessor.
+    /// Left: to a predecessor.
     case predecessor
-    /// Right: to the next block of the layer.
+    /// Down: to the block below in the column.
     case nextInLayer
-    /// Left: to the previous block of the layer.
+    /// Up: to the block above in the column.
     case previousInLayer
 }
 

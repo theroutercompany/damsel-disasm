@@ -665,6 +665,7 @@ public final class WorkbenchStore: ObservableObject {
         requestCancellers.removeAll()
         cancellers.forEach { $0() }
         busyOperations.removeAll()
+        endFollowSelection()
         isBusy = false
         operationProgress = nil
         progressOperationID = nil
@@ -1068,8 +1069,16 @@ public final class WorkbenchStore: ObservableObject {
     /// The wait after the newest change of the selection, and the reload
     /// after it. A newer change ends the wait.
     private(set) var followSelectionTask: Task<Void, Never>?
-    /// The symbol of the follow reload that runs, per surface.
-    private var followLoadsInFlight: [SurfaceMode: String] = [:]
+    /// The follow reload that runs, per surface.
+    private var followLoadsInFlight: [SurfaceMode: FollowLoad] = [:]
+    private var followLoadCount = 0
+
+    /// A follow reload: the symbol it loads, and a number that tells it
+    /// from an older reload of the same symbol.
+    private struct FollowLoad: Equatable {
+        let symbol: String
+        let id: Int
+    }
 
     /// The function that holds the selected instruction, nil when the
     /// listing, its analysis and the Functions list do not tell.
@@ -1161,13 +1170,13 @@ public final class WorkbenchStore: ObservableObject {
         }
         if isPseudocodeOnScreen,
            pseudocode?.function != symbol,
-           followLoadsInFlight[.pseudocode] != symbol,
+           followLoadsInFlight[.pseudocode]?.symbol != symbol,
            !splitDecompilesItself(symbol) {
             await followPseudocode(symbol)
         }
         if surfaceMode == .graph,
            cfg?.function != symbol,
-           followLoadsInFlight[.graph] != symbol {
+           followLoadsInFlight[.graph]?.symbol != symbol {
             await followGraph(symbol)
         }
     }
@@ -1178,14 +1187,34 @@ public final class WorkbenchStore: ObservableObject {
         isPseudocodeSplitVisible && splitAutomaticTarget?.value == symbol
     }
 
+    private func beginFollowLoad(_ surface: SurfaceMode, _ symbol: String) -> FollowLoad {
+        followLoadCount += 1
+        let load = FollowLoad(symbol: symbol, id: followLoadCount)
+        followLoadsInFlight[surface] = load
+        return load
+    }
+
+    /// Ends the wait and forgets the reloads that run, when another
+    /// image comes or the user cancels: a reload of the image that left
+    /// does not hold back the same function of the next one. A reload
+    /// that still runs drops its answer.
+    private func endFollowSelection() {
+        followSelectionTask?.cancel()
+        followSelectionTask = nil
+        followLoadsInFlight.removeAll()
+    }
+
+    // A follow reload does not mark the store busy: it was not asked
+    // for, and Back and the other commands stay open while it runs.
     private func followPseudocode(_ symbol: String) async {
-        followLoadsInFlight[.pseudocode] = symbol
+        let load = beginFollowLoad(.pseudocode, symbol)
         defer {
-            if followLoadsInFlight[.pseudocode] == symbol {
+            if followLoadsInFlight[.pseudocode] == load {
                 followLoadsInFlight[.pseudocode] = nil
             }
         }
-        await loadFunctionSurface(.pseudocode, target: (kind: .symbol, value: symbol)) { client, imageId, request in
+        let target = (kind: TargetKind.symbol, value: symbol)
+        await loadFunctionSurface(.pseudocode, target: target, marksBusy: false) { client, imageId, request in
             try await client.decompile(imageId: imageId, request: request)
         } into: { (payload: PseudocodeResponse) in
             // An answer for a function the selection has left is dropped.
@@ -1203,13 +1232,14 @@ public final class WorkbenchStore: ObservableObject {
     }
 
     private func followGraph(_ symbol: String) async {
-        followLoadsInFlight[.graph] = symbol
+        let load = beginFollowLoad(.graph, symbol)
         defer {
-            if followLoadsInFlight[.graph] == symbol {
+            if followLoadsInFlight[.graph] == load {
                 followLoadsInFlight[.graph] = nil
             }
         }
-        await loadFunctionSurface(.graph, target: (kind: .symbol, value: symbol)) { client, imageId, request in
+        let target = (kind: TargetKind.symbol, value: symbol)
+        await loadFunctionSurface(.graph, target: target, marksBusy: false) { client, imageId, request in
             try await client.cfg(imageId: imageId, request: request)
         } into: { (payload: CfgResponse) in
             guard self.selectionFunction?.symbol == symbol else {
@@ -2751,6 +2781,7 @@ public final class WorkbenchStore: ObservableObject {
     private func loadFunctionSurface<T: Sendable>(
         _ surface: SurfaceMode,
         target requestedTarget: (kind: TargetKind, value: String)? = nil,
+        marksBusy: Bool = true,
         fetch: @escaping @MainActor (any WorkbenchAPIClient, String, DisasmAPIRequest) async throws -> T,
         into assign: (T) -> Void
     ) async {
@@ -2763,7 +2794,7 @@ public final class WorkbenchStore: ObservableObject {
             return
         }
         let request = surfaceRequest(kind: target.kind, value: target.value)
-        await loadSurface(surface) { client, imageId in
+        await loadSurface(surface, marksBusy: marksBusy) { client, imageId in
             try await fetch(client, imageId, request)
         } apply: { payload in
             assign(payload)
@@ -2803,8 +2834,11 @@ public final class WorkbenchStore: ObservableObject {
 
     /// Runs one surface request and applies its result only while it is the
     /// newest request for that surface and the same image is loaded.
+    /// Without `marksBusy` the store does not turn busy, so Back and the
+    /// other commands stay open; a newer request still cancels it.
     private func loadSurface<T: Sendable>(
         _ surface: SurfaceMode,
+        marksBusy: Bool = true,
         fetch: @escaping @MainActor (any WorkbenchAPIClient, String) async throws -> T,
         apply: (T) -> Void
     ) async {
@@ -2815,9 +2849,19 @@ public final class WorkbenchStore: ObservableObject {
         if let previous = latestSurfaceRequests[surface] {
             requestCancellers[previous]?()
         }
-        let requestID = beginBusy()
+        let requestID: Int
+        if marksBusy {
+            requestID = beginBusy()
+        } else {
+            nextOperationID += 1
+            requestID = nextOperationID
+        }
         latestSurfaceRequests[surface] = requestID
-        defer { endBusy(requestID) }
+        defer {
+            if marksBusy {
+                endBusy(requestID)
+            }
+        }
         do {
             let payload = try await cancellableRequest(requestID) {
                 try await fetch(client, imageId)
@@ -3848,6 +3892,7 @@ public final class WorkbenchStore: ObservableObject {
         applyDefaultLimit(preferences.defaultDecodeLimit)
         symbolSuggestions = []
         instructionFilterText = ""
+        endFollowSelection()
         disassembly = nil
         pseudocode = nil
         pseudocodeListingTarget = nil

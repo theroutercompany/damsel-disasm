@@ -336,10 +336,12 @@ struct CFGCanvasView: View {
                 }
                 .focusable()
                 .focused($canvasHasFocus)
-                .onKeyPress(.downArrow) { step(.successor) }
-                .onKeyPress(.upArrow) { step(.predecessor) }
-                .onKeyPress(.rightArrow) { step(.nextInLayer) }
-                .onKeyPress(.leftArrow) { step(.previousInLayer) }
+                // The columns go from left to right, so Right and Left
+                // follow the edges.
+                .onKeyPress(.rightArrow) { step(.successor) }
+                .onKeyPress(.leftArrow) { step(.predecessor) }
+                .onKeyPress(.downArrow) { step(.nextInLayer) }
+                .onKeyPress(.upArrow) { step(.previousInLayer) }
                 .onKeyPress(.return) { goToSelectedBlock() }
                 .onChange(of: store.selectedGraphBlockAddress) { _, address in
                     if let address {

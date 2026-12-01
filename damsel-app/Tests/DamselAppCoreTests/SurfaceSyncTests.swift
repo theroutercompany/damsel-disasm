@@ -359,12 +359,100 @@ final class SurfaceSyncTests: XCTestCase {
         XCTAssertEqual(decompiles.map(\.target.value), ["_a"])
     }
 
+    /// A follow reload does not mark the store busy: while it waits,
+    /// Back works, and the reload Back brings cancels it.
+    @MainActor
+    func testFollowReloadKeepsBackOpen() async throws {
+        let client = SyncClient(holding: ["_b"])
+        let store = WorkbenchStore(client: client, loadedImage: syncImage())
+        store.followSelectionDelay = {}
+        try await store.runDisassembly()
+        store.togglePseudocodeSplit()
+        await store.jump(to: 0x1008)
+        XCTAssertEqual(store.selectedInstructionAddress, 0x1008)
+        XCTAssertEqual(store.backAddressRoutes, [0x1000])
+        let first = try XCTUnwrap(store.followSelectionTask)
+        while await !client.isHolding("_b") {
+            await Task.yield()
+        }
+        guard !store.isBusy else {
+            XCTFail("a follow reload marks nothing busy")
+            await client.release("_b")
+            return
+        }
+
+        await store.navigateBack()
+        let decodes = await client.disassemblyRequests
+        XCTAssertEqual(decodes.last?.target.value, "0x1000")
+        XCTAssertEqual(store.forwardAddressRoutes, [0x1008])
+        XCTAssertEqual(store.selectedInstructionAddress, 0x1000)
+
+        let last = try XCTUnwrap(store.followSelectionTask)
+        await last.value
+        XCTAssertEqual(store.pseudocode?.function, "_a")
+        var cancelled: [String] = []
+        for _ in 0..<2_000 {
+            cancelled = await client.cancelled
+            if !cancelled.isEmpty {
+                break
+            }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        XCTAssertEqual(cancelled, ["_b"])
+        await client.release("_b")
+        await first.value
+        XCTAssertEqual(store.pseudocode?.function, "_a")
+        let decompiles = await client.decompileRequests
+        XCTAssertEqual(decompiles.map(\.target.value), ["_b", "_a"])
+        XCTAssertNil(store.bannerMessage)
+        XCTAssertFalse(store.isBusy)
+    }
+
+    /// A reload for a function of the binary that left does not hold back
+    /// the reload of the same function in the next binary.
+    @MainActor
+    func testSameFunctionInAnotherBinaryLoadsAgain() async throws {
+        let client = SyncClient(holding: ["_a"])
+        let store = WorkbenchStore(client: client, loadedImage: syncImage())
+        store.followSelectionDelay = {}
+        try await store.runDisassembly()
+        store.togglePseudocodeSplit()
+        store.scheduleFollowSelection()
+        let first = try XCTUnwrap(store.followSelectionTask)
+        while await !client.isHolding("_a") {
+            await Task.yield()
+        }
+
+        // The next binary also opens with the selection in _a.
+        await store.loadFile(URL(fileURLWithPath: "/fixtures/second-binary"))
+        XCTAssertEqual(store.loadedImage?.imageId, "upload-1")
+        XCTAssertEqual(store.selectedInstructionAddress, 0x1000)
+        let second = try XCTUnwrap(store.followSelectionTask)
+        var decompiles: [DisasmAPIRequest] = []
+        for _ in 0..<2_000 {
+            decompiles = await client.decompileRequests
+            if decompiles.count >= 2 {
+                break
+            }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        XCTAssertEqual(decompiles.map(\.target.value), ["_a", "_a"], "the next binary sends its own request")
+
+        await client.release("_a")
+        await first.value
+        await second.value
+        XCTAssertEqual(store.pseudocode?.function, "_a")
+        XCTAssertNil(store.bannerMessage)
+        XCTAssertFalse(store.isBusy)
+    }
+
     // MARK: - The neighbours of a block
 
-    /// Down and Up go to a successor and a predecessor along the edges:
-    /// over an edge that closes no loop first, then to the nearest
+    /// Right and Left go to a successor and a predecessor along the
+    /// edges: over an edge that closes no loop first, then to the nearest
     /// layer, then to the upper block. An edge from a block to itself
-    /// goes nowhere. Left and Right go between the blocks of one layer.
+    /// goes nowhere. Down and Up go between the blocks of one layer, its
+    /// column.
     func testNeighbourNavigation() {
         let graph = diamondGraph()
         func neighbour(_ address: String, _ move: CfgMove) -> String? {
