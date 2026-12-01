@@ -270,3 +270,50 @@ fn a_file_with_symbols_gets_no_new_seed() {
         .collect();
     assert_eq!(analysis.seeds, expected);
 }
+
+/// A function longer than one read of the discovery pass, with a call
+/// near its end: the call is still followed.
+#[test]
+fn x86_64_long_callee_is_read_to_its_end() {
+    // 401000: call 0x401010; ud2; padding.
+    let mut text = vec![0xe8, 0x0b, 0x00, 0x00, 0x00, 0x0f, 0x0b];
+    text.resize(0x10, 0xcc);
+    // 401010: 600 nops, call 0x401280, ret; padding.
+    text.extend(std::iter::repeat_n(0x90, 600));
+    let call_at = 0x401010 + 600;
+    let target: u64 = 0x401280;
+    let rel = (target as i64 - (call_at as i64 + 5)) as i32;
+    text.push(0xe8);
+    text.extend(rel.to_le_bytes());
+    text.push(0xc3);
+    text.resize(0x280, 0xcc);
+    // 401280: ret.
+    text.push(0xc3);
+    let analysis = analyze(stripped_program(EM_X86_64, TEXT, &text, TEXT, true));
+    assert_eq!(
+        analysis.bounds,
+        BTreeMap::from([
+            bound(0x401000, 0x401007, "trap"),
+            bound(0x401010, call_at + 6, "return"),
+            bound(0x401280, 0x401281, "return"),
+        ])
+    );
+}
+
+/// A call into the middle of the caller's own first instruction: the
+/// two bounds do not overlap.
+#[test]
+fn x86_64_bounds_do_not_overlap_when_a_call_lands_inside_an_instruction() {
+    // 401000: call 0x401001; ret.
+    let text = [0xe8, 0xfc, 0xff, 0xff, 0xff, 0xc3];
+    let analysis = analyze(stripped_program(EM_X86_64, TEXT, &text, TEXT, true));
+    let bounds: Vec<(u64, u64)> = analysis
+        .bounds
+        .iter()
+        .map(|(start, (end, _))| (*start, *end))
+        .collect();
+    for pair in bounds.windows(2) {
+        assert!(pair[0].1 <= pair[1].0, "{bounds:x?}");
+    }
+    assert_eq!(bounds.first().map(|b| b.0), Some(0x401000), "{bounds:x?}");
+}

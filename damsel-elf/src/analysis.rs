@@ -308,7 +308,9 @@ fn decode_function(
     limit: u64,
     section_end: u64,
 ) -> Result<Option<(Vec<DecodedInstruction>, u64)>, ElfAnalysisError> {
-    let mut chunk: u64 = 4096;
+    // Most functions are small. A window can run to the section end,
+    // so the first read is short and grows only when the function does.
+    let mut chunk: u64 = 256;
     loop {
         let length = (limit - start).min(chunk);
         let whole = length == limit - start;
@@ -403,16 +405,20 @@ fn cut_windows_at_discovered(
                     .collect(),
             );
             instructions.retain(|i| i.address + i.size as u64 <= first);
-            if !instructions.is_empty() {
-                let bound = recover_elf_bound(
+            // With no whole instruction before the new start, the
+            // owner still ends there: two bounds never overlap.
+            let bound = if instructions.is_empty() {
+                (first, "seed_boundary")
+            } else {
+                recover_elf_bound(
                     image,
                     &instructions,
                     first,
                     section_end,
                     extents.get(&owner).copied(),
-                );
-                bounds.insert(owner, bound);
-            }
+                )
+            };
+            bounds.insert(owner, bound);
         }
 
         for &start in group {
