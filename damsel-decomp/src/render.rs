@@ -165,13 +165,28 @@ fn argument_registers_written(statement: &IrStatement) -> u16 {
 /// For each block, the argument registers that may have been written
 /// on some path from the function entry to the start of the block. In
 /// such a block the register is not known to hold the argument.
+///
+/// A branch into the middle of a block counts as an edge to that block,
+/// so the whole block sees what the branch brings. A block other than
+/// the entry that no edge reaches (a jump-table case, code after an
+/// indirect jump) is entered from somewhere unknown, so every argument
+/// register counts as written there.
 fn stale_arguments_at_entry(function: &IrFunction) -> std::collections::BTreeMap<usize, u16> {
+    let count = function.blocks.len();
     let index_at: std::collections::BTreeMap<u64, usize> = function
         .blocks
         .iter()
         .enumerate()
         .map(|(index, block)| (block.start_address, index))
         .collect();
+    // The block that holds `address`: the last one that starts at or
+    // before it.
+    let containing = |address: &u64| {
+        index_at
+            .range(..=*address)
+            .next_back()
+            .map(|(_, index)| *index)
+    };
     let written: Vec<u16> = function
         .blocks
         .iter()
@@ -181,33 +196,53 @@ fn stale_arguments_at_entry(function: &IrFunction) -> std::collections::BTreeMap
             })
         })
         .collect();
-    let mut at_entry = vec![0u16; function.blocks.len()];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (index, block) in function.blocks.iter().enumerate() {
-            let at_exit = at_entry[index] | written[index];
-            let mut successors: Vec<usize> = Vec::new();
-            match &block.terminator {
-                IrTerminator::Return | IrTerminator::Trap => {}
-                IrTerminator::Branch(target) => successors.extend(index_at.get(target)),
-                IrTerminator::CondBranch {
-                    taken, fallthrough, ..
-                } => {
-                    successors.extend(index_at.get(taken));
-                    successors.extend(index_at.get(fallthrough));
-                }
-                // No hard end: the code runs on into the next block.
-                IrTerminator::WindowEnd | IrTerminator::Unknown { .. } => {
-                    if index + 1 < function.blocks.len() {
-                        successors.push(index + 1);
-                    }
-                }
+    let successors: Vec<Vec<usize>> = function
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| match &block.terminator {
+            IrTerminator::Return | IrTerminator::Trap => Vec::new(),
+            IrTerminator::Branch(target) => containing(target).into_iter().collect(),
+            IrTerminator::CondBranch {
+                taken, fallthrough, ..
+            } => containing(taken)
+                .into_iter()
+                .chain(containing(fallthrough))
+                .collect(),
+            // No hard end: the code runs on into the next block.
+            IrTerminator::WindowEnd | IrTerminator::Unknown { .. } => (index + 1 < count)
+                .then_some(index + 1)
+                .into_iter()
+                .collect(),
+        })
+        .collect();
+    let entry = index_at.get(&function.entry_address).copied().unwrap_or(0);
+    let mut reached = vec![false; count];
+    for targets in &successors {
+        for target in targets {
+            reached[*target] = true;
+        }
+    }
+    let mut at_entry: Vec<u16> = (0..count)
+        .map(|index| {
+            if index == entry || reached[index] {
+                0
+            } else {
+                u16::MAX
             }
-            for successor in successors {
-                if at_entry[successor] | at_exit != at_entry[successor] {
-                    at_entry[successor] |= at_exit;
-                    changed = true;
+        })
+        .collect();
+    let mut queued = vec![true; count];
+    let mut work: std::collections::VecDeque<usize> = (0..count).collect();
+    while let Some(index) = work.pop_front() {
+        queued[index] = false;
+        let at_exit = at_entry[index] | written[index];
+        for successor in &successors[index] {
+            if at_entry[*successor] | at_exit != at_entry[*successor] {
+                at_entry[*successor] |= at_exit;
+                if !queued[*successor] {
+                    queued[*successor] = true;
+                    work.push_back(*successor);
                 }
             }
         }
