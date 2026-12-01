@@ -192,7 +192,20 @@ fn inexact_numbers(value: &Value, path: &str, found: &mut Vec<String>) {
     }
 }
 
-/// Every number in `value` under a key that names an address, with its path.
+/// Keys whose value is 64 bits wide on the wire, besides `*_address` and
+/// `*_base`.
+const WIDE_KEYS: [&str; 7] = [
+    "address",
+    "target",
+    "value",
+    "base",
+    "window_end",
+    "addend",
+    "displacement",
+];
+
+/// Every number in `value` under a key that holds a 64-bit value, with its
+/// path.
 fn numeric_addresses(value: &Value, path: &str, found: &mut Vec<String>) {
     match value {
         Value::Array(items) => {
@@ -202,8 +215,9 @@ fn numeric_addresses(value: &Value, path: &str, found: &mut Vec<String>) {
         }
         Value::Object(fields) => {
             for (key, item) in fields {
-                let names_address =
-                    key == "address" || key == "target" || key.ends_with("_address");
+                let names_address = WIDE_KEYS.contains(&key.as_str())
+                    || key.ends_with("_address")
+                    || key.ends_with("_base");
                 if names_address && item.is_number() {
                     found.push(format!("{path}.{key} = {item}"));
                 }
@@ -290,6 +304,20 @@ fn kernel_address_round_trips() {
     assert_eq!(again["start_address"], addresses[2]);
     assert_eq!(again["instructions"][0]["address"], addresses[2]);
     assert_eq!(again["instructions"][0]["mnemonic"], "mov");
+
+    // A window with an end: the end comes back as an exact string too.
+    let bounded = server.disasm(
+        image_id,
+        json!({
+            "target": { "kind": "address", "value": addresses[0] },
+            "window": { "to": addresses[2] },
+            "options": everything(),
+        }),
+    );
+    assert_eq!(bounded["window_end"], addresses[2]);
+    let mut numeric = Vec::new();
+    numeric_addresses(&bounded, "bounded", &mut numeric);
+    assert!(numeric.is_empty(), "numeric addresses: {numeric:#?}");
 }
 
 #[test]

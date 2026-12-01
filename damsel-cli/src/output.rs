@@ -435,6 +435,8 @@ pub(crate) fn render_disassembly_json(
 /// which rounds a value above 2^53, so an address there would change on
 /// the way. Values widened from 8, 16 or 32 bits and counts stay numbers.
 /// The command line's `--format json` output never goes through here.
+/// A new GUI route that renders through this module has to enter the same
+/// scope, or it sends plain numbers.
 pub(crate) fn render_disassembly_json_for_gui(
     view: DisassemblyView<'_>,
     render_options: DisassemblyRenderOptions,
