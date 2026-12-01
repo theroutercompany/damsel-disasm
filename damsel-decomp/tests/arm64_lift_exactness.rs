@@ -149,6 +149,18 @@ fn emulator_follows_writeback() {
     let frame = analyze_stack_frame(&function);
     assert_eq!(frame.frame_size, Some(16));
     assert_eq!(frame.epilogue_restore, Some(16));
+
+    // stp x29, x30, [sp, #-16]!; sub sp, sp, #0x20; add sp, sp, #0x20;
+    // ldp x29, x30, [sp], #16: the two steps add up.
+    let function = arm64(&[
+        [0xfd, 0x7b, 0xbf, 0xa9],
+        [0xff, 0x83, 0x00, 0xd1],
+        [0xff, 0x83, 0x00, 0x91],
+        [0xfd, 0x7b, 0xc1, 0xa8],
+    ]);
+    let frame = analyze_stack_frame(&function);
+    assert_eq!(frame.frame_size, Some(0x30));
+    assert_eq!(frame.epilogue_restore, Some(0x30));
 }
 
 #[test]

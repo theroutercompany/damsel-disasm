@@ -220,7 +220,7 @@ fn lifts_width_and_atomic_memory_ops() {
 
 #[test]
 fn lifts_fp_arithmetic_and_accumulate() {
-    for mnemonic in ["fmul", "fmov", "madd", "asr"] {
+    for mnemonic in ["fmov", "madd", "asr"] {
         let instructions = fixture_instructions(mnemonic);
         let function = damsel_decomp::lift_arm64(&instructions);
         assert_eq!(
@@ -228,6 +228,10 @@ fn lifts_fp_arithmetic_and_accumulate() {
             "{mnemonic} must lift without unknowns"
         );
     }
+    // Floating-point arithmetic is not integer arithmetic on the same
+    // registers, so it is a visible unknown.
+    let function = damsel_decomp::lift_arm64(&fixture_instructions("fmul"));
+    assert_eq!(function.unknown_count, 1, "fmul is a visible unknown");
     let pseudo = damsel_decomp::render_pseudocode(
         &damsel_decomp::lift_arm64(&fixture_instructions("madd")),
         None,

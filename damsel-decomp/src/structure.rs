@@ -403,7 +403,7 @@ pub fn render_condition_text(condition: &ResolvedCondition) -> String {
 
 /// Bit width of an arm64 or x86_64 general register name; `None` for
 /// anything else (constants, unknown text).
-fn register_width(operand: &str) -> Option<u32> {
+pub(crate) fn register_width(operand: &str) -> Option<u32> {
     let numbered = |prefix: char| {
         operand
             .strip_prefix(prefix)

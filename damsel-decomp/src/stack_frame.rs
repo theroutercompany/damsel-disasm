@@ -1,7 +1,8 @@
 //! Stack-frame facts (Wave 6; strategy §Stack Frame Recovery).
 //!
-//! v1 derives frame facts from lifted IR: frame size from explicit
-//! `sub/add sp, sp, #N` pairs, saved registers from stores of fp/lr/
+//! v1 derives frame facts from lifted IR: frame size from the sp
+//! adjustments of the prologue and epilogue (`sub/add sp, sp, #N` and
+//! pre- or post-indexed pushes and pops), saved registers from stores of fp/lr/
 //! callee-saved registers to sp/fp-based slots, local slots from other
 //! fp/sp-based accesses. Writes to non-callee-saved registers and
 //! patterns outside the model are simply not reported — never guessed.
@@ -29,6 +30,12 @@ pub fn analyze_stack_frame(function: &IrFunction) -> StackFrameFacts {
     let mut locals: BTreeSet<i64> = BTreeSet::new();
 
     for block in &function.blocks {
+        // A frame can be set up in steps (a pre-indexed push, then
+        // `sub sp`), so the adjustments of one block add up. The first
+        // block that lowers sp gives the frame size, the last block that
+        // raises it the restore.
+        let mut lowered: Option<u64> = None;
+        let mut raised: Option<u64> = None;
         for statement in &block.statements {
             match statement {
                 IrStatement::Assign {
@@ -48,8 +55,12 @@ pub fn analyze_stack_frame(function: &IrFunction) -> StackFrameFacts {
                                 continue;
                             };
                             match op {
-                                IrBinOp::Sub => frame_size = Some(*amount),
-                                IrBinOp::Add => epilogue_restore = Some(*amount),
+                                IrBinOp::Sub => {
+                                    lowered = Some(lowered.unwrap_or(0).wrapping_add(*amount));
+                                }
+                                IrBinOp::Add => {
+                                    raised = Some(raised.unwrap_or(0).wrapping_add(*amount));
+                                }
                                 _ => {}
                             }
                         }
@@ -80,6 +91,12 @@ pub fn analyze_stack_frame(function: &IrFunction) -> StackFrameFacts {
                 }
                 _ => {}
             }
+        }
+        if frame_size.is_none() {
+            frame_size = lowered;
+        }
+        if raised.is_some() {
+            epilogue_restore = raised;
         }
     }
 

@@ -325,13 +325,9 @@ fn eval_simple(emulator: &Emulator, expression: &IrExpr) -> Result<u64, String> 
                     IrBinOp::Xor => left ^ right,
                     IrBinOp::Shl => left.wrapping_shl(right as u32),
                     IrBinOp::Shr => left.wrapping_shr(right as u32),
-                    IrBinOp::Asr => ((left as i64).wrapping_shr(right as u32)) as u64,
-                    IrBinOp::Div => {
-                        if right == 0 {
-                            return Err("div by zero".to_string());
-                        }
-                        left.wrapping_div(right)
-                    }
+                    IrBinOp::Asr | IrBinOp::Sdiv => op.eval_signed(lhs, left, right),
+                    // arm64 `udiv` by zero gives zero.
+                    IrBinOp::Div => left.checked_div(right).unwrap_or(0),
                     IrBinOp::CmpEq => u64::from(left == right),
                     IrBinOp::CmpGt => u64::from(left > right),
                 });
