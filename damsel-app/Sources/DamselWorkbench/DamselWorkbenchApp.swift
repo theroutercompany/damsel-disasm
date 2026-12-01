@@ -404,6 +404,30 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         Task { await store.selectBookmark(.previous) }
     }
 
+    @objc private func showReferences(_ sender: Any?) {
+        guard store.commandAvailability(for: .showReferences).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.showReferencesToSelection() }
+    }
+
+    @objc private func nextReference(_ sender: Any?) {
+        guard store.commandAvailability(for: .nextReference).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.selectReference(.next) }
+    }
+
+    @objc private func previousReference(_ sender: Any?) {
+        guard store.commandAvailability(for: .previousReference).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.selectReference(.previous) }
+    }
+
     @objc private func revealLoadedBinary(_ sender: Any?) {
         guard let url = store.selectedFileURL else {
             NSSound.beep()
@@ -652,6 +676,10 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(commandMenuItem(.renameBookmark, action: #selector(renameBookmark(_:))))
         menu.addItem(commandMenuItem(.nextBookmark, action: #selector(nextBookmark(_:))))
         menu.addItem(commandMenuItem(.previousBookmark, action: #selector(previousBookmark(_:))))
+        menu.addItem(.separator())
+        menu.addItem(commandMenuItem(.showReferences, action: #selector(showReferences(_:))))
+        menu.addItem(commandMenuItem(.nextReference, action: #selector(nextReference(_:))))
+        menu.addItem(commandMenuItem(.previousReference, action: #selector(previousReference(_:))))
         return menu
     }
 
