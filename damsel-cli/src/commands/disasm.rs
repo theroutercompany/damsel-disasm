@@ -112,16 +112,27 @@ pub(crate) fn handle_disasm(
         show_values,
         analysis,
     };
-    let text_analysis = output::with_buffered_stdout(|out| {
-        match write_disasm(out, &image, request, output_settings) {
-            Ok(text_analysis) => Ok(Ok(text_analysis)),
+    let listing = output::with_buffered_stdout(|out| {
+        match write_disasm(
+            out,
+            &image,
+            request,
+            output_settings,
+            StreamTuning::for_host(),
+        ) {
+            Ok(listing) => Ok(Ok(listing)),
+            // What is already written is flushed before the error is
+            // reported.
             Err(DisasmWriteError::Command(error)) => Ok(Err(error)),
             Err(DisasmWriteError::Write(error)) => Err(error),
         }
     })?;
     // The analysis block of the text output prints with `println!`; the
     // lines before it have been flushed by then.
-    if let Some(analysis) = &text_analysis {
+    if let DisasmListing::WholeWindow {
+        text_analysis: Some(analysis),
+    } = &listing
+    {
         output::print_disassembly_analysis_text(analysis);
     }
     Ok(())
@@ -134,6 +145,20 @@ struct DisasmRequest {
     show_references: bool,
     show_values: bool,
     analysis: bool,
+}
+
+/// How a listing was produced.
+enum DisasmListing {
+    /// Decoded and written chunk by chunk. No request is answered this way
+    /// yet.
+    #[allow(dead_code)]
+    Streamed,
+    /// Decoded as one window and then written. `text_analysis` is the
+    /// analysis block that the caller still has to print: the text output
+    /// prints it after the lines, the JSON output holds it already.
+    WholeWindow {
+        text_analysis: Option<DisassemblyAnalysis>,
+    },
 }
 
 /// Why a listing was not written to its end.
@@ -158,14 +183,16 @@ impl From<io::Error> for DisasmWriteError {
 }
 
 /// Writes the answer to `request`, except the analysis block of the text
-/// output. That block is returned: the text output prints it after the
-/// lines, the JSON output holds it already.
+/// output (see [`DisasmListing::WholeWindow`]).
+///
+/// Every request is decoded as one window; `tuning` is not used yet.
 fn write_disasm(
     out: &mut impl io::Write,
     image: &BinaryImage,
     request: DisasmRequest,
     output_settings: &output::OutputSettings,
-) -> Result<Option<DisassemblyAnalysis>, DisasmWriteError> {
+    tuning: StreamTuning,
+) -> Result<DisasmListing, DisasmWriteError> {
     let DisasmRequest {
         target,
         no_annotations,
@@ -180,6 +207,7 @@ fn write_disasm(
         include_references: show_references,
         include_values: show_values,
     };
+    let _ = tuning;
     let execution = execute_disassembly(image, target, include_annotations, include_value_flow)?;
     let analysis = analysis.then(|| {
         analyze_disassembly_with_image(
@@ -195,7 +223,31 @@ fn write_disasm(
         None => execution.view(),
     };
     output::write_disassembly(out, &view, render_options, output_settings)?;
-    Ok(analysis.filter(|_| output_settings.format == output::OutputFormat::Text))
+    Ok(DisasmListing::WholeWindow {
+        text_analysis: analysis.filter(|_| output_settings.format == output::OutputFormat::Text),
+    })
+}
+
+/// How a streamed listing is cut into chunks and spread over threads. The
+/// bytes written do not depend on it.
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+struct StreamTuning {
+    /// Instructions per chunk; at least 1.
+    chunk_instructions: usize,
+    /// Chunks decoded and rendered at the same time; at least 1.
+    workers: usize,
+}
+
+impl StreamTuning {
+    fn for_host() -> Self {
+        Self {
+            chunk_instructions: 1024,
+            workers: std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(8),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -924,6 +976,9 @@ pub(crate) fn infer_bytes_len(
         None => 0,
     }
 }
+
+#[cfg(test)]
+mod stream_tests;
 
 #[cfg(test)]
 mod tests {
