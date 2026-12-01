@@ -110,8 +110,7 @@ enum FlagOperands {
     /// A later statement stored the flags expression itself into this
     /// register, over one of the operands, and nothing wrote it since.
     Result(String),
-    /// A later statement wrote one of them, or may have (a call, an
-    /// instruction without modelled effects).
+    /// A later statement wrote one of them, or may have (a call).
     Dead,
 }
 
@@ -121,16 +120,26 @@ fn operands_at_branch(
     operands: [&str; 2],
     later: &[IrStatement],
 ) -> FlagOperands {
+    // An unmodelled operand hides the registers it reads, so a later
+    // statement with the same expression is the flags result only when
+    // it directly follows the flags assignment.
+    let opaque = has_unknown_leaf(flags_expression);
     let mut state = FlagOperands::Live;
-    for statement in later {
+    for (index, statement) in later.iter().enumerate() {
         let (destination, stores_result) = match statement {
             IrStatement::Assign {
                 destination,
                 expression,
-            } => (destination, expression == flags_expression),
+            } => (
+                destination,
+                expression == flags_expression && (index == 0 || !opaque),
+            ),
             IrStatement::Load { destination, .. } => (destination, false),
-            IrStatement::Store { .. } => continue,
-            IrStatement::Call { .. } | IrStatement::Unknown { .. } => return FlagOperands::Dead,
+            // An instruction without modelled semantics: the lift emits
+            // an assignment for each register it writes, so the marker
+            // itself writes nothing.
+            IrStatement::Store { .. } | IrStatement::Unknown { .. } => continue,
+            IrStatement::Call { .. } => return FlagOperands::Dead,
         };
         state = match state {
             FlagOperands::Live => {
@@ -155,6 +164,15 @@ fn operands_at_branch(
         };
     }
     state
+}
+
+fn has_unknown_leaf(expression: &IrExpr) -> bool {
+    match expression {
+        IrExpr::Value(IrValue::Unknown(_)) => true,
+        IrExpr::Value(_) => false,
+        IrExpr::BinOp { lhs, rhs, .. } => has_unknown_leaf(lhs) || has_unknown_leaf(rhs),
+        _ => true,
+    }
 }
 
 /// True when two register names share storage (`w0`/`x0`, `al`/`rax`).
