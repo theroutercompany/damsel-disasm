@@ -249,13 +249,17 @@ fn type_hints_refine_addrof_rendering() {
     let instructions = disassemble_main();
     let function = damsel_decomp::lift_arm64(&instructions);
 
-    // _main's rendering carries &sp[0x10] and &sp[0x18] — bind sp to a
+    // _main's rendering stores through (sp + 0x10) and (sp + 0x18) — bind sp to a
     // struct with fields at exactly those offsets.
     let untyped = damsel_decomp::render_pseudocode(&function, Some("_main"));
     let untyped_text: Vec<&str> = untyped.lines.iter().map(|l| l.text.as_str()).collect();
     assert!(
-        untyped_text.iter().any(|l| l.contains("&sp[0x10]"))
-            && untyped_text.iter().any(|l| l.contains("&sp[0x18]")),
+        untyped_text
+            .iter()
+            .any(|l| l.contains("*(uint64_t *)(sp + 0x10)"))
+            && untyped_text
+                .iter()
+                .any(|l| l.contains("*(uint64_t *)(sp + 0x18)")),
         "fixture expectation: sp offsets present, got {untyped_text:#?}"
     );
 
@@ -287,13 +291,14 @@ fn type_hints_refine_addrof_rendering() {
     assert!(
         !typed_text
             .iter()
-            .any(|l| l.contains("&sp[0x10]") || l.contains("&sp[0x18]")),
+            .any(|l| l.contains("*(uint64_t *)(sp + 0x10)")
+                || l.contains("*(uint64_t *)(sp + 0x18)")),
         "raw forms replaced: {typed_text:#?}"
     );
-    // Untouched neighbors stay raw (&sp[0x8] has no field).
-    if untyped_text.iter().any(|l| l.contains("&sp[0x8]")) {
+    // Untouched neighbors stay raw ((sp + 0x8) has no field).
+    if untyped_text.iter().any(|l| l.contains("(sp + 0x8)")) {
         assert!(
-            typed_text.iter().any(|l| l.contains("&sp[0x8]")),
+            typed_text.iter().any(|l| l.contains("(sp + 0x8)")),
             "undeclared offset stays raw: {typed_text:#?}"
         );
     }
