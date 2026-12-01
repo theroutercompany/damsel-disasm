@@ -484,3 +484,84 @@ test("callers_panel_keys_and_names", async () => {
   assert.equal(shortcutAction("k", { modal: true }).action, null);
   assert.equal(SHORTCUTS.filter((shortcut) => shortcut.match[0].key === "k").length, 1);
 });
+
+test("callers_panel_tab_keys_leave_modified_arrows", async () => {
+  const { callTabKey } = await loadApp();
+
+  // A bare arrow on a direction tab goes to the other tab.
+  assert.equal(callTabKey("ArrowLeft"), "switch");
+  assert.equal(callTabKey("ArrowRight"), "switch");
+  assert.equal(callTabKey("ArrowRight", { shift: true }), "switch");
+
+  // With Alt, Ctrl or Meta the press is not the tab's: Alt+← and Alt+→
+  // stay Back and Forward.
+  assert.equal(callTabKey("ArrowLeft", { alt: true }), null);
+  assert.equal(callTabKey("ArrowRight", { alt: true }), null);
+  assert.equal(callTabKey("ArrowLeft", { ctrl: true }), null);
+  assert.equal(callTabKey("ArrowRight", { meta: true }), null);
+
+  // Any other key is not the tab's either.
+  assert.equal(callTabKey("ArrowDown"), null);
+  assert.equal(callTabKey("k"), null);
+});
+
+test("callers_panel_active_row_stays_in_place", async () => {
+  const { callActiveRow } = await loadApp();
+  const e = (id) => ({ kind: "edge", id: `e:${id}` });
+  const more = { kind: "more", id: "m:" };
+  const note = { kind: "unresolved", id: "u:" };
+
+  // The row the keys act on is still drawn: it stays.
+  assert.equal(callActiveRow([e("a"), e("b"), more], [e("a"), e("b"), e("c"), more], "e:b"), "e:b");
+
+  // Load more is replaced by the rows it read: the first of them is the
+  // row at its place.
+  assert.equal(callActiveRow([e("a"), e("b"), more], [e("a"), e("b"), e("c"), e("d")], "m:"), "e:c");
+
+  // The place holds no row to stop at: the nearest one above it.
+  assert.equal(callActiveRow([e("a"), e("b"), more], [e("a"), e("b"), note], "m:"), "e:b");
+  assert.equal(callActiveRow([e("a"), e("b"), more], [e("a")], "m:"), "e:a");
+
+  // An error row deep in the tree that reads well: the first row read.
+  const error = { kind: "error", id: "x:a" };
+  assert.equal(callActiveRow([e("a"), error, e("b")], [e("a"), e("a/c"), e("a/d"), e("b")], "x:a"), "e:a/c");
+
+  // No row above the place: the first stop. No row was active, or the row
+  // was never drawn: the first stop too. No stop at all: null.
+  assert.equal(callActiveRow([note, more], [note, note, e("a")], "m:"), "e:a");
+  assert.equal(callActiveRow([e("a"), e("b")], [e("c"), e("d")], null), "e:c");
+  assert.equal(callActiveRow([], [e("c"), e("d")], "e:z"), "e:c");
+  assert.equal(callActiveRow([e("a")], [note], "e:a"), null);
+});
+
+test("callers_panel_keeps_what_the_tree_shows", async () => {
+  const { createCallGraph } = await loadApp();
+  const route = fakeRoute();
+  // Room for two answers, and a tree that shows three.
+  const graph = createCallGraph(route.fetchPage, { held: 2 });
+  graph.show("p", { address: "0x1000", name: "root" });
+  route.calls[0].answer.resolve(page([edge("0x2000", "a"), edge("0x3000", "b")]));
+  await settle();
+  graph.toggle(["0x2000"]);
+  route.calls[1].answer.resolve(page([edge("0x4000", "c")]));
+  await settle();
+  graph.toggle(["0x3000"]);
+  route.calls[2].answer.resolve(page([edge("0x5000", "d")]));
+  await settle();
+
+  // Nothing the tree shows was dropped: no row is left reading, and
+  // nothing is read twice.
+  assert.deepEqual(
+    graph.rows().map((row) => row.kind),
+    ["edge", "edge", "edge", "edge"],
+  );
+  assert.equal(route.calls.length, 3);
+
+  // What the tree no longer shows gives way: another function's answer
+  // pushes the old ones out, and they are read again when shown again.
+  graph.show("p", { address: "0x7000", name: "other" });
+  route.calls[3].answer.resolve(page([edge("0x8000", "e")]));
+  await settle();
+  graph.show("p", { address: "0x1000", name: "root" });
+  assert.equal(route.calls.length, 5);
+});
