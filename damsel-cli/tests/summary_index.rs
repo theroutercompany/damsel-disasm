@@ -200,3 +200,61 @@ fn problems_of_the_function_are_in_both_answers() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A function can have several bound facts. The summary from the facts
+/// reports the first in fact order, and so does the one from the index,
+/// whose function row shows the widest.
+#[test]
+fn of_several_bounds_both_answers_report_the_same_one() {
+    use damsel_project::{
+        AnalysisFact, Confidence, FactKind, FactProvenance, ObjectId, TypedStore,
+    };
+
+    let (dir, project) = analyzed("arm64-symbolized", "bounds");
+    let (address, source, first) = {
+        let mut store = open(&project);
+        let source = store.sources().unwrap()[0].source_id;
+        let (address, bound) = function_summaries(&store)
+            .unwrap()
+            .into_iter()
+            .find_map(|function| {
+                let object = ObjectId::new("function", format!("{:#x}", function.address));
+                let bounds = store
+                    .facts_of_object(source, &object, "function_bound")
+                    .unwrap();
+                Some((function.address, bounds.into_iter().next()?.payload))
+            })
+            .expect("a function with a bound");
+        // One bound of four bytes and one that is the widest by far.
+        let narrow = format!("{address:#x}-{:#x}|stop=test", address + 4);
+        let wide = format!("{address:#x}-0xfffffff0|stop=test");
+        for payload in [&wide, &narrow] {
+            store
+                .put_fact(AnalysisFact {
+                    source_id: source,
+                    object_id: Some(ObjectId::new("function", format!("{address:#x}"))),
+                    kind: FactKind::new("function_bound"),
+                    payload: payload.clone(),
+                    confidence: Confidence::Ambiguous,
+                    provenance: FactProvenance::analyzer("test", env!("CARGO_PKG_VERSION")),
+                })
+                .unwrap();
+        }
+        let first = [bound, narrow, wide.clone()]
+            .into_iter()
+            .min()
+            .unwrap();
+        assert_ne!(first, wide);
+        (address, source, first)
+    };
+    damsel().arg("index").arg(&project).assert().success();
+    let store = open(&project);
+    let selector = format!("{address:#x}");
+    let report = summarize_from_index(&store, source, &selector)
+        .unwrap()
+        .expect("the index answers")
+        .unwrap();
+    assert_eq!(report.bound.as_deref(), Some(first.as_str()));
+    assert_same(&store, source, &selector);
+    let _ = std::fs::remove_dir_all(dir);
+}
