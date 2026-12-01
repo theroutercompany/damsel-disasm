@@ -148,7 +148,10 @@ pub enum NotReady {
     /// from an older state, of another layout, or not a database.
     /// [`open`] would build it again.
     Stale,
-    /// Another connection holds the file, as during a build.
+    /// Another connection holds the file to itself, as while a new file
+    /// is switched to its journal mode. Rare: during an ordinary build
+    /// the old index stays readable, and the answer is the index or
+    /// [`NotReady::Stale`].
     Busy,
 }
 
@@ -160,8 +163,9 @@ impl std::fmt::Debug for Nav {
 
 /// The index of `store`'s project if it exists and matches the project,
 /// the reason otherwise. Never builds or repairs an index, never creates
-/// a file, and never waits for a busy one: for a reader that has another
-/// way to answer.
+/// the index file, and never waits for a busy one: for a reader that has
+/// another way to answer. While its connection is open SQLite keeps its
+/// two side files next to the index, as for every index connection.
 pub fn open_fresh(store: &SqliteStore) -> Result<Result<Nav, NotReady>, StoreError> {
     let Some(path) = nav_path(store).filter(|path| path.exists()) else {
         return Ok(Err(NotReady::Missing));
@@ -262,7 +266,8 @@ fn connect(path: &Path) -> Result<Connection, StoreError> {
     loop {
         match conn.pragma_update(None, "journal_mode", "WAL") {
             Err(rusqlite::Error::SqliteFailure(error, _))
-                if error.code == rusqlite::ErrorCode::DatabaseBusy && Instant::now() < deadline =>
+                if error.code == rusqlite::ErrorCode::DatabaseBusy
+                    && Instant::now() < deadline =>
             {
                 std::thread::sleep(Duration::from_millis(1));
             }

@@ -138,7 +138,11 @@ fn names_list_every_searchable_name_in_id_order() {
         for page in [1usize, 7, 82, 1000] {
             let mut walked = Vec::new();
             let mut after = None;
-            loop {
+            for call in 0.. {
+                assert!(
+                    call <= expected.len() / page + 1,
+                    "the cursor does not advance"
+                );
                 let rows = index.names(kind, after, page).unwrap();
                 assert!(rows.len() <= page);
                 let Some(last) = rows.last() else { break };
@@ -197,6 +201,40 @@ fn names_follow_a_rename() {
             .count(),
         1
     );
+
+    // A function that has a name keeps its row: only the state key tells
+    // a cursor past it that the list changed.
+    let key = index.state_key().unwrap();
+    let first = functions
+        .iter()
+        .find(|row| row.address == Some(0x1000))
+        .unwrap()
+        .clone();
+    assert_eq!(first.name, "_fn_00");
+    drop(index);
+    put_annotation(
+        &mut store,
+        &ObjectId::parse("function:0x1000").unwrap(),
+        AnnotationKind::Rename,
+        "renamed_named",
+        "tester",
+    )
+    .unwrap();
+    let index = nav::open_fresh(&store)
+        .unwrap()
+        .expect("patched, not stale");
+    assert_ne!(index.state_key().unwrap(), key);
+    let functions = index
+        .names(Some(NameKind::Function), None, usize::MAX)
+        .unwrap();
+    let renamed = functions
+        .iter()
+        .find(|row| row.address == Some(0x1000))
+        .unwrap();
+    assert_eq!(
+        (renamed.id, renamed.name.as_str()),
+        (first.id, "renamed_named")
+    );
 }
 
 #[test]
@@ -219,7 +257,11 @@ fn strings_page_by_cursor() {
         for page in [1usize, 7, 50, 300, 1000] {
             let mut walked = Vec::new();
             let mut after = None;
-            loop {
+            for call in 0.. {
+                assert!(
+                    call <= expected.len() / page + 1,
+                    "the cursor does not advance"
+                );
                 let rows = index.strings(after, class, page).unwrap();
                 assert!(rows.len() <= page);
                 let Some(last) = rows.last() else { break };
@@ -280,6 +322,14 @@ fn open_fresh_never_builds() {
     assert_eq!(fresh.state_key().unwrap(), key);
     assert_eq!(fresh.string_count(None).unwrap(), 300);
     drop(fresh);
+    // Its side files go with the connection; the index file stays.
+    assert_eq!(
+        index_files(&db)
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["nav.db"]
+    );
 
     // A stale index: an old copy put back after a change to the project.
     let old = std::fs::read(&nav_file).unwrap();

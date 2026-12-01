@@ -225,7 +225,7 @@ impl Nav {
         }
         let addr = after.map(|cursor| key_of(cursor.address));
         let source = after.map(|cursor| cursor.source_id);
-        let limit = limit as i64;
+        let limit = sql_limit(limit);
         // ?1 and ?2 are always bound; the seek term is left out without a
         // position so the first page is an index seek too.
         let seek = if after.is_some() {
@@ -277,7 +277,8 @@ impl Nav {
              WHERE f.name IS NOT NULL AND {seek}
              ORDER BY f.name, f.addr, f.source_id LIMIT ?4"
         ))?;
-        let rows = statement.query_map(params![name, addr, source, limit as i64], function_row)?;
+        let rows =
+            statement.query_map(params![name, addr, source, sql_limit(limit)], function_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -397,7 +398,7 @@ impl Nav {
         let (src, n) = after.map_or((None, None), |c| {
             (Some(key_of(c.from)), Some(i64::from(c.n)))
         });
-        let limit = limit as i64;
+        let limit = sql_limit(limit);
         let tail = format!(
             "AND (?2 IS NULL OR x.kind = ?2) AND {} ORDER BY x.src, x.n LIMIT ?5",
             xref_seek(after.is_some())
@@ -460,7 +461,7 @@ impl Nav {
                 "x.src >= ?1 AND x.src <= ?2 AND {} ORDER BY x.src, x.n LIMIT ?5",
                 xref_seek(after.is_some())
             ),
-            &[&key_of(start), &key_of(end), &src, &n, &(limit as i64)],
+            &[&key_of(start), &key_of(end), &src, &n, &sql_limit(limit)],
         )
     }
 
@@ -571,8 +572,11 @@ impl Nav {
     }
 
     /// Every searchable name in id order: up to `limit` after id `after`,
-    /// optionally of one kind. The ids of one index state do not change;
-    /// a rename of a function gives its name a new id.
+    /// optionally of one kind. Ids are positions under one
+    /// [`Nav::state_key`] only: a rename changes a function's row in
+    /// place, names a row for a function that had none, or removes one,
+    /// and a rebuild numbers every row again. Each of those changes the
+    /// state key.
     pub fn names(
         &self,
         kind: Option<NameKind>,
