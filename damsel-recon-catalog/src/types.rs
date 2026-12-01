@@ -9,11 +9,11 @@
 //! typed pointer becomes `x0 = &typed_ptr->field`. DWARF/dSYM import and
 //! inference arrive on this contract.
 
-use damsel_project::{AnnotationKind, StoreHandle, put_annotation};
+use damsel_project::{AnnotationKind, StoreHandle, put_annotation, remove_annotation};
 use std::collections::BTreeMap;
 
 /// The user-type annotation kind (annotation facts with structured
-/// payloads: `struct|name=NAME|field=0xOFF:TYPE,0xOFF:TYPE,…`).
+/// payloads: `struct|{"name":NAME,"fields":[{"offset":N,"type":T,"name":F},…]}`).
 pub const TYPE_FACT_MARKER: &str = "struct";
 
 /// A declared struct field.
@@ -32,23 +32,34 @@ pub struct StructDecl {
 }
 
 impl StructDecl {
-    /// Encode into the annotation payload format.
+    /// Encode into the annotation payload format: `struct|` and the
+    /// declaration as JSON, so names keep every character.
     pub fn payload(&self) -> String {
-        let fields = self
+        let fields: Vec<serde_json::Value> = self
             .fields
             .iter()
-            .map(|f| format!("{:#x}:{}:{}", f.offset, f.type_name, f.field_name))
-            .collect::<Vec<_>>()
-            .join(",");
-        format!("{}|{}|{}", TYPE_FACT_MARKER, self.name, fields)
+            .map(|field| {
+                serde_json::json!({
+                    "offset": field.offset,
+                    "type": field.type_name,
+                    "name": field.field_name,
+                })
+            })
+            .collect();
+        format!(
+            "{TYPE_FACT_MARKER}|{}",
+            serde_json::json!({ "name": self.name, "fields": fields })
+        )
     }
 
-    /// Decode from the annotation payload format.
+    /// Decode from the annotation payload format, or from the format of
+    /// earlier versions (`struct|NAME|0xOFF:TYPE:FIELD,...`).
     pub fn parse_payload(payload: &str) -> Option<Self> {
-        let mut parts = payload.split('|');
-        if parts.next()? != TYPE_FACT_MARKER {
-            return None;
+        let body = payload.strip_prefix(TYPE_FACT_MARKER)?.strip_prefix('|')?;
+        if let Some(decl) = Self::parse_json(body) {
+            return Some(decl);
         }
+        let mut parts = body.split('|');
         let name = parts.next()?.to_string();
         let mut fields = Vec::new();
         for field in parts.next()?.split(',').filter(|s| !s.is_empty()) {
@@ -61,6 +72,22 @@ impl StructDecl {
             });
         }
         Some(StructDecl { name, fields })
+    }
+
+    fn parse_json(body: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(body).ok()?;
+        let mut fields = Vec::new();
+        for field in value.get("fields")?.as_array()? {
+            fields.push(StructField {
+                offset: field.get("offset")?.as_u64()?,
+                type_name: field.get("type")?.as_str()?.to_string(),
+                field_name: field.get("name")?.as_str()?.to_string(),
+            });
+        }
+        Some(StructDecl {
+            name: value.get("name")?.as_str()?.to_string(),
+            fields,
+        })
     }
 
     /// Field at exact offset.
@@ -103,9 +130,7 @@ impl TypeTable {
     /// Declare (or replace) a struct through the annotation layer.
     pub fn declare(store: &mut StoreHandle, decl: &StructDecl, actor: &str) -> Result<(), String> {
         let object = damsel_project::ObjectId::new("type", format!("struct:{}", decl.name));
-        put_annotation(store, &object, AnnotationKind::Tag, &decl.payload(), actor)
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        replace_tag(store, &object, &decl.payload(), actor)
     }
 
     /// Bind a base pointer name to a declared struct (annotation layer,
@@ -120,10 +145,11 @@ impl TypeTable {
             "type",
             format!("bind:{}", register.to_ascii_lowercase()),
         );
-        let payload = format!("bind|reg={register}|struct={struct_name}");
-        put_annotation(store, &object, AnnotationKind::Tag, &payload, actor)
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        let payload = format!(
+            "bind|{}",
+            serde_json::json!({ "reg": register, "struct": struct_name })
+        );
+        replace_tag(store, &object, &payload, actor)
     }
 
     /// Apply typed field names to a base-relative access: given the
@@ -137,14 +163,57 @@ impl TypeTable {
     }
 }
 
-/// `bind|reg=fp|struct=Frame` → `("fp", "Frame")`.
-fn parse_bind_payload(payload: &str) -> Option<(String, String)> {
-    let mut parts = payload.split('|');
-    if parts.next()? != "bind" {
-        return None;
+/// Write `payload` as the one tag `actor` has on `object`. The new tag
+/// goes in first and the actor's other tags on the object go after, so a
+/// failure part-way leaves a tag in place.
+fn replace_tag(
+    store: &mut StoreHandle,
+    object: &damsel_project::ObjectId,
+    payload: &str,
+    actor: &str,
+) -> Result<(), String> {
+    put_annotation(store, object, AnnotationKind::Tag, payload, actor)
+        .map_err(|e| e.to_string())?;
+    let earlier: Vec<String> = damsel_project::list_annotations(store)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|annotation| {
+            annotation.kind == AnnotationKind::Tag
+                && annotation.actor == actor
+                && annotation.object_id == *object
+                && annotation.value != payload
+        })
+        .map(|annotation| annotation.value)
+        .collect();
+    for value in earlier {
+        remove_annotation(store, object, AnnotationKind::Tag, &value, actor)
+            .map_err(|e| e.to_string())?;
     }
-    let register = parts.next()?.strip_prefix("reg=")?.to_string();
-    let struct_name = parts.next()?.strip_prefix("struct=")?.to_string();
+    Ok(())
+}
+
+/// `bind|{"reg":"fp","struct":"Frame"}` → `("fp", "Frame")`. Also reads
+/// the format of earlier versions, `bind|reg=fp|struct=Frame`.
+fn parse_bind_payload(payload: &str) -> Option<(String, String)> {
+    let body = payload.strip_prefix("bind|")?;
+    let json = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            Some((
+                value.get("reg")?.as_str()?.to_string(),
+                value.get("struct")?.as_str()?.to_string(),
+            ))
+        });
+    let (register, struct_name) = match json {
+        Some(pair) => pair,
+        None => {
+            let mut parts = body.split('|');
+            (
+                parts.next()?.strip_prefix("reg=")?.to_string(),
+                parts.next()?.strip_prefix("struct=")?.to_string(),
+            )
+        }
+    };
     if register.is_empty() || struct_name.is_empty() {
         return None;
     }
