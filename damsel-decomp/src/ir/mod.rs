@@ -105,7 +105,7 @@ pub(crate) fn direct_call_target(
 }
 
 fn callee_name(instruction: &damsel_core::DecodedInstruction, address: u64) -> Option<String> {
-    let import = instruction.references.iter().find_map(|r| match r {
+    let stub = instruction.references.iter().find_map(|r| match r {
         damsel_core::Reference::Stub {
             stub_address,
             section,
@@ -115,24 +115,39 @@ fn callee_name(instruction: &damsel_core::DecodedInstruction, address: u64) -> O
             // Mach-O prefixes C names with one underscore; its section
             // names start with two. Other formats keep the name as is.
             let mach_o = section.as_deref().is_some_and(|s| s.starts_with("__"));
-            Some(match name.strip_prefix('_') {
-                Some(c_name) if mach_o => c_name.to_string(),
-                _ => name.clone(),
-            })
+            Some((name.as_str(), mach_o))
         }
         _ => None,
     });
-    let name = import.or_else(|| {
-        instruction.annotations.iter().find_map(|a| match a {
-            damsel_core::Annotation::TargetSymbol {
-                address: symbol_address,
-                name,
-            } if *symbol_address == address => Some(name.clone()),
-            _ => None,
-        })
-    })?;
-    printable_callee_name(&name).then_some(name)
+    let symbol = instruction.annotations.iter().find_map(|a| match a {
+        damsel_core::Annotation::TargetSymbol {
+            address: symbol_address,
+            name,
+        } if *symbol_address == address => Some(name.as_str()),
+        _ => None,
+    });
+    match (stub, symbol) {
+        // The stub tables and the symbol table name the same address
+        // differently: neither is printed.
+        (Some((import, _)), Some(symbol)) if import != symbol => None,
+        (Some((import, mach_o)), _) => {
+            let c_name = import
+                .strip_prefix('_')
+                .filter(|c_name| mach_o && printable_callee_name(c_name));
+            c_name
+                .or(printable_callee_name(import).then_some(import))
+                .map(str::to_string)
+        }
+        (None, Some(symbol)) => printable_callee_name(symbol).then(|| symbol.to_string()),
+        (None, None) => None,
+    }
 }
+
+/// Words that would read as a statement of the pseudocode, not as a call.
+const CALLEE_KEYWORDS: &[&str] = &[
+    "break", "case", "continue", "default", "do", "else", "fn", "for", "goto", "if", "return",
+    "sizeof", "switch", "while",
+];
 
 /// Symbol names come from the analysed file. Only a name that reads as
 /// one identifier is printed as a callee, and never one in the form the
@@ -140,7 +155,8 @@ fn callee_name(instruction: &damsel_core::DecodedInstruction, address: u64) -> O
 fn printable_callee_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 512
-        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && !CALLEE_KEYWORDS.contains(&name)
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.' | '@'))

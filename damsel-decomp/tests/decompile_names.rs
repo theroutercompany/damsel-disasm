@@ -190,3 +190,23 @@ fn callee_name_starts_like_an_identifier_and_is_no_keyword() {
         );
     }
 }
+
+#[test]
+fn import_keeps_its_underscore_when_the_rest_is_no_identifier() {
+    // A Swift import `_$s…` without its underscore would start with `$`.
+    let calls = arm64_calls("swift-sample", "_main");
+    assert!(
+        calls
+            .iter()
+            .any(|line| line == "swift_bridgeObjectRelease();"),
+        "{calls:#?}"
+    );
+    assert!(
+        calls.iter().any(|line| line == "_$sSa5countSivg();"),
+        "{calls:#?}"
+    );
+    assert!(
+        !calls.iter().any(|line| line.starts_with('$')),
+        "{calls:#?}"
+    );
+}
