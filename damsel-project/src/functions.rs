@@ -111,7 +111,12 @@ pub fn function_summaries(store: &impl ProjectStore) -> Result<Vec<FunctionSumma
     // User renames (`user_v1` annotations) override seed names: every
     // consumer of function summaries — listings, search, exports — sees
     // the renamed function without a separate query path. A rename names
-    // the function of the source it is stored on.
+    // the function of the source it is stored on. An annotation lands on
+    // the lowest source that has the object, which may know the address
+    // without having the function: such a rename names every function at
+    // that address that has no rename of its own.
+    let mut renamed: std::collections::BTreeSet<(u64, i64)> = Default::default();
+    let mut elsewhere: BTreeMap<u64, &str> = BTreeMap::new();
     for fact in &facts {
         if !crate::annotations::is_user_annotation(fact) {
             continue;
@@ -132,6 +137,16 @@ pub fn function_summaries(store: &impl ProjectStore) -> Result<Vec<FunctionSumma
         };
         if let Some(summary) = by_key.get_mut(&(address, fact.source_id)) {
             summary.name = Some(name.to_string());
+            renamed.insert((address, fact.source_id));
+        } else {
+            elsewhere.insert(address, name);
+        }
+    }
+    for (key, summary) in by_key.iter_mut() {
+        if let Some(name) = elsewhere.get(&key.0) {
+            if !renamed.contains(key) {
+                summary.name = Some(name.to_string());
+            }
         }
     }
     Ok(by_key.into_values().collect())

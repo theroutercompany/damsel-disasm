@@ -168,8 +168,9 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
     nav.execute_batch(SCHEMA)?;
 
     let mut functions: BTreeMap<(u64, i64), Function> = BTreeMap::new();
-    // (function, (object key, payload, actor), name).
-    let mut renames: Vec<((u64, i64), (String, String, String), String)> = Vec::new();
+    // (function, (source, object key, payload, actor), name).
+    #[allow(clippy::type_complexity)]
+    let mut renames: Vec<((u64, i64), (i64, String, String, String), String)> = Vec::new();
     let mut bounds: Vec<(u64, u64)> = Vec::new();
     let mut bound_text: HashMap<(u64, i64), (u64, String)> = HashMap::new();
     let mut spellings = false;
@@ -305,6 +306,7 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
                         renames.push((
                             (address, source_id),
                             (
+                                source_id,
                                 object_key.to_string(),
                                 payload.to_string(),
                                 actor.to_string(),
@@ -325,10 +327,21 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
     // the last in the store's canonical fact order wins, the rule
     // `function_summaries` follows; the order facts were written in does
     // not count.
+    // A rename stored on a source that has no function at the address
+    // names every function there that has no rename of its own.
     renames.sort_by(|a, b| a.1.cmp(&b.1));
-    for (address, _, name) in renames {
-        if let Some(function) = functions.get_mut(&address) {
-            function.rename = Some(name);
+    let mut elsewhere: HashMap<u64, String> = HashMap::new();
+    for (key, _, name) in renames {
+        match functions.get_mut(&key) {
+            Some(function) => function.rename = Some(name),
+            None => {
+                elsewhere.insert(key.0, name);
+            }
+        }
+    }
+    for ((address, _), function) in functions.iter_mut() {
+        if function.rename.is_none() {
+            function.rename = elsewhere.get(address).cloned();
         }
     }
     for (address, (_, text)) in bound_text {
@@ -514,7 +527,7 @@ pub(super) fn patch_object(
          FROM objects o JOIN facts f
            ON f.source_id = o.source_id AND f.object_id = o.object_id
          WHERE o.kind = ?1 AND o.key = ?2 AND f.kind IN ('seed', 'annotation')
-         ORDER BY f.fact_id",
+         ORDER BY f.source_id, f.payload, f.analyzer_version",
     )?;
     let mut rows = read.query(params![object.kind(), object.key()])?;
     while let Some(row) = rows.next()? {
@@ -562,8 +575,21 @@ pub(super) fn patch_object(
         return Ok(());
     };
     let addr = key_of(address);
-    for (source_id, (seed, rename)) in names {
-        patch_name(nav, addr, source_id, rename.or(seed))?;
+    let rows: Vec<i64> = nav
+        .prepare("SELECT source_id FROM nav_function WHERE addr = ?1")?
+        .query_map([addr], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    // As in a build: a rename on a source without the function names
+    // every function at the address that has no rename of its own; the
+    // highest such source wins.
+    let elsewhere = names
+        .iter()
+        .filter(|(source_id, _)| !rows.contains(source_id))
+        .filter_map(|(_, (_, rename))| rename.clone())
+        .next_back();
+    for source_id in rows {
+        let (seed, rename) = names.remove(&source_id).unwrap_or_default();
+        patch_name(nav, addr, source_id, rename.or(elsewhere.clone()).or(seed))?;
     }
     Ok(())
 }

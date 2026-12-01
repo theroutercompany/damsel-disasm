@@ -292,7 +292,7 @@ impl SqliteStore {
     }
 
     /// Begin one write transaction. Analysis passes batch their fact
-    /// writes so a large image commits with a single fsync instead of one
+    /// writes so a large image commits as one transaction instead of one
     /// per fact. Pair with [`Self::commit_batch`] or
     /// [`Self::rollback_batch`]; single-writer discipline means the caller
     /// already owns exclusivity.
