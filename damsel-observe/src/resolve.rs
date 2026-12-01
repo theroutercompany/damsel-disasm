@@ -128,9 +128,10 @@ const MAX_SEGMENTS: usize = 1024;
 /// file: runtime address minus static address, the same for every byte
 /// of the instance. The mapping that holds `address` allows one bias
 /// per segment it could be the mapping of. A bias is accepted only when
-/// it puts every segment that has bytes in the file on a mapping of the
-/// same file, at the file offset of those bytes, and every executable
-/// segment on a mapping that can be executed. This holds for an image
+/// it puts the first and the last byte of every segment that has bytes
+/// in the file on a mapping of the same file, at the file offset of
+/// that byte, and the first byte of every executable segment on a
+/// mapping that can be executed. This holds for an image
 /// the kernel or the dynamic loader mapped, whatever gaps lie between
 /// its mappings. It fails for a layout that is not this file's. For a
 /// file that has code it also fails for the usual mapping of the file
@@ -155,8 +156,14 @@ const MAX_SEGMENTS: usize = 1024;
 /// executable copy of a whole file whose segments all lie at the same
 /// distance from their file offsets is the plain case.
 ///
-/// An image whose code the program has made non-executable, or has
-/// partly unmapped, does not resolve.
+/// The pages between the first and the last byte of a segment are not
+/// walked. An image in which the program unmapped or replaced pages in
+/// the middle of a segment still resolves, for the addresses that still
+/// hold file bytes, and the answers are right: the bias of an image
+/// does not change when part of it goes away. An image does not resolve
+/// when the first or last byte of one of its segments is no longer
+/// mapped from the file, or the start of its code is no longer
+/// executable.
 pub fn resolve(
     regions: &[MemoryRegion],
     address: u64,

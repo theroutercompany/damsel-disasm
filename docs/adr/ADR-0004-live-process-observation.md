@@ -42,10 +42,11 @@ optional layer over the static model.
    collector returns a typed error and can still read a recording made
    elsewhere.
 4. **No answer is better than a wrong one.** A static address is
-   returned only when the process's mappings hold every segment of the
-   file where one load bias puts it, each at its own file offset and
-   the code on a mapping that can be executed, and the address holds a
-   byte that a segment loads from the file. Memory with no file behind
+   returned only when the process's mappings hold the first and the
+   last byte of every segment of the file where one load bias puts
+   them, each at its own file offset and the start of the code on a
+   mapping that can be executed, and the address holds a byte that a
+   segment loads from the file. Memory with no file behind
    it, a deleted file, page padding, zero-filled memory, the usual
    mapping of a file as data and a file that does not match its
    mappings are reported as such. An answer always means that the byte
