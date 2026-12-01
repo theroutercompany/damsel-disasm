@@ -1027,9 +1027,10 @@ pub(crate) fn print_sections(sections: &[Section], output: &OutputSettings) {
 
 pub(crate) fn print_symbols(symbols: &[Symbol], output: &OutputSettings) {
     match output.format {
-        OutputFormat::Text => {
+        OutputFormat::Text => with_buffered_stdout(|out| {
             for symbol in symbols {
-                println!(
+                writeln!(
+                    out,
                     "{:>#18x} {:>#8x} {:<8} {:<6} {:<5} {}{}",
                     symbol.address,
                     symbol.size,
@@ -1042,9 +1043,10 @@ pub(crate) fn print_symbols(symbols: &[Symbol], output: &OutputSettings) {
                         .as_ref()
                         .map(|section| format!(" [{section}]"))
                         .unwrap_or_default()
-                );
+                )?;
             }
-        }
+            Ok(())
+        }),
         OutputFormat::Json => emit_json_response("symbols", &SymbolsJsonDto { symbols }, output),
     }
 }
