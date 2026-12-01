@@ -1603,3 +1603,190 @@ fn ui_project_resolve_elf() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["address"], "0x40");
 }
+
+/// A project analyzed into a scratch directory that is removed when the
+/// test ends, for the tests of the cross-reference route.
+struct XrefProject {
+    root: PathBuf,
+    target: PathBuf,
+    dir: PathBuf,
+}
+
+impl XrefProject {
+    fn new(tag: &str, name: &str, bytes: &[u8]) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("damsel-ui-xrefs-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let target = root.join(name);
+        std::fs::write(&target, bytes).expect("write target");
+        let project = Self {
+            dir: PathBuf::from(format!("{}.damsel", target.display())),
+            root,
+            target,
+        };
+        project.cli(&["analyze"]);
+        project
+    }
+
+    /// Run a CLI command on the target; it must succeed.
+    fn cli(&self, args: &[&str]) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+            .args(args)
+            .arg(&self.target)
+            .output()
+            .expect("run damsel-cli");
+        assert!(
+            output.status.success(),
+            "damsel-cli {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn url(&self, server: &UiServer, route: &str) -> String {
+        format!(
+            "{}/api/projects/{}/{route}",
+            server.base_url,
+            encode_segment(&self.dir.display().to_string())
+        )
+    }
+
+    fn get(&self, server: &UiServer, route: &str) -> Value {
+        let response = server
+            .client()
+            .get(self.url(server, route))
+            .send()
+            .expect("project request");
+        assert!(response.status().is_success(), "{route}: {response:?}");
+        parse_json(response)
+    }
+
+    fn index_file(&self) -> PathBuf {
+        self.dir.join("nav.db")
+    }
+
+    fn remove_index(&self) {
+        for name in ["nav.db", "nav.db-wal", "nav.db-shm", "nav.db-journal"] {
+            let _ = std::fs::remove_file(self.dir.join(name));
+        }
+    }
+}
+
+impl Drop for XrefProject {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// The cross-reference route says the same with a current index, with no
+/// index and with an index of an older project state. It reads the index
+/// only: it neither creates a missing one nor rebuilds a stale one, which
+/// is the work of `analyze` and `index`.
+fn xrefs_answer_in_every_index_state(
+    tag: &str,
+    name: &str,
+    bytes: &[u8],
+    function: &str,
+    route: &str,
+    expected: Value,
+) {
+    let server = UiServer::spawn();
+    let project = XrefProject::new(tag, name, bytes);
+    let index = project.index_file();
+
+    // `analyze` built the index.
+    assert!(index.is_file(), "analyze builds the index");
+    assert_eq!(project.get(&server, route), expected, "current index");
+    let built = std::fs::read(&index).expect("read index");
+
+    // No index: an older project, or one whose index was deleted.
+    project.remove_index();
+    assert_eq!(project.get(&server, route), expected, "no index");
+    assert!(!index.exists(), "the route does not create the index");
+
+    // An annotation moves the project on; with no index file there is
+    // nothing to patch, so the index put back is one of an older state.
+    let annotated = server
+        .client()
+        .post(project.url(&server, "annotations"))
+        .json(&serde_json::json!({ "function": function, "kind": "comment", "value": "seen" }))
+        .send()
+        .expect("annotation request");
+    assert!(annotated.status().is_success(), "{annotated:?}");
+    project.remove_index();
+    std::fs::write(&index, &built).expect("restore index");
+    assert_eq!(project.get(&server, route), expected, "stale index");
+    assert_eq!(
+        std::fs::read(&index).expect("read index"),
+        built,
+        "the route does not rebuild the index"
+    );
+
+    // `index` brings it up to date, and the answer stays.
+    let report = project.cli(&["--format", "json", "index"]);
+    assert!(report.contains("\"rebuilt\""), "{report}");
+    assert_eq!(project.get(&server, route), expected, "rebuilt index");
+    let report = project.cli(&["--format", "json", "index"]);
+    assert!(report.contains("\"fresh\""), "{report}");
+}
+
+#[test]
+fn ui_project_xrefs_answer_in_every_index_state() {
+    xrefs_answer_in_every_index_state(
+        "states",
+        "arm64-symbolized",
+        &std::fs::read(fixture("arm64-symbolized")).expect("read fixture"),
+        "_main",
+        "xrefs?to=0x1000004a0",
+        serde_json::json!({
+            "count": 1,
+            "xrefs": [{ "from": "0x100000488", "kind": "call", "to": "function:0x1000004a0" }],
+        }),
+    );
+}
+
+#[test]
+fn ui_project_xrefs_answer_in_every_index_state_elf() {
+    xrefs_answer_in_every_index_state(
+        "states-elf",
+        "libfake.so.1",
+        &damsel_elf::synth::shared_object(),
+        "exported_func",
+        "xrefs?to=0xf7",
+        serde_json::json!({
+            "count": 1,
+            "xrefs": [{ "from": "0xec", "kind": "call", "to": "function:0xf7" }],
+        }),
+    );
+}
+
+/// `analyze --refresh` replaces a project the server has answered from,
+/// once the server is gone, and the next server reads the new project.
+#[test]
+fn ui_project_refresh_after_xrefs_request() {
+    let project = XrefProject::new(
+        "refresh",
+        "arm64-symbolized",
+        &std::fs::read(fixture("arm64-symbolized")).expect("read fixture"),
+    );
+    let route = "xrefs?to=0x1000004a0";
+    let one_call = serde_json::json!({
+        "count": 1,
+        "xrefs": [{ "from": "0x100000488", "kind": "call", "to": "function:0x1000004a0" }],
+    });
+    // Once with the index `analyze` built and once without one.
+    for with_index in [true, false] {
+        if !with_index {
+            project.remove_index();
+        }
+        let server = UiServer::spawn();
+        assert_eq!(project.get(&server, route), one_call);
+        assert_eq!(project.get(&server, "strings")["count"], 1);
+        drop(server);
+        project.cli(&["analyze", "--refresh"]);
+        assert!(project.index_file().is_file(), "refresh builds the index");
+        let server = UiServer::spawn();
+        assert_eq!(project.get(&server, route), one_call);
+    }
+}
