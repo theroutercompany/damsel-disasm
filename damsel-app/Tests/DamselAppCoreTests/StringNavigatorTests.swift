@@ -317,6 +317,36 @@ final class StringNavigatorTests: XCTestCase {
         )
     }
 
+    /// The Functions pane asks for a new filter text a moment after the
+    /// last key and gives that up when it goes away. A text typed just
+    /// before the Strings navigator shows is asked for when Functions
+    /// shows again.
+    @MainActor
+    func testFunctionsFilterTypedBeforeTheSwitchIsAskedOnReturn() async throws {
+        let servers = StringsServers()
+        let (store, client) = try await openedStore(servers)
+        let opened = await client.functionRequests
+        XCTAssertEqual(opened, [ProjectFunctionsQuery(limit: 200)])
+
+        // The list has the rows of the text in the field: nothing is asked.
+        await store.resumeProjectFunctionsFilter()
+        let unchanged = await client.functionRequests
+        XCTAssertEqual(unchanged, opened)
+
+        store.functionFilterText = "main"
+        await store.showStrings()
+        store.projectNavigator = .functions
+        await store.resumeProjectFunctionsFilter()
+
+        let asked = await client.functionRequests
+        XCTAssertEqual(asked, opened + [ProjectFunctionsQuery(name: "main", limit: 200)])
+
+        // Shown again with the same text, nothing more is asked.
+        await store.resumeProjectFunctionsFilter()
+        let again = await client.functionRequests
+        XCTAssertEqual(again, asked)
+    }
+
     @MainActor
     func testClassPickerAsksTheServerAndStartsAgain() async throws {
         let servers = StringsServers()
@@ -879,6 +909,7 @@ private actor StringsClient: WorkbenchAPIClient {
     private var refusal: DamselClientError?
     private(set) var stringRequests: [ProjectStringsQuery] = []
     private(set) var xrefRequests: [UInt64] = []
+    private(set) var functionRequests: [ProjectFunctionsQuery] = []
 
     init(projectId: String?) {
         self.projectId = projectId
@@ -958,6 +989,7 @@ private actor StringsClient: WorkbenchAPIClient {
     }
 
     func projectFunctions(projectId: String, query: ProjectFunctionsQuery) async throws -> [ProjectFunction] {
+        functionRequests.append(query)
         try checkProject(projectId)
         return []
     }
