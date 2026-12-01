@@ -135,7 +135,10 @@ impl WordMemo {
 
     /// The two slots `word` may take.
     fn slots_of(&self, word: u32) -> [&std::sync::OnceLock<Box<WordEntry>>; 2] {
-        let first = (u64::from(word).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as usize;
+        // The top bits of the product, as many as the slot count has.
+        const SHIFT: u32 = 64 - WORD_MEMO_SLOTS.trailing_zeros();
+        const _: () = assert!(WORD_MEMO_SLOTS.is_power_of_two());
+        let first = (u64::from(word).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> SHIFT) as usize;
         [
             &self.slots[first % WORD_MEMO_SLOTS],
             &self.slots[(first + 1) % WORD_MEMO_SLOTS],
@@ -180,10 +183,11 @@ impl WordMemo {
 /// Words whose decoding names an address computed from their own:
 /// `b`, `bl`, `b.cond`, `bc.cond` (and the unallocated 0x55 neighbour),
 /// `cbz`, `cbnz`, `tbz`, `tbnz`, `adr`, `adrp`, and the literal forms of
-/// `ldr`, `ldrsw` and `prfm`. Every other word decodes the same at any
-/// address except for the address itself; the test
-/// `non_pc_relative_words_decode_the_same_at_any_address` checks that
-/// for every 32-bit word and is run by hand.
+/// `ldr`, `ldrsw` and `prfm`. Every other word is taken to decode the
+/// same at any address except for the address itself. The test
+/// `non_pc_relative_words_decode_the_same_at_any_address` holds every
+/// 32-bit word to that at two addresses and is run by hand; run it
+/// again after a decoder upgrade, which can add PC-relative encodings.
 pub(crate) fn is_pc_relative(word: u32) -> bool {
     word & 0x7c00_0000 == 0x1400_0000
         || word & 0xfe00_0000 == 0x5400_0000
@@ -957,10 +961,14 @@ fn decode_x86_instruction(
                     direct_target = Some(value as u64);
                 }
             }
-            X86OperandType::Reg(register) if (is_call || is_jump) && direct_target.is_none() => {
+            X86OperandType::Reg(register)
+                if (is_call || is_jump) && direct_target.is_none() =>
+            {
                 indirect_via = Some(reg_name(register));
             }
-            X86OperandType::Mem(ref mem) if (is_call || is_jump) && direct_target.is_none() => {
+            X86OperandType::Mem(ref mem)
+                if (is_call || is_jump) && direct_target.is_none() =>
+            {
                 indirect_via = Some(format_memory_operand(&reg_name, mem));
             }
             _ => {}
@@ -1176,7 +1184,7 @@ mod word_memo_tests {
         assert_none(words.chunks(4096).flat_map(address_dependent).collect());
     }
 
-    /// Every 32-bit word. About half an hour on four cores in a release
+    /// Every 32-bit word. It took 36 minutes on four cores in a release
     /// build. Run by hand after a decoder upgrade or a change to
     /// `is_pc_relative`:
     /// `cargo test --release -p damsel-core non_pc_relative_words_decode_the_same_at_any_address -- --ignored`
@@ -1246,8 +1254,7 @@ mod word_memo_tests {
         let words = repeating_code();
         let bytes = bytes_of(&words);
         let cs = arm64_capstone().expect("capstone");
-        // One memo across both note settings, as on a thread that
-        // serves both.
+        // One memo across both note settings.
         let memo = WordMemo::new();
         for include_annotations in [false, true, false] {
             let options = options(include_annotations);
@@ -1337,5 +1344,42 @@ mod word_memo_tests {
                 .expect("decode");
         assert_eq!(decoded.len(), 3);
         assert_eq!(decoded[2].address, BASE + 8);
+        // Again, now that the memo holds the word.
+        assert!(memo.get(0xd503_201f).is_some());
+        let again = decode_arm64_words(&cs, &bytes, BASE, usize::MAX, options(false), Some(&memo))
+            .expect("decode");
+        assert!(again == decoded);
+    }
+
+    #[test]
+    fn an_instruction_cap_that_ends_on_a_remembered_word_is_kept() {
+        let bytes = bytes_of(&[0xd503_201f; 8]);
+        let cs = arm64_capstone().expect("capstone");
+        let memo = WordMemo::new();
+        for cap in [0, 1, 2, 5, 8, 9] {
+            let plain =
+                decode_arm64_words(&cs, &bytes, BASE, cap, options(true), None).expect("decode");
+            let memoized = decode_arm64_words(&cs, &bytes, BASE, cap, options(true), Some(&memo))
+                .expect("decode");
+            assert_eq!(plain.len(), cap.min(8));
+            assert!(plain == memoized, "cap {cap}");
+        }
+    }
+
+    #[test]
+    fn the_public_decode_equals_a_decode_without_the_memo() {
+        let words = repeating_code();
+        let bytes = bytes_of(&words);
+        for include_annotations in [true, false] {
+            let options = options(include_annotations);
+            let plain = decode_plain(&words, OTHER, options);
+            // Twice: the second call reads what the first remembered.
+            for _ in 0..2 {
+                let public =
+                    decode_aarch64_with_limit(&bytes, OTHER, DisassemblyLimit::Unlimited, options)
+                        .expect("decode");
+                assert!(public == plain);
+            }
+        }
     }
 }
