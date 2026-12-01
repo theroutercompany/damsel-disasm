@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct InspectorPane: View {
@@ -23,6 +24,7 @@ struct InspectorPane: View {
                             values: instruction.structuredOperands ?? [],
                             describe: OperandText.description(of:)
                         )
+                        numberFormsSection(instruction)
                         payloadSection("Annotations", values: instruction.annotations)
                         recoveredValueSection(
                             instruction,
@@ -40,6 +42,8 @@ struct InspectorPane: View {
             }
         }
         .background(Color(nsColor: .underPageBackgroundColor))
+        // The jump buttons read the store for their target previews.
+        .environmentObject(store)
     }
 
     private var header: some View {
@@ -286,6 +290,19 @@ struct InspectorPane: View {
         }
     }
 
+    /// MAC-F29: each immediate and target in its other forms.
+    @ViewBuilder
+    private func numberFormsSection(_ instruction: InstructionRow) -> some View {
+        let subjects = NumberFormats.subjects(for: instruction)
+        if !subjects.isEmpty {
+            InspectorSection(title: "Number Forms") {
+                ForEach(Array(subjects.enumerated()), id: \.offset) { _, subject in
+                    NumberFormsRow(subject: subject)
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     private func analysisSection(_ analysis: AnalysisPayload?) -> some View {
         if let analysis {
@@ -433,6 +450,7 @@ private struct ReferenceRow: View {
                 }
                 .font(.system(.caption, design: .monospaced))
                 .buttonStyle(.borderless)
+                .targetPreview(target)
             }
 
             if let symbol = reference.symbol ?? reference.label {
@@ -470,6 +488,7 @@ private struct TargetUseRow: View {
             .font(.system(.caption, design: .monospaced))
             .buttonStyle(.borderless)
             .help("Jump to \(DamselFormat.address(row.use.targetAddress))")
+            .targetPreview(row.use.targetAddress)
 
             Text("from \(DamselFormat.address(row.use.instructionAddress))")
                 .font(.system(.caption2, design: .monospaced))
@@ -504,6 +523,7 @@ private struct IndirectControlRow: View {
                 .font(.system(.caption, design: .monospaced))
                 .buttonStyle(.borderless)
                 .help("Jump to \(DamselFormat.address(resolvedTarget))")
+                .targetPreview(resolvedTarget)
             } else {
                 Text("unresolved")
                     .font(.system(.caption, design: .monospaced))
@@ -534,6 +554,7 @@ private struct IncomingXrefRow: View {
             .font(.system(.caption, design: .monospaced))
             .buttonStyle(.borderless)
             .help("Jump to source \(DamselFormat.address(row.sourceAddress))")
+            .targetPreview(row.sourceAddress)
 
             Text("targets \(DamselFormat.address(row.targetAddress))")
                 .font(.system(.caption2, design: .monospaced))
@@ -561,6 +582,7 @@ private struct ImportUseRow: View {
                     .font(.system(.caption, design: .monospaced))
                     .buttonStyle(.borderless)
                     .help("Jump to \(DamselFormat.address(address))")
+                    .targetPreview(address)
                 } else {
                     Text("unresolved")
                         .font(.system(.caption, design: .monospaced))
@@ -691,6 +713,7 @@ private struct ObjCReferenceRow: View {
                 .font(.system(.caption2, design: .monospaced))
                 .buttonStyle(.borderless)
                 .help("Jump to \(DamselFormat.address(use.targetAddress))")
+                .targetPreview(use.targetAddress)
 
                 if let resolvedAddress = use.resolvedAddress, resolvedAddress != use.targetAddress {
                     Button("resolved \(DamselFormat.address(resolvedAddress))") {
@@ -699,6 +722,7 @@ private struct ObjCReferenceRow: View {
                     .font(.system(.caption2, design: .monospaced))
                     .buttonStyle(.borderless)
                     .help("Jump to \(DamselFormat.address(resolvedAddress))")
+                    .targetPreview(resolvedAddress)
                 }
             }
 
@@ -749,6 +773,7 @@ private struct JumpTableRow: View {
                 .font(.system(.caption, design: .monospaced))
                 .buttonStyle(.borderless)
                 .help("Jump to \(DamselFormat.address(table.tableBase))")
+                .targetPreview(table.tableBase)
             }
 
             Text("index \(table.indexRegister) · element \(table.elementSize) bytes")
@@ -810,6 +835,7 @@ private struct BasicBlockRow: View {
                     .font(.system(.caption, design: .monospaced))
                     .buttonStyle(.borderless)
                     .help("Jump to \(DamselFormat.address(startAddress))")
+                    .targetPreview(startAddress)
                 }
             }
 
@@ -943,6 +969,7 @@ private struct EdgeRow: View {
                 .font(.system(.caption2, design: .monospaced))
                 .buttonStyle(.borderless)
                 .help("Jump to \(DamselFormat.address(targetAddress))")
+                .targetPreview(targetAddress)
             } else {
                 Text("external")
                     .font(.system(.caption2, design: .monospaced))
@@ -964,5 +991,165 @@ private struct EdgeRow: View {
             values.append("back")
         }
         return values.joined(separator: " ")
+    }
+}
+
+/// One immediate or target with its forms (MAC-F29). Each form has a copy
+/// button and a Copy item in its context menu.
+private struct NumberFormsRow: View {
+    let subject: NumberSubject
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(subject.title)
+                .font(.system(.caption, design: .monospaced).weight(.semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            ForEach(Array(NumberFormats.forms(of: subject.value).enumerated()), id: \.offset) { _, form in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(form.label)
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 92, alignment: .leading)
+
+                    Text(form.text)
+                        .font(.system(.caption, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        copyToPasteboard(form.text)
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                    }
+                    .font(.system(.caption2))
+                    .buttonStyle(.borderless)
+                    .help("Copy \(form.label)")
+                    .accessibilityLabel("Copy \(form.label)")
+                }
+                .contextMenu {
+                    Button("Copy \(form.label)") {
+                        copyToPasteboard(form.text)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func copyToPasteboard(_ text: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        if !pasteboard.setString(text, forType: .string) {
+            NSSound.beep()
+        }
+    }
+}
+
+private extension View {
+    /// Shows the preview of `address` while the pointer rests on the view
+    /// (MAC-F17).
+    func targetPreview(_ address: UInt64) -> some View {
+        // The identity follows the address, so a row reused for another
+        // target starts without the old target's pending preview.
+        modifier(TargetPreviewHover(address: address)).id(address)
+    }
+}
+
+/// Requests the preview of a jump target after the pointer has rested on
+/// the button for a short time, and shows it in a popover until the
+/// pointer leaves. It selects nothing and records no navigation.
+private struct TargetPreviewHover: ViewModifier {
+    @EnvironmentObject private var store: WorkbenchStore
+    let address: UInt64
+
+    @State private var hoverTask: Task<Void, Never>?
+    @State private var isPresented = false
+    @State private var preview: TargetPreview?
+    @State private var symbol: String?
+
+    func body(content: Content) -> some View {
+        content
+            .onHover { hovering in
+                hoverTask?.cancel()
+                hoverTask = nil
+                if hovering {
+                    hoverTask = Task { @MainActor in
+                        await showPreviewAfterDelay()
+                    }
+                } else {
+                    isPresented = false
+                }
+            }
+            .onDisappear {
+                hoverTask?.cancel()
+                hoverTask = nil
+            }
+            .popover(isPresented: $isPresented, arrowEdge: .leading) {
+                TargetPreviewPopover(address: address, symbol: symbol, preview: preview)
+            }
+    }
+
+    @MainActor
+    private func showPreviewAfterDelay() async {
+        try? await Task.sleep(nanoseconds: TargetPreviews.hoverDelayNanoseconds)
+        guard !Task.isCancelled else {
+            return
+        }
+        // Nothing is shown when the preview could not be loaded.
+        guard let loaded = await store.targetPreview(for: address), !Task.isCancelled else {
+            return
+        }
+        preview = loaded
+        symbol = TargetPreviews.symbol(for: address, in: store.disassembly)
+        isPresented = true
+    }
+}
+
+private struct TargetPreviewPopover: View {
+    let address: UInt64
+    let symbol: String?
+    let preview: TargetPreview?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(symbol ?? DamselFormat.address(address))
+                .font(.system(.caption, design: .monospaced).weight(.semibold))
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            if symbol != nil {
+                Text(DamselFormat.address(address))
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+
+            Divider()
+
+            if let preview, !preview.instructions.isEmpty {
+                ForEach(preview.instructions) { row in
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text(DamselFormat.address(row.address))
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        Text(row.rendered)
+                            .font(.system(.caption, design: .monospaced))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+            } else {
+                Text("No instructions to preview at this address.")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .frame(minWidth: 280, maxWidth: 520, alignment: .leading)
     }
 }
