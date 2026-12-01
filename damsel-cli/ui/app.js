@@ -17,6 +17,7 @@ if (inPage) {
       state.project = null;
       state.notes = new Map();
       state.functions = [];
+      forgetStrings();
       forgetImage();
       restorePlace().catch(() => forgetImage());
     }
@@ -190,6 +191,17 @@ const elements = !inPage ? {} : {
   pseudoTitle: document.getElementById("pseudo-title"),
   pseudoMessage: document.getElementById("pseudo-message"),
   pseudoLines: document.getElementById("pseudo-lines"),
+  stringsButton: document.getElementById("strings-button"),
+  stringsPane: document.getElementById("strings-pane"),
+  stringsClose: document.getElementById("strings-close"),
+  stringsClass: document.getElementById("strings-class"),
+  stringsFilter: document.getElementById("strings-filter"),
+  stringsStatus: document.getElementById("strings-status"),
+  stringsUsedBy: document.getElementById("strings-used-by"),
+  stringsMessage: document.getElementById("strings-message"),
+  stringsList: document.getElementById("strings-list"),
+  stringsMore: document.getElementById("strings-more"),
+  stringsFirst: document.getElementById("strings-first"),
 };
 
 function currentTargetKind() {
@@ -308,6 +320,7 @@ function pulseSurface(node) {
 }
 
 function updateFileSummary() {
+  elements.stringsButton.hidden = state.project === null;
   const label = elements.fileSummary.querySelector(".summary-label");
   const value = elements.fileSummary.querySelector(".summary-value");
 
@@ -2828,6 +2841,12 @@ const SHORTCUTS = [
     description: "List the references to the selected row (project only)",
   },
   {
+    action: "strings",
+    match: [{ key: "s" }],
+    description:
+      "Show or hide the strings of the project (project only); in the list, Enter goes to a string and x lists its uses",
+  },
+  {
     action: "next-reference",
     match: [{ key: "." }],
     description: "Go to the next reference of the list",
@@ -3208,7 +3227,7 @@ function installEventHandlers() {
       Boolean(state.imageId) &&
       !(
         event.target instanceof Element &&
-        event.target.closest("button, a, input, select, summary, [role='button']")
+        event.target.closest(SPACE_KEEPERS)
       );
     if (
       spaceHeld(event.key, {
@@ -3273,9 +3292,14 @@ function installEventHandlers() {
   installGotoHandlers();
   installNoteHandlers();
   installXrefHandlers();
+  installStringsHandlers();
   elements.hexButton.addEventListener("click", toggleHex);
   installPseudocodeHandlers();
 }
+
+// The elements that take Space themselves: on them it presses, selects or
+// types, and never toggles the bookmark of the listing's row.
+const SPACE_KEEPERS = "button, a, input, select, summary, [role='button'], [role='listbox']";
 
 // `window.localStorage` and `window.sessionStorage` can throw on access.
 function pageStorage(name) {
@@ -3910,7 +3934,8 @@ function stepXref(direction) {
 }
 
 // Reads the references to `target` and shows them. An answer that comes
-// after a newer read, or after the list closed, is dropped.
+// after a newer read, or after the list closed, is dropped. Returns the
+// entries shown, or no list when there are none to show.
 async function readXrefs(target, wider) {
   xrefBox.read += 1;
   const read = xrefBox.read;
@@ -3944,7 +3969,7 @@ async function readXrefs(target, wider) {
   if (entries === null) {
     xrefBox.message = `The references could not be read. ${failure}`;
     renderXrefs();
-    return;
+    return null;
   }
   xrefBox.entries = entries;
   xrefBox.message =
@@ -3957,7 +3982,7 @@ async function readXrefs(target, wider) {
     xrefButtons()[0]?.focus();
   }
   if (entries.length === 0) {
-    return;
+    return entries;
   }
   // The functions the entries are in. Without them the list still works.
   try {
@@ -3975,6 +4000,7 @@ async function readXrefs(target, wider) {
   } catch (error) {
     // The entries show without their functions.
   }
+  return entries;
 }
 
 // `x`: the references to the selected row.
@@ -4039,6 +4065,807 @@ function installXrefHandlers() {
       readXrefs(xrefBox.wider, null);
     }
   });
+}
+
+// --- The strings of the bound project (WEB-F20).
+
+// The strings asked of the server at a time; the route cuts a page at 1000.
+const STRINGS_PAGE = 200;
+// The most strings the panel holds. A page past it lets the oldest go.
+const STRINGS_HELD = 2000;
+// The classes the analysis gives strings, as the route's `class=` names them.
+const STRING_CLASSES = [
+  { value: "url", label: "URL" },
+  { value: "path", label: "path" },
+  { value: "format", label: "format" },
+  { value: "selector_like", label: "selector-like" },
+];
+
+// The URL of one page of strings: after the address `after` (the `next` of
+// the page before, or null for the first page), of the class `cls` (any
+// class when ""). What is no address or no class name is not sent.
+function stringsRequest(projectId, { after = null, cls = "", limit = STRINGS_PAGE } = {}) {
+  const query = new URLSearchParams({ limit: String(limit) });
+  const from = after === null ? null : normalAddress(after);
+  if (from !== null) {
+    query.set("after", from);
+  }
+  if (typeof cls === "string" && /^[a-z0-9_]+$/i.test(cls)) {
+    query.set("class", cls);
+  }
+  return `/api/projects/${encodeURIComponent(projectId)}/strings?${query}`;
+}
+
+// A page of the strings route as the panel keeps it: `{ strings, next,
+// total }`, each string `{ address, text, truncated, section, class,
+// encoding, length }` with the address as "0x..." in lower case. `next` is
+// null on the last page, `total` null when the server gave none. Entries
+// the page cannot use are left out; an answer of another form is null.
+function stringsPage(answer) {
+  if (answer === null || typeof answer !== "object" || !Array.isArray(answer.strings)) {
+    return null;
+  }
+  const text = (value) => (typeof value === "string" && value !== "" ? value : null);
+  const strings = [];
+  for (const entry of answer.strings) {
+    const address = normalAddress(entry?.address);
+    if (address === null) {
+      continue;
+    }
+    strings.push({
+      address,
+      text: typeof entry.text === "string" ? entry.text : null,
+      truncated: entry.truncated === true,
+      section: text(entry.section),
+      class: text(entry.class),
+      encoding: text(entry.encoding) ?? "",
+      length: Number.isSafeInteger(entry.length) ? entry.length : null,
+    });
+  }
+  return {
+    strings,
+    next: normalAddress(answer.next),
+    total: Number.isSafeInteger(answer.total) && answer.total >= 0 ? answer.total : null,
+  };
+}
+
+// The rows held after `page` arrives: the page's strings after the last row
+// held, in address order. Past `cap` rows the oldest go; `dropped` counts
+// the rows let go since the first page.
+function stringsHeld(held, page, cap = STRINGS_HELD) {
+  const rows = Array.isArray(held?.rows) ? [...held.rows] : [];
+  let last = rows.length > 0 ? BigInt(rows.at(-1).address) : null;
+  for (const entry of page?.strings ?? []) {
+    const at = BigInt(entry.address);
+    if (last !== null && at <= last) {
+      continue;
+    }
+    rows.push(entry);
+    last = at;
+  }
+  const over = Math.max(rows.length - cap, 0);
+  return { rows: over > 0 ? rows.slice(over) : rows, dropped: (held?.dropped ?? 0) + over };
+}
+
+// Characters that would hide text, move it or make it look like other text:
+// controls, format characters (zero-width, invisible and the ones that
+// reorder text), line and paragraph separators, fillers that draw as
+// blanks, and variation selectors. `ordinaryJoiner` keeps the few of them
+// that ordinary emoji and Mongolian text use. The backslash is here so that
+// an escape is never ambiguous.
+const HIDDEN_CHARACTERS =
+  /[\\\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\uffa0\u{e0000}-\u{e0fff}]/gu;
+const CHARACTER_ESCAPES = { "\\": "\\\\", "\n": "\\n", "\t": "\\t", "\r": "\\r" };
+
+// The code point that ends just before `offset` in `text`, and where it
+// starts, or null at the start of the text.
+function codePointBefore(text, offset) {
+  if (offset <= 0) {
+    return null;
+  }
+  const low = text.charCodeAt(offset - 1);
+  const start =
+    offset >= 2 && low >= 0xdc00 && low <= 0xdfff && text.charCodeAt(offset - 2) >= 0xd800 &&
+    text.charCodeAt(offset - 2) <= 0xdbff
+      ? offset - 2
+      : offset - 1;
+  return { point: text.codePointAt(start), start };
+}
+
+const EMOJI_BASE = /^\p{Emoji}$/u;
+const PICTOGRAPH = /^\p{Extended_Pictographic}$/u;
+
+// Whether a joiner or variation selector at `offset` is part of ordinary
+// text, and so is not escaped: one U+FE0E or U+FE0F right after an emoji
+// base (keycap digits included), a U+200D between two pictographs (an
+// emoji selector or a skin tone may come before it), and one Mongolian free
+// variation selector right after a Mongolian letter. A second selector in a
+// row follows a selector, not a base, so a run stays visible.
+function ordinaryJoiner(character, offset, text) {
+  const point = character.codePointAt(0);
+  const before = codePointBefore(text, offset);
+  if (before === null) {
+    return false;
+  }
+  if (point === 0xfe0e || point === 0xfe0f) {
+    return EMOJI_BASE.test(String.fromCodePoint(before.point));
+  }
+  if (point === 0x180b || point === 0x180c || point === 0x180d || point === 0x180f) {
+    return before.point >= 0x1820 && before.point <= 0x18aa;
+  }
+  if (point === 0x200d) {
+    const after = text.codePointAt(offset + character.length);
+    if (after === undefined || !PICTOGRAPH.test(String.fromCodePoint(after))) {
+      return false;
+    }
+    let base = before;
+    if (base.point === 0xfe0f || (base.point >= 0x1f3fb && base.point <= 0x1f3ff)) {
+      base = codePointBefore(text, base.start);
+    }
+    return base !== null && PICTOGRAPH.test(String.fromCodePoint(base.point));
+  }
+  return false;
+}
+
+// The text of a string as the panel shows it: those characters as escapes,
+// and "…" when the server cut the text. Null when there is no text. The
+// result is still the binary's text: the page writes it as text only.
+function stringDisplay(text, truncated = false) {
+  if (typeof text !== "string") {
+    return null;
+  }
+  const shown = text.replace(HIDDEN_CHARACTERS, (character, offset, whole) =>
+    ordinaryJoiner(character, offset, whole)
+      ? character
+      : (CHARACTER_ESCAPES[character] ?? `\\u{${character.codePointAt(0).toString(16)}}`),
+  );
+  return truncated ? `${shown}…` : shown;
+}
+
+// The indexes of the held rows that hold every word of `query`, in any
+// order and case: in the text as shown, the address, section or class.
+// This filters the rows the panel holds; the server is not asked.
+function filterStrings(rows, query) {
+  const words = typeof query === "string" ? query.toLowerCase().split(/\s+/).filter(Boolean) : [];
+  const shown = [];
+  (Array.isArray(rows) ? rows : []).forEach((row, index) => {
+    const text = [
+      row?.address,
+      stringDisplay(row?.text) ?? "",
+      stringDisplay(row?.section) ?? "",
+      stringDisplay(row?.class) ?? "",
+    ]
+      .join(" ")
+      .toLowerCase();
+    if (words.every((word) => text.includes(word))) {
+      shown.push(index);
+    }
+  });
+  return shown;
+}
+
+// What a row of the panel shows, every part as text: the section and an
+// unknown class are the binary's text too, escaped like the string. `text`
+// is null when the server could not read it; `class` is null for none.
+function stringRowParts(string, uses) {
+  return {
+    address: string.address,
+    section: stringDisplay(string.section) ?? "",
+    class:
+      typeof string.class === "string"
+        ? (STRING_CLASSES.find((entry) => entry.value === string.class)?.label ??
+          stringDisplay(string.class))
+        : null,
+    uses: usedByText(uses),
+    text: stringDisplay(string.text, string.truncated === true),
+  };
+}
+
+// The row to keep in place when a page arrives: `visible`, the row in view
+// before, while it is still held, else the first row held (the window let
+// the rows above go). Null for an empty list.
+function stringsAnchor(visible, rows) {
+  if (visible !== null && rows.some((row) => row.address === visible)) {
+    return visible;
+  }
+  return rows[0]?.address ?? null;
+}
+
+// The chosen row after a page arrives: the same row while it is held and
+// shown, else `anchor` (the row in view) if shown, else the first row shown.
+// The window lets old rows go, so the chosen row can go with them.
+function stringsSelectionAfterDrop(selected, rows, shown, anchor) {
+  const shownAddresses = shown.map((index) => rows[index]?.address).filter(Boolean);
+  if (selected !== null && shownAddresses.includes(selected)) {
+    return selected;
+  }
+  if (anchor !== null && shownAddresses.includes(anchor)) {
+    return anchor;
+  }
+  return shownAddresses[0] ?? null;
+}
+
+// The line over the list: which strings are held, of how many, and how many
+// of the held rows the text filter keeps.
+function stringsStatus({ held, dropped = 0, total = null, shown = held, filter = "", cls = "" }) {
+  const label = STRING_CLASSES.find((entry) => entry.value === cls)?.label ?? null;
+  if (held === 0 && (total === 0 || total === null)) {
+    return label === null ? "The project has no strings." : `The project has no ${label} strings.`;
+  }
+  const what = label === null ? "Strings" : `${label[0].toUpperCase()}${label.slice(1)} strings`;
+  let text = `${what} ${dropped + 1}–${dropped + held}`;
+  if (total !== null) {
+    text += ` of ${total}`;
+  }
+  if (typeof filter === "string" && filter.trim() !== "") {
+    text += ` · ${shown} of the ${held} loaded match the filter`;
+  }
+  return text;
+}
+
+// The row a key moves to from row `at` of `count` (`page` rows for the page
+// keys), or null for a key that does not move or an empty list. With no
+// row chosen yet, a key starts at the first row.
+function stringsStep(count, at, key, page = 10) {
+  if (!Number.isInteger(count) || count <= 0) {
+    return null;
+  }
+  const from = Number.isInteger(at) && at >= 0 && at < count ? at : -1;
+  const clamp = (index) => Math.min(Math.max(index, 0), count - 1);
+  switch (key) {
+    case "ArrowDown":
+      return from < 0 ? 0 : clamp(from + 1);
+    case "ArrowUp":
+      return from < 0 ? 0 : clamp(from - 1);
+    case "PageDown":
+      return from < 0 ? 0 : clamp(from + page);
+    case "PageUp":
+      return clamp(from - page);
+    case "Home":
+      return 0;
+    case "End":
+      return count - 1;
+    default:
+      return null;
+  }
+}
+
+// The used-by count of a row, or "" while it is not known.
+function usedByText(count) {
+  if (!Number.isInteger(count) || count < 0) {
+    return "";
+  }
+  return count === 0 ? "no uses" : `${count} ${count === 1 ? "use" : "uses"}`;
+}
+
+// The panel as the page has it. `rows` and `dropped` are a `stringsHeld`;
+// `next` the address the next page starts after, null on the last page;
+// `selected` the address of the chosen row. `uses` keeps the used-by count
+// of each string counted so far, for the project `usesOf`. `read` counts
+// the reads, so that only the newest answer is used; `started` is true
+// once a page of the newest list has arrived.
+const stringsBox = {
+  read: 0,
+  loading: false,
+  started: false,
+  project: null,
+  cls: "",
+  rows: [],
+  dropped: 0,
+  next: null,
+  total: null,
+  selected: null,
+  message: "",
+  shown: [],
+  uses: new Map(),
+  usesOf: null,
+  countTimer: null,
+  opener: null,
+};
+
+function stringsOpen() {
+  return !elements.stringsPane.hidden;
+}
+
+function stringRows() {
+  return [...elements.stringsList.querySelectorAll(".strings-row")];
+}
+
+function selectedStringIndex() {
+  return stringsBox.shown.findIndex((index) => stringsBox.rows[index].address === stringsBox.selected);
+}
+
+// The status line, the message, the buttons and the list again. Strings are
+// the binary's text: every part is written as text, never as markup.
+function renderStrings() {
+  const filter = elements.stringsFilter.value;
+  stringsBox.shown = filterStrings(stringsBox.rows, filter);
+  elements.stringsStatus.textContent = stringsBox.loading
+    ? "Reading the strings…"
+    : !stringsBox.started
+      ? ""
+      : stringsStatus({
+          held: stringsBox.rows.length,
+          dropped: stringsBox.dropped,
+          total: stringsBox.total,
+          shown: stringsBox.shown.length,
+          filter,
+          cls: stringsBox.cls,
+        });
+  elements.stringsMessage.textContent = stringsBox.message;
+  elements.stringsMessage.hidden = stringsBox.message === "";
+  elements.stringsMore.hidden = stringsBox.next === null;
+  elements.stringsMore.disabled = stringsBox.loading;
+  elements.stringsFirst.hidden = stringsBox.dropped === 0;
+  elements.stringsUsedBy.disabled = stringsBox.selected === null;
+  const project = state.project?.id ?? null;
+  const uses = stringsBox.usesOf === project ? stringsBox.uses : new Map();
+  elements.stringsList.replaceChildren(
+    ...stringsBox.shown.map((index) => {
+      const string = stringsBox.rows[index];
+      const parts = stringRowParts(string, uses.get(string.address));
+      const row = document.createElement("li");
+      row.className = "strings-row";
+      row.id = `string-${string.address}`;
+      row.dataset.address = string.address;
+      row.setAttribute("role", "option");
+      row.setAttribute("aria-selected", String(string.address === stringsBox.selected));
+      const meta = document.createElement("div");
+      meta.className = "strings-meta";
+      const address = document.createElement("span");
+      address.className = "mono strings-address";
+      address.textContent = parts.address;
+      const section = document.createElement("span");
+      section.className = "strings-section";
+      section.textContent = parts.section;
+      meta.append(address, section);
+      if (parts.class !== null) {
+        const kind = document.createElement("span");
+        kind.className = "strings-class";
+        kind.textContent = parts.class;
+        meta.append(kind);
+      }
+      const used = document.createElement("span");
+      used.className = "strings-uses";
+      used.textContent = parts.uses;
+      meta.append(used);
+      const text = document.createElement("div");
+      text.className = "mono strings-text";
+      if (parts.text === null) {
+        text.classList.add("is-unread");
+        text.textContent = "(the text could not be read)";
+      } else {
+        text.textContent = parts.text;
+        row.title = parts.text;
+      }
+      row.append(meta, text);
+      return row;
+    }),
+  );
+  const at = selectedStringIndex();
+  if (at >= 0) {
+    elements.stringsList.setAttribute("aria-activedescendant", `string-${stringsBox.selected}`);
+  } else {
+    elements.stringsList.removeAttribute("aria-activedescendant");
+  }
+}
+
+// Reads a page of strings: the first one of the class chosen when `fresh`,
+// else the one after the rows held. An answer that comes after a newer
+// read, or after the panel closed, is dropped.
+async function loadStrings({ fresh = false, reveal = false } = {}) {
+  if (!projectShown() || (!fresh && (stringsBox.loading || stringsBox.next === null))) {
+    return;
+  }
+  stringsBox.read += 1;
+  const read = stringsBox.read;
+  const project = state.project.id;
+  if (fresh) {
+    Object.assign(stringsBox, {
+      project,
+      started: false,
+      rows: [],
+      dropped: 0,
+      next: null,
+      total: null,
+      selected: null,
+    });
+    elements.stringsList.scrollTop = 0;
+  }
+  const after = fresh ? null : stringsBox.next;
+  stringsBox.loading = true;
+  stringsBox.message = "";
+  renderStrings();
+  let page = null;
+  let failure = "The server could not be reached.";
+  try {
+    const response = await apiFetch(stringsRequest(project, { after, cls: stringsBox.cls }));
+    if (response.ok) {
+      page = stringsPage(await response.json());
+      failure = "The server did not answer with strings.";
+    } else {
+      failure = await refusal(response);
+    }
+  } catch (error) {
+    // The message says so.
+  }
+  if (read !== stringsBox.read) {
+    return;
+  }
+  stringsBox.loading = false;
+  if (page === null) {
+    stringsBox.message = `The strings could not be read. ${failure}`;
+    renderStrings();
+    return;
+  }
+  // The list is drawn anew and the window may let the rows above go: the
+  // row in view is kept where it was, so that no new row is scrolled past.
+  const before = fresh ? null : rowInView();
+  const held = stringsHeld(stringsBox, page);
+  stringsBox.started = true;
+  stringsBox.rows = held.rows;
+  stringsBox.dropped = held.dropped;
+  stringsBox.next = page.next;
+  stringsBox.total = page.total;
+  const selected = stringsBox.selected;
+  renderStrings();
+  const shownRows = stringsBox.shown.map((index) => stringsBox.rows[index]);
+  const anchor = stringsAnchor(before?.address ?? null, shownRows);
+  if (before !== null && anchor !== null) {
+    const row = document.getElementById(`string-${anchor}`);
+    if (row) {
+      const offset = anchor === before.address ? before.offset : 0;
+      elements.stringsList.scrollTop +=
+        row.getBoundingClientRect().top - elements.stringsList.getBoundingClientRect().top - offset;
+    }
+  }
+  const choice = stringsSelectionAfterDrop(selected, stringsBox.rows, stringsBox.shown, anchor);
+  const index = stringsBox.rows.findIndex((row) => row.address === choice);
+  if (choice !== selected) {
+    stringsBox.selected = null;
+    if (index >= 0) {
+      selectString(index, { scroll: reveal });
+    } else {
+      elements.stringsUsedBy.disabled = true;
+    }
+  } else if (reveal && index >= 0) {
+    selectString(index);
+  }
+}
+
+// The first row of the list in view and how far its top is below the top
+// of the list, or null when the list shows no row.
+function rowInView() {
+  const top = elements.stringsList.getBoundingClientRect().top;
+  for (const row of stringRows()) {
+    const box = row.getBoundingClientRect();
+    if (box.bottom > top) {
+      return { address: row.dataset.address, offset: box.top - top };
+    }
+  }
+  return null;
+}
+
+// Brings row `row` into view inside the list only, so that the page stays
+// where it is.
+function revealInList(box, row) {
+  const outer = box.getBoundingClientRect();
+  const inner = row.getBoundingClientRect();
+  if (inner.top < outer.top) {
+    box.scrollTop -= outer.top - inner.top;
+  } else if (inner.bottom > outer.bottom) {
+    box.scrollTop += inner.bottom - outer.bottom;
+  }
+}
+
+// Chooses held row `index`: marks it, brings it into view and, a moment
+// later, counts its uses if they are not known yet.
+function selectString(index, { scroll = true } = {}) {
+  const string = stringsBox.rows[index];
+  if (!string) {
+    return;
+  }
+  stringsBox.selected = string.address;
+  for (const row of stringRows()) {
+    row.setAttribute("aria-selected", String(row.dataset.address === string.address));
+  }
+  elements.stringsList.setAttribute("aria-activedescendant", `string-${string.address}`);
+  elements.stringsUsedBy.disabled = false;
+  const row = document.getElementById(`string-${string.address}`);
+  if (row && scroll) {
+    revealInList(elements.stringsList, row);
+  }
+  clearTimeout(stringsBox.countTimer);
+  stringsBox.countTimer = window.setTimeout(() => countStringUses(string.address), 250);
+}
+
+// The used-by count of one string, from the xrefs route; kept, so that a
+// string is counted once. A count that fails stays unknown.
+async function countStringUses(address) {
+  const project = state.project?.id ?? null;
+  if (!projectShown() || !stringsOpen()) {
+    return;
+  }
+  if (stringsBox.usesOf !== project) {
+    stringsBox.uses = new Map();
+    stringsBox.usesOf = project;
+  }
+  if (stringsBox.uses.has(address)) {
+    return;
+  }
+  try {
+    const query = new URLSearchParams({ to: address });
+    const response = await apiFetch(`/api/projects/${encodeURIComponent(project)}/xrefs?${query}`);
+    if (response.ok) {
+      noteStringUses(project, address, xrefList(await response.json()).length);
+    }
+  } catch (error) {
+    // The count stays unknown.
+  }
+}
+
+function noteStringUses(project, address, count) {
+  if (stringsBox.usesOf !== project) {
+    return;
+  }
+  stringsBox.uses.set(address, count);
+  const used = document.getElementById(`string-${address}`)?.querySelector(".strings-uses");
+  if (used) {
+    used.textContent = usedByText(count);
+  }
+}
+
+// Enter or a click: the listing goes to the string's address.
+function openString(index) {
+  const string = stringsBox.rows[index];
+  if (!string || !projectShown()) {
+    return;
+  }
+  selectString(index);
+  showAddress(string.address);
+}
+
+// `x` in the panel, or its Used by button: the references to the chosen
+// string, in the references list; their number is its used-by count.
+async function showStringUses() {
+  const string = stringsBox.rows.find((row) => row.address === stringsBox.selected);
+  if (!string || !projectShown()) {
+    return;
+  }
+  // Cut by characters before escaping, so that no escape or pair is split.
+  const characters = Array.from(string.text ?? "");
+  const text = stringDisplay(characters.slice(0, 40).join(""), characters.length > 40) ?? "";
+  const label = text === "" ? "" : `"${text}"`;
+  if (!xrefsOpen()) {
+    xrefBox.opener = elements.stringsList;
+  }
+  const project = state.project.id;
+  const entries = await readXrefs({ address: string.address, label }, null);
+  if (Array.isArray(entries)) {
+    if (stringsBox.usesOf !== project) {
+      stringsBox.uses = new Map();
+      stringsBox.usesOf = project;
+    }
+    noteStringUses(project, string.address, entries.length);
+  }
+}
+
+// On a wide window the panel is laid over the inspector column, like the
+// pseudocode, and over it when both are on; on a narrow one it is part of
+// the page flow.
+function placeStrings() {
+  const pane = elements.stringsPane;
+  if (pane.hidden) {
+    return;
+  }
+  const column = elements.inspectorPane.getBoundingClientRect();
+  if (window.matchMedia("(max-width: 80rem)").matches || column.width === 0) {
+    pane.style.cssText = "";
+    return;
+  }
+  const top = Math.max(column.top, 0);
+  const bottom = Math.min(column.bottom, window.innerHeight);
+  pane.style.left = `${column.left}px`;
+  pane.style.width = `${column.width}px`;
+  pane.style.top = `${top}px`;
+  pane.style.height = `${Math.max(bottom - top, 0)}px`;
+}
+
+// `s` or the Strings button: shows the panel, or hides it.
+function toggleStrings() {
+  if (stringsOpen()) {
+    closeStrings();
+    return;
+  }
+  if (!projectShown()) {
+    setBanner(
+      state.project === null
+        ? "Strings are read from a project. Start the server with --project to use them."
+        : `Strings belong to the project ${state.project.name}; another file is loaded.`,
+      "info",
+    );
+    return;
+  }
+  stringsBox.opener = document.activeElement;
+  elements.stringsPane.hidden = false;
+  elements.stringsButton.setAttribute("aria-pressed", "true");
+  elements.body.dataset.strings = "on";
+  placeStrings();
+  if (stringsBox.project !== state.project.id || stringsBox.rows.length === 0) {
+    stringsBox.cls = elements.stringsClass.value;
+    loadStrings({ fresh: true });
+  } else {
+    renderStrings();
+  }
+  elements.stringsList.focus({ preventScroll: true });
+  if (window.matchMedia("(max-width: 80rem)").matches) {
+    // On a narrow window the panel is in the page flow, below the listing.
+    elements.stringsPane.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function closeStrings() {
+  // An answer still on its way is for a panel that is gone.
+  stringsBox.read += 1;
+  stringsBox.loading = false;
+  clearTimeout(stringsBox.countTimer);
+  if (!stringsOpen()) {
+    return;
+  }
+  const inside = elements.stringsPane.contains(document.activeElement);
+  elements.stringsPane.hidden = true;
+  elements.stringsButton.setAttribute("aria-pressed", "false");
+  delete elements.body.dataset.strings;
+  // A page that was cut short is read again when the panel opens.
+  if (stringsBox.rows.length === 0) {
+    stringsBox.project = null;
+  }
+  const opener = stringsBox.opener;
+  stringsBox.opener = null;
+  if (!inside) {
+    return;
+  }
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus({ preventScroll: true });
+  } else {
+    document.activeElement.blur();
+  }
+}
+
+// What Escape does with the focus in the panel: clears a filter with text
+// in it, else closes the panel. Returns false when the focus is elsewhere.
+function escapeInStrings() {
+  if (!stringsOpen() || !elements.stringsPane.contains(document.activeElement)) {
+    return false;
+  }
+  if (document.activeElement === elements.stringsFilter && elements.stringsFilter.value !== "") {
+    elements.stringsFilter.value = "";
+    renderStrings();
+    return true;
+  }
+  closeStrings();
+  return true;
+}
+
+// The project the page shows changed: what the panel holds is of another.
+function forgetStrings() {
+  closeStrings();
+  Object.assign(stringsBox, {
+    project: null,
+    started: false,
+    rows: [],
+    dropped: 0,
+    next: null,
+    total: null,
+    selected: null,
+    message: "",
+    uses: new Map(),
+    usesOf: null,
+  });
+}
+
+function installStringsHandlers() {
+  for (const entry of STRING_CLASSES) {
+    const option = document.createElement("option");
+    option.value = entry.value;
+    option.textContent = entry.label;
+    elements.stringsClass.append(option);
+  }
+  elements.stringsButton.addEventListener("click", toggleStrings);
+  elements.stringsClose.addEventListener("click", closeStrings);
+  elements.stringsClass.addEventListener("change", () => {
+    stringsBox.cls = elements.stringsClass.value;
+    loadStrings({ fresh: true });
+  });
+  elements.stringsFilter.addEventListener("input", () => {
+    renderStrings();
+    if (selectedStringIndex() < 0 && stringsBox.shown.length > 0) {
+      selectString(stringsBox.shown[0]);
+    }
+  });
+  elements.stringsFilter.addEventListener("keydown", (event) => {
+    if ((event.key === "ArrowDown" || event.key === "Enter") && stringsBox.shown.length > 0) {
+      event.preventDefault();
+      if (selectedStringIndex() < 0) {
+        selectString(stringsBox.shown[0]);
+      }
+      elements.stringsList.focus();
+    }
+  });
+  elements.stringsMore.addEventListener("click", () => loadStrings());
+  elements.stringsFirst.addEventListener("click", () => loadStrings({ fresh: true }));
+  elements.stringsUsedBy.addEventListener("click", showStringUses);
+  elements.stringsList.addEventListener("click", (event) => {
+    const row = event.target.closest(".strings-row");
+    const index = row ? stringsBox.rows.findIndex((string) => string.address === row.dataset.address) : -1;
+    if (index >= 0) {
+      openString(index);
+    }
+  });
+  // `x` anywhere in the panel but its filter: the references to the chosen
+  // string, not to the listing's row.
+  elements.stringsPane.addEventListener("keydown", (event) => {
+    if (
+      (event.key === "x" || event.key === "X") &&
+      !(event.altKey || event.ctrlKey || event.metaKey || event.repeat) &&
+      !isTextEntry(event.target)
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      showStringUses();
+    }
+  });
+  elements.stringsList.addEventListener("keydown", (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+    const at = selectedStringIndex();
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (at >= 0) {
+        openString(stringsBox.shown[at]);
+      }
+      return;
+    }
+    if (event.key === " ") {
+      // Space is the list's: it never toggles the listing's bookmark.
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (event.key === "/") {
+      event.preventDefault();
+      event.stopPropagation();
+      elements.stringsFilter.focus();
+      elements.stringsFilter.select();
+      return;
+    }
+    const step = stringsStep(stringsBox.shown.length, at, event.key, 10);
+    if (step === null) {
+      return;
+    }
+    event.preventDefault();
+    selectString(stringsBox.shown[step]);
+    // Near the end of what is held, the next page is read.
+    const nearEnd = step >= stringsBox.shown.length - 3;
+    if (nearEnd && ["ArrowDown", "PageDown", "End"].includes(event.key)) {
+      loadStrings({ reveal: true });
+    }
+  });
+  // Scrolling to the end of the list reads the next page. Only a scroll by
+  // the user does: a short list never reads page after page on its own.
+  elements.stringsList.addEventListener(
+    "scroll",
+    () => {
+      const list = elements.stringsList;
+      if (list.scrollTop > 0 && list.scrollTop + list.clientHeight >= list.scrollHeight - 120) {
+        loadStrings();
+      }
+    },
+    { passive: true },
+  );
+  window.addEventListener("resize", placeStrings);
+  document.addEventListener("scroll", placeStrings, { capture: true, passive: true });
 }
 
 // --- Renames, comments and tags of the bound project.
@@ -5006,6 +5833,8 @@ function runShortcut(action) {
     undoNote();
   } else if (action === "references") {
     openXrefs();
+  } else if (action === "strings") {
+    toggleStrings();
   } else if (action === "next-reference") {
     stepXref(1);
   } else if (action === "previous-reference") {
@@ -5013,7 +5842,7 @@ function runShortcut(action) {
   } else if (action === "cancel") {
     // One press closes one layer: the references only when nothing else
     // is open or running and the key is not for a text field.
-    const alone = escapeClosesReferences({
+    const busy = {
       help: !elements.shortcutOverlay.hidden,
       goto: !elements.gotoOverlay.hidden,
       note: !elements.noteOverlay.hidden,
@@ -5022,8 +5851,12 @@ function runShortcut(action) {
       preview: preview.anchor !== null,
       highlight: state.highlight !== null,
       request: elements.body.dataset.phase !== "idle",
-      typing: isTextEntry(document.activeElement),
-    });
+    };
+    // With the focus in the strings panel the press is the panel's: it
+    // clears the panel's filter or closes the panel.
+    const strings = escapeClosesReferences(busy) && escapeInStrings();
+    const alone =
+      !strings && escapeClosesReferences({ ...busy, typing: isTextEntry(document.activeElement) });
     elements.shortcutOverlay.hidden = true;
     if (alone) {
       closeXrefs();
@@ -5363,6 +6196,21 @@ export {
   xrefPlace,
   xrefStep,
   escapeClosesReferences,
+  SPACE_KEEPERS,
+  STRINGS_HELD,
+  STRINGS_PAGE,
+  stringRowParts,
+  stringsAnchor,
+  stringsSelectionAfterDrop,
+  STRING_CLASSES,
+  filterStrings,
+  stringDisplay,
+  stringsHeld,
+  stringsPage,
+  stringsRequest,
+  stringsStatus,
+  stringsStep,
+  usedByText,
   projectSummary,
   placeAfterStart,
   loadSettings,

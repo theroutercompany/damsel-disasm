@@ -77,6 +77,8 @@ fd33e4f22bf94f6f75b9bb33e2b99d5c3888a1a7fdc907dd13638f2aba816b66 malformed-trunc
 30f9ba60c8f2cc7730d7ed6c2f919eca0496a06f052f305cb314a6effbfb5f46 swift-sample
 a738740a3f13cccc376c0136e45685868e9fa05a0d013a0cd706d55f739b7332 elf-object-x86_64.o
 7523917bb59792e7fb652684e9c3c3113f0468ce15ec8a99b20e135f7f051db0 elf-object-arm64.o
+9a1d33c320a81b62e23708a1ae7dc26f941493dec342fc5117e5d7e6ae7d31b1 elf-aarch64-sample
+ae7b29c6035ef0e71741c0bd651126f68a5e950467c6fc3960e3b1e84e29aa60 elf-x86_64-sample
 EOF
 }
 
@@ -252,6 +254,83 @@ check_fixtures() {
   rm -f "$shared_cache_actual_list"
   trap - EXIT INT TERM
   exit "$status"
+}
+
+# ELF64 fixtures (elf-aarch64-sample, elf-x86_64-sample) from
+# src/elf-sample.c: freestanding, no C library, statically linked by lld,
+# no build id, no compiler ident, frame information (.eh_frame) kept.
+# The source is compiled from inside src/ so the symbol table names the
+# file without a directory.
+#
+# The manifest hashes were produced with clang 18.1.3 and LLD 18.1.3.
+# Code generation and the linker's `.comment` depend on the toolchain
+# version: with another clang or lld version the fixtures are built but
+# not installed, with a notice, so the checked-in files stay as they
+# are. A host where clang cannot link ELF (no ld.lld, as with Xcode's
+# clang) skips this part with a notice.
+ELF_PINNED_CLANG="18.1.3"
+ELF_PINNED_LLD="18.1.3"
+
+elf_tool_version() {
+  "$1" --version 2>/dev/null | head -n 1 \
+    | sed -n -e 's/.*clang version \([0-9][0-9.]*\).*/\1/p' -e 's/.*LLD \([0-9][0-9.]*\).*/\1/p'
+}
+
+build_elf_fixtures() {
+  elf_clang="${ELF_CLANG:-$(command -v clang 2>/dev/null || true)}"
+  elf_lld="$(command -v ld.lld 2>/dev/null || true)"
+  if [ -z "$elf_clang" ] || [ -z "$elf_lld" ]; then
+    echo "notice: ELF fixtures skipped (need clang and ld.lld on PATH)" >&2
+    return 0
+  fi
+  elf_tmp="$(mktemp_dir elf-build)"
+  for elf_pair in aarch64-linux-gnu:elf-aarch64-sample x86_64-linux-gnu:elf-x86_64-sample; do
+    elf_triple="${elf_pair%%:*}"
+    elf_name="${elf_pair#*:}"
+    if ! (cd "$SRC" && "$elf_clang" \
+      --target="$elf_triple" \
+      -O1 \
+      -ffreestanding \
+      -fno-builtin \
+      -fno-stack-protector \
+      -fno-pic \
+      -fno-ident \
+      -fasynchronous-unwind-tables \
+      -nostdlib \
+      -static \
+      -fuse-ld=lld \
+      -Wl,--build-id=none \
+      elf-sample.c \
+      -o "$elf_tmp/$elf_name")
+    then
+      echo "notice: ELF fixtures skipped ($elf_clang cannot link $elf_triple)" >&2
+      rm -rf "$elf_tmp"
+      return 0
+    fi
+  done
+  elf_clang_version="$(elf_tool_version "$elf_clang")"
+  elf_lld_version="$(elf_tool_version "$elf_lld")"
+  if [ "$elf_clang_version" != "$ELF_PINNED_CLANG" ] || [ "$elf_lld_version" != "$ELF_PINNED_LLD" ]; then
+    echo "notice: ELF fixtures not installed: built with clang ${elf_clang_version:-unknown} and lld ${elf_lld_version:-unknown}, but the manifest pins clang $ELF_PINNED_CLANG and lld $ELF_PINNED_LLD" >&2
+    rm -rf "$elf_tmp"
+    return 0
+  fi
+  for elf_name in elf-aarch64-sample elf-x86_64-sample; do
+    mv "$elf_tmp/$elf_name" "$BIN/$elf_name"
+  done
+  rm -rf "$elf_tmp"
+  elf_status=0
+  for elf_name in elf-aarch64-sample elf-x86_64-sample; do
+    expected_hash="$(print_manifest | awk -v n="$elf_name" '$2 == n { print $1 }')"
+    actual_hash="$(sha256_file "$BIN/$elf_name")"
+    if [ "$actual_hash" != "$expected_hash" ]; then
+      echo "hash mismatch: $elf_name" >&2
+      echo "  expected: $expected_hash" >&2
+      echo "  actual:   $actual_hash" >&2
+      elf_status=1
+    fi
+  done
+  return "$elf_status"
 }
 
 detect_macos_build_tools() {
@@ -727,12 +806,15 @@ PY
   rm -f "$arm64e_tmp"
   rm -rf "$dup_tmp"
   trap - EXIT INT TERM
+
+  build_elf_fixtures
 }
 
 print_help() {
   cat <<'EOF'
 Usage:
   fixtures/build-fixtures.sh                  Rebuild fixtures (macOS + Xcode only).
+  fixtures/build-fixtures.sh --elf            Rebuild the ELF64 fixtures (clang + ld.lld, any host).
   fixtures/build-fixtures.sh --check          Portable drift check for fixture/corpus hashes.
   fixtures/build-fixtures.sh --manifest       Print fixture hash manifest.
   fixtures/build-fixtures.sh --manifest-corpus
@@ -744,13 +826,18 @@ Usage:
 Modes:
   portable drift check    --check
   manifest display        --manifest | --manifest-corpus | --manifest-shared-cache | --manifest-all
-  macOS-only rebuild      (no argument)
+  macOS-only rebuild      (no argument; includes the ELF64 rebuild)
+  ELF64 rebuild           --elf
 EOF
 }
 
 case "${1:-}" in
   --check)
     check_fixtures
+    ;;
+  --elf)
+    mkdir -p "$BIN"
+    build_elf_fixtures
     ;;
   --manifest)
     print_manifest

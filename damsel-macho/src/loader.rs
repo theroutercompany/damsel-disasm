@@ -578,7 +578,19 @@ fn collect_sections<'a>(
 ) -> Vec<Section> {
     file.sections()
         .map(|section| {
-            let (raw_file_offset, raw_file_size) = section.file_range().unwrap_or((0, 0));
+            let segment_name = section
+                .segment_name()
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+                .to_string();
+            // A section whose segment holds no file bytes (the program's
+            // `__TEXT` in a dSYM) has none either, whatever offset its
+            // header gives.
+            let in_empty_segment =
+                segment_without_file_bytes(&segment_name, section.address(), segments);
+            let file_range = section.file_range().filter(|_| !in_empty_segment);
+            let (raw_file_offset, raw_file_size) = file_range.unwrap_or((0, 0));
             let file_size = clamped_file_size(raw_file_offset, raw_file_size, file_len);
             let file_offset = if file_size == 0 {
                 None
@@ -588,7 +600,7 @@ fn collect_sections<'a>(
             // A zerofill section (`__bss`, `__common`, thread-local bss)
             // has no file bytes. It is never code, whatever its attribute
             // bits say.
-            let zerofill = section.file_range().is_none();
+            let zerofill = file_range.is_none();
             let executable = !zerofill
                 && (section.kind() == object::SectionKind::Text
                     || matches!(
@@ -598,12 +610,7 @@ fn collect_sections<'a>(
                     ));
 
             Section {
-                segment_name: section
-                    .segment_name()
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default()
-                    .to_string(),
+                segment_name,
                 name: section.name().unwrap_or_default().to_string(),
                 address: section.address(),
                 // A zerofill section keeps its VM size, up to the end of
@@ -621,6 +628,19 @@ fn collect_sections<'a>(
             }
         })
         .collect()
+}
+
+/// True when the segment named `segment_name` that holds `address` has
+/// no file bytes. A section whose segment is not found (an object file's
+/// one unnamed segment) is not judged here.
+fn segment_without_file_bytes(segment_name: &str, address: u64, segments: &[Segment]) -> bool {
+    segments.iter().any(|segment| {
+        segment.name == segment_name
+            && segment.file_size == 0
+            && segment.size > 0
+            && address >= segment.address
+            && address - segment.address < segment.size
+    })
 }
 
 /// VM size of a zerofill section at `address`: its declared size, cut at
