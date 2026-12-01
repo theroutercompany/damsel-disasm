@@ -40,7 +40,7 @@ struct ProjectFunctionsPane: View {
                         }
                     }
                     if store.projectFunctions.isEmpty {
-                        Text("No matching functions")
+                        Text(ProjectFunctionList.emptyListText(for: store.projectFunctionsLoad))
                             .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 5)

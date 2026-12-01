@@ -83,6 +83,20 @@ extension DamselServerStarting {
 public final class DamselServerProcess: @unchecked Sendable {
     static let exitOnStdinEOFVariable = "DAMSEL_UI_EXIT_ON_STDIN_EOF"
 
+    /// How many seconds a start waits for the ready line of a server
+    /// without a project.
+    static let plainStartDeadlineSeconds = 10
+    /// How many seconds a start waits for the ready line of a server that
+    /// is bound to a project. Such a server loads the image of the
+    /// project before that line, which takes long for a large image.
+    static let projectStartDeadlineSeconds = 60
+
+    /// How many seconds a start with this binding waits for the ready
+    /// line before it fails with `startupTimedOut`.
+    static func startDeadlineSeconds(project: URL?) -> Int {
+        project == nil ? plainStartDeadlineSeconds : projectStartDeadlineSeconds
+    }
+
     /// How long a start that ended with the exit of the server waits for
     /// the end of its stderr, which holds the reason.
     private static let stderrDrainLimit: DispatchTimeInterval = .milliseconds(500)
@@ -171,6 +185,7 @@ public final class DamselServerProcess: @unchecked Sendable {
 
         let tail = stderrTail
         tail.reset()
+        let deadlineSeconds = Self.startDeadlineSeconds(project: project)
         let stderrEnded = DispatchSemaphore(value: 0)
         stderr.fileHandleForReading.readabilityHandler = { handle in
             let chunk = handle.availableData
@@ -220,7 +235,7 @@ public final class DamselServerProcess: @unchecked Sendable {
                     return
                 }
 
-                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 10) {
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .seconds(deadlineSeconds)) {
                     coordinator.failFromTimeout()
                 }
             }

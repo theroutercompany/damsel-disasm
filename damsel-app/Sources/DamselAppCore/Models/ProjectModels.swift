@@ -37,6 +37,16 @@ public struct ProjectFunctionsResponse: Decodable, Equatable, Sendable {
     public let functions: [ProjectFunction]
 }
 
+/// How far the first page of the Functions list is.
+public enum ProjectFunctionsLoad: Equatable, Sendable {
+    /// The server was asked and has not answered yet.
+    case loading
+    /// The list shows the answer of the server.
+    case loaded
+    /// The server could not be asked, or it refused.
+    case failed
+}
+
 /// What the functions route is asked for. The server lists functions in
 /// address order and stops after `limit` of them.
 public struct ProjectFunctionsQuery: Equatable, Sendable {

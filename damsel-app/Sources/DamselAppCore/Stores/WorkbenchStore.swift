@@ -145,6 +145,9 @@ public final class WorkbenchStore: ObservableObject {
     /// The text of the filter field of the Functions list. The server
     /// applies it, see `ProjectFunctionList.query`.
     @Published public var functionFilterText = ""
+    /// How far the first page of the Functions list is. The list says
+    /// so while it has no rows.
+    @Published public private(set) var projectFunctionsLoad: ProjectFunctionsLoad = .loaded
 
     /// The server the client talks to. Another binding needs another
     /// server process, so this changes when a project is opened and
@@ -158,6 +161,12 @@ public final class WorkbenchStore: ObservableObject {
     /// Counts the requests for the first page of the Functions list. An
     /// answer for an older request is dropped.
     private var projectFunctionsGeneration = 0
+    /// Counts the project opens. A newer open ends an older one that
+    /// still waits for its server.
+    private var projectOpenID = 0
+    /// The folder of the last project open, also of one that failed. Its
+    /// path stays out of the diagnostics report.
+    private var lastProjectDirectory: URL?
     private var client: (any WorkbenchAPIClient)?
     private var bootstrapTask: Task<URL, Error>?
     /// The server exited while `bootstrap` was still finishing its start.
@@ -1046,12 +1055,21 @@ public final class WorkbenchStore: ObservableObject {
     /// So a start that fails, for example for a directory that is not an
     /// analysed project, leaves the loaded binary and its server as
     /// they were.
-    private func startPendingServer(project directory: URL?) async throws -> PendingServer {
+    ///
+    /// The start belongs to the running operation `operationID`: Cancel
+    /// stops the server that is starting, which ends its start with an
+    /// error.
+    private func startPendingServer(
+        project directory: URL?,
+        operationID: Int
+    ) async throws -> PendingServer {
         let process = makeServerProcess()
         let exitFlag = ServerExitFlag()
         // In place before the start, so an exit right after the ready
         // line is not missed.
         observeUnexpectedExit(of: process, noting: exitFlag)
+        requestCancellers[operationID] = { process.stop() }
+        defer { requestCancellers[operationID] = nil }
         do {
             let url = try await process.start(project: directory)
             return PendingServer(process: process, url: url, client: makeClient(url), exitFlag: exitFlag)
@@ -1097,9 +1115,13 @@ public final class WorkbenchStore: ObservableObject {
     /// Then the banner says so, and the loaded binary and its server
     /// stay as they were.
     public func openProject(_ directory: URL) async {
-        loadRequestID += 1
-        disassemblyRequestID += 1
-        let requestID = loadRequestID
+        // An open that fails leaves the loaded binary as it was, with a
+        // load or a decode of it that still runs. So this open takes the
+        // place of those requests only when its server is in use.
+        projectOpenID += 1
+        let openID = projectOpenID
+        let loadsAtStart = loadRequestID
+        lastProjectDirectory = directory
         let name = directory.lastPathComponent
 
         let busyID = beginBusy()
@@ -1114,37 +1136,62 @@ public final class WorkbenchStore: ObservableObject {
             }
         }
 
+        let opened: ProjectSession
         do {
-            let pending = try await startPendingServer(project: directory)
+            let pending = try await startPendingServer(project: directory, operationID: busyID)
             pendingServer = pending
-            guard requestID == loadRequestID else {
+            guard isCurrentProjectOpen(openID, startedAtLoad: loadsAtStart) else {
                 return
             }
             let session = try await cancellableRequest(busyID) {
                 try await pending.client.serverSession()
             }
-            guard requestID == loadRequestID else {
+            guard isCurrentProjectOpen(openID, startedAtLoad: loadsAtStart) else {
                 return
             }
-            guard let opened = session.project else {
+            guard let bound = session.project else {
                 throw WorkbenchValidationError("The Damsel server did not bind the project.")
             }
             try adoptPendingServer(pending, project: directory)
             pendingServer = nil
-            resetForLoadedImage(opened.image, url: nil, project: opened)
-            statusText = "\(opened.image.fileName) · \(opened.image.architecture) · \(opened.image.sections.count) sections"
-            try await runDisassembly()
-            guard requestID == loadRequestID else {
-                return
-            }
-            await loadProjectFunctions()
+            opened = bound
         } catch {
-            guard requestID == loadRequestID else {
+            // Cancel and a newer request end this open without a word.
+            guard isCurrentProjectOpen(openID, startedAtLoad: loadsAtStart) else {
                 return
             }
             bannerMessage = Self.projectOpenFailureMessage(error, directory: directory)
             statusText = "Open failed"
+            return
         }
+
+        // The project is in use and replaces what was loaded. A load
+        // that still runs is dropped, and the decode below takes the
+        // place of a decode that still runs.
+        loadRequestID += 1
+        let requestID = loadRequestID
+        resetForLoadedImage(opened.image, url: nil, project: opened)
+        statusText = "\(opened.image.fileName) · \(opened.image.architecture) · \(opened.image.sections.count) sections"
+        do {
+            try await runDisassembly()
+        } catch {
+            if requestID == loadRequestID {
+                bannerMessage = error.localizedDescription
+                statusText = "Decode failed"
+            }
+        }
+        // The functions belong to the project, however its first decode
+        // ended. A cancelled decode leaves the project open.
+        if project?.id == opened.id {
+            await loadProjectFunctions()
+        }
+    }
+
+    /// False when a newer project open, a newer load or Cancel took the
+    /// place of the project open `openID`, which started when
+    /// `loadRequestID` was `loads`.
+    private func isCurrentProjectOpen(_ openID: Int, startedAtLoad loads: Int) -> Bool {
+        openID == projectOpenID && loads == loadRequestID
     }
 
     /// The banner text for a project that could not be opened. The
@@ -1176,27 +1223,38 @@ public final class WorkbenchStore: ObservableObject {
         guard let opened = project else {
             projectFunctions = []
             projectFunctionsHaveMore = false
+            projectFunctionsLoad = .loaded
             return
         }
+        projectFunctionsLoad = .loading
         await bootstrap()
         guard let client else {
+            // The server did not start, and `bootstrap` said why.
+            if generation == projectFunctionsGeneration, project?.id == opened.id {
+                projectFunctions = []
+                projectFunctionsHaveMore = false
+                projectFunctionsLoad = .failed
+            }
             return
         }
         let query = ProjectFunctionList.query(filter: functionFilterText)
         do {
             let answer = try await client.projectFunctions(projectId: opened.id, query: query)
+            // A newer request owns the list and its state.
             guard generation == projectFunctionsGeneration, project?.id == opened.id else {
                 return
             }
             let page = ProjectFunctionList.page(from: answer, for: query)
             projectFunctions = page.functions
             projectFunctionsHaveMore = page.hasMore
+            projectFunctionsLoad = .loaded
         } catch {
             guard generation == projectFunctionsGeneration, project?.id == opened.id else {
                 return
             }
             projectFunctions = []
             projectFunctionsHaveMore = false
+            projectFunctionsLoad = .failed
             bannerMessage = error.localizedDescription
         }
     }
@@ -1306,7 +1364,7 @@ public final class WorkbenchStore: ObservableObject {
         do {
             let uploadClient: any WorkbenchAPIClient
             if replacesProjectServer {
-                let pending = try await startPendingServer(project: nil)
+                let pending = try await startPendingServer(project: nil, operationID: busyID)
                 pendingServer = pending
                 guard requestID == loadRequestID else {
                     return
@@ -2022,6 +2080,8 @@ public final class WorkbenchStore: ObservableObject {
         functionFilterText = ""
         projectFunctions = []
         projectFunctionsHaveMore = false
+        // The list of a project is asked for right after this.
+        projectFunctionsLoad = project == nil ? .loaded : .loading
         projectFunctionsGeneration += 1
         targetKind = .section
         selectedSection = upload.defaultSection ?? upload.sections.first?.name ?? ""
@@ -2153,17 +2213,35 @@ public final class WorkbenchStore: ObservableObject {
         return redacted.isEmpty ? "none" : redacted
     }
 
+    /// The paths that the report leaves out, the longest first: the
+    /// loaded binary, the folder of the project the server is bound to,
+    /// the folder of the last project open, also of one that the server
+    /// refused, and the id of the open project, which is the full path
+    /// of its folder as the server resolved it. Each with the folder
+    /// that holds it.
     private var diagnosticsPathRedactions: [String] {
-        guard let selectedFileURL else {
-            return []
+        var locations: [URL] = []
+        if let selectedFileURL {
+            locations.append(selectedFileURL)
         }
-
-        return [
-            selectedFileURL.path,
-            selectedFileURL.deletingLastPathComponent().path,
-        ]
-        .filter { !$0.isEmpty && $0 != "/" }
-        .sorted { $0.count > $1.count }
+        for directory in [serverProjectDirectory, lastProjectDirectory] {
+            if let directory {
+                locations.append(directory)
+                locations.append(directory.resolvingSymlinksInPath())
+            }
+        }
+        var paths: [String] = []
+        if let id = project?.id {
+            paths.append(id)
+            locations.append(URL(fileURLWithPath: id))
+        }
+        for location in locations {
+            paths.append(location.path)
+            paths.append(location.deletingLastPathComponent().path)
+        }
+        return paths
+            .filter { !$0.isEmpty && $0 != "/" }
+            .sorted { $0.count > $1.count }
     }
 
     private func diagnosticFlag(_ value: Bool) -> String {

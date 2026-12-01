@@ -15,6 +15,18 @@ enum ProjectFunctionList {
         var hasMore: Bool
     }
 
+    /// What the list says while it has no rows.
+    static func emptyListText(for load: ProjectFunctionsLoad) -> String {
+        switch load {
+        case .loading:
+            return "Loading functions..."
+        case .loaded:
+            return "No matching functions"
+        case .failed:
+            return "Could not load the functions"
+        }
+    }
+
     /// The request for the first page of `filter`, or for the page after
     /// the function that starts at `last`.
     ///
