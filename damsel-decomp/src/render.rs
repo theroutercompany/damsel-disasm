@@ -1037,7 +1037,7 @@ fn readable_swift_name(name: &str) -> Option<String> {
         return None;
     }
     let demangled = damsel_recon_catalog::swift::demangle(name)?;
-    if demangled.is_thunk || demangled.display.contains(" (") {
+    if demangled.is_thunk {
         return None;
     }
     Some(demangled.display)

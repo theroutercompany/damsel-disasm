@@ -1,6 +1,8 @@
-//! A call to a Swift name prints the readable name only when the
-//! demangler reads the whole entity. Shapes it reads only in part keep
-//! the mangled name, so the pseudocode never names a different function.
+//! A call to a Swift name prints the readable name only when Swift's
+//! own demangler reads it as a plain declaration. Anything else (thunks,
+//! value operations, metadata, local functions, operators, extensions
+//! declared in another module) keeps the mangled name, so the pseudocode
+//! never names a different function.
 
 use damsel_decomp::{lift_arm64, render_pseudocode};
 
@@ -54,7 +56,24 @@ fn functions_methods_and_accessors_are_readable() {
             "_$ss11CommandLineO9argumentsSaySSGvgZ",
             "Swift.CommandLine.arguments.getter();",
         ),
-        ("_$s4main3FooCACycfC", "main.Foo(init)();"),
+        ("_$s4main3FooCACycfC", "main.Foo.init();"),
+        ("_$s4main3FooV3barACSi_tcfC", "main.Foo.init();"),
+        // Method `foo` of the nested type `Outer.Inner`.
+        ("_$s4main5OuterV5InnerV3fooyyF", "main.Outer.Inner.foo();"),
+        // `appendInterpolation`, spelled with a word substitution.
+        (
+            "_$ss26DefaultStringInterpolationV06appendC0yyxs06CustomB11ConvertibleRzlF",
+            "Swift.DefaultStringInterpolation.appendInterpolation<A>();",
+        ),
+        // Method `write` of `LoginProvider.Log`: `3Log` also occurs inside
+        // the identifier `LoginProvider`.
+        (
+            "_$s3App13LoginProviderV3LogV5writeyyF",
+            "App.LoginProvider.Log.write();",
+        ),
+        // Initializer of a type `main` nested in `Outer`, through a
+        // substitution.
+        ("_$s4main5OuterVAAVADycfC", "main.Outer.main.init();"),
         // Private type `Helper`: the discriminator follows its name.
         (
             "_$s4main6Helper33_0123456789ABCDEF0123456789ABCDEFLLV3runyyF",
@@ -70,17 +89,13 @@ fn functions_methods_and_accessors_are_readable() {
 }
 
 #[test]
-fn partly_read_shapes_keep_the_mangled_name() {
+fn other_entities_keep_the_mangled_name() {
     for mangled in [
         // Default-argument thunk of `print`.
         "_$ss5print_9separator10terminatoryypd_S2StFfA0_",
         // Outlined destroy of a value type, metadata accessor of a class.
         "_$ss26DefaultStringInterpolationVWOh",
         "_$s4main3FooCMa",
-        // Method `foo` of the nested type `Outer.Inner`.
-        "_$s4main5OuterV5InnerV3fooyyF",
-        // `appendInterpolation`, spelled with a word substitution.
-        "_$ss26DefaultStringInterpolationV06appendC0yyxs06CustomB11ConvertibleRzlF",
         // Local function `bar` inside `foo`.
         "_$s4main3fooyyF3barL_yyF",
         // Method `foo` in an extension of `Array` declared in `main`.
@@ -88,13 +103,13 @@ fn partly_read_shapes_keep_the_mangled_name() {
         // Operators `==` and `+` of `Vec`.
         "_$s4main3VecV2eeoiySbAC_ACtFZ",
         "_$s4main3VecV1poiyA2C_ACtFZ",
-        // Method `write` of `LoginProvider.Log`: `3Log` also occurs inside
-        // the identifier `LoginProvider`.
-        "_$s3App13LoginProviderV3LogV5writeyyF",
         // Method `fetch` in an extension declared in module `Net`.
         "_$s4Base13NetworkClientV3NetE5fetchyyF",
-        // Initializer of a type nested in `Outer`, through a substitution.
-        "_$s4main5OuterVAAVADycfC",
+        // MyApp's extension method on the Objective-C class `UIView`.
+        "_$sSo6UIViewC5MyAppE5shakeyyF",
+        // A merged function and an async resume partial of `foo`.
+        "_$s4main3fooyyFTm",
+        "_$s4main3fooyyYaFTQ0_",
     ] {
         assert_eq!(call_line(mangled), format!("{mangled}();"), "{mangled}");
     }

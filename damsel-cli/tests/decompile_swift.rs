@@ -97,7 +97,7 @@ fn swift_callees_print_readable_names() {
         "Swift.print();",
         "Swift.Array.count.getter();",
         "Swift.CommandLine.arguments.getter();",
-        "Swift._allocateUninitializedArray();",
+        "Swift._allocateUninitializedArray<A>();",
     ] {
         assert!(
             lines.iter().any(|line| line == expected),
