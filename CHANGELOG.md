@@ -142,6 +142,23 @@ GitHub prerelease conventions:
 - Release/operator documentation was added at the repo root.
 - Real shared-cache smoke validation now samples multiple projected images per
   unique cache UUID instead of only the first image.
+- Readable Swift names are now read by a bounded reader written in safe
+  Rust (`damsel_recon_catalog::swift_reader`), a port of the Swift
+  project's own demangler. It replaces the C++ demangler of the
+  `symbolic-demangle` crate, which a crafted name could stop the whole
+  process with (an assertion or an `abort()` that no build flag
+  removes). The reader gives the same text as Swift's demangler for
+  every name it reads, in the short form and the full form, and gives
+  no reading for any other name. Every unit of work, every level of
+  nesting and every byte of output is counted: a name over 4,096 bytes,
+  nesting over 64 levels, more than 400,000 steps or a reading of 4,096
+  bytes or more ends in a stop (`Malformed`, `Unsupported`, `Steps`,
+  `Depth`, `Output`) and never in a crash or a long wait. It runs on a
+  256 KB thread stack. `symbolic-common` and `symbolic-demangle` are no
+  longer dependencies. What `swift::demangle` returns for a name that
+  Swift's demangler reads does not change; a name that used to stop
+  the process now has no reading. A mangling in the old `_T0` spelling
+  inside a specialization is `Unsupported`.
 
 ### Fixed
 - Lifting arm64 or x86_64 code that ends at the top of the address space
