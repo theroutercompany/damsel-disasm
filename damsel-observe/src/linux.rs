@@ -132,7 +132,29 @@ fn thread_snapshot(root: &str, pid: u32, tid: u32) -> Result<ThreadSnapshot, Obs
 /// path.
 pub(crate) struct ProcessFiles {
     views: Vec<String>,
+    #[allow(dead_code)] // applied by the change that follows these tests
+    limits: ReadLimits,
+    /// Bytes read from module files so far.
+    #[allow(dead_code)] // counted by the change that follows these tests
+    read: u64,
 }
+
+/// How much of the module files one snapshot reads. The files are the
+/// choice of the observed process, which can map a file of any size.
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)] // applied by the change that follows these tests
+struct ReadLimits {
+    /// The largest file read as an image, in bytes.
+    file: u64,
+    /// The bytes read over all the module files of one snapshot.
+    snapshot: u64,
+}
+
+/// The largest module file read as an image: 1 GiB.
+const MAX_IMAGE_BYTES: u64 = 1 << 30;
+
+/// The bytes one snapshot reads from module files: 4 GiB.
+const MAX_SNAPSHOT_BYTES: u64 = 4 << 30;
 
 impl ProcessFiles {
     pub(crate) fn of(pid: u32) -> Self {
@@ -140,7 +162,20 @@ impl ProcessFiles {
     }
 
     fn under(views: Vec<String>) -> Self {
-        Self { views }
+        Self {
+            views,
+            limits: ReadLimits {
+                file: MAX_IMAGE_BYTES,
+                snapshot: MAX_SNAPSHOT_BYTES,
+            },
+            read: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_limits(mut self, limits: ReadLimits) -> Self {
+        self.limits = limits;
+        self
     }
 }
 
@@ -275,7 +310,7 @@ mod file_tests {
     //! The file comparison on real files. The image is the test program
     //! itself: an ELF file that is certainly there.
 
-    use super::ProcessFiles;
+    use super::{MAX_IMAGE_BYTES, ProcessFiles, ReadLimits};
     use crate::model::{Backing, MemoryRegion, Permissions};
     use crate::report::{FileState, ModuleLoader};
     use std::fs;
@@ -373,6 +408,88 @@ mod file_tests {
         assert_eq!(file.state, FileState::Same);
         assert!(file.image.is_none());
         assert!(file.detail.expect("says why").contains("ELF"));
+    }
+
+    /// A file of `size` bytes that starts with `start` and holds no
+    /// other data (a sparse file). Returns its inode.
+    fn sparse_file(path: &Path, start: &[u8], size: u64) -> u64 {
+        use std::io::Write;
+        let mut file = fs::File::create(path).expect("create");
+        file.write_all(start).expect("write");
+        file.set_len(size).expect("set the size");
+        fs::metadata(path).expect("metadata").ino()
+    }
+
+    #[test]
+    fn a_file_larger_than_one_image_may_be_is_not_read() {
+        // The observed process chooses what it maps: four bytes make a
+        // file start like an image, and its size is free.
+        let view = tempfile::tempdir().expect("temporary directory");
+        let inode = sparse_file(
+            &view.path().join("plugin.so"),
+            b"\x7fELF",
+            MAX_IMAGE_BYTES + 1,
+        );
+        let mut files = ProcessFiles::under(vec![text(view.path())]);
+        let file = files.load("/plugin.so", &mapping("/plugin.so", inode));
+        assert_eq!(file.state, FileState::OverLimit);
+        assert!(file.image.is_none());
+        let detail = file.detail.expect("says the size and the limit");
+        assert!(detail.contains("1024 MiB"), "{detail}");
+        // Only the first bytes were read.
+        assert_eq!(files.read, 4);
+    }
+
+    #[test]
+    fn the_limit_for_one_file_is_on_images_only() {
+        // A large mapped file that is no image was never read past its
+        // first bytes, and is still reported as what it is.
+        let view = tempfile::tempdir().expect("temporary directory");
+        let inode = sparse_file(&view.path().join("table.db"), b"data", MAX_IMAGE_BYTES + 1);
+        let mut files = ProcessFiles::under(vec![text(view.path())]);
+        let file = files.load("/table.db", &mapping("/table.db", inode));
+        assert_eq!(file.state, FileState::Same);
+        assert!(file.image.is_none());
+        assert!(file.detail.expect("says why").contains("ELF"));
+    }
+
+    #[test]
+    fn the_files_of_one_snapshot_are_read_up_to_a_total() {
+        let (view, first) = view_with_image("/opt/app/server");
+        let copy = view.path().join("opt/app/libserver.so");
+        fs::copy(view.path().join("opt/app/server"), &copy).expect("copy");
+        let second = fs::metadata(&copy).expect("metadata").ino();
+        let size = fs::metadata(&copy).expect("metadata").len();
+        // Room for one of the two.
+        let mut files = ProcessFiles::under(vec![text(view.path())]).with_limits(ReadLimits {
+            file: size,
+            snapshot: size + size / 2,
+        });
+
+        let file = files.load("/opt/app/server", &mapping("/opt/app/server", first));
+        assert_eq!(file.state, FileState::Same);
+        assert!(file.image.is_some());
+        assert_eq!(files.read, size);
+
+        let file = files.load(
+            "/opt/app/libserver.so",
+            &mapping("/opt/app/libserver.so", second),
+        );
+        assert_eq!(file.state, FileState::OverLimit);
+        assert!(file.image.is_none());
+        let detail = file.detail.expect("says which limit");
+        assert!(detail.contains("one snapshot"), "{detail}");
+        // Its first bytes, to tell that it is an image, and no more.
+        assert_eq!(files.read, size + 4);
+
+        // One byte over the limit for one file is over it.
+        let mut files = ProcessFiles::under(vec![text(view.path())]).with_limits(ReadLimits {
+            file: size - 1,
+            snapshot: u64::MAX,
+        });
+        let file = files.load("/opt/app/server", &mapping("/opt/app/server", first));
+        assert_eq!(file.state, FileState::OverLimit);
+        assert_eq!(files.read, 4);
     }
 
     #[test]

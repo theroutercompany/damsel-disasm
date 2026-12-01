@@ -292,6 +292,35 @@ fn a_thread_in_a_file_that_was_replaced_is_not_placed_in_the_new_file() {
 }
 
 #[test]
+fn a_thread_in_a_file_left_unread_for_its_size_says_so() {
+    let mut files = Files {
+        libc: Some(FileState::OverLimit),
+        ..Files::default()
+    };
+    let report = build_report(
+        &taken(MAPS, vec![waiting_thread(4272, WAITING_AT)]),
+        &mut files,
+    );
+
+    let libc = module(&report, LIBC);
+    assert_eq!(libc.file, FileState::OverLimit);
+    assert!(!libc.image);
+    assert!(libc.load_biases.is_empty());
+    assert_eq!(
+        serde_json::to_value(libc).expect("json")["file"],
+        "over_limit"
+    );
+    let place = report.threads[0].place.as_ref().expect("place");
+    assert_eq!(place.module.as_deref(), Some(LIBC));
+    assert_eq!(place.static_address, None);
+    assert_eq!(place.function, None);
+    assert_eq!(
+        place.unresolved.as_ref().expect("reason").reason,
+        "file_over_limit"
+    );
+}
+
+#[test]
 fn a_deleted_file_is_never_opened() {
     let deleted = MAPS.replace("libc.so.6\n", "libc.so.6 (deleted)\n");
     let mut files = Files::default();

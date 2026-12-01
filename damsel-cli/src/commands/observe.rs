@@ -450,6 +450,7 @@ fn snapshot_text(report: &ProcessReport) -> String {
             damsel_observe::FileState::Replaced => "  file replaced",
             damsel_observe::FileState::Deleted => "  file deleted",
             damsel_observe::FileState::Unreadable => "  file unreadable",
+            damsel_observe::FileState::OverLimit => "  file over limit",
         });
         if module.image {
             line.push_str(&format!("  {} symbols", module.symbols));

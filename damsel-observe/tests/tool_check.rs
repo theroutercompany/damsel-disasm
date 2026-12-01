@@ -46,7 +46,17 @@ fn settings(
         ptrace_scope,
         effective_uid: Some(if capabilities == 0 { 1000 } else { 0 }),
         capabilities: Some(capabilities),
+        initial_user_namespace: Some(true),
     }
+}
+
+fn reason<'a>(access: &'a Access, id: &str) -> &'a str {
+    &access
+        .abilities
+        .iter()
+        .find(|ability| ability.id == id)
+        .unwrap_or_else(|| panic!("no ability `{id}`"))
+        .reason
 }
 
 fn allowed(access: &Access, id: &str) -> bool {
@@ -127,6 +137,7 @@ fn settings_are_read_from_the_text_the_kernel_prints() {
             ptrace_scope: Some(1),
             effective_uid: Some(1001),
             capabilities: Some(CAP_PERFMON | CAP_SYS_PTRACE),
+            initial_user_namespace: None,
         }
     );
     // Debian and Ubuntu accept values above the kernel's own maximum of
@@ -138,6 +149,7 @@ fn settings_are_read_from_the_text_the_kernel_prints() {
             ptrace_scope: None,
             effective_uid: None,
             capabilities: None,
+            initial_user_namespace: None,
         }
     );
     assert_eq!(
@@ -147,6 +159,7 @@ fn settings_are_read_from_the_text_the_kernel_prints() {
             ptrace_scope: None,
             effective_uid: None,
             capabilities: None,
+            initial_user_namespace: None,
         }
     );
 }
@@ -222,6 +235,7 @@ fn the_capabilities_of_root_give_the_privileged_tier() {
         ptrace_scope: Some(1),
         effective_uid: Some(1000),
         capabilities: Some(CAP_PERFMON | CAP_SYS_PTRACE),
+        initial_user_namespace: Some(true),
     });
     assert_eq!(two.tier, Tier::Privileged);
     // User id 0 without the capabilities (a container that drops them)
@@ -231,6 +245,7 @@ fn the_capabilities_of_root_give_the_privileged_tier() {
         ptrace_scope: Some(1),
         effective_uid: Some(0),
         capabilities: Some(0),
+        initial_user_namespace: Some(true),
     });
     assert_eq!(bare_root.tier, Tier::Unprivileged);
     assert!(!allowed(&bare_root, "attach_running"));
@@ -240,8 +255,96 @@ fn the_capabilities_of_root_give_the_privileged_tier() {
         ptrace_scope: Some(1),
         effective_uid: Some(0),
         capabilities: None,
+        initial_user_namespace: Some(true),
     });
     assert_eq!(unread.tier, Tier::Privileged);
+}
+
+#[test]
+fn capabilities_inside_a_user_namespace_do_not_hold_for_the_rest_of_the_machine() {
+    // What `unshare -r` and a rootless container give: user id 0 and
+    // every capability, in a user namespace of their own.
+    let inside = |perf_event_paranoid, ptrace_scope| {
+        access(&KernelSettings {
+            perf_event_paranoid: Some(perf_event_paranoid),
+            ptrace_scope: Some(ptrace_scope),
+            effective_uid: Some(0),
+            capabilities: Some(CAP_SYS_PTRACE | CAP_SYS_ADMIN | CAP_PERFMON),
+            initial_user_namespace: Some(false),
+        })
+    };
+
+    let access = inside(4, 1);
+    assert_eq!(access.tier, Tier::Unprivileged);
+    let outside = access.next_tier.as_deref().expect("a way up");
+    assert!(outside.contains("user namespace"), "{outside}");
+
+    // The kernel asks for the capabilities of the first namespace
+    // before it opens performance events: the setting decides.
+    assert!(!allowed(&access, "kernel_events"));
+    assert!(reason(&access, "kernel_events").contains("user namespace"));
+    assert!(
+        unlock(&access, "kernel_events")
+            .unwrap()
+            .contains("user namespace")
+    );
+    assert!(!allowed(&access, "cpu_samples"));
+    assert!(reason(&access, "cpu_samples").contains("kernel.perf_event_paranoid is 4"));
+    assert!(allowed(&inside(2, 1), "cpu_samples"));
+    assert!(!allowed(&inside(2, 1), "kernel_events"));
+
+    // CAP_SYS_PTRACE holds for the processes of the namespace, and the
+    // answer says that it is those only.
+    assert!(allowed(&access, "process_state"));
+    assert!(!reason(&access, "process_state").contains("any process"));
+    for id in ["process_state", "thread_positions", "attach_running"] {
+        assert!(allowed(&access, id), "{id}");
+        assert!(
+            reason(&access, id).contains("this user namespace"),
+            "{id}: {}",
+            reason(&access, id)
+        );
+    }
+    let strict = inside(2, 2);
+    assert!(allowed(&strict, "trace_started_program"));
+    assert!(reason(&strict, "trace_started_program").contains("this user namespace"));
+
+    // User id 0 in a namespace stands for nothing where the capability
+    // set cannot be read.
+    let unread = damsel_observe::access(&KernelSettings {
+        perf_event_paranoid: Some(2),
+        ptrace_scope: Some(1),
+        effective_uid: Some(0),
+        capabilities: None,
+        initial_user_namespace: Some(false),
+    });
+    assert_eq!(unread.tier, Tier::Unprivileged);
+    assert!(!allowed(&unread, "attach_running"));
+
+    // A process without capabilities in a namespace is as outside one.
+    let plain = damsel_observe::access(&KernelSettings {
+        perf_event_paranoid: Some(2),
+        ptrace_scope: Some(0),
+        effective_uid: Some(1000),
+        capabilities: Some(0),
+        initial_user_namespace: Some(false),
+    });
+    assert_eq!(
+        reason(&plain, "process_state"),
+        "processes of the same user"
+    );
+    assert!(allowed(&plain, "attach_running"));
+
+    // Where the namespace cannot be told, the capability set decides
+    // as it did.
+    let untold = damsel_observe::access(&KernelSettings {
+        perf_event_paranoid: Some(4),
+        ptrace_scope: Some(2),
+        effective_uid: Some(0),
+        capabilities: Some(CAP_SYS_PTRACE | CAP_SYS_ADMIN | CAP_PERFMON),
+        initial_user_namespace: None,
+    });
+    assert_eq!(untold.tier, Tier::Privileged);
 }
 
 #[test]

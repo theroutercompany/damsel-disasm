@@ -36,6 +36,9 @@ pub enum FileState {
     Deleted,
     /// The path could not be opened or read.
     Unreadable,
+    /// The path names the mapped file, and it was left unread: it is
+    /// larger than one snapshot reads.
+    OverLimit,
 }
 
 /// What a module's file holds for placing addresses.
@@ -319,7 +322,7 @@ fn place(regions: &[MemoryRegion], modules: &[Module<'_>], address: u64) -> Plac
                 detail("the path names another file"),
             );
         }
-        (FileState::Unreadable, _) => {
+        (FileState::Unreadable | FileState::OverLimit, _) => {
             return unresolved(
                 Some(path),
                 "file_unreadable",

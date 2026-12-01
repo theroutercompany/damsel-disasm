@@ -358,6 +358,36 @@ pub struct KernelSettings {
     /// Effective capability set as a bit mask.
     #[serde(serialize_with = "optional_hex")]
     pub capabilities: Option<u64>,
+    /// Whether this process runs in the user namespace the system
+    /// booted with. In any other user namespace (a rootless container,
+    /// `unshare -r`) the capability set holds for the processes of that
+    /// namespace only, and not for performance events.
+    pub initial_user_namespace: Option<bool>,
+}
+
+/// The inode number the kernel gives the user namespace the system
+/// booted with (`PROC_USER_INIT_INO`).
+#[cfg(target_os = "linux")]
+const INITIAL_USER_NAMESPACE_INODE: u64 = 0xEFFF_FFFD;
+
+#[cfg(target_os = "linux")]
+fn initial_user_namespace() -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata("/proc/self/ns/user") {
+        Ok(namespace) => Some(namespace.ino() == INITIAL_USER_NAMESPACE_INODE),
+        // A kernel built without user namespaces has only the one.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::path::Path::new("/proc/self/status")
+                .exists()
+                .then_some(true)
+        }
+        Err(_) => None,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn initial_user_namespace() -> Option<bool> {
+    None
 }
 
 impl KernelSettings {
@@ -365,16 +395,20 @@ impl KernelSettings {
     /// there is no Linux process file system.
     pub fn read() -> Self {
         let text = |path: &str| std::fs::read_to_string(path).ok();
-        Self::parse(
-            text("/proc/sys/kernel/perf_event_paranoid").as_deref(),
-            text("/proc/sys/kernel/yama/ptrace_scope").as_deref(),
-            text("/proc/self/status").as_deref(),
-        )
+        Self {
+            initial_user_namespace: initial_user_namespace(),
+            ..Self::parse(
+                text("/proc/sys/kernel/perf_event_paranoid").as_deref(),
+                text("/proc/sys/kernel/yama/ptrace_scope").as_deref(),
+                text("/proc/self/status").as_deref(),
+            )
+        }
     }
 
     /// The settings from the text of `/proc/sys/kernel/perf_event_paranoid`,
     /// `/proc/sys/kernel/yama/ptrace_scope` and `/proc/self/status`.
-    /// `None` for a file that is not there.
+    /// `None` for a file that is not there. The user namespace is not
+    /// in any of the three: [`KernelSettings::read`] fills it in.
     pub fn parse(
         perf_event_paranoid: Option<&str>,
         ptrace_scope: Option<&str>,
@@ -393,6 +427,7 @@ impl KernelSettings {
             effective_uid: field("Uid:")
                 .and_then(|ids| ids.split_whitespace().nth(1)?.parse().ok()),
             capabilities: field("CapEff:").and_then(|set| u64::from_str_radix(set, 16).ok()),
+            initial_user_namespace: None,
         }
     }
 }

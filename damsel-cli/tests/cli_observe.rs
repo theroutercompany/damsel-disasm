@@ -725,6 +725,46 @@ mod snapshot {
     }
 
     #[test]
+    fn a_program_file_of_any_size_is_not_read_whole() {
+        let _alone = alone();
+        if !positions_are_readable() {
+            return;
+        }
+        // The program, with room after it that holds no data (a sparse
+        // file): 1 GiB and a page, more than is read for one module.
+        let dir = work_dir("large");
+        let path = dir.join("parker");
+        write_program(&path, "park_here");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_len((1 << 30) + 4096))
+            .expect("grow the test program");
+        let parked = Parked::start(&path);
+
+        let taken = snapshot_when_parked(parked.pid(), &[]);
+        let module = &taken["modules"][0];
+        assert_eq!(module["path"], path.to_str().unwrap());
+        assert_eq!(module["file"], "over_limit");
+        assert_eq!(module["image"], false);
+        assert!(
+            module["detail"].as_str().expect("detail").contains("MiB"),
+            "{module}"
+        );
+        let place = &taken["threads"][0]["place"];
+        assert_eq!(place["function"], Value::Null);
+        assert_eq!(place["unresolved"]["reason"], "file_over_limit");
+
+        let text = damsel()
+            .args(["observe", "snapshot"])
+            .arg(parked.pid().to_string())
+            .output()
+            .expect("run damsel-cli");
+        let text = String::from_utf8(text.stdout).expect("utf-8");
+        assert!(text.contains("file over limit"), "{text}");
+    }
+
+    #[test]
     fn a_process_of_another_user_is_a_typed_error() {
         let _alone = alone();
         use std::os::unix::fs::MetadataExt;
@@ -945,6 +985,7 @@ fn check_reports_the_kernel_settings_and_what_they_allow() {
         "ptrace_scope",
         "effective_uid",
         "capabilities",
+        "initial_user_namespace",
     ] {
         assert!(kernel.contains_key(key), "{key}");
     }
@@ -987,6 +1028,63 @@ fn check_reports_the_kernel_settings_and_what_they_allow() {
         }
     }
     assert_eq!(abilities[0]["allowed"], true);
+}
+
+/// `unshare -r` runs a command as user id 0 with every capability in a
+/// new user namespace, which any user may do on most systems. Those
+/// capabilities hold inside the namespace only.
+#[cfg(target_os = "linux")]
+#[test]
+fn check_inside_a_user_namespace_does_not_claim_the_rest_of_the_machine() {
+    let _alone = alone();
+    let unshare = Path::new("/usr/bin/unshare");
+    let works = std::process::Command::new(unshare)
+        .args(["-r", "true"])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !works {
+        eprintln!("skipped: this system does not let this user make a user namespace");
+        return;
+    }
+    let dir = work_dir("namespace");
+    let check = json_of(
+        Command::new(unshare)
+            .arg("-r")
+            .arg(damsel().get_program())
+            .args(["observe", "check", "--format", "json"])
+            .env("PATH", &dir),
+    );
+    assert_eq!(check["kernel"]["initial_user_namespace"], false);
+    assert_eq!(check["kernel"]["effective_uid"], 0);
+    let access = &check["access"];
+    assert_eq!(access["tier"], "unprivileged", "{access}");
+    assert!(access["next_tier"].is_string(), "{access}");
+    let ability = |id: &str| {
+        access["abilities"]
+            .as_array()
+            .expect("abilities")
+            .iter()
+            .find(|ability| ability["id"] == id)
+            .unwrap_or_else(|| panic!("no ability `{id}`"))
+    };
+    assert_eq!(ability("kernel_events")["allowed"], false, "{access}");
+    let state = ability("process_state")["reason"].as_str().expect("reason");
+    assert!(!state.contains("any process"), "{state}");
+
+    let output = Command::new(unshare)
+        .arg("-r")
+        .arg(damsel().get_program())
+        .args(["observe", "check"])
+        .env("PATH", &dir)
+        .output()
+        .expect("run damsel-cli");
+    let text = String::from_utf8(output.stdout).expect("utf-8");
+    assert!(text.contains("tier: unprivileged"), "{text}");
+    assert!(
+        text.contains("user namespace = not the initial one"),
+        "{text}"
+    );
 }
 
 #[test]
