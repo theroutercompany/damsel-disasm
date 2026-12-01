@@ -23,6 +23,9 @@ pub struct ElfImage {
     /// Object file: `[start, end)` of each relocation field of a mapped
     /// section that was left as the file has it, sorted.
     pub(crate) unapplied: Vec<(u64, u64)>,
+    /// Object file: no relocation was applied at all (see
+    /// `object_file`), so every instruction holds the file's fields.
+    pub(crate) unrelocated: bool,
     /// ELF class/machine identity summary.
     pub architecture: Architecture,
     /// `ET_EXEC` (static-position) or `ET_DYN` (PIE / shared object).
@@ -141,7 +144,10 @@ impl ElfImage {
     ///
     /// In an object file, an instruction that holds a relocation field the
     /// loader left as the file has it gets no call, branch or data
-    /// reference: the field holds a placeholder, not the place.
+    /// reference: the field holds a placeholder, not the place. It gets a
+    /// `Relocation` annotation of kind [`damsel_core::UNAPPLIED_RELOCATION`]
+    /// at the field instead, so that a consumer does not read the operand
+    /// as a value.
     pub fn decode(&self, bytes: &[u8], address: u64) -> Result<Vec<DecodedInstruction>, DecodeError> {
         let decode = match self.architecture {
             Architecture::Arm64 | Architecture::Arm64e => damsel_core::decode_aarch64_with_limit,
@@ -149,10 +155,15 @@ impl ElfImage {
         };
         let mut instructions =
             decode(bytes, address, DisassemblyLimit::Unlimited, DisassemblyOptions::default())?;
-        if !self.unapplied.is_empty() {
+        if self.unrelocated || !self.unapplied.is_empty() {
             for instruction in &mut instructions {
                 let end = instruction.address.saturating_add(u64::from(instruction.size));
-                if self.holds_unapplied_field(instruction.address, end) {
+                let field = if self.unrelocated {
+                    Some(instruction.address)
+                } else {
+                    self.unapplied_field(instruction.address, end)
+                };
+                if let Some(field) = field {
                     instruction.references.retain(|reference| {
                         !matches!(
                             reference,
@@ -162,14 +173,22 @@ impl ElfImage {
                                 | Reference::Page { .. }
                         )
                     });
+                    instruction.annotations.push(Annotation::Relocation {
+                        address: field,
+                        kind: damsel_core::UNAPPLIED_RELOCATION.to_string(),
+                        encoding: String::new(),
+                        target: String::new(),
+                        addend: 0,
+                    });
                 }
             }
         }
         Ok(instructions)
     }
 
-    /// Whether `[start, end)` overlaps an unapplied relocation field.
-    fn holds_unapplied_field(&self, start: u64, end: u64) -> bool {
+    /// The start of the first unapplied relocation field that `[start,
+    /// end)` overlaps.
+    fn unapplied_field(&self, start: u64, end: u64) -> Option<u64> {
         // No field is wider than 8 bytes, so one that starts 8 or more
         // bytes before `start` ends at or before it.
         let first = self
@@ -178,7 +197,8 @@ impl ElfImage {
         self.unapplied[first..]
             .iter()
             .take_while(|(field, _)| *field < end)
-            .any(|(_, field_end)| *field_end > start)
+            .find(|(_, field_end)| *field_end > start)
+            .map(|(field, _)| *field)
     }
 
     /// The names of the places that direct calls and branches go to; see

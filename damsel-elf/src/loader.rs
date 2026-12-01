@@ -183,7 +183,11 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
                 dynsym_by_index.push((String::new(), None));
             }
             let defined = !symbol.is_undefined();
+            // An absolute symbol of an object file keeps its value, which
+            // is no address of the layout.
+            let absolute = layout.is_some() && symbol.section() == object::SymbolSection::Absolute;
             let address = match &layout {
+                Some(_) if absolute => symbol.address(),
                 Some(layout) => layout.symbol_address(&symbol, !dynamic).unwrap_or(0),
                 None => symbol.address(),
             };
@@ -253,7 +257,7 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
                 address,
                 size: symbol.size(),
                 defined,
-                is_text: defined && exec && !marker,
+                is_text: defined && exec && !marker && !absolute,
                 dynamic,
                 is_import: !defined,
                 version,
@@ -351,7 +355,7 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
     // PT_LOAD mapping via raw program headers (single source with the
     // segment-only path); an object file maps its laid-out sections, and
     // the analysis reads its bytes with the relocations applied.
-    let (loads, relocated, unapplied) = match &layout {
+    let (loads, relocated, unapplied, unrelocated) = match &layout {
         Some(layout) => {
             let relocated = layout.relocate(&file, architecture, bytes.as_slice());
             if !relocated.unapplied.is_empty() {
@@ -364,6 +368,7 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
                 layout.loads.clone(),
                 Some(std::sync::Arc::from(relocated.bytes.into_boxed_slice())),
                 relocated.unapplied,
+                relocated.none_applied,
             )
         }
         None => {
@@ -372,7 +377,7 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
                 .filter(|s| s.p_type == object::elf::PT_LOAD)
                 .map(|s| (s.p_vaddr, s.p_filesz, s.p_offset))
                 .collect();
-            (loads, None, Vec::new())
+            (loads, None, Vec::new(), false)
         }
     };
     Ok(ElfImage {
@@ -381,6 +386,7 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
         loads,
         relocated,
         unapplied,
+        unrelocated,
         is_relocatable: relocatable,
         externals,
         architecture,
@@ -473,6 +479,7 @@ fn build_segment_only(
         loads,
         relocated: None,
         unapplied: Vec::new(),
+        unrelocated: false,
         is_relocatable: header.e_type(endian) == object::elf::ET_REL,
         externals: Vec::new(),
         architecture,

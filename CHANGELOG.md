@@ -147,7 +147,15 @@ GitHub prerelease conventions:
   an instruction that holds one has no call, branch or data reference
   (a load problem `relocations_unapplied|count=<n>` says how many): a
   call there names no callee, never the instruction its placeholder
-  points at.
+  points at, and x86_64 pseudocode prints the instruction as
+  `/* unknown: <mnemonic> */` and no value read from the placeholder
+  (the instruction carries a `relocation` annotation of kind
+  `unapplied`). An absolute symbol keeps its value and is no function
+  and no call target. A file with more relocation entries than its size
+  holds (`relocations_over_budget|budget_entries=<n>`) or with two
+  laid-out sections over the same file bytes
+  (`object_sections_share_bytes`) has no relocation applied, and every
+  instruction of it counts as holding a placeholder.
   `analyze` prints `(ELF, object file)` for one.
 - ELF pseudocode (`decompile`, `decompile --all`, the server's
   decompile route) names a callee that is a function symbol of the file

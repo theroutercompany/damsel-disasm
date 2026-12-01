@@ -2011,6 +2011,11 @@ pub enum Reference {
     },
 }
 
+/// The `kind` of an [`Annotation::Relocation`] on an instruction that
+/// holds a relocation field the loader left as the file has it: the
+/// operand there is a placeholder, not a value.
+pub const UNAPPLIED_RELOCATION: &str = "unapplied";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Annotation {
     Symbol(String),

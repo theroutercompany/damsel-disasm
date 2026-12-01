@@ -36,7 +36,18 @@
 //! field does not hold the place it stands for, so an instruction that
 //! holds one gets no call, branch or data reference (`ElfImage::decode`):
 //! a call there names no callee rather than the instruction its
-//! placeholder points at.
+//! placeholder points at, and the instruction carries a `relocation`
+//! annotation of kind `unapplied`, which the pseudocode shows as unknown.
+//!
+//! An absolute symbol (`SHN_ABS`) keeps its value in the symbol list. The
+//! value is a number, not a place in this layout: the symbol is no
+//! function and names no target, and a relocation against it is not
+//! applied.
+//!
+//! Two things make the loader apply nothing and treat every instruction
+//! as holding a placeholder: more relocation entries than a file of that
+//! size holds (relocation sections that share entries), and two laid-out
+//! sections over the same file bytes.
 
 use crate::loader::Header;
 use damsel_core::Architecture;
@@ -56,6 +67,8 @@ const EXTERNAL_ALIGN: u64 = 16;
 const SLOT_SIZE: u64 = 8;
 /// Largest alignment a common symbol's slot keeps.
 const MAX_COMMON_ALIGN: u64 = 0x1000;
+/// The least bytes of a relocation entry (`Elf64_Rel`).
+const RELOCATION_ENTRY_BYTES: usize = 16;
 
 /// The addresses of an object file: each section's, and each slot's.
 pub(crate) struct ObjectLayout {
@@ -68,6 +81,10 @@ pub(crate) struct ObjectLayout {
     /// `(address, size, file offset)` of each laid-out section with file
     /// bytes, in address order.
     pub(crate) loads: Vec<(u64, u64, u64)>,
+    /// The file's relocations cannot be applied as a whole: there are more
+    /// entries than a file of its size holds, or two laid-out sections
+    /// share file bytes.
+    unrelocatable: bool,
 }
 
 /// The bytes of an object file with its relocations applied.
@@ -77,6 +94,9 @@ pub(crate) struct Relocated {
     /// `[start, end)` of each relocation field of a laid-out section that
     /// was not applied, sorted.
     pub(crate) unapplied: Vec<(u64, u64)>,
+    /// No relocation was applied and `unapplied` is empty: every field of
+    /// the file is as the file has it.
+    pub(crate) none_applied: bool,
 }
 
 impl ObjectLayout {
@@ -105,6 +125,19 @@ impl ObjectLayout {
                 loads.push((base, size, section.sh_offset(endian)));
             }
         }
+        // The relocated copy is one buffer by file offset: a relocation of
+        // one section must not change what another reads.
+        let mut by_offset: Vec<(u64, u64)> = loads
+            .iter()
+            .map(|(_, size, offset)| (*offset, *size))
+            .collect();
+        by_offset.sort_unstable();
+        let mut unrelocatable = by_offset
+            .windows(2)
+            .any(|pair| pair[0].0.saturating_add(pair[0].1) > pair[1].0);
+        if unrelocatable {
+            problems.push("object_sections_share_bytes".to_string());
+        }
 
         // The symbols that get a slot: every common symbol, and each
         // undefined symbol that a relocation of a laid-out section names.
@@ -115,11 +148,21 @@ impl ObjectLayout {
                 wanted.insert(index.0);
             }
         }
-        for index in laid_out_with_bytes(file, &bases) {
+        // Several relocation sections can name the same entries, so the
+        // entries are counted: a file holds at most one per 16 bytes.
+        let budget = file.data().len() / RELOCATION_ENTRY_BYTES;
+        let mut entries = 0usize;
+        'sections: for index in laid_out_with_bytes(file, &bases) {
             let Ok(section) = file.section_by_index(SectionIndex(index)) else {
                 continue;
             };
             for (_, relocation) in section.relocations() {
+                entries += 1;
+                if entries > budget {
+                    problems.push(format!("relocations_over_budget|budget_entries={budget}"));
+                    unrelocatable = true;
+                    break 'sections;
+                }
                 if let RelocationTarget::Symbol(symbol_index) = relocation.target()
                     && symbols
                         .symbol(symbol_index)
@@ -157,6 +200,7 @@ impl ObjectLayout {
             bases,
             slots,
             loads,
+            unrelocatable,
         }
     }
 
@@ -166,9 +210,10 @@ impl ObjectLayout {
     }
 
     /// The address of a symbol of `.symtab` (`from_symtab`) or of
-    /// `.dynsym`: its slot, its section's address plus its value, or its
-    /// value for an absolute symbol. `None` for a symbol that has no
-    /// place: undefined with no slot, or in a section that is not laid out.
+    /// `.dynsym`: its slot, or its section's address plus its value. `None`
+    /// for a symbol that has no place: undefined with no slot, in a
+    /// section that is not laid out, or absolute (its value is a number,
+    /// not an address of this layout).
     pub(crate) fn symbol_address(
         &self,
         symbol: &ElfSymbol<'_, '_, Header>,
@@ -184,13 +229,14 @@ impl ObjectLayout {
                 .copied()
                 .flatten()?
                 .checked_add(symbol.address()),
-            SymbolSection::Absolute => Some(symbol.address()),
             _ => None,
         }
     }
 
     /// The file bytes with the relocations of the laid-out sections
-    /// applied (see the module documentation for which).
+    /// applied (see the module documentation for which). None is applied
+    /// when the file has more relocation entries than its size holds, or
+    /// two laid-out sections share file bytes.
     pub(crate) fn relocate(
         &self,
         file: &ElfFile<'_, Header>,
@@ -200,6 +246,13 @@ impl ObjectLayout {
         let endian = file.endian();
         let table = file.elf_section_table();
         let mut bytes = data.to_vec();
+        if self.unrelocatable {
+            return Relocated {
+                bytes,
+                unapplied: Vec::new(),
+                none_applied: true,
+            };
+        }
         let mut unapplied = Vec::new();
         for index in laid_out_with_bytes(file, &self.bases) {
             let (Some(base), Ok(header), Ok(section)) = (
@@ -218,11 +271,17 @@ impl ObjectLayout {
                 let Some((width, field)) = field_of(architecture, r_type) else {
                     continue;
                 };
-                // A field outside its section is no part of the image.
-                if offset.checked_add(width).is_none_or(|end| end > size) {
+                // A field that starts outside its section is no part of
+                // the image. One that runs past the end is not applied:
+                // the part inside is a placeholder.
+                if offset >= size {
                     continue;
                 }
                 let place = base + offset;
+                if offset.checked_add(width).is_none_or(|end| end > size) {
+                    unapplied.push((place, base + size));
+                    continue;
+                }
                 let applied = field.and_then(|field| {
                     if relocation.has_implicit_addend() {
                         return None;
@@ -243,7 +302,12 @@ impl ObjectLayout {
             }
         }
         unapplied.sort_unstable();
-        Relocated { bytes, unapplied }
+        unapplied.dedup();
+        Relocated {
+            bytes,
+            unapplied,
+            none_applied: false,
+        }
     }
 }
 

@@ -205,6 +205,15 @@ fn lift_instruction(
     let second = operands.get(1);
     let destination = first.and_then(register_of);
 
+    // An operand under a relocation the loader did not apply is a
+    // placeholder: neither its displacement nor its immediate is a value.
+    if instruction.annotations.iter().any(|annotation| {
+        matches!(annotation, damsel_core::Annotation::Relocation { kind, .. }
+            if kind == damsel_core::UNAPPLIED_RELOCATION)
+    }) {
+        return None;
+    }
+
     // `rep`, `lock` and the other prefixes change the meaning of everything
     // but a call.
     if lower != op && !matches!(op, "call" | "lcall") {
