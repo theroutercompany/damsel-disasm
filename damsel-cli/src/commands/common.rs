@@ -76,7 +76,9 @@ pub(crate) fn project_dir_for(target: &Path) -> PathBuf {
 /// must be a damsel store (`damsel_project::is_project_store`: damsel's
 /// schema, or an empty one left by a crash), and every entry must be a file
 /// that `analyze` writes or Finder's `.DS_Store`, as a regular file or a
-/// symlink to one (deleting a symlink removes the link only).
+/// symlink to one (deleting a symlink removes the link only). The
+/// navigation index (`nav.db` and its side files) counts as such a file
+/// only beside a `project.db`.
 /// Without a `project.db`, only SQLite's side files of a deleted store may
 /// remain: `project.db-shm` (a rebuildable index), and a zero-length
 /// `project.db-wal` or `project.db-journal`. An empty directory counts.
@@ -86,6 +88,8 @@ pub(crate) fn project_dir_for(target: &Path) -> PathBuf {
 pub(crate) fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> {
     const DB: &str = "project.db";
     const SIDE_FILES: [&str; 3] = ["project.db-wal", "project.db-shm", "project.db-journal"];
+    // The navigation index is derived from the store and rebuilt on use.
+    const NAV_FILES: [&str; 3] = ["nav.db", "nav.db-wal", "nav.db-shm"];
     // Finder view settings, written into any folder a user opens.
     const FINDER: &str = ".DS_Store";
     let refuse = |reason: String| {
@@ -123,7 +127,8 @@ pub(crate) fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> 
         let known = name == DB
             || name == FINDER
             || name == damsel_project::TARGET_FILE
-            || SIDE_FILES.iter().any(|side| name == *side);
+            || SIDE_FILES.iter().any(|side| name == *side)
+            || (has_db && NAV_FILES.iter().any(|nav| name == *nav));
         if !known {
             return Err(refuse(format!(
                 "`{}` was not written by damsel analyze",
@@ -197,6 +202,16 @@ pub(crate) fn remove_project_dir(project_dir: &Path) -> Result<(), CliRunError> 
             ),
         )
     })
+}
+
+/// Builds the navigation index again after an analysis committed its
+/// facts: the analysis logs no event, so the index cannot see them by
+/// itself. The index is derived data, so a failure is one warning line on
+/// stderr and the next use builds it.
+pub(crate) fn rebuild_nav_index(store: &damsel_project::StoreHandle) {
+    if let Err(error) = damsel_project::nav::rebuild(store) {
+        eprintln!("warning: navigation index not built: {error}");
+    }
 }
 
 pub(crate) fn resolve_project_dir(arg: &Path) -> Result<PathBuf, CliRunError> {

@@ -1,7 +1,7 @@
 use super::common::{
     AnalysisProjectMetaShim, CliRunError, analyzer_version, load_image, looks_like_shared_cache,
-    map_cache_error, map_store_error, project_dir_for, project_json, remove_project_dir,
-    resolve_project_dir,
+    map_cache_error, map_store_error, project_dir_for, project_json, rebuild_nav_index,
+    remove_project_dir, resolve_project_dir,
 };
 use crate::output;
 use clap::{Args, Subcommand};
@@ -130,6 +130,7 @@ pub(crate) fn handle_analyze(
     let (outcome, xref_outcome, recovery_outcome, strings_outcome) = match analysis {
         Ok(values) => {
             store.commit_batch().map_err(map_store_error)?;
+            rebuild_nav_index(&store);
             values
         }
         Err(error) => {
@@ -269,6 +270,7 @@ fn handle_analyze_cache_image(
     let (outcome, xref_outcome, recovery_outcome, strings_outcome) = match analysis {
         Ok(values) => {
             store.commit_batch().map_err(map_store_error)?;
+            rebuild_nav_index(&store);
             values
         }
         Err(error) => {
@@ -570,7 +572,10 @@ fn run_batch_target(
     let outcome = match outcome {
         Ok(counts) => store
             .commit_batch()
-            .map(|()| counts)
+            .map(|()| {
+                rebuild_nav_index(&store);
+                counts
+            })
             .map_err(|e| e.to_string()),
         Err(error) => {
             let _ = store.rollback_batch();
@@ -667,6 +672,7 @@ fn handle_analyze_elf(
     let (outcome, engine, strings_outcome) = match analysis {
         Ok(values) => {
             store.commit_batch().map_err(map_store_error)?;
+            rebuild_nav_index(&store);
             values
         }
         Err(error) => {

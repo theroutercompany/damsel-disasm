@@ -64,6 +64,7 @@ Commands:
   ui             
   analyze        Analyze a binary into a persistent project database (RE Power Wave 4)
   project        Inspect or export an analysis project database
+  index          Bring a project's navigation index up to date
   functions      List functions discovered in an analyzed project
   recon          First-touch triage: stripped-ness, entropy, packers, anti-analysis (Wave 7)
   identify       
@@ -121,7 +122,7 @@ For more information, try '--help'.
 $ damsel-cli --pretty
 MissingSubcommand, exit code 2
 error: 'damsel-cli' requires a subcommand but one was not provided
-  [subcommands: doctor, info, sections, symbols, imports, relocs, dyld, slices, kernelcache, codesign, headers, swift, objc, disasm, ui, analyze, project, functions, recon, identify, corpus-export, trace, frida, debug, emulate, type, refine, query, match, timeline, diff, serve, batch, decompile, summary, search, annotate, strings, xrefs, cache, help]
+  [subcommands: doctor, info, sections, symbols, imports, relocs, dyld, slices, kernelcache, codesign, headers, swift, objc, disasm, ui, analyze, project, index, functions, recon, identify, corpus-export, trace, frida, debug, emulate, type, refine, query, match, timeline, diff, serve, batch, decompile, summary, search, annotate, strings, xrefs, cache, help]
 
 Usage: damsel-cli [OPTIONS] <COMMAND>
 
@@ -2405,6 +2406,61 @@ UnknownArgument, exit code 2
 error: unexpected argument 'extra' found
 
 Usage: damsel-cli project export [OPTIONS] <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli index project
+Cli {
+    format: Text,
+    pretty: false,
+    command: Index {
+        project: "project",
+        force: false,
+    },
+}
+
+$ damsel-cli index project --force
+Cli {
+    format: Text,
+    pretty: false,
+    command: Index {
+        project: "project",
+        force: true,
+    },
+}
+
+$ damsel-cli index
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+
+Usage: damsel-cli index <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli index project --force=yes
+TooManyValues, exit code 2
+error: unexpected value 'yes' for '--force' found; no more were expected
+
+Usage: damsel-cli index --force <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli index project --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli index <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli index project extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli index [OPTIONS] <PROJECT>
 
 For more information, try '--help'.
 
