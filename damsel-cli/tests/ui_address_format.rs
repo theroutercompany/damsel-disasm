@@ -420,3 +420,61 @@ fn cli_json_stays_numeric() {
         Some(TEXT_ADDRESS + 8)
     );
 }
+
+#[test]
+fn rows_carry_labels() {
+    let server = UiServer::spawn();
+    let bytes =
+        std::fs::read(repo_root().join("fixtures/bin/arm64-symbolized")).expect("fixture");
+    let upload = server.upload("arm64-symbolized", bytes);
+    let image_id = upload["imageId"].as_str().expect("image id");
+
+    for include_analysis in [false, true] {
+        let listing = server.disasm(
+            image_id,
+            json!({
+                "target": { "kind": "section", "value": "__TEXT:__text" },
+                "window": { "limit": 400 },
+                "options": { "includeAnalysis": include_analysis },
+            }),
+        );
+        let rows = listing["instructions"].as_array().expect("rows");
+        assert!(!rows.is_empty());
+        let mut labelled = Vec::new();
+        for row in rows {
+            let labels = row["labels"].as_array().unwrap_or_else(|| {
+                panic!(
+                    "includeAnalysis={include_analysis}: row {} has no labels list",
+                    row["address"]
+                )
+            });
+            if !labels.is_empty() {
+                labelled.push((row["address"].as_str().expect("address"), labels.clone()));
+            }
+        }
+        assert_eq!(
+            labelled,
+            [
+                ("0x100000460", vec![json!("_exported_sum")]),
+                ("0x1000004a0", vec![json!("_helper")]),
+                ("0x1000004b8", vec![json!("_main")]),
+            ],
+            "includeAnalysis={include_analysis}"
+        );
+    }
+}
+
+#[test]
+fn cli_json_rows_carry_no_labels() {
+    let fixture = repo_root().join("fixtures/bin/arm64-symbolized");
+    let output = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+        .args(["disasm", "--symbol", "_main", "--format", "json"])
+        .arg(&fixture)
+        .output()
+        .expect("run damsel-cli");
+    assert!(output.status.success(), "{output:?}");
+    let envelope: Value = serde_json::from_slice(&output.stdout).expect("json");
+    let rows = envelope["data"]["instructions"].as_array().expect("rows");
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|row| row.get("labels").is_none()));
+}
