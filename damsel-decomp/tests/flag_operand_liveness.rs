@@ -169,9 +169,24 @@ fn instruction_with_unlisted_register_writes_ends_the_condition() {
         ("xpaclri", CMP_X30_X1, [0xff, 0x20, 0x03, 0xd5], B_EQ),
         ("paciaz", CMP_X30_X1, [0x1f, 0x23, 0x03, 0xd5], B_EQ),
         ("ld64b x0, [x9]", CMP_X0_X1, [0x20, 0xd1, 0x3f, 0xf8], B_EQ),
-        ("st64bv x0, x2, [x9]", CMP_X0_X20, [0x22, 0xb1, 0x20, 0xf8], B_EQ),
-        ("cpyfm [x5]!, [x0]!, x6!", CMP_X0_X1, [0xc5, 0x04, 0x40, 0x19], B_EQ),
-        ("setm [x0]!, x6!, x7", SUBS_X6_X6_1, [0xc0, 0x44, 0xc7, 0x19], B_NE),
+        (
+            "st64bv x0, x2, [x9]",
+            CMP_X0_X20,
+            [0x22, 0xb1, 0x20, 0xf8],
+            B_EQ,
+        ),
+        (
+            "cpyfm [x5]!, [x0]!, x6!",
+            CMP_X0_X1,
+            [0xc5, 0x04, 0x40, 0x19],
+            B_EQ,
+        ),
+        (
+            "setm [x0]!, x6!, x7",
+            SUBS_X6_X6_1,
+            [0xc0, 0x44, 0xc7, 0x19],
+            B_NE,
+        ),
         ("chkfeat x16", CMP_X16_X20, [0x1f, 0x25, 0x03, 0xd5], B_EQ),
     ];
     for (assembly, flags, writer, branch) in cases {

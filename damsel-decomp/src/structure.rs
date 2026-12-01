@@ -137,7 +137,11 @@ fn operands_at_branch(
             IrStatement::Load { destination, .. } => (destination, false),
             // An instruction without modelled semantics: the lift emits
             // an assignment for each register it writes, so the marker
-            // itself writes nothing.
+            // itself writes nothing. The exceptions write registers the
+            // lift cannot list.
+            IrStatement::Unknown { mnemonic, .. } if writes_unlisted_registers(mnemonic) => {
+                return FlagOperands::Dead;
+            }
             IrStatement::Store { .. } | IrStatement::Unknown { .. } => continue,
             IrStatement::Call { .. } => return FlagOperands::Dead,
         };
@@ -164,6 +168,22 @@ fn operands_at_branch(
         };
     }
     state
+}
+
+/// Instructions without a lifted model whose register writes are not
+/// all visible in their decoded operands: memory copy and set (every
+/// address and count register), 64-byte loads and stores, pointer
+/// authentication (implicit x16, x17 or the link register), and hints,
+/// which stand for any instruction the decoder does not name.
+fn writes_unlisted_registers(mnemonic: &str) -> bool {
+    let mnemonic = mnemonic.to_ascii_lowercase();
+    let memory_set =
+        mnemonic.starts_with("set") && !matches!(mnemonic.as_str(), "setf8" | "setf16");
+    memory_set
+        || mnemonic == "hint"
+        || ["cpy", "ld64b", "st64b", "pac", "aut", "xpac"]
+            .iter()
+            .any(|prefix| mnemonic.starts_with(prefix))
 }
 
 fn has_unknown_leaf(expression: &IrExpr) -> bool {
