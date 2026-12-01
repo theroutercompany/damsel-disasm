@@ -948,6 +948,36 @@ final class AnnotationTests: XCTestCase {
     }
 
     /// A comment change adds the new text and then removes the old one.
+    /// The Edit Comment dialog starts with what the server has. A cache
+    /// that is empty because its read failed must not start an empty
+    /// editor: saving it would remove a comment the user never saw.
+    @MainActor
+    func testCommentForEditingIsReadFromTheServer() async throws {
+        let servers = NoteServers()
+        let (store, client) = try await openedStore(servers)
+        // The server gets a comment that the cache of the store has not
+        // read, as while the read of the project open still runs.
+        _ = try await client.addProjectAnnotation(
+            projectId: noteProjectPath,
+            request: ProjectAnnotationRequest(address: Self.unnamed, kind: .comment, value: "kept on the server")
+        )
+        XCTAssertNil(store.projectAnnotations[Self.unnamed])
+        XCTAssertEqual(store.editableComment(of: Self.unnamed), "")
+
+        let current = await store.commentForEditing(of: Self.unnamed)
+        XCTAssertEqual(current?.text, "kept on the server")
+        XCTAssertEqual(current?.othersWrote, false)
+        XCTAssertEqual(store.projectAnnotations[Self.unnamed]?.commentText, "kept on the server")
+
+        // A read that fails gives nothing to edit and says why.
+        await client.failLists(with: .invalidResponse)
+        let none = await store.commentForEditing(of: Self.unnamed)
+        XCTAssertNil(none)
+        XCTAssertNotNil(store.bannerMessage)
+        let writes = await client.writes
+        XCTAssertEqual(writes, ["add comment kept on the server"])
+    }
+
     /// A read of the annotations that started before an edit can answer
     /// after the read that follows the edit. Its older answer is dropped.
     @MainActor
@@ -1642,6 +1672,7 @@ private actor NoteClient: WorkbenchAPIClient {
     private var addFailure: DamselClientError?
     private var removeFailure: DamselClientError?
     private(set) var listRequests = 0
+    private var listFailure: DamselClientError?
     private var holdsNextList = false
     private var heldList = false
     private var waitingLists = 0
@@ -1660,6 +1691,12 @@ private actor NoteClient: WorkbenchAPIClient {
 
     func holdAdds() {
         holdsAdds = true
+    }
+
+    /// The list requests from now on fail with `error`, until this is
+    /// called with nil.
+    func failLists(with error: DamselClientError?) {
+        listFailure = error
     }
 
     /// The next list request reads the annotations and then waits with
@@ -1783,6 +1820,9 @@ private actor NoteClient: WorkbenchAPIClient {
 
     func projectAnnotations(projectId: String) async throws -> [ProjectAnnotation] {
         listRequests += 1
+        if let listFailure {
+            throw listFailure
+        }
         try checkProject(projectId)
         // The order of the server: by object, kind and value.
         let answer = annotations.sorted { ($0.object, $0.kind, $0.value) < ($1.object, $1.kind, $1.value) }

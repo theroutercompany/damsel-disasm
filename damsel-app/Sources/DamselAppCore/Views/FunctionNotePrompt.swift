@@ -36,12 +36,17 @@ public enum FunctionNotePrompt {
     }
 
     public static func editComment(of function: ProjectFunction, in store: WorkbenchStore) {
-        let current = store.editableComment(of: function.address)
-        let othersWrote = store.hasCommentOfAnotherActor(on: function.address)
-        guard let text = newComment(for: function, current: current, othersWrote: othersWrote) else {
-            return
+        Task { @MainActor in
+            // The dialog starts with what the server has now, not with a
+            // cache that may still be empty.
+            guard let current = await store.commentForEditing(of: function.address),
+                  let text = newComment(for: function, current: current.text, othersWrote: current.othersWrote),
+                  text != current.text
+            else {
+                return
+            }
+            await store.setComment(text, on: function.address)
         }
-        Task { await store.setComment(text, on: function.address) }
     }
 
     /// The name the user typed, nil when the user cancelled, typed

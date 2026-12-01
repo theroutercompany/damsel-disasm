@@ -1620,6 +1620,32 @@ public final class WorkbenchStore: ObservableObject {
         (projectAnnotations[address]?.comments(by: annotationActor) ?? []).joined(separator: "\n")
     }
 
+    /// The comment to start an edit with, read from the server first.
+    /// The cache can be empty or old while the read of the project open
+    /// still runs or after it failed, and saving an editor that started
+    /// empty would remove a comment the user never saw. Nil when the
+    /// read fails: the banner says why and nothing is edited.
+    public func commentForEditing(of address: UInt64) async -> (text: String, othersWrote: Bool)? {
+        guard let context = await annotationContextStartingServer() else {
+            return nil
+        }
+        annotationReadID += 1
+        let readID = annotationReadID
+        do {
+            let annotations = try await context.client.projectAnnotations(projectId: context.projectId)
+            guard isCurrent(context) else {
+                return nil
+            }
+            if readID == annotationReadID {
+                projectAnnotations = ProjectNotes.index(annotations)
+            }
+        } catch {
+            _ = annotationRequestFailed(error, in: context)
+            return nil
+        }
+        return (editableComment(of: address), hasCommentOfAnotherActor(on: address))
+    }
+
     /// True when the function has a comment that another actor than the
     /// actor of the server wrote. Edit Comment leaves such a comment as
     /// it is.
