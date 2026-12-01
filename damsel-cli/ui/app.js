@@ -4150,11 +4150,62 @@ function stringsHeld(held, page, cap = STRINGS_HELD) {
 // Characters that would hide text, move it or make it look like other text:
 // controls, format characters (zero-width, invisible and the ones that
 // reorder text), line and paragraph separators, fillers that draw as
-// blanks, and variation selectors. The backslash is here so that an escape
-// is never ambiguous.
+// blanks, and variation selectors. `ordinaryJoiner` keeps the few of them
+// that ordinary emoji and Mongolian text use. The backslash is here so that
+// an escape is never ambiguous.
 const HIDDEN_CHARACTERS =
   /[\\\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\uffa0\u{e0000}-\u{e0fff}]/gu;
 const CHARACTER_ESCAPES = { "\\": "\\\\", "\n": "\\n", "\t": "\\t", "\r": "\\r" };
+
+// The code point that ends just before `offset` in `text`, and where it
+// starts, or null at the start of the text.
+function codePointBefore(text, offset) {
+  if (offset <= 0) {
+    return null;
+  }
+  const low = text.charCodeAt(offset - 1);
+  const start =
+    offset >= 2 && low >= 0xdc00 && low <= 0xdfff && text.charCodeAt(offset - 2) >= 0xd800 &&
+    text.charCodeAt(offset - 2) <= 0xdbff
+      ? offset - 2
+      : offset - 1;
+  return { point: text.codePointAt(start), start };
+}
+
+const EMOJI_BASE = /^\p{Emoji}$/u;
+const PICTOGRAPH = /^\p{Extended_Pictographic}$/u;
+
+// Whether a joiner or variation selector at `offset` is part of ordinary
+// text, and so is not escaped: one U+FE0E or U+FE0F right after an emoji
+// base (keycap digits included), a U+200D between two pictographs (an
+// emoji selector or a skin tone may come before it), and one Mongolian free
+// variation selector right after a Mongolian letter. A second selector in a
+// row follows a selector, not a base, so a run stays visible.
+function ordinaryJoiner(character, offset, text) {
+  const point = character.codePointAt(0);
+  const before = codePointBefore(text, offset);
+  if (before === null) {
+    return false;
+  }
+  if (point === 0xfe0e || point === 0xfe0f) {
+    return EMOJI_BASE.test(String.fromCodePoint(before.point));
+  }
+  if (point === 0x180b || point === 0x180c || point === 0x180d || point === 0x180f) {
+    return before.point >= 0x1820 && before.point <= 0x18aa;
+  }
+  if (point === 0x200d) {
+    const after = text.codePointAt(offset + character.length);
+    if (after === undefined || !PICTOGRAPH.test(String.fromCodePoint(after))) {
+      return false;
+    }
+    let base = before;
+    if (base.point === 0xfe0f || (base.point >= 0x1f3fb && base.point <= 0x1f3ff)) {
+      base = codePointBefore(text, base.start);
+    }
+    return base !== null && PICTOGRAPH.test(String.fromCodePoint(base.point));
+  }
+  return false;
+}
 
 // The text of a string as the panel shows it: those characters as escapes,
 // and "…" when the server cut the text. Null when there is no text. The
@@ -4163,9 +4214,10 @@ function stringDisplay(text, truncated = false) {
   if (typeof text !== "string") {
     return null;
   }
-  const shown = text.replace(
-    HIDDEN_CHARACTERS,
-    (character) => CHARACTER_ESCAPES[character] ?? `\\u{${character.codePointAt(0).toString(16)}}`,
+  const shown = text.replace(HIDDEN_CHARACTERS, (character, offset, whole) =>
+    ordinaryJoiner(character, offset, whole)
+      ? character
+      : (CHARACTER_ESCAPES[character] ?? `\\u{${character.codePointAt(0).toString(16)}}`),
   );
   return truncated ? `${shown}…` : shown;
 }
