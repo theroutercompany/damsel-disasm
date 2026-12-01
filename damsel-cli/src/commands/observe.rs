@@ -33,7 +33,7 @@ pub(crate) struct ObserveArgs {
 pub(crate) enum ObserveCommand {
     /// One snapshot of a running process: modules, threads, memory
     #[command(
-        long_about = "One snapshot of a running process: its modules, its threads, and a summary of its memory.\n\nEvery mapped file is listed as a module with its extent, its load bias, and whether the file now at that path is the file that is mapped. Only a regular file is opened. The memory map is read up to 256 MiB; a path over 16 KiB, or past 64 MiB of paths, is left out and no file is read for it; the notes say so. A file that was deleted or replaced on disk is listed with that reason, and nothing is placed in it. A module file over 1 GiB is listed as over the limit and not read, and so is a file that would take the files read for one snapshot past 4 GiB. The symbol tables kept for one snapshot stay within 1 GiB: a file past that, or one whose symbol table claims more names than the file can hold, is listed without symbols, and addresses in it are placed without a function name.\n\nEvery thread is listed with its state and CPU time. For a thread that waits in a system call the output gives the call number and the place it was called from: module, static address, and function. The function name comes from the project beside the module (`<file>.damsel`), when it belongs to this user and no other user can change the directories it is in, or from a project given with `--project`, and otherwise from the symbol table of the file. The output says which.\n\nThe memory summary lists the mappings that can be written and executed, and the executable mappings with no file on disk behind them.\n\nReads `/proc/<PID>` only: the process is not stopped and no tracer is attached. Where the kernel hides thread positions from this user, `observe check` says why.\n\nExit codes:\n  0 => success\n  1 => typed command error (`process_not_found`, `permission_denied`, `unsupported_platform`, `project_not_found`)\n  2 => argument parsing failure"
+        long_about = "One snapshot of a running process: its modules, its threads, and a summary of its memory.\n\nEvery mapped file is listed as a module with its extent, its load bias, and whether the file now at that path is the file that is mapped. Only a regular file is opened. The memory map is read up to 256 MiB; a path over 16 KiB, or past 64 MiB of paths, is left out and no file is read for it; the notes say so. A file that was deleted or replaced on disk is listed with that reason, and nothing is placed in it. A module file over 1 GiB is listed as over the limit and not read, and so is a file that would take the files read for one snapshot past 4 GiB. The symbol tables kept for one snapshot stay within 1 GiB: a file past that, or one whose symbol table claims more names than the file can hold, is listed without symbols, and addresses in it are placed without a function name.\n\nEvery thread is listed with its state and CPU time. For a thread that waits in a system call the output gives the call number and the place it was called from: module, static address, and function. The function name comes from the project beside the module (`<file>.damsel`), when it belongs to this user and no other user can change the directories it is in, or from a project given with `--project`, and otherwise from the symbol table of the file. The output says which. The function names of one snapshot stay within 64 MiB in all: a thread past that shows the address of its function with `name left out`, and a note counts those threads.\n\nThe memory summary lists the mappings that can be written and executed, and the executable mappings with no file on disk behind them.\n\nReads `/proc/<PID>` only: the process is not stopped and no tracer is attached. Where the kernel hides thread positions from this user, `observe check` says why.\n\nExit codes:\n  0 => success\n  1 => typed command error (`process_not_found`, `permission_denied`, `unsupported_platform`, `project_not_found`)\n  2 => argument parsing failure"
     )]
     Snapshot {
         /// Process id
@@ -470,7 +470,6 @@ pub(crate) struct NameBudget {
     /// Threads whose function name was left out before any project
     /// was asked.
     before: usize,
-    dropped: usize,
 }
 
 impl NameBudget {
@@ -481,7 +480,6 @@ impl NameBudget {
         Self {
             left: damsel_observe::FUNCTION_NAME_BUDGET.saturating_sub(held),
             before: names_left_out(threads),
-            dropped: 0,
         }
     }
 
@@ -489,7 +487,6 @@ impl NameBudget {
     fn take(&mut self, name: &str) -> Option<String> {
         let bytes = name.len() as u64;
         if bytes > self.left {
-            self.dropped += 1;
             return None;
         }
         self.left -= bytes;
@@ -501,15 +498,16 @@ impl NameBudget {
     /// a project can name a thread whose name was left out, and can
     /// leave a name out itself.
     pub(crate) fn finish(self, notes: &mut Vec<String>, threads: &[ThreadReport]) {
-        // Not written yet: as before, the names projects left out are
-        // told in a second note beside the one the report came with.
-        let _ = (self.before, names_left_out(threads));
-        if self.dropped > 0 {
-            notes.push(format!(
-                "{} function names from projects left out: the names of one snapshot are limited to {} MiB in all; those threads show the function's address",
-                self.dropped,
-                damsel_observe::FUNCTION_NAME_BUDGET >> 20
-            ));
+        let now = names_left_out(threads);
+        if now == self.before {
+            return;
+        }
+        if self.before > 0 {
+            let told = damsel_observe::names_left_out_note(self.before);
+            notes.retain(|note| *note != told);
+        }
+        if now > 0 {
+            notes.push(damsel_observe::names_left_out_note(now));
         }
     }
 }
@@ -563,10 +561,6 @@ impl<S: FunctionSource> OpenedProject<S> {
         threads: &mut [ThreadReport],
         names: &mut NameBudget,
     ) -> Result<(), String> {
-        // Not written yet: as before, nothing is kept from one module
-        // to the next.
-        self.starts.clear();
-        self.known.clear();
         for index in placed {
             let held = held_name(&threads[*index]);
             let Some(place) = threads[*index].place.as_mut() else {
@@ -575,6 +569,16 @@ impl<S: FunctionSource> OpenedProject<S> {
             let Some(address) = place.static_address else {
                 continue;
             };
+            // A thread is named by a project once. So a name taken from
+            // the budget for a project is never given back, and the
+            // names kept here stay within the budget.
+            if place
+                .function
+                .as_ref()
+                .is_some_and(|function| function.source == NameSource::Project)
+            {
+                continue;
+            }
             let start = match self.starts.get(&address) {
                 Some(start) => *start,
                 None => {
@@ -605,15 +609,16 @@ impl<S: FunctionSource> OpenedProject<S> {
                     }
                     None => {
                         self.known.insert(start, KnownName::LeftOut);
-                        (None, false)
+                        (None, true)
                     }
                 },
                 None => match self.known.get(&start) {
-                    Some(KnownName::Named(name)) => (names.take(name), false),
-                    Some(KnownName::LeftOut) => {
-                        names.dropped += 1;
-                        (None, false)
+                    Some(KnownName::Named(name)) => {
+                        let copy = names.take(name);
+                        let left_out = copy.is_none();
+                        (copy, left_out)
                     }
+                    Some(KnownName::LeftOut) => (None, true),
                     Some(KnownName::Unnamed) | None => (None, false),
                 },
             };
@@ -781,11 +786,16 @@ fn place_text(thread: &ThreadReport) -> Option<String> {
     let static_address = place.static_address.unwrap_or_default();
     Some(match &place.function {
         Some(function) => format!(
-            "at {} in {module} ({static_address:#x})  [{}]",
+            "at {} in {module} ({static_address:#x})  [{}{}]",
             function_text(function),
             match function.source {
                 NameSource::ElfSymbols => "elf symbols",
                 NameSource::Project => "project",
+            },
+            if function.name_left_out {
+                ", name left out"
+            } else {
+                ""
             }
         ),
         None => format!("at {static_address:#x} in {module}  [no name]"),

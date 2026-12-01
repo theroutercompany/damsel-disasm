@@ -284,8 +284,14 @@ pub const FUNCTION_NAME_BUDGET: u64 = 64 << 20;
 /// whose name was left out at that limit.
 pub fn names_left_out_note(count: usize) -> String {
     format!(
-        "{count} function names left out: the names of one snapshot are limited to {} MiB in all; those threads show the function's address",
-        FUNCTION_NAME_BUDGET >> 20
+        "{count} function {} left out: the names of one snapshot are limited to {} MiB in all; {} the function's address",
+        if count == 1 { "name" } else { "names" },
+        FUNCTION_NAME_BUDGET >> 20,
+        if count == 1 {
+            "that thread shows"
+        } else {
+            "those threads show"
+        },
     )
 }
 
@@ -479,7 +485,7 @@ fn place(
                 |(name, address, offset)| {
                     let name = placing.name(name);
                     FunctionName {
-                        name_left_out: false,
+                        name_left_out: name.is_none(),
                         name,
                         address,
                         offset,
