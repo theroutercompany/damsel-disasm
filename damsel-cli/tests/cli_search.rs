@@ -381,3 +381,334 @@ fn f19_search_finds_comments_and_tags_only_when_asked() {
     let rows = search_rows(project, "needle", &[]);
     assert!(rows.as_array().unwrap().is_empty(), "{rows}");
 }
+
+// ---------------------------------------------------------------------------
+// Readable names. The C++ tests never use the tools of the host: `PATH` is
+// set to a directory that holds only a fake demangler written by the test,
+// or to an empty directory.
+// ---------------------------------------------------------------------------
+
+/// Fake demangler: logs each run and each input line, maps `_Z3fooi` and
+/// `_Z3barv`, echoes every other line. `after` runs after the loop.
+#[cfg(unix)]
+const FAKE_DEMANGLER: &str = r#"#!/bin/sh
+printf 'run\n' >> '@LOG@/runs'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '@LOG@/stdin'
+  case "$line" in
+    _Z3fooi) printf '%s\n' 'foo(int)' ;;
+    _Z3barv) printf '%s\n' 'bar()' ;;
+    *) printf '%s\n' "$line" ;;
+  esac
+done
+@AFTER@
+"#;
+
+#[cfg(unix)]
+struct FakeTools {
+    path: PathBuf,
+    log: PathBuf,
+}
+
+#[cfg(unix)]
+impl FakeTools {
+    fn new(name: &str) -> Self {
+        let root = scratch_dir(name);
+        let path = root.join("bin");
+        let log = root.join("log");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::create_dir_all(&log).unwrap();
+        Self { path, log }
+    }
+
+    fn install(&self, tool: &str, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let file = self.path.join(tool);
+        let script = script.replace("@LOG@", self.log.to_str().unwrap());
+        std::fs::write(&file, script).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn demangler(&self, tool: &str, after: &str) {
+        self.install(tool, &FAKE_DEMANGLER.replace("@AFTER@", after));
+    }
+
+    fn runs(&self) -> usize {
+        std::fs::read_to_string(self.log.join("runs"))
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    }
+
+    fn stdin_lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = std::fs::read_to_string(self.log.join("stdin"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        lines.sort();
+        lines
+    }
+}
+
+fn run_with_path(path: &Path, args: &[&str]) -> std::process::Output {
+    damsel()
+        .env("PATH", path)
+        .env_remove("DAMSEL_DEMANGLE_TIMEOUT_MS")
+        .args(args)
+        .output()
+        .expect("run damsel")
+}
+
+fn json_with_path(path: &Path, args: &[&str]) -> Value {
+    let out = run_with_path(path, args);
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("stdout is JSON")
+}
+
+fn rename(project: &str, function: &str, new_name: &str) {
+    damsel()
+        .args(["annotate", project, "--function", function, "--rename"])
+        .arg(new_name)
+        .assert()
+        .success();
+}
+
+fn row_at<'a>(rows: &'a Value, address: &str) -> &'a Value {
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["address"] == address)
+        .unwrap_or_else(|| panic!("row at {address}: {rows}"))
+}
+
+fn analyzed_copy(fixture: &str, name: &str) -> PathBuf {
+    let dir = scratch_dir(name);
+    let target = dir.join(fixture);
+    std::fs::copy(repo_root().join("fixtures/bin").join(fixture), &target).unwrap();
+    damsel().arg("analyze").arg(&target).assert().success();
+    target
+}
+
+// ---------------------------------------------------------------------------
+// CLI-F09: display_name in JSON rows
+// ---------------------------------------------------------------------------
+
+#[test]
+fn f09_json_rows_carry_display_name_unless_raw_names() {
+    let no_tool = scratch_dir("f09-empty-path");
+
+    // A name nothing demangles: display_name is the same text.
+    let target = analyzed_fixture("f09");
+    let project = target.to_str().unwrap();
+    let body = json_with_path(&no_tool, &["--format", "json", "functions", project]);
+    for row in body["functions"].as_array().unwrap() {
+        assert_eq!(row["display_name"], row["name"], "{row}");
+    }
+    let body = json_with_path(
+        &no_tool,
+        &["--format", "json", "functions", project, "--raw-names"],
+    );
+    for row in body["functions"].as_array().unwrap() {
+        assert!(row.get("display_name").is_none(), "{row}");
+    }
+    let body = json_with_path(&no_tool, &["--format", "json", "search", project, "_main"]);
+    assert_eq!(body["results"][0]["display_name"], "_main");
+    let body = json_with_path(
+        &no_tool,
+        &["--format", "json", "search", project, "_main", "--raw-names"],
+    );
+    assert!(body["results"][0].get("display_name").is_none());
+    assert_eq!(body["results"][0]["name"], "_main");
+
+    // A row without a name: display_name is null.
+    let target = analyzed_copy("arm64-stripped", "f09-stripped");
+    let body = json_with_path(
+        &no_tool,
+        &["--format", "json", "functions", target.to_str().unwrap()],
+    );
+    let unnamed = body["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"].is_null())
+        .expect("an unnamed function");
+    assert!(unnamed.as_object().unwrap().contains_key("display_name"));
+    assert!(unnamed["display_name"].is_null());
+
+    // Swift names: the in-tree demangler, as the text output already shows.
+    let target = analyzed_copy("swift-sample", "f09-swift");
+    let project = target.to_str().unwrap();
+    let body = json_with_path(&no_tool, &["--format", "json", "functions", project]);
+    let swift = body["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "_$s17DamselSwiftSample9publicAddyS2iF")
+        .expect("publicAdd listed");
+    assert_eq!(swift["display_name"], "DamselSwiftSample.publicAdd");
+    // --raw-names turns the Swift text form off too.
+    let out = run_with_path(&no_tool, &["functions", project, "--raw-names"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("_$s17DamselSwiftSample9publicAddyS2iF"), "{text}");
+    assert!(!text.contains("DamselSwiftSample.publicAdd"), "{text}");
+}
+
+// ---------------------------------------------------------------------------
+// CLI-F10: C++ names through llvm-cxxfilt / c++filt on PATH
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn f10_cxx_names_demangle_through_one_tool_run() {
+    let target = analyzed_fixture("f10");
+    let project = target.to_str().unwrap();
+    let helper = function_address(project, "_helper");
+    let exported = function_address(project, "_exported_sum");
+    // Mach-O form (one more underscore) and the plain Itanium form.
+    rename(project, "_helper", "__Z3fooi");
+    rename(project, "_exported_sum", "_Z3barv");
+
+    let tools = FakeTools::new("f10-tools");
+    tools.demangler("llvm-cxxfilt", "");
+    // llvm-cxxfilt comes first; this one must not be used.
+    tools.install("c++filt", "#!/bin/sh\nwhile IFS= read -r line; do echo WRONG; done\n");
+
+    let out = run_with_path(&tools.path, &["functions", project]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("foo(int)"), "{text}");
+    assert!(text.contains("bar()"), "{text}");
+    assert!(!text.contains("__Z3fooi"), "{text}");
+    assert!(!text.contains("WRONG"), "{text}");
+    assert_eq!(tools.runs(), 1, "one tool run per command");
+    // The extra Mach-O underscore is stripped before sending.
+    assert_eq!(tools.stdin_lines(), ["_Z3barv", "_Z3fooi"]);
+
+    let body = json_with_path(&tools.path, &["--format", "json", "functions", project]);
+    assert_eq!(row_at(&body["functions"], &helper)["display_name"], "foo(int)");
+    assert_eq!(row_at(&body["functions"], &helper)["name"], "__Z3fooi");
+    assert_eq!(row_at(&body["functions"], &exported)["display_name"], "bar()");
+    assert_eq!(tools.runs(), 2);
+
+    // --raw-names: raw names, and the tool is not run.
+    let out = run_with_path(&tools.path, &["functions", project, "--raw-names"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("__Z3fooi"), "{text}");
+    assert!(!text.contains("foo(int)"), "{text}");
+    assert_eq!(tools.runs(), 2);
+
+    // c++filt is used when llvm-cxxfilt is absent.
+    let only_cxxfilt = FakeTools::new("f10-cxxfilt");
+    only_cxxfilt.demangler("c++filt", "");
+    let out = run_with_path(&only_cxxfilt.path, &["functions", project]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("foo(int)"));
+    assert_eq!(only_cxxfilt.runs(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn f10_falls_back_to_raw_names_when_the_tool_is_missing_or_fails() {
+    let target = analyzed_fixture("f10-fallback");
+    let project = target.to_str().unwrap();
+    rename(project, "_helper", "__Z3fooi");
+
+    let no_tool = scratch_dir("f10-empty-path");
+    let baseline = run_with_path(&no_tool, &["functions", project]);
+    assert!(baseline.status.success());
+    let baseline_text = String::from_utf8_lossy(&baseline.stdout).into_owned();
+    assert!(baseline_text.contains("__Z3fooi"), "{baseline_text}");
+    assert!(baseline.stderr.is_empty());
+
+    let cases = [
+        ("f10-fails", "exit 1"),
+        ("f10-extra-line", "printf 'extra\\n'"),
+        ("f10-slow", "exec /bin/sleep 30"),
+    ];
+    for (name, after) in cases {
+        let tools = FakeTools::new(name);
+        tools.demangler("c++filt", after);
+        let started = std::time::Instant::now();
+        let out = damsel()
+            .env("PATH", &tools.path)
+            .env("DAMSEL_DEMANGLE_TIMEOUT_MS", "500")
+            .args(["functions", project])
+            .output()
+            .unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{name}");
+        assert_eq!(out.status.code(), baseline.status.code(), "{name}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            baseline_text,
+            "{name}: raw names, nothing else on stdout"
+        );
+        assert_eq!(tools.runs(), 1, "{name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn f10_only_printable_non_space_names_are_sent() {
+    let target = analyzed_fixture("f10-printable");
+    let project = target.to_str().unwrap();
+    rename(project, "_helper", "_Z3foo i");
+    rename(project, "_exported_sum", "_Z3bar\tv");
+    rename(project, "_main", "_Z1x\n_Z3barv");
+    rename(project, "__mh_execute_header", "__Z3fooi");
+
+    let tools = FakeTools::new("f10-printable-tools");
+    tools.demangler("llvm-cxxfilt", "");
+    let body = json_with_path(&tools.path, &["--format", "json", "functions", project]);
+    assert_eq!(tools.stdin_lines(), ["_Z3fooi"]);
+    for row in body["functions"].as_array().unwrap() {
+        if row["name"] == "__Z3fooi" {
+            assert_eq!(row["display_name"], "foo(int)");
+        } else {
+            assert_eq!(row["display_name"], row["name"], "{row}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLI-F18: search matches display names
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn f18_search_matches_raw_and_display_names() {
+    let target = analyzed_fixture("f18");
+    let project = target.to_str().unwrap();
+    rename(project, "_helper", "__Z3fooi");
+    rename(project, "_exported_sum", "_Afoo(int)");
+
+    let tools = FakeTools::new("f18-tools");
+    tools.demangler("llvm-cxxfilt", "");
+    let search = |path: &Path, query: &str, extra: &[&str]| {
+        let mut args = vec!["--format", "json", "search", project, query, "--kind", "function"];
+        args.extend_from_slice(extra);
+        json_with_path(path, &args)["results"].clone()
+    };
+
+    // `__Z3fooi` matches through its display name, exactly (rank 0), so it
+    // comes before the substring match `_Afoo(int)` (rank 2).
+    let rows = search(&tools.path, "foo(int)", &[]);
+    assert_eq!(names(&rows, "name"), ["__Z3fooi", "_Afoo(int)"], "{rows}");
+    assert_eq!(rows[0]["display_name"], "foo(int)");
+    assert_eq!(tools.runs(), 1, "one tool run per search");
+
+    let rows = search(&tools.path, "FOO(", &["-i"]);
+    assert_eq!(names(&rows, "name"), ["_Afoo(int)", "__Z3fooi"], "{rows}");
+
+    // --raw-names matches raw names only, and does not run the tool.
+    let rows = search(&tools.path, "foo(int)", &["--raw-names"]);
+    assert_eq!(names(&rows, "name"), ["_Afoo(int)"], "{rows}");
+    assert_eq!(tools.runs(), 2);
+
+    // Without a tool the raw name is all there is.
+    let no_tool = scratch_dir("f18-empty-path");
+    let rows = search(&no_tool, "foo(int)", &[]);
+    assert_eq!(names(&rows, "name"), ["_Afoo(int)"], "{rows}");
+}
