@@ -16,6 +16,7 @@ damsel-macho = { path = "../damsel-macho" }
 damsel-decomp = { path = "../damsel-decomp" }
 damsel-recon-catalog = { path = "../damsel-recon-catalog" }
 damsel-elf = { path = "../damsel-elf" }
+damsel-observe = { path = "../damsel-observe" }
 damsel-project = { path = "../damsel-project" }
 regex.workspace = true
 regex-syntax.workspace = true
@@ -25,8 +26,14 @@ serde_json.workspace = true
 tokio.workspace = true
 webbrowser.workspace = true
 
+# `lgetxattr`, to tell a directory with an ACL (`observe`): std has no
+# call for extended attributes, and libc is already in the lock file.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 assert_cmd.workspace = true
 insta.workspace = true
 predicates.workspace = true
+rusqlite.workspace = true
 serde_json.workspace = true

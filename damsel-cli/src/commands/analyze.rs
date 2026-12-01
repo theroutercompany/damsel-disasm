@@ -708,7 +708,9 @@ fn handle_analyze_elf(
         println!(
             "  arch        = {} (ELF, {})",
             image.architecture,
-            if image.is_position_independent {
+            if image.is_relocatable {
+                "object file"
+            } else if image.is_position_independent {
                 "PIE"
             } else {
                 "static"

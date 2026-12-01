@@ -21,6 +21,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 const SHUTDOWN_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 mod image;
+#[cfg(test)]
+mod project_image_tests;
+mod project_images;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_JS: &str = include_str!("../ui/app.js");
@@ -58,6 +61,8 @@ struct AppState {
     /// The `project` member of the session answer: the project the server
     /// was started with, or null.
     project: Arc<serde_json::Value>,
+    /// The loaded binaries of the projects the server is not bound to.
+    project_images: Arc<project_images::ProjectImages>,
 }
 
 /// Uploaded images, bounded by count and bytes (WEB-D17). The same bytes
@@ -715,6 +720,7 @@ pub(crate) fn run(config: UiConfig) -> Result<(), CliRunError> {
     let state = AppState {
         store: Arc::new(store),
         project: Arc::new(project),
+        project_images: Arc::new(project_images::ProjectImages::new()),
     };
     // The watcher starts here, outside any runtime and before the URL is
     // printed, so a signal sent as soon as the URL appears is handled.
@@ -1118,25 +1124,31 @@ async fn favicon() -> Response {
 ///
 /// For a project analysed from an ELF the function is `0x` and an address,
 /// the current name of a function of the project, or a symbol of the
-/// image; see `elf_project_function` for where it ends.
+/// image; see `elf_project_function` for where it ends. For a Mach-O
+/// project it is `0x` and an address or a symbol of the image; see
+/// `MachoFunction` for where it ends.
 async fn project_pseudocode(
     State(state): State<AppState>,
     Path((project_id, function)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
     require_project(&project_id)?;
-    if let Some(lifted) = elf_project_function(&state, &project_id, &function)? {
-        let pseudocode = damsel_decomp::render_pseudocode(&lifted, Some(&function));
-        return Ok(Json(json!({
-            "function": function,
-            "unknown_count": lifted.unknown_count,
-            "lines": pseudocode_lines(&pseudocode),
-        }))
-        .into_response());
-    }
-    let project_dir = std::path::PathBuf::from(&project_id);
-    let image = crate::load_project_image(&project_dir).map_err(ApiError::from)?;
-    check_macho_function(&image, project_function_target(&function))?;
-    let decompiled = crate::decompile_project_function(&image, &function).map_err(|error| {
+    let image = project_image(&state, &project_id)?;
+    let image = match &*image {
+        ServedImage::MachO(image) => image,
+        ServedImage::Elf(image) => {
+            let lifted = elf_project_function(image, &project_id, &function)?;
+            let pseudocode = damsel_decomp::render_pseudocode(&lifted, Some(&function));
+            return Ok(Json(json!({
+                "function": function,
+                "unknown_count": lifted.unknown_count,
+                "lines": pseudocode_lines(&pseudocode),
+            }))
+            .into_response());
+        }
+    };
+    let sized = MachoFunction::new(image, project_function_target(&function), Some(&project_id))?;
+    let sized = fit_macho_function(image, sized)?;
+    let decompiled = sized.decompile(image, &function).map_err(|error| {
         let status = if matches!(error.code, "function_not_found" | "symbol_not_found") {
             StatusCode::NOT_FOUND
         } else {
@@ -1184,17 +1196,15 @@ fn lift_failure(error: CliRunError) -> ApiError {
     }
 }
 
-/// The ELF image of a project: the bound project's image, which the server
-/// holds, or the project's file loaded now. `None` for a project that was
-/// not analysed from an ELF.
-fn project_elf(
-    state: &AppState,
-    project_id: &str,
-) -> Result<Option<Arc<ServedImage>>, CliRunError> {
-    if let Some(bound) = bound_image(state, project_id) {
-        return Ok(matches!(*bound, ServedImage::Elf(_)).then_some(bound));
+/// The image of a project, for the routes that read its binary: the bound
+/// project's image, which the server holds for its life, or the image of
+/// the project's file, which the server keeps while the file stays what it
+/// was (`project_images`). The error is that of loading the file.
+fn project_image(state: &AppState, project_id: &str) -> Result<Arc<ServedImage>, CliRunError> {
+    match bound_image(state, project_id) {
+        Some(bound) => Ok(bound),
+        None => state.project_images.image(project_id),
     }
-    Ok(ServedImage::elf_of_project(std::path::Path::new(project_id))?.map(Arc::new))
 }
 
 /// The image of the project the server is bound to, if `project_id` is
@@ -1208,8 +1218,7 @@ fn bound_image(state: &AppState, project_id: &str) -> Option<Arc<ServedImage>> {
 }
 
 /// For a project analysed from an ELF: the function a project route's
-/// `{function}` names, lifted. `None` for any other project, which the
-/// caller serves from the Mach-O image.
+/// `{function}` names, lifted.
 ///
 /// The function is the current name of a function of the project, else
 /// `0x` and an address, else a defined symbol of the image. It ends with
@@ -1217,16 +1226,10 @@ fn bound_image(state: &AppState, project_id: &str) -> Option<Arc<ServedImage>> {
 /// its section; see `image::elf_function`, also for a function over the
 /// limits. An unknown name is a 404 `function_not_found`.
 fn elf_project_function(
-    state: &AppState,
+    image: &damsel_elf::ElfImage,
     project_id: &str,
     selector: &str,
-) -> Result<Option<damsel_decomp::IrFunction>, ApiError> {
-    let Some(image) = project_elf(state, project_id)? else {
-        return Ok(None);
-    };
-    let ServedImage::Elf(image) = &*image else {
-        return Ok(None);
-    };
+) -> Result<damsel_decomp::IrFunction, ApiError> {
     let store = project_store(project_id)?;
     let functions = damsel_project::function_summaries(&store).map_err(store_failure)?;
     let named = functions
@@ -1248,7 +1251,18 @@ fn elf_project_function(
     // starts are those of `decompile --all`: a function with a name or
     // with a stored bound.
     let bounds = stored_bounds(&store)?;
-    let bound = bounds.get(&start).map(|end| {
+    let bound = bound_and_next_start(&functions, &bounds, start);
+    image::elf_function(image, start, bound).map_err(lift_failure)
+}
+
+/// The stored bound of the function at `start`, if it has one: its
+/// exclusive end, and the next function start above `start`, if any.
+fn bound_and_next_start(
+    functions: &[damsel_project::FunctionSummary],
+    bounds: &std::collections::BTreeMap<u64, u64>,
+    start: u64,
+) -> Option<(u64, Option<u64>)> {
+    bounds.get(&start).map(|end| {
         let next = functions
             .iter()
             .filter(|function| function.name.is_some())
@@ -1257,10 +1271,20 @@ fn elf_project_function(
             .filter(|address| *address > start)
             .min();
         (*end, next)
-    });
-    image::elf_function(image, start, bound)
-        .map(Some)
-        .map_err(lift_failure)
+    })
+}
+
+/// `bound_and_next_start` for the function at `start` of a project. The
+/// starts are those of `elf_project_function`: a function with a name or
+/// with a stored bound.
+fn project_bound(project_id: &str, start: u64) -> Result<Option<(u64, Option<u64>)>, ApiError> {
+    let store = project_store(project_id)?;
+    let bounds = stored_bounds(&store)?;
+    if !bounds.contains_key(&start) {
+        return Ok(None);
+    }
+    let functions = damsel_project::function_summaries(&store).map_err(store_failure)?;
+    Ok(bound_and_next_start(&functions, &bounds, start))
 }
 
 /// The stored bounds of a project's functions: the exclusive end by start
@@ -1295,22 +1319,17 @@ async fn project_cfg(
     Path((project_id, function)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
     require_project(&project_id)?;
-    if let Some(lifted) = elf_project_function(&state, &project_id, &function)? {
-        return Ok(Json(cfg_payload(&function, &lifted)).into_response());
-    }
-    let project_dir = std::path::PathBuf::from(&project_id);
-    let image = crate::load_project_image(&project_dir).map_err(ApiError::from)?;
-    check_macho_function(&image, project_function_target(&function))?;
-    let request = damsel_core::DisassemblyRequestV2 {
-        target: project_function_target(&function),
-        range: None,
-        limit: damsel_core::DisassemblyLimit::Unlimited,
-        options: damsel_core::DisassemblyOptions {
-            include_annotations: false,
-            include_value_flow: false,
-        },
+    let image = project_image(&state, &project_id)?;
+    let image = match &*image {
+        ServedImage::MachO(image) => image,
+        ServedImage::Elf(image) => {
+            let lifted = elf_project_function(image, &project_id, &function)?;
+            return Ok(Json(cfg_payload(&function, &lifted)).into_response());
+        }
     };
-    let result = damsel_macho::disassemble_v2(&image, &request)
+    let sized = MachoFunction::new(image, project_function_target(&function), Some(&project_id))?;
+    let sized = fit_macho_function(image, sized)?;
+    let result = damsel_macho::disassemble_v2(image, &sized.request(None))
         .map_err(|_| ApiError::not_found("function_not_found", function.clone()))?;
     if result.instructions.is_empty() {
         return Err(ApiError::not_found("function_not_found", function));
@@ -1330,29 +1349,209 @@ fn project_function_target(function: &str) -> damsel_core::DisassemblyTarget {
         .unwrap_or_else(|| damsel_core::DisassemblyTarget::Symbol(function.to_string()))
 }
 
+/// The function of a Mach-O image that a target of the pseudocode and cfg
+/// routes names, and where it ends.
+///
+/// 1. A symbol: the engine's window for the symbol (`disassemble_v2`): its
+///    size, else up to the next defined symbol of its section, else to the
+///    end of the section.
+/// 2. An address where a defined symbol starts: that same window (see
+///    `macho_symbol_window`), so a function is the same by its name and by
+///    its start address. A stored bound is not asked: a bound of an older
+///    analysis ends at the first return.
+/// 3. In a project, any other address where a function with a stored
+///    bound starts: as on ELF (`image::elf_function`), at the next
+///    function start or the end of the section, or at the end of the
+///    bound if that is further; and at the end of the bound where the
+///    function is over the limits that way (`fit_macho_function`).
+/// 4. Any other address: the engine's window for an address, the rest of
+///    its section.
+struct MachoFunction {
+    target: damsel_core::DisassemblyTarget,
+    /// The symbol that starts at an address target (2): the name the
+    /// function's pseudocode is rendered with.
+    symbol: Option<String>,
+    /// The length in bytes of a function the server sizes itself (2, 3).
+    /// Without it the engine's window for the target applies (1, 4).
+    length: Option<u64>,
+    /// The length to the end of a stored bound that ends before `length`
+    /// does (3).
+    bound_length: Option<u64>,
+}
+
+impl MachoFunction {
+    /// The function `target` names; `project_id` for a project route.
+    fn new(
+        image: &BinaryImage,
+        target: damsel_core::DisassemblyTarget,
+        project_id: Option<&str>,
+    ) -> Result<Self, ApiError> {
+        let mut function = Self {
+            target,
+            symbol: None,
+            length: None,
+            bound_length: None,
+        };
+        let damsel_core::DisassemblyTarget::Address(start) = function.target else {
+            return Ok(function);
+        };
+        let Some(section) = image.containing_section(start) else {
+            return Ok(function);
+        };
+        if let Some((symbol, length)) = macho_symbol_window(image, section, start) {
+            function.symbol = Some(symbol.name.clone());
+            function.length = Some(length);
+        } else if let Some(project_id) = project_id
+            && let Some((bound_end, next_start)) = project_bound(project_id, start)?
+        {
+            let section_end = section.address.saturating_add(section.size);
+            let end = bound_end.max(next_start.map_or(section_end, |next| next.min(section_end)));
+            function.length = Some(end.saturating_sub(start));
+            function.bound_length = (bound_end < end).then(|| bound_end.saturating_sub(start));
+        }
+        Ok(function)
+    }
+
+    /// The start and the length in bytes of a function the server sizes
+    /// itself.
+    fn window(&self) -> Option<(u64, usize)> {
+        match (&self.target, self.length) {
+            (damsel_core::DisassemblyTarget::Address(start), Some(length)) => {
+                Some((*start, usize::try_from(length).unwrap_or(usize::MAX)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The function decompiled as the decompile command does it: its
+    /// pseudocode, or the error of the command. `selector` is what the
+    /// request names the function with.
+    ///
+    /// A function the server sizes itself is decoded in its window only,
+    /// under the name of its symbol if it has one, also where the window
+    /// does not decode: a window shorter than an instruction is no
+    /// function, by its start address as by its name. The engine's window
+    /// for the address is the rest of the section, which nothing has
+    /// checked against the limits.
+    fn decompile(
+        &self,
+        image: &BinaryImage,
+        selector: &str,
+    ) -> Result<crate::commands::decompile::DecompiledFunction, CliRunError> {
+        match self.window() {
+            Some((start, length)) => crate::decompile_project_window(
+                image,
+                start,
+                length,
+                self.symbol.as_deref().unwrap_or(selector),
+            ),
+            None => crate::decompile_project_function(image, selector),
+        }
+    }
+
+    /// The engine request that decodes the function, without annotations;
+    /// with `cap`, at most that many instructions of it.
+    fn request(&self, cap: Option<usize>) -> damsel_core::DisassemblyRequestV2 {
+        let limit = match (self.window(), cap) {
+            // The engine takes four bytes for an instruction where it
+            // turns a count into a window, too.
+            (Some((_, length)), Some(cap)) => {
+                damsel_core::DisassemblyLimit::Bytes(length.min(cap.saturating_mul(4)))
+            }
+            (Some((_, length)), None) => damsel_core::DisassemblyLimit::Bytes(length),
+            (None, Some(cap)) => damsel_core::DisassemblyLimit::Instructions(cap),
+            (None, None) => damsel_core::DisassemblyLimit::Unlimited,
+        };
+        damsel_core::DisassemblyRequestV2 {
+            target: self.target.clone(),
+            range: None,
+            limit,
+            options: damsel_core::DisassemblyOptions {
+                include_annotations: false,
+                include_value_flow: false,
+            },
+        }
+    }
+}
+
+/// A defined symbol that starts at `start`, an address of `section`, and
+/// the length in bytes of the engine's window for a symbol there (see
+/// `damsel_macho::disassemble_v2`): its size, else up to the next defined
+/// symbol of the section, else to the end of the section, and never past
+/// the end of the section. Of several symbols at `start`, the first of the
+/// symbol table with a size, else the first. `None` where no defined
+/// symbol starts at `start`.
+fn macho_symbol_window<'a>(
+    image: &'a BinaryImage,
+    section: &damsel_core::Section,
+    start: u64,
+) -> Option<(&'a damsel_core::Symbol, u64)> {
+    let mut at_start = image
+        .symbols()
+        .iter()
+        .filter(|symbol| symbol.defined && symbol.address == start);
+    let first = at_start.next()?;
+    let symbol = match first.size {
+        0 => at_start.find(|symbol| symbol.size > 0).unwrap_or(first),
+        _ => first,
+    };
+    let section_end = section.address.saturating_add(section.size);
+    let end = match symbol.size {
+        0 => {
+            let section_name = section.full_name();
+            let mut next = section_end;
+            for candidate in image.symbols() {
+                if candidate.defined
+                    && candidate.address > start
+                    && candidate.address < next
+                    && image
+                        .containing_section(candidate.address)
+                        .is_some_and(|section| section.full_name() == section_name)
+                {
+                    next = candidate.address;
+                }
+            }
+            next
+        }
+        size => start.saturating_add(size).min(section_end),
+    };
+    Some((symbol, end.saturating_sub(start)))
+}
+
 /// Refuse a Mach-O function over the limits of `image::lift_within_limits`
 /// with `function_too_large`, before a route lifts and renders it (#277).
 /// The decode stops one instruction past the limit. `Ok(true)` is a
 /// function that decodes and is inside the limits. A target that does
 /// not decode is `Ok(false)`: the route answers its own error for it.
-fn check_macho_function(
-    image: &BinaryImage,
-    target: damsel_core::DisassemblyTarget,
-) -> Result<bool, ApiError> {
-    let request = damsel_core::DisassemblyRequestV2 {
-        target,
-        range: None,
-        limit: damsel_core::DisassemblyLimit::Instructions(image::MAX_FUNCTION_INSTRUCTIONS + 1),
-        options: damsel_core::DisassemblyOptions {
-            include_annotations: false,
-            include_value_flow: false,
-        },
-    };
+fn check_macho_function(image: &BinaryImage, function: &MachoFunction) -> Result<bool, ApiError> {
+    let request = function.request(Some(image::MAX_FUNCTION_INSTRUCTIONS + 1));
     match damsel_macho::disassemble_v2(image, &request) {
         Ok(result) => image::lift_within_limits(image.architecture(), &result.instructions)
             .map(|_| !result.instructions.is_empty())
             .map_err(lift_failure),
         Err(_) => Ok(false),
+    }
+}
+
+/// `check_macho_function` for a function that is cut at the end of its
+/// stored bound where it is over the limits and the bound ends earlier,
+/// as on ELF: a function that may be cut is better than none. Returns the
+/// function as the route decodes it. A function that does not decode is
+/// returned too: the route answers its own error for it.
+fn fit_macho_function(
+    image: &BinaryImage,
+    mut function: MachoFunction,
+) -> Result<MachoFunction, ApiError> {
+    match check_macho_function(image, &function) {
+        Err(error) if error.error.code == "function_too_large" => {
+            let Some(bound_length) = function.bound_length.take() else {
+                return Err(error);
+            };
+            function.length = Some(bound_length);
+            check_macho_function(image, &function)?;
+            Ok(function)
+        }
+        checked => checked.map(|_| function),
     }
 }
 
@@ -1757,11 +1956,7 @@ async fn project_strings(
     let image = if page.is_empty() {
         None
     } else {
-        bound_image(&state, &project_id).or_else(|| {
-            ServedImage::from_project(std::path::Path::new(&project_id))
-                .ok()
-                .map(Arc::new)
-        })
+        project_image(&state, &project_id).ok()
     };
     let strings: Vec<_> = page
         .iter()
@@ -2422,8 +2617,9 @@ const MAX_RESOLVE_EXPR_BYTES: usize = 1024;
 /// functions route), and the image for the segments and sections, which
 /// the store does not hold in a form that needs no scan of all facts. The
 /// bound project's image is already loaded; any other project's binary is
-/// loaded for the request, like the pseudocode route does. The route
-/// writes nothing and does not open the navigation index.
+/// loaded once and kept while its file stays what it was, as for the
+/// pseudocode route (`project_image`). The route writes nothing and does
+/// not open the navigation index.
 async fn project_resolve(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
@@ -2534,12 +2730,8 @@ fn resolve_number(text: &str) -> Option<u64> {
     u64::from_str_radix(digits, radix).ok()
 }
 
-/// The image of a project for the resolve route: the bound project's
-/// image, which the server holds, or the project's binary loaded now.
+/// The image of a project for the resolve route, with the route's errors.
 fn resolve_image(state: &AppState, project_id: &str) -> Result<Arc<ServedImage>, ApiError> {
-    if let Some(image) = bound_image(state, project_id) {
-        return Ok(image);
-    }
     // The store opened but its binary cannot be read.
     let failure = |error: CliRunError| {
         let status = if error.code == "project_not_found" {
@@ -2552,9 +2744,7 @@ fn resolve_image(state: &AppState, project_id: &str) -> Result<Arc<ServedImage>,
             error: error.to_error_response(),
         }
     };
-    ServedImage::from_project(std::path::Path::new(project_id))
-        .map(Arc::new)
-        .map_err(failure)
+    project_image(state, project_id).map_err(failure)
 }
 
 /// The address a name stands for, or `None` for a name the project does
@@ -3141,11 +3331,14 @@ async fn symbol_suggestions(
 ///
 /// For an ELF image the function ends with its symbol, and `window.from`
 /// tells which symbol is meant when several addresses have the name; see
-/// `image::elf_target_function`.
+/// `image::elf_target_function`. For a Mach-O image see `MachoFunction`.
+///
+/// Returns the function, and for a Mach-O address where a symbol starts
+/// the name of that symbol: the function's name in its pseudocode.
 fn lift_image_function(
     stored: &StoredImageHandle,
     request: &DisasmApiRequest,
-) -> Result<damsel_decomp::IrFunction, ApiError> {
+) -> Result<(damsel_decomp::IrFunction, Option<String>), ApiError> {
     let image = match &*stored.image {
         ServedImage::MachO(image) => image,
         ServedImage::Elf(image) => {
@@ -3155,6 +3348,7 @@ fn lift_image_function(
                 &request.target.value,
                 request.window.from,
             )
+            .map(|lifted| (lifted, None))
             .map_err(lift_failure);
         }
     };
@@ -3178,32 +3372,36 @@ fn lift_image_function(
             .map(damsel_core::DisassemblyTarget::Address),
         None => Some(damsel_core::DisassemblyTarget::Symbol(selector.clone())),
     };
-    let decodes = match checked {
-        Some(target) => check_macho_function(image, target)?,
+    let checked = match checked {
+        Some(target) => Some(MachoFunction::new(image, target, None)?),
+        None => None,
+    };
+    let decodes = match &checked {
+        Some(checked) => check_macho_function(image, checked)?,
         None => false,
     };
     if !decodes {
         // The error of the decompile command for this selector. For a
         // function that decodes inside the limits the command would only
         // render pseudocode that both routes drop.
-        crate::decompile_project_function(image, &selector).map_err(lift_failure)?;
+        match &checked {
+            Some(checked) => checked.decompile(image, &selector),
+            None => crate::decompile_project_function(image, &selector),
+        }
+        .map_err(lift_failure)?;
     }
     // Lift for the IR function: the pseudocode and the CFG need blocks.
-    let request_v2 = damsel_core::DisassemblyRequestV2 {
-        target: match request.target.kind {
-            TargetKind::Address => damsel_core::DisassemblyTarget::Address(
-                parse_address(&request.target.value).unwrap_or_default(),
-            ),
-            _ => damsel_core::DisassemblyTarget::Symbol(request.target.value.clone()),
-        },
-        range: None,
-        limit: damsel_core::DisassemblyLimit::Unlimited,
-        options: damsel_core::DisassemblyOptions {
-            include_annotations: false,
-            include_value_flow: false,
-        },
+    let target = match request.target.kind {
+        TargetKind::Address => damsel_core::DisassemblyTarget::Address(
+            parse_address(&request.target.value).unwrap_or_default(),
+        ),
+        _ => damsel_core::DisassemblyTarget::Symbol(request.target.value.clone()),
     };
-    let result = damsel_macho::disassemble_v2(image, &request_v2)
+    let sized = match checked {
+        Some(checked) if checked.target == target => checked,
+        _ => MachoFunction::new(image, target, None)?,
+    };
+    let result = damsel_macho::disassemble_v2(image, &sized.request(None))
         .map_err(|_| ApiError::not_found("function_not_found", request.target.value.clone()))?;
     if result.instructions.is_empty() {
         return Err(ApiError::not_found(
@@ -3211,7 +3409,9 @@ fn lift_image_function(
             request.target.value.clone(),
         ));
     }
-    image::lift_within_limits(image.architecture(), &result.instructions).map_err(lift_failure)
+    image::lift_within_limits(image.architecture(), &result.instructions)
+        .map(|lifted| (lifted, sized.symbol))
+        .map_err(lift_failure)
 }
 
 /// POST /api/images/{id}/decompile — pseudocode for an uploaded image
@@ -3223,8 +3423,9 @@ async fn decompile_image(
 ) -> Result<Response, ApiError> {
     let stored = lookup_image(&state, &image_id)?;
     let selector = request.target.value.clone();
-    let lifted = lift_image_function(&stored, &request)?;
-    let pseudocode = damsel_decomp::render_pseudocode(&lifted, Some(&selector));
+    let (lifted, symbol) = lift_image_function(&stored, &request)?;
+    let name = symbol.as_deref().unwrap_or(&selector);
+    let pseudocode = damsel_decomp::render_pseudocode(&lifted, Some(name));
     Ok(Json(json!({
         "function": selector,
         "unknownCount": lifted.unknown_count,
@@ -3242,7 +3443,7 @@ async fn cfg_image(
 ) -> Result<Response, ApiError> {
     let stored = lookup_image(&state, &image_id)?;
     let selector = request.target.value.clone();
-    let lifted = lift_image_function(&stored, &request)?;
+    let (lifted, _) = lift_image_function(&stored, &request)?;
     Ok(Json(cfg_payload(&selector, &lifted)).into_response())
 }
 

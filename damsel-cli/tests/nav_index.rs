@@ -795,9 +795,27 @@ fn analyze_index_failure_is_one_warning() {
     };
     assert_eq!(strip(&out.stdout), strip(&normal));
 
-    // The facts are committed; the next use builds the index.
-    damsel().arg("functions").arg(&target).assert().success();
-    assert_eq!(index_json(&target, &[])["status"], "rebuilt");
+    // The facts are committed, so a listing still answers: the same rows as
+    // a listing read from the facts alone.
+    let listing = |mode: &str| {
+        let out = damsel()
+            .arg("functions")
+            .arg(&target)
+            .args(["--format", "json"])
+            .env("DAMSEL_NAV_INDEX", mode)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{mode}: {}", error_text(&out));
+        out
+    };
+    let from_facts = listing("off");
+    let listed = listing("auto");
+    assert_eq!(listed.stdout, from_facts.stdout);
+    assert!(listed.stderr.is_empty(), "{}", error_text(&listed));
+
+    // A listing builds a missing index, so the index is up to date after it
+    // and `damsel index` has nothing left to rebuild.
+    assert_eq!(index_json(&target, &[])["status"], "fresh");
     assert_index_matches_store(&project);
 }
 

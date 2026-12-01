@@ -677,6 +677,8 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(commandMenuItem(.togglePseudocodeSplit, action: #selector(togglePseudocodeSplit(_:))))
         menu.addItem(commandMenuItem(.toggleSymbolLabels, action: #selector(toggleSymbolLabels(_:))))
         menu.addItem(commandMenuItem(.followSelection, action: #selector(toggleFollowSelection(_:))))
+        menu.addItem(.separator())
+        menu.addItem(commandMenuItem(.showStrings, action: #selector(showStrings(_:))))
         return menu
     }
 
@@ -711,6 +713,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(commandMenuItem(.showReferences, action: #selector(showReferences(_:))))
         menu.addItem(commandMenuItem(.nextReference, action: #selector(nextReference(_:))))
         menu.addItem(commandMenuItem(.previousReference, action: #selector(previousReference(_:))))
+        menu.addItem(commandMenuItem(.stringXrefs, action: #selector(showStringXrefs(_:))))
         menu.addItem(.separator())
         for commandID in [
             DamselCommandID.graphSuccessorBlock,
@@ -877,6 +880,27 @@ extension DamselWorkbenchApplication {
             return
         }
         Task { _ = await store.openSelectedGraphBlock() }
+    }
+}
+
+// MARK: - Strings navigator (MAC-F27)
+
+extension DamselWorkbenchApplication {
+    @objc private func showStrings(_ sender: Any?) {
+        guard store.commandAvailability(for: .showStrings).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        openMainWindow()
+        Task { await store.showStrings() }
+    }
+
+    @objc private func showStringXrefs(_ sender: Any?) {
+        guard store.commandAvailability(for: .stringXrefs).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.showReferencesToSelectedString() }
     }
 }
 

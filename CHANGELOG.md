@@ -37,6 +37,18 @@ GitHub prerelease conventions:
   `damsel_macho::macho_content_identity` compute the same string for a
   loaded image, so a reader can check a file against a project. Stores
   made earlier have no identity and count as unknown.
+- Live observation, first commands (Linux): `damsel observe snapshot <pid>`
+  lists the modules, threads and memory of a running process and places
+  every waiting thread in a module and a function, named by the project
+  beside the module (`<file>.damsel`, or `--project`) and otherwise by the
+  file's ELF symbols. A file that was deleted or replaced on disk is
+  reported and nothing is placed in it; a module file over 1 GiB (or past
+  4 GiB for one snapshot) is reported as over the limit and not read,
+  and the symbol tables kept for one snapshot stay within 1 GiB, the
+  function names shown within 64 MiB.
+  `damsel observe check` reports the tracing tools on `PATH`, the kernel
+  settings that limit an unprivileged user, and what they allow; inside a
+  user namespace it counts capabilities for that namespace only.
 - MCP server-side caches (stores, project images, shared-cache sessions)
   and in-process `damsel_decompile` that resolves project names — renames
   included — to addresses; repeated agent decompiles on a cache project
@@ -132,6 +144,46 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
+- Lifting arm64 or x86_64 code that ends at the top of the address space
+  (the last instruction ends at 2^64) no longer panics in a debug build
+  or wraps to address 0 in a release build. The last block ends there
+  and a conditional branch with no address after it is shown as unknown.
+- ELF object files (ET_REL, the output of `cc -c`, not linked) give a
+  usable project: every defined function is a function, and its code
+  lists, decompiles and serves. The loader lays the allocated sections
+  out as a linker would: one after another in section header order,
+  each aligned to its `sh_addralign`, from 0x1000 (a `.bss` gets
+  addresses and no bytes; a section that is not allocated keeps address
+  0). A defined symbol is at its section's address plus its value. Each
+  undefined symbol that a relocation names gets an 8-byte slot after the
+  last section (from the next multiple of 16) and is an import
+  (`dylib=<external>|...|address=<slot>`); a common symbol gets a slot
+  of its size. The call, branch and PC-relative relocations
+  (`R_X86_64_PC32`, `R_X86_64_PLT32`, `R_AARCH64_PREL32`,
+  `R_AARCH64_CALL26`, `R_AARCH64_JUMP26`, `R_AARCH64_CONDBR19`,
+  `R_AARCH64_TSTBR14`) are applied to the bytes the analysis reads, so a
+  call goes to its callee or to its external slot and `.eh_frame`
+  describes the real functions; the file on disk and its content hash
+  are unchanged. Other relocations leave their placeholder field, and
+  an instruction that holds one has no call, branch or data reference
+  (a load problem `relocations_unapplied|count=<n>` says how many): a
+  call there names no callee, never the instruction its placeholder
+  points at, and the pseudocode (x86_64 and arm64) prints the
+  instruction as `/* unknown: <mnemonic> */` and no value read from the
+  placeholder (the instruction carries a `relocation` annotation of kind
+  `unapplied`). An absolute symbol has no place in the layout (address
+  0 in the symbol list): it is no function, no label and no call
+  target. A file with more relocation entries than its size holds
+  (`relocations_over_budget|budget_entries=<n>`) or with two
+  laid-out sections over the same file bytes
+  (`object_sections_share_bytes`) has no relocation applied, and every
+  instruction of it counts as holding a placeholder.
+  `analyze` prints `(ELF, object file)` for one.
+- ELF pseudocode (`decompile`, `decompile --all`, the server's
+  decompile route) names a callee that is a function symbol of the file
+  or an object file's external, as `f();`, where it printed
+  `sub_<address>();`. `decompile` of a function of an arm64 ELF lifts
+  arm64 code; it lifted the bytes as x86_64.
 - Readable Swift names (the `swift` command, the `functions` listing)
   are now read by the Swift project's own demangler (vendored by the
   `symbolic-demangle` crate) and no longer name a different entity. The
