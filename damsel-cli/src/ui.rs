@@ -153,8 +153,31 @@ async fn project_functions(
         .get("limit")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(100);
+    // `from` and `to` ask for the functions of an address window: those
+    // that start in it, and the one that starts at or before `from`, which
+    // is the function `from` itself is in.
+    let window = match (query.get("from"), query.get("to")) {
+        (None, None) => None,
+        (from, to) => {
+            let parsed = |value: Option<&String>, default: u64| match value {
+                Some(text) => parse_address(text).ok(),
+                None => Some(default),
+            };
+            let (Some(from), Some(to)) = (parsed(from, 0), parsed(to, u64::MAX)) else {
+                return bad_request("invalid_args", "invalid `from` or `to` address");
+            };
+            let first = functions
+                .iter()
+                .map(|f| f.address)
+                .filter(|address| *address <= from)
+                .max()
+                .unwrap_or(from);
+            Some(first..=to)
+        }
+    };
     let filtered: Vec<_> = functions
         .into_iter()
+        .filter(|f| window.as_ref().is_none_or(|window| window.contains(&f.address)))
         .filter(|f| {
             query
                 .get("name")

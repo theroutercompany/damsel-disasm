@@ -16,6 +16,7 @@ if (inPage) {
       // and the new server may be bound to another project or to none.
       state.project = null;
       state.notes = new Map();
+      state.functions = [];
       forgetImage();
       restorePlace().catch(() => forgetImage());
     }
@@ -75,6 +76,9 @@ const state = {
   // The project's renames, comments and tags by function address; see
   // `noteIndex`.
   notes: new Map(),
+  // The project's functions around the listing, in address order; see
+  // `functionList`.
+  functions: [],
   imageId: null,
   fileName: null,
   architecture: null,
@@ -685,6 +689,10 @@ async function runDisasm() {
   }
 
   state.disasm = payload;
+  if (projectShown()) {
+    // The functions around the new listing; it is drawn again with them.
+    refreshNotes();
+  }
   state.selectedInstructionIndex = 0;
   // A new listing starts unfiltered, so that the place asked for shows.
   state.filter = "";
@@ -895,13 +903,18 @@ function renderDisasm() {
     return;
   }
 
+  const inProject = projectShown();
+  const functionStarts = new Set(state.functions.map((entry) => entry.address));
   data.instructions.forEach((instruction, index) => {
     if (!shown.has(index)) {
       return;
     }
+    const rowAddress = formatAddress(instruction.address);
     const lines = labelLines(
       instruction.labels,
-      projectShown() ? state.notes.get(formatAddress(instruction.address)) : undefined,
+      inProject ? state.notes.get(rowAddress) : undefined,
+      inProject && functionStarts.has(rowAddress),
+      rowAddress,
     );
     if (lines !== null) {
       const labelRow = renderLabelRow(lines);
@@ -3013,27 +3026,28 @@ function installEventHandlers() {
     }
   });
   document.addEventListener("keydown", (event) => {
+    const modal =
+      !elements.shortcutOverlay.hidden ||
+      !elements.gotoOverlay.hidden ||
+      !elements.noteOverlay.hidden;
     const { action, prefix } = shortcutAction(event.key, {
       alt: event.altKey,
       ctrl: event.ctrlKey,
       meta: event.metaKey,
       typing: isTextEntry(event.target),
       repeat: event.repeat,
-      modal:
-        !elements.shortcutOverlay.hidden ||
-        !elements.gotoOverlay.hidden ||
-        !elements.noteOverlay.hidden,
+      modal,
       prefix: state.keyPrefix,
     });
     // The undo of the platform, when no text field would take it.
     if (
-      (event.ctrlKey || event.metaKey) &&
+      event.ctrlKey !== event.metaKey &&
       !event.altKey &&
       !event.shiftKey &&
       !event.repeat &&
       event.key.toLowerCase() === "z" &&
       !isTextEntry(event.target) &&
-      elements.noteOverlay.hidden &&
+      !modal &&
       projectShown()
     ) {
       event.preventDefault();
@@ -3406,7 +3420,7 @@ function projectShown() {
 }
 
 // The annotations of a project by function address ("0x..." in lower
-// case): `{ rename, replaced: false, comments, tags }`. The newest rename
+// case): `{ rename, comments, tags }`. The newest rename
 // wins; an entry that is not an annotation of an address is left out.
 function noteIndex(annotations) {
   const index = new Map();
@@ -3442,24 +3456,39 @@ function noteIndex(annotations) {
 }
 
 // What the listing shows above a row: the names (a rename takes the place
-// of the symbols, which are kept as `replaced`), the tags and the comments.
-// Null when the row starts no symbol and has no note.
-function labelLines(labels, note) {
+// of the symbols, which are kept as `replaced`; a function the project knows
+// that has neither is named by its address), the tags and the comments.
+// Null when the row starts no symbol and no function and has no note.
+function labelLines(labels, note, functionStart = false, address = null) {
   const symbols = Array.isArray(labels)
     ? labels.filter((label) => typeof label === "string" && label !== "")
     : [];
   const rename = note?.rename ?? null;
   const comments = note?.comments ?? [];
   const tags = note?.tags ?? [];
-  if (symbols.length === 0 && rename === null && comments.length === 0 && tags.length === 0) {
+  let names = rename === null ? symbols : [rename];
+  if (names.length === 0 && (functionStart || comments.length > 0 || tags.length > 0)) {
+    const start = normalAddress(address);
+    names = start === null ? [] : [`sub_${start.slice(2)}`];
+  }
+  if (names.length === 0 && comments.length === 0 && tags.length === 0) {
     return null;
   }
-  return {
-    names: rename === null ? symbols : [rename],
-    replaced: rename === null ? [] : symbols,
-    comments,
-    tags,
-  };
+  return { names, replaced: rename === null ? [] : symbols, comments, tags };
+}
+
+// The functions of a project from the answer of its functions route, in
+// address order: `{ address, name }` with the address as "0x..." in lower
+// case. Entries the page cannot use are left out.
+function functionList(answer) {
+  const list = [];
+  for (const entry of Array.isArray(answer?.functions) ? answer.functions : []) {
+    const address = normalAddress(entry?.address);
+    if (address !== null) {
+      list.push({ address, name: typeof entry.name === "string" ? entry.name : null });
+    }
+  }
+  return list.sort((a, b) => (BigInt(a.address) < BigInt(b.address) ? -1 : 1));
 }
 
 const NOTE_LIMIT = 4096;
@@ -3484,49 +3513,85 @@ function noteRequest(kind, address, value) {
   return { body: { function: target, kind, value: text }, message: "" };
 }
 
-// The function the selected row is in: the nearest row at or above it that
-// starts a symbol or has a note.
-function noteTarget(instructions, index, notes) {
-  if (!Array.isArray(instructions) || !Number.isInteger(index)) {
+// The function the selected row is in: the last function of the project
+// that starts at or before the row. Its name is the one the listing shows.
+// Null when the project knows no function there.
+function noteTarget(instructions, index, notes, functions) {
+  if (
+    !Array.isArray(instructions) ||
+    !Array.isArray(functions) ||
+    !Number.isInteger(index) ||
+    index < 0 ||
+    index >= instructions.length
+  ) {
     return null;
   }
-  for (let at = Math.min(index, instructions.length - 1); at >= 0; at -= 1) {
-    const address = formatAddress(instructions[at]?.address);
-    if (address === "n/a") {
-      continue;
-    }
-    const lines = labelLines(instructions[at].labels, notes.get(address));
-    if (lines !== null && lines.names.length > 0) {
-      return { address, name: lines.names[0] };
-    }
+  const row = normalAddress(formatAddress(instructions[index]?.address));
+  if (row === null) {
+    return null;
   }
-  return null;
+  let found = null;
+  for (const entry of functions) {
+    if (BigInt(entry.address) > BigInt(row)) {
+      break;
+    }
+    found = entry;
+  }
+  if (found === null) {
+    return null;
+  }
+  const start = instructions.find(
+    (instruction) => normalAddress(formatAddress(instruction?.address)) === found.address,
+  );
+  const lines = labelLines(start?.labels, notes.get(found.address), true, found.address);
+  // The start may be above the listing: then the project's name for it.
+  const name = start === undefined && found.name !== null ? found.name : lines.names[0];
+  return { address: found.address, name };
 }
 
 function projectAnnotationsUrl(suffix = "") {
   return `/api/projects/${encodeURIComponent(state.project.id)}/annotations${suffix}`;
 }
 
-// Reads the project's notes again and draws the listing with them. A failed
-// read keeps the notes the page has.
+// Reads the project's notes and the functions around the listing again and
+// draws the listing with them. Only the newest read is used; a failed read
+// keeps what the page has.
+let projectRead = 0;
 async function refreshNotes() {
+  projectRead += 1;
+  const read = projectRead;
   if (state.project === null) {
     state.notes = new Map();
+    state.functions = [];
     return;
   }
-  const project = state.project;
+  const rows = projectShown() ? (state.disasm?.instructions ?? []) : [];
+  const first = normalAddress(formatAddress(rows[0]?.address));
+  const last = normalAddress(formatAddress(rows[rows.length - 1]?.address));
+  const answer = async (url) => {
+    const response = await apiFetch(url);
+    return response.ok ? response.json() : null;
+  };
+  let notes = null;
+  let functions = null;
   try {
-    const response = await apiFetch(projectAnnotationsUrl());
-    if (!response.ok) {
-      return;
-    }
-    const answer = await response.json();
-    if (state.project !== project) {
-      return;
-    }
-    state.notes = noteIndex(answer.annotations);
+    const base = `/api/projects/${encodeURIComponent(state.project.id)}`;
+    const window = new URLSearchParams({ from: first ?? "", to: last ?? "", limit: "100000" });
+    [notes, functions] = await Promise.all([
+      answer(projectAnnotationsUrl()),
+      first === null || last === null ? null : answer(`${base}/functions?${window}`),
+    ]);
   } catch (error) {
     return;
+  }
+  if (read !== projectRead) {
+    return;
+  }
+  if (notes !== null) {
+    state.notes = noteIndex(notes.annotations);
+  }
+  if (functions !== null) {
+    state.functions = functionList(functions);
   }
   if (state.disasm) {
     renderDisasm();
@@ -3536,21 +3601,32 @@ async function refreshNotes() {
 
 const noteBox = { kind: "rename", target: null, opener: null, busy: false };
 
+// True while notes can be written; else says what is missing.
+function needProject() {
+  if (projectShown()) {
+    return true;
+  }
+  setBanner(
+    state.project === null
+      ? "Renames and comments are kept in a project. Start the server with --project to use them."
+      : `Renames and comments belong to the project ${state.project.name}; another file is loaded.`,
+    "info",
+  );
+  return false;
+}
+
 function openNote(kind) {
-  if (!projectShown()) {
-    setBanner(
-      "Renames and comments are kept in a project. Start the server with --project to use them.",
-      "info",
-    );
+  if (!needProject()) {
     return;
   }
   const target = noteTarget(
     state.disasm?.instructions,
     state.selectedInstructionIndex,
     state.notes,
+    state.functions,
   );
   if (target === null) {
-    setBanner("The selected row is in no function the listing names.", "info");
+    setBanner("The project knows no function at the selected row.", "info");
     return;
   }
   noteBox.kind = kind;
@@ -3630,9 +3706,10 @@ async function submitNote() {
 }
 
 async function undoNote() {
-  if (!projectShown()) {
+  if (noteBox.busy || !needProject()) {
     return;
   }
+  noteBox.busy = true;
   try {
     const response = await apiFetch(projectAnnotationsUrl("/undo"), { method: "POST" });
     if (!response.ok) {
@@ -3649,6 +3726,8 @@ async function undoNote() {
   } catch (error) {
     setBanner("The server could not be reached.");
     return;
+  } finally {
+    noteBox.busy = false;
   }
   await refreshNotes();
 }
@@ -4542,6 +4621,7 @@ export {
   labelLines,
   noteRequest,
   noteTarget,
+  functionList,
   projectSummary,
   placeAfterStart,
   loadSettings,
