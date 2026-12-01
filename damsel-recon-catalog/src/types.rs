@@ -276,16 +276,18 @@ mod tests {
         TypeTable::declare(&mut store, &decl, "user").unwrap();
         TypeTable::bind(&mut store, "FP", "Frame", "user").unwrap();
 
-        let from_store = TypeTable::from_store(&store).unwrap();
+        // The table the two annotations describe, built by hand.
+        let expected = TypeTable {
+            structs: BTreeMap::from([("Frame".to_string(), decl)]),
+            bindings: BTreeMap::from([("fp".to_string(), "Frame".to_string())]),
+        };
         let annotations = damsel_project::list_annotations(&store).unwrap();
         let from_annotations = TypeTable::from_annotations(annotations);
-        assert_eq!(from_store.structs.get("Frame"), Some(&decl));
-        assert_eq!(
-            from_store.bindings.get("fp").map(String::as_str),
-            Some("Frame")
-        );
-        assert_eq!(from_annotations.structs, from_store.structs);
-        assert_eq!(from_annotations.bindings, from_store.bindings);
+        assert_eq!(from_annotations.structs, expected.structs);
+        assert_eq!(from_annotations.bindings, expected.bindings);
+        let from_store = TypeTable::from_store(&store).unwrap();
+        assert_eq!(from_store.structs, expected.structs);
+        assert_eq!(from_store.bindings, expected.bindings);
     }
 
     #[test]

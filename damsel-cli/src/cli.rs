@@ -274,7 +274,11 @@ fn run(cli: Cli, output_settings: output::OutputSettings) -> Result<CliRunOutcom
             r#assert,
             addresses,
         }) => {
-            if all {
+            if all && addresses {
+                return Err(CliRunError::invalid_args(
+                    "--addresses applies to one function's text output; it cannot be combined with --all",
+                ));
+            } else if all {
                 handle_decompile_all(project, out, &output_settings)?;
             } else {
                 let function = function.ok_or_else(|| {

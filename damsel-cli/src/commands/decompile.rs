@@ -15,7 +15,8 @@ use std::path::PathBuf;
 fn project_type_table(
     facts: &ReadFacts<'_>,
 ) -> Result<damsel_recon_catalog::types::TypeTable, CliRunError> {
-    let annotations = damsel_project::list_annotations(facts).map_err(map_store_error)?;
+    let annotations =
+        damsel_project::list_annotations(&facts.annotations()).map_err(map_store_error)?;
     Ok(damsel_recon_catalog::types::TypeTable::from_annotations(
         annotations,
     ))
@@ -224,19 +225,15 @@ pub(crate) struct DecompileArgs {
     pub(crate) r#assert: Vec<String>,
     #[arg(
         long,
-        help = "Prefix each pseudocode line with the address of its first source instruction (text output)"
+        help = "Prefix each pseudocode line with its block address, or the statement address where the decompiler records one (text output)"
     )]
     pub(crate) addresses: bool,
 }
 
-/// `0xSTART-0xEND|stop=...` of a `function_bound` payload as a window.
-/// An empty or reversed range is not a window.
-fn bound_window(payload: &str) -> Option<(u64, u64)> {
-    let range = payload.split('|').next()?;
-    let (start, end) = range.split_once('-')?;
-    let start = u64::from_str_radix(start.strip_prefix("0x").unwrap_or(start), 16).ok()?;
-    let end = u64::from_str_radix(end.strip_prefix("0x").unwrap_or(end), 16).ok()?;
-    (end > start).then_some((start, end))
+/// `(start, end)` of a `function_bound` payload; an empty or reversed
+/// range is not a window.
+fn bound_range(payload: &str) -> Option<(u64, u64)> {
+    damsel_project::FunctionBounds::parse_payload(payload).filter(|(start, end)| end > start)
 }
 
 /// One function of the project, as the decompile window needs it.
@@ -249,25 +246,82 @@ struct FunctionEntry {
     bound: Option<String>,
 }
 
-/// The project's facts, read once per decompile, as a
-/// [`damsel_project::ProjectStore`] for the summary and annotation
-/// helpers (type hints, function names, bounds).
+/// The fact kinds the decompile window reads, in the order
+/// [`ReadFacts`] keeps them.
+const READ_KINDS: [&str; 3] = [
+    damsel_project::ANNOTATION_FACT_KIND,
+    "seed",
+    "function_bound",
+];
+
+/// The annotation, seed and bound facts of a project, read once per
+/// decompile with one by-kind query and grouped by kind, so each consumer
+/// gets only its kinds: the type table the annotations, the function
+/// summaries the seeds and annotations, the bound index the bounds.
 struct ReadFacts<'a> {
     store: &'a damsel_project::StoreHandle,
     facts: Vec<damsel_project::AnalysisFact>,
+    /// Index of the first seed and of the first bound in `facts`.
+    seeds_from: usize,
+    bounds_from: usize,
 }
 
 impl<'a> ReadFacts<'a> {
     fn read(store: &'a damsel_project::StoreHandle) -> Result<Self, CliRunError> {
         use damsel_project::ProjectStore;
+        let rank = |fact: &damsel_project::AnalysisFact| {
+            READ_KINDS
+                .iter()
+                .position(|kind| *kind == fact.kind.as_str())
+                .unwrap_or(READ_KINDS.len())
+        };
+        let mut facts = store.facts_of_kinds(&READ_KINDS).map_err(map_store_error)?;
+        // Stable: each kind keeps the store's order.
+        facts.sort_by_key(rank);
+        let seeds_from = facts.partition_point(|fact| rank(fact) < 1);
+        let bounds_from = facts.partition_point(|fact| rank(fact) < 2);
         Ok(Self {
             store,
-            facts: store.facts().map_err(map_store_error)?,
+            facts,
+            seeds_from,
+            bounds_from,
         })
+    }
+
+    fn view(&self, facts: &'a [damsel_project::AnalysisFact]) -> FactView<'a> {
+        FactView {
+            store: self.store,
+            facts,
+        }
+    }
+
+    /// The annotations, for the type table.
+    fn annotations(&'a self) -> FactView<'a> {
+        self.view(&self.facts[..self.seeds_from])
+    }
+
+    /// The annotations and seeds, for the function summaries.
+    fn summary_facts(&'a self) -> FactView<'a> {
+        self.view(&self.facts[..self.bounds_from])
+    }
+
+    fn seeds(&self) -> &[damsel_project::AnalysisFact] {
+        &self.facts[self.seeds_from..self.bounds_from]
+    }
+
+    fn bounds(&self) -> &[damsel_project::AnalysisFact] {
+        &self.facts[self.bounds_from..]
     }
 }
 
-impl damsel_project::ProjectStore for ReadFacts<'_> {
+/// A slice of the facts read as a [`damsel_project::ProjectStore`] for
+/// the summary and annotation helpers; a read copies only the slice.
+struct FactView<'a> {
+    store: &'a damsel_project::StoreHandle,
+    facts: &'a [damsel_project::AnalysisFact],
+}
+
+impl damsel_project::ProjectStore for FactView<'_> {
     fn meta(&self) -> Result<damsel_project::AnalysisProjectMeta, damsel_project::StoreError> {
         self.store.meta()
     }
@@ -277,7 +331,19 @@ impl damsel_project::ProjectStore for ReadFacts<'_> {
     }
 
     fn facts(&self) -> Result<Vec<damsel_project::AnalysisFact>, damsel_project::StoreError> {
-        Ok(self.facts.clone())
+        Ok(self.facts.to_vec())
+    }
+
+    fn facts_of_kinds(
+        &self,
+        kinds: &[&str],
+    ) -> Result<Vec<damsel_project::AnalysisFact>, damsel_project::StoreError> {
+        Ok(self
+            .facts
+            .iter()
+            .filter(|fact| kinds.contains(&fact.kind.as_str()))
+            .cloned()
+            .collect())
     }
 
     fn export_canonical(&self) -> Result<Vec<u8>, damsel_project::StoreError> {
@@ -285,8 +351,34 @@ impl damsel_project::ProjectStore for ReadFacts<'_> {
     }
 }
 
+/// The address of a function object key (`0x…`).
+fn function_object_address(fact: &damsel_project::AnalysisFact) -> Option<u64> {
+    let object = fact.object_id.as_ref().filter(|o| o.kind() == "function")?;
+    let key = object.key();
+    u64::from_str_radix(key.strip_prefix("0x").unwrap_or(key), 16).ok()
+}
+
+/// The end of the code a seed records at `address`: the FDE range of an
+/// `eh_frame` seed, or the size of a `symbol_table` seed.
+fn seed_extent_end(address: u64, payload: &str) -> Option<u64> {
+    let (tag, rest) = payload.split_once('|')?;
+    match tag {
+        "eh_frame" => bound_range(rest)
+            .filter(|(start, _)| *start == address)
+            .map(|(_, end)| end),
+        "symbol_table" => rest
+            .split('|')
+            .find_map(|part| part.strip_prefix("size="))
+            .and_then(|size| size.parse::<u64>().ok())
+            .filter(|size| *size > 0)
+            .map(|size| address.saturating_add(size)),
+        _ => None,
+    }
+}
+
 /// The project's functions with their stored bounds, from the facts
-/// read once per decompile, sorted by address, plus every bound start.
+/// read once per decompile, sorted by address, plus every bound start
+/// and the seed extents.
 ///
 /// The navigation index would answer each lookup with one indexed query,
 /// but it writes a `nav.db` beside `project.db`, which `analyze
@@ -296,6 +388,8 @@ struct FunctionIndex {
     functions: Vec<FunctionEntry>,
     /// Bound payloads by start address (the widest of several).
     bounds: std::collections::BTreeMap<u64, String>,
+    /// The larger seed extent end by function start.
+    extents: std::collections::BTreeMap<u64, u64>,
 }
 
 impl FunctionIndex {
@@ -304,18 +398,11 @@ impl FunctionIndex {
         // navigation index.
         let mut bounds: std::collections::BTreeMap<u64, (u64, &str)> =
             std::collections::BTreeMap::new();
-        for fact in &facts.facts {
-            if fact.kind.as_str() != "function_bound" {
-                continue;
-            }
-            let Some(object) = fact.object_id.as_ref().filter(|o| o.kind() == "function") else {
+        for fact in facts.bounds() {
+            let Some(address) = function_object_address(fact) else {
                 continue;
             };
-            let key = object.key();
-            let Ok(address) = u64::from_str_radix(key.strip_prefix("0x").unwrap_or(key), 16) else {
-                continue;
-            };
-            let width = bound_window(&fact.payload).map_or(0, |(start, end)| end - start);
+            let width = bound_range(&fact.payload).map_or(0, |(start, end)| end - start);
             if bounds.get(&address).is_none_or(|(old, _)| width > *old) {
                 bounds.insert(address, (width, fact.payload.as_str()));
             }
@@ -324,7 +411,17 @@ impl FunctionIndex {
             .into_iter()
             .map(|(address, (_, payload))| (address, payload.to_string()))
             .collect();
-        let functions = damsel_project::function_summaries(facts)
+        let mut extents = std::collections::BTreeMap::new();
+        for fact in facts.seeds() {
+            let Some(address) = function_object_address(fact) else {
+                continue;
+            };
+            if let Some(end) = seed_extent_end(address, &fact.payload) {
+                let entry = extents.entry(address).or_insert(end);
+                *entry = (*entry).max(end);
+            }
+        }
+        let functions = damsel_project::function_summaries(&facts.summary_facts())
             .map_err(map_store_error)?
             .into_iter()
             .map(|summary| FunctionEntry {
@@ -333,7 +430,11 @@ impl FunctionIndex {
                 name: summary.name,
             })
             .collect();
-        Ok(Self { functions, bounds })
+        Ok(Self {
+            functions,
+            bounds,
+            extents,
+        })
     }
 
     /// The first function start or bound start above `address`.
@@ -371,22 +472,61 @@ impl FunctionIndex {
             .collect()
     }
 
-    /// The function whose bound contains `address` (the nearest start).
-    fn containing(&self, address: u64) -> Option<&FunctionEntry> {
-        self.functions
-            .iter()
-            .filter(|f| {
-                f.bound
-                    .as_deref()
-                    .and_then(bound_window)
-                    .is_some_and(|(start, end)| start <= address && address < end)
-            })
-            .max_by_key(|f| f.address)
+    /// The decompile window of `function`: from its start to the larger
+    /// of its stored bound's end and an upper limit, the smallest of
+    /// `extent_end` (the code the format records at the start), the next
+    /// function or bound start, and `section_end`.
+    fn window(
+        &self,
+        function: &FunctionEntry,
+        extent_end: Option<u64>,
+        section_end: Option<u64>,
+    ) -> Option<(u64, u64)> {
+        let start = function.address;
+        let bound_end = function
+            .bound
+            .as_deref()
+            .and_then(bound_range)
+            .map(|(_, end)| end);
+        let upper = [extent_end, self.next_start_after(start), section_end]
+            .into_iter()
+            .flatten()
+            .min();
+        let end = match (bound_end, upper) {
+            (Some(bound_end), Some(upper)) => Some(bound_end.max(upper)),
+            (bound_end, upper) => bound_end.or(upper),
+        }?;
+        (end > start).then_some((start, end))
     }
 
-    /// The typed error for an address that starts no function.
-    fn no_function_at(&self, address: u64) -> CliRunError {
-        let message = match self.containing(address) {
+    /// The function whose window contains `address`: the nearest function
+    /// or bound start at or below it, if its window reaches `address`.
+    fn containing(
+        &self,
+        address: u64,
+        window: impl Fn(&FunctionEntry) -> Option<(u64, u64)>,
+    ) -> Option<FunctionEntry> {
+        let function = self
+            .functions
+            .partition_point(|f| f.address <= address)
+            .checked_sub(1)
+            .map(|index| self.functions[index].address);
+        let bound = self.bounds.range(..=address).next_back().map(|(s, _)| *s);
+        let start = function.into_iter().chain(bound).max()?;
+        let function = self.at(start)?;
+        window(&function)
+            .filter(|(start, end)| *start <= address && address < *end)
+            .map(|_| function)
+    }
+
+    /// The typed error for an address that starts no function; `window`
+    /// is the decompile window of a function.
+    fn no_function_at(
+        &self,
+        address: u64,
+        window: impl Fn(&FunctionEntry) -> Option<(u64, u64)>,
+    ) -> CliRunError {
+        let message = match self.containing(address, window) {
             Some(function) => format!(
                 "no function starts at {address:#x}; it is inside the function at {:#x}{}",
                 function.address,
@@ -411,9 +551,9 @@ fn parse_selector_address(selector: &str) -> Result<Option<u64>, CliRunError> {
         .transpose()
 }
 
-/// The stored bound of a function as a window; a missing, empty or
+/// The stored bound of an ELF function as a range; a missing, empty or
 /// reversed bound is a typed error.
-fn required_window(function: &FunctionEntry) -> Result<(u64, u64), CliRunError> {
+fn required_bound(function: &FunctionEntry) -> Result<(u64, u64), CliRunError> {
     let payload = function.bound.as_deref().ok_or_else(|| {
         CliRunError::command(
             "function_not_found",
@@ -423,7 +563,7 @@ fn required_window(function: &FunctionEntry) -> Result<(u64, u64), CliRunError> 
             ),
         )
     })?;
-    bound_window(payload).ok_or_else(|| {
+    bound_range(payload).ok_or_else(|| {
         CliRunError::command(
             "function_not_found",
             format!(
@@ -444,16 +584,55 @@ enum MachoWindow {
     Engine,
 }
 
+/// The Mach-O decompile window of `function` (see
+/// [`FunctionIndex::window`]): the extent is the end of a symbol at the
+/// start, its size (preferring a symbol named `preferred_name`), else the
+/// next defined symbol in its section, as the engine's symbol window.
+/// `None` when the start is outside every section.
+fn macho_function_window(
+    image: &BinaryImage,
+    index: &FunctionIndex,
+    function: &FunctionEntry,
+    preferred_name: Option<&str>,
+) -> Option<(u64, u64)> {
+    let start = function.address;
+    let section = image.containing_section(start)?;
+    let section_end = section.address.saturating_add(section.size);
+    let mut sized_end = None;
+    let mut next_symbol = None::<u64>;
+    let mut symbol_at_start = false;
+    for symbol in image.symbols() {
+        if !symbol.defined {
+            continue;
+        }
+        if symbol.address == start {
+            symbol_at_start = true;
+            if symbol.size > 0
+                && (sized_end.is_none() || Some(symbol.name.as_str()) == preferred_name)
+            {
+                sized_end = Some(start.saturating_add(symbol.size));
+            }
+        } else if symbol.address > start && symbol.address < section_end {
+            next_symbol = Some(next_symbol.map_or(symbol.address, |n| n.min(symbol.address)));
+        }
+    }
+    let symbol_end = symbol_at_start.then(|| sized_end.or(next_symbol).unwrap_or(section_end));
+    index.window(function, symbol_end, Some(section_end))
+}
+
 /// Resolve the Mach-O decompile window.
 ///
-/// The start is a function start: the function or stored bound that
-/// starts at an address selector (an address that starts none is a typed
-/// error), or the one function of a name selector. The window runs from
-/// there to the larger of the stored bound's end and an upper limit, the
-/// smallest of the end of a symbol at the start (its size, else the next
-/// symbol in its section, as the engine's symbol window), the next
-/// function or bound start, and the section end. Recovery ends a bound at
-/// the last `ret`, so code after it that branches reach (overflow traps)
+/// Every selector resolves to a function start first: the function or
+/// stored bound that starts at an address selector (an address that
+/// starts none is a typed error that names the function whose window
+/// contains it), or the one function of a name selector, by its project
+/// name (a user rename) or else by a symbol of that name. The window then
+/// depends on the start only: from there to the larger of the stored
+/// bound's end and an upper limit, the smallest of the end of a symbol
+/// at the start (its size, else the next symbol in its section, as the
+/// engine's symbol window), the next function or bound start, and the
+/// section end. Recovery ends a bound at the first return or trap, so
+/// code after it that branches reach (more returns, overflow traps)
 /// stays in the window, and the next function never enters it.
 fn macho_window(
     image: &BinaryImage,
@@ -468,77 +647,90 @@ fn macho_window(
                     address,
                 )));
             }
-            None => return Err(index.no_function_at(address)),
-        },
-        None => match index.named(selector).as_slice() {
-            [function] => (*function).clone(),
-            _ => return Ok(MachoWindow::Engine),
-        },
-    };
-    let start = function.address;
-    let Some(section) = image.containing_section(start) else {
-        return Ok(MachoWindow::Engine);
-    };
-    let section_end = section.address.saturating_add(section.size);
-
-    // The engine's symbol window at `start`: the symbol's size, else the
-    // next defined symbol in the section.
-    let mut sized_end = None;
-    let mut next_symbol = None::<u64>;
-    let mut symbol_at_start = false;
-    for symbol in image.symbols() {
-        if !symbol.defined {
-            continue;
-        }
-        if symbol.address == start {
-            symbol_at_start = true;
-            if symbol.size > 0 && (sized_end.is_none() || symbol.name == selector) {
-                sized_end = Some(start.saturating_add(symbol.size));
+            None => {
+                return Err(index.no_function_at(address, |function| {
+                    macho_function_window(image, index, function, function.name.as_deref())
+                }));
             }
-        } else if symbol.address > start && symbol.address < section_end {
-            next_symbol = Some(next_symbol.map_or(symbol.address, |n| n.min(symbol.address)));
+        },
+        None => {
+            let found = match index.named(selector).as_slice() {
+                [function] => Some((*function).clone()),
+                [] => {
+                    let mut addresses = image
+                        .symbols()
+                        .iter()
+                        .filter(|symbol| symbol.defined && symbol.name == selector)
+                        .map(|symbol| symbol.address);
+                    match (addresses.next(), addresses.next()) {
+                        (Some(address), None) => index.at(address),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let Some(function) = found else {
+                return Ok(MachoWindow::Engine);
+            };
+            function
         }
-    }
-    let symbol_end = symbol_at_start.then(|| sized_end.or(next_symbol).unwrap_or(section_end));
+    };
+    Ok(
+        match macho_function_window(image, index, &function, Some(selector)) {
+            Some((start, end)) => MachoWindow::Range(start, end),
+            None => MachoWindow::Engine,
+        },
+    )
+}
 
-    let upper = [symbol_end, index.next_start_after(start), Some(section_end)]
+/// The ELF decompile window of `function` (see [`FunctionIndex::window`]):
+/// the extent is the larger of the FDE end and the symbol size at the
+/// start; the function needs a stored bound.
+fn elf_function_window(
+    image: &damsel_elf::ElfImage,
+    index: &FunctionIndex,
+    function: &FunctionEntry,
+) -> Result<(u64, u64), CliRunError> {
+    let (_, bound_end) = required_bound(function)?;
+    let start = function.address;
+    let section_end = image
+        .executable_sections()
         .into_iter()
-        .flatten()
-        .min()
-        .unwrap_or(section_end);
-    let bound_end = function
-        .bound
-        .as_deref()
-        .and_then(bound_window)
-        .map(|(_, end)| end);
-    let end = bound_end.map_or(upper, |bound_end| bound_end.max(upper));
-    Ok(MachoWindow::Range(start, end))
+        .find(|section| {
+            section.address <= start && start < section.address.saturating_add(section.size)
+        })
+        .map(|section| section.address.saturating_add(section.size));
+    Ok(index
+        .window(function, index.extents.get(&start).copied(), section_end)
+        .unwrap_or((start, bound_end)))
 }
 
 /// Text rendering of pseudocode lines. `addresses` prefixes each line
-/// with the first source address in one column (lines without one are
-/// indented to match); otherwise `legacy_column` keeps the Mach-O column
-/// of all source addresses, and without it lines print bare.
+/// with its most specific source address in one column: the statement's
+/// own instruction where the decompiler records one, else the block
+/// start (lines without one are indented to match). Otherwise
+/// `legacy_column` keeps the Mach-O column of all source addresses, and
+/// without it lines print bare.
 fn print_pseudocode_text(
     pseudocode: &damsel_decomp::Pseudocode,
     addresses: bool,
     legacy_column: bool,
 ) {
     if addresses {
-        let first = |line: &damsel_decomp::PseudocodeLine| {
+        let column = |line: &damsel_decomp::PseudocodeLine| {
             line.source_addresses
-                .first()
+                .last()
                 .map(|address| format!("{address:#x}"))
                 .unwrap_or_default()
         };
         let width = pseudocode
             .lines
             .iter()
-            .map(|line| first(line).len())
+            .map(|line| column(line).len())
             .max()
             .unwrap_or(0);
         for line in &pseudocode.lines {
-            println!("{:<width$}  {}", first(line), line.text);
+            println!("{:<width$}  {}", column(line), line.text);
         }
     } else if legacy_column {
         for line in &pseudocode.lines {
@@ -705,21 +897,33 @@ fn handle_decompile_elf(
     )
     .map_err(map_store_error)?;
 
-    // Resolve the function (by name or address) and its stored bound.
+    // Resolve the selector to a function start (by address, by project
+    // name, else by symbol name), then take its window.
     let index = FunctionIndex::read(&ReadFacts::read(&store)?)?;
     drop(store);
     let function = match parse_selector_address(selector) {
-        Ok(Some(address)) => index
-            .at(address)
-            .ok_or_else(|| index.no_function_at(address))?,
+        Ok(Some(address)) => index.at(address).ok_or_else(|| {
+            index.no_function_at(address, |function| {
+                elf_function_window(&image, &index, function).ok()
+            })
+        })?,
         _ => index
             .named(selector)
             .first()
             .map(|function| (*function).clone())
+            .or_else(|| {
+                image
+                    .symbols
+                    .iter()
+                    .filter(|symbol| symbol.defined && symbol.name == selector)
+                    .map(|symbol| symbol.address)
+                    .min()
+                    .and_then(|address| index.at(address))
+            })
             .ok_or_else(|| CliRunError::command("function_not_found", selector.to_string()))?,
     };
+    let (start, end) = elf_function_window(&image, &index, &function)?;
     drop(index);
-    let (start, end) = required_window(&function)?;
 
     let length = usize::try_from(end - start)
         .map_err(|_| CliRunError::command("function_not_found", "function bound too large"))?;
@@ -753,16 +957,31 @@ fn handle_decompile_elf(
 
 #[cfg(test)]
 mod tests {
-    use super::bound_window;
+    use super::{bound_range, seed_extent_end};
 
     #[test]
-    fn bound_window_takes_ordered_ranges_only() {
+    fn bound_range_takes_ordered_ranges_only() {
         assert_eq!(
-            bound_window("0x1000-0x1018|stop=return"),
+            bound_range("0x1000-0x1018|stop=return"),
             Some((0x1000, 0x1018))
         );
-        assert_eq!(bound_window("0x1000-0x1000|stop=return"), None);
-        assert_eq!(bound_window("0x1018-0x1000|stop=return"), None);
-        assert_eq!(bound_window("garbage"), None);
+        assert_eq!(bound_range("0x1000-0x1000|stop=return"), None);
+        assert_eq!(bound_range("0x1018-0x1000|stop=return"), None);
+        assert_eq!(bound_range("garbage"), None);
+    }
+
+    #[test]
+    fn seed_extents() {
+        assert_eq!(
+            seed_extent_end(0x1000, "eh_frame|0x1000-0x1040"),
+            Some(0x1040)
+        );
+        assert_eq!(seed_extent_end(0x1000, "eh_frame|0x0ff0-0x1040"), None);
+        assert_eq!(
+            seed_extent_end(0x1000, "symbol_table|name=f|size=24"),
+            Some(0x1018)
+        );
+        assert_eq!(seed_extent_end(0x1000, "symbol_table|name=f|size=0"), None);
+        assert_eq!(seed_extent_end(0x1000, "function_starts"), None);
     }
 }

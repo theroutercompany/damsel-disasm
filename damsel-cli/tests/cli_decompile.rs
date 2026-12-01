@@ -664,11 +664,15 @@ fn elf_window_covers_the_symbol_extent() {
                 addresses.iter().all(|a| (start..end).contains(a)),
                 "{fixture} {name}: a line outside the symbol: {addresses:x?}"
             );
-            let last = addresses.iter().copied().max().unwrap_or(start);
+            // Every goto stays inside the symbol. The JSON lines carry block
+            // starts, not block ends, and the x86_64 lift does not split a
+            // block at a jump into its middle, so a target may sit inside a
+            // listed block; the `return` count and the trap block show the
+            // listing reaches the end of the symbol.
             for target in goto_targets(&body) {
                 assert!(
-                    (start..=last).contains(&target),
-                    "{fixture} {name}: goto {target:#x} outside the listing {start:#x}..={last:#x}: {body:#}"
+                    (start..end).contains(&target),
+                    "{fixture} {name}: goto {target:#x} outside the symbol: {body:#}"
                 );
             }
             let return_lines = lines(&body)
