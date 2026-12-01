@@ -3,6 +3,10 @@ use super::common::{
     map_store_error, parse_address, project_image_source, project_json, resolve_project_dir,
 };
 use super::demangle::display_names;
+use super::listing_source::{
+    FunctionQuery, IndexMode, ListingSource, SearchKinds, SearchQuery, StringQuery, StringRow,
+    XrefQuery, target_looks_loadable,
+};
 use super::name_filter::{CaseMode, NameMatcher, split_kind_list};
 use crate::output;
 use clap::Args;
@@ -56,7 +60,7 @@ pub(crate) fn handle_search(
     args: SearchArgs,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
-    use damsel_project::{Create, ProjectStore, function_summaries, open_store};
+    use damsel_project::{Create, open_store};
 
     let SearchArgs {
         project,
@@ -74,6 +78,7 @@ pub(crate) fn handle_search(
         regex,
         CaseMode::from_flags(ignore_case, smart_case, CaseMode::Sensitive),
     )?;
+    let mode = IndexMode::from_env()?;
     let kinds: Option<Vec<String>> = kind_filter.as_deref().map(split_kind_list);
     if let Some(kinds) = &kinds {
         let mut unknown: Vec<&str> = Vec::new();
@@ -114,7 +119,7 @@ pub(crate) fn handle_search(
         &meta_for_open,
     )
     .map_err(map_store_error)?;
-    let facts = store.facts().map_err(map_store_error)?;
+    let source = ListingSource::open(&store, mode)?;
 
     #[derive(PartialEq, Eq, PartialOrd, Ord)]
     struct Row {
@@ -162,94 +167,42 @@ pub(crate) fn handle_search(
         });
     };
 
-    // Functions (kind priority 0) from seed summaries.
-    for f in function_summaries(&store).map_err(map_store_error)? {
-        if let Some(name) = &f.name {
-            push(
-                0,
-                "function",
-                name,
-                format!("function:{:#x}", f.address),
-                Some(f.address),
-            );
-        }
-    }
-    // Symbols (1), imports (2), sections (3) from fact objects.
-    for fact in &facts {
-        let Some(object) = &fact.object_id else {
-            continue;
-        };
-        match object.kind() {
-            "symbol" if fact.kind.as_str() == "symbol" => {
-                push(1, "symbol", object.key(), object.as_str().to_string(), None);
-            }
-            "import" if fact.kind.as_str() == "import" => {
-                push(2, "import", object.key(), object.as_str().to_string(), None);
-            }
-            "section" if fact.kind.as_str() == "byte_class" => {
-                push(
-                    3,
-                    "section",
-                    object.key(),
-                    object.as_str().to_string(),
-                    None,
-                );
-            }
-            _ => {}
-        }
-    }
-    // Strings (4): searchable by value when the target image is resolvable.
-    let image = load_project_image(&project_dir).ok();
-    let strings_searchable = image.is_some();
-    if let Some(image) = &image {
-        for fact in &facts {
-            if fact.kind.as_str() != "string" {
-                continue;
-            }
-            let Some(object) = &fact.object_id else {
-                continue;
-            };
-            let Ok(address) = u64::from_str_radix(object.key().trim_start_matches("0x"), 16) else {
-                continue;
-            };
-            let (_, len_part) = fact.payload.split_once("|len=").unwrap_or(("utf8", "0"));
-            let len: usize = len_part.parse().unwrap_or(0);
-            if let Some(value) = image.read_c_string_at_address(address, len.saturating_add(1)) {
-                push(
-                    4,
-                    "string",
-                    &value,
-                    object.as_str().to_string(),
-                    Some(address),
-                );
-            }
-        }
-    }
-
-    // Comments (5) and tags (6): the annotation text is the name.
-    if wants_annotation("comment") || wants_annotation("tag") {
-        for record in damsel_project::list_annotations(&store).map_err(map_store_error)? {
-            let (kind, kind_priority) = match record.kind.as_str() {
-                "comment" => ("comment", 5),
-                "tag" => ("tag", 6),
-                _ => continue,
-            };
-            if !wants_annotation(kind) {
-                continue;
-            }
-            let address = record
-                .object_id
-                .key()
-                .strip_prefix("0x")
-                .and_then(|hex| u64::from_str_radix(hex, 16).ok());
-            push(
-                kind_priority,
-                kind,
-                &record.value,
-                record.object_id.as_str().to_string(),
-                address,
-            );
-        }
+    // Strings are searched by value in the target image. Without `string`
+    // among the kinds the image is not loaded, and a look at the target's
+    // header says whether it could be.
+    let search_kinds = SearchKinds {
+        function: wants("function"),
+        symbol: wants("symbol"),
+        import: wants("import"),
+        section: wants("section"),
+        string: wants("string"),
+        comment: wants_annotation("comment"),
+        tag: wants_annotation("tag"),
+    };
+    let image = if search_kinds.string {
+        load_project_image(&project_dir).ok()
+    } else {
+        None
+    };
+    let strings_searchable = if search_kinds.string {
+        image.is_some()
+    } else {
+        target_looks_loadable(&project_dir)
+    };
+    let candidates = source.search(&SearchQuery {
+        literal: (!regex && !ignore_case && !smart_case && !query.is_empty()).then_some(query),
+        raw_names,
+        kinds: search_kinds,
+        image: image.as_ref(),
+    })?;
+    for candidate in candidates {
+        push(
+            candidate.kind_priority,
+            candidate.kind,
+            &candidate.name,
+            candidate.object,
+            candidate.address,
+        );
     }
 
     // Match the raw and the readable name; the better rank wins.
@@ -350,7 +303,7 @@ pub(crate) fn handle_strings(
     args: StringsArgs,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
-    use damsel_project::{Create, ProjectStore, open_store};
+    use damsel_project::{Create, open_store};
 
     let StringsArgs {
         project,
@@ -371,6 +324,7 @@ pub(crate) fn handle_strings(
             )
         })
         .transpose()?;
+    let mode = IndexMode::from_env()?;
 
     let project_dir = resolve_project_dir(&project)?;
     let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
@@ -380,40 +334,15 @@ pub(crate) fn handle_strings(
         &meta_for_open,
     )
     .map_err(map_store_error)?;
-    let facts = store.facts().map_err(map_store_error)?;
-
-    // String facts: object `string:<addr>`, payload `utf8|len=N`.
-    // Class facts attach to the same objects.
-    let mut classes: std::collections::BTreeMap<String, String> = Default::default();
-    for fact in &facts {
-        if fact.kind.as_str() == "string_class" {
-            if let Some(object) = &fact.object_id {
-                classes.insert(object.as_str().to_string(), fact.payload.clone());
-            }
-        }
-    }
-    let mut rows: Vec<(u64, &str, usize, Option<&str>)> = Vec::new();
-    for fact in &facts {
-        if fact.kind.as_str() != "string" {
-            continue;
-        }
-        let Some(object) = &fact.object_id else {
-            continue;
-        };
-        let Ok(address) = u64::from_str_radix(object.key().trim_start_matches("0x"), 16) else {
-            continue;
-        };
-        let (encoding, len_part) = fact.payload.split_once("|len=").unwrap_or(("utf8", "0"));
-        let byte_len: usize = len_part.parse().unwrap_or(0);
-        let class = classes.get(object.as_str()).map(String::as_str);
-        if let Some(want) = &class_filter {
-            if class != Some(want.as_str()) {
-                continue;
-            }
-        }
-        rows.push((address, encoding, byte_len, class));
-    }
-    rows.sort();
+    let listing = ListingSource::open(&store, mode)?;
+    // With a filter on the values every row of the class is read; without,
+    // only the page.
+    let value_filters = name_filter.is_some() || min_len.is_some();
+    let page = listing.strings(&StringQuery {
+        class: class_filter.as_deref(),
+        limit,
+        all: value_filters,
+    })?;
 
     // Value display requires the target image (bytes stay out of the
     // project by privacy design). Resolve it best-effort: ELF objects keep
@@ -430,9 +359,11 @@ pub(crate) fn handle_strings(
         load_project_image(&project_dir).ok()
     };
 
-    let mut display: Vec<(u64, &str, usize, Option<&str>, Option<String>)> = rows
+    let mut display: Vec<(StringRow, Option<String>)> = page
+        .rows
         .into_iter()
-        .filter_map(|(address, encoding, len, class)| {
+        .filter_map(|row| {
+            let (address, len) = (row.address, row.len);
             let value = image
                 .as_ref()
                 .and_then(|img| img.read_c_string_at_address(address, len.saturating_add(1)))
@@ -453,11 +384,15 @@ pub(crate) fn handle_strings(
                     return None;
                 }
             }
-            Some((address, encoding, len, class, value))
+            Some((row, value))
         })
         .collect();
-    let total = display.len();
-    let truncated = limit.is_some_and(|l| display.len() > l);
+    let total = if value_filters {
+        display.len()
+    } else {
+        page.total
+    };
+    let truncated = limit.is_some_and(|l| total > l);
     if let Some(limit) = limit {
         display.truncate(limit);
     }
@@ -468,12 +403,12 @@ pub(crate) fn handle_strings(
             "count": total,
             "truncated": truncated,
             "values_available": image.is_some(),
-            "strings": display.iter().map(|(address, encoding, len, class, value)| {
+            "strings": display.iter().map(|(row, value)| {
                 serde_json::json!({
-                    "address": format!("{address:#x}"),
-                    "encoding": encoding,
-                    "bytes": len,
-                    "class": class,
+                    "address": format!("{:#x}", row.address),
+                    "encoding": row.encoding,
+                    "bytes": row.len,
+                    "class": row.class,
                     "value": value,
                 })
             }).collect::<Vec<_>>(),
@@ -481,8 +416,9 @@ pub(crate) fn handle_strings(
         println!("{}", project_json(value));
     } else {
         println!("strings: {total}");
-        for (address, encoding, _len, class, value) in &display {
-            let class_text = class.unwrap_or("");
+        for (row, value) in &display {
+            let (address, encoding) = (row.address, &row.encoding);
+            let class_text = row.class.as_deref().unwrap_or("");
             let value_text = value.as_deref().unwrap_or("");
             println!("  {address:#010x}  {encoding:<8} {class_text:<12} {value_text}");
         }
@@ -514,7 +450,7 @@ pub(crate) fn handle_xrefs(
     args: XrefsArgs,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
-    use damsel_project::{Create, ProjectStore, function_summaries, open_store};
+    use damsel_project::{Create, open_store};
 
     let XrefsArgs {
         project,
@@ -535,6 +471,7 @@ pub(crate) fn handle_xrefs(
             "xrefs requires --to <addr> or --from <addr>",
         ));
     }
+    let mode = IndexMode::from_env()?;
     let project_dir = resolve_project_dir(&project)?;
     let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
     let store = open_store(
@@ -544,93 +481,37 @@ pub(crate) fn handle_xrefs(
     )
     .map_err(map_store_error)?;
 
-    let names: std::collections::BTreeMap<u64, String> = function_summaries(&store)
-        .map_err(map_store_error)?
-        .into_iter()
-        .filter_map(|f| f.name.map(|n| (f.address, n)))
-        .collect();
-
-    let facts = store.facts().map_err(map_store_error)?;
-    let mut rows: Vec<(u64, String, String)> = Vec::new(); // (from_addr, kind, to_object)
-    for fact in &facts {
-        if fact.kind.as_str() != "xref" {
-            continue;
-        }
-        let Some(object) = &fact.object_id else {
-            continue;
-        };
-        if object.kind() != "instruction" {
-            continue;
-        }
-        let Some(from_addr) = u64::from_str_radix(object.key().trim_start_matches("0x"), 16).ok()
-        else {
-            continue;
-        };
-        let Some((kind, target)) = fact.payload.split_once("|to=") else {
-            continue;
-        };
-        if let Some(want) = from {
-            if from_addr != want {
-                continue;
-            }
-        }
-        if let Some(want_addr) = to {
-            // Match any target object whose address component equals the
-            // requested address (function/data/stub objects).
-            let Some((_, key)) = target.split_once(':') else {
-                continue;
-            };
-            let Ok(target_addr) = u64::from_str_radix(key.trim_start_matches("0x"), 16) else {
-                continue;
-            };
-            if target_addr != want_addr {
-                continue;
-            }
-        }
-        if keep_kinds
-            .as_ref()
-            .is_some_and(|keep| !keep.iter().any(|want| want == kind))
-        {
-            continue;
-        }
-        if drop_kinds.iter().any(|drop| drop == kind) {
-            continue;
-        }
-        rows.push((from_addr, kind.to_string(), target.to_string()));
-    }
-    rows.sort();
-    rows.dedup();
-    let total = rows.len();
-    let truncated = limit.is_some_and(|l| rows.len() > l);
-    if let Some(limit) = limit {
-        rows.truncate(limit);
-    }
+    let page = ListingSource::open(&store, mode)?.xrefs(&XrefQuery {
+        to,
+        from,
+        keep: keep_kinds.as_deref(),
+        drop: &drop_kinds,
+        limit,
+        from_functions: output_settings.format == output::OutputFormat::Json,
+    })?;
+    let total = page.total;
+    let truncated = limit.is_some_and(|l| total > l);
+    let rows = page.rows;
 
     if output_settings.format == output::OutputFormat::Json {
         let value = serde_json::json!({
             "command": "xrefs",
             "count": total,
             "truncated": truncated,
-            "xrefs": rows.iter().map(|(from, kind, target)| {
-                // v1 attribution: nearest seeded function at or below the
-                // call site (true containment lands with recovery bounds).
-                let from_function = names
-                    .range(..=*from)
-                    .next_back()
-                    .map(|(_, name)| name.clone());
+            "xrefs": rows.iter().map(|row| {
                 serde_json::json!({
-                    "from": format!("{from:#x}"),
-                    "from_function": from_function,
-                    "kind": kind,
-                    "to": target,
+                    "from": format!("{:#x}", row.from),
+                    "from_function": row.from_function,
+                    "kind": row.kind,
+                    "to": row.target,
                 })
             }).collect::<Vec<_>>(),
         });
         println!("{}", project_json(value));
     } else {
         println!("xrefs: {total}");
-        for (from, kind, target) in &rows {
-            println!("  {from:#010x}  {kind:<12} -> {target}");
+        for row in &rows {
+            println!("  {:#010x}  {:<12} -> {}", row.from, row.kind, row.target);
         }
     }
     Ok(())
@@ -659,7 +540,7 @@ pub(crate) fn handle_functions(
     args: FunctionsArgs,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
-    use damsel_project::{Create, ProjectStore, function_summaries, open_store};
+    use damsel_project::{Create, open_store};
 
     let FunctionsArgs {
         project,
@@ -670,15 +551,21 @@ pub(crate) fn handle_functions(
         smart_case,
         raw_names,
     } = args;
-    let name_filter = name_filter
+    let matcher = name_filter
+        .as_deref()
         .map(|pattern| {
             NameMatcher::new(
-                &pattern,
+                pattern,
                 regex,
                 CaseMode::from_flags(ignore_case, smart_case, CaseMode::Sensitive),
             )
         })
         .transpose()?;
+    // A non-empty, case-sensitive literal goes to the index as it is.
+    let literal = name_filter
+        .as_deref()
+        .filter(|pattern| !regex && !ignore_case && !smart_case && !pattern.is_empty());
+    let mode = IndexMode::from_env()?;
 
     let project_dir = resolve_project_dir(&project)?;
     let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
@@ -688,30 +575,14 @@ pub(crate) fn handle_functions(
         &meta_for_open,
     )
     .map_err(map_store_error)?;
-    let mut summaries = function_summaries(&store).map_err(map_store_error)?;
-    if let Some(matcher) = &name_filter {
-        summaries.retain(|f| f.name.as_deref().is_some_and(|n| matcher.is_match(n)));
-    }
-    let total = summaries.len();
-    let truncated = limit.is_some_and(|l| summaries.len() > l);
-    if let Some(limit) = limit {
-        summaries.truncate(limit);
-    }
-
-    // Join stored bounds (recovery_v1) onto summaries by address.
-    let bound_by_address: std::collections::BTreeMap<u64, String> = store
-        .facts()
-        .map_err(map_store_error)?
-        .iter()
-        .filter_map(|fact| {
-            if fact.kind.as_str() != "function_bound" {
-                return None;
-            }
-            let object = fact.object_id.as_ref()?;
-            let address = u64::from_str_radix(object.key().trim_start_matches("0x"), 16).ok()?;
-            Some((address, fact.payload.clone()))
-        })
-        .collect();
+    let page = ListingSource::open(&store, mode)?.functions(&FunctionQuery {
+        filter: matcher.as_ref(),
+        literal,
+        limit,
+    })?;
+    let total = page.total;
+    let truncated = limit.is_some_and(|l| total > l);
+    let summaries = page.rows;
 
     // Readable (Swift) names for the listed rows only.
     let displays: Option<Vec<Option<String>>> = (!raw_names).then(|| {
@@ -729,7 +600,7 @@ pub(crate) fn handle_functions(
                     "address": format!("{:#x}", f.address),
                     "name": f.name,
                     "seeds": f.seeds,
-                    "bound": bound_by_address.get(&f.address),
+                    "bound": f.bound,
                 });
                 if let Some(displays) = &displays {
                     row["display_name"] = serde_json::json!(displays[index]);
@@ -747,10 +618,7 @@ pub(crate) fn handle_functions(
                 .and_then(|displays| displays[index].as_deref())
                 .or(f.name.as_deref())
                 .unwrap_or("");
-            let bound = bound_by_address
-                .get(&f.address)
-                .map(|b| b.as_str())
-                .unwrap_or("-");
+            let bound = f.bound.as_deref().unwrap_or("-");
             println!(
                 "  {:#010x}  {:<40} [{:<28}] {}",
                 f.address,

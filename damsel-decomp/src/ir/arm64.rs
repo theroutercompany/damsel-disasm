@@ -626,7 +626,8 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
             continue;
         }
         // Boundary instruction: close the block with a terminator.
-        let next = instruction.address + instruction.size as u64;
+        // None when the instruction ends at 2^64: no address follows it.
+        let next = instruction.address.checked_add(instruction.size as u64);
         let terminator =
             if damsel_core::semantics_arm64::is_return(&lower) {
                 IrTerminator::Return
@@ -669,10 +670,16 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                             _ => None,
                         }
                         .unwrap_or(IrCondition::Raw(lower));
-                    IrTerminator::CondBranch {
-                        condition,
-                        taken: target,
-                        fallthrough: next,
+                    match next {
+                        Some(fallthrough) => IrTerminator::CondBranch {
+                            condition,
+                            taken: target,
+                            fallthrough,
+                        },
+                        // No fall-through address exists to name.
+                        None => IrTerminator::Unknown {
+                            mnemonic: instruction.mnemonic.to_ascii_lowercase(),
+                        },
                     }
                 } else {
                     IrTerminator::Branch(target)
@@ -687,7 +694,9 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
             &mut current,
             IrBlock {
                 id: blocks.len() + 1,
-                start_address: next,
+                // With no address after this instruction the window ends
+                // here; the empty block is dropped below.
+                start_address: next.unwrap_or(instruction.address),
                 statements: Vec::new(),
                 terminator: IrTerminator::WindowEnd,
             },
@@ -696,6 +705,9 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
             blocks.last().unwrap().terminator,
             IrTerminator::Unknown { .. }
         ));
+        if next.is_none() {
+            break;
+        }
     }
     // Final open block (e.g. window ended after a return's fallthrough
     // padding or the last instruction was not a boundary).
