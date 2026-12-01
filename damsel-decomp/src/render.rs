@@ -543,7 +543,8 @@ fn render_pseudocode_impl(
         indent: 0,
         text: format!(
             "fn {}() {{",
-            name.unwrap_or(&function.function_id_placeholder())
+            name.map(display_name)
+                .unwrap_or_else(|| function.function_id_placeholder())
         ),
         source_addresses: vec![function.entry_address],
         warnings: Vec::new(),
@@ -781,7 +782,7 @@ fn render_statement(statement: &IrStatement) -> (String, Vec<String>) {
         ),
         IrStatement::Call { target, .. } => match target {
             IrCallTarget::Function(address) => (format!("sub_{address:x}();"), Vec::new()),
-            IrCallTarget::Named { name, .. } => (format!("{name}();"), Vec::new()),
+            IrCallTarget::Named { name, .. } => (format!("{}();", display_name(name)), Vec::new()),
             IrCallTarget::Register(register) => (format!("call_via_{register}();"), Vec::new()),
             IrCallTarget::Unknown(via) if via.starts_with("objc:") => {
                 (format!("{via}(x0, x1);"), Vec::new())
@@ -964,6 +965,88 @@ fn render_expr(expression: &IrExpr) -> String {
             }
         }
     }
+}
+
+/// Swift names longer than this are not parsed; real names are far shorter.
+const MAX_SWIFT_NAME_BYTES: usize = 4096;
+
+/// How a symbol name prints in pseudocode: the readable form of a Swift
+/// name when the demangler reads the whole entity, else the name as it is.
+fn display_name(name: &str) -> String {
+    readable_swift_name(name).unwrap_or_else(|| name.to_string())
+}
+
+/// The readable form of a Swift function, method, getter, setter or
+/// allocating initializer. The in-tree demangler reads a module and one
+/// or two identifiers and ignores the rest, so every shape where that
+/// reading would name something else gives `None`: thunks, value
+/// operations, metadata, members of nested types or extensions, local
+/// functions, and identifiers spelled with word substitutions.
+fn readable_swift_name(name: &str) -> Option<String> {
+    if name.len() > MAX_SWIFT_NAME_BYTES {
+        return None;
+    }
+    let body = name
+        .strip_prefix("_$s")
+        .or_else(|| name.strip_prefix("$s"))?;
+    // A static member ends in `Z` after its kind.
+    let entity = name.strip_suffix('Z').unwrap_or(name);
+    let initializer = entity.ends_with("fC");
+    let is_function = entity.ends_with('F');
+    let is_accessor = entity.ends_with("vg") || entity.ends_with("vs");
+    if !(initializer || is_function || is_accessor) {
+        return None;
+    }
+    let demangled = damsel_recon_catalog::swift::demangle(entity)?;
+    if demangled.is_thunk {
+        return None;
+    }
+    // Each identifier the display names must appear whole, not as the
+    // first part of a word-substituted spelling (`06appendC0`).
+    let identifiers = demangled
+        .display
+        .strip_prefix(demangled.module.as_str())?
+        .trim_end_matches("(init)")
+        .trim_end_matches(".getter")
+        .trim_end_matches(".setter");
+    for identifier in identifiers.split('.').filter(|part| !part.is_empty()) {
+        let spelled = format!("{}{identifier}", identifier.len());
+        let at = body.find(&spelled)?;
+        if body[..at].ends_with('0') {
+            return None;
+        }
+    }
+    // What follows the entity's own identifier is its type. A context
+    // marker there means the identifier was a type or an extension, not
+    // the entity (an initializer names its type, so `C`/`V`/`O` without
+    // a member identifier after it is its own).
+    let spelled = format!("{}{}", demangled.name.len(), demangled.name);
+    let rest = &body[body.find(&spelled)? + spelled.len()..];
+    let mut bytes = rest.bytes();
+    match (bytes.next(), bytes.next()) {
+        (Some(b'V' | b'C' | b'O'), next)
+            if initializer && !next.is_some_and(|b| b.is_ascii_digit()) => {}
+        (Some(b'V' | b'C' | b'O' | b'E' | b'P' | b'L'), _) => return None,
+        _ => {}
+    }
+    if has_local_marker(rest) {
+        return None;
+    }
+    Some(demangled.display)
+}
+
+/// A local entity is spelled `L_` or `L<digits>_` after its identifier.
+fn has_local_marker(mangled: &str) -> bool {
+    let bytes = mangled.as_bytes();
+    bytes.iter().enumerate().any(|(index, &byte)| {
+        byte == b'L' && {
+            let digits = bytes[index + 1..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            bytes.get(index + 1 + digits) == Some(&b'_')
+        }
+    })
 }
 
 /// ABI-aware register display: well-known registers get human-readable
