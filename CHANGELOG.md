@@ -120,6 +120,12 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
+- ELF loader: the strings copied out of a file (symbol names with
+  their versions, relocation names, dynamic strings, section names) are
+  each bounded by twice the file size, and the reading to find their
+  ends by eight times. A small file whose entries all name one long
+  string no longer costs gigabytes; what is past the bound is left out
+  and counted in a load problem such as `symbol_names_over_budget`.
 - Pseudocode rendering time now grows about linearly with the number
   of basic blocks. A function of 32,000 one-instruction blocks renders
   in under 0.1 s where it took 3 to 5 s; the text is unchanged.
