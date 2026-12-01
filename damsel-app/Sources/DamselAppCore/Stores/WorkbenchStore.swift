@@ -1637,6 +1637,17 @@ public final class WorkbenchStore: ObservableObject {
         (projectAnnotations[address]?.comments(by: annotationActor) ?? []).joined(separator: "\n")
     }
 
+    /// Names the open project and its image for a dialog. A dialog takes
+    /// it before it shows and drops its result when it changed, so text
+    /// typed for one project is never written into another. Nil without
+    /// an open project.
+    public var annotationSessionKey: String? {
+        guard let project else {
+            return nil
+        }
+        return "\(annotationEpoch) \(project.id)"
+    }
+
     /// The comment to start an edit with, read from the server first.
     /// The cache can be empty or old while the read of the project open
     /// still runs or after it failed, and saving an editor that started

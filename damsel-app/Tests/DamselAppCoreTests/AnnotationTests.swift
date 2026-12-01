@@ -948,6 +948,31 @@ final class AnnotationTests: XCTestCase {
     }
 
     /// A comment change adds the new text and then removes the old one.
+    /// A dialog compares this key before and after it shows. It changes
+    /// with the project and with the image, and there is none without a
+    /// project.
+    @MainActor
+    func testSessionKeyOfADialogChangesWithTheProject() async throws {
+        let servers = NoteServers()
+        let (store, _) = try await openedStore(servers)
+        let first = try XCTUnwrap(store.annotationSessionKey)
+        _ = await store.renameFunction(Self.helper, to: "same_project")
+        XCTAssertEqual(store.annotationSessionKey, first, "an edit keeps the key")
+
+        await store.openProject(URL(fileURLWithPath: otherNoteProjectPath))
+        XCTAssertEqual(store.project?.id, otherNoteProjectPath)
+        let second = try XCTUnwrap(store.annotationSessionKey)
+        XCTAssertNotEqual(second, first)
+
+        let fresh = WorkbenchStore(
+            serverProcess: servers.makeServer(),
+            client: nil,
+            makeServerProcess: { servers.makeServer() },
+            makeClient: { servers.makeClient(for: $0) }
+        )
+        XCTAssertNil(fresh.annotationSessionKey)
+    }
+
     /// A read of the Functions list that started before a rename can
     /// answer after it, with the name from before. The list is read
     /// again then, so the row keeps the new name.

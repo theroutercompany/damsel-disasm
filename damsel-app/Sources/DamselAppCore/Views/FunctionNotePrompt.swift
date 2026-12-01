@@ -29,7 +29,10 @@ public enum FunctionNotePrompt {
     }
 
     public static func rename(_ function: ProjectFunction, in store: WorkbenchStore) {
-        guard let name = newName(for: function) else {
+        // Another project can open while the dialog shows. The name was
+        // typed for this one, so it is dropped then.
+        let session = store.annotationSessionKey
+        guard let name = newName(for: function), session == store.annotationSessionKey else {
             return
         }
         Task { await store.renameFunction(function.address, to: name) }
@@ -39,9 +42,15 @@ public enum FunctionNotePrompt {
         Task { @MainActor in
             // The dialog starts with what the server has now, not with a
             // cache that may still be empty.
-            guard let current = await store.commentForEditing(of: function.address),
-                  let text = newComment(for: function, current: current.text, othersWrote: current.othersWrote),
-                  text != current.text
+            guard let current = await store.commentForEditing(of: function.address) else {
+                return
+            }
+            // Another project can open while the dialog shows. The text
+            // was typed for this one, so it is dropped then.
+            let session = store.annotationSessionKey
+            guard let text = newComment(for: function, current: current.text, othersWrote: current.othersWrote),
+                  text != current.text,
+                  session == store.annotationSessionKey
             else {
                 return
             }
