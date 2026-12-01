@@ -1086,11 +1086,17 @@ fn elf_project_function(
         .or_else(typed)
         .or_else(|| image::elf_symbol_address(image, selector))
         .ok_or_else(|| ApiError::not_found("function_not_found", selector.to_string()))?;
+    // A stored bound is not the function's end: it ends at the first
+    // return. The function runs on to the next function start, and the
+    // starts are those of `decompile --all`: a function with a name or
+    // with a stored bound.
     let bounds = stored_bounds(&store)?;
     let bound = bounds.get(&start).map(|end| {
         let next = functions
             .iter()
+            .filter(|function| function.name.is_some())
             .map(|function| function.address)
+            .chain(bounds.keys().copied())
             .filter(|address| *address > start)
             .min();
         (*end, next)

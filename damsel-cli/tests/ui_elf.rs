@@ -435,6 +435,63 @@ fn elf_project_is_bound_and_served() {
     assert_eq!(same["imageId"], image_id);
 }
 
+/// The shared object with a function of two returns: `exported_func`
+/// (0xe8..0xf7) returns at 0xee and again at 0xf4, in the block at 0xef
+/// that its first branch jumps to.
+fn shared_object_two_returns() -> Vec<u8> {
+    let mut bytes = shared_object();
+    let code: [u8; 16] = [
+        0x85, 0xff, // 0xe8 test edi, edi
+        0x74, 0x03, // 0xea je 0xef
+        0x31, 0xc0, // 0xec xor eax, eax
+        0xc3, // 0xee ret
+        0xb8, 0x01, 0x00, 0x00, 0x00, // 0xef mov eax, 1
+        0xc3, // 0xf4 ret
+        0x90, 0x90, // 0xf5 nop, nop
+        0xc3, // 0xf7 ret
+    ];
+    bytes[0xe8..0xf8].copy_from_slice(&code);
+    bytes
+}
+
+/// A stored bound ends at the first return of its function. The project
+/// routes do not take it for the function's end: the pseudocode and the
+/// graph of a function with two returns hold the code after the first.
+#[test]
+fn elf_project_function_runs_past_its_first_return() {
+    let scratch = Scratch::new("returns");
+    let project = scratch.analyze("two-returns", &shared_object_two_returns());
+    let server = UiServer::spawn(&["--project".as_ref(), project.as_os_str()]);
+    let id = encode_segment(&project.canonicalize().expect("project path"));
+
+    for selector in ["exported_func", "0xe8"] {
+        let (status, cfg) = server.get(&format!("/api/projects/{id}/cfg/{selector}"));
+        assert_eq!(status, 200, "{cfg}");
+        let blocks: Vec<&str> = cfg["blocks"]
+            .as_array()
+            .expect("blocks")
+            .iter()
+            .map(|block| block["address"].as_str().expect("block address"))
+            .collect();
+        assert_eq!(blocks[0], "0xe8", "{cfg}");
+        assert!(blocks.contains(&"0xef"), "{selector}: {cfg}");
+
+        let (status, pseudocode) = server.get(&format!("/api/projects/{id}/pseudocode/{selector}"));
+        assert_eq!(status, 200, "{pseudocode}");
+        let text: Vec<&str> = pseudocode["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .map(|line| line["text"].as_str().expect("line text"))
+            .collect();
+        // `mov eax, 1` of the block after the first return.
+        assert!(
+            text.iter().any(|line| line.contains("eax = 0x1")),
+            "{selector}: {text:?}"
+        );
+    }
+}
+
 /// An ELF dropped on the page: the upload answers the image summary and
 /// the listing decodes arm64 code.
 #[test]
