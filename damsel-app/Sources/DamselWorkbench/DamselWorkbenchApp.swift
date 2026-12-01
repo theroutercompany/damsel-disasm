@@ -247,6 +247,38 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         store.selectFindMatch(.previous)
     }
 
+    @objc private func toggleBookmark(_ sender: Any?) {
+        guard store.commandAvailability(for: .toggleBookmark).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        store.toggleBookmarkOnSelection()
+    }
+
+    @objc private func renameBookmark(_ sender: Any?) {
+        guard store.commandAvailability(for: .renameBookmark).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        BookmarkRenamePrompt.renameSelectedBookmark(in: store)
+    }
+
+    @objc private func nextBookmark(_ sender: Any?) {
+        guard store.commandAvailability(for: .nextBookmark).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.selectBookmark(.next) }
+    }
+
+    @objc private func previousBookmark(_ sender: Any?) {
+        guard store.commandAvailability(for: .previousBookmark).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.selectBookmark(.previous) }
+    }
+
     @objc private func revealLoadedBinary(_ sender: Any?) {
         guard let url = store.selectedFileURL else {
             NSSound.beep()
@@ -431,6 +463,11 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(commandMenuItem(.clearInstructionFilter, action: #selector(clearInstructionFilter(_:))))
         menu.addItem(commandMenuItem(.findNext, action: #selector(findNext(_:))))
         menu.addItem(commandMenuItem(.findPrevious, action: #selector(findPrevious(_:))))
+        menu.addItem(.separator())
+        menu.addItem(commandMenuItem(.toggleBookmark, action: #selector(toggleBookmark(_:))))
+        menu.addItem(commandMenuItem(.renameBookmark, action: #selector(renameBookmark(_:))))
+        menu.addItem(commandMenuItem(.nextBookmark, action: #selector(nextBookmark(_:))))
+        menu.addItem(commandMenuItem(.previousBookmark, action: #selector(previousBookmark(_:))))
         return menu
     }
 

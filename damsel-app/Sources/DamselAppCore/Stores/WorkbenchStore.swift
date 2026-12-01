@@ -114,6 +114,8 @@ public final class WorkbenchStore: ObservableObject {
     @Published public private(set) var findMatches = FindMatches.empty
     /// The recent and the pinned queries of the search field (MAC-F20).
     @Published public private(set) var savedQueries = SavedQueries()
+    /// The bookmarks of the loaded binary, in address order (MAC-F11).
+    @Published public private(set) var bookmarks = BookmarkList()
     @Published public private(set) var selectedInstructionAddress: UInt64?
     /// Counts the jumps that selected a row of the current listing. The
     /// table brings the selected row into view when this changes, also
@@ -164,16 +166,24 @@ public final class WorkbenchStore: ObservableObject {
     /// client that fetches them. `TargetPreview.swift` holds the logic.
     let targetPreviews = TargetPreviewCache()
     var targetPreviewClient: (any WorkbenchAPIClient)? { client }
+    /// The file that keeps the bookmarks of each binary. Nil keeps them
+    /// in memory only.
+    private let bookmarkStore: BookmarkStore?
+    /// The loaded binary in the bookmark file. Nil when the binary could
+    /// not be read, so its bookmarks stay in memory.
+    private var bookmarkFileKey: BookmarkFileKey?
 
     public init(
         serverProcess: DamselServerProcess = DamselServerProcess(),
         recordRecentDocument: @escaping (URL) -> Void = { _ in },
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        bookmarkStore: BookmarkStore? = BookmarkStore.standard
     ) {
         self.serverProcess = serverProcess
         validatesLocalFiles = true
         self.recordRecentDocument = recordRecentDocument
         self.defaults = defaults
+        self.bookmarkStore = bookmarkStore
         instructionSearchMode = Self.storedSearchMode(in: defaults)
         savedQueries = SavedQueries(defaults: defaults)
         showsPseudocodeBesideListing = defaults.bool(forKey: PseudocodeLink.splitDefaultsKey)
@@ -185,7 +195,8 @@ public final class WorkbenchStore: ObservableObject {
         loadedImage: ImageUploadResponse? = nil,
         validatesLocalFiles: Bool = false,
         recordRecentDocument: @escaping (URL) -> Void = { _ in },
-        defaults: UserDefaults? = nil
+        defaults: UserDefaults? = nil,
+        bookmarkStore: BookmarkStore? = nil
     ) {
         self.serverProcess = serverProcess
         self.client = client
@@ -193,6 +204,7 @@ public final class WorkbenchStore: ObservableObject {
         self.validatesLocalFiles = validatesLocalFiles
         self.recordRecentDocument = recordRecentDocument
         self.defaults = defaults
+        self.bookmarkStore = bookmarkStore
         selectedSection = loadedImage?.defaultSection ?? loadedImage?.sections.first?.name ?? ""
         if let defaults {
             instructionSearchMode = Self.storedSearchMode(in: defaults)
@@ -614,6 +626,24 @@ public final class WorkbenchStore: ObservableObject {
             return .enabled
         case .showDisassembly, .showPseudocode, .showGraph, .showHex, .togglePseudocodeSplit:
             return .enabled
+        case .toggleBookmark:
+            guard selectedInstruction != nil else {
+                return .disabled("Select an instruction first.")
+            }
+            return .enabled
+        case .renameBookmark:
+            guard selectedInstruction != nil else {
+                return .disabled("Select an instruction first.")
+            }
+            guard selectedBookmark != nil else {
+                return .disabled("Bookmark the selected instruction first.")
+            }
+            return .enabled
+        case .nextBookmark, .previousBookmark:
+            guard !bookmarks.isEmpty else {
+                return .disabled("Add a bookmark first.")
+            }
+            return .enabled
         }
     }
 
@@ -752,6 +782,106 @@ public final class WorkbenchStore: ObservableObject {
         return await jumpReportingResult(to: address)
     }
 
+    // MARK: - Bookmarks (MAC-F11)
+
+    /// The bookmark of the selected instruction, nil when it has none.
+    public var selectedBookmark: Bookmark? {
+        guard let instruction = selectedInstruction else {
+            return nil
+        }
+        return bookmarks.bookmark(at: instruction.address)
+    }
+
+    /// Adds a bookmark on the instruction, or removes the one it has.
+    /// A new bookmark takes the symbol of the address as its name, else
+    /// the address. Returns true when the instruction has a bookmark
+    /// afterwards.
+    @discardableResult
+    public func toggleBookmark(on instruction: InstructionRow) -> Bool {
+        let name = BookmarkList.defaultName(
+            for: instruction,
+            blocks: disassembly?.analysis?.basicBlocks ?? []
+        )
+        var updated = bookmarks
+        let added = updated.toggle(address: instruction.address, defaultName: name)
+        bookmarks = updated
+        saveBookmarks()
+        return added
+    }
+
+    /// Toggles the bookmark of the selected instruction. Returns false
+    /// when no instruction is selected and when the bookmark was removed.
+    @discardableResult
+    public func toggleBookmarkOnSelection() -> Bool {
+        guard let instruction = selectedInstruction else {
+            return false
+        }
+        return toggleBookmark(on: instruction)
+    }
+
+    /// Returns true when the bookmark has another name afterwards.
+    @discardableResult
+    public func renameBookmark(at address: UInt64, to name: String) -> Bool {
+        var updated = bookmarks
+        guard updated.rename(address: address, to: name) else {
+            return false
+        }
+        bookmarks = updated
+        saveBookmarks()
+        return true
+    }
+
+    /// Goes to the next or the previous bookmark in address order, seen
+    /// from the selected instruction. The step wraps around at the ends.
+    /// It takes the jump path: a row of the listing is selected in place,
+    /// any other address is decoded, and Back returns from it. Returns
+    /// false when there is no bookmark or the jump did not happen.
+    @discardableResult
+    public func selectBookmark(_ direction: FindDirection) async -> Bool {
+        let current = selectedInstruction?.address
+        let target: Bookmark?
+        switch direction {
+        case .next:
+            target = bookmarks.next(after: current)
+        case .previous:
+            target = bookmarks.previous(before: current)
+        }
+        guard let target else {
+            return false
+        }
+        return await jumpReportingResult(to: target.address)
+    }
+
+    /// Writes the bookmarks of the loaded binary. A failed write keeps
+    /// them in memory and shows no message.
+    private func saveBookmarks() {
+        guard let bookmarkStore, let bookmarkFileKey else {
+            return
+        }
+        bookmarkStore.save(bookmarks, for: bookmarkFileKey)
+    }
+
+    /// Reads the bookmarks the binary had when it was last open. The
+    /// file system is asked off the main actor.
+    private func restoreBookmarks(for url: URL, from bookmarkStore: BookmarkStore, requestID: Int) async {
+        let stored = await Self.readBookmarks(for: url, from: bookmarkStore)
+        guard requestID == loadRequestID, let stored else {
+            return
+        }
+        bookmarkFileKey = stored.key
+        bookmarks = stored.list
+    }
+
+    nonisolated private static func readBookmarks(
+        for url: URL,
+        from bookmarkStore: BookmarkStore
+    ) async -> (key: BookmarkFileKey, list: BookmarkList)? {
+        guard let key = BookmarkFileKey.make(for: url) else {
+            return nil
+        }
+        return (key: key, list: bookmarkStore.load(for: key))
+    }
+
     public var disassemblyNeedsRefresh: Bool {
         guard disassembly != nil, let lastDisassemblyRequest else {
             return false
@@ -868,6 +998,12 @@ public final class WorkbenchStore: ObservableObject {
             resetForLoadedImage(upload, url: url)
             recordRecentDocument(url)
             statusText = "\(upload.fileName) · \(upload.architecture) · \(upload.sections.count) sections"
+            if let bookmarkStore {
+                await restoreBookmarks(for: url, from: bookmarkStore, requestID: requestID)
+                guard requestID == loadRequestID else {
+                    return
+                }
+            }
             try await runDisassembly()
         } catch {
             guard requestID == loadRequestID else {
@@ -1556,6 +1692,8 @@ public final class WorkbenchStore: ObservableObject {
         forwardAddressRoutes = []
         activeAddressRoute = nil
         targetPreviews.reset()
+        bookmarks = BookmarkList()
+        bookmarkFileKey = nil
     }
 
     private func recordRecentRoute(for request: DisasmAPIRequest, fallbackAddress: UInt64?) {

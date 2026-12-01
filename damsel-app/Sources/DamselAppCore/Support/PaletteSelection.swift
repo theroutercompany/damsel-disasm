@@ -4,6 +4,7 @@ import Foundation
 public enum DamselPaletteEntry: Equatable, Identifiable, Sendable {
     case address(DamselAddressPaletteResult)
     case workbenchRoute(DamselWorkbenchRoutePaletteResult)
+    case bookmark(DamselBookmarkPaletteResult)
     case recentRoute(DamselRecentRoutePaletteResult)
     case basicBlock(DamselBasicBlockPaletteResult)
     case analysisFact(DamselAnalysisFactPaletteResult)
@@ -18,6 +19,8 @@ public enum DamselPaletteEntry: Equatable, Identifiable, Sendable {
             return "address:\(result.address.displayString)"
         case .workbenchRoute(let result):
             return "route:\(result.id)"
+        case .bookmark(let result):
+            return "bookmark:\(DamselFormat.address(result.id))"
         case .recentRoute(let result):
             return "recent:\(result.id)"
         case .basicBlock(let result):
@@ -53,10 +56,29 @@ public enum DamselPaletteEntry: Equatable, Identifiable, Sendable {
     }
 }
 
+/// A bookmark as a palette row (MAC-F11).
+public struct DamselBookmarkPaletteResult: Equatable, Identifiable, Sendable {
+    public let bookmark: Bookmark
+
+    public var id: UInt64 {
+        bookmark.address
+    }
+
+    public var title: String {
+        bookmark.name
+    }
+
+    public var subtitle: String {
+        "Bookmark · \(DamselFormat.address(bookmark.address))"
+    }
+}
+
 public extension DamselCommandPalette {
     /// Every palette row for the query, in the order the palette shows
-    /// them: address, route, recent routes, blocks, analysis facts,
-    /// instructions, sections, commands.
+    /// them: address, route, bookmarks, recent routes, blocks, analysis
+    /// facts, instructions, sections, commands.
+    ///
+    /// A query that starts with `:bm` lists bookmarks only.
     static func entries(
         matching query: String,
         recentRoutes: [WorkbenchRoute],
@@ -64,8 +86,12 @@ public extension DamselCommandPalette {
         instructions: [InstructionRow],
         analysis: AnalysisPayload?,
         basicBlocks: [BasicBlockSummary]? = nil,
+        bookmarks: [Bookmark] = [],
         availability: (DamselCommandID) -> DamselCommandAvailability
     ) -> [DamselPaletteEntry] {
+        if bookmarkOnlyQuery(query) != nil {
+            return bookmarkResults(matching: query, bookmarks: bookmarks).map(DamselPaletteEntry.bookmark)
+        }
         var entries: [DamselPaletteEntry] = []
         if let result = addressResult(matching: query) {
             entries.append(.address(result))
@@ -73,6 +99,7 @@ public extension DamselCommandPalette {
         if let result = workbenchRouteResult(matching: query) {
             entries.append(.workbenchRoute(result))
         }
+        entries += bookmarkResults(matching: query, bookmarks: bookmarks).map(DamselPaletteEntry.bookmark)
         entries += recentRouteResults(matching: query, routes: recentRoutes).map(DamselPaletteEntry.recentRoute)
         entries += basicBlockResults(matching: query, blocks: basicBlocks ?? analysis?.basicBlocks ?? [])
             .map(DamselPaletteEntry.basicBlock)
@@ -81,6 +108,87 @@ public extension DamselCommandPalette {
         entries += sectionResults(matching: query, sections: sections).map(DamselPaletteEntry.section)
         entries += results(matching: query, availability: availability).map(DamselPaletteEntry.command)
         return entries
+    }
+
+    /// The bookmarks that match the query on their name or their address
+    /// (MAC-F11). The word `bookmark` matches each of them.
+    ///
+    /// `:bm` lists every bookmark in address order, and `:bm text` every
+    /// bookmark that matches the text. Any other query gives at most
+    /// `limit` bookmarks, and an empty query gives none.
+    static func bookmarkResults(
+        matching query: String,
+        bookmarks: [Bookmark],
+        limit: Int = 8
+    ) -> [DamselBookmarkPaletteResult] {
+        if let text = bookmarkOnlyQuery(query) {
+            return rankedBookmarks(bookmarks, query: text).map { DamselBookmarkPaletteResult(bookmark: $0) }
+        }
+        let normalizedQuery = SearchText.normalize(query)
+        guard !normalizedQuery.isEmpty else {
+            return []
+        }
+        return rankedBookmarks(bookmarks, query: normalizedQuery)
+            .prefix(limit)
+            .map { DamselBookmarkPaletteResult(bookmark: $0) }
+    }
+
+    /// The text after the `:bm` prefix, empty for the prefix alone. Nil
+    /// when the query does not start with the prefix.
+    static func bookmarkOnlyQuery(_ query: String) -> String? {
+        let normalizedQuery = SearchText.normalize(query)
+        if normalizedQuery == ":bm" {
+            return ""
+        }
+        if normalizedQuery.hasPrefix(":bm ") {
+            return String(normalizedQuery.dropFirst(":bm ".count))
+        }
+        return nil
+    }
+
+    /// The bookmarks that match, best match first. Equal matches keep
+    /// the address order. An empty query keeps every bookmark.
+    private static func rankedBookmarks(_ bookmarks: [Bookmark], query: String) -> [Bookmark] {
+        let ordered = bookmarks.sorted { $0.address < $1.address }
+        guard !query.isEmpty else {
+            return ordered
+        }
+        var scored: [(score: Int, bookmark: Bookmark)] = []
+        for bookmark in ordered {
+            if let score = bookmarkScore(bookmark, query: query) {
+                scored.append((score: score, bookmark: bookmark))
+            }
+        }
+        return scored
+            .sorted { lhs, rhs in
+                if lhs.score == rhs.score {
+                    return lhs.bookmark.address < rhs.bookmark.address
+                }
+                return lhs.score < rhs.score
+            }
+            .map { $0.bookmark }
+    }
+
+    private static func bookmarkScore(_ bookmark: Bookmark, query: String) -> Int? {
+        let name = SearchText.normalize(bookmark.name)
+        let address = SearchText.normalize(DamselFormat.address(bookmark.address))
+        let tokens = query.split(separator: " ").map(String.init)
+        guard SearchText.matchesAllTokens(tokens, in: [name, address, "bookmarks"]) else {
+            return nil
+        }
+        if name == query || address == query {
+            return 0
+        }
+        if name.hasPrefix(query) {
+            return 10
+        }
+        if name.contains(query) {
+            return 20
+        }
+        if address.contains(query) {
+            return 30
+        }
+        return 50
     }
 
     /// The row that Return runs before the user moves the highlight
