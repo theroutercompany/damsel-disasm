@@ -145,20 +145,41 @@ pub(crate) fn trusted_dir(dir: &Path, uid: Option<u32>) -> bool {
         };
         // The path as given, not looked up again: a link anywhere on it
         // is not a directory to `symlink_metadata`, so it is refused.
-        // A path with `..` could leave the directories judged.
+        // The path must be in its plain form: `..` could leave the
+        // directories judged, and a trailing `/` or `/.` would follow a
+        // link at the end.
+        let plain: PathBuf = dir.components().collect();
         if !dir.is_absolute()
+            || plain.as_os_str() != dir.as_os_str()
             || dir
                 .components()
                 .any(|component| matches!(component, std::path::Component::ParentDir))
         {
             return false;
         }
-        dir.ancestors().all(|component| {
+        // A directory of the user that only the user's private group can
+        // write is the user's alone (umask 002 with user private groups).
+        let mut files: Option<(String, String)> = None;
+        let mut private_to_user = |gid: u32| {
+            let (passwd, group) = files.get_or_insert_with(|| {
+                let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+                (read("/etc/passwd"), read("/etc/group"))
+            });
+            private_group(gid, uid, passwd, group)
+        };
+        dir.ancestors().enumerate().all(|(depth, component)| {
             std::fs::symlink_metadata(component).is_ok_and(|metadata| {
-                let owner_trusted = metadata.uid() == uid || metadata.uid() == 0;
-                let others_write = metadata.mode() & 0o022 != 0;
-                let sticky = metadata.mode() & 0o1000 != 0;
-                metadata.is_dir() && owner_trusted && (!others_write || sticky)
+                let owner = metadata.uid();
+                if !metadata.is_dir() || (owner != uid && owner != 0) {
+                    return false;
+                }
+                let mode = metadata.mode();
+                let group_ok = mode & 0o020 == 0 || (owner == uid && private_to_user(metadata.gid()));
+                let closed = group_ok && mode & 0o002 == 0;
+                // Sticky directories (`/tmp`) on the way are fine: others
+                // may add entries there but not rename or remove ours.
+                // The project directory itself is never open to others.
+                closed || (depth > 0 && mode & 0o1000 != 0)
             })
         })
     }
@@ -171,8 +192,37 @@ pub(crate) fn trusted_dir(dir: &Path, uid: Option<u32>) -> bool {
 
 /// Whether group `gid` is the private group of user `uid`, from the
 /// text of `/etc/passwd` and `/etc/group`.
-pub(crate) fn private_group(_gid: u32, _uid: u32, _passwd: &str, _group: &str) -> bool {
-    false
+///
+/// It is private when it is named after the user, lists no members, and
+/// is no other user's primary group. A user or group missing from the
+/// files (one served by a directory service) gives false.
+pub(crate) fn private_group(gid: u32, uid: u32, passwd: &str, group: &str) -> bool {
+    // name:password:id:...
+    fn entries(text: &str) -> Vec<Vec<&str>> {
+        text.lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| line.split(':').collect::<Vec<_>>())
+            .filter(|fields| fields.len() >= 4)
+            .collect()
+    }
+    let users = entries(passwd);
+    let Some(user) = users
+        .iter()
+        .find(|fields| fields[2].parse::<u32>() == Ok(uid))
+    else {
+        return false;
+    };
+    let Some(entry) = entries(group)
+        .into_iter()
+        .find(|fields| fields[2].parse::<u32>() == Ok(gid))
+    else {
+        return false;
+    };
+    let no_members = entry[3].trim().is_empty();
+    let others_primary = users.iter().any(|fields| {
+        fields[2].parse::<u32>() != Ok(uid) && fields[3].parse::<u32>() == Ok(gid)
+    });
+    entry[0] == user[0] && no_members && !others_primary
 }
 
 /// The project directory beside the file at `path`, when it holds a
@@ -184,6 +234,9 @@ pub(crate) fn private_group(_gid: u32, _uid: u32, _passwd: &str, _group: &str) -
 /// point at a project that passes the check and then at another one.
 pub(crate) fn beside_project(path: &Path) -> Option<PathBuf> {
     let beside = std::fs::canonicalize(project_dir_for(path)).ok()?;
+    // The path is carried as text and opened from that text: a path
+    // that is not UTF-8 would be opened as another one.
+    beside.to_str()?;
     beside.join("project.db").is_file().then_some(beside)
 }
 
