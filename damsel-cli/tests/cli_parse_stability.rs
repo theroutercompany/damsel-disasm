@@ -81,6 +81,7 @@ symbols path --name name --regex --ignore-case
 symbols path --name name -i
 symbols path --name name --smart-case
 symbols path --name name -S --regex
+symbols path --name name --raw-names
 # rejected
 symbols
 symbols path -i -S

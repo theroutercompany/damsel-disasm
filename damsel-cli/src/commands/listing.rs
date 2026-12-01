@@ -36,8 +36,7 @@ pub(crate) const REGEX_HELP: &str = "Treat the name filter as a regular expressi
 pub(crate) const IGNORE_CASE_HELP: &str = "Match the name filter without regard to case";
 pub(crate) const SMART_CASE_HELP: &str =
     "Match without regard to case unless the filter has an upper-case letter";
-pub(crate) const RAW_NAMES_HELP: &str =
-    "Do not demangle names (no display_name in JSON, raw names in text and matching)";
+pub(crate) const RAW_NAMES_HELP: &str = "Do not demangle names (no display_name in JSON, raw names in text and matching). C++ names go through llvm-cxxfilt or c++filt on PATH, limited to 10 s; DAMSEL_DEMANGLE_TIMEOUT_MS sets another limit (a positive number of milliseconds)";
 
 /// Kinds `search --kind` knows.
 const SEARCH_KINDS: [&str; 7] = [

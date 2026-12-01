@@ -2,7 +2,8 @@ use super::common::{
     CliRunError, ImportSortArg, SectionSortArg, SymbolSortArg, contains_case_insensitive,
     load_image, sort_imports, sort_sections, sort_symbols,
 };
-use super::listing::{REGEX_HELP, SMART_CASE_HELP};
+use super::demangle;
+use super::listing::RAW_NAMES_HELP;
 use super::name_filter::{CaseMode, NameMatcher};
 use crate::output;
 use clap::{Args, ValueEnum};
@@ -291,21 +292,33 @@ pub(crate) struct SymbolsArgs {
     global: bool,
     #[arg(long)]
     section: Option<String>,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Keep symbols whose name contains this text (ignores ASCII case by default)"
+    )]
     name: Option<String>,
     #[arg(long, value_enum)]
     sort: Option<SymbolSortArg>,
-    #[arg(long, help = REGEX_HELP)]
+    #[arg(
+        long,
+        help = "Treat --name as a regular expression (unanchored; ignores case unless -S is given)"
+    )]
     regex: bool,
     #[arg(
         short = 'i',
         long,
         conflicts_with = "smart_case",
-        help = "Match the name filter without regard to case (Unicode; --name alone ignores ASCII case)"
+        help = "Ignore case in --name with Unicode case folding (the default folds only ASCII)"
     )]
     ignore_case: bool,
-    #[arg(short = 'S', long, help = SMART_CASE_HELP)]
+    #[arg(
+        short = 'S',
+        long,
+        help = "Ignore case in --name unless it has an upper-case letter; then match case exactly (stricter than the default)"
+    )]
     smart_case: bool,
+    #[arg(long, help = RAW_NAMES_HELP)]
+    raw_names: bool,
 }
 
 pub(crate) fn handle_symbols(
@@ -322,6 +335,7 @@ pub(crate) fn handle_symbols(
         regex,
         ignore_case,
         smart_case,
+        raw_names,
     } = args;
     // `--name` has always ignored ASCII case here; that stays the default.
     let name = name
@@ -355,7 +369,16 @@ pub(crate) fn handle_symbols(
     if let Some(sort) = sort {
         sort_symbols(&mut symbols, sort);
     }
-    output::print_symbols(&symbols, output_settings);
+    // Readable names go to JSON only; text output keeps the raw names.
+    let display_names =
+        (!raw_names && output_settings.format == output::OutputFormat::Json).then(|| {
+            let names: Vec<Option<&str>> = symbols
+                .iter()
+                .map(|symbol| Some(symbol.name.as_str()))
+                .collect();
+            demangle::display_names(&names)
+        });
+    output::print_symbols_with_display_names(&symbols, display_names.as_deref(), output_settings);
     Ok(())
 }
 

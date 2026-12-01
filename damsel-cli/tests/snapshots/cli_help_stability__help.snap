@@ -131,11 +131,12 @@ Options:
       --global             
       --pretty             
       --section <SECTION>  
-      --name <NAME>        
+      --name <NAME>        Keep symbols whose name contains this text (ignores ASCII case by default)
       --sort <SORT>        [possible values: address, name, size]
-      --regex              Treat the name filter as a regular expression (unanchored)
-  -i, --ignore-case        Match the name filter without regard to case (Unicode; --name alone ignores ASCII case)
-  -S, --smart-case         Match without regard to case unless the filter has an upper-case letter
+      --regex              Treat --name as a regular expression (unanchored; ignores case unless -S is given)
+  -i, --ignore-case        Ignore case in --name with Unicode case folding (the default folds only ASCII)
+  -S, --smart-case         Ignore case in --name unless it has an upper-case letter; then match case exactly (stricter than the default)
+      --raw-names          Do not demangle names (no display_name in JSON, raw names in text and matching). C++ names go through llvm-cxxfilt or c++filt on PATH, limited to 10 s; DAMSEL_DEMANGLE_TIMEOUT_MS sets another limit (a positive number of milliseconds)
   -h, --help               Print help
 ===== damsel-cli imports --help
 Usage: damsel-cli imports [OPTIONS] <PATH>
@@ -433,7 +434,7 @@ Options:
       --regex            Treat the name filter as a regular expression (unanchored)
   -i, --ignore-case      Match the name filter without regard to case
   -S, --smart-case       Match without regard to case unless the filter has an upper-case letter
-      --raw-names        Do not demangle names (no display_name in JSON, raw names in text and matching)
+      --raw-names        Do not demangle names (no display_name in JSON, raw names in text and matching). C++ names go through llvm-cxxfilt or c++filt on PATH, limited to 10 s; DAMSEL_DEMANGLE_TIMEOUT_MS sets another limit (a positive number of milliseconds)
   -h, --help             Print help
 ===== damsel-cli recon --help
 First-touch triage: stripped-ness, entropy, packers, anti-analysis (Wave 7)
@@ -849,7 +850,7 @@ Options:
       --regex            Treat the query as a regular expression (unanchored)
   -i, --ignore-case      Match the name filter without regard to case
   -S, --smart-case       Match without regard to case unless the filter has an upper-case letter
-      --raw-names        Do not demangle names (no display_name in JSON, raw names in text and matching)
+      --raw-names        Do not demangle names (no display_name in JSON, raw names in text and matching). C++ names go through llvm-cxxfilt or c++filt on PATH, limited to 10 s; DAMSEL_DEMANGLE_TIMEOUT_MS sets another limit (a positive number of milliseconds)
   -h, --help             Print help
 ===== damsel-cli annotate --help
 Add, list, or undo user annotations.

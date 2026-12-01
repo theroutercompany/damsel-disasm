@@ -1026,6 +1026,45 @@ pub(crate) fn print_sections(sections: &[Section], output: &OutputSettings) {
 }
 
 pub(crate) fn print_symbols(symbols: &[Symbol], output: &OutputSettings) {
+    print_symbols_with_display_names(symbols, None, output);
+}
+
+/// `display_names`, when given, holds one readable name per symbol; each JSON
+/// row then gains `display_name` after `name`. Text output always shows the
+/// raw name.
+pub(crate) fn print_symbols_with_display_names(
+    symbols: &[Symbol],
+    display_names: Option<&[Option<String>]>,
+    output: &OutputSettings,
+) {
+    struct WithDisplayNames<'a> {
+        rows: SymbolsJsonDto<'a>,
+        display_names: &'a [Option<String>],
+    }
+    impl JsonDto for WithDisplayNames<'_> {
+        fn to_json_value(&self) -> JsonValue {
+            let JsonValue::Array(rows) = self.rows.to_json_value() else {
+                unreachable!("SymbolsJsonDto renders an array");
+            };
+            JsonValue::Array(
+                rows.into_iter()
+                    .zip(self.display_names)
+                    .map(|(row, display)| match row {
+                        JsonValue::Object(mut fields) => {
+                            let display = display
+                                .as_ref()
+                                .map(|name| JsonValue::String(name.clone()))
+                                .unwrap_or(JsonValue::Null);
+                            fields.insert(1, ("display_name".to_string(), display));
+                            JsonValue::Object(fields)
+                        }
+                        other => other,
+                    })
+                    .collect(),
+            )
+        }
+    }
+
     match output.format {
         OutputFormat::Text => with_buffered_stdout(|out| {
             for symbol in symbols {
@@ -1047,7 +1086,17 @@ pub(crate) fn print_symbols(symbols: &[Symbol], output: &OutputSettings) {
             }
             Ok(())
         }),
-        OutputFormat::Json => emit_json_response("symbols", &SymbolsJsonDto { symbols }, output),
+        OutputFormat::Json => match display_names {
+            Some(display_names) => emit_json_response(
+                "symbols",
+                &WithDisplayNames {
+                    rows: SymbolsJsonDto { symbols },
+                    display_names,
+                },
+                output,
+            ),
+            None => emit_json_response("symbols", &SymbolsJsonDto { symbols }, output),
+        },
     }
 }
 

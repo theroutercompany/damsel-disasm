@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 const TOOLS: [&str; 2] = ["llvm-cxxfilt", "c++filt"];
 
 /// Time limit for one tool run. `DAMSEL_DEMANGLE_TIMEOUT_MS` overrides it
-/// (used by the tests of the timeout path).
+/// with a positive number of milliseconds; any other value is ignored.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The readable form of each name: the demangled text when a demangler
@@ -118,7 +118,8 @@ fn is_executable(path: &Path) -> bool {
 fn timeout() -> Duration {
     std::env::var("DAMSEL_DEMANGLE_TIMEOUT_MS")
         .ok()
-        .and_then(|value| value.parse::<u64>().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|&millis| millis > 0)
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_TIMEOUT)
 }

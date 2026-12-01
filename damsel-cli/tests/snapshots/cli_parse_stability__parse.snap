@@ -477,6 +477,7 @@ Cli {
         regex: false,
         ignore_case: false,
         smart_case: false,
+        raw_names: false,
     },
 }
 
@@ -500,6 +501,7 @@ Cli {
         regex: false,
         ignore_case: false,
         smart_case: false,
+        raw_names: false,
     },
 }
 
@@ -519,6 +521,7 @@ Cli {
         regex: false,
         ignore_case: false,
         smart_case: false,
+        raw_names: false,
     },
 }
 
@@ -538,6 +541,7 @@ Cli {
         regex: false,
         ignore_case: false,
         smart_case: false,
+        raw_names: false,
     },
 }
 
@@ -557,6 +561,7 @@ Cli {
         regex: true,
         ignore_case: true,
         smart_case: false,
+        raw_names: false,
     },
 }
 
@@ -576,6 +581,7 @@ Cli {
         regex: false,
         ignore_case: true,
         smart_case: false,
+        raw_names: false,
     },
 }
 
@@ -595,6 +601,7 @@ Cli {
         regex: false,
         ignore_case: false,
         smart_case: true,
+        raw_names: false,
     },
 }
 
@@ -614,6 +621,27 @@ Cli {
         regex: true,
         ignore_case: false,
         smart_case: true,
+        raw_names: false,
+    },
+}
+
+$ damsel-cli symbols path --name name --raw-names
+Cli {
+    format: Text,
+    pretty: false,
+    command: Symbols {
+        path: "path",
+        defined: false,
+        global: false,
+        section: None,
+        name: Some(
+            "name",
+        ),
+        sort: None,
+        regex: false,
+        ignore_case: false,
+        smart_case: false,
+        raw_names: true,
     },
 }
 
