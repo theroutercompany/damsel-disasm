@@ -238,7 +238,12 @@ fn operand_expr(operand: Option<&Operand>) -> IrExpr {
         Some(Operand::ImmediateSigned(value)) => IrExpr::Value(IrValue::Const(*value as u64)),
         Some(Operand::ImmediateUnsigned(value)) => IrExpr::Value(IrValue::Const(*value)),
         Some(Operand::Label(target)) => IrExpr::Value(IrValue::Const(*target)),
-        _ => IrExpr::Value(IrValue::Unknown("operand".to_string())),
+        // An operand form without modelled semantics (a shifted or
+        // extended register, a memory operand of an arithmetic
+        // instruction). Its text is kept so that two different unmodelled
+        // operands do not compare equal.
+        Some(other) => IrExpr::Value(IrValue::Unknown(other.to_string())),
+        None => IrExpr::Value(IrValue::Unknown("operand".to_string())),
     }
 }
 
