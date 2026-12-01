@@ -1661,6 +1661,146 @@ pub(crate) fn write_disassembly(
     }
 }
 
+/// One disassembly answer in three parts: what comes before the instruction
+/// rows, the rows, and what comes after them. A caller that does not hold
+/// all rows at once writes the header, then the rows in as many steps as it
+/// likes, then the footer; the bytes are those of `write_disassembly` for a
+/// view with the same rows.
+///
+/// Text: the header line, one line per instruction, and no footer. JSON:
+/// the answer up to the first row, the rows with the separators between
+/// them, and the rest of the answer with the line feed that ends it.
+pub(crate) struct DisassemblyFrame {
+    render_options: DisassemblyRenderOptions,
+    parts: DisassemblyFrameParts,
+}
+
+enum DisassemblyFrameParts {
+    Text {
+        header: String,
+    },
+    Json {
+        pretty: bool,
+        /// The answer up to the first row.
+        head: String,
+        /// The answer after the last row.
+        tail: String,
+        /// The nesting depth of a row, for the pretty form.
+        row_indent: usize,
+    },
+}
+
+/// Stands for the instruction rows while the JSON around them is rendered.
+/// A raw control character: `write_json_string` escapes every control
+/// character, so the rendered answer holds it at this one place only.
+const DISASSEMBLY_ROWS_MARK: &str = "\u{1}";
+
+impl DisassemblyFrame {
+    /// `view.instructions` is not read: the rows come through `write_rows`.
+    /// `has_rows` says whether there will be any; a JSON array without rows
+    /// is printed differently from one with rows.
+    pub(crate) fn new(
+        view: &DisassemblyView<'_>,
+        has_rows: bool,
+        render_options: DisassemblyRenderOptions,
+        output: &OutputSettings,
+    ) -> Self {
+        let parts = match output.format {
+            OutputFormat::Text => DisassemblyFrameParts::Text {
+                header: disassembly_header_text(view),
+            },
+            OutputFormat::Json => {
+                // The rows are the only part that grows with the listing.
+                // Everything around them comes from the renderer that prints
+                // every other answer, with one mark where the rows go, so
+                // that the compact and the pretty form keep their exact
+                // bytes.
+                let answer = JsonEnvelope {
+                    command: "disasm",
+                    data: &DisasmFrameJsonDto { view, has_rows },
+                }
+                .to_json_value()
+                .render(output.pretty);
+                let (head, tail) = answer
+                    .split_once(DISASSEMBLY_ROWS_MARK)
+                    .unwrap_or((answer.as_str(), ""));
+                // In the pretty form the head ends with the indentation of
+                // the first row, two spaces per level.
+                let row_indent = head.rsplit('\n').next().map_or(0, str::len) / 2;
+                DisassemblyFrameParts::Json {
+                    pretty: output.pretty,
+                    head: head.to_string(),
+                    tail: tail.to_string(),
+                    row_indent,
+                }
+            }
+        };
+        Self {
+            render_options,
+            parts,
+        }
+    }
+
+    pub(crate) fn write_header(&self, out: &mut impl io::Write) -> io::Result<()> {
+        match &self.parts {
+            DisassemblyFrameParts::Text { header } => out.write_all(header.as_bytes()),
+            DisassemblyFrameParts::Json { head, .. } => out.write_all(head.as_bytes()),
+        }
+    }
+
+    /// Writes `rows`. `first` says whether `rows` starts with the first row
+    /// of the answer; a JSON row after the first is preceded by a separator.
+    ///
+    /// This may run on a worker thread. The JSON numbers read a thread-local
+    /// switch (`u64_num`) that only the GUI routes turn on, each for its own
+    /// thread. The command line never turns it on, so a worker thread prints
+    /// the numbers the main thread prints.
+    pub(crate) fn write_rows(
+        &self,
+        out: &mut impl io::Write,
+        rows: &[DecodedInstruction],
+        first: bool,
+    ) -> io::Result<()> {
+        match &self.parts {
+            DisassemblyFrameParts::Text { .. } => {
+                write_disassembly_lines_text(out, rows, self.render_options)
+            }
+            DisassemblyFrameParts::Json {
+                pretty, row_indent, ..
+            } => {
+                let mut text = String::new();
+                for (index, instruction) in rows.iter().enumerate() {
+                    text.clear();
+                    if !(first && index == 0) {
+                        text.push(',');
+                        if *pretty {
+                            text.push('\n');
+                            push_indent(&mut text, *row_indent);
+                        }
+                    }
+                    disassembly_instruction_json(instruction, self.render_options).write_to(
+                        &mut text,
+                        *pretty,
+                        *row_indent,
+                    );
+                    out.write_all(text.as_bytes())?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn write_footer(&self, out: &mut impl io::Write) -> io::Result<()> {
+        match &self.parts {
+            DisassemblyFrameParts::Text { .. } => Ok(()),
+            DisassemblyFrameParts::Json { tail, .. } => {
+                out.write_all(tail.as_bytes())?;
+                out.write_all(b"\n")
+            }
+        }
+    }
+}
+
 /// The header line of the text output, with its line feed.
 fn disassembly_header_text(view: &DisassemblyView<'_>) -> String {
     format!(
@@ -4840,113 +4980,133 @@ impl JsonDto for DisasmJsonDto<'_> {
             .view
             .instructions
             .iter()
-            .map(|instruction| {
-                JsonValue::Object(vec![
-                    ("address".to_string(), u64_num(instruction.address)),
-                    ("size".to_string(), small_num(u64::from(instruction.size))),
-                    (
-                        "opcode".to_string(),
-                        small_num(u64::from(instruction.opcode)),
-                    ),
-                    (
-                        "mnemonic".to_string(),
-                        JsonValue::String(instruction.mnemonic.clone()),
-                    ),
-                    (
-                        "operands".to_string(),
-                        JsonValue::Array(
-                            instruction
-                                .operands
-                                .iter()
-                                .map(ToString::to_string)
-                                .map(JsonValue::String)
-                                .collect(),
-                        ),
-                    ),
-                    (
-                        "structured_operands".to_string(),
-                        JsonValue::Array(instruction.operands.iter().map(operand_json).collect()),
-                    ),
-                    (
-                        "rendered".to_string(),
-                        JsonValue::String(instruction.render()),
-                    ),
-                    (
-                        "references".to_string(),
-                        if self.render_options.include_references {
-                            JsonValue::Array(
-                                instruction.references.iter().map(reference_json).collect(),
-                            )
-                        } else {
-                            JsonValue::Array(Vec::new())
-                        },
-                    ),
-                    (
-                        "annotations".to_string(),
-                        if self.render_options.include_annotations {
-                            JsonValue::Array(
-                                instruction
-                                    .annotations
-                                    .iter()
-                                    .map(annotation_json)
-                                    .collect(),
-                            )
-                        } else {
-                            JsonValue::Array(Vec::new())
-                        },
-                    ),
-                    (
-                        "recovered_values".to_string(),
-                        if self.render_options.include_values {
-                            JsonValue::Array(
-                                instruction
-                                    .recovered_values
-                                    .iter()
-                                    .map(recovered_value_json)
-                                    .collect(),
-                            )
-                        } else {
-                            JsonValue::Array(Vec::new())
-                        },
-                    ),
-                ])
-            })
+            .map(|instruction| disassembly_instruction_json(instruction, self.render_options))
             .collect();
-
-        let mut fields = vec![
-            (
-                "target".to_string(),
-                JsonValue::String(self.view.target.to_string()),
-            ),
-            (
-                "start_address".to_string(),
-                u64_num(self.view.start_address),
-            ),
-            ("end_address".to_string(), u64_num(self.view.end_address)),
-            (
-                "window_end".to_string(),
-                self.view.window_end.map(u64_num).unwrap_or(JsonValue::Null),
-            ),
-            ("bytes_len".to_string(), usize_num(self.view.bytes_len)),
-            (
-                "decoded_bytes".to_string(),
-                usize_num(self.view.decoded_bytes),
-            ),
-            (
-                "instruction_count".to_string(),
-                usize_num(self.view.instruction_count),
-            ),
-            (
-                "stop_reason".to_string(),
-                JsonValue::String(self.view.stop_reason.clone()),
-            ),
-            ("instructions".to_string(), JsonValue::Array(instructions)),
-        ];
-        if let Some(analysis) = self.view.analysis {
-            fields.push(("analysis".to_string(), disassembly_analysis_json(analysis)));
-        }
-        JsonValue::Object(fields)
+        disassembly_json(&self.view, JsonValue::Array(instructions))
     }
+}
+
+/// The disassembly answer with one mark in place of its instruction rows.
+struct DisasmFrameJsonDto<'a> {
+    view: &'a DisassemblyView<'a>,
+    has_rows: bool,
+}
+
+impl JsonDto for DisasmFrameJsonDto<'_> {
+    fn to_json_value(&self) -> JsonValue {
+        let rows = if self.has_rows {
+            vec![JsonValue::Number(DISASSEMBLY_ROWS_MARK.to_string())]
+        } else {
+            Vec::new()
+        };
+        disassembly_json(self.view, JsonValue::Array(rows))
+    }
+}
+
+/// The `data` object of a disassembly answer around `instructions`, the
+/// value of its field of that name. `view.instructions` is not read.
+fn disassembly_json(view: &DisassemblyView<'_>, instructions: JsonValue) -> JsonValue {
+    let mut fields = vec![
+        (
+            "target".to_string(),
+            JsonValue::String(view.target.to_string()),
+        ),
+        ("start_address".to_string(), u64_num(view.start_address)),
+        ("end_address".to_string(), u64_num(view.end_address)),
+        (
+            "window_end".to_string(),
+            view.window_end.map(u64_num).unwrap_or(JsonValue::Null),
+        ),
+        ("bytes_len".to_string(), usize_num(view.bytes_len)),
+        ("decoded_bytes".to_string(), usize_num(view.decoded_bytes)),
+        (
+            "instruction_count".to_string(),
+            usize_num(view.instruction_count),
+        ),
+        (
+            "stop_reason".to_string(),
+            JsonValue::String(view.stop_reason.clone()),
+        ),
+        ("instructions".to_string(), instructions),
+    ];
+    if let Some(analysis) = view.analysis {
+        fields.push(("analysis".to_string(), disassembly_analysis_json(analysis)));
+    }
+    JsonValue::Object(fields)
+}
+
+/// One row of the `instructions` array.
+fn disassembly_instruction_json(
+    instruction: &DecodedInstruction,
+    render_options: DisassemblyRenderOptions,
+) -> JsonValue {
+    JsonValue::Object(vec![
+        ("address".to_string(), u64_num(instruction.address)),
+        ("size".to_string(), small_num(u64::from(instruction.size))),
+        (
+            "opcode".to_string(),
+            small_num(u64::from(instruction.opcode)),
+        ),
+        (
+            "mnemonic".to_string(),
+            JsonValue::String(instruction.mnemonic.clone()),
+        ),
+        (
+            "operands".to_string(),
+            JsonValue::Array(
+                instruction
+                    .operands
+                    .iter()
+                    .map(ToString::to_string)
+                    .map(JsonValue::String)
+                    .collect(),
+            ),
+        ),
+        (
+            "structured_operands".to_string(),
+            JsonValue::Array(instruction.operands.iter().map(operand_json).collect()),
+        ),
+        (
+            "rendered".to_string(),
+            JsonValue::String(instruction.render()),
+        ),
+        (
+            "references".to_string(),
+            if render_options.include_references {
+                JsonValue::Array(instruction.references.iter().map(reference_json).collect())
+            } else {
+                JsonValue::Array(Vec::new())
+            },
+        ),
+        (
+            "annotations".to_string(),
+            if render_options.include_annotations {
+                JsonValue::Array(
+                    instruction
+                        .annotations
+                        .iter()
+                        .map(annotation_json)
+                        .collect(),
+                )
+            } else {
+                JsonValue::Array(Vec::new())
+            },
+        ),
+        (
+            "recovered_values".to_string(),
+            if render_options.include_values {
+                JsonValue::Array(
+                    instruction
+                        .recovered_values
+                        .iter()
+                        .map(recovered_value_json)
+                        .collect(),
+                )
+            } else {
+                JsonValue::Array(Vec::new())
+            },
+        ),
+    ])
 }
 
 fn disassembly_analysis_json(analysis: &DisassemblyAnalysis) -> JsonValue {

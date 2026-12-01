@@ -4,12 +4,16 @@ use super::common::{
 use crate::output;
 use clap::{ArgGroup, Args, ValueEnum};
 use damsel_core::{
-    BinaryImage, DecodedInstruction, DisassemblyAnalysis, DisassemblyLimit, DisassemblyOptions,
-    DisassemblyRequestV2, DisassemblyTarget, ObjcMethodRecord, Symbol, SymbolKind,
+    Annotation, Architecture, BinaryImage, DecodedInstruction, DisassemblyAnalysis,
+    DisassemblyLimit, DisassemblyOptions, DisassemblyRequestV2, DisassemblyStopReason,
+    DisassemblyTarget, ObjcMethodRecord, Symbol, SymbolKind,
 };
-use damsel_macho::{analyze_disassembly_with_image, disassemble_v2};
+use damsel_macho::{
+    AnnotationIndex, analyze_disassembly_with_image, disassemble_v2, disassemble_v2_with_index,
+};
 use std::collections::BTreeMap;
 use std::io;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
 
@@ -149,9 +153,7 @@ struct DisasmRequest {
 
 /// How a listing was produced.
 enum DisasmListing {
-    /// Decoded and written chunk by chunk. No request is answered this way
-    /// yet.
-    #[allow(dead_code)]
+    /// Decoded and written chunk by chunk.
     Streamed,
     /// Decoded as one window and then written. `text_analysis` is the
     /// analysis block that the caller still has to print: the text output
@@ -164,7 +166,8 @@ enum DisasmListing {
 /// Why a listing was not written to its end.
 #[derive(Debug)]
 enum DisasmWriteError {
-    /// The request failed.
+    /// The request failed. On the streamed path this can happen after rows
+    /// were written; they stay written.
     Command(CliRunError),
     /// The writer failed.
     Write(io::Error),
@@ -185,7 +188,8 @@ impl From<io::Error> for DisasmWriteError {
 /// Writes the answer to `request`, except the analysis block of the text
 /// output (see [`DisasmListing::WholeWindow`]).
 ///
-/// Every request is decoded as one window; `tuning` is not used yet.
+/// A whole section without value flow and analysis is streamed (see
+/// [`SectionStream`]). Every other request is decoded as one window.
 fn write_disasm(
     out: &mut impl io::Write,
     image: &BinaryImage,
@@ -207,8 +211,18 @@ fn write_disasm(
         include_references: show_references,
         include_values: show_values,
     };
-    let _ = tuning;
-    let execution = execute_disassembly(image, target, include_annotations, include_value_flow)?;
+    let plan = plan_disassembly(image, target)?;
+
+    if let Some(stream) = SectionStream::for_plan(image, &plan, include_value_flow) {
+        // One index for all chunks; building it is the cost of a pass over
+        // the symbols and imports of the image.
+        let index = AnnotationIndex::build(image);
+        let decode = section_decoder(image, &index, &stream.section_name, include_annotations);
+        stream.write(out, &decode, render_options, output_settings, tuning)?;
+        return Ok(DisasmListing::Streamed);
+    }
+
+    let execution = execute_plan(image, plan, include_annotations, include_value_flow)?;
     let analysis = analysis.then(|| {
         analyze_disassembly_with_image(
             image,
@@ -228,26 +242,287 @@ fn write_disasm(
     })
 }
 
+/// Instructions per chunk of a streamed listing: 4 KiB of code. The decoder
+/// keeps about 2 KiB of working memory per instruction of the window it is
+/// given, so this bounds a worker at a few MiB, and a rendered chunk of text
+/// fits the stdout buffer.
+const STREAM_CHUNK_INSTRUCTIONS: usize = 1024;
+
+/// The most threads a streamed listing uses.
+const STREAM_MAX_WORKERS: usize = 8;
+
+/// An arm64 instruction is one 4-byte word.
+const ARM64_INSTRUCTION_BYTES: usize = 4;
+
+/// The note the decoder puts on the first instruction of the window it is
+/// given.
+const RANGE_START_NOTE: &str = "range start";
+
 /// How a streamed listing is cut into chunks and spread over threads. The
 /// bytes written do not depend on it.
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 struct StreamTuning {
     /// Instructions per chunk; at least 1.
     chunk_instructions: usize,
-    /// Chunks decoded and rendered at the same time; at least 1.
+    /// Chunks decoded and rendered at the same time; at least 1. Not read
+    /// yet: the chunks are decoded one after the other.
+    #[allow(dead_code)]
     workers: usize,
 }
 
 impl StreamTuning {
     fn for_host() -> Self {
         Self {
-            chunk_instructions: 1024,
+            chunk_instructions: STREAM_CHUNK_INSTRUCTIONS,
             workers: std::thread::available_parallelism()
                 .map_or(1, usize::from)
-                .min(8),
+                .min(STREAM_MAX_WORKERS),
         }
     }
+}
+
+/// Decodes and annotates the instructions in an address range of the
+/// section. The range starts and ends on an instruction boundary.
+type ChunkDecoder<'a> =
+    dyn Fn(Range<u64>) -> Result<Vec<DecodedInstruction>, CliRunError> + Sync + 'a;
+
+/// The decoder of a streamed listing: the instructions of `section_name` in
+/// an address range, annotated from `index`.
+fn section_decoder<'a>(
+    image: &'a BinaryImage,
+    index: &'a AnnotationIndex<'_>,
+    section_name: &'a str,
+    include_annotations: bool,
+) -> impl Fn(Range<u64>) -> Result<Vec<DecodedInstruction>, CliRunError> + Sync + 'a {
+    move |addresses| {
+        disassemble_v2_with_index(
+            image,
+            index,
+            &DisassemblyRequestV2 {
+                target: DisassemblyTarget::Section(section_name.to_string()),
+                range: Some(addresses),
+                limit: DisassemblyLimit::Unlimited,
+                options: DisassemblyOptions {
+                    include_annotations,
+                    include_value_flow: false,
+                },
+            },
+        )
+        .map(|result| result.instructions)
+        .map_err(map_disasm_error)
+    }
+}
+
+/// One chunk of a streamed listing, ready to be written.
+struct RenderedChunk {
+    bytes: Vec<u8>,
+    rows: usize,
+}
+
+/// A listing of a whole arm64 section that is decoded, annotated, rendered
+/// and written chunk by chunk, so that its memory use does not grow with the
+/// section.
+///
+/// This is possible because nothing in such a listing depends on more than
+/// one instruction. An arm64 instruction is one 4-byte word and decodes on
+/// its own, a word that does not decode becomes one `.inst` row, and an
+/// annotation is derived from its instruction and the image. The one
+/// exception is the note on the first instruction of a decoded window, which
+/// `write` takes off every chunk but the first.
+///
+/// The header is printed before the rows and holds their count and extent.
+/// Here they follow from the length of the section; `write` checks every
+/// chunk against them.
+#[derive(Debug)]
+struct SectionStream {
+    /// The section as the request named it.
+    section_name: String,
+    /// The target the header shows.
+    target: String,
+    start_address: u64,
+    instruction_count: usize,
+    stop_reason: DisassemblyStopReason,
+}
+
+impl SectionStream {
+    /// The stream for `plan`, or `None` for a request that has to be decoded
+    /// as one window.
+    fn for_plan(image: &BinaryImage, plan: &DisasmPlan, include_value_flow: bool) -> Option<Self> {
+        // Value flow carries register state from one instruction to the
+        // next, and the analysis reads the whole window.
+        if include_value_flow {
+            return None;
+        }
+        // A whole section only. A limit or a window is resolved by the
+        // decoder, which also decides the stop reason for it.
+        let DisassemblyTarget::Section(section_name) = &plan.decode_target else {
+            return None;
+        };
+        if plan.limit.is_some()
+            || plan.max_instructions.is_some()
+            || plan.window_end.is_some()
+            || plan.display_target.is_some()
+        {
+            return None;
+        }
+        // Fixed-size instructions only: a chunk must start on an instruction
+        // boundary without decoding what comes before it.
+        if !matches!(
+            image.architecture(),
+            Architecture::Arm64 | Architecture::Arm64e
+        ) {
+            return None;
+        }
+        let section = image.section_by_name(section_name)?;
+        let data = image.bytes_for_section(section)?;
+        if plan.window_start != section.address {
+            return None;
+        }
+        // The chunks are address ranges, so the section must not wrap.
+        section.address.checked_add(data.len() as u64)?;
+
+        // One instruction per whole word; a tail of 1 to 3 bytes is not
+        // decoded. The stop reasons are the ones the decoder reports for an
+        // unlimited section.
+        let instruction_count = data.len() / ARM64_INSTRUCTION_BYTES;
+        let stop_reason = if data.is_empty() {
+            DisassemblyStopReason::InputExhausted
+        } else if data.len() % ARM64_INSTRUCTION_BYTES != 0 {
+            DisassemblyStopReason::DecodeHalt
+        } else {
+            DisassemblyStopReason::TargetRangeEnd
+        };
+        Some(Self {
+            section_name: section_name.clone(),
+            target: section.full_name(),
+            start_address: section.address,
+            instruction_count,
+            stop_reason,
+        })
+    }
+
+    /// The header fields. The view has no rows.
+    fn view(&self) -> output::DisassemblyView<'_> {
+        let decoded_bytes = self.instruction_count * ARM64_INSTRUCTION_BYTES;
+        output::DisassemblyView {
+            target: &self.target,
+            start_address: self.start_address,
+            bytes_len: decoded_bytes,
+            decoded_bytes,
+            end_address: self.address_of_row(self.instruction_count),
+            instruction_count: self.instruction_count,
+            stop_reason: format!("{:?}", self.stop_reason),
+            window_end: None,
+            instructions: &[],
+            analysis: None,
+        }
+    }
+
+    fn address_of_row(&self, row: usize) -> u64 {
+        self.start_address + (row * ARM64_INSTRUCTION_BYTES) as u64
+    }
+
+    /// Writes the listing: the header, the rows of every chunk in address
+    /// order, the footer.
+    ///
+    /// The header is written after the first chunk is decoded, so a request
+    /// that fails there writes nothing. A failure in a later chunk leaves
+    /// the header and the rows of the chunks before it written and returns
+    /// the error. A chunk that does not hold the rows the header implies is
+    /// such a failure.
+    fn write(
+        &self,
+        out: &mut impl io::Write,
+        decode: &ChunkDecoder<'_>,
+        render_options: output::DisassemblyRenderOptions,
+        output_settings: &output::OutputSettings,
+        tuning: StreamTuning,
+    ) -> Result<(), DisasmWriteError> {
+        let chunk_instructions = tuning.chunk_instructions.max(1);
+        // A section without a whole instruction still has one chunk, an
+        // empty one: the decoder runs for it as it runs for the section, and
+        // reports what it would report there.
+        let chunk_count = self.instruction_count.div_ceil(chunk_instructions).max(1);
+        let frame = output::DisassemblyFrame::new(
+            &self.view(),
+            self.instruction_count > 0,
+            render_options,
+            output_settings,
+        );
+
+        let render = |chunk: usize| -> Result<RenderedChunk, DisasmWriteError> {
+            let first_row = chunk
+                .saturating_mul(chunk_instructions)
+                .min(self.instruction_count);
+            let end_row = first_row
+                .saturating_add(chunk_instructions)
+                .min(self.instruction_count);
+            let addresses = self.address_of_row(first_row)..self.address_of_row(end_row);
+            let mut instructions = decode(addresses.clone())?;
+            let starts_as_predicted = instructions
+                .first()
+                .is_none_or(|first| first.address == addresses.start);
+            if instructions.len() != end_row - first_row || !starts_as_predicted {
+                return Err(stream_mismatch(format!(
+                    "the chunk for {:#x}..{:#x} holds {} instructions{}, expected {}",
+                    addresses.start,
+                    addresses.end,
+                    instructions.len(),
+                    instructions
+                        .first()
+                        .map(|first| format!(" from {:#x}", first.address))
+                        .unwrap_or_default(),
+                    end_row - first_row,
+                ))
+                .into());
+            }
+            if chunk > 0 {
+                remove_range_start_note(&mut instructions);
+            }
+            let mut bytes = Vec::new();
+            frame.write_rows(&mut bytes, &instructions, chunk == 0)?;
+            Ok(RenderedChunk {
+                bytes,
+                rows: instructions.len(),
+            })
+        };
+
+        let mut written_rows = 0;
+        for chunk in 0..chunk_count {
+            let rendered = render(chunk)?;
+            if chunk == 0 {
+                frame.write_header(out)?;
+            }
+            out.write_all(&rendered.bytes)?;
+            written_rows += rendered.rows;
+        }
+        if written_rows != self.instruction_count {
+            return Err(stream_mismatch(format!(
+                "{written_rows} instructions were written, the header says {}",
+                self.instruction_count
+            ))
+            .into());
+        }
+        frame.write_footer(out)?;
+        Ok(())
+    }
+}
+
+/// Takes the `range start` note off the first of `instructions`. The decoder
+/// puts the note before every other annotation of that instruction.
+fn remove_range_start_note(instructions: &mut [DecodedInstruction]) {
+    if let Some(first) = instructions.first_mut()
+        && matches!(first.annotations.first(), Some(Annotation::Note(note)) if note == RANGE_START_NOTE)
+    {
+        first.annotations.remove(0);
+    }
+}
+
+fn stream_mismatch(what: String) -> CliRunError {
+    CliRunError::command(
+        "internal_error",
+        format!("the disassembly does not match its header: {what}"),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -902,6 +1177,16 @@ pub(crate) fn execute_disassembly(
     include_value_flow: bool,
 ) -> Result<DisassemblyExecution, CliRunError> {
     let disasm_plan = plan_disassembly(image, args)?;
+    execute_plan(image, disasm_plan, include_annotations, include_value_flow)
+}
+
+/// Decodes the window of `disasm_plan` as a whole.
+fn execute_plan(
+    image: &BinaryImage,
+    disasm_plan: DisasmPlan,
+    include_annotations: bool,
+    include_value_flow: bool,
+) -> Result<DisassemblyExecution, CliRunError> {
     let request_limit = disasm_plan.limit.unwrap_or_else(|| {
         disasm_plan
             .max_instructions

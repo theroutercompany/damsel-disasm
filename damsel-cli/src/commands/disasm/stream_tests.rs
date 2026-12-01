@@ -13,6 +13,8 @@ use damsel_core::{
     Architecture, BinaryFormat, DyldMetadata, Endianness, ObjcMetadata, Platform, Section,
     SliceInfo,
 };
+use damsel_macho::AnnotationIndex;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 const SECTION: &str = "__text";
@@ -657,11 +659,149 @@ fn streamed_disassembly_reports_request_errors_before_any_output() {
     }
 }
 
+/// The decoder of the long image, and its stream.
+fn long_stream(image: &BinaryImage) -> SectionStream {
+    let plan = plan_disassembly(image, section_target(SECTION)).expect("plan");
+    SectionStream::for_plan(image, &plan, false).expect("a whole arm64 section is streamed")
+}
+
+/// Runs the stream of the long image with `decode` in place of the decoder:
+/// what was written, and the result.
+fn write_with_decoder(
+    image: &BinaryImage,
+    settings: &output::OutputSettings,
+    tuning: StreamTuning,
+    decode: &ChunkDecoder<'_>,
+) -> (Vec<u8>, Result<(), String>) {
+    let mut bytes = Vec::new();
+    let result = long_stream(image)
+        .write(
+            &mut bytes,
+            decode,
+            output::DisassemblyRenderOptions {
+                include_annotations: true,
+                include_references: false,
+                include_values: false,
+            },
+            settings,
+            tuning,
+        )
+        .map_err(error_text);
+    (bytes, result)
+}
+
 /// Rounds of two chunks of three instructions.
 const SMALL_ROUNDS: StreamTuning = StreamTuning {
     chunk_instructions: 3,
     workers: 2,
 };
+
+/// The header is printed before the rows exist, so it is a prediction. The
+/// decoder is replaced here by one that answers one chunk wrongly, which the
+/// command line cannot do. The listing must stop with an error before it
+/// writes that chunk, not print rows that contradict the header.
+#[test]
+fn streamed_disassembly_stops_at_a_chunk_that_does_not_match_the_header() {
+    let image = long_image(Architecture::Arm64);
+    let index = AnnotationIndex::build(&image);
+    let decode = section_decoder(&image, &index, SECTION, true);
+    // The fifth chunk (rows 12 to 14) is in the third round.
+    let bad_chunk = TEXT_ADDRESS + 4 * 12;
+    let wrong_start = |addresses: Range<u64>| {
+        if addresses.start == bad_chunk {
+            decode(addresses.start + 4..addresses.end + 4)
+        } else {
+            decode(addresses)
+        }
+    };
+    let one_row_short = |addresses: Range<u64>| {
+        if addresses.start == bad_chunk {
+            decode(addresses.start..addresses.end - 4)
+        } else {
+            decode(addresses)
+        }
+    };
+    let one_row_long = |addresses: Range<u64>| {
+        if addresses.start == bad_chunk {
+            decode(addresses.start..addresses.end + 4)
+        } else {
+            decode(addresses)
+        }
+    };
+    let liars: [(&str, &ChunkDecoder<'_>, &str); 3] = [
+        (
+            "wrong start",
+            &wrong_start,
+            "internal_error: the disassembly does not match its header: the chunk for \
+             0x100004030..0x10000403c holds 3 instructions from 0x100004034, expected 3",
+        ),
+        (
+            "one row short",
+            &one_row_short,
+            "internal_error: the disassembly does not match its header: the chunk for \
+             0x100004030..0x10000403c holds 2 instructions from 0x100004030, expected 3",
+        ),
+        (
+            "one row long",
+            &one_row_long,
+            "internal_error: the disassembly does not match its header: the chunk for \
+             0x100004030..0x10000403c holds 4 instructions from 0x100004030, expected 3",
+        ),
+    ];
+    for settings in FORMATS {
+        let (whole, result) = write_with_decoder(&image, settings, SMALL_ROUNDS, &decode);
+        assert_eq!(result, Ok(()));
+        // The header and the rows of the first two rounds: 12 rows.
+        let (partial, result) =
+            write_with_decoder(&image, settings, SMALL_ROUNDS, &|addresses: Range<u64>| {
+                if addresses.start >= bad_chunk {
+                    Err(CliRunError::command("decode_error", "no more rows"))
+                } else {
+                    decode(addresses)
+                }
+            });
+        // A failure of the decoder itself ends the listing the same way.
+        assert_eq!(result, Err("decode_error: no more rows".to_string()));
+        assert!(partial.len() < whole.len() && whole.starts_with(&partial));
+        if settings.format == output::OutputFormat::Text {
+            assert_eq!(partial.iter().filter(|byte| **byte == b'\n').count(), 13);
+        } else {
+            let text = String::from_utf8(partial.clone()).expect("utf8");
+            assert_eq!(text.matches("\"mnemonic\"").count(), 12);
+        }
+
+        for (name, liar, message) in liars {
+            let (bytes, result) = write_with_decoder(&image, settings, SMALL_ROUNDS, liar);
+            assert_eq!(result, Err(message.to_string()), "{name} {settings:?}");
+            assert!(bytes == partial, "{name} {settings:?}: what was written");
+        }
+    }
+}
+
+/// The first chunk is decoded before the header is written, so a mismatch
+/// there leaves stdout empty, as an error of the whole-window path does.
+#[test]
+fn streamed_disassembly_writes_nothing_when_the_first_chunk_does_not_match() {
+    let image = long_image(Architecture::Arm64);
+    let index = AnnotationIndex::build(&image);
+    let decode = section_decoder(&image, &index, SECTION, true);
+    for bad_row in [0] {
+        let bad_chunk = TEXT_ADDRESS + 4 * bad_row;
+        let liar = |addresses: Range<u64>| {
+            if addresses.start == bad_chunk {
+                decode(addresses.start + 4..addresses.end + 4)
+            } else {
+                decode(addresses)
+            }
+        };
+        for settings in FORMATS {
+            let (bytes, result) = write_with_decoder(&image, settings, SMALL_ROUNDS, &liar);
+            let error = result.expect_err("the chunk does not match");
+            assert!(error.starts_with("internal_error: "), "{error}");
+            assert!(bytes.is_empty(), "row {bad_row} {settings:?}");
+        }
+    }
+}
 
 /// Accepts `room` bytes, then fails every write.
 struct FullAfter {
