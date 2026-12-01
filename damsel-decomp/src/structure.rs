@@ -169,7 +169,23 @@ pub fn find_diamonds(function: &IrFunction) -> Vec<Diamond> {
 /// Render a resolved condition as pseudocode text.
 pub fn render_condition_text(condition: &ResolvedCondition) -> String {
     match condition {
-        ResolvedCondition::Relational { lhs, op, rhs } => format!("{lhs} {op} {rhs}"),
+        ResolvedCondition::Relational { lhs, op, rhs } => match op.strip_suffix('u') {
+            // Unsigned relations (`<u`, `>=u`, …) in C form: register
+            // operands are cast to the unsigned type of the compare's
+            // width and a constant is truncated to that width (the IR
+            // holds immediates sign-extended to 64 bits). When no operand
+            // gives a width, no type is invented: the relation keeps a
+            // visible `/* unsigned */` marker.
+            Some(c_op) => match compare_width(lhs, rhs) {
+                Some(bits) => format!(
+                    "{} {c_op} {}",
+                    unsigned_operand(lhs, bits),
+                    unsigned_operand(rhs, bits)
+                ),
+                None => format!("{lhs} {c_op} {rhs} /* unsigned */"),
+            },
+            None => format!("{lhs} {op} {rhs}"),
+        },
         ResolvedCondition::Mask { lhs, rhs, nonzero } => {
             if *nonzero {
                 format!("({lhs} & {rhs}) != 0")
@@ -179,6 +195,69 @@ pub fn render_condition_text(condition: &ResolvedCondition) -> String {
         }
         ResolvedCondition::Unresolved(raw) => format!("flags:{raw}"),
     }
+}
+
+/// Bit width of an arm64 or x86_64 general register name; `None` for
+/// anything else (constants, unknown text).
+fn register_width(operand: &str) -> Option<u32> {
+    let numbered = |prefix: char| {
+        operand
+            .strip_prefix(prefix)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    // arm64; `sp` is also the IR name of the x86_64 stack pointer.
+    if numbered('x') || matches!(operand, "xzr" | "sp" | "fp" | "lr") {
+        return Some(64);
+    }
+    if numbered('w') || matches!(operand, "wzr" | "wsp") {
+        return Some(32);
+    }
+    // x86_64
+    match operand {
+        "rax" | "rbx" | "rcx" | "rdx" | "rsi" | "rdi" | "rbp" | "rsp" => return Some(64),
+        "eax" | "ebx" | "ecx" | "edx" | "esi" | "edi" | "ebp" | "esp" => return Some(32),
+        "ax" | "bx" | "cx" | "dx" | "si" | "di" | "bp" => return Some(16),
+        "al" | "bl" | "cl" | "dl" | "ah" | "bh" | "ch" | "dh" | "sil" | "dil" | "bpl" | "spl" => {
+            return Some(8);
+        }
+        _ => {}
+    }
+    let extended = operand.strip_prefix('r')?;
+    let digits_end = extended
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(extended.len());
+    let number: u32 = extended[..digits_end].parse().ok()?;
+    if !(8..=15).contains(&number) {
+        return None;
+    }
+    match &extended[digits_end..] {
+        "" => Some(64),
+        "d" => Some(32),
+        "w" => Some(16),
+        "b" => Some(8),
+        _ => None,
+    }
+}
+
+/// Width of an unsigned compare from its operands.
+fn compare_width(lhs: &str, rhs: &str) -> Option<u32> {
+    register_width(lhs).or_else(|| register_width(rhs))
+}
+
+fn unsigned_operand(operand: &str, bits: u32) -> String {
+    if let Some(value) = operand
+        .strip_prefix("0x")
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+    {
+        let mask = if bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        return format!("{:#x}", value & mask);
+    }
+    let bits = register_width(operand).unwrap_or(bits);
+    format!("(uint{bits}_t){operand}")
 }
 
 /// A detected loop back edge (target earlier than source layout).
