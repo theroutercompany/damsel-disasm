@@ -44,9 +44,8 @@ pub(crate) struct SearchArgs {
 pub(crate) const REGEX_HELP: &str = "Treat the name filter as a regular expression (unanchored)";
 pub(crate) const IGNORE_CASE_HELP: &str = "Match the name filter without regard to case";
 pub(crate) const SMART_CASE_HELP: &str = "Match without regard to case unless the filter has an upper-case letter (escapes such as \\S do not count)";
-/// `--raw-names` on `functions` and `search`. C++ names are demangled by
-/// llvm-cxxfilt or c++filt from PATH within DAMSEL_DEMANGLE_TIMEOUT_MS.
-pub(crate) const RAW_NAMES_HELP: &str = "Show and match raw names only (C++ names use llvm-cxxfilt or c++filt; time limit DAMSEL_DEMANGLE_TIMEOUT_MS, default 10000)";
+/// `--raw-names` on `functions` and `search`.
+pub(crate) const RAW_NAMES_HELP: &str = "Show and match raw names only, with no display_name in JSON. By default C++ (Itanium) and Swift names are demangled in process; a readable name over 4096 bytes stays raw";
 
 /// Kinds `search --kind` knows.
 const SEARCH_KINDS: [&str; 7] = [

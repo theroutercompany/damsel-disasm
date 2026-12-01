@@ -318,7 +318,7 @@ pub(crate) struct SymbolsArgs {
     smart_case: bool,
     #[arg(
         long,
-        help = "Leave display_name out of JSON (text and --name always use raw names; C++ time limit DAMSEL_DEMANGLE_TIMEOUT_MS, default 10000)"
+        help = "Leave display_name out of JSON. Text and --name always use raw names; JSON demangles C++ (Itanium) and Swift names in process"
     )]
     raw_names: bool,
 }
