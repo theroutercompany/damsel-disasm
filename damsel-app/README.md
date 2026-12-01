@@ -1,6 +1,7 @@
 # Damsel Workbench
 
-Damsel Workbench is the native macOS shell for the Damsel Mach-O analysis UI.
+Damsel Workbench is the native macOS shell for the Damsel analysis UI. It opens
+Mach-O, universal and ELF64 binaries; a 32-bit ELF is refused before upload.
 It is intentionally a sibling app, not a decoder rewrite: the app launches the
 existing `damsel-cli ui --no-open --port 0` server and talks to the same upload,
 symbol, and disassembly API already covered by the Rust UI tests.
