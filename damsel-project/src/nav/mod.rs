@@ -14,7 +14,10 @@
 //! without an event and must not cost a rebuild. Every annotation write
 //! logs an event in the same transaction as its fact, so the key changes
 //! with it. Code that replaces facts without an event (an analysis run)
-//! must call [`rebuild`] when it is done.
+//! must call [`rebuild`] when it is done, or [`rebuild_with`] where the
+//! index holds readable names ([`NameDisplay`]): a plain build stores
+//! none, and the next `_with` reader then builds again. One project
+//! should be read through one of the two families.
 //!
 //! An annotation write reads the key twice inside its own transaction,
 //! before and after its rows, and its patch moves the index from exactly
@@ -59,7 +62,8 @@ pub const NAV_FILE: &str = "nav.db";
 /// may have mangled; `None`, or the name itself, stores nothing. `id`
 /// names the function and its version: an index built with another `id`
 /// (or none) is stale to the `_with` forms, so change it whenever
-/// `render` would answer differently.
+/// `render` would answer differently. With an empty `id` every `_with`
+/// form is its plain form.
 #[derive(Clone, Copy)]
 pub struct NameDisplay<'a> {
     pub id: &'a str,
@@ -205,7 +209,7 @@ pub fn open_fresh_with(
     store: &SqliteStore,
     display: &NameDisplay<'_>,
 ) -> Result<Result<Nav, NotReady>, StoreError> {
-    probe(store, Some(display.id))
+    probe(store, Some(display.id).filter(|id| !id.is_empty()))
 }
 
 fn probe(store: &SqliteStore, display: Option<&str>) -> Result<Result<Nav, NotReady>, StoreError> {
@@ -322,6 +326,8 @@ fn ensure(
     wait: Duration,
     display: Option<&NameDisplay<'_>>,
 ) -> Result<(Nav, NavStatus), StoreError> {
+    // An empty id is how the index says it holds no readable names.
+    let display = display.filter(|display| !display.id.is_empty());
     let path = nav_path(store)
         .ok_or_else(|| StoreError::ProjectNotFound("the project store has no file".to_string()))?;
     let deadline = Instant::now() + wait;

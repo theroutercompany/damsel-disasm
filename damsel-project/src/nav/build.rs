@@ -165,13 +165,17 @@ fn is_user_annotation(kind: &str, confidence: &str, pass: &str) -> bool {
     kind == ANNOTATION_FACT_KIND && confidence == "user_asserted" && pass == ANNOTATION_PASS
 }
 
-/// True for a name a compiler may have mangled (Itanium C++, Swift).
+/// True for a name a compiler may have mangled (Itanium C++, Swift,
+/// Rust), by its prefix alone: plain names pass too, and the display
+/// function answers `None` for those.
 /// Only such names are handed to a display function, and only such a
 /// name can be missing its display after a patch.
 pub(super) fn maybe_mangled(name: &str) -> bool {
-    ["_Z", "__Z", "$s", "_$s", "_T"]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+    [
+        "_Z", "__Z", "___Z", "$s", "_$s", "$S", "_$S", "_T", "__T", "_R", "__R",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
 }
 
 /// A value no other build has: the time, the process and a count.
