@@ -401,6 +401,12 @@ test("pseudocode_follows_selection", async () => {
   // No symbol starts above the row, or there is no such row: no function.
   assert.equal(pseudocodeTarget([row("0x10"), row("0x14")], 1), null);
   assert.equal(pseudocodeTarget([{ address: "0x10", labels: "main" }], 0), null);
+  // The first label that is a name counts.
+  assert.deepEqual(pseudocodeTarget([{ address: "0x10", labels: [null, "", "_f"] }], 0), {
+    name: "_f",
+    address: "0x10",
+  });
+  assert.equal(pseudocodeTarget([{ address: "0x10", labels: [] }], 0), null);
   assert.equal(pseudocodeTarget(listing, -1), null);
   assert.equal(pseudocodeTarget(listing, 9), null);
   assert.equal(pseudocodeTarget(undefined, 0), null);
@@ -442,6 +448,14 @@ test("pseudocode_follows_selection", async () => {
   assert.equal(pseudocodeRow(lines[1], listing), 4);
   assert.equal(pseudocodeRow(lines[4], listing), -1);
   assert.equal(pseudocodeRow(lines[5], listing), -1);
+  // A row that the listing filter hides is not led to (the listing would
+  // select some other row instead).
+  assert.equal(pseudocodeRow(lines[2], listing, [0, 4, 5]), 5);
+  assert.equal(pseudocodeRow(lines[1], listing, [0, 5]), -1);
+  assert.equal(pseudocodeRow(lines[1], listing, []), -1);
+  // A row after the last block start counts to the last block: the answer
+  // has no end address.
+  assert.deepEqual(marks("0x100000500"), ["", "", "", "block", "block", ""]);
 
   assert.deepEqual(shortcutAction("d"), { action: "pseudocode", prefix: null });
   assert.deepEqual(shortcutAction("d", { typing: true }), { action: null, prefix: null });

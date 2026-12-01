@@ -2163,9 +2163,12 @@ function pseudocodeTarget(instructions, index) {
   }
   for (let at = index; at >= 0; at -= 1) {
     const labels = instructions[at]?.labels;
-    if (Array.isArray(labels) && typeof labels[0] === "string" && labels[0] !== "") {
+    const name = Array.isArray(labels)
+      ? labels.find((label) => typeof label === "string" && label !== "")
+      : undefined;
+    if (name !== undefined) {
       const address = formatAddress(instructions[at].address);
-      return address === "n/a" ? null : { name: labels[0], address };
+      return address === "n/a" ? null : { name, address };
     }
   }
   return null;
@@ -2216,13 +2219,17 @@ function pseudocodeView(payload, address) {
 }
 
 // The index of the row of `instructions` that a line of the pane leads to:
-// its call, else the start of its block. -1 if the listing has no such row.
-function pseudocodeRow(line, instructions) {
+// its call, else the start of its block. -1 if the listing has no such
+// row, or if the filter hides it (`kept` are the indexes that show).
+function pseudocodeRow(line, instructions, kept = null) {
   const target = addressBigInt(line?.addresses?.at(-1));
   if (target === null || !Array.isArray(instructions)) {
     return -1;
   }
-  return instructions.findIndex((instruction) => addressBigInt(instruction?.address) === target);
+  const index = instructions.findIndex(
+    (instruction) => addressBigInt(instruction?.address) === target,
+  );
+  return kept !== null && !kept.includes(index) ? -1 : index;
 }
 
 // --- The listing filter.
@@ -3343,7 +3350,16 @@ function drawPseudocode(title, lines, message) {
       return item;
     }),
   );
-  shown?.scrollIntoView?.({ block: "nearest" });
+  // Bring the marked line into view inside the pane. The page itself is
+  // not scrolled: on a narrow window the pane is below the listing.
+  const pane = elements.pseudoPane;
+  if (shown && pane.scrollHeight > pane.clientHeight) {
+    const top =
+      shown.getBoundingClientRect().top - pane.getBoundingClientRect().top + pane.scrollTop;
+    if (top < pane.scrollTop || top + shown.offsetHeight > pane.scrollTop + pane.clientHeight) {
+      pane.scrollTop = Math.max(top - pane.clientHeight / 3, 0);
+    }
+  }
 }
 
 // Shows the pseudocode of the function of the selected row, if the pane
@@ -3360,6 +3376,8 @@ async function renderPseudocode() {
   placePseudocode();
   const instructions = state.disasm?.instructions;
   const instruction = instructions?.[state.selectedInstructionIndex];
+  // Until an answer is drawn the pane shows no lines of any function.
+  pseudoHeld.shown = null;
   if (!state.imageId || !instruction) {
     drawPseudocode("Pseudocode", [], "Select a row to see the pseudocode of its function.");
     return;
@@ -3382,15 +3400,19 @@ async function renderPseudocode() {
     drawPseudocode(title, pseudocodeView(held.payload, instruction.address), held.message);
     return;
   }
+  // Whatever was shown belongs to another function.
+  drawPseudocode(title, [], "Decompiling…");
   if (pseudoHeld.pending === key) {
     return;
   }
   pseudoHeld.pending = key;
   pseudoHeld.sequence += 1;
   const sequence = pseudoHeld.sequence;
-  drawPseudocode(title, [], "Decompiling…");
   let payload = null;
   let message = "";
+  // An answer that says the function cannot be decompiled is held. A
+  // request that did not get through is asked again on the next row.
+  let lasting = true;
   try {
     const response = await apiFetch(`/api/images/${imageId}/decompile`, {
       method: "POST",
@@ -3407,9 +3429,11 @@ async function renderPseudocode() {
     } else {
       const reason = typeof answer?.message === "string" ? `: ${answer.message}` : "";
       message = `This function could not be decompiled${reason}.`;
+      lasting = response.status >= 400 && response.status < 500;
     }
   } catch (error) {
     message = "The pseudocode could not be read.";
+    lasting = false;
   }
   if (sequence !== pseudoHeld.sequence) {
     // A newer request replaced this one.
@@ -3420,9 +3444,19 @@ async function renderPseudocode() {
     payload = null;
     message = "The server sent no pseudocode for this function.";
   }
-  pseudoHeld.answers.set(key, { payload, message });
-  if (pseudoHeld.answers.size > PSEUDO_HELD) {
-    pseudoHeld.answers.delete(pseudoHeld.answers.keys().next().value);
+  if (!lasting) {
+    // Shown for the row that is selected now, if it is still in this
+    // function; not held.
+    const now = pseudocodeTarget(state.disasm?.instructions, state.selectedInstructionIndex);
+    if (now?.name === target.name) {
+      drawPseudocode(title, [], message);
+      return;
+    }
+  } else {
+    pseudoHeld.answers.set(key, { payload, message });
+    if (pseudoHeld.answers.size > PSEUDO_HELD) {
+      pseudoHeld.answers.delete(pseudoHeld.answers.keys().next().value);
+    }
   }
   // The selection may have moved while the answer came: draw for the row
   // that is selected now, which asks again if it is in another function.
@@ -3438,7 +3472,10 @@ function installPseudocodeHandlers() {
       return;
     }
     const lines = pseudocodeView(pseudoHeld.shown?.payload, null);
-    const index = pseudocodeRow(lines[Number(item.dataset.line)], instructions);
+    // A row that the filter hides cannot be selected: the listing would
+    // select another row, maybe of another function.
+    const kept = filterInstructions(instructions, state.filter, state.sections);
+    const index = pseudocodeRow(lines[Number(item.dataset.line)], instructions, kept);
     if (index >= 0 && index !== state.selectedInstructionIndex) {
       selectInstruction(index);
     }

@@ -1232,7 +1232,8 @@ body[data-density="compact"] .instruction-target {
   position: fixed;
   z-index: 10;
   box-sizing: border-box;
-  padding: 24px 18px 16px;
+  /* Room at the bottom for the floating dock and the hex pane. */
+  padding: 24px 18px 11rem;
   overflow: auto;
   background: var(--background-weak);
   border-left: 1px solid var(--border-weak);
