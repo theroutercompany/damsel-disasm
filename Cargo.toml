@@ -1,5 +1,5 @@
 [workspace]
-members = ["damsel-core", "damsel-macho", "damsel-cli", "damsel-project", "damsel-elf", "damsel-decomp", "damsel-recon-catalog"]
+members = ["damsel-core", "damsel-macho", "damsel-cli", "damsel-project", "damsel-elf", "damsel-decomp", "damsel-recon-catalog", "damsel-observe"]
 resolver = "2"
 
 [workspace.package]

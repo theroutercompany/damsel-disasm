@@ -1,0 +1,17 @@
+[package]
+name = "damsel-observe"
+version.workspace = true
+edition.workspace = true
+description = "Observation of running processes for Damsel: memory map, threads and static addresses."
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[dependencies]
+damsel-elf = { path = "../damsel-elf" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
