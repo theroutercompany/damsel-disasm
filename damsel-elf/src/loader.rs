@@ -85,12 +85,23 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
     let file = ElfFile::<Header, _>::parse(bytes.as_slice())
         .map_err(|e| ElfError::Malformed(e.to_string()))?;
 
+    let mut problems = Vec::new();
     let mut sections = Vec::new();
+    let mut section_budget = crate::walker::NameBudget::for_file("section_names", bytes.len());
     for section in file.sections() {
-        let name = section.name().unwrap_or("").to_string();
-        if name.is_empty() {
+        if section_budget.scan_spent() {
+            section_budget.skip();
             continue;
         }
+        let Ok(name_bytes) = section.name_bytes() else {
+            section_budget.scan_failed();
+            continue;
+        };
+        section_budget.scanned(name_bytes.len() + 1);
+        if name_bytes.is_empty() || std::str::from_utf8(name_bytes).is_err() {
+            continue;
+        }
+        let Some(name) = section_budget.text(name_bytes, 1) else { continue };
         let sh_flags = match section.flags() {
             object::SectionFlags::Elf { sh_flags } => sh_flags,
             _ => 0,
@@ -140,6 +151,8 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
     // `(name, version)` by `.dynsym` index for relocations; the null symbol
     // and entries that are not listed keep their index with an empty name.
     let mut dynsym_by_index: Vec<(String, Option<String>)> = vec![(String::new(), None)];
+    problems.extend(section_budget.problem());
+    let mut budget = crate::walker::NameBudget::for_file("symbol_names", bytes.len());
     for (table, dynamic) in [(file.dynamic_symbols(), true), (file.symbols(), false)] {
         // ObjectSymbol iterators skip the null symbol at table index 0;
         // version indices are table-relative, so shift by one.
@@ -148,11 +161,32 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
             if dynamic {
                 dynsym_by_index.push((String::new(), None));
             }
-            let Ok(name_bytes) = symbol.name_bytes() else { continue };
-            let name = String::from_utf8_lossy(name_bytes).into_owned();
-            if name.is_empty() {
+            // A dynamic symbol's name is kept twice (the by-index table).
+            let copies = 1 + usize::from(dynamic);
+            // Relocations against a symbol left out are left out too.
+            let left_out = |table: &mut Vec<(String, Option<String>)>| {
+                if dynamic {
+                    table[symbol_index].0 = crate::walker::NAME_LEFT_OUT.to_string();
+                }
+            };
+            if budget.scan_spent() {
+                budget.skip();
+                left_out(&mut dynsym_by_index);
                 continue;
             }
+            let Ok(name_bytes) = symbol.name_bytes() else {
+                budget.scan_failed();
+                left_out(&mut dynsym_by_index);
+                continue;
+            };
+            budget.scanned(name_bytes.len() + 1);
+            if name_bytes.is_empty() {
+                continue;
+            }
+            let Some(name) = budget.text(name_bytes, copies) else {
+                left_out(&mut dynsym_by_index);
+                continue;
+            };
             let defined = !symbol.is_undefined();
             let address = symbol.address();
             let exec = exec_ranges
@@ -165,7 +199,9 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
                         .version(index)
                         .ok()
                         .flatten()
-                        .and_then(|v| std::str::from_utf8(v.name()).ok().map(str::to_string))
+                        .and_then(|v| std::str::from_utf8(v.name()).ok())
+                        .filter(|name| budget.take(name.len().saturating_mul(2)))
+                        .map(str::to_string)
                 })
             } else {
                 None
@@ -191,24 +227,45 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
     }
 
     // Dynamic entries of interest (typed DynamicTable).
+    problems.extend(budget.problem());
     let mut dynamic = Vec::new();
+    let mut dynamic_budget = crate::walker::NameBudget::for_file("dynamic_strings", bytes.len());
     let dynamic_table = file
         .elf_dynamic_table()
         .map_err(|e| ElfError::Malformed(format!("dynamic table: {e}")))?;
     for entry in dynamic_table.iter() {
-        if !entry.is_string() {
+        let wanted = matches!(
+            entry.tag,
+            object::elf::DT_NEEDED
+                | object::elf::DT_SONAME
+                | object::elf::DT_RPATH
+                | object::elf::DT_RUNPATH
+        );
+        if !wanted || !entry.is_string() {
             continue;
         }
-        let Ok(value_bytes) = entry.string(dynamic_table.strings()) else { continue };
-        let Ok(value) = std::str::from_utf8(value_bytes) else { continue };
+        if dynamic_budget.scan_spent() {
+            dynamic_budget.skip();
+            continue;
+        }
+        let Ok(value_bytes) = entry.string(dynamic_table.strings()) else {
+            dynamic_budget.scan_failed();
+            continue;
+        };
+        dynamic_budget.scanned(value_bytes.len() + 1);
+        if std::str::from_utf8(value_bytes).is_err() {
+            continue;
+        }
+        let Some(value) = dynamic_budget.text(value_bytes, 1) else { continue };
         match entry.tag {
-            object::elf::DT_NEEDED => dynamic.push(ElfDynamicEntry::Needed(value.to_string())),
-            object::elf::DT_SONAME => dynamic.push(ElfDynamicEntry::Soname(value.to_string())),
-            object::elf::DT_RPATH => dynamic.push(ElfDynamicEntry::Rpath(value.to_string())),
-            object::elf::DT_RUNPATH => dynamic.push(ElfDynamicEntry::Runpath(value.to_string())),
+            object::elf::DT_NEEDED => dynamic.push(ElfDynamicEntry::Needed(value)),
+            object::elf::DT_SONAME => dynamic.push(ElfDynamicEntry::Soname(value)),
+            object::elf::DT_RPATH => dynamic.push(ElfDynamicEntry::Rpath(value)),
+            object::elf::DT_RUNPATH => dynamic.push(ElfDynamicEntry::Runpath(value)),
             _ => {}
         }
     }
+    problems.extend(dynamic_budget.problem());
     let soname = dynamic.iter().find_map(|e| match e {
         ElfDynamicEntry::Soname(s) => Some(s.clone()),
         _ => None,
@@ -244,6 +301,7 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
         &raw_segments,
         architecture,
         &dynsym_by_index,
+        &mut problems,
     );
 
     // Build-id: section notes first, PT_NOTE fallback (object skips
@@ -277,7 +335,7 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
         symbols,
         dynamic,
         relocations,
-        problems: Vec::new(),
+        problems,
     })
 }
 
@@ -348,7 +406,9 @@ fn build_segment_only(
         .filter(|s| s.p_type == object::elf::PT_LOAD)
         .map(|s| (s.p_vaddr, s.p_filesz, s.p_offset))
         .collect();
-    let relocations = crate::walker::walk_relocations(bytes, &raw, architecture, &dynsym_by_index);
+    let mut problems = problems;
+    let relocations =
+        crate::walker::walk_relocations(bytes, &raw, architecture, &dynsym_by_index, &mut problems);
     Ok(ElfImage {
         label,
         data: std::sync::Arc::from(bytes.to_vec().into_boxed_slice()),
