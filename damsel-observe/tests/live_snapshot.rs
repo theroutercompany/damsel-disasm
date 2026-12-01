@@ -56,6 +56,10 @@ fn snapshot_of_this_process_lists_its_regions_and_a_parked_thread() {
             .threads
             .iter()
             .find(|thread| thread.name == "observe-parked")
+            // The state and the system call are read from two files in
+            // turn; wait for a snapshot in which both show the thread
+            // parked.
+            .filter(|thread| thread.state == ThreadState::Sleeping)
             .filter(|thread| matches!(thread.activity, ThreadActivity::InSyscall(_)))
             .cloned();
         if let Some(thread) = found {
@@ -63,7 +67,7 @@ fn snapshot_of_this_process_lists_its_regions_and_a_parked_thread() {
         }
         assert!(
             Instant::now() < deadline,
-            "the parked thread never showed up blocked in a system call: {:?}",
+            "the parked thread never showed up asleep in a system call: {:?}",
             taken.threads
         );
         std::thread::sleep(Duration::from_millis(20));

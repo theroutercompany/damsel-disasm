@@ -31,6 +31,10 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case copySelectedInstruction = "edit.copy_selected_instruction"
     case copySelectedRow = "edit.copy_selected_row"
     case copySelectedRoute = "edit.copy_selected_route"
+    case undoAnnotation = "edit.undo"
+    case redoAnnotation = "edit.redo"
+    case renameFunction = "edit.rename_function"
+    case editFunctionComment = "edit.edit_comment"
     case copyDiagnostics = "help.copy_diagnostics"
 }
 
@@ -348,6 +352,33 @@ public enum DamselCommandRegistry {
         DamselCommandDescriptor(
             id: .copySelectedRoute,
             title: "Copy Selected Route",
+            menuPath: ["Edit"]
+        ),
+        // Undo and Redo of the renames and comments of the open project
+        // (MAC-F14). While a text field is edited, the same keys undo
+        // and redo the typing.
+        DamselCommandDescriptor(
+            id: .undoAnnotation,
+            title: "Undo",
+            menuPath: ["Edit"],
+            shortcut: DamselCommandShortcut("z")
+        ),
+        DamselCommandDescriptor(
+            id: .redoAnnotation,
+            title: "Redo",
+            menuPath: ["Edit"],
+            shortcut: DamselCommandShortcut("z", modifiers: [.command, .shift])
+        ),
+        // Both act on the function that holds the selected instruction.
+        // They have no shortcut: a plain key would go to the text fields.
+        DamselCommandDescriptor(
+            id: .renameFunction,
+            title: "Rename Function...",
+            menuPath: ["Edit"]
+        ),
+        DamselCommandDescriptor(
+            id: .editFunctionComment,
+            title: "Edit Comment...",
             menuPath: ["Edit"]
         ),
         DamselCommandDescriptor(

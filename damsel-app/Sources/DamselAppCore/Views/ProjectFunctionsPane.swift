@@ -4,6 +4,10 @@ import SwiftUI
 /// pane. It shows one page of functions and adds a page on request, so a
 /// project with very many functions does not fill the list. The filter
 /// field asks the server, see `ProjectFunctionList`.
+///
+/// The menu of a row renames the function and edits its comment
+/// (MAC-F14). A row of a function with a comment has a mark, and its
+/// tooltip shows the comment.
 struct ProjectFunctionsPane: View {
     @ObservedObject var store: WorkbenchStore
     @State private var reloadTask: Task<Void, Never>?
@@ -35,9 +39,19 @@ struct ProjectFunctionsPane: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(store.projectFunctions) { function in
-                        ProjectFunctionRow(function: function) {
-                            Task { await store.openProjectFunction(function) }
-                        }
+                        ProjectFunctionRow(
+                            function: function,
+                            comment: store.projectAnnotations[function.address]?.commentText,
+                            open: {
+                                Task { await store.openProjectFunction(function) }
+                            },
+                            rename: {
+                                FunctionNotePrompt.rename(function, in: store)
+                            },
+                            editComment: {
+                                FunctionNotePrompt.editComment(of: function, in: store)
+                            }
+                        )
                     }
                     if store.projectFunctions.isEmpty {
                         Text(ProjectFunctionList.emptyListText(for: store.projectFunctionsLoad))
@@ -85,18 +99,30 @@ struct ProjectFunctionsPane: View {
 
 private struct ProjectFunctionRow: View {
     let function: ProjectFunction
+    /// The comments of the function in the project, nil without one.
+    let comment: String?
     let open: () -> Void
+    let rename: () -> Void
+    let editComment: () -> Void
 
     private var addressText: String {
         DamselFormat.address(function.address)
     }
 
     private var helpText: String {
-        "Jump to \(function.name ?? "the function at") \(addressText)"
+        let jump = "Jump to \(function.name ?? "the function at") \(addressText)"
+        guard let comment else {
+            return jump
+        }
+        return "\(jump)\n\(comment)"
     }
 
     private var spokenText: String {
-        "\(function.name ?? "Unnamed function"), \(addressText)"
+        let name = "\(function.name ?? "Unnamed function"), \(addressText)"
+        guard let comment else {
+            return name
+        }
+        return "\(name), comment: \(comment)"
     }
 
     var body: some View {
@@ -107,6 +133,14 @@ private struct ProjectFunctionRow: View {
                     .foregroundStyle(function.name == nil ? .secondary : .primary)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                if comment != nil {
+                    // The mark of a function with a comment. The comment
+                    // itself is in the tooltip of the row.
+                    Image(systemName: "text.bubble")
+                        .font(.system(.caption2))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
                 Spacer(minLength: 8)
                 Text(addressText)
                     .font(.system(.caption2, design: .monospaced))
@@ -120,5 +154,9 @@ private struct ProjectFunctionRow: View {
         .buttonStyle(.plain)
         .help(helpText)
         .accessibilityLabel(spokenText)
+        .contextMenu {
+            Button("Rename Function...", action: rename)
+            Button("Edit Comment...", action: editComment)
+        }
     }
 }
