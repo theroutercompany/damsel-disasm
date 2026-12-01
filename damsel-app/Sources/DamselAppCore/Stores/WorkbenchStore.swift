@@ -1918,13 +1918,17 @@ public final class WorkbenchStore: ObservableObject {
     /// text the list was not asked for. The Functions pane calls this
     /// when it shows: it gives up its waiting request when it goes
     /// away, so a text typed just before the Strings navigator showed
-    /// was never asked for.
+    /// was never asked for. A list that failed is asked for again too.
     public func resumeProjectFunctionsFilter() async {
         guard project != nil, let asked = askedFunctionsQuery else {
             // The list of a project is asked for when the project opens.
             return
         }
-        guard ProjectFunctionList.query(filter: functionFilterText) != asked else {
+        // A request that did not answer is made again: one that ended
+        // with the pane fails the list for the text it was asked for.
+        guard ProjectFunctionList.query(filter: functionFilterText) != asked
+            || projectFunctionsLoad == .failed
+        else {
             return
         }
         await loadProjectFunctions()

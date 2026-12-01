@@ -97,7 +97,9 @@ struct ProjectFunctionsPane: View {
             guard !Task.isCancelled else {
                 return
             }
-            await store.loadProjectFunctions()
+            // The request, once made, does not end with the pane: a
+            // request that is given up fails the list.
+            Task { await store.loadProjectFunctions() }
         }
     }
 }
