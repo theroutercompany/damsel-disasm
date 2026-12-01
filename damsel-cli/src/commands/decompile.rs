@@ -10,44 +10,15 @@ use damsel_core::BinaryImage;
 use damsel_macho::disassemble_v2;
 use std::path::PathBuf;
 
-/// The project's user types (plan feature 7, slice 2), from facts that
-/// were already read: the same table `TypeTable::from_store` builds, so a
-/// decompile reads the project's facts once.
+/// The project's user types (plan feature 7, slice 2) from the facts
+/// already read, through the catalog's own parser.
 fn project_type_table(
     facts: &ReadFacts<'_>,
 ) -> Result<damsel_recon_catalog::types::TypeTable, CliRunError> {
-    use damsel_recon_catalog::types::{StructDecl, TypeTable};
-    let mut table = TypeTable::default();
-    for annotation in damsel_project::list_annotations(facts).map_err(map_store_error)? {
-        if annotation.kind != damsel_project::AnnotationKind::Tag {
-            continue;
-        }
-        if let Some(decl) = StructDecl::parse_payload(&annotation.value) {
-            table.structs.insert(decl.name.clone(), decl);
-            continue;
-        }
-        if let Some((register, struct_name)) = bind_payload(&annotation.value) {
-            table
-                .bindings
-                .insert(register.to_ascii_lowercase(), struct_name);
-        }
-    }
-    Ok(table)
-}
-
-/// `bind|reg=fp|struct=Frame` → `("fp", "Frame")`, the binding payload
-/// `TypeTable::bind` writes.
-fn bind_payload(payload: &str) -> Option<(String, String)> {
-    let mut parts = payload.split('|');
-    if parts.next()? != "bind" {
-        return None;
-    }
-    let register = parts.next()?.strip_prefix("reg=")?.to_string();
-    let struct_name = parts.next()?.strip_prefix("struct=")?.to_string();
-    if register.is_empty() || struct_name.is_empty() {
-        return None;
-    }
-    Some((register, struct_name))
+    let annotations = damsel_project::list_annotations(facts).map_err(map_store_error)?;
+    Ok(damsel_recon_catalog::types::TypeTable::from_annotations(
+        annotations,
+    ))
 }
 
 /// Convert a project's type table into renderer hints (plan feature 7,
