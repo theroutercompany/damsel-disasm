@@ -1,14 +1,140 @@
-use super::common::{CliRunError, contains_case_insensitive, map_macho_error};
-use crate::cli::ObjcMethodKindArg;
+use super::common::{
+    CliRunError, contains_case_insensitive, load_image, map_macho_error, parse_address,
+};
 use crate::output;
+use clap::{ArgGroup, Args, ValueEnum};
 use damsel_core::{
     BinaryImage, DecodedInstruction, DisassemblyAnalysis, DisassemblyLimit, DisassemblyOptions,
     DisassemblyRequestV2, DisassemblyTarget, ObjcMethodRecord, Symbol, SymbolKind,
 };
-use damsel_macho::disassemble_v2;
+use damsel_macho::{analyze_disassembly_with_image, disassemble_v2};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum ObjcMethodKindArg {
+    Instance,
+    Class,
+}
+
+impl ObjcMethodKindArg {
+    pub(crate) fn is_class_method(self) -> bool {
+        matches!(self, Self::Class)
+    }
+}
+
+#[derive(Debug, Args)]
+#[group(id = "Disasm")]
+#[command(group(
+    ArgGroup::new("target")
+        .args(["symbol", "swift_symbol", "addr", "section", "objc_selector"])
+        .required(true)
+))]
+pub(crate) struct DisasmArgs {
+    path: PathBuf,
+    #[arg(long)]
+    symbol: Option<String>,
+    #[arg(long = "swift-symbol")]
+    swift_symbol: Option<String>,
+    #[arg(long, value_parser = parse_address)]
+    addr: Option<u64>,
+    #[arg(long)]
+    section: Option<String>,
+    #[arg(long = "objc-owner", requires = "objc_selector")]
+    objc_owner: Option<String>,
+    #[arg(long = "objc-selector", requires = "objc_owner")]
+    objc_selector: Option<String>,
+    #[arg(long = "objc-method-kind", value_enum, requires = "objc_selector")]
+    objc_method_kind: Option<ObjcMethodKindArg>,
+    #[arg(long)]
+    count: Option<usize>,
+    #[arg(long)]
+    limit: Option<usize>,
+    #[arg(long)]
+    bytes: Option<usize>,
+    #[arg(long, value_parser = parse_address)]
+    from: Option<u64>,
+    #[arg(long, value_parser = parse_address)]
+    to: Option<u64>,
+    #[arg(long)]
+    no_annotations: bool,
+    #[arg(long)]
+    show_references: bool,
+    #[arg(long)]
+    show_values: bool,
+    #[arg(long, alias = "summary")]
+    analysis: bool,
+}
+
+pub(crate) fn handle_disasm(
+    args: DisasmArgs,
+    output_settings: &output::OutputSettings,
+) -> Result<(), CliRunError> {
+    let DisasmArgs {
+        path,
+        symbol,
+        swift_symbol,
+        addr,
+        section,
+        objc_owner,
+        objc_selector,
+        objc_method_kind,
+        count,
+        limit,
+        bytes,
+        from,
+        to,
+        no_annotations,
+        show_references,
+        show_values,
+        analysis,
+    } = args;
+    let image = load_image(path)?;
+    let execution = execute_disassembly(
+        &image,
+        DisasmFlagArgs {
+            symbol,
+            swift_symbol,
+            addr,
+            section,
+            objc_owner,
+            objc_selector,
+            objc_method_kind,
+            count,
+            limit,
+            bytes,
+            from,
+            to,
+        },
+        !no_annotations,
+        show_values || analysis,
+    )?;
+
+    let analysis = analysis.then(|| {
+        analyze_disassembly_with_image(
+            &image,
+            execution.target.clone(),
+            execution.start_address,
+            execution.end_address,
+            &execution.instructions,
+        )
+    });
+
+    output::print_disassembly(
+        analysis
+            .as_ref()
+            .map(|analysis| execution.view_with_analysis(analysis))
+            .unwrap_or_else(|| execution.view()),
+        output::DisassemblyRenderOptions {
+            include_annotations: !no_annotations,
+            include_references: show_references,
+            include_values: show_values,
+        },
+        output_settings,
+    );
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResolvedObjcMethodTarget {

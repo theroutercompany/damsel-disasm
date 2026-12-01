@@ -5,8 +5,29 @@ use super::common::{
 };
 use super::decompile::decompile_project_function;
 use crate::output;
+use clap::Args;
 use damsel_macho::disassemble_v2;
 use std::path::PathBuf;
+
+#[derive(Debug, Args)]
+#[group(id = "Trace")]
+#[command(
+    about = "Time-travel debugging: deterministic trace with write queries",
+    long_about = "Time-travel debugging on the IR emulator (plan feature 13).\n\nRuns a function under the emulator, records every step (pc, statement, registers written, memory writes), and answers queries: --writes-to 0xADDR shows every write to an address with its step; --register-at reg:N replays deterministically to step N. The trace is pure — no hardware counters needed on macOS."
+)]
+pub(crate) struct TraceArgs {
+    pub(crate) project: PathBuf,
+    #[arg(long, help = "Function name or 0x address")]
+    pub(crate) function: String,
+    #[arg(long, value_name = "REG=VALUE", help = "Seed a register (repeatable)")]
+    pub(crate) set: Vec<String>,
+    #[arg(long, value_name = "ADDR", help = "Show all writes to this address")]
+    pub(crate) writes_to: Option<String>,
+    #[arg(long, value_name = "REG:STEP", help = "Register value at step N")]
+    pub(crate) register_at: Option<String>,
+    #[arg(long, default_value_t = 10_000, help = "Step budget")]
+    pub(crate) budget: usize,
+}
 
 pub(crate) fn handle_trace(
     project: PathBuf,
@@ -170,6 +191,22 @@ pub(crate) fn handle_trace(
     Ok(())
 }
 
+#[derive(Debug, Args)]
+#[group(id = "Frida")]
+#[command(
+    about = "Frida bridge: spawn under Frida with ObjC method tracing",
+    long_about = "Frida bridge (plan feature 12).\n\nGenerates a Frida agent script, spawns the target under frida, captures ObjC method-call events, and reports them (class, method, +/-, arguments). Requires frida on PATH — typed error when absent."
+)]
+pub(crate) struct FridaArgs {
+    pub(crate) project: PathBuf,
+    #[arg(long, help = "Classes to trace (default: first 50 loaded)")]
+    pub(crate) class: Vec<String>,
+    #[arg(long, default_value_t = 10, help = "Trace duration in seconds")]
+    pub(crate) duration: u64,
+    #[arg(long, default_value_t = 100, help = "Maximum captured calls")]
+    pub(crate) max_calls: usize,
+}
+
 pub(crate) fn handle_frida(
     project: PathBuf,
     classes: &[String],
@@ -222,6 +259,25 @@ pub(crate) fn handle_frida(
         );
     }
     Ok(())
+}
+
+#[derive(Debug, Args)]
+#[group(id = "Debug")]
+#[command(
+    about = "Debug under lldb: breakpoint from bounds, registers as facts",
+    long_about = "LLDB debug workbench (plan feature 14).\n\nRuns the target under batch-mode lldb with a breakpoint at the named function (resolved from the project), reads registers and backtrace at the stop, and persists every register observation as a provenance-carrying fact (pass lldb_v1).\n\nRequires lldb; typed error when absent."
+)]
+pub(crate) struct DebugArgs {
+    pub(crate) project: PathBuf,
+    #[arg(long, help = "Function name (project-resolved, renames included)")]
+    pub(crate) function: String,
+    #[arg(long, help = "Registers to read (default: x0-x3 sp pc lr)")]
+    pub(crate) registers: Vec<String>,
+    #[arg(
+        long,
+        help = "Persist register observations as facts (default: report only)"
+    )]
+    pub(crate) persist: bool,
 }
 
 pub(crate) fn handle_debug(
@@ -345,6 +401,22 @@ pub(crate) fn handle_debug(
         println!("persisted: {persisted} runtime_register facts (pass lldb_v1)");
     }
     Ok(())
+}
+
+#[derive(Debug, Args)]
+#[group(id = "Emulate")]
+#[command(
+    about = "Emulate a function's IR in a bounded sandbox",
+    long_about = "Emulate a function's lifted IR in a bounded sandbox (plan feature 11).\n\n--set reg=value seeds registers; the run interprets arithmetic, loads, and stores over a sparse memory (image-backed reads), reports steps, final registers, memory writes, and an honest stop reason on anything unsupported (calls, unresolved selects, unknown statements)."
+)]
+pub(crate) struct EmulateArgs {
+    pub(crate) project: PathBuf,
+    #[arg(long, help = "Function name or 0x address")]
+    pub(crate) function: String,
+    #[arg(long, value_name = "REG=VALUE", help = "Seed a register (repeatable)")]
+    pub(crate) set: Vec<String>,
+    #[arg(long, default_value_t = 10_000, help = "Step budget")]
+    pub(crate) budget: usize,
 }
 
 pub(crate) fn handle_emulate(

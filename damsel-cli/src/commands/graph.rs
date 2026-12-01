@@ -3,6 +3,7 @@ use super::common::{
     resolve_project_dir, resolve_query_target,
 };
 use crate::output;
+use clap::Args;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -134,6 +135,38 @@ fn handle_taint_query(
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Args)]
+#[group(id = "Query")]
+#[command(
+    about = "Query the call graph: paths, reachability, callers/callees",
+    long_about = "Query the call graph derived from stored xref facts.\n\n--from/--to resolve names (renames included) or 0xADDR and report the shortest call path; --from alone lists reachable functions; --callers lists direct callers. Every edge is a stored fact — paths carry provenance by construction."
+)]
+pub(crate) struct QueryArgs {
+    pub(crate) project: PathBuf,
+    #[arg(long, value_name = "TARGET", help = "Source function (0xADDR or name)")]
+    pub(crate) from: Option<String>,
+    #[arg(long, value_name = "TARGET", help = "Sink function (0xADDR or name)")]
+    pub(crate) to: Option<String>,
+    #[arg(
+        long,
+        value_name = "TARGET",
+        help = "List direct callers of a function"
+    )]
+    pub(crate) callers_of: Option<String>,
+    #[arg(
+        long,
+        value_name = "TARGET",
+        help = "Taint source: the function whose parameters are the taint source"
+    )]
+    pub(crate) taint_from: Option<String>,
+    #[arg(
+        long,
+        value_name = "TARGET",
+        help = "Taint sink: does the source reach this function's parameters?"
+    )]
+    pub(crate) taint_to: Option<String>,
 }
 
 pub(crate) fn handle_query(

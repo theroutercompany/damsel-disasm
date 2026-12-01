@@ -4,6 +4,7 @@ use super::common::{
     project_image_source, project_json, resolve_project_dir,
 };
 use crate::output;
+use clap::Args;
 use std::path::{Path, PathBuf};
 
 /// Resolve a DWARF source for a project target: its own `__DWARF`
@@ -25,6 +26,33 @@ fn dwarf_source_for(project_dir: &Path) -> Option<PathBuf> {
         .parent()?
         .join(format!("{name}.dSYM/Contents/Resources/DWARF/{name}"));
     dsym.is_file().then_some(dsym)
+}
+
+#[derive(Debug, Args)]
+#[group(id = "Type")]
+#[command(
+    about = "Declare and list user struct types (applied in pseudocode)",
+    long_about = "User type declarations (plan feature 7).\n\n`--struct NAME --field 0x10:char*:name ...` declares a struct (repeatable --field); persisted through the annotation layer (provenance, undoable); `--list` shows declared types. Decompile applies declared offsets: `&x1[0x10]` under a typed pointer renders the field name."
+)]
+pub(crate) struct TypeArgs {
+    pub(crate) project: PathBuf,
+    #[arg(long, help = "Declare a struct with this name (requires --field)")]
+    pub(crate) r#struct: Option<String>,
+    #[arg(long = "field", help = "Field: 0xOFFSET:TYPE:NAME (repeatable)")]
+    pub(crate) fields: Vec<String>,
+    #[arg(
+        long,
+        value_name = "REG=STRUCT",
+        help = "Bind a pointer base to a struct (repeatable; applied in decompile)"
+    )]
+    pub(crate) bind: Vec<String>,
+    #[arg(long, help = "List declared types")]
+    pub(crate) list: bool,
+    #[arg(
+        long,
+        help = "Import struct declarations from the target's DWARF (own __DWARF or sibling .dSYM)"
+    )]
+    pub(crate) import_dwarf: bool,
 }
 
 pub(crate) fn handle_type(
