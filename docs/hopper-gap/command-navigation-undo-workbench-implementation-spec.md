@@ -846,7 +846,7 @@ The current app has only a few shortcuts:
 - Command-period for Cancel Analysis
 - Command-F for Find in Instructions
 - Command-Shift-F for Clear Instruction Filter
-- Command-Option-D for Copy Diagnostics
+- Control-Option-Command-D for Copy Diagnostics (Option-Command-D shows and hides the Dock)
 
 This is a reasonable start, but Hopper-class use requires a complete keymap.
 
@@ -878,7 +878,7 @@ Command-L              Jump to address or route
 Command-P              Command palette
 Command-Option-P       Show problems
 Command-Option-J       Show jobs
-Command-Option-D       Copy diagnostics
+Control-Option-Command-D  Copy diagnostics
 Command-Return         Analyze selected scope
 Command-period         Cancel current job
 Command-left           Navigate back

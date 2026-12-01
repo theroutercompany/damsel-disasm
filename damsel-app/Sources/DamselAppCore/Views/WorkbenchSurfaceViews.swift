@@ -83,9 +83,11 @@ struct PseudocodePane: View {
 
 /// The graph surface (plan feature 20c): the control-flow canvas —
 /// blocks laid out by longest-path layering, edges drawn as arrows
-/// (taken solid, fallthrough dashed).
+/// (taken solid, fallthrough dashed, loop-closing orange). The outline
+/// lists the same blocks as text, for VoiceOver and the keyboard.
 struct CFGCanvasView: View {
     @ObservedObject var store: WorkbenchStore
+    @State private var showsOutline = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -113,6 +115,14 @@ struct CFGCanvasView: View {
                 Spacer()
                 Text("\(cfg.blocks.count) blocks · \(cfg.edges.count) edges")
                     .foregroundStyle(.secondary)
+                Picker("Graph form", selection: $showsOutline) {
+                    Text("Canvas").tag(false)
+                    Text("Outline").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .help("Show the graph as a drawing or as a list of blocks")
             } else {
                 Spacer()
             }
@@ -123,11 +133,16 @@ struct CFGCanvasView: View {
 
     @ViewBuilder
     private var content: some View {
-        if let cfg = store.cfg {
+        if let cfg = store.cfg, showsOutline {
+            outline(cfg)
+        } else if let cfg = store.cfg {
             let placements = CfgLayout.placements(for: cfg)
             let size = CfgLayout.canvasSize(for: placements)
+            let backEdgeIDs = CfgLayout.backEdgeIDs(for: cfg)
+            // The first placement wins if the server repeats an address.
             let placementByAddress = Dictionary(
-                uniqueKeysWithValues: placements.map { ($0.blockAddress, $0) }
+                placements.map { ($0.blockAddress, $0) },
+                uniquingKeysWith: { first, _ in first }
             )
             ScrollView([.horizontal, .vertical]) {
                 ZStack {
@@ -138,14 +153,29 @@ struct CFGCanvasView: View {
                                 let from = placementByAddress[edge.from],
                                 let to = placementByAddress[edge.to]
                             else { continue }
-                            drawEdge(&context, from: from, to: to, kind: edge.kind)
+                            drawEdge(
+                                &context,
+                                from: from,
+                                to: to,
+                                kind: backEdgeIDs.contains(edge.id) ? "loop" : edge.kind
+                            )
                         }
                     }
                     .frame(width: size.width, height: size.height)
+                    // The blocks carry the spoken summaries.
+                    .accessibilityHidden(true)
 
                     ForEach(placements, id: \.blockAddress) { placement in
                         if let block = cfg.blocks.first(where: { $0.address == placement.blockAddress }) {
                             blockView(block)
+                                .onTapGesture(count: 2) { open(block) }
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel(
+                                    CfgAccessibility.label(for: block, edges: cfg.edges, backEdgeIDs: backEdgeIDs)
+                                )
+                                .accessibilityAddTraits(.isButton)
+                                .accessibilityAction { open(block) }
+                                .help("Double-click to open this block in the disassembly")
                                 .position(
                                     x: CfgLayout.origin(for: placement).x + CfgLayout.blockWidth / 2,
                                     y: CfgLayout.origin(for: placement).y + CfgLayout.blockHeight / 2
@@ -163,6 +193,33 @@ struct CFGCanvasView: View {
                 message: "Set a symbol or address target and press Build Graph."
             )
         }
+    }
+
+    /// The graph as a list: one row per block with the summary that
+    /// VoiceOver speaks on the canvas (MAC-D18).
+    private func outline(_ cfg: CfgResponse) -> some View {
+        let backEdgeIDs = CfgLayout.backEdgeIDs(for: cfg)
+        return List(cfg.blocks) { block in
+            Button {
+                open(block)
+            } label: {
+                Text(CfgAccessibility.label(for: block, edges: cfg.edges, backEdgeIDs: backEdgeIDs))
+                    .font(.system(size: 12, design: .monospaced))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Open this block in the disassembly")
+        }
+    }
+
+    /// Shows the block's first instruction in the disassembly.
+    private func open(_ block: CfgBlock) {
+        guard let address = block.numericAddress else {
+            return
+        }
+        store.showSurface(.disassembly)
+        Task { await store.jump(to: address) }
     }
 
     private func blockView(_ block: CfgBlock) -> some View {
@@ -220,8 +277,23 @@ struct CFGCanvasView: View {
             control1: CGPoint(x: fromPoint.x, y: mid),
             control2: CGPoint(x: toPoint.x, y: mid)
         )
-        let color: Color = kind == "taken" ? .purple : (kind == "fallthrough" ? .blue : .gray)
-        let style = StrokeStyle(lineWidth: 1.4, dash: kind == "fallthrough" ? [4, 3] : [])
+        let color: Color
+        let dash: [CGFloat]
+        switch kind {
+        case "loop":
+            color = .orange
+            dash = [2, 3]
+        case "taken":
+            color = .purple
+            dash = []
+        case "fallthrough":
+            color = .blue
+            dash = [4, 3]
+        default:
+            color = .gray
+            dash = []
+        }
+        let style = StrokeStyle(lineWidth: 1.4, dash: dash)
         context.stroke(path, with: .color(color.opacity(0.7)), style: style)
         // Arrowhead.
         var arrow = Path()

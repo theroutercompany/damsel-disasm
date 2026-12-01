@@ -242,22 +242,31 @@ impl Emulator {
             IrStatement::Load {
                 destination,
                 address,
+                access,
             } => {
                 let address_value = self.eval_expr(address)?;
+                let width = access.emulated_bytes();
                 let bytes = self
                     .memory
-                    .read_bytes(address_value, 8)
+                    .read_bytes(address_value, width)
                     .ok_or_else(|| format!("unmapped load at {address_value:#x}"))?;
                 let mut buffer = [0u8; 8];
-                buffer.copy_from_slice(&bytes);
-                self.registers
-                    .insert(destination.clone(), u64::from_le_bytes(buffer));
+                buffer[..width].copy_from_slice(&bytes);
+                let value = access.extend(u64::from_le_bytes(buffer), destination);
+                self.registers.insert(destination.clone(), value);
                 Ok(())
             }
-            IrStatement::Store { address, value } => {
+            IrStatement::Store {
+                address,
+                value,
+                access,
+            } => {
                 let address_value = self.eval_expr(address)?;
                 let value = self.eval_expr(value)?;
-                self.memory.write_bytes(address_value, &value.to_le_bytes());
+                self.memory.write_bytes(
+                    address_value,
+                    &value.to_le_bytes()[..access.emulated_bytes()],
+                );
                 Ok(())
             }
             IrStatement::Call { target, .. } => Err(format!("call not modeled: {target:?}")),
@@ -279,7 +288,6 @@ impl Emulator {
             IrExpr::BinOp { op, lhs, rhs } => {
                 let left = self.eval_expr(lhs)?;
                 let right = self.eval_expr(rhs)?;
-                let l64 = left as i64;
                 Ok(match op {
                     IrBinOp::Add => left.wrapping_add(right),
                     IrBinOp::Sub => left.wrapping_sub(right),
@@ -289,13 +297,9 @@ impl Emulator {
                     IrBinOp::Xor => left ^ right,
                     IrBinOp::Shl => left.wrapping_shl(right as u32),
                     IrBinOp::Shr => left.wrapping_shr(right as u32),
-                    IrBinOp::Asr => (l64.wrapping_shr(right as u32)) as u64,
-                    IrBinOp::Div => {
-                        if right == 0 {
-                            return Err("division by zero".to_string());
-                        }
-                        left.wrapping_div(right)
-                    }
+                    IrBinOp::Asr | IrBinOp::Sdiv => op.eval_signed(lhs, left, right),
+                    // arm64 `udiv` by zero gives zero.
+                    IrBinOp::Div => left.checked_div(right).unwrap_or(0),
                     IrBinOp::CmpEq => u64::from(left == right),
                     IrBinOp::CmpGt => u64::from(left > right),
                 })
@@ -381,10 +385,12 @@ mod tests {
                 IrStatement::Store {
                     address: IrExpr::Value(IrValue::Const(0x2000)),
                     value: IrExpr::Value(IrValue::Register("x1".into())),
+                    access: Default::default(),
                 },
                 IrStatement::Load {
                     destination: "x2".into(),
                     address: IrExpr::Value(IrValue::Const(0x2000)),
+                    access: Default::default(),
                 },
             ],
             IrTerminator::Return,

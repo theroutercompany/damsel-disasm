@@ -6,7 +6,7 @@
 //! structuring lands; `Unknown` statements render as visible comments
 //! — never fabricated arithmetic.
 
-use crate::ir::{IrCallTarget, IrExpr, IrFunction, IrStatement, IrTerminator, IrValue};
+use crate::ir::{IrCallTarget, IrExpr, IrFunction, IrStatement, IrTerminator, IrValue, MemAccess};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -365,6 +365,30 @@ impl IrFunction {
     }
 }
 
+/// The memory operand of a load or store. A known access width shows as
+/// a cast to the accessed type, `*(uint8_t *)(x0 + 0x4)`; an unknown one
+/// keeps the untyped `*(&x0[0x4])` form, as does a typed struct field.
+fn render_dereference(address: &IrExpr, access: MemAccess) -> String {
+    let Some(c_type) = access.c_type() else {
+        return format!("*({})", render_expr(address));
+    };
+    match address {
+        IrExpr::AddrOf { base, displacement } => {
+            if typed_field(base, *displacement).is_some() {
+                return format!("*({})", render_expr(address));
+            }
+            if *displacement == 0 {
+                format!("*({c_type} *)({base})")
+            } else if *displacement < 0 {
+                format!("*({c_type} *)({base} - {:#x})", displacement.unsigned_abs())
+            } else {
+                format!("*({c_type} *)({base} + {displacement:#x})")
+            }
+        }
+        _ => format!("*({c_type} *)({})", render_expr(address)),
+    }
+}
+
 fn render_statement(statement: &IrStatement) -> (String, Vec<String>) {
     match statement {
         IrStatement::Assign {
@@ -377,12 +401,21 @@ fn render_statement(statement: &IrStatement) -> (String, Vec<String>) {
         IrStatement::Load {
             destination,
             address,
+            access,
         } => (
-            format!("{destination} = *({});", render_expr(address)),
+            format!("{destination} = {};", render_dereference(address, *access)),
             Vec::new(),
         ),
-        IrStatement::Store { address, value } => (
-            format!("*({}) = {};", render_expr(address), render_expr(value)),
+        IrStatement::Store {
+            address,
+            value,
+            access,
+        } => (
+            format!(
+                "{} = {};",
+                render_dereference(address, *access),
+                render_expr(value)
+            ),
             Vec::new(),
         ),
         IrStatement::Call { target, .. } => match target {
@@ -475,6 +508,29 @@ fn render_expr(expression: &IrExpr) -> String {
         }
         IrExpr::Value(IrValue::Unknown(what)) => format!("unknown({what})"),
         IrExpr::BinOp { op, lhs, rhs } => {
+            // Operators read as signed, so the unsigned shift and divide
+            // show a cast on each register operand whose width is known.
+            let unsigned = |operand: &IrExpr| {
+                let text = render_expr(operand);
+                match operand {
+                    IrExpr::Value(IrValue::Register(register)) => {
+                        match crate::structure::register_width(register) {
+                            Some(bits) => format!("(uint{bits}_t){text}"),
+                            None => text,
+                        }
+                    }
+                    _ => text,
+                }
+            };
+            match op {
+                crate::ir::IrBinOp::Shr => {
+                    return format!("({} >> {})", unsigned(lhs), render_expr(rhs));
+                }
+                crate::ir::IrBinOp::Div => {
+                    return format!("({} / {})", unsigned(lhs), unsigned(rhs));
+                }
+                _ => {}
+            }
             let op = match op {
                 crate::ir::IrBinOp::Add => "+",
                 crate::ir::IrBinOp::Sub => "-",
@@ -485,7 +541,7 @@ fn render_expr(expression: &IrExpr) -> String {
                 crate::ir::IrBinOp::Shl => "<<",
                 crate::ir::IrBinOp::Shr => ">>",
                 crate::ir::IrBinOp::Asr => ">>",
-                crate::ir::IrBinOp::Div => "/",
+                crate::ir::IrBinOp::Div | crate::ir::IrBinOp::Sdiv => "/",
                 crate::ir::IrBinOp::CmpEq => "==",
                 crate::ir::IrBinOp::CmpGt => ">",
             };

@@ -196,11 +196,12 @@ fn walk(function: &IrFunction, seed_slots: u8) -> TaintState {
                     IrStatement::Load {
                         destination,
                         address,
+                        ..
                     } => {
                         let tainted = state.expression_tainted(address);
                         state.set_register(destination, tainted);
                     }
-                    IrStatement::Store { address, value } => {
+                    IrStatement::Store { address, value, .. } => {
                         let value_tainted = state.expression_tainted(value);
                         if let IrExpr::AddrOf { base, displacement } = address {
                             // Writing through a tainted pointer taints
@@ -271,12 +272,13 @@ pub fn summarize(function: &IrFunction) -> IntraSummary {
                     IrStatement::Load {
                         destination,
                         address,
+                        ..
                     } => {
                         mentioned |= expression_mentions(address);
                         let tainted = state.expression_tainted(address);
                         state.set_register(destination, tainted);
                     }
-                    IrStatement::Store { address, value } => {
+                    IrStatement::Store { address, value, .. } => {
                         mentioned |= expression_mentions(address) | expression_mentions(value);
                         let value_tainted = state.expression_tainted(value);
                         if let IrExpr::AddrOf { base, displacement } = address {
@@ -465,6 +467,7 @@ mod tests {
                     displacement: 8,
                 },
                 value: IrExpr::Value(IrValue::Register("w0".into())),
+                access: Default::default(),
             },
             IrStatement::Load {
                 destination: "w8".into(),
@@ -472,6 +475,7 @@ mod tests {
                     base: "sp".into(),
                     displacement: 8,
                 },
+                access: Default::default(),
             },
             IrStatement::Assign {
                 destination: "w0".into(),

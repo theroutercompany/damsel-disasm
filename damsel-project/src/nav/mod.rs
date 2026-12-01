@@ -35,7 +35,8 @@ mod build;
 mod query;
 
 pub use query::{
-    NameHit, NameKind, NavAnnotation, NavFunction, NavString, NavXref, XrefCursor, XrefTarget,
+    FunctionCursor, NameHit, NameKind, NavAnnotation, NavFunction, NavString, NavXref, XrefCursor,
+    XrefTarget,
 };
 
 use crate::object::ObjectId;
@@ -43,10 +44,10 @@ use crate::store::StoreError;
 use crate::store::sqlite::SqliteStore;
 use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Layout version of `nav.db`. A change here rebuilds every index.
-const NAV_SCHEMA: u32 = 1;
+const NAV_SCHEMA: u32 = 2;
 /// File name of the index, beside `project.db`.
 pub const NAV_FILE: &str = "nav.db";
 
@@ -151,11 +152,28 @@ fn is_damaged(error: &rusqlite::Error) -> bool {
     )
 }
 
+/// How long a connection to the index waits for a busy file.
+const BUSY_WAIT: Duration = Duration::from_secs(600);
+
 fn connect(path: &Path) -> Result<Connection, StoreError> {
     let conn = Connection::open(path)?;
     // A second process waits for a running build instead of failing.
-    conn.busy_timeout(Duration::from_secs(600))?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.busy_timeout(BUSY_WAIT)?;
+    // Switching a new file to WAL needs the file to itself. While another
+    // connection has it open SQLite answers "busy" at once, without the
+    // busy timeout, so the wait is done here.
+    let deadline = Instant::now() + BUSY_WAIT;
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::DatabaseBusy
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            other => break other?,
+        }
+    }
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     Ok(conn)
 }

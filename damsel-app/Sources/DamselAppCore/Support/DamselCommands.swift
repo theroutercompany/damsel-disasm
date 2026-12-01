@@ -40,6 +40,74 @@ public struct DamselCommandShortcut: Equatable, Sendable {
         self.keyEquivalent = keyEquivalent
         self.modifiers = modifiers
     }
+
+    /// The shortcut as the palette shows it, for example "Shift-Cmd-P"
+    /// or "Cmd-Return". Modifiers come in the macOS order: Control,
+    /// Option, Shift, Command.
+    public var displayText: String {
+        orderedModifiers.map { $0.shortName + "-" }.joined() + keyName
+    }
+
+    /// The shortcut for VoiceOver, for example "Shift Command P".
+    public var spokenText: String {
+        (orderedModifiers.map { $0.spokenName } + [keyName]).joined(separator: " ")
+    }
+
+    private var orderedModifiers: [Modifier] {
+        Modifier.systemOrder.filter { modifiers.contains($0) }
+    }
+
+    /// A name for keys that have no visible character.
+    private var keyName: String {
+        switch keyEquivalent {
+        case "\r":
+            return "Return"
+        case "\t":
+            return "Tab"
+        case " ":
+            return "Space"
+        case ".":
+            return "Period"
+        case ",":
+            return "Comma"
+        case "\u{1b}":
+            return "Escape"
+        case "\u{8}", "\u{7f}":
+            return "Delete"
+        default:
+            return keyEquivalent.uppercased()
+        }
+    }
+}
+
+extension DamselCommandShortcut.Modifier {
+    static let systemOrder: [DamselCommandShortcut.Modifier] = [.control, .option, .shift, .command]
+
+    var shortName: String {
+        switch self {
+        case .command:
+            return "Cmd"
+        case .option:
+            return "Opt"
+        case .shift:
+            return "Shift"
+        case .control:
+            return "Ctrl"
+        }
+    }
+
+    var spokenName: String {
+        switch self {
+        case .command:
+            return "Command"
+        case .option:
+            return "Option"
+        case .shift:
+            return "Shift"
+        case .control:
+            return "Control"
+        }
+    }
 }
 
 public struct DamselCommandDescriptor: Equatable, Identifiable, Sendable {
@@ -216,7 +284,8 @@ public enum DamselCommandRegistry {
             id: .copyDiagnostics,
             title: "Copy Diagnostics",
             menuPath: ["Help"],
-            shortcut: DamselCommandShortcut("d", modifiers: [.command, .option])
+            // Option-Command-D shows and hides the Dock (MAC-D20).
+            shortcut: DamselCommandShortcut("d", modifiers: [.command, .option, .control])
         ),
     ]
 
