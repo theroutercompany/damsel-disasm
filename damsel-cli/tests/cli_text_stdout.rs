@@ -77,14 +77,14 @@ fn json_payload(args: &[String], payload: &[&str]) -> Value {
     for key in payload {
         value = value[key].take();
     }
-    assert!(value.is_object(), "{args:?}: no object at {payload:?}");
+    assert!(!value.is_null(), "{args:?}: nothing at {payload:?}");
     value
 }
 
-/// Every file under `fixtures/bin` whose text section disassembles. The
+/// Every file under `fixtures/bin` for which `command` succeeds. The
 /// malformed fixtures and the files that are not binaries fail to load and
 /// are left out.
-fn disassemblable_fixtures() -> Vec<String> {
+fn fixtures_accepted_by(command: impl Fn(&str) -> Vec<String>) -> Vec<String> {
     fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).expect("read fixture directory") {
             let path = entry.expect("fixture entry").path();
@@ -101,18 +101,19 @@ fn disassemblable_fixtures() -> Vec<String> {
     let fixtures: Vec<String> = files
         .into_iter()
         .map(|path| path.to_str().expect("utf8 fixture path").to_string())
-        .filter(|path| {
-            run(&strings(&["disasm", path, "--section", SECTION]))
-                .status
-                .success()
-        })
+        .filter(|path| run(&command(path)).status.success())
         .collect();
     assert!(
         fixtures.len() >= 15,
-        "only {} fixtures disassemble",
+        "only {} fixtures are accepted",
         fixtures.len()
     );
     fixtures
+}
+
+/// Every fixture whose text section disassembles.
+fn disassemblable_fixtures() -> Vec<String> {
+    fixtures_accepted_by(|path| strings(&["disasm", path, "--section", SECTION]))
 }
 
 fn u64_field(value: &Value, key: &str) -> u64 {
@@ -458,10 +459,15 @@ fn text_disassembly_commands() -> Vec<Vec<String>> {
 #[cfg(unix)]
 #[test]
 fn closed_stdout_ends_text_disassembly_quietly() {
+    assert_killed_by_sigpipe(text_disassembly_commands());
+}
+
+#[cfg(unix)]
+fn assert_killed_by_sigpipe(commands: Vec<Vec<String>>) {
     use std::os::unix::process::ExitStatusExt;
 
     const SIGPIPE: i32 = 13;
-    for command in text_disassembly_commands() {
+    for command in commands {
         let (reader, writer) = std::io::pipe().expect("pipe");
         drop(reader);
         let output = damsel()
@@ -488,7 +494,12 @@ fn closed_stdout_ends_text_disassembly_quietly() {
 #[cfg(target_os = "linux")]
 #[test]
 fn stdout_write_error_ends_text_disassembly_with_status_101() {
-    for command in text_disassembly_commands() {
+    assert_status_101_on_a_full_device(text_disassembly_commands());
+}
+
+#[cfg(target_os = "linux")]
+fn assert_status_101_on_a_full_device(commands: Vec<Vec<String>>) {
+    for command in commands {
         let full = std::fs::OpenOptions::new()
             .write(true)
             .open("/dev/full")
@@ -617,14 +628,175 @@ fn text_disassembly_does_not_write_each_line_separately() {
         SECTION,
         "--no-annotations",
     ]);
-    let packets = stdout_packets::of_stdout(damsel().args(&command));
-    let expected = text_stdout(&command);
+    assert_lines_leave_in_blocks(&command, 1_000);
+}
+
+/// Fails unless `command` prints more than `least_lines` lines and needs, on
+/// average, at most one write for eight of them.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn assert_lines_leave_in_blocks(command: &[String], least_lines: usize) {
+    let packets = stdout_packets::of_stdout(damsel().args(command));
+    let expected = text_stdout(command);
     assert!(packets.bytes == expected.as_bytes(), "packet pipe output");
     let lines = complete_lines(&expected).len();
-    assert!(lines > 1_000, "{lines} lines");
+    assert!(lines > least_lines, "{lines} lines");
     assert!(
         packets.count * 8 <= lines,
         "{} writes for {lines} lines",
         packets.count
     );
+}
+
+/// Filters and orders of `symbols`: they choose the lines and their order.
+const SYMBOL_VARIANTS: &[&[&str]] = &[
+    &[],
+    &["--defined"],
+    &["--global"],
+    &["--defined", "--global"],
+    &["--section", "text"],
+    &["--name", "main"],
+    &["--sort", "address"],
+    &["--sort", "name"],
+    &["--sort", "size"],
+];
+
+/// One text line of `symbols`, rebuilt from the JSON entry of the symbol. The
+/// kind column has no padding in the text output.
+fn symbol_line(symbol: &Value) -> String {
+    let flag = |key: &str| {
+        symbol[key]
+            .as_bool()
+            .unwrap_or_else(|| panic!("`{key}` is not a boolean in {symbol}"))
+    };
+    format!(
+        "{:>#18x} {:>#8x} {} {:<6} {:<5} {}{}\n",
+        u64_field(symbol, "address"),
+        u64_field(symbol, "size"),
+        str_field(symbol, "kind"),
+        if flag("defined") { "def" } else { "undef" },
+        if flag("global") { "glob" } else { "loc" },
+        str_field(symbol, "name"),
+        symbol["section"]
+            .as_str()
+            .map(|section| format!(" [{section}]"))
+            .unwrap_or_default(),
+    )
+}
+
+fn symbol_lines(symbols: &Value) -> String {
+    symbols
+        .as_array()
+        .expect("symbol array")
+        .iter()
+        .map(symbol_line)
+        .collect()
+}
+
+/// The JSON entry of a symbol holds every field of its text line, so the
+/// whole text output is rebuilt from JSON and compared byte for byte.
+#[test]
+fn text_symbols_are_the_json_symbols_on_every_fixture() {
+    let (mut lines, mut with_section, mut without_section, mut undefined) = (0, 0, 0, 0);
+    for fixture in fixtures_accepted_by(|path| strings(&["symbols", path])) {
+        for flags in SYMBOL_VARIANTS {
+            let command = with_flags(&strings(&["symbols", &fixture]), flags);
+            let json = json_payload(&command, &["data"]);
+            assert!(
+                text_stdout(&command) == symbol_lines(&json),
+                "{command:?}: text differs from the lines rebuilt from JSON"
+            );
+            for symbol in json.as_array().expect("symbol array") {
+                lines += 1;
+                if symbol["section"].is_null() {
+                    without_section += 1;
+                } else {
+                    with_section += 1;
+                }
+                if symbol["defined"] == Value::Bool(false) {
+                    undefined += 1;
+                }
+            }
+        }
+    }
+    assert!(lines > 2_000, "{lines} lines");
+    assert!(with_section > 500, "{with_section} lines with a section");
+    assert!(without_section > 500, "{without_section} lines without");
+    assert!(undefined > 500, "{undefined} undefined symbols");
+}
+
+fn cache_symbols_command() -> Vec<String> {
+    let cache = repo_root().join("fixtures/shared-cache-corpus/valid-single-arm64.cache");
+    strings(&[
+        "cache",
+        "symbols",
+        cache.to_str().expect("utf8 path"),
+        "/usr/lib/libobjc.A.dylib",
+    ])
+}
+
+#[test]
+fn text_cache_symbols_are_the_json_symbols() {
+    for flags in SYMBOL_VARIANTS {
+        let command = with_flags(&cache_symbols_command(), flags);
+        let stdout = text_stdout(&command);
+        // The image block comes first and is printed line by line. Its
+        // fields are indented by two spaces; a symbol line starts with an
+        // address that is right-aligned in 18 columns.
+        let block = "image:\n";
+        assert!(stdout.starts_with(block), "{command:?}");
+        let symbols_at = stdout[block.len()..]
+            .split_inclusive('\n')
+            .take_while(|line| line.starts_with("  ") && !line.starts_with("   "))
+            .map(str::len)
+            .sum::<usize>()
+            + block.len();
+        let json = json_payload(&command, &["data", "symbols"]);
+        assert!(
+            stdout[symbols_at..] == symbol_lines(&json),
+            "{command:?}: text differs from the lines rebuilt from JSON"
+        );
+    }
+    let all = json_payload(&cache_symbols_command(), &["data", "symbols"]);
+    assert!(all.as_array().expect("symbol array").len() > 10);
+}
+
+#[cfg(unix)]
+fn text_symbols_commands() -> Vec<Vec<String>> {
+    let fixture = repo_root().join(LARGE_FIXTURE);
+    vec![
+        strings(&["symbols", fixture.to_str().expect("utf8 path")]),
+        cache_symbols_command(),
+    ]
+}
+
+#[cfg(unix)]
+#[test]
+fn closed_stdout_ends_text_symbols_quietly() {
+    assert_killed_by_sigpipe(text_symbols_commands());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stdout_write_error_ends_text_symbols_with_status_101() {
+    assert_status_101_on_a_full_device(text_symbols_commands());
+}
+
+/// `symbols` prints one line per symbol; a large binary has tens of
+/// thousands. They must leave in blocks, like the disassembly lines.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn text_symbols_do_not_write_each_line_separately() {
+    if !stdout_packets::supported() {
+        eprintln!("skipped: pipes do not keep packet boundaries here");
+        return;
+    }
+    let fixture = repo_root().join(LARGE_FIXTURE);
+    let command = strings(&["symbols", fixture.to_str().expect("utf8 path")]);
+    assert_lines_leave_in_blocks(&command, 200);
 }
