@@ -29,6 +29,8 @@ damsel strings <project>          # Harvested strings
 damsel search <project> <query>   # Unified search (functions/symbols/imports/strings)
 ```
 
+`functions`, `xrefs`, `strings` and `search` read the navigation index (`nav.db`), build it when it is missing or stale, and fall back to the project's facts when it cannot be used; `DAMSEL_NAV_INDEX=off` reads the facts only, `require` makes an index failure an error (default `auto`), and `search` with `-i`, `-S`, `--regex` or an empty query still reads the symbol, import and section facts.
+
 ### Decompiler
 ```sh
 damsel summary <project> --function _main          # D0 function summary
