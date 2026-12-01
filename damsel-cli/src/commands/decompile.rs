@@ -129,6 +129,21 @@ pub(crate) fn decompile_project_function(
         .map(|(decompiled, _)| decompiled)
 }
 
+/// `decompile_project_function` for a function the server has sized
+/// itself: the `length` bytes at `start`, rendered as the function `name`.
+pub(crate) fn decompile_project_window(
+    image: &BinaryImage,
+    start: u64,
+    length: usize,
+    name: &str,
+) -> Result<DecompiledFunction, CliRunError> {
+    let request = disassembly_request(
+        damsel_core::DisassemblyTarget::Address(start),
+        damsel_core::DisassemblyLimit::Bytes(length),
+    );
+    lift_request(image, &request, name, None).map(|(decompiled, _)| decompiled)
+}
+
 /// A parsed steering assertion: register = value, optionally pinned at
 /// an instruction site (`x8@0x1004=0x1000`). Site-less assertions apply
 /// at the function entry.
