@@ -1,6 +1,4 @@
-use crate::{
-    CliRunError, DisasmFlagArgs, execute_disassembly, map_macho_error, output, parse_address,
-};
+use crate::{CliRunError, DisasmFlagArgs, execute_disassembly, output, parse_address};
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -8,7 +6,8 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use damsel_core::{BinaryImage, Section};
-use damsel_macho::{analyze_disassembly_with_image, load_bytes};
+use damsel_macho::analyze_disassembly_with_image;
+use image::ServedImage;
 use serde::{Deserialize, Deserializer, de};
 use serde_json::json;
 use std::collections::HashMap;
@@ -20,6 +19,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// How long in-flight requests may run after a shutdown signal before
 /// the server stops anyway.
 const SHUTDOWN_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+mod image;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_JS: &str = include_str!("../ui/app.js");
@@ -77,7 +78,7 @@ struct StoreInner {
 }
 
 struct StoredImage {
-    image: Arc<BinaryImage>,
+    image: Arc<ServedImage>,
     labels: Arc<OnceLock<output::RowLabels>>,
     digest: u64,
     len: usize,
@@ -86,7 +87,7 @@ struct StoredImage {
 
 #[derive(Clone)]
 struct StoredImageHandle {
-    image: Arc<BinaryImage>,
+    image: Arc<ServedImage>,
     labels: Arc<OnceLock<output::RowLabels>>,
 }
 
@@ -103,15 +104,7 @@ impl StoredImageHandle {
     /// The image's symbol names by address. Built on first use and kept for
     /// as long as the image is stored.
     fn labels(&self) -> &output::RowLabels {
-        self.labels.get_or_init(|| {
-            output::RowLabels::new(
-                self.image
-                    .symbols()
-                    .iter()
-                    .filter(|symbol| symbol.defined && !symbol.name.is_empty())
-                    .map(|symbol| (symbol.address, symbol.name.clone())),
-            )
-        })
+        self.labels.get_or_init(|| self.image.row_labels())
     }
 }
 
@@ -403,7 +396,7 @@ impl ImageStore {
         Some((image_id.clone(), stored.handle()))
     }
 
-    fn insert(&self, image: BinaryImage, digest: u64, len: usize) -> (String, StoredImageHandle) {
+    fn insert(&self, image: ServedImage, digest: u64, len: usize) -> (String, StoredImageHandle) {
         let image_id = format!("{:x}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let image = Arc::new(image);
         let mut inner = self.inner.lock().expect("image store lock");
@@ -440,7 +433,7 @@ impl ImageStore {
 
     /// Store the image of the project the server is bound to. It stays
     /// for the life of the server, whatever is uploaded later.
-    fn insert_pinned(&self, image: BinaryImage) -> (String, StoredImageHandle) {
+    fn insert_pinned(&self, image: ServedImage) -> (String, StoredImageHandle) {
         let digest = self.digest(image.file_bytes());
         let len = image.file_bytes().len();
         let (image_id, handle) = self.insert(image, digest, len);
@@ -520,7 +513,7 @@ fn bind_project(
         .map_err(crate::commands::common::map_store_error)?;
     let meta = damsel_project::ProjectStore::meta(&project).map_err(crate::commands::common::map_store_error)?;
     let sources = damsel_project::ProjectStore::sources(&project).map_err(crate::commands::common::map_store_error)?;
-    let image = crate::load_project_image(project_dir)?;
+    let image = ServedImage::from_project(project_dir)?;
     let directory_name = project_dir
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -553,7 +546,7 @@ fn bind_project(
                 })
             })
             .collect::<Vec<_>>(),
-        "image": image_payload(&image_id, &file_name, &stored.image),
+        "image": stored.image.payload(&image_id, &file_name),
     }))
 }
 
@@ -968,11 +961,24 @@ async fn favicon() -> Response {
 
 /// GET /api/projects/{id}/pseudocode/{function} — the decompiled
 /// pseudocode (plan feature 20b): lines with source addresses.
+///
+/// For a project analysed from an ELF the function is `0x` and an address,
+/// the current name of a function of the project, or a symbol of the
+/// image; see `elf_project_function` for where it ends.
 async fn project_pseudocode(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Path((project_id, function)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
     require_project(&project_id)?;
+    if let Some(lifted) = elf_project_function(&state, &project_id, &function)? {
+        let pseudocode = damsel_decomp::render_pseudocode(&lifted, Some(&function));
+        return Ok(Json(json!({
+            "function": function,
+            "unknown_count": lifted.unknown_count,
+            "lines": pseudocode_lines(&pseudocode),
+        }))
+        .into_response());
+    }
     let project_dir = std::path::PathBuf::from(&project_id);
     let image = crate::load_project_image(&project_dir).map_err(ApiError::from)?;
     let decompiled = crate::decompile_project_function(&image, &function).map_err(|error| {
@@ -986,8 +992,18 @@ async fn project_pseudocode(
             error: error.to_error_response(),
         }
     })?;
-    let lines: Vec<serde_json::Value> = decompiled
-        .pseudocode
+    Ok(Json(json!({
+        "function": function,
+        "unknown_count": decompiled.unknown_count,
+        "lines": pseudocode_lines(&decompiled.pseudocode),
+    }))
+    .into_response())
+}
+
+/// The lines of a pseudocode answer: the text and the addresses it came
+/// from.
+fn pseudocode_lines(pseudocode: &damsel_decomp::Pseudocode) -> Vec<serde_json::Value> {
+    pseudocode
         .lines
         .iter()
         .map(|line| {
@@ -996,23 +1012,104 @@ async fn project_pseudocode(
                 "addresses": line.source_addresses.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>(),
             })
         })
-        .collect();
-    Ok(Json(json!({
-        "function": function,
-        "unknown_count": decompiled.unknown_count,
-        "lines": lines,
-    }))
-    .into_response())
+        .collect()
+}
+
+/// A failed lift as a response: 404 for a function or symbol the image
+/// does not have, 400 for anything else.
+fn lift_failure(error: CliRunError) -> ApiError {
+    let status = if matches!(error.code, "function_not_found" | "symbol_not_found") {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    ApiError {
+        status,
+        error: error.to_error_response(),
+    }
+}
+
+/// The ELF image of a project: the bound project's image, which the server
+/// holds, or the project's file loaded now. `None` for a project that was
+/// not analysed from an ELF.
+fn project_elf(
+    state: &AppState,
+    project_id: &str,
+) -> Result<Option<Arc<ServedImage>>, CliRunError> {
+    if let Some(bound) = bound_image(state, project_id) {
+        return Ok(matches!(*bound, ServedImage::Elf(_)).then_some(bound));
+    }
+    Ok(ServedImage::elf_of_project(std::path::Path::new(project_id))?.map(Arc::new))
+}
+
+/// The image of the project the server is bound to, if `project_id` is
+/// that project.
+fn bound_image(state: &AppState, project_id: &str) -> Option<Arc<ServedImage>> {
+    if state.project["id"].as_str() != Some(project_id) {
+        return None;
+    }
+    let image_id = state.project["image"]["imageId"].as_str()?;
+    state.store.get(image_id).map(|stored| stored.image)
+}
+
+/// For a project analysed from an ELF: the function a project route's
+/// `{function}` names, lifted. `None` for any other project, which the
+/// caller serves from the Mach-O image.
+///
+/// The function is the current name of a function of the project, else
+/// `0x` and an address, else a defined symbol of the image. With a stored
+/// bound it ends like `decompile --all` ends it, else with its symbol; see
+/// `image::elf_function`. An unknown name is a 404 `function_not_found`.
+fn elf_project_function(
+    state: &AppState,
+    project_id: &str,
+    selector: &str,
+) -> Result<Option<damsel_decomp::IrFunction>, ApiError> {
+    let Some(image) = project_elf(state, project_id)? else {
+        return Ok(None);
+    };
+    let ServedImage::Elf(image) = &*image else {
+        return Ok(None);
+    };
+    let store = project_store(project_id)?;
+    let functions = damsel_project::function_summaries(&store).map_err(store_failure)?;
+    let named = functions
+        .iter()
+        .find(|function| function.name.as_deref() == Some(selector))
+        .map(|function| function.address);
+    let typed = || {
+        selector
+            .strip_prefix("0x")
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+    };
+    let start = named
+        .or_else(typed)
+        .or_else(|| image::elf_symbol_address(image, selector))
+        .ok_or_else(|| ApiError::not_found("function_not_found", selector.to_string()))?;
+    let bound = resolve_bound_end(&store, start)?.map(|end| {
+        let next = functions
+            .iter()
+            .map(|function| function.address)
+            .filter(|address| *address > start)
+            .min();
+        (end, next)
+    });
+    image::elf_function(image, start, bound)
+        .map(Some)
+        .map_err(lift_failure)
 }
 
 /// GET /api/projects/{id}/cfg/{function} — the control-flow graph (plan
 /// feature 20c): lifted IR blocks with statement counts and edges
 /// (branch / conditional-taken / fallthrough), laid out by the client.
 async fn project_cfg(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Path((project_id, function)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
     require_project(&project_id)?;
+    if let Some(lifted) = elf_project_function(&state, &project_id, &function)? {
+        return Ok(Json(cfg_payload(&function, &lifted)).into_response());
+    }
     let project_dir = std::path::PathBuf::from(&project_id);
     let image = crate::load_project_image(&project_dir).map_err(ApiError::from)?;
     let selector = function
@@ -1039,6 +1136,12 @@ async fn project_cfg(
     }
     let lifted = damsel_decomp::lift_arm64(&result.instructions);
 
+    Ok(Json(cfg_payload(&function, &lifted)).into_response())
+}
+
+/// The control-flow graph of a lifted function as the cfg routes answer
+/// it: the blocks, and the edges between them.
+fn cfg_payload(function: &str, lifted: &damsel_decomp::IrFunction) -> serde_json::Value {
     let blocks: Vec<serde_json::Value> = lifted
         .blocks
         .iter()
@@ -1089,12 +1192,11 @@ async fn project_cfg(
         .flatten()
         .collect();
 
-    Ok(Json(json!({
+    json!({
         "function": function,
         "blocks": blocks,
         "edges": edges,
-    }))
-    .into_response())
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1113,24 +1215,33 @@ async fn image_hex(
 ) -> Result<Response, ApiError> {
     let stored = lookup_image(&state, &image_id)?;
     let length = query.length.unwrap_or(256).min(4096);
-    let address = match query.address.as_deref() {
+    let requested = match query.address.as_deref() {
+        None => None,
+        Some(raw) => Some(parse_address(raw).map_err(|error| {
+            CliRunError::invalid_args(format!("invalid address `{raw}`: {error}"))
+        })?),
+    };
+    let image = match &*stored.image {
+        ServedImage::MachO(image) => image,
+        ServedImage::Elf(image) => {
+            return image::elf_hex(image, requested, length).map(|hex| Json(hex).into_response());
+        }
+    };
+    let address = match requested {
         None => {
             // Default: the __TEXT:__text section start.
-            stored
-                .image
+            image
                 .sections()
                 .iter()
                 .find(|section| section.full_name() == "__TEXT:__text")
                 .map(|section| section.address)
                 .ok_or_else(|| ApiError::not_found("hex_unavailable", "no text section"))?
         }
-        Some(raw) => parse_address(raw).map_err(|error| {
-            CliRunError::invalid_args(format!("invalid address `{raw}`: {error}"))
-        })?,
+        Some(address) => address,
     };
 
     // Resolve through the containing section.
-    let containing = stored.image.sections().iter().find(|section| {
+    let containing = image.sections().iter().find(|section| {
         address >= section.address && address < section.address.saturating_add(section.size)
     });
     let Some(section) = containing else {
@@ -1139,8 +1250,7 @@ async fn image_hex(
             format!("{address:#x} is not inside any section"),
         ));
     };
-    let section_bytes = stored
-        .image
+    let section_bytes = image
         .bytes_for_section(section)
         .ok_or_else(|| ApiError::not_found("hex_unavailable", "section bytes unreadable"))?;
     let offset_into = (address - section.address) as usize;
@@ -1445,133 +1555,11 @@ fn resolve_bound_end(
     }))
 }
 
-/// The image a resolve request reads segments, sections and symbols from.
-/// Local to the resolve route: the other project routes load Mach-O only.
-enum ResolveImage {
-    MachO(Arc<BinaryImage>),
-    Elf(Box<damsel_elf::ElfImage>),
-}
-
-/// The section that holds an address.
-struct ResolveSection {
-    /// The full name: `__TEXT:__text`, or `.text` in an ELF image.
-    name: String,
-    /// The segment the section names (Mach-O).
-    segment: Option<String>,
-    range: std::ops::Range<u64>,
-}
-
-impl ResolveImage {
-    fn section(&self, address: u64) -> Option<ResolveSection> {
-        match self {
-            Self::MachO(image) => image
-                .containing_section(address)
-                .map(|section| ResolveSection {
-                    name: section.full_name(),
-                    segment: Some(section.segment_name.clone()),
-                    range: section.address..section.address.saturating_add(section.size),
-                }),
-            // ELF sections can share an address: `.tbss` takes no bytes
-            // of the image's memory and lies over the section after it
-            // (`.init_array`), and a section that is not allocated has
-            // no address at all. Only allocated sections count; of two
-            // that hold the address, `.tbss` comes last, and a section
-            // with a known content kind comes before one without. The
-            // ELF image has no flag for TLS or no-bits sections, so the
-            // name stands in for it.
-            Self::Elf(image) => image
-                .sections
-                .iter()
-                .filter(|section| section.allocated)
-                .map(|section| {
-                    (
-                        section,
-                        section.address..section.address.saturating_add(section.size),
-                    )
-                })
-                .filter(|(_, range)| range.contains(&address))
-                .min_by_key(|(section, _)| {
-                    (
-                        section.name == ".tbss" || section.name.starts_with(".tbss."),
-                        section.kind == "other",
-                    )
-                })
-                .map(|(section, range)| ResolveSection {
-                    name: section.name.clone(),
-                    segment: None,
-                    range,
-                }),
-        }
-    }
-
-    /// The name of the segment that holds an address. An ELF segment has
-    /// no name: its kind is the answer, and only `load` segments map
-    /// addresses.
-    fn segment(&self, address: u64) -> Option<String> {
-        let holds = |start: u64, size: u64| (start..start.saturating_add(size)).contains(&address);
-        match self {
-            Self::MachO(image) => image
-                .segments()
-                .iter()
-                .find(|segment| holds(segment.address, segment.size))
-                .map(|segment| segment.name.clone()),
-            Self::Elf(image) => image
-                .segments
-                .iter()
-                .find(|segment| segment.kind == "load" && holds(segment.address, segment.size))
-                .map(|segment| segment.kind.clone()),
-        }
-    }
-
-    /// The largest size the image has for a defined symbol at `address`;
-    /// 0 when it has none (Mach-O symbols have no size).
-    fn symbol_size(&self, address: u64) -> u64 {
-        let sizes: Box<dyn Iterator<Item = u64> + '_> = match self {
-            Self::MachO(image) => Box::new(
-                image
-                    .symbols()
-                    .iter()
-                    .filter(move |symbol| symbol.defined && symbol.address == address)
-                    .map(|symbol| symbol.size),
-            ),
-            Self::Elf(image) => Box::new(
-                image
-                    .symbols
-                    .iter()
-                    .filter(move |symbol| symbol.defined && symbol.address == address)
-                    .map(|symbol| symbol.size),
-            ),
-        };
-        sizes.max().unwrap_or(0)
-    }
-
-    /// The addresses of the defined symbols with this name.
-    fn symbol_addresses(&self, name: &str) -> Vec<u64> {
-        match self {
-            Self::MachO(image) => image
-                .symbols()
-                .iter()
-                .filter(|symbol| symbol.defined && symbol.name == name)
-                .map(|symbol| symbol.address)
-                .collect(),
-            Self::Elf(image) => image
-                .symbols
-                .iter()
-                .filter(|symbol| symbol.defined && symbol.name == name)
-                .map(|symbol| symbol.address)
-                .collect(),
-        }
-    }
-}
-
 /// The image of a project for the resolve route: the bound project's
 /// image, which the server holds, or the project's binary loaded now.
-fn resolve_image(state: &AppState, project_id: &str) -> Result<ResolveImage, ApiError> {
-    if state.project["id"].as_str() == Some(project_id)
-        && let Some(image_id) = state.project["image"]["imageId"].as_str()
-        && let Some(stored) = state.store.get(image_id)
-    {
-        return Ok(ResolveImage::MachO(stored.image));
+fn resolve_image(state: &AppState, project_id: &str) -> Result<Arc<ServedImage>, ApiError> {
+    if let Some(image) = bound_image(state, project_id) {
+        return Ok(image);
     }
     // The store opened but its binary cannot be read.
     let failure = |error: CliRunError| {
@@ -1585,19 +1573,8 @@ fn resolve_image(state: &AppState, project_id: &str) -> Result<ResolveImage, Api
             error: error.to_error_response(),
         }
     };
-    let project_dir = std::path::Path::new(project_id);
-    if let Some(crate::ProjectImageSource::File(target)) =
-        crate::project_image_source(project_dir).map_err(failure)?
-        && crate::is_elf_file(&target)
-    {
-        return damsel_elf::load(&target)
-            .map(|image| ResolveImage::Elf(Box::new(image)))
-            .map_err(|error| {
-                failure(CliRunError::command("unsupported_input", error.to_string()))
-            });
-    }
-    crate::load_project_image(project_dir)
-        .map(|image| ResolveImage::MachO(Arc::new(image)))
+    ServedImage::from_project(std::path::Path::new(project_id))
+        .map(Arc::new)
         .map_err(failure)
 }
 
@@ -1609,7 +1586,7 @@ fn resolve_image(state: &AppState, project_id: &str) -> Result<ResolveImage, Api
 /// (`ambiguous_function`) and not guessed.
 fn resolve_name(
     functions: &[damsel_project::FunctionSummary],
-    image: &ResolveImage,
+    image: &ServedImage,
     name: &str,
 ) -> Result<Option<u64>, ApiError> {
     // The one address of a group of candidates; none; or the refusal.
@@ -2043,10 +2020,7 @@ async fn upload_image(
             )
         })?
         .ok_or_else(|| CliRunError::invalid_args("expected one uploaded file"))?;
-    let file_name = field
-        .file_name()
-        .map(ToString::to_string)
-        .unwrap_or_else(|| "uploaded-macho".to_string());
+    let file_name = field.file_name().map(ToString::to_string);
     let bytes = field.bytes().await.map_err(|error| {
         CliRunError::command(
             "upload_error",
@@ -2056,6 +2030,7 @@ async fn upload_image(
     if bytes.is_empty() {
         return Err(CliRunError::invalid_args("uploaded file is empty").into());
     }
+    let file_name = file_name.unwrap_or_else(|| image::default_upload_name(&bytes).to_string());
 
     let digest = state.store.digest(&bytes);
     let len = bytes.len();
@@ -2064,16 +2039,16 @@ async fn upload_image(
         None => {
             // `Vec::from` reuses the upload's buffer when nothing else
             // holds it, where `to_vec` always copied it.
-            let image =
-                load_bytes(Some(file_name.clone()), Vec::from(bytes)).map_err(map_macho_error)?;
+            let image = ServedImage::from_bytes(file_name.clone(), Vec::from(bytes))?;
             state.store.insert(image, digest, len)
         }
     };
-    Ok(Json(image_payload(&image_id, &file_name, &stored.image)))
+    Ok(Json(stored.image.payload(&image_id, &file_name)))
 }
 
-/// What a client needs to start working with a stored image: the answer to
-/// an upload, and the `image` of a bound project.
+/// What a client needs to start working with a stored Mach-O image: the
+/// answer to an upload, and the `image` of a bound project. The same for
+/// an ELF image is `image::elf_payload`.
 fn image_payload(image_id: &str, file_name: &str, image: &BinaryImage) -> serde_json::Value {
     let default_section = choose_default_section(image.sections());
     let sections = image
@@ -2116,10 +2091,9 @@ async fn symbol_suggestions(
     let needle_lower = needle.to_ascii_lowercase();
     let mut symbols = stored
         .image
-        .symbols()
-        .iter()
-        .map(|symbol| symbol.name.clone())
+        .symbol_names()
         .filter(|name| name.to_ascii_lowercase().contains(&needle_lower))
+        .map(ToString::to_string)
         .collect::<Vec<_>>();
     symbols.sort_by(|left, right| {
         let left_lower = left.to_ascii_lowercase();
@@ -2137,10 +2111,26 @@ async fn symbol_suggestions(
 
 /// Lift a function from a stored image by API target (symbol or
 /// address) — shared by the decompile and cfg image routes.
+///
+/// For an ELF image the function ends with its symbol, and `window.from`
+/// tells which symbol is meant when several addresses have the name; see
+/// `image::elf_target_function`.
 fn lift_image_function(
     stored: &StoredImageHandle,
     request: &DisasmApiRequest,
 ) -> Result<damsel_decomp::IrFunction, ApiError> {
+    let image = match &*stored.image {
+        ServedImage::MachO(image) => image,
+        ServedImage::Elf(image) => {
+            return image::elf_target_function(
+                image,
+                request.target.kind,
+                &request.target.value,
+                request.window.from,
+            )
+            .map_err(lift_failure);
+        }
+    };
     let selector = match request.target.kind {
         TargetKind::Address => format!(
             "{:#x}",
@@ -2153,18 +2143,7 @@ fn lift_image_function(
         ),
         _ => request.target.value.clone(),
     };
-    let decompiled =
-        crate::decompile_project_function(&stored.image, &selector).map_err(|error| {
-            let status = if matches!(error.code, "function_not_found" | "symbol_not_found") {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            ApiError {
-                status,
-                error: error.to_error_response(),
-            }
-        })?;
+    let decompiled = crate::decompile_project_function(image, &selector).map_err(lift_failure)?;
     // Re-lift for the IR function (decompile_project_function returns
     // rendered pseudocode; the CFG needs blocks).
     let request_v2 = damsel_core::DisassemblyRequestV2 {
@@ -2182,7 +2161,7 @@ fn lift_image_function(
         },
     };
     let _ = &decompiled;
-    let result = damsel_macho::disassemble_v2(&stored.image, &request_v2)
+    let result = damsel_macho::disassemble_v2(image, &request_v2)
         .map_err(|_| ApiError::not_found("function_not_found", request.target.value.clone()))?;
     if result.instructions.is_empty() {
         return Err(ApiError::not_found(
@@ -2204,20 +2183,10 @@ async fn decompile_image(
     let selector = request.target.value.clone();
     let lifted = lift_image_function(&stored, &request)?;
     let pseudocode = damsel_decomp::render_pseudocode(&lifted, Some(&selector));
-    let lines: Vec<serde_json::Value> = pseudocode
-        .lines
-        .iter()
-        .map(|line| {
-            json!({
-                "text": line.text,
-                "addresses": line.source_addresses.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>(),
-            })
-        })
-        .collect();
     Ok(Json(json!({
         "function": selector,
         "unknownCount": lifted.unknown_count,
-        "lines": lines,
+        "lines": pseudocode_lines(&pseudocode),
     }))
     .into_response())
 }
@@ -2232,63 +2201,7 @@ async fn cfg_image(
     let stored = lookup_image(&state, &image_id)?;
     let selector = request.target.value.clone();
     let lifted = lift_image_function(&stored, &request)?;
-
-    let blocks: Vec<serde_json::Value> = lifted
-        .blocks
-        .iter()
-        .map(|block| {
-            let terminator = &block.terminator;
-            let (kind, targets) = match terminator {
-                damsel_decomp::IrTerminator::Return => ("return".to_string(), vec![]),
-                damsel_decomp::IrTerminator::Branch(target) => {
-                    ("branch".to_string(), vec![format!("{target:#x}")])
-                }
-                damsel_decomp::IrTerminator::CondBranch {
-                    taken, fallthrough, ..
-                } => (
-                    "cond_branch".to_string(),
-                    vec![format!("{taken:#x}"), format!("{fallthrough:#x}")],
-                ),
-                damsel_decomp::IrTerminator::WindowEnd => ("window_end".to_string(), vec![]),
-                damsel_decomp::IrTerminator::Trap => ("trap".to_string(), vec![]),
-                damsel_decomp::IrTerminator::Unknown { mnemonic } => {
-                    (format!("unknown:{mnemonic}"), vec![])
-                }
-            };
-            json!({
-                "id": block.id,
-                "address": format!("{:#x}", block.start_address),
-                "statements": block.statements.len(),
-                "terminator": kind,
-                "targets": targets,
-            })
-        })
-        .collect();
-    let edges: Vec<serde_json::Value> = lifted
-        .blocks
-        .iter()
-        .filter_map(|block| {
-            let source = format!("{:#x}", block.start_address);
-            match &block.terminator {
-                damsel_decomp::IrTerminator::Branch(target) => {
-                    Some(vec![json!({ "from": source, "to": format!("{target:#x}"), "kind": "branch" })])
-                }
-                damsel_decomp::IrTerminator::CondBranch { taken, fallthrough, .. } => Some(vec![
-                    json!({ "from": source, "to": format!("{taken:#x}"), "kind": "taken" }),
-                    json!({ "from": source, "to": format!("{fallthrough:#x}"), "kind": "fallthrough" }),
-                ]),
-                _ => None,
-            }
-        })
-        .flatten()
-        .collect();
-
-    Ok(Json(json!({
-        "function": selector,
-        "blocks": blocks,
-        "edges": edges,
-    }))
-    .into_response())
+    Ok(Json(cfg_payload(&selector, &lifted)).into_response())
 }
 
 async fn disassemble_image(
@@ -2319,24 +2232,32 @@ async fn disassemble_image(
     if let Some(to) = window.to {
         let start = match request.target.kind {
             TargetKind::Address => address,
-            TargetKind::Section => window.from.or_else(|| {
-                stored
-                    .image
-                    .section_by_name(&request.target.value)
-                    .map(|section| section.address)
-            }),
-            TargetKind::Symbol => window.from.or_else(|| {
-                stored
-                    .image
-                    .symbol_by_name(&request.target.value)
-                    .map(|symbol| symbol.address)
-            }),
+            TargetKind::Section => window
+                .from
+                .or_else(|| stored.image.section_address(&request.target.value)),
+            TargetKind::Symbol => window
+                .from
+                .or_else(|| stored.image.symbol_address(&request.target.value)),
         };
         if let Some(start) = start {
             window.to = Some(to.min(start.saturating_add(MAX_DISASM_WINDOW_BYTES as u64)));
         }
     }
 
+    let image = match &*stored.image {
+        ServedImage::MachO(image) => image,
+        ServedImage::Elf(image) => {
+            let body = image::elf_disassembly(
+                image,
+                stored.labels(),
+                request.target.kind,
+                &request.target.value,
+                &window,
+                &request.options,
+            )?;
+            return Ok(json_body(StatusCode::OK, body));
+        }
+    };
     let args = match request.target.kind {
         TargetKind::Section => DisasmFlagArgs {
             symbol: None,
@@ -2383,7 +2304,7 @@ async fn disassemble_image(
     };
 
     let execution = execute_disassembly(
-        &stored.image,
+        image,
         args,
         request.options.include_annotations,
         request.options.include_value_flow || request.options.include_analysis,
@@ -2391,7 +2312,7 @@ async fn disassemble_image(
     let base_view = execution.view();
     let analysis = request.options.include_analysis.then(|| {
         analyze_disassembly_with_image(
-            &stored.image,
+            image,
             base_view.target.to_string(),
             base_view.start_address,
             base_view.end_address,

@@ -137,7 +137,7 @@ typed JSON as the CLI.
 ## UI Server
 
 `damsel ui` starts a local web server with:
-- Binary upload and disassembly browsing (Mach-O)
+- Binary upload and disassembly browsing (Mach-O and ELF64)
 - Project-backed analysis endpoints: functions, xrefs, decompile, search,
   strings, summary
 - A native macOS Workbench app (`damsel-app/`) that wraps the same server

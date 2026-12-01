@@ -5,7 +5,7 @@ import test from "node:test";
 const loadApp = () => import("../app.js");
 
 test("copy_formats", async () => {
-  const { copyText, COPY_KINDS, bytesFromHexRows } = await loadApp();
+  const { copyText, opcodeText, COPY_KINDS, bytesFromHexRows } = await loadApp();
 
   const instruction = {
     address: "0xfffffff007004004",
@@ -27,6 +27,14 @@ test("copy_formats", async () => {
   assert.equal(copyText("bytes", instruction, context), "ff 83 00 d1");
   assert.equal(copyText("c-array", instruction, context), "{ 0xff, 0x83, 0x00, 0xd1 }");
   assert.equal(copyText("permalink", instruction, context), context.permalink);
+
+  // An x86_64 row has no opcode word: the server sends 0 and the page
+  // leaves it out.
+  const wide = { address: "0x11a0", size: 5, opcode: 0, rendered: "mov eax, #0x14" };
+  assert.equal(copyText("row", wide, { architecture: "x86_64" }), "0x11a0  mov eax, #0x14");
+  assert.equal(opcodeText(wide, "x86_64"), "");
+  assert.equal(opcodeText(instruction, "arm64"), "0xd10083ff");
+  assert.equal(opcodeText({ ...instruction, opcode: 0 }, "arm64"), "0x0");
 
   // A numeric address from an older server gives the same text.
   assert.equal(copyText("address", { ...instruction, address: 0x100000460 }, context), "0x100000460");

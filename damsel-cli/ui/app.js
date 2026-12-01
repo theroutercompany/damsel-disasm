@@ -432,7 +432,7 @@ function currentStartAddressHint(targetKind) {
 function validateInputs() {
   const targetKind = currentTargetKind();
   if (!state.imageId) {
-    return "Upload a Mach-O before requesting disassembly.";
+    return "Load a binary before requesting disassembly.";
   }
 
   if (targetKind === "section" && !elements.sectionSelect.value) {
@@ -544,7 +544,7 @@ async function loadImage(file) {
     pulseSurface(elements.controlsPane);
 
     const formData = new FormData();
-    formData.append("file", file, file.name || "uploaded-macho");
+    formData.append("file", file, file.name || "uploaded-binary");
 
     return exchange(
       request,
@@ -841,12 +841,12 @@ function describeRequestFailure({ action, status, payload = null, fileName, file
   if (action === "upload" && REJECTED_FILE_CODES.has(code)) {
     // Only `unsupported_input` means that the file is not a kind the page
     // can load. The other codes carry their cause in the server's message
-    // (another architecture, a damaged Mach-O, an empty file).
+    // (another architecture, a damaged Mach-O or ELF, an empty file).
     return {
       message: `Could not load ${fileName || "the file"}: ${payload.message}.`,
       fix:
         code === "unsupported_input"
-          ? "The web UI loads 64-bit Mach-O binaries for arm64 or arm64e. Choose another file."
+          ? "The web UI loads Mach-O binaries for arm64 or arm64e and ELF64 binaries for arm64 or x86_64. Choose another file."
           : "Choose another file.",
       recovery: "choose-file",
     };
@@ -974,7 +974,7 @@ function renderDisasm() {
 
     row.innerHTML = `
       <td class="instruction-address mono" title="${escapeHtml(formatAddress(instruction.address))}${bookmarked.has(rowAddress) ? " · bookmarked" : ""}">${escapeHtml(shownAddress(instruction.address))}</td>
-      <td class="instruction-opcode mono">${formatAddress(instruction.opcode)}</td>
+      <td class="instruction-opcode mono">${opcodeText(instruction, state.architecture)}</td>
       <td>
         <div class="instruction-main">
           <div class="instruction-rendered mono">${renderRenderedText(instruction.rendered, state.highlight)}</div>
@@ -1079,7 +1079,7 @@ function renderInspector() {
   blocks.push(
     renderDetailBlock("Instruction", [
       ["Address", formatAddress(instruction.address)],
-      ["Opcode", formatAddress(instruction.opcode)],
+      ["Opcode", opcodeText(instruction, state.architecture) || "n/a"],
       ["Rendered", instruction.rendered],
     ]),
   );
@@ -2379,6 +2379,18 @@ function pseudocodeTarget(instructions, index) {
   return null;
 }
 
+// The decompile request for a function that `pseudocodeTarget` found: its
+// symbol, and in `window.from` the address the symbol starts at. An ELF
+// can have one name at several addresses; the address tells the server
+// which one is meant. For a Mach-O the server reads the symbol only.
+function pseudocodeRequest(target) {
+  return {
+    target: { kind: "symbol", value: target.name },
+    window: { from: target.address },
+    options: {},
+  };
+}
+
 // The lines of the pane from an answer of the decompile route, marked for
 // the row at `address`. A line's first address is the start of its basic
 // block; a call line also has the address of the call. The lines of the
@@ -2965,9 +2977,17 @@ const COPY_LABELS = {
   permalink: "link",
 };
 
+// The opcode word of a row as the page shows it. Only arm64 code has one:
+// an x86_64 instruction is 1 to 15 bytes and the server sends 0 for it,
+// so there the text is empty. The hex pane has the bytes of either.
+function opcodeText(instruction, architecture) {
+  return architecture === "x86_64" ? "" : formatAddress(instruction?.opcode);
+}
+
 // The text to copy for a row, or null when the row has nothing of that
-// kind. `bytes` are the instruction's bytes as two-digit hex strings.
-function copyText(kind, instruction, { bytes = null, permalink = "" } = {}) {
+// kind. `bytes` are the instruction's bytes as two-digit hex strings;
+// `architecture` is the image's.
+function copyText(kind, instruction, { bytes = null, permalink = "", architecture = null } = {}) {
   if (instruction === null || typeof instruction !== "object") {
     return null;
   }
@@ -2986,7 +3006,9 @@ function copyText(kind, instruction, { bytes = null, permalink = "" } = {}) {
     case "instruction":
       return rendered === "" ? null : rendered;
     case "row":
-      return `${address}  ${formatAddress(instruction.opcode)}  ${rendered}`;
+      return [address, opcodeText(instruction, architecture), rendered]
+        .filter((part) => part !== "")
+        .join("  ");
     case "bytes":
       return haveBytes ? bytes.join(" ") : null;
     case "c-array":
@@ -4486,7 +4508,7 @@ async function renderPseudocode() {
     return;
   }
   const imageId = state.imageId;
-  const key = `${imageId}:${target.name}`;
+  const key = `${imageId}:${target.address}:${target.name}`;
   const title = `Pseudocode · ${target.name}`;
   const held = pseudoHeld.answers.get(key);
   if (held) {
@@ -4511,11 +4533,7 @@ async function renderPseudocode() {
     const response = await apiFetch(`/api/images/${imageId}/decompile`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        target: { kind: "symbol", value: target.name },
-        window: {},
-        options: {},
-      }),
+      body: JSON.stringify(pseudocodeRequest(target)),
     });
     const answer = await response.json().catch(() => null);
     if (response.ok) {
@@ -4542,7 +4560,7 @@ async function renderPseudocode() {
     // Shown for the row that is selected now, if it is still in this
     // function; not held.
     const now = pseudocodeTarget(state.disasm?.instructions, state.selectedInstructionIndex);
-    if (now?.name === target.name) {
+    if (now?.name === target.name && now.address === target.address) {
       drawPseudocode(title, [], message);
       return;
     }
@@ -5059,6 +5077,7 @@ async function copySelected(kind) {
   const hash = formatLocationHash(instruction.address);
   const text = copyText(kind, instruction, {
     bytes,
+    architecture: state.architecture,
     permalink:
       hash === "" ? "" : window.location.origin + window.location.pathname + window.location.search + hash,
   });
@@ -5299,8 +5318,10 @@ export {
   filterInstructions,
   loadFilters,
   operandKey,
+  opcodeText,
   previewLines,
   previewRequest,
+  pseudocodeRequest,
   removeFilter,
   renderRenderedText,
   saveFilter,

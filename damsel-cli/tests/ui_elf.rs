@@ -279,7 +279,7 @@ fn assert_image_summary(image: &Value, file_name: &str, architecture: &str) {
 #[test]
 fn elf_project_is_bound_and_served() {
     let scratch = Scratch::new("bound");
-    let project = scratch.analyze("libfake.so.1", &shared_object());
+    let project = scratch.analyze("fake-shared", &shared_object());
     let server = UiServer::spawn(&["--project".as_ref(), project.as_os_str()]);
 
     let (status, session) = server.get("/api/session");
@@ -287,13 +287,13 @@ fn elf_project_is_bound_and_served() {
     let bound = &session["project"];
     let full = project.canonicalize().expect("project path");
     assert_eq!(bound["id"], full.to_string_lossy().as_ref());
-    assert_eq!(bound["name"], "libfake.so.1");
+    assert_eq!(bound["name"], "fake-shared");
     assert!(
         bound["sources"].as_array().is_some_and(|s| !s.is_empty()),
         "{bound}"
     );
     let image = &bound["image"];
-    assert_image_summary(image, "libfake.so.1", "x86_64");
+    assert_image_summary(image, "fake-shared", "x86_64");
     let image_id = image["imageId"].as_str().expect("image id");
 
     // A listing of the default section: x86_64 code, rows with labels.
@@ -304,7 +304,9 @@ fn elf_project_is_bound_and_served() {
     assert_eq!(section["end_address"], "0xf8");
     assert_eq!(
         mnemonics(&section),
-        ["push", "mov", "call", "pop", "ret", "nop", "nop", "nop", "nop", "ret"]
+        [
+            "push", "mov", "call", "pop", "ret", "nop", "nop", "nop", "nop", "ret"
+        ]
     );
     let rows = section["instructions"].as_array().expect("rows");
     assert_eq!(rows[0]["address"], "0xe8");
@@ -349,7 +351,9 @@ fn elf_project_is_bound_and_served() {
     assert_eq!(window["window_end"], "0xf1");
 
     // The bytes for the hex pane.
-    let (status, hex) = server.get(&format!("/api/images/{image_id}/hex?address=0xe8&length=16"));
+    let (status, hex) = server.get(&format!(
+        "/api/images/{image_id}/hex?address=0xe8&length=16"
+    ));
     assert_eq!(status, 200, "{hex}");
     assert_eq!(hex["address"], "0xe8");
     assert_eq!(hex["section"], ".text");
@@ -372,10 +376,9 @@ fn elf_project_is_bound_and_served() {
     assert_eq!(status, 200, "{pseudocode}");
     assert_eq!(pseudocode["function"], "exported_func");
     assert!(
-        pseudocode["lines"]
-            .as_array()
-            .is_some_and(|lines| !lines.is_empty()
-                && lines.iter().all(|line| line["text"].is_string())),
+        pseudocode["lines"].as_array().is_some_and(
+            |lines| !lines.is_empty() && lines.iter().all(|line| line["text"].is_string())
+        ),
         "{pseudocode}"
     );
     let (status, cfg) = server.post(&format!("/api/images/{image_id}/cfg"), &target);
@@ -427,7 +430,7 @@ fn elf_project_is_bound_and_served() {
     assert_eq!(cfg["blocks"][0]["address"], "0xe8", "{cfg}");
 
     // The project's own file, uploaded, is the bound image.
-    let (status, same) = server.upload("libfake.so.1", shared_object());
+    let (status, same) = server.upload("fake-shared", shared_object());
     assert_eq!(status, 200, "{same}");
     assert_eq!(same["imageId"], image_id);
 }
@@ -463,7 +466,9 @@ fn elf_upload_is_listed() {
     assert_eq!(status, 200, "{at}");
     assert_eq!(mnemonics(&at), ["ldp"]);
 
-    let (status, hex) = server.get(&format!("/api/images/{image_id}/hex?address=0xf4&length=64"));
+    let (status, hex) = server.get(&format!(
+        "/api/images/{image_id}/hex?address=0xf4&length=64"
+    ));
     assert_eq!(status, 200, "{hex}");
     // The bytes end with the section.
     assert_eq!(hex["length"], 4);
@@ -492,6 +497,79 @@ fn elf_upload_is_listed() {
     assert_eq!(again["imageId"], image_id);
 }
 
+/// An ELF with no section headers: its `PT_LOAD` segment stands in for the
+/// sections, so the code can still be listed.
+#[test]
+fn elf_without_section_headers_is_listed() {
+    let server = UiServer::spawn(&[]);
+    let (status, image) = server.upload("stripped.so", damsel_elf::synth::elf_nosections());
+    assert_eq!(status, 200, "{image}");
+    assert_eq!(image["defaultSection"], "load@0x0", "{image}");
+    let sections = image["sections"].as_array().expect("sections");
+    assert_eq!(sections.len(), 1, "{image}");
+    assert_eq!(sections[0]["name"], "load@0x0");
+    assert_eq!(sections[0]["address"], "0x0");
+    assert_eq!(sections[0]["executable"], true);
+    let image_id = image["imageId"].as_str().expect("image id");
+
+    // The dynamic symbol table still names the function.
+    let (status, function) = server.listing(image_id, "symbol", "exported_func", json!({}));
+    assert_eq!(status, 200, "{function}");
+    assert_eq!(function["start_address"], "0xe8");
+    assert_eq!(function["end_address"], "0xf7");
+    assert_eq!(
+        function["instructions"][0]["labels"],
+        json!(["exported_func"])
+    );
+    let (status, at) = server.listing(image_id, "address", "0xec", json!({ "limit": 1 }));
+    assert_eq!(status, 200, "{at}");
+    assert_eq!(mnemonics(&at), ["call"]);
+    let (status, hex) = server.get(&format!("/api/images/{image_id}/hex?address=0xe8&length=4"));
+    assert_eq!(status, 200, "{hex}");
+    assert_eq!(hex["section"], "load@0x0");
+    assert_eq!(
+        base64_decode(hex["data"].as_str().expect("data")),
+        [0x55, 0x48, 0x89, 0xe5]
+    );
+}
+
+/// An ELF can define one name at several addresses. The decompile and cfg
+/// routes take the address of the one that is meant in `window.from`.
+#[test]
+fn elf_function_of_a_repeated_name() {
+    // The second dynamic symbol (`malloc`, undefined) becomes a second
+    // `exported_func`, defined at the `ret` at 0xf7.
+    let mut bytes = shared_object();
+    let first: Vec<u8> = [0xe8u64, 15].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let at = bytes
+        .windows(first.len())
+        .position(|window| window == first)
+        .expect("the exported_func symbol")
+        - 8;
+    let mut second = bytes[at..at + 24].to_vec();
+    second[8..16].copy_from_slice(&0xf7u64.to_le_bytes());
+    second[16..24].copy_from_slice(&1u64.to_le_bytes());
+    bytes[at + 24..at + 48].copy_from_slice(&second);
+
+    let server = UiServer::spawn(&[]);
+    let (status, image) = server.upload("twice.so", bytes);
+    assert_eq!(status, 200, "{image}");
+    let image_id = image["imageId"].as_str().expect("image id");
+    let start_of = |window: Value| {
+        let (status, cfg) = server.post(
+            &format!("/api/images/{image_id}/cfg"),
+            &json!({ "target": { "kind": "symbol", "value": "exported_func" }, "window": window }),
+        );
+        assert_eq!(status, 200, "{cfg}");
+        cfg["blocks"][0]["address"].clone()
+    };
+    assert_eq!(start_of(json!({})), "0xe8");
+    assert_eq!(start_of(json!({ "from": "0xe8" })), "0xe8");
+    assert_eq!(start_of(json!({ "from": "0xf7" })), "0xf7");
+    // An address that has no symbol of the name: the first one.
+    assert_eq!(start_of(json!({ "from": "0xec" })), "0xe8");
+}
+
 /// What an ELF listing cannot answer is a plain error, like for a Mach-O.
 #[test]
 fn elf_listing_errors_are_plain() {
@@ -502,10 +580,25 @@ fn elf_listing_errors_are_plain() {
 
     for (kind, value, window, code) in [
         ("symbol", "no_such_symbol", json!({}), "symbol_not_found"),
-        ("section", ".no_such_section", json!({}), "section_not_found"),
+        (
+            "section",
+            ".no_such_section",
+            json!({}),
+            "section_not_found",
+        ),
         ("address", "0x100000", json!({}), "address_not_mapped"),
-        ("section", ".text", json!({ "bytes": 8, "limit": 2 }), "invalid_args"),
-        ("section", ".text", json!({ "from": "0xf0", "to": "0xe8" }), "invalid_args"),
+        (
+            "section",
+            ".text",
+            json!({ "bytes": 8, "limit": 2 }),
+            "invalid_args",
+        ),
+        (
+            "section",
+            ".text",
+            json!({ "from": "0xf0", "to": "0xe8" }),
+            "invalid_args",
+        ),
     ] {
         let (status, body) = server.listing(image_id, kind, value, window);
         assert_eq!(status, 400, "{kind} {value}: {body}");
