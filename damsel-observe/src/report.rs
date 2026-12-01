@@ -270,12 +270,32 @@ struct Modules<'a> {
 /// hundreds of ordinary libraries uses less than a hundredth of it.
 const PLACING_BUDGET: u64 = 1 << 24;
 
+/// The bytes of function names one report holds: each thread placed in
+/// a function holds a copy of its name, and a file can give a function
+/// a name as long as the file.
+const NAME_BUDGET: u64 = 64 << 20;
+
 struct Placing {
     left: u64,
     stopped: bool,
+    /// Bytes of function names left for this report.
+    names_left: u64,
+    /// Threads placed in a function whose name was left out.
+    names_dropped: usize,
 }
 
 impl Placing {
+    /// `name`, when its bytes fit in what is left for names.
+    fn name(&mut self, name: String) -> Option<String> {
+        let bytes = name.len() as u64;
+        if bytes > self.names_left {
+            self.names_dropped += 1;
+            return None;
+        }
+        self.names_left -= bytes;
+        Some(name)
+    }
+
     /// Take the work of trying `layout` on `mappings` mappings. False
     /// when that is more than is left: then nothing more is placed in
     /// this report.
@@ -445,7 +465,7 @@ fn place(
                 .symbols
                 .lookup(location.static_address)
                 .map(|hit| FunctionName {
-                    name: Some(hit.name),
+                    name: placing.name(hit.name),
                     address: hit.address,
                     offset: hit.offset,
                     source: NameSource::ElfSymbols,
@@ -551,6 +571,8 @@ pub fn build_report(snapshot: &ProcessSnapshot, loader: &mut dyn ModuleLoader) -
     let mut placing = Placing {
         left: PLACING_BUDGET,
         stopped: false,
+        names_left: NAME_BUDGET,
+        names_dropped: 0,
     };
 
     let threads: Vec<ThreadReport> = snapshot
@@ -636,6 +658,14 @@ pub fn build_report(snapshot: &ProcessSnapshot, loader: &mut dyn ModuleLoader) -
             .count();
         notes.push(format!(
             "placing stopped at the limit of work for one snapshot: {unplaced} threads have no static address and {without_bias} modules have no load bias for that reason"
+        ));
+    }
+
+    if placing.names_dropped > 0 {
+        notes.push(format!(
+            "{} function names left out: the names of one snapshot are limited to {} MiB in all; those threads show the function's address",
+            placing.names_dropped,
+            NAME_BUDGET >> 20
         ));
     }
 
