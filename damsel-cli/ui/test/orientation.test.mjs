@@ -1,0 +1,119 @@
+// Where the selected row is: its function, the offset into it and its
+// section, under `node --test`.
+import assert from "node:assert/strict";
+import test from "node:test";
+
+const loadApp = () => import("../app.js");
+
+const instructions = [
+  { address: "0x100000460", labels: ["_helper"] },
+  { address: "0x100000464", labels: [] },
+  { address: "0x1000004a0", labels: [] },
+  { address: "0x1000004a4" },
+  { address: "0x1000004b8", labels: ["_main", "_start"] },
+  { address: "0x1000004dc" },
+];
+const sections = [
+  { name: "__TEXT,__text", address: "0x100000460", size: "0xa0" },
+  { name: "__TEXT,__cstring", address: "0x100000500", size: "0x10" },
+];
+
+test("function_offset_header", async () => {
+  const { whereAmI, whereText, functionStep, functionList, noteIndex } = await loadApp();
+  const none = new Map();
+
+  // Without a project: the nearest label at or above the row.
+  assert.deepEqual(whereAmI(instructions, 5, sections, null, none), {
+    name: "_main",
+    start: "0x1000004b8",
+    offset: "0x24",
+    section: "__TEXT,__text",
+  });
+  assert.deepEqual(whereAmI(instructions, 0, sections, null, none), {
+    name: "_helper",
+    start: "0x100000460",
+    offset: "0x0",
+    section: "__TEXT,__text",
+  });
+  // The unnamed function is not known without a project: the label above.
+  assert.equal(whereAmI(instructions, 3, sections, null, none).name, "_helper");
+  assert.equal(whereAmI(instructions, 3, sections, null, none).offset, "0x44");
+  // No label at or above: only the section.
+  assert.deepEqual(whereAmI(instructions.slice(1, 2), 0, sections, null, none), {
+    name: null,
+    start: null,
+    offset: null,
+    section: "__TEXT,__text",
+  });
+  assert.equal(whereAmI(instructions, 9, sections, null, none), null);
+  assert.equal(whereAmI(null, 0, sections, null, none), null);
+
+  // With a project: its functions, renames included, also for a function
+  // that starts above the listing.
+  const functions = functionList({
+    functions: [
+      { address: "0x100000460", name: "_helper" },
+      { address: "0x1000004a0", name: null },
+      { address: "0x1000004b8", name: "_main" },
+    ],
+  });
+  const notes = noteIndex([{ address: "0x1000004b8", kind: "rename", value: "entry" }]);
+  assert.deepEqual(whereAmI(instructions, 3, sections, functions, notes), {
+    name: "sub_1000004a0",
+    start: "0x1000004a0",
+    offset: "0x4",
+    section: "__TEXT,__text",
+  });
+  assert.equal(whereAmI(instructions, 5, sections, functions, notes).name, "entry");
+  assert.deepEqual(whereAmI(instructions.slice(5), 0, sections, functions, none), {
+    name: "_main",
+    start: "0x1000004b8",
+    offset: "0x24",
+    section: "__TEXT,__text",
+  });
+  // An address in no section.
+  assert.equal(
+    whereAmI([{ address: "0x200000000", labels: ["_far"] }], 0, sections, null, none).section,
+    null,
+  );
+
+  // The line the header shows.
+  assert.equal(
+    whereText({ name: "_main", start: "0x1000004b8", offset: "0x24", section: "__TEXT,__text" }),
+    "_main+0x24 · __TEXT,__text",
+  );
+  assert.equal(
+    whereText({ name: "_main", start: "0x1000004b8", offset: "0x0", section: null }),
+    "_main",
+  );
+  assert.equal(
+    whereText({ name: null, start: null, offset: null, section: "__TEXT,__text" }),
+    "__TEXT,__text",
+  );
+  assert.equal(whereText(null), "");
+
+  // `]` and `[`: the next and the previous row that starts a function,
+  // among the rows that show.
+  const all = instructions.map((_, index) => index);
+  const starts = new Set(["0x100000460", "0x1000004a0", "0x1000004b8"]);
+  assert.equal(functionStep(instructions, all, 0, 1, starts), 2);
+  assert.equal(functionStep(instructions, all, 2, 1, starts), 4);
+  assert.equal(functionStep(instructions, all, 4, 1, starts), null);
+  assert.equal(functionStep(instructions, all, 5, -1, starts), 4);
+  assert.equal(functionStep(instructions, all, 4, -1, starts), 2);
+  assert.equal(functionStep(instructions, all, 0, -1, starts), null);
+  // Without a project, the labels are the starts.
+  assert.equal(functionStep(instructions, all, 0, 1, new Set()), 4);
+  // A row the filter hides is stepped over.
+  assert.equal(functionStep(instructions, [0, 1, 4, 5], 0, 1, starts), 4);
+});
+
+test("function_keys_wait_for_their_turn", async () => {
+  const { shortcutAction } = await loadApp();
+  assert.equal(shortcutAction("]").action, "next-function");
+  assert.equal(shortcutAction("[").action, "previous-function");
+  for (const key of ["[", "]"]) {
+    assert.equal(shortcutAction(key, { typing: true }).action, null);
+    assert.equal(shortcutAction(key, { modal: true }).action, null);
+  }
+});
