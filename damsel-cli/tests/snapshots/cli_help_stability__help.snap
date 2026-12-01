@@ -25,6 +25,7 @@ Commands:
   ui             
   analyze        Analyze a binary into a persistent project database (RE Power Wave 4)
   project        Inspect or export an analysis project database
+  index          Bring a project's navigation index up to date
   functions      List functions discovered in an analyzed project
   recon          First-touch triage: stripped-ness, entropy, packers, anti-analysis (Wave 7)
   identify       
@@ -345,6 +346,7 @@ Options:
       --port <PORT>      [default: 4317]
       --no-open          
       --pretty           
+      --project <DIR>    Open this analysed project (a .damsel directory) in the page, with no upload
   -h, --help             Print help
 ===== damsel-cli analyze --help
 Analyze a binary into a persistent project database.
@@ -414,6 +416,32 @@ Options:
       --out <OUT>        Output file (defaults to stdout, bytes verbatim)
       --pretty           
   -h, --help             Print help
+===== damsel-cli index --help
+Bring a project's navigation index up to date.
+
+The index (`nav.db` beside `project.db`) is derived from the project store. `analyze` builds it; a missing, stale or damaged index is built again here. Reports `fresh` when the index already matched the project and `rebuilt` otherwise.
+
+Waits for another build of the same index, up to the index's lock timeout. Run while `analyze --refresh` or `batch` replaces the same project, it can fail or index the state before the analysis.
+
+Usage: damsel-cli index [OPTIONS] <PROJECT>
+
+Arguments:
+  <PROJECT>
+          Project directory or analyzed binary
+
+Options:
+      --force
+          Rebuild the index even when it is fresh
+
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --pretty
+          
+
+  -h, --help
+          Print help (see a summary with '-h')
 ===== damsel-cli functions --help
 List functions discovered in an analyzed project
 

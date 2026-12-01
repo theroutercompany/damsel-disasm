@@ -18,6 +18,7 @@ mod annotations;
 mod callgraph;
 mod facts;
 mod functions;
+mod identity;
 pub mod nav;
 mod object;
 mod project;
@@ -35,6 +36,7 @@ pub use annotations::{
 pub use callgraph::{CallGraph, FunctionBounds};
 pub use facts::{AnalysisFact, Confidence, FactKind, FactProvenance};
 pub use functions::{FunctionSummary, function_summaries};
+pub use identity::{SHA256_PREFIX, content_identity};
 pub use object::ObjectId;
 pub use project::{AnalysisProjectMeta, ProjectId, SCHEMA_VERSION};
 pub use snapshot::canonical_export;

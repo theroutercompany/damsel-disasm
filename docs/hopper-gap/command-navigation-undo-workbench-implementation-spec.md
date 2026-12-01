@@ -130,14 +130,29 @@ Current strengths:
 
 - AppKit entry point creates a real macOS app shell.
 - Main menu already includes File, Edit, Analyze, Navigate, Window, and Help.
-- File menu supports Open Binary and Open Recent.
+- File menu supports Open Binary, Open Project, and Open Recent. Open
+  Project opens the folder of an analysed project and lists its functions.
 - Analyze menu supports Disassemble, Refresh Disassembly, and Cancel Analysis.
-- Navigate menu supports Find in Instructions and Clear Instruction Filter.
+- Navigate menu supports Find in Instructions, Clear Instruction Filter,
+  Find Next, and Find Previous.
+- Navigate menu supports Toggle Bookmark, Rename Bookmark, Next Bookmark,
+  and Previous Bookmark.
+- View menu supports Split Listing and Pseudocode and Show Symbol Labels.
+  Show Symbol Labels shows or hides the label lines of the listing and has
+  no shortcut.
 - Help menu supports Copy Diagnostics.
-- Edit menu exposes generic Undo and Redo selectors plus copy commands.
+- Edit menu supports Undo, Redo, the copy commands, Rename Function, and
+  Edit Comment. Rename Function and Edit Comment act on the function that
+  holds the selected instruction, need an open project, and have no
+  shortcut. Undo and Redo act on the renames and comments of the open
+  project. While a text field is edited they act on the typed text.
 - Menu validation gates some commands through `WorkbenchStore` state.
 - `InstructionSurfaceView` listens for notification-based focus and clear
   filter commands.
+- The instruction search field has a Filter mode, which hides the rows that
+  do not match, and a Find mode, which keeps every row, marks the matches,
+  and shows the place of the selected match ("2 of 5"). A menu beside the
+  field offers the recent and the pinned queries.
 - `WorkbenchStore` can load a file, run disassembly, cancel work, track
   selected instruction address, filter instruction rows, and produce
   diagnostics.
@@ -841,11 +856,19 @@ Damsel needs keyboard behavior that is predictable across:
 The current app has only a few shortcuts:
 
 - Command-O for Open Binary
+- Shift-Command-O for Open Project
+- Command-Z for Undo and Shift-Command-Z for Redo
 - Command-Return for Disassemble
 - Command-R for Refresh Disassembly
 - Command-period for Cancel Analysis
 - Command-F for Find in Instructions
 - Command-Shift-F for Clear Instruction Filter
+- Command-G for Find Next
+- Command-Shift-G for Find Previous
+- Command-D for Toggle Bookmark
+- Option-Command-G for Next Bookmark
+- Option-Shift-Command-G for Previous Bookmark
+- Option-Command-2 for Split Listing and Pseudocode
 - Control-Option-Command-D for Copy Diagnostics (Option-Command-D shows and hides the Dock)
 
 This is a reasonable start, but Hopper-class use requires a complete keymap.

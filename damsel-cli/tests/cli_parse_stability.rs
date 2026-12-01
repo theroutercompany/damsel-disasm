@@ -227,6 +227,7 @@ disasm path --symbol symbol extra
 # ui
 ui
 ui --port 65535 --no-open
+ui --project path
 # rejected
 ui --port nope
 ui --port 65536
@@ -261,6 +262,15 @@ project export project --out out
 project export
 project export project --no-such-flag
 project export project extra
+
+# index
+index project
+index project --force
+# rejected
+index
+index project --force=yes
+index project --no-such-flag
+index project extra
 
 # functions
 functions project

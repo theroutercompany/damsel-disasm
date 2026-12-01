@@ -26,6 +26,14 @@ pub struct ElfIngestOutcome {
 
 const PASS: &str = "ingest_v1";
 
+/// Identity of the file `image` was loaded from: `sha256:<hex>` of the
+/// whole file. `ingest_elf_image` stores it as the source's
+/// `content_hash`; compute it for a file on disk to see whether a
+/// project was made from that file.
+pub fn elf_content_identity(image: &ElfImage) -> String {
+    damsel_project::content_identity(&image.data)
+}
+
 pub fn ingest_elf_image(
     store: &mut impl TypedStore,
     image: &ElfImage,
@@ -35,7 +43,7 @@ pub fn ingest_elf_image(
         source_id: 0,
         kind: AnalysisSourceKind::ElfObject,
         label: image.label().map(str::to_string),
-        content_hash: None,
+        content_hash: Some(elf_content_identity(image)),
         parent_source_id: None,
         address_spaces: vec![AddressSpaceId::new(damsel_project::names::ELF_VADDR)],
     })?;
@@ -79,6 +87,9 @@ pub fn ingest_elf_image(
         emit!(Some(object), "byte_class", payload);
     }
 
+    // Addresses that the symbol table or `.eh_frame` seeds as functions.
+    let mut seeded = std::collections::BTreeSet::new();
+
     // Defined text symbols → rank-1 function seeds; imports → import facts.
     for symbol in &image.symbols {
         if !symbol.defined || symbol.address == 0 {
@@ -93,6 +104,7 @@ pub fn ingest_elf_image(
             let object = ObjectId::new("function", format!("{:#x}", symbol.address));
             let payload = format!("symbol_table|name={}|size={}", symbol.name, symbol.size);
             emit!(Some(object), "seed", payload);
+            seeded.insert(symbol.address);
         }
     }
 
@@ -143,11 +155,29 @@ pub fn ingest_elf_image(
                 let object = ObjectId::new("function", format!("{:#x}", fde.start));
                 let payload = format!("eh_frame|{:#x}-{:#x}", fde.start, fde.end);
                 emit!(Some(object), "seed", payload);
+                seeded.insert(fde.start);
             }
             if skipped > 0 {
                 problems.push(format!("eh_frame_fdes_skipped|count={skipped}"));
             }
         }
+    }
+
+    // The entry point is where the code starts, so it is a function
+    // start even in a file with no symbol table and no `.eh_frame`. A
+    // function that another table already seeds keeps that seed alone.
+    let entry = image.entry_address;
+    let aligned = image.architecture == damsel_core::Architecture::X86_64 || entry % 4 == 0;
+    if entry != 0
+        && aligned
+        && !seeded.contains(&entry)
+        && image
+            .executable_ranges()
+            .iter()
+            .any(|(start, end)| entry >= *start && entry < *end)
+    {
+        let object = ObjectId::new("function", format!("{entry:#x}"));
+        emit!(Some(object), "seed", "entry_point".to_string());
     }
 
     // Load problems stay visible to the caller as project notes.

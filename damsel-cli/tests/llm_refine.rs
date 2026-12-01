@@ -173,11 +173,16 @@ fn llm_refine_without_key_is_a_typed_error() {
     assert!(stderr.contains("DAMSEL_LLM_API_KEY"), "{stderr}");
 }
 
-/// Frida live attach (plan feature 12, verification): with frida on
-/// PATH (env-gated), the bridge captures the objc-sample's real main
-/// call sequence — Greeter init/greeting.
+/// Frida live attach (plan feature 12, verification): on macOS with
+/// frida on PATH (env-gated), the bridge captures the objc-sample's
+/// real main call sequence — Greeter init/greeting. The sample is a
+/// Mach-O executable, so only a macOS host can start it.
 #[test]
 fn frida_live_attach_captures_objc_calls() {
+    if !cfg!(target_os = "macos") {
+        eprintln!("skipping: the objc-sample is a Mach-O executable and runs on macOS only");
+        return;
+    }
     let frida = std::process::Command::new("which")
         .arg("frida")
         .output()

@@ -19,6 +19,13 @@ struct ControlPane: View {
                 }
                 .padding(18)
             }
+            if store.project != nil {
+                // The functions of the open project. The controls above
+                // keep their own scrolling.
+                Divider()
+                ProjectFunctionsPane(store: store)
+                    .frame(height: 280)
+            }
         }
         .background(Color(nsColor: .underPageBackgroundColor))
     }
@@ -64,7 +71,7 @@ struct ControlPane: View {
     }
 
     private var fileHeaderHelp: String {
-        store.selectedFileURL?.path ?? "Open or drop a Mach-O binary"
+        store.selectedFileURL?.path ?? store.project?.id ?? "Open or drop a Mach-O binary"
     }
 
     private var targetSection: some View {

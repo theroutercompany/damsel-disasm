@@ -12,6 +12,7 @@ pub(crate) mod dynamic;
 pub(crate) mod graph;
 pub(crate) mod identify;
 pub(crate) mod image;
+pub(crate) mod index;
 pub(crate) mod listing;
 pub(crate) mod refine;
 pub(crate) mod serve;

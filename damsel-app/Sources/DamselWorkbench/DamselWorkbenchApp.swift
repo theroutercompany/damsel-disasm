@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import DamselAppCore
 import SwiftUI
 
@@ -11,7 +12,13 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         NSDocumentController.shared.noteNewRecentDocumentURL(url)
     })
     private let openRecentMenu = NSMenu(title: "Open Recent")
+    private let editCommandsMenu = NSMenu(title: "Edit")
+    private var undoMenuItem: NSMenuItem?
+    private var redoMenuItem: NSMenuItem?
     private var mainWindowController: NSWindowController?
+    /// The one Settings window (MAC-F21). It is made when first shown.
+    private var settingsWindowController: NSWindowController?
+    private var appearanceObservation: AnyCancellable?
     private var openedLaunchFile = false
     private var navigationGestureMonitor: Any?
 
@@ -25,9 +32,16 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         application.run()
     }
 
+    /// The appearance is set before a file that launched the app opens
+    /// the first window (MAC-F21).
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        followAppearancePreference()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
         installNavigationGestureMonitor()
+        followAppearancePreference()
         DispatchQueue.main.async { [weak self] in
             guard let self else {
                 return
@@ -62,10 +76,11 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        guard menu === openRecentMenu else {
-            return
+        if menu === openRecentMenu {
+            rebuildOpenRecentMenu()
+        } else if menu === editCommandsMenu {
+            updateUndoMenuItems()
         }
-        rebuildOpenRecentMenu()
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
@@ -79,13 +94,121 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
             // The View menu checks the surface on screen.
             menuItem.state = store.surfaceMode == mode ? .on : .off
         }
+        if commandID == .togglePseudocodeSplit {
+            menuItem.state = store.showsPseudocodeBesideListing ? .on : .off
+        }
+        if commandID == .toggleSymbolLabels {
+            menuItem.state = store.showsSymbolLabels ? .on : .off
+        }
+        if let editor = activeTextEditor, commandID == .undoAnnotation || commandID == .redoAnnotation {
+            // The item acts on the text that is being typed.
+            menuItem.toolTip = nil
+            let undoManager = editor.undoManager
+            return (commandID == .undoAnnotation ? undoManager?.canUndo : undoManager?.canRedo) ?? false
+        }
         menuItem.toolTip = availability.disabledReason
         return availability.isEnabled
+    }
+
+    /// The text view that takes the typing in the key window, nil when
+    /// none does. A text field is edited through such a view, its field
+    /// editor.
+    private var activeTextEditor: NSText? {
+        guard let editor = NSApp.keyWindow?.firstResponder as? NSText, editor.isEditable else {
+            return nil
+        }
+        return editor
+    }
+
+    /// Wires Undo and Redo for what has the keyboard (MAC-F14).
+    ///
+    /// While text is typed, the items are what AppKit expects: `undo:`
+    /// and `redo:` without a target. They go up the responder chain and
+    /// the window validates them, so a text field keeps its own undo,
+    /// also in a dialog. At any other time the items undo and redo the
+    /// renames and comments of the open project.
+    ///
+    /// AppKit asks for this before it shows the Edit menu and before it
+    /// looks for a key equivalent in it.
+    private func updateUndoMenuItems() {
+        let editsText = activeTextEditor != nil
+        wire(undoMenuItem, for: .undoAnnotation, textAction: Selector(("undo:")), editsText: editsText)
+        wire(redoMenuItem, for: .redoAnnotation, textAction: Selector(("redo:")), editsText: editsText)
+    }
+
+    private func wire(
+        _ item: NSMenuItem?,
+        for commandID: DamselCommandID,
+        textAction: Selector,
+        editsText: Bool
+    ) {
+        guard let item else {
+            return
+        }
+        if editsText {
+            item.action = textAction
+            item.target = nil
+            item.representedObject = nil
+            item.toolTip = nil
+        } else {
+            item.title = DamselCommandRegistry.descriptor(for: commandID).title
+            item.action = commandID == .undoAnnotation
+                ? #selector(undoAnnotation(_:))
+                : #selector(redoAnnotation(_:))
+            item.target = self
+            item.representedObject = commandID.rawValue
+        }
+    }
+
+    @objc private func undoAnnotation(_ sender: Any?) {
+        if let editor = activeTextEditor {
+            // The text got the keyboard after the item was wired.
+            editor.undoManager?.undo()
+            return
+        }
+        guard store.commandAvailability(for: .undoAnnotation).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.undoAnnotation() }
+    }
+
+    @objc private func redoAnnotation(_ sender: Any?) {
+        if let editor = activeTextEditor {
+            editor.undoManager?.redo()
+            return
+        }
+        guard store.commandAvailability(for: .redoAnnotation).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.redoAnnotation() }
+    }
+
+    @objc private func renameFunction(_ sender: Any?) {
+        guard store.commandAvailability(for: .renameFunction).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        FunctionNotePrompt.renameFunctionOfSelection(in: store)
+    }
+
+    @objc private func editFunctionComment(_ sender: Any?) {
+        guard store.commandAvailability(for: .editFunctionComment).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        FunctionNotePrompt.editCommentOfSelection(in: store)
     }
 
     @objc private func openBinary(_ sender: Any?) {
         openMainWindow()
         NotificationCenter.default.post(name: .damselOpenBinaryCommand, object: nil)
+    }
+
+    @objc private func openProject(_ sender: Any?) {
+        openMainWindow()
+        NotificationCenter.default.post(name: .damselOpenProjectCommand, object: nil)
     }
 
     @objc private func showCommandPalette(_ sender: Any?) {
@@ -166,6 +289,16 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         store.showSurface(mode)
     }
 
+    @objc private func togglePseudocodeSplit(_ sender: Any?) {
+        openMainWindow()
+        store.togglePseudocodeSplit()
+    }
+
+    @objc private func toggleSymbolLabels(_ sender: Any?) {
+        openMainWindow()
+        store.toggleSymbolLabels()
+    }
+
     /// Mouse buttons 4 and 5 and the swipe gesture go back and forward
     /// in the main window (MAC-F05).
     private func installNavigationGestureMonitor() {
@@ -223,6 +356,54 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         NotificationCenter.default.post(name: .damselClearInstructionFilterCommand, object: nil)
     }
 
+    @objc private func findNext(_ sender: Any?) {
+        guard store.commandAvailability(for: .findNext).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        store.selectFindMatch(.next)
+    }
+
+    @objc private func findPrevious(_ sender: Any?) {
+        guard store.commandAvailability(for: .findPrevious).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        store.selectFindMatch(.previous)
+    }
+
+    @objc private func toggleBookmark(_ sender: Any?) {
+        guard store.commandAvailability(for: .toggleBookmark).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        store.toggleBookmarkOnSelection()
+    }
+
+    @objc private func renameBookmark(_ sender: Any?) {
+        guard store.commandAvailability(for: .renameBookmark).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        BookmarkRenamePrompt.renameSelectedBookmark(in: store)
+    }
+
+    @objc private func nextBookmark(_ sender: Any?) {
+        guard store.commandAvailability(for: .nextBookmark).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.selectBookmark(.next) }
+    }
+
+    @objc private func previousBookmark(_ sender: Any?) {
+        guard store.commandAvailability(for: .previousBookmark).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.selectBookmark(.previous) }
+    }
+
     @objc private func revealLoadedBinary(_ sender: Any?) {
         guard let url = store.selectedFileURL else {
             NSSound.beep()
@@ -259,6 +440,53 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         NSApp.orderFrontStandardAboutPanel(sender)
     }
 
+    /// Shows the Settings window (MAC-F21). A second call brings the
+    /// same window to the front.
+    @objc private func showSettings(_ sender: Any?) {
+        let controller: NSWindowController
+        if let existingController = settingsWindowController {
+            controller = existingController
+        } else {
+            controller = makeSettingsWindowController()
+            settingsWindowController = controller
+        }
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func makeSettingsWindowController() -> NSWindowController {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 470),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Settings"
+        window.isReleasedWhenClosed = false
+        // The window takes the size of its content.
+        window.contentViewController = NSHostingController(
+            rootView: SettingsView(preferences: store.preferences)
+        )
+        window.center()
+        return NSWindowController(window: window)
+    }
+
+    /// The app has the appearance of the preferences, now and after
+    /// each change (MAC-F21). Nil follows the system.
+    private func followAppearancePreference() {
+        guard appearanceObservation == nil else {
+            return
+        }
+        // The publisher sends the stored choice at once, then each new one.
+        appearanceObservation = store.preferences.$appearance.sink { appearance in
+            // A preference changes on the main thread.
+            MainActor.assumeIsolated {
+                NSApp.appearance = appearance.nsAppearance
+            }
+        }
+    }
+
     @objc private func copyDiagnostics(_ sender: Any?) {
         copyToPasteboard(store.diagnosticsReport)
     }
@@ -291,6 +519,10 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(withTitle: "About Damsel Workbench", action: #selector(showAboutPanel(_:)), keyEquivalent: "")
             .target = self
         menu.addItem(.separator())
+        let settings = menu.addItem(withTitle: "Settings...", action: #selector(showSettings(_:)), keyEquivalent: ",")
+        settings.keyEquivalentModifierMask = [.command]
+        settings.target = self
+        menu.addItem(.separator())
         let services = NSMenu(title: "Services")
         let servicesItem = menu.addItem(withTitle: "Services", action: nil, keyEquivalent: "")
         servicesItem.submenu = services
@@ -310,6 +542,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     private func fileMenu() -> NSMenu {
         let menu = NSMenu(title: "File")
         menu.addItem(commandMenuItem(.openBinary, action: #selector(openBinary(_:))))
+        menu.addItem(commandMenuItem(.openProject, action: #selector(openProject(_:))))
         let openRecent = menu.addItem(withTitle: "Open Recent", action: nil, keyEquivalent: "")
         openRecentMenu.delegate = self
         openRecent.submenu = openRecentMenu
@@ -352,11 +585,14 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     private func editMenu() -> NSMenu {
-        let menu = NSMenu(title: "Edit")
-        menu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
-            .keyEquivalentModifierMask = [.command]
-        menu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
-            .keyEquivalentModifierMask = [.command, .shift]
+        let menu = editCommandsMenu
+        menu.delegate = self
+        let undo = commandMenuItem(.undoAnnotation, action: #selector(undoAnnotation(_:)))
+        let redo = commandMenuItem(.redoAnnotation, action: #selector(redoAnnotation(_:)))
+        undoMenuItem = undo
+        redoMenuItem = redo
+        menu.addItem(undo)
+        menu.addItem(redo)
         menu.addItem(.separator())
         menu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
             .keyEquivalentModifierMask = [.command]
@@ -372,6 +608,9 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(commandMenuItem(.copySelectedInstruction, action: #selector(copySelectedInstructionText(_:))))
         menu.addItem(commandMenuItem(.copySelectedRow, action: #selector(copySelectedInstructionRow(_:))))
         menu.addItem(commandMenuItem(.copySelectedRoute, action: #selector(copySelectedRoute(_:))))
+        menu.addItem(.separator())
+        menu.addItem(commandMenuItem(.renameFunction, action: #selector(renameFunction(_:))))
+        menu.addItem(commandMenuItem(.editFunctionComment, action: #selector(editFunctionComment(_:))))
         return menu
     }
 
@@ -380,6 +619,9 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         for commandID in [DamselCommandID.showDisassembly, .showPseudocode, .showGraph, .showHex] {
             menu.addItem(commandMenuItem(commandID, action: #selector(showSurface(_:))))
         }
+        menu.addItem(.separator())
+        menu.addItem(commandMenuItem(.togglePseudocodeSplit, action: #selector(togglePseudocodeSplit(_:))))
+        menu.addItem(commandMenuItem(.toggleSymbolLabels, action: #selector(toggleSymbolLabels(_:))))
         return menu
     }
 
@@ -403,6 +645,13 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(.separator())
         menu.addItem(commandMenuItem(.focusInstructionFilter, action: #selector(focusInstructionFilter(_:))))
         menu.addItem(commandMenuItem(.clearInstructionFilter, action: #selector(clearInstructionFilter(_:))))
+        menu.addItem(commandMenuItem(.findNext, action: #selector(findNext(_:))))
+        menu.addItem(commandMenuItem(.findPrevious, action: #selector(findPrevious(_:))))
+        menu.addItem(.separator())
+        menu.addItem(commandMenuItem(.toggleBookmark, action: #selector(toggleBookmark(_:))))
+        menu.addItem(commandMenuItem(.renameBookmark, action: #selector(renameBookmark(_:))))
+        menu.addItem(commandMenuItem(.nextBookmark, action: #selector(nextBookmark(_:))))
+        menu.addItem(commandMenuItem(.previousBookmark, action: #selector(previousBookmark(_:))))
         return menu
     }
 
@@ -467,9 +716,9 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     private func makeMainWindowController() -> NSWindowController {
+        // The appearance comes from the preferences (MAC-F21).
         let rootView = ContentView(store: store)
             .frame(minWidth: 1_100, minHeight: 680)
-            .preferredColorScheme(.dark)
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1_100, height: 732),

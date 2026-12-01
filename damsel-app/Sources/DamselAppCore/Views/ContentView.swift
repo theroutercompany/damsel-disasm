@@ -46,7 +46,19 @@ public struct ContentView: View {
                     Divider()
                     switch store.surfaceMode {
                     case .disassembly:
-                        InstructionSurfaceView(store: store)
+                        if store.showsPseudocodeBesideListing {
+                            // The listing beside its pseudocode (MAC-F07).
+                            // The two smallest widths fit the smallest
+                            // width of this pane.
+                            HSplitView {
+                                InstructionSurfaceView(store: store)
+                                    .frame(minWidth: 300, maxWidth: .infinity)
+                                PseudocodePane(store: store, linksSelection: true)
+                                    .frame(minWidth: 200, maxWidth: .infinity)
+                            }
+                        } else {
+                            InstructionSurfaceView(store: store)
+                        }
                     case .pseudocode:
                         PseudocodePane(store: store)
                     case .graph:
@@ -114,6 +126,9 @@ public struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .damselOpenBinaryCommand)) { _ in
             openFile()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .damselOpenProjectCommand)) { _ in
+            openProject()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .damselRunDisassemblyCommand)) { _ in
             Task { try? await store.runDisassembly() }
         }
@@ -172,6 +187,8 @@ public struct ContentView: View {
         switch commandID {
         case .openBinary:
             openFile()
+        case .openProject:
+            openProject()
         case .showCommandPalette:
             isCommandPalettePresented = true
         case .revealBinary:
@@ -198,6 +215,10 @@ public struct ContentView: View {
             NotificationCenter.default.post(name: .damselFocusInstructionFilterCommand, object: nil)
         case .clearInstructionFilter:
             NotificationCenter.default.post(name: .damselClearInstructionFilterCommand, object: nil)
+        case .findNext:
+            store.selectFindMatch(.next)
+        case .findPrevious:
+            store.selectFindMatch(.previous)
         case .copySelectedAddress:
             copySelectedInstruction(.address)
         case .copySelectedInstruction:
@@ -215,6 +236,34 @@ public struct ContentView: View {
         case .showDisassembly, .showPseudocode, .showGraph, .showHex:
             if let mode = WorkbenchStore.surfaceMode(for: commandID) {
                 store.showSurface(mode)
+            }
+        case .togglePseudocodeSplit:
+            store.togglePseudocodeSplit()
+        case .toggleSymbolLabels:
+            store.toggleSymbolLabels()
+        case .toggleBookmark:
+            store.toggleBookmarkOnSelection()
+        case .renameBookmark:
+            // The palette sheet closes first, then the prompt opens.
+            DispatchQueue.main.async {
+                BookmarkRenamePrompt.renameSelectedBookmark(in: store)
+            }
+        case .nextBookmark:
+            Task { await store.selectBookmark(.next) }
+        case .previousBookmark:
+            Task { await store.selectBookmark(.previous) }
+        case .undoAnnotation:
+            Task { await store.undoAnnotation() }
+        case .redoAnnotation:
+            Task { await store.redoAnnotation() }
+        case .renameFunction:
+            // The palette sheet closes first, then the prompt opens.
+            DispatchQueue.main.async {
+                FunctionNotePrompt.renameFunctionOfSelection(in: store)
+            }
+        case .editFunctionComment:
+            DispatchQueue.main.async {
+                FunctionNotePrompt.editCommentOfSelection(in: store)
             }
         }
     }
@@ -261,6 +310,22 @@ public struct ContentView: View {
             return
         }
         Task { await store.loadFile(url) }
+    }
+
+    /// Asks for the folder of an analysed project and opens it.
+    private func openProject() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.title = "Open Damsel Project"
+        panel.message = "Choose the .damsel folder that `damsel analyze` wrote for a binary."
+        panel.prompt = "Open Project"
+
+        guard panel.runModal() == .OK, let url = panel.url else {
+            return
+        }
+        Task { await store.openProject(url) }
     }
 
     private func openDroppedFile(_ providers: [NSItemProvider]) -> Bool {

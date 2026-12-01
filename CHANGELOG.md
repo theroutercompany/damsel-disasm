@@ -10,6 +10,26 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- ELF function recovery from the entry point: the entry point of an
+  ELF file is a function seed (`entry_point`) when no symbol or
+  `.eh_frame` entry names it, and the target of a direct call from a
+  recovered function is a function seed (`call_target`) when nothing
+  else covers it. A program with no symbol table and no `.eh_frame`,
+  with or without section headers, now gets functions and bounds.
+- Pseudocode labels: a `goto` that stays inside the function reads
+  `goto L_<address>;` and the listing has one `L_<address>:` line where
+  that block starts. A `goto` that still reads `sub_<address>` goes to
+  an address that is not the start of a block in the listing: out of
+  the function, or into the middle of one of its blocks.
+- A project records which bytes it was made from: `analyze` of an ELF
+  file or a Mach-O file stores `sha256:<hex>` in the source's
+  `content_hash` (the whole ELF file; the analyzed slice of a Mach-O
+  file, which is the whole file when it is thin). It shows in
+  canonical exports (`project export`).
+  `damsel_elf::elf_content_identity` and
+  `damsel_macho::macho_content_identity` compute the same string for a
+  loaded image, so a reader can check a file against a project. Stores
+  made earlier have no identity and count as unknown.
 - MCP server-side caches (stores, project images, shared-cache sessions)
   and in-process `damsel_decompile` that resolves project names — renames
   included — to addresses; repeated agent decompiles on a cache project
@@ -85,6 +105,11 @@ GitHub prerelease conventions:
 - Portable self-tests for the real-cache evidence packaging and audit gates.
 
 ### Changed
+- `damsel decompile --all` follows `--format`: the default text format
+  prints pseudocode, and JSON lines need `--format json` (before, stdout
+  was always JSON lines). It covers functions without a name and ELF
+  projects, fails when the target cannot be loaded, names `--out` files
+  `<addr>_<name>.pseudo`, and adds a `stats` object to each JSON record.
 - Analysis writes are batched into one SQLite transaction per run instead
   of one autocommit per fact (real macOS Foundation ingest: 16.3s → 1.4s).
 - Xref and recovery passes decode merged ≤256 KiB windows and reuse a
@@ -95,6 +120,34 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
+- Pseudocode rendering time now grows about linearly with the number
+  of basic blocks. A function of 32,000 one-instruction blocks renders
+  in under 0.1 s where it took 3 to 5 s; the text is unchanged.
+- Pseudocode names an argument register `argN` only while it still
+  holds the incoming argument. After a write to it, or after a call,
+  it is printed under its machine name (`x0`, `rdi`), so a value
+  computed in the function no longer reads as a parameter.
+- Pseudocode bit tests print the mask as a constant
+  (`(x0 & 0x10000000000) == 0`); `1 << 40` and `1 << 31` shift an `int`
+  too far when read as C.
+- Pseudocode loops: a block that loops on itself is printed as
+  `do {` ... `} while (cond);` with the opening line (it was missing),
+  the body indented, and the register test of a compare-and-branch as
+  the condition (it read `flags:compare-branch`). A loop that is
+  entered by a jump is a do-while too, with its label before the `do`.
+  A forward jump to a loop is no longer marked `/* loop back */`.
+- Pseudocode if/else on a compare-and-branch (arm64 `cbz`, `cbnz`,
+  `tbz`, `tbnz`; x86_64 `jrcxz`, `jecxz`, `loop`, and `dec` followed by
+  `jne`): the condition shows the register test (`w0 == 0`,
+  `(w0 & 0x8) != 0`, `rcx == 0`); it read `flags:compare-branch`.
+- Pseudocode if/else: the statements of the block that holds the
+  condition are printed before the `if`, in the order the code runs
+  (they were printed after the closing brace). When the two arms meet
+  at a block that is not the next one in the listing, a `goto` to that
+  block follows the if/else.
+- Pseudocode: a conditional branch whose two targets are the same
+  block is no longer printed as an if/else with two `else` parts; the
+  block is printed once.
 - Mach-O indirect-symbol attribution now treats library ordinals as one-based,
   handles self-prefixed library lists, and tolerates duplicate same-dylib import
   rows in projected dyld-cache images.
