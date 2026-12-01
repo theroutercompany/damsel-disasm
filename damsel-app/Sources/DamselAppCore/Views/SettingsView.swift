@@ -60,6 +60,13 @@ public struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+
+                Section("Launch") {
+                    Toggle("Reopen the last session at launch", isOn: reopenLastSessionBinding)
+                    Text("Opens the binary or the project that was open, at the same place and view.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             .formStyle(.grouped)
 
@@ -73,7 +80,7 @@ public struct SettingsView: View {
             .padding(.bottom, 16)
         }
         // The form scrolls if its rows need more room than this.
-        .frame(width: 460, height: 470)
+        .frame(width: 460, height: 560)
     }
 
     private var fontSizeBinding: Binding<Int> {
@@ -101,6 +108,13 @@ public struct SettingsView: View {
         Binding(
             get: { preferences.appearance },
             set: { preferences.setAppearance($0) }
+        )
+    }
+
+    private var reopenLastSessionBinding: Binding<Bool> {
+        Binding(
+            get: { preferences.reopensLastSession },
+            set: { preferences.setReopensLastSession($0) }
         )
     }
 

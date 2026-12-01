@@ -2145,3 +2145,277 @@ fn ui_project_strings_long_text_and_limit_bound() {
     drop(server);
     assert_strings_same_in_every_index_state(&project, None);
 }
+
+/// Every page of the callgraph route for `query`, from the first page on,
+/// following `next` until it is null.
+fn callgraph_pages(project: &XrefProject, server: &UiServer, query: &str) -> Vec<Value> {
+    let mut pages: Vec<Value> = Vec::new();
+    let mut route = format!("callgraph?{query}");
+    loop {
+        let page = project.get(server, &route);
+        let next = page["next"].clone();
+        pages.push(page);
+        match next.as_str() {
+            Some(after) => route = format!("callgraph?{query}&after={after}"),
+            None => {
+                assert!(next.is_null(), "`next` is an address or null: {next}");
+                return pages;
+            }
+        }
+        assert!(pages.len() < 10_000, "the pages do not end");
+    }
+}
+
+/// The edges of `pages`, checked as one walk: every page names the same
+/// function and says the same `total` and `unresolved`, counts its edges,
+/// ends with its `next`, and the addresses only go up, so the walk visits
+/// each of the `total` edges once.
+fn walked_edges(pages: &[Value]) -> Vec<Value> {
+    let first = &pages[0];
+    let total = first["total"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("`total` is a count: {first}"));
+    let mut edges: Vec<Value> = Vec::new();
+    for page in pages {
+        for member in ["function", "dir", "total", "unresolved"] {
+            assert_eq!(page[member], first[member], "{member}: {page}");
+        }
+        let page_edges = page["edges"].as_array().expect("edges");
+        assert_eq!(page["count"], page_edges.len(), "{page}");
+        if !page["next"].is_null() {
+            assert_eq!(
+                page["next"],
+                page_edges.last().expect("a full page")["address"]
+            );
+        }
+        edges.extend(page_edges.iter().cloned());
+    }
+    let addresses: Vec<u64> = edges
+        .iter()
+        .map(|edge| wire_u64(&edge["address"]))
+        .collect();
+    assert!(
+        addresses.windows(2).all(|pair| pair[0] < pair[1]),
+        "addresses go up: {addresses:x?}"
+    );
+    assert_eq!(edges.len() as u64, total, "the walk visits every edge");
+    edges
+}
+
+/// What the callgraph route says about a project: for every function of
+/// the functions route and every function an edge names, the callers and
+/// the callees, in one page and in pages of one edge. Checks that the two
+/// directions agree: B is a callee of A, with some calls and sites, when
+/// and only when A is a caller of B with the same calls and sites.
+fn callgraph_answers(project: &XrefProject, server: &UiServer) -> Vec<Value> {
+    let functions = project.get(server, "functions?limit=100000");
+    let mut queue: std::collections::VecDeque<String> = functions["functions"]
+        .as_array()
+        .expect("functions")
+        .iter()
+        .map(|function| function["address"].as_str().expect("address").to_string())
+        .collect();
+    let mut seen: std::collections::BTreeSet<String> = queue.iter().cloned().collect();
+    let mut graph = std::collections::BTreeMap::new();
+    let mut answers = Vec::new();
+    while let Some(function) = queue.pop_front() {
+        for dir in ["callers", "callees"] {
+            let whole = project.get(
+                server,
+                &format!("callgraph?fn={function}&dir={dir}&limit=1000"),
+            );
+            assert_eq!(whole["function"]["address"], function.as_str(), "{whole}");
+            let pages =
+                callgraph_pages(project, server, &format!("fn={function}&dir={dir}&limit=1"));
+            let edges = walked_edges(&pages);
+            assert_eq!(whole["edges"].as_array(), Some(&edges), "{whole}");
+            for edge in &edges {
+                let address = edge["address"].as_str().expect("address").to_string();
+                assert!(
+                    edge["calls"].as_u64().is_some_and(|calls| calls > 0),
+                    "{edge}"
+                );
+                if seen.insert(address.clone()) {
+                    queue.push_back(address);
+                }
+            }
+            graph.insert((function.clone(), dir), edges);
+            answers.push(whole);
+            answers.extend(pages);
+        }
+    }
+    for ((function, dir), edges) in &graph {
+        let other = if *dir == "callers" {
+            "callees"
+        } else {
+            "callers"
+        };
+        for edge in edges {
+            let address = edge["address"].as_str().expect("address").to_string();
+            let back = graph[&(address.clone(), other)]
+                .iter()
+                .find(|back| back["address"] == function.as_str())
+                .unwrap_or_else(|| panic!("{dir} of {function} has {address}, not the reverse"));
+            assert_eq!(back["calls"], edge["calls"], "{function} {dir} {address}");
+            assert_eq!(back["sites"], edge["sites"], "{function} {dir} {address}");
+        }
+    }
+    answers
+}
+
+/// The callgraph route answers the same with the index `analyze` built,
+/// with no index, and with the index `damsel index` builds again; it
+/// creates no index of its own.
+fn assert_callgraph_same_in_every_index_state(project: &XrefProject) -> Vec<Value> {
+    let server = UiServer::spawn();
+    let index = project.index_file();
+    assert!(index.is_file(), "analyze builds the index");
+    let indexed = callgraph_answers(project, &server);
+    project.remove_index();
+    assert_eq!(callgraph_answers(project, &server), indexed, "no index");
+    assert!(
+        !index.exists(),
+        "the callgraph route does not create the index"
+    );
+    let report = project.cli(&["--format", "json", "index"]);
+    assert!(report.contains("\"rebuilt\""), "{report}");
+    assert_eq!(
+        callgraph_answers(project, &server),
+        indexed,
+        "rebuilt index"
+    );
+    indexed
+}
+
+/// The callers and callees of the functions of an analysed Mach-O: a
+/// call into a stub names the stub's address with no name, the stub's
+/// callers answer like any function's, a rename names the function in
+/// every answer, and an address that is no function start is refused.
+#[test]
+fn ui_project_callgraph_macho() {
+    let project = XrefProject::new(
+        "callgraph-macho",
+        "arm64-symbolized",
+        &std::fs::read(fixture("arm64-symbolized")).expect("read fixture"),
+    );
+    let server = UiServer::spawn();
+    let callgraph = |query: &str| {
+        let response = server
+            .client()
+            .get(project.url(&server, &format!("callgraph?{query}")))
+            .send()
+            .expect("callgraph request");
+        (response.status().as_u16(), parse_json(response))
+    };
+
+    // `_main` calls `_puts` through its stub at 0x1000004f4, which is no
+    // function of the project, and `_exported_sum`.
+    let main_callees = serde_json::json!({
+        "function": { "address": "0x1000004b8", "name": "_main" },
+        "dir": "callees",
+        "edges": [
+            { "address": "0x100000460", "name": "_exported_sum", "calls": 1, "sites": ["0x1000004dc"] },
+            { "address": "0x1000004f4", "name": null, "calls": 1, "sites": ["0x1000004d0"] },
+        ],
+        "count": 2,
+        "total": 2,
+        "next": null,
+        "unresolved": 0,
+    });
+    assert_eq!(callgraph("fn=_main&dir=callees"), (200, main_callees));
+    let stub_callers = serde_json::json!({
+        "function": { "address": "0x1000004f4", "name": null },
+        "dir": "callers",
+        "edges": [
+            { "address": "0x1000004b8", "name": "_main", "calls": 1, "sites": ["0x1000004d0"] },
+        ],
+        "count": 1,
+        "total": 1,
+        "next": null,
+        "unresolved": 0,
+    });
+    assert_eq!(callgraph("fn=0x1000004f4&dir=callers"), (200, stub_callers));
+    let (status, main_callers) = callgraph("fn=_main&dir=callers");
+    assert_eq!(status, 200, "{main_callers}");
+    assert_eq!(main_callers["total"], 0, "{main_callers}");
+    assert_eq!(main_callers["next"], Value::Null, "{main_callers}");
+
+    // Past the stub's first instruction there is no function start.
+    let (status, body) = callgraph("fn=0x1000004f8&dir=callers");
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["code"], "function_not_found", "{body}");
+
+    // A rename names the function in the answers; the function is found
+    // by its new name and by its symbol name.
+    let rename = |function: &str, value: &str| {
+        let response = server
+            .client()
+            .post(project.url(&server, "annotations"))
+            .json(&serde_json::json!({ "function": function, "kind": "rename", "value": value }))
+            .send()
+            .expect("annotation request");
+        assert!(response.status().is_success(), "{response:?}");
+    };
+    rename("_helper", "sum_helper");
+    let helper = serde_json::json!({ "address": "0x1000004a0", "name": "sum_helper" });
+    let expected = serde_json::json!({
+        "function": helper,
+        "dir": "callers",
+        "edges": [
+            { "address": "0x100000460", "name": "_exported_sum", "calls": 1, "sites": ["0x100000488"] },
+        ],
+        "count": 1,
+        "total": 1,
+        "next": null,
+        "unresolved": 0,
+    });
+    let renamed = || {
+        let (status, callees) = callgraph("fn=_exported_sum&dir=callees");
+        assert_eq!(status, 200, "{callees}");
+        assert_eq!(
+            callees["edges"][0],
+            serde_json::json!({ "address": "0x1000004a0", "name": "sum_helper", "calls": 1, "sites": ["0x100000488"] })
+        );
+        assert_eq!(
+            callgraph("fn=sum_helper&dir=callers"),
+            (200, expected.clone())
+        );
+        assert_eq!(callgraph("fn=_helper&dir=callers"), (200, expected.clone()));
+        assert_eq!(
+            callgraph("fn=0x1000004a0&dir=callers"),
+            (200, expected.clone())
+        );
+    };
+    renamed();
+    project.remove_index();
+    renamed();
+
+    // A name that two functions have is refused, not guessed.
+    rename("_main", "sum_helper");
+    let (status, body) = callgraph("fn=sum_helper&dir=callers");
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], "ambiguous_function", "{body}");
+}
+
+/// The callgraph answers of two analysed Mach-O projects are the same in
+/// every state of the navigation index, and the two directions agree.
+#[test]
+fn ui_project_callgraph_same_in_every_index_state() {
+    for (tag, name) in [
+        ("callgraph-states", "arm64-symbolized"),
+        ("callgraph-states-objc", "objc-sample"),
+    ] {
+        let project = XrefProject::new(
+            tag,
+            name,
+            &std::fs::read(fixture(name)).expect("read fixture"),
+        );
+        let answers = assert_callgraph_same_in_every_index_state(&project);
+        assert!(
+            answers
+                .iter()
+                .any(|answer| answer["total"].as_u64() > Some(1)),
+            "{name}: some function has more than one edge"
+        );
+    }
+}

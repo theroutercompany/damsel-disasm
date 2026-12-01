@@ -1225,3 +1225,280 @@ fn elf_project_strings_have_text() {
         "{strings}"
     );
 }
+
+/// x86_64 code of three functions and a call outside all of them:
+/// `walk` (0x10000..0x10012) calls itself, calls `leaf` twice and calls
+/// through `rax`; `leaf` (0x10012) returns; `main` (0x10013..0x1001e)
+/// calls `walk` and `leaf`; the code at 0x1001e, which no symbol covers,
+/// calls `leaf`.
+fn call_graph_elf() -> Vec<u8> {
+    let code = [
+        0xe8, 0xfb, 0xff, 0xff, 0xff, // 0x10000: call 0x10000
+        0xe8, 0x08, 0x00, 0x00, 0x00, // 0x10005: call 0x10012
+        0xe8, 0x03, 0x00, 0x00, 0x00, // 0x1000a: call 0x10012
+        0xff, 0xd0, // 0x1000f: call rax
+        0xc3, // 0x10011: ret
+        0xc3, // 0x10012: ret
+        0xe8, 0xe8, 0xff, 0xff, 0xff, // 0x10013: call 0x10000
+        0xe8, 0xf5, 0xff, 0xff, 0xff, // 0x10018: call 0x10012
+        0xc3, // 0x1001d: ret
+        0xe8, 0xef, 0xff, 0xff, 0xff, // 0x1001e: call 0x10012
+        0xc3, // 0x10023: ret
+    ];
+    elf_with_code(
+        EM_X86_64,
+        &code,
+        &[
+            ("walk", 0x10000, 0x12),
+            ("leaf", 0x10012, 1),
+            ("main", 0x10013, 0xb),
+        ],
+    )
+}
+
+/// Every page of the callgraph route for `query`, from the first page
+/// on, following `next` until it is null.
+fn callgraph_pages(server: &UiServer, id: &str, query: &str) -> Vec<Value> {
+    let mut pages: Vec<Value> = Vec::new();
+    let mut route = format!("/api/projects/{id}/callgraph?{query}");
+    loop {
+        let (status, page) = server.get(&route);
+        assert_eq!(status, 200, "{route}: {page}");
+        let next = page["next"].clone();
+        pages.push(page);
+        match next.as_str() {
+            Some(after) => route = format!("/api/projects/{id}/callgraph?{query}&after={after}"),
+            None => {
+                assert!(next.is_null(), "`next` is an address or null: {next}");
+                return pages;
+            }
+        }
+        assert!(pages.len() < 10_000, "the pages do not end");
+    }
+}
+
+/// The edges of `pages`, checked as one walk: every page names the same
+/// function and says the same `total` and `unresolved`, counts its edges,
+/// ends with its `next`, and the addresses only go up, so the walk visits
+/// each of the `total` edges once.
+fn walked_edges(pages: &[Value]) -> Vec<Value> {
+    let first = &pages[0];
+    let total = first["total"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("`total` is a count: {first}"));
+    let mut edges: Vec<Value> = Vec::new();
+    for page in pages {
+        for member in ["function", "dir", "total", "unresolved"] {
+            assert_eq!(page[member], first[member], "{member}: {page}");
+        }
+        let page_edges = page["edges"].as_array().expect("edges");
+        assert_eq!(page["count"], page_edges.len(), "{page}");
+        if !page["next"].is_null() {
+            assert_eq!(
+                page["next"],
+                page_edges.last().expect("a full page")["address"]
+            );
+        }
+        edges.extend(page_edges.iter().cloned());
+    }
+    let addresses: Vec<u64> = edges
+        .iter()
+        .map(|edge| {
+            let text = edge["address"].as_str().expect("an address");
+            u64::from_str_radix(text.strip_prefix("0x").expect("0x"), 16).expect("hex")
+        })
+        .collect();
+    assert!(
+        addresses.windows(2).all(|pair| pair[0] < pair[1]),
+        "addresses go up: {addresses:x?}"
+    );
+    assert_eq!(edges.len() as u64, total, "the walk visits every edge");
+    edges
+}
+
+/// The callgraph route on a project analysed from an ELF: the callees and
+/// callers of each function, with names, call counts and call sites; a
+/// function that calls itself once; the indirect call and the call from
+/// outside every function counted as `unresolved`; pages of one edge; and
+/// the errors.
+#[test]
+fn elf_project_callgraph_callers_and_callees() {
+    let scratch = Scratch::new("callgraph");
+    let project = scratch.analyze("calls.so", &call_graph_elf());
+    let server = UiServer::spawn(&[]);
+    let id = encode_segment(&project.canonicalize().expect("project path"));
+    let get = |query: &str| server.get(&format!("/api/projects/{id}/callgraph?{query}"));
+
+    let walk = json!({ "address": "0x10000", "name": "walk" });
+    let leaf = json!({ "address": "0x10012", "name": "leaf" });
+    let main = json!({ "address": "0x10013", "name": "main" });
+    let (status, callees) = get("fn=walk&dir=callees");
+    assert_eq!(status, 200, "{callees}");
+    assert_eq!(
+        callees,
+        json!({
+            "function": walk,
+            "dir": "callees",
+            "edges": [
+                { "address": "0x10000", "name": "walk", "calls": 1, "sites": ["0x10000"] },
+                { "address": "0x10012", "name": "leaf", "calls": 2, "sites": ["0x10005", "0x1000a"] },
+            ],
+            "count": 2,
+            "total": 2,
+            "next": null,
+            "unresolved": 1,
+        })
+    );
+    // The function is named by its address the same way.
+    assert_eq!(get("fn=0x10000&dir=callees"), (200, callees.clone()));
+
+    let (status, callers) = get("fn=leaf&dir=callers");
+    assert_eq!(status, 200, "{callers}");
+    assert_eq!(
+        callers,
+        json!({
+            "function": leaf,
+            "dir": "callers",
+            "edges": [
+                { "address": "0x10000", "name": "walk", "calls": 2, "sites": ["0x10005", "0x1000a"] },
+                { "address": "0x10013", "name": "main", "calls": 1, "sites": ["0x10018"] },
+            ],
+            "count": 2,
+            "total": 2,
+            "next": null,
+            "unresolved": 1,
+        })
+    );
+    let (status, callers) = get("fn=walk&dir=callers");
+    assert_eq!(status, 200, "{callers}");
+    assert_eq!(
+        callers["edges"],
+        json!([
+            { "address": "0x10000", "name": "walk", "calls": 1, "sites": ["0x10000"] },
+            { "address": "0x10013", "name": "main", "calls": 1, "sites": ["0x10013"] },
+        ]),
+        "{callers}"
+    );
+    assert_eq!(callers["unresolved"], 0, "{callers}");
+    let (status, none) = get("fn=leaf&dir=callees");
+    assert_eq!(status, 200, "{none}");
+    assert_eq!(
+        none,
+        json!({
+            "function": leaf, "dir": "callees", "edges": [], "count": 0,
+            "total": 0, "next": null, "unresolved": 0,
+        })
+    );
+    let (status, none) = get("fn=main&dir=callers");
+    assert_eq!(status, 200, "{none}");
+    assert_eq!(none["function"], main, "{none}");
+    assert_eq!(none["total"], 0, "{none}");
+
+    // Pages of one edge visit each edge once.
+    let (_, first) = get("fn=walk&dir=callees&limit=1");
+    assert_eq!(first["count"], 1, "{first}");
+    assert_eq!(first["total"], 2, "{first}");
+    assert_eq!(first["next"], "0x10000", "{first}");
+    let pages = callgraph_pages(&server, &id, "fn=walk&dir=callees&limit=1");
+    assert_eq!(pages.len(), 2);
+    assert_eq!(
+        walked_edges(&pages),
+        callees["edges"].as_array().unwrap().clone()
+    );
+
+    // An address inside a function is not a function start, and an
+    // unknown name is not a function.
+    for query in [
+        "fn=0x10005&dir=callers",
+        "fn=0x10005&dir=callees",
+        "fn=nosuch&dir=callers",
+    ] {
+        let (status, body) = get(query);
+        assert_eq!(status, 404, "{query}: {body}");
+        assert_eq!(body["code"], "function_not_found", "{query}: {body}");
+    }
+    for query in [
+        "dir=callers",
+        "fn=&dir=callers",
+        "fn=walk",
+        "fn=walk&dir=sideways",
+        "fn=0xzz&dir=callers",
+        "fn=walk&dir=callers&after=zz",
+        "fn=walk&dir=callers&limit=many",
+    ] {
+        let (status, body) = get(query);
+        assert_eq!(status, 400, "{query}: {body}");
+        assert_eq!(body["code"], "invalid_args", "{query}: {body}");
+    }
+}
+
+/// The callgraph answers of the ELF project do not depend on the
+/// navigation index: with the index `analyze` built, with none (the
+/// route does not create one), and with the one `damsel index` builds.
+/// In every state each callee edge is a caller edge seen from the other
+/// end, with the same calls and sites.
+#[test]
+fn elf_project_callgraph_same_in_every_index_state() {
+    let scratch = Scratch::new("callgraph-states");
+    let project = scratch.analyze("calls.so", &call_graph_elf());
+    let server = UiServer::spawn(&[]);
+    let id = encode_segment(&project.canonicalize().expect("project path"));
+    let answers = || {
+        let mut answers = Vec::new();
+        let mut graph = std::collections::BTreeMap::new();
+        for function in ["0x10000", "0x10012", "0x10013"] {
+            for dir in ["callers", "callees"] {
+                let pages =
+                    callgraph_pages(&server, &id, &format!("fn={function}&dir={dir}&limit=1"));
+                graph.insert((function.to_string(), dir), walked_edges(&pages));
+                answers.extend(pages);
+                answers.push(
+                    server
+                        .get(&format!(
+                            "/api/projects/{id}/callgraph?fn={function}&dir={dir}"
+                        ))
+                        .1,
+                );
+            }
+        }
+        for ((function, dir), edges) in &graph {
+            let other = if *dir == "callers" {
+                "callees"
+            } else {
+                "callers"
+            };
+            for edge in edges {
+                let address = edge["address"].as_str().unwrap().to_string();
+                let back = graph[&(address.clone(), other)]
+                    .iter()
+                    .find(|back| back["address"] == function.as_str())
+                    .unwrap_or_else(|| {
+                        panic!("{function} {dir} {address}, not seen from {address}")
+                    });
+                assert_eq!(back["calls"], edge["calls"], "{function} {dir} {address}");
+                assert_eq!(back["sites"], edge["sites"], "{function} {dir} {address}");
+            }
+        }
+        answers
+    };
+    let index = project.join("nav.db");
+    assert!(index.is_file(), "analyze builds the index");
+    let indexed = answers();
+    for name in ["nav.db", "nav.db-wal", "nav.db-shm", "nav.db-journal"] {
+        let _ = std::fs::remove_file(project.join(name));
+    }
+    assert_eq!(answers(), indexed, "no index");
+    assert!(
+        !index.exists(),
+        "the callgraph route does not create the index"
+    );
+    let status = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+        .arg("index")
+        .arg(scratch.0.join("calls.so"))
+        .stdout(Stdio::null())
+        .status()
+        .expect("run index");
+    assert!(status.success());
+    assert!(index.is_file(), "`damsel index` builds the index");
+    assert_eq!(answers(), indexed, "rebuilt index");
+}

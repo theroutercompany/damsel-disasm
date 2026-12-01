@@ -167,6 +167,9 @@ public final class WorkbenchStore: ObservableObject {
     /// What the References panel shows: the references to one address
     /// of the open project (MAC-F10). Nil while the panel is closed.
     @Published public private(set) var references: ProjectReferences?
+    /// The binaries and projects that were opened, the newest first, for
+    /// Open Recent (MAC-F12).
+    @Published public private(set) var recentItems = RecentItems()
 
     /// The server the client talks to. Another binding needs another
     /// server process, so this changes when a project is opened and
@@ -244,6 +247,11 @@ public final class WorkbenchStore: ObservableObject {
     /// listing that was on screen. The split shows pseudocode only
     /// beside its own listing (MAC-F07).
     private var pseudocodeListingTarget: String?
+    /// The function the pseudocode and the graph on screen were asked
+    /// for, and the place of the bytes the Hex surface shows, as their
+    /// requests had them. The session keeps what is shown (MAC-F12).
+    private var shownSurfaceTargets: [SurfaceMode: DisasmTarget] = [:]
+    private var shownHexPlace: (address: String?, length: Int)?
     private var lastDisassemblyRequest: DisasmAPIRequest?
     private var activeAddressRoute: UInt64?
     /// The controls a running jump replaced, keyed by the jump's
@@ -273,6 +281,24 @@ public final class WorkbenchStore: ObservableObject {
     /// The loaded binary in the bookmark file. Nil when the binary could
     /// not be read, so its bookmarks stay in memory.
     private var bookmarkFileKey: BookmarkFileKey?
+    /// Where the launch is with the last session (MAC-F12).
+    private var sessionTracking = SessionTracking.waiting
+    /// Stores the session a moment after each change, once the launch
+    /// decided about the last session.
+    private var sessionObservation: AnyCancellable?
+    /// The binary or the project folder of the session that was read at
+    /// launch, also when it was gone. Its path stays out of the
+    /// diagnostics report.
+    private var storedSessionLocation: URL?
+    /// The load and decode counts, the selected row and what the user
+    /// can change right after the first listing of the newest open came
+    /// on screen. The restore of the last session goes on only while
+    /// they are unchanged, so Cancel or a click while the open still
+    /// reads the project ends it.
+    private var firstListingMark: ListingMark?
+    /// Counts the rows selected, by a click, a key or a jump inside the
+    /// listing. The restore of the last session ends after one.
+    private var selectionActions = 0
 
     public init(
         serverProcess: DamselServerProcess = DamselServerProcess(),
@@ -291,6 +317,7 @@ public final class WorkbenchStore: ObservableObject {
         annotationActor = ProjectNotes.serverActor(in: ProcessInfo.processInfo.environment)
         instructionSearchMode = Self.storedSearchMode(in: defaults)
         savedQueries = SavedQueries(defaults: defaults)
+        recentItems = RecentItems(defaults: defaults)
         showsPseudocodeBesideListing = defaults.bool(forKey: PseudocodeLink.splitDefaultsKey)
         showsSymbolLabels = Self.storedShowsSymbolLabels(in: defaults)
         observePreferences()
@@ -323,6 +350,7 @@ public final class WorkbenchStore: ObservableObject {
         if let defaults {
             instructionSearchMode = Self.storedSearchMode(in: defaults)
             savedQueries = SavedQueries(defaults: defaults)
+            recentItems = RecentItems(defaults: defaults)
             showsPseudocodeBesideListing = defaults.bool(forKey: PseudocodeLink.splitDefaultsKey)
             showsSymbolLabels = Self.storedShowsSymbolLabels(in: defaults)
         }
@@ -1344,9 +1372,12 @@ public final class WorkbenchStore: ObservableObject {
         loadRequestID += 1
         let requestID = loadRequestID
         resetForLoadedImage(opened.image, url: nil, project: opened)
+        recordRecentItem(.project, url: directory)
         statusText = "\(opened.image.fileName) · \(opened.image.architecture) · \(opened.image.sections.count) sections"
         do {
-            try await runDisassembly()
+            if try await runDisassembly() {
+                firstListingMark = currentListingMark
+            }
         } catch {
             if requestID == loadRequestID {
                 bannerMessage = error.localizedDescription
@@ -2293,6 +2324,7 @@ public final class WorkbenchStore: ObservableObject {
             }
             resetForLoadedImage(upload, url: url)
             recordRecentDocument(url)
+            recordRecentItem(.binary, url: url)
             statusText = "\(upload.fileName) · \(upload.architecture) · \(upload.sections.count) sections"
             if let bookmarkStore, let loadedBookmarkKey {
                 bookmarkFileKey = loadedBookmarkKey
@@ -2301,7 +2333,9 @@ public final class WorkbenchStore: ObservableObject {
                     return
                 }
             }
-            try await runDisassembly()
+            if try await runDisassembly() {
+                firstListingMark = currentListingMark
+            }
         } catch {
             guard requestID == loadRequestID else {
                 return
@@ -2348,15 +2382,37 @@ public final class WorkbenchStore: ObservableObject {
     /// for that listing, so a listing that comes later, or pseudocode of
     /// another target, never counts as belonging (MAC-F07).
     private func loadPseudocode(listingTarget: DisasmTarget?) async {
-        let target: (kind: TargetKind, value: String)?
-        let recordedTarget: String?
         if let listingTarget {
-            target = (kind: listingTarget.kind, value: listingTarget.value)
-            recordedTarget = disassembly?.target
+            await requestPseudocode(
+                (kind: listingTarget.kind, value: listingTarget.value),
+                recordedTarget: disassembly?.target
+            )
         } else {
-            target = functionTarget
-            recordedTarget = controlsDecompileTheListing ? disassembly?.target : nil
+            await requestPseudocode(
+                functionTarget,
+                recordedTarget: controlsDecompileTheListing ? disassembly?.target : nil
+            )
         }
+    }
+
+    /// Decompiles the function the Pseudocode surface of the restored
+    /// session showed. It belongs to the listing only when the controls
+    /// decompile that same function for the listing.
+    private func loadRestoredPseudocode(_ target: DisasmTarget) async {
+        let controls = functionTarget
+        let ofListing = controlsDecompileTheListing
+            && controls?.kind == target.kind
+            && controls?.value == target.value
+        await requestPseudocode(
+            (kind: target.kind, value: target.value),
+            recordedTarget: ofListing ? disassembly?.target : nil
+        )
+    }
+
+    private func requestPseudocode(
+        _ target: (kind: TargetKind, value: String)?,
+        recordedTarget: String?
+    ) async {
         await loadFunctionSurface(.pseudocode, target: target) { client, imageId, request in
             try await client.decompile(imageId: imageId, request: request)
         } into: { payload in
@@ -2367,7 +2423,13 @@ public final class WorkbenchStore: ObservableObject {
 
     /// Load the graph surface (plan feature 20c).
     public func loadCfg() async {
-        await loadFunctionSurface(.graph) { client, imageId, request in
+        await loadGraph(target: nil)
+    }
+
+    /// Asks the graph of `target`, or of the target of the controls when
+    /// it is nil.
+    private func loadGraph(target: (kind: TargetKind, value: String)?) async {
+        await loadFunctionSurface(.graph, target: target) { client, imageId, request in
             try await client.cfg(imageId: imageId, request: request)
         } into: { self.cfg = $0 }
     }
@@ -2391,6 +2453,7 @@ public final class WorkbenchStore: ObservableObject {
             try await fetch(client, imageId, request)
         } apply: { payload in
             assign(payload)
+            shownSurfaceTargets[surface] = request.target
             statusText = "Loaded \(request.target.value)"
         }
     }
@@ -2416,6 +2479,7 @@ public final class WorkbenchStore: ObservableObject {
             try await client.hex(imageId: imageId, address: address, length: length)
         } apply: { hex in
             hexData = hex
+            shownHexPlace = (address: address, length: length)
             // The server caps the length and stops at the section end.
             statusText = hex.length < length
                 ? "Hex \(hex.address) · \(hex.length) of \(length) bytes"
@@ -2573,6 +2637,7 @@ public final class WorkbenchStore: ObservableObject {
         if recordsNavigation {
             pushActiveAddressRouteForNavigation(to: instruction.address)
         }
+        selectionActions += 1
         selectedInstructionAddress = instruction.address
         recordRecentAddressRoute(instruction.address)
         return true
@@ -2823,20 +2888,91 @@ public final class WorkbenchStore: ObservableObject {
     private static let serverStoppedMessage =
         "The Damsel server stopped unexpectedly. Open the binary again to start a new server."
 
-    private typealias JumpControls = (
-        targetKind: TargetKind,
-        addressText: String,
-        fromText: String,
-        toText: String,
-        bytesText: String
-    )
+    /// The controls a jump replaced. A field that only some jumps change
+    /// is set when the jump changed it, so only that field goes back.
+    private struct JumpControls {
+        var targetKind: TargetKind
+        var addressText: String
+        var fromText: String
+        var toText: String
+        var bytesText: String
+        var symbolText: String? = nil
+        var selectedSection: String? = nil
+        var limitText: String? = nil
+        var limitFollowsDefault = true
+    }
 
     private func restoreJumpControls(_ controls: JumpControls) {
-        (targetKind, addressText, fromText, toText, bytesText) = controls
+        targetKind = controls.targetKind
+        addressText = controls.addressText
+        fromText = controls.fromText
+        toText = controls.toText
+        bytesText = controls.bytesText
+        if let symbol = controls.symbolText {
+            symbolText = symbol
+        }
+        if let section = controls.selectedSection {
+            selectedSection = section
+        }
+        if let limit = controls.limitText {
+            limitText = limit
+            limitFollowsDefault = controls.limitFollowsDefault
+        }
     }
 
     private func decodeAddressRoute(_ address: UInt64) async -> Bool {
-        let controls: JumpControls = (targetKind, addressText, fromText, toText, bytesText)
+        await decodeRoute(DisasmTarget(kind: .address, value: AddressValue(address).requestString))
+    }
+
+    /// Decodes `target` on the jump path: the controls show the target,
+    /// and they go back when the decode fails or is cancelled. A limit
+    /// text, empty for no limit, replaces the limit of the controls for
+    /// this decode and after it. Nil keeps the limit of the controls.
+    /// From, To and Bytes take the given texts, empty for a jump.
+    private func decodeRoute(
+        _ target: DisasmTarget,
+        limitText newLimit: String? = nil,
+        fromText newFrom: String = "",
+        toText newTo: String = "",
+        bytesText newBytes: String = ""
+    ) async -> Bool {
+        if let pendingJump, pendingJump.requestID == runningDecodeID {
+            // An older jump still decodes, so the listing on screen is
+            // still the one of the controls that jump replaced. They come
+            // back first, also a limit that only the older jump set, and
+            // this jump starts from them.
+            restoreJumpControls(pendingJump.controls)
+        }
+        var controls = JumpControls(
+            targetKind: targetKind,
+            addressText: addressText,
+            fromText: fromText,
+            toText: toText,
+            bytesText: bytesText
+        )
+        targetKind = target.kind
+        switch target.kind {
+        case .address:
+            addressText = target.value
+        case .symbol:
+            if controls.symbolText == nil {
+                controls.symbolText = symbolText
+            }
+            symbolText = target.value
+        case .section:
+            if controls.selectedSection == nil {
+                controls.selectedSection = selectedSection
+            }
+            selectedSection = target.value
+        }
+        if let newLimit, limitText != newLimit {
+            controls.limitText = limitText
+            controls.limitFollowsDefault = limitFollowsDefault
+            limitText = newLimit
+        }
+        fromText = newFrom
+        toText = newTo
+        bytesText = newBytes
         // runDisassembly claims this ID before its first suspension.
         let requestID = disassemblyRequestID + 1
         pendingJump = (requestID, controls)
@@ -2845,11 +2981,6 @@ public final class WorkbenchStore: ObservableObject {
                 pendingJump = nil
             }
         }
-        targetKind = .address
-        addressText = AddressValue(address).requestString
-        fromText = ""
-        toText = ""
-        bytesText = ""
         let decoded: Bool
         do {
             decoded = try await runDisassembly()
@@ -2970,6 +3101,406 @@ public final class WorkbenchStore: ObservableObject {
         statusText = "Server stopped"
     }
 
+    // MARK: - The last session (MAC-F12)
+
+    /// Where the launch is with the last session: not decided yet, being
+    /// reopened, or decided, so each change is stored.
+    private enum SessionTracking {
+        case waiting
+        case restoring
+        case tracking
+    }
+
+    /// What is open now as a stored session: the binary or the project
+    /// folder, the listing on screen and the view of it. Nil when
+    /// nothing is open.
+    var currentSession: StoredSession? {
+        guard loadedImage != nil else {
+            return nil
+        }
+        let kind: StoredSession.Kind
+        let location: URL
+        if project != nil {
+            guard let serverProjectDirectory else {
+                return nil
+            }
+            kind = .project
+            location = serverProjectDirectory
+        } else {
+            guard let selectedFileURL else {
+                return nil
+            }
+            kind = .binary
+            location = selectedFileURL
+        }
+        var route: StoredSession.Route?
+        if disassembly != nil, let request = lastDisassemblyRequest {
+            let limit = request.window.limit
+                .flatMap { AddressValue(text: $0) }
+                .map { Int(clamping: $0.rawValue) }
+            route = StoredSession.Route(
+                kind: request.target.kind,
+                value: request.target.value,
+                limit: limit,
+                from: request.window.from,
+                to: request.window.to,
+                bytes: request.window.bytes
+            )
+        }
+        // What the surface on screen shows, as it was asked for: the
+        // fields may hold text that was never loaded.
+        var hexAddress: String?
+        var hexLength: String?
+        var surfaceTarget: StoredSession.Target?
+        switch surfaceMode {
+        case .disassembly:
+            break
+        case .pseudocode:
+            if pseudocode != nil, let target = shownSurfaceTargets[.pseudocode] {
+                surfaceTarget = StoredSession.Target(kind: target.kind, value: target.value)
+            }
+        case .graph:
+            if cfg != nil, let target = shownSurfaceTargets[.graph] {
+                surfaceTarget = StoredSession.Target(kind: target.kind, value: target.value)
+            }
+        case .hex:
+            if hexData != nil, let place = shownHexPlace {
+                hexAddress = place.address
+                hexLength = String(place.length)
+            }
+        }
+        return StoredSession(
+            kind: kind,
+            path: location.path,
+            route: route,
+            selectedAddress: selectedInstructionAddress,
+            surface: surfaceMode.rawValue,
+            filter: instructionFilterText,
+            back: backAddressRoutes,
+            forward: forwardAddressRoutes,
+            hexAddress: hexAddress,
+            hexLength: hexLength,
+            surfaceTarget: surfaceTarget
+        )
+    }
+
+    /// Stores what is open now, or no session when nothing is open. The
+    /// app calls it at Quit; a change is stored by itself a moment after
+    /// it. Nothing is stored before the launch decided about the last
+    /// session, nor while that session is reopened.
+    public func saveSession() {
+        guard sessionTracking == .tracking, let defaults else {
+            return
+        }
+        guard let session = currentSession, let data = session.encoded() else {
+            StoredSession.clear(in: defaults)
+            return
+        }
+        if defaults.data(forKey: StoredSession.defaultsKey) != data {
+            defaults.set(data, forKey: StoredSession.defaultsKey)
+        }
+    }
+
+    /// Reopens the session of the last launch, at the same place. It
+    /// runs once, at launch. A file that opened the app wins over it.
+    /// With the preference off the stored session is cleared. A session
+    /// that cannot be read counts as none. A binary or folder that is
+    /// gone is said once in the banner, and the session is cleared.
+    ///
+    /// The session reopens on the paths of the user: Open Binary or Open
+    /// Project, then the jump path to its listing. A newer action of the
+    /// user, Cancel too, ends the restore, and the stored view is put
+    /// back only over the listing of the restore, all at once.
+    @discardableResult
+    public func restoreSessionAtLaunch(openedFile: Bool) async -> SessionRestoreOutcome {
+        guard sessionTracking == .waiting else {
+            return .interrupted
+        }
+        guard preferences.reopensLastSession else {
+            if let defaults {
+                StoredSession.clear(in: defaults)
+            }
+            startSessionTracking(storesNow: true)
+            return .turnedOff
+        }
+        guard !openedFile else {
+            // The file takes the place of the session once it shows.
+            startSessionTracking(storesNow: false)
+            return .openedFile
+        }
+        guard let defaults, let session = StoredSession.read(from: defaults) else {
+            if let defaults {
+                StoredSession.clear(in: defaults)
+            }
+            startSessionTracking(storesNow: true)
+            return .nothingStored
+        }
+        sessionTracking = .restoring
+        storedSessionLocation = session.location
+        let outcome = await reopen(session)
+        startSessionTracking(storesNow: true)
+        return outcome
+    }
+
+    private func reopen(_ session: StoredSession) async -> SessionRestoreOutcome {
+        let loads = loadRequestID
+        let opens = projectOpenID
+        let surfaceAtStart = surfaceMode
+        // The check reads the disk, so it runs off the main actor.
+        let exists = await Task.detached(priority: .userInitiated) {
+            session.locationExists()
+        }.value
+        let untouched = loads == loadRequestID && opens == projectOpenID
+        guard exists else {
+            // Said once: the session is gone after this, also when its
+            // folder is gone and may come back.
+            if let defaults {
+                StoredSession.clear(in: defaults)
+            }
+            if untouched {
+                bannerMessage = session.missingMessage
+            }
+            return .missing
+        }
+        guard untouched else {
+            return .interrupted
+        }
+        firstListingMark = nil
+        switch session.kind {
+        case .binary:
+            await loadFile(session.location)
+        case .project:
+            await openProject(session.location)
+        }
+        guard showsFirstListing(of: session), firstListingMark == currentListingMark else {
+            return .interrupted
+        }
+        if let route = session.route, !listingMatches(route) {
+            let target = DisasmTarget(kind: route.kind, value: route.value)
+            // A listing without a limit comes back without one.
+            let limit = route.limit.map { String($0) } ?? ""
+            let userBefore = currentUserMark
+            let decodesBefore = disassemblyRequestID
+            let decoded = await decodeRoute(
+                target,
+                limitText: limit,
+                fromText: route.from ?? "",
+                toText: route.to ?? "",
+                bytesText: route.bytes ?? ""
+            )
+            // The first listing stays usable while the place decodes. A
+            // row selected in it, a filter typed, another surface, a jump
+            // or Cancel is newer than the stored view, so the restore
+            // ends there. The decode of the restore is the only one.
+            guard decoded,
+                  disassemblyRequestID == decodesBefore + 1,
+                  runningDecodeID == nil,
+                  currentUserMark == userBefore
+            else {
+                return .interrupted
+            }
+        }
+        applyStoredView(of: session, surfaceAtStart: surfaceAtStart)
+        await loadRestoredSurface(of: session)
+        return .restored
+    }
+
+    /// Loads what the restored Pseudocode, Graph or Hex surface showed,
+    /// through the load path of its own button: opening the image
+    /// emptied it. The function or the bytes are the stored ones, which
+    /// can differ from the listing; a surface that showed nothing stays
+    /// empty. It starts right after the stored view was put back, with
+    /// nothing in between, and its request is taken before its first
+    /// suspension. Cancel drops its answer as it drops the answer of the
+    /// button. Nothing of the session is applied after it, so a newer
+    /// action of the user has nothing left to protect.
+    private func loadRestoredSurface(of session: StoredSession) async {
+        guard let stored = SurfaceMode(rawValue: session.surface), stored == surfaceMode else {
+            return
+        }
+        switch stored {
+        case .disassembly:
+            return
+        case .pseudocode:
+            guard let target = session.surfaceTarget else {
+                return
+            }
+            await loadRestoredPseudocode(DisasmTarget(kind: target.kind, value: target.value))
+        case .graph:
+            guard let target = session.surfaceTarget else {
+                return
+            }
+            await loadGraph(target: (kind: target.kind, value: target.value))
+        case .hex:
+            guard let length = session.hexLength else {
+                return
+            }
+            hexAddressText = session.hexAddress ?? ""
+            hexLengthText = length
+            await loadHex()
+        }
+    }
+
+    /// True when the binary or the project of `session` is shown with
+    /// the listing its open decoded, and nothing moved since: no other
+    /// listing, no decode that still runs, and no Back or Forward entry.
+    private func showsFirstListing(of session: StoredSession) -> Bool {
+        let path = session.location.path
+        switch session.kind {
+        case .binary:
+            guard project == nil, selectedFileURL?.path == path else {
+                return false
+            }
+        case .project:
+            guard project != nil, serverProjectDirectory?.path == path else {
+                return false
+            }
+        }
+        guard let image = loadedImage,
+              disassembly != nil,
+              runningDecodeID == nil,
+              backAddressRoutes.isEmpty,
+              forwardAddressRoutes.isEmpty,
+              let target = lastDisassemblyRequest?.target
+        else {
+            return false
+        }
+        let firstSection = image.defaultSection ?? image.sections.first?.name ?? ""
+        return target.kind == .section && target.value == firstSection
+    }
+
+    /// What the user can change while the session reopens: another
+    /// load or open, Cancel (it counts as a load), a row selected, the
+    /// filter, the surface, the Back and Forward stacks and the Hex
+    /// fields. The restore compares it after each suspension and ends
+    /// when it changed. Decodes are not in it, because the restore
+    /// decodes itself; it counts them on its own.
+    private struct UserMark: Equatable {
+        let loads: Int
+        let opens: Int
+        let selections: Int
+        let filter: String
+        let surface: SurfaceMode
+        let back: [UInt64]
+        let forward: [UInt64]
+        let hexAddress: String
+        let hexLength: String
+    }
+
+    private var currentUserMark: UserMark {
+        UserMark(
+            loads: loadRequestID,
+            opens: projectOpenID,
+            selections: selectionActions,
+            filter: instructionFilterText,
+            surface: surfaceMode,
+            back: backAddressRoutes,
+            forward: forwardAddressRoutes,
+            hexAddress: hexAddressText,
+            hexLength: hexLengthText
+        )
+    }
+
+    /// What the user can change, the decode count and the selected row,
+    /// as `firstListingMark` compares them.
+    private struct ListingMark: Equatable {
+        let user: UserMark
+        let decodes: Int
+        let selection: UInt64?
+    }
+
+    private var currentListingMark: ListingMark {
+        ListingMark(user: currentUserMark, decodes: disassemblyRequestID, selection: selectedInstructionAddress)
+    }
+
+    /// True when the listing on screen is the listing of `route`.
+    private func listingMatches(_ route: StoredSession.Route) -> Bool {
+        guard let request = lastDisassemblyRequest else {
+            return false
+        }
+        let limit = route.limit.map { AddressValue(UInt64(clamping: $0)).requestString }
+        return request.target.kind == route.kind
+            && request.target.value == route.value
+            && request.window.limit == limit
+            && request.window.from == route.from
+            && request.window.to == route.to
+            && request.window.bytes == route.bytes
+    }
+
+    /// Puts the filter, the selected row, the Back and Forward stacks and
+    /// the surface of `session` over the listing on screen, all at once.
+    /// A filter or a surface that the user chose while the session
+    /// reopened stays.
+    private func applyStoredView(of session: StoredSession, surfaceAtStart: SurfaceMode) {
+        if instructionFilterText.isEmpty, !session.filter.isEmpty {
+            instructionFilterText = session.filter
+        }
+        if let address = session.selectedAddress,
+           let row = disassembly?.instructions.first(where: { $0.address == address }),
+           visibleInstructions.contains(where: { $0.address == address }) {
+            selectInstruction(row)
+        }
+        selectionRevealRequest += 1
+        backAddressRoutes = Array(session.back.prefix(Self.maxNavigationAddressRoutes))
+        forwardAddressRoutes = Array(session.forward.prefix(Self.maxNavigationAddressRoutes))
+        if surfaceMode == surfaceAtStart, let mode = SurfaceMode(rawValue: session.surface) {
+            surfaceMode = mode
+        }
+    }
+
+    /// From now on each change is stored, a moment after it, so typing
+    /// in the filter does not write each key.
+    private func startSessionTracking(storesNow: Bool) {
+        sessionTracking = .tracking
+        if storesNow {
+            saveSession()
+        }
+        guard sessionObservation == nil else {
+            return
+        }
+        sessionObservation = objectWillChange
+            .debounce(for: .milliseconds(500), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else {
+                    return
+                }
+                // The debounce delivers on the main queue.
+                MainActor.assumeIsolated {
+                    self.saveSession()
+                }
+            }
+    }
+
+    // MARK: - Open Recent (MAC-F12)
+
+    /// Opens an entry of Open Recent: a binary as Open Binary does, a
+    /// project as Open Project does.
+    public func openRecentItem(_ item: RecentItem) async {
+        switch item.kind {
+        case .binary:
+            await loadFile(item.url)
+        case .project:
+            await openProject(item.url)
+        }
+    }
+
+    public func clearRecentItems() {
+        recentItems = RecentItems()
+        defaults?.removeObject(forKey: RecentItems.defaultsKey)
+    }
+
+    private func recordRecentItem(_ kind: RecentItem.Kind, url: URL) {
+        var updated = recentItems
+        updated.record(kind, url: url)
+        guard updated != recentItems else {
+            return
+        }
+        recentItems = updated
+        if let defaults {
+            updated.save(to: defaults)
+        }
+    }
+
     /// Shows a newly loaded image: an uploaded binary with the file it
     /// was read from, or the image of `project`, which has no file of
     /// its own here.
@@ -3008,6 +3539,8 @@ public final class WorkbenchStore: ObservableObject {
         pseudocodeListingTarget = nil
         cfg = nil
         hexData = nil
+        shownSurfaceTargets.removeAll()
+        shownHexPlace = nil
         hexHighlight = nil
         latestSurfaceRequests.removeAll()
         lastDisassemblyRequest = nil
@@ -3126,15 +3659,15 @@ public final class WorkbenchStore: ObservableObject {
     /// The paths that the report leaves out, the longest first: the
     /// loaded binary, the folder of the project the server is bound to,
     /// the folder of the last project open, also of one that the server
-    /// refused, and the id of the open project, which is the full path
-    /// of its folder as the server resolved it. Each with the folder
-    /// that holds it.
+    /// refused, the binary or folder of the session read at launch, and
+    /// the id of the open project, which is the full path of its folder
+    /// as the server resolved it. Each with the folder that holds it.
     private var diagnosticsPathRedactions: [String] {
         var locations: [URL] = []
         if let selectedFileURL {
             locations.append(selectedFileURL)
         }
-        for directory in [serverProjectDirectory, lastProjectDirectory] {
+        for directory in [serverProjectDirectory, lastProjectDirectory, storedSessionLocation] {
             if let directory {
                 locations.append(directory)
                 locations.append(directory.resolvingSymlinksInPath())
@@ -3408,6 +3941,24 @@ enum LocalFileValidator {
         [0xCA, 0xFE, 0xBA, 0xBF],
         [0xBF, 0xBA, 0xFE, 0xCA],
     ]
+}
+
+/// How the launch went with the last session (MAC-F12).
+public enum SessionRestoreOutcome: Equatable, Sendable {
+    /// The preference is off: the app started empty and the stored
+    /// session was cleared.
+    case turnedOff
+    /// A file opened the app, so the session was not reopened.
+    case openedFile
+    /// No session was stored, or it could not be read.
+    case nothingStored
+    /// The binary or the project folder is gone. The banner said so.
+    case missing
+    /// The session is back at its place.
+    case restored
+    /// A newer action of the user, or a failed open or decode, ended
+    /// the restore before its place came back.
+    case interrupted
 }
 
 /// One entry of the Back or Forward stack as a menu shows it. `index` is

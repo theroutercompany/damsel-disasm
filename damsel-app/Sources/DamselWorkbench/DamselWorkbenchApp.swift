@@ -20,7 +20,14 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     private var settingsWindowController: NSWindowController?
     private var appearanceObservation: AnyCancellable?
     private var openedLaunchFile = false
+    /// A file that Finder opened before the launch decided about the
+    /// last session (MAC-F12).
+    private var openedFileBeforeRestore = false
+    private var decidedLastSession = false
     private var navigationGestureMonitor: Any?
+    /// The name the frame of the main window is kept under, so the
+    /// window comes back where it was (MAC-F12).
+    private static let mainWindowFrameName = "DamselWorkbenchMainWindow"
 
     static func main() {
         let application = NSApplication.shared
@@ -48,6 +55,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
             }
             self.openMainWindow()
             self.openLaunchFileIfNeeded()
+            self.restoreLastSessionIfNeeded()
         }
     }
 
@@ -62,12 +70,16 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
             return
         }
 
+        if !decidedLastSession {
+            openedFileBeforeRestore = true
+        }
         openMainWindow()
         sender.reply(toOpenOrPrint: .success)
         Task { await store.loadFile(URL(fileURLWithPath: filename)) }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        store.saveSession()
         store.shutdown()
     }
 
@@ -216,13 +228,20 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         NotificationCenter.default.post(name: .damselShowCommandPaletteCommand, object: nil)
     }
 
-    @objc private func openRecentDocument(_ sender: NSMenuItem) {
-        guard let url = sender.representedObject as? URL else {
+    /// Opens an entry of Open Recent: a project as a project, a binary
+    /// as a binary (MAC-F12).
+    @objc private func openRecentItem(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? RecentItem else {
             NSSound.beep()
             return
         }
         openMainWindow()
-        Task { await store.loadFile(url) }
+        Task { await store.openRecentItem(item) }
+    }
+
+    @objc private func clearRecentItems(_ sender: Any?) {
+        store.clearRecentItems()
+        NSDocumentController.shared.clearRecentDocuments(sender)
     }
 
     @objc private func runDisassembly(_ sender: Any?) {
@@ -481,7 +500,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
 
     private func makeSettingsWindowController() -> NSWindowController {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 470),
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 560),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -579,33 +598,41 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         return menu
     }
 
+    /// The binaries and projects of the store, then the binaries that
+    /// only the system list has, from before the store kept projects.
     private func rebuildOpenRecentMenu() {
         openRecentMenu.removeAllItems()
-        let urls = NSDocumentController.shared.recentDocumentURLs
-        guard !urls.isEmpty else {
-            let item = openRecentMenu.addItem(withTitle: "No Recent Binaries", action: nil, keyEquivalent: "")
+        var entries = store.recentItems.items
+        for url in NSDocumentController.shared.recentDocumentURLs where url.isFileURL {
+            let entry = RecentItem(kind: .binary, path: url.path)
+            if !entries.contains(where: { $0.path == entry.path }) {
+                entries.append(entry)
+            }
+        }
+        guard !entries.isEmpty else {
+            let item = openRecentMenu.addItem(withTitle: "No Recent Items", action: nil, keyEquivalent: "")
             item.isEnabled = false
             return
         }
 
-        for url in urls.prefix(10) {
+        for entry in entries.prefix(RecentItems.limit) {
             let item = openRecentMenu.addItem(
-                withTitle: url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent,
-                action: #selector(openRecentDocument(_:)),
+                withTitle: entry.menuTitle.isEmpty ? entry.path : entry.menuTitle,
+                action: #selector(openRecentItem(_:)),
                 keyEquivalent: ""
             )
-            item.representedObject = url
+            item.representedObject = entry
             item.target = self
-            item.toolTip = url.path
+            item.toolTip = entry.path
         }
 
         openRecentMenu.addItem(.separator())
         let clear = openRecentMenu.addItem(
             withTitle: "Clear Menu",
-            action: #selector(NSDocumentController.clearRecentDocuments(_:)),
+            action: #selector(clearRecentItems(_:)),
             keyEquivalent: ""
         )
-        clear.target = NSDocumentController.shared
+        clear.target = self
     }
 
     private func editMenu() -> NSMenu {
@@ -761,7 +788,22 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         window.toolbarStyle = .unified
         window.contentViewController = NSHostingController(rootView: rootView)
         recenter(window)
+        // The frame of the last launch comes back, and AppKit keeps the
+        // frame in the defaults when it changes (MAC-F12).
+        _ = window.setFrameUsingName(Self.mainWindowFrameName)
+        _ = window.setFrameAutosaveName(Self.mainWindowFrameName)
         return NSWindowController(window: window)
+    }
+
+    /// Reopens the last session once, at launch, unless a file opened
+    /// the app (MAC-F12).
+    private func restoreLastSessionIfNeeded() {
+        guard !decidedLastSession else {
+            return
+        }
+        decidedLastSession = true
+        let openedFile = openedLaunchFile || openedFileBeforeRestore
+        Task { await store.restoreSessionAtLaunch(openedFile: openedFile) }
     }
 
     private func openLaunchFileIfNeeded() {
