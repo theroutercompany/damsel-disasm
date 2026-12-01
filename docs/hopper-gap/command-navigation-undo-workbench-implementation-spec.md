@@ -136,6 +136,9 @@ Current strengths:
   Find Next, and Find Previous.
 - Navigate menu supports Toggle Bookmark, Rename Bookmark, Next Bookmark,
   and Previous Bookmark.
+- View menu supports Split Listing and Pseudocode and Show Symbol Labels.
+  Show Symbol Labels shows or hides the label lines of the listing and has
+  no shortcut.
 - Help menu supports Copy Diagnostics.
 - Edit menu exposes generic Undo and Redo selectors plus copy commands.
 - Menu validation gates some commands through `WorkbenchStore` state.
