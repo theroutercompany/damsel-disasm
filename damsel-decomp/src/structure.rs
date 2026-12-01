@@ -320,6 +320,10 @@ pub fn find_diamonds(function: &IrFunction) -> Vec<Diamond> {
         else {
             continue;
         };
+        // One block for both ways is not an if/else.
+        if then_id == else_id {
+            continue;
+        }
         let (Some(then_block), Some(else_block)) = (block(*then_id), block(*else_id)) else {
             continue;
         };
