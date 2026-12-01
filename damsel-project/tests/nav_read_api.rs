@@ -2,7 +2,7 @@
 //! strings by cursor, opening an index only when it is ready, and the key
 //! of the state an index was built from.
 
-use damsel_project::nav::{self, NameKind, NavStatus};
+use damsel_project::nav::{self, NameKind, NavStatus, NotReady};
 use damsel_project::{
     AddressSpaceId, AnalysisFact, AnalysisProjectMeta, AnalysisSourceKind, AnnotationKind,
     Confidence, Create, FactKind, FactProvenance, ObjectId, ProjectId, SourceRecord, StoreHandle,
@@ -264,7 +264,10 @@ fn open_fresh_never_builds() {
     let nav_file = db.parent().unwrap().join(nav::NAV_FILE);
 
     // No index: none is made.
-    assert!(nav::open_fresh(&store).unwrap().is_none());
+    assert_eq!(
+        nav::open_fresh(&store).unwrap().err(),
+        Some(NotReady::Missing)
+    );
     assert!(index_files(&db).is_empty());
 
     // A built index opens, and answers.
@@ -297,7 +300,10 @@ fn open_fresh_never_builds() {
     }
     std::fs::write(&nav_file, &old).unwrap();
     let before = index_files(&db);
-    assert!(nav::open_fresh(&store).unwrap().is_none());
+    assert_eq!(
+        nav::open_fresh(&store).unwrap().err(),
+        Some(NotReady::Stale)
+    );
     assert_eq!(index_files(&db), before, "a stale index is left as it is");
 
     // Not a database.
@@ -306,7 +312,10 @@ fn open_fresh_never_builds() {
     }
     std::fs::write(&nav_file, b"this is not a database, it is a note").unwrap();
     let before = index_files(&db);
-    assert!(nav::open_fresh(&store).unwrap().is_none());
+    assert_eq!(
+        nav::open_fresh(&store).unwrap().err(),
+        Some(NotReady::Stale)
+    );
     assert_eq!(index_files(&db), before, "a damaged index is left as it is");
 
     // `open` still repairs it, and then it is fresh.
@@ -328,7 +337,7 @@ fn open_fresh_does_not_wait_for_a_busy_file() {
         .execute_batch("BEGIN EXCLUSIVE; CREATE TABLE held (a);")
         .unwrap();
     let started = Instant::now();
-    assert!(nav::open_fresh(&store).unwrap().is_none());
+    assert_eq!(nav::open_fresh(&store).unwrap().err(), Some(NotReady::Busy));
     assert!(started.elapsed() < Duration::from_secs(5));
     builder.execute_batch("ROLLBACK").unwrap();
 }
