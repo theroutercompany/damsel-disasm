@@ -692,3 +692,64 @@ fn a_table_the_resolver_refuses_uses_no_work_and_a_skipped_module_says_why() {
         report.notes
     );
 }
+
+/// The libc of `Files`, with one symbol name of `name_bytes` bytes.
+struct LongName {
+    files: Files,
+    name_bytes: usize,
+}
+
+impl ModuleLoader for LongName {
+    fn load(&mut self, path: &str, region: &MemoryRegion) -> ModuleFile {
+        let mut file = self.files.load(path, region);
+        if path == LIBC
+            && let Some(image) = file.image.as_mut()
+        {
+            image.symbols = SymbolIndex::from_entries(
+                [(0xecae0, 0x1f7, "n".repeat(self.name_bytes))],
+                [(0x28000, 0x1b0039)],
+            );
+        }
+        file
+    }
+}
+
+#[test]
+fn the_function_names_of_one_report_are_limited_in_all() {
+    // A file can name a function with a name as long as the file: each
+    // thread in that function would hold its own copy of the name.
+    let name_bytes = 1 << 20;
+    let threads: Vec<ThreadSnapshot> = (0..100)
+        .map(|index| waiting_thread(4272 + index, WAITING_AT))
+        .collect();
+    let report = build_report(
+        &taken(MAPS, threads),
+        &mut LongName {
+            files: Files::default(),
+            name_bytes,
+        },
+    );
+    let names: Vec<usize> = report
+        .threads
+        .iter()
+        .filter_map(|thread| thread.place.as_ref()?.function.as_ref()?.name.as_ref())
+        .map(String::len)
+        .collect();
+    let held: usize = names.iter().sum();
+    assert!(held <= 64 << 20, "{held} bytes of names");
+    assert_eq!(names.len(), 64, "names within the limit are kept");
+    // A thread past the limit is still placed, with no name.
+    let last = report.threads[99].place.as_ref().expect("placed");
+    assert_eq!(last.static_address, Some(0xecb3a));
+    let function = last.function.as_ref().expect("the function is still known");
+    assert_eq!(function.name, None);
+    assert_eq!(function.address, 0xecae0);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|note| note.contains("36 function names")),
+        "{:?}",
+        report.notes
+    );
+}
