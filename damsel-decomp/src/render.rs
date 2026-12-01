@@ -368,6 +368,7 @@ impl IrFunction {
 /// The memory operand of a load or store. A known access width shows as
 /// a cast to the accessed type, `*(uint8_t *)(x0 + 0x4)`; an unknown one
 /// keeps the untyped `*(&x0[0x4])` form, as does a typed struct field.
+/// An index scaled by the access width shows as `((uint64_t *)x0)[x1]`.
 fn render_dereference(address: &IrExpr, access: MemAccess) -> String {
     let Some(c_type) = access.c_type() else {
         return format!("*({})", render_expr(address));
@@ -385,6 +386,13 @@ fn render_dereference(address: &IrExpr, access: MemAccess) -> String {
                 format!("*({c_type} *)({base} + {displacement:#x})")
             }
         }
+        // One element per index step: an array subscript says the same.
+        IrExpr::IndexedAddr {
+            base,
+            index,
+            scale,
+            displacement: 0,
+        } if *scale == u64::from(access.bytes) => format!("(({c_type} *){base})[{index}]"),
         _ => format!("*({c_type} *)({})", render_expr(address)),
     }
 }

@@ -64,11 +64,30 @@ fn scaled_index_renders_subscript() {
 fn x86_scaled_index_renders_subscript() {
     // mov eax, [rdi + rcx*4]
     assert_eq!(x86(&[0x8b, 0x04, 0x8f]), "eax = ((uint32_t *)rdi)[rcx];");
-    // mov [rdi + rcx*8], rax
+    // mov [rdi + rcx*8], rbx
     assert_eq!(
-        x86(&[0x48, 0x89, 0x04, 0xcf]),
-        "((uint64_t *)rdi)[rcx] = rax;"
+        x86(&[0x48, 0x89, 0x1c, 0xcf]),
+        "((uint64_t *)rdi)[rcx] = rbx;"
     );
     // mov al, [rdi + rcx]
     assert_eq!(x86(&[0x8a, 0x04, 0x0f]), "al = ((uint8_t *)rdi)[rcx];");
+}
+
+#[test]
+fn other_indexed_forms_keep_pointer_arithmetic() {
+    // ldr w9, [x10, x11]: a byte step with a 4-byte access.
+    assert_eq!(
+        arm64([0x49, 0x69, 0x6b, 0xb8]),
+        "w9 = *(uint32_t *)(&x10[x11]);"
+    );
+    // mov eax, [rdi + rcx*8]: the step is twice the access width.
+    assert_eq!(
+        x86(&[0x8b, 0x04, 0xcf]),
+        "eax = *(uint32_t *)(&rdi[rcx * 0x8]);"
+    );
+    // mov eax, [rdi + rcx*4 + 8]: a displacement.
+    assert_eq!(
+        x86(&[0x8b, 0x44, 0x8f, 0x08]),
+        "eax = *(uint32_t *)(&rdi[rcx * 0x4 + 0x8]);"
+    );
 }
