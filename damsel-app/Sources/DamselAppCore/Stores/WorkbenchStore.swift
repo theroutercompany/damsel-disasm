@@ -96,6 +96,9 @@ public final class WorkbenchStore: ObservableObject {
     private var serverExitedDuringBootstrap = false
     private var loadRequestID = 0
     private var disassemblyRequestID = 0
+    /// The newest decode while it runs, from its first line to its return.
+    /// Other busy work (upload, pseudocode, graph, hex) does not set it.
+    private var runningDecodeID: Int?
     private var symbolSuggestionGeneration = 0
     /// Each running operation holds an ID in `busyOperations` until it ends,
     /// so one operation cannot clear another's busy state.
@@ -804,6 +807,12 @@ public final class WorkbenchStore: ObservableObject {
     public func runDisassembly() async throws -> Bool {
         disassemblyRequestID += 1
         let requestID = disassemblyRequestID
+        runningDecodeID = requestID
+        defer {
+            if runningDecodeID == requestID {
+                runningDecodeID = nil
+            }
+        }
 
         guard loadedImage != nil else {
             bannerMessage = "Load a Mach-O before requesting disassembly."
@@ -952,10 +961,10 @@ public final class WorkbenchStore: ObservableObject {
     @discardableResult
     private func jumpReportingResult(to address: UInt64) async -> Bool {
         // MAC-D22: the listing already shows the address. Selecting the
-        // row keeps the rows before it and needs no request. While another
-        // request runs the jump decodes instead, so it replaces that
-        // request and the newest navigation wins.
-        if !isBusy, let row = disassembly?.instructions.first(where: { $0.address == address }) {
+        // row keeps the rows before it and needs no request. While a
+        // decode runs the jump decodes instead, so it replaces that
+        // decode and the newest navigation wins.
+        if runningDecodeID == nil, let row = disassembly?.instructions.first(where: { $0.address == address }) {
             if !visibleInstructions.contains(where: { $0.address == address }) {
                 // The filter hides the row.
                 clearInstructionFilter()
