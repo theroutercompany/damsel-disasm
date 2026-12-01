@@ -69,6 +69,14 @@ pub(super) fn lift_within_limits(
     Ok(lifted)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread started to load the binary of a project.
+    /// Every load of a project starts in `ServedImage::elf_of_project`,
+    /// which counts it. Only the tests read it.
+    pub(super) static PROJECT_LOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// An image the server holds.
 pub(super) enum ServedImage {
     MachO(Box<BinaryImage>),
@@ -107,7 +115,9 @@ impl ServedImage {
 
     /// The image of a project that was analysed from an ELF file; `None`
     /// for any other project.
-    pub(super) fn elf_of_project(project_dir: &Path) -> Result<Option<Self>, CliRunError> {
+    fn elf_of_project(project_dir: &Path) -> Result<Option<Self>, CliRunError> {
+        #[cfg(test)]
+        PROJECT_LOADS.with(|loads| loads.set(loads.get() + 1));
         let Some(crate::ProjectImageSource::File(target)) =
             crate::project_image_source(project_dir)?
         else {
