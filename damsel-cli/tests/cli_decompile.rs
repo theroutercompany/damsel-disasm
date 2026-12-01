@@ -19,7 +19,50 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn scratch_dir(name: &str) -> PathBuf {
+/// A fresh directory under the system temp directory, removed with
+/// everything in it when the value drops, at the end of the test whether
+/// it passes or fails. It reads as `path`: the directory itself, or a
+/// file in it (see [`Scratch::file`]).
+struct Scratch {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl Scratch {
+    /// The same directory, read as the file `name` in it.
+    fn file(mut self, name: &str) -> Self {
+        self.path = self.dir.join(name);
+        self
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for Scratch {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.path.as_os_str()
+    }
+}
+
+fn scratch_dir(name: &str) -> Scratch {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
@@ -29,7 +72,10 @@ fn scratch_dir(name: &str) -> PathBuf {
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).expect("create scratch dir");
-    dir
+    Scratch {
+        path: dir.clone(),
+        dir,
+    }
 }
 
 fn damsel() -> Command {
@@ -37,9 +83,8 @@ fn damsel() -> Command {
 }
 
 /// Copy a fixture into a fresh directory and analyze it there.
-fn analyzed_fixture(fixture: &str, scratch: &str) -> PathBuf {
-    let dir = scratch_dir(scratch);
-    let target = dir.join(fixture);
+fn analyzed_fixture(fixture: &str, scratch: &str) -> Scratch {
+    let target = scratch_dir(scratch).file(fixture);
     std::fs::copy(repo_root().join("fixtures/bin").join(fixture), &target)
         .unwrap_or_else(|e| panic!("copy {fixture}: {e}"));
     damsel().arg("analyze").arg(&target).assert().success();
@@ -858,7 +903,7 @@ fn section_header(bytes: &[u8], name: &[u8]) -> Option<usize> {
 /// An ELF64 copy of `elf-x86_64-sample` without frame information (the
 /// `.eh_frame` section renamed), with `edit` applied to the `.symtab`
 /// entry at `address` (its value and size fields).
-fn tampered_x86_64(scratch: &str, address: u64, edit: impl Fn(&mut [u8])) -> PathBuf {
+fn tampered_x86_64(scratch: &str, address: u64, edit: impl Fn(&mut [u8])) -> Scratch {
     let mut bytes = std::fs::read(repo_root().join("fixtures/bin/elf-x86_64-sample")).unwrap();
     let eh_frame = section_header(&bytes, b".eh_frame").expect(".eh_frame");
     let shoff = u64::from_le_bytes(bytes[0x28..0x30].try_into().unwrap()) as usize;
@@ -885,8 +930,7 @@ fn tampered_x86_64(scratch: &str, address: u64, edit: impl Fn(&mut [u8])) -> Pat
         .expect("symbol at address");
     edit(&mut bytes[entry + 8..entry + 24]);
 
-    let dir = scratch_dir(scratch);
-    let target = dir.join("elf-x86_64-sample");
+    let target = scratch_dir(scratch).file("elf-x86_64-sample");
     std::fs::write(&target, bytes).unwrap();
     damsel().arg("analyze").arg(&target).assert().success();
     target
