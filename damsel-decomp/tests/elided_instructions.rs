@@ -122,3 +122,44 @@ fn elided_list_is_part_of_the_json_output() {
         serde_json::json!([])
     );
 }
+
+#[test]
+fn elided_instructions_stay_out_of_both_arms_of_a_condition() {
+    let pseudocode = arm64(&[
+        [0x1f, 0x14, 0x00, 0xf1], // cmp x0, #5
+        [0x1f, 0x20, 0x03, 0xd5], // nop
+        [0x80, 0x00, 0x00, 0x54], // b.eq .+16
+        [0x1f, 0x20, 0x03, 0xd5], // nop
+        [0x20, 0x00, 0x80, 0xd2], // mov x0, #1
+        [0x04, 0x00, 0x00, 0x14], // b .+16
+        [0x9f, 0x24, 0x03, 0xd5], // bti j
+        [0x40, 0x00, 0x80, 0xd2], // mov x0, #2
+        [0x01, 0x00, 0x00, 0x14], // b .+4
+        [0xff, 0x23, 0x03, 0xd5], // autibsp
+        [0xc0, 0x03, 0x5f, 0xd6], // ret
+    ]);
+    let lines = body(&pseudocode);
+    assert!(
+        lines.contains(&"x0 = 0x1;") && lines.contains(&"x0 = 0x2;"),
+        "{lines:#?}"
+    );
+    for line in &lines {
+        assert!(
+            !line.contains("_elided") && !line.contains("nop") && !line.contains("bti"),
+            "{lines:#?}"
+        );
+    }
+    let sites: Vec<(u64, String)> = elided(&pseudocode)
+        .into_iter()
+        .map(|(address, mnemonic, _)| (address, mnemonic))
+        .collect();
+    assert_eq!(
+        sites,
+        [
+            (0x1004, "nop".to_string()),
+            (0x100c, "nop".to_string()),
+            (0x1018, "bti".to_string()),
+            (0x1024, "autibsp".to_string()),
+        ]
+    );
+}

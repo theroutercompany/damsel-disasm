@@ -166,6 +166,9 @@ pub fn record_trace(
             break;
         };
         for statement in &block.statements {
+            if crate::ir::elided_instruction(statement).is_some() {
+                continue;
+            }
             if step_count >= step_budget {
                 break 'outer;
             }

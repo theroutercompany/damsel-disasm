@@ -138,6 +138,9 @@ impl Emulator {
                 };
             };
             for statement in &block.statements {
+                if crate::ir::elided_instruction(statement).is_some() {
+                    continue;
+                }
                 if steps >= self.step_budget {
                     return EmulationOutcome::BudgetExhausted {
                         steps,
@@ -212,6 +215,9 @@ impl Emulator {
     }
 
     fn exec_statement(&mut self, statement: &IrStatement) -> Result<(), String> {
+        if crate::ir::elided_instruction(statement).is_some() {
+            return Ok(());
+        }
         match statement {
             IrStatement::Assign {
                 destination,
