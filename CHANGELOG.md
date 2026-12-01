@@ -10,6 +10,12 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- ELF function recovery from the entry point: the entry point of an
+  ELF file is a function seed (`entry_point`) when no symbol or
+  `.eh_frame` entry names it, and the target of a direct call from a
+  recovered function is a function seed (`call_target`) when nothing
+  else covers it. A program with no symbol table and no `.eh_frame`,
+  with or without section headers, now gets functions and bounds.
 - MCP server-side caches (stores, project images, shared-cache sessions)
   and in-process `damsel_decompile` that resolves project names — renames
   included — to addresses; repeated agent decompiles on a cache project

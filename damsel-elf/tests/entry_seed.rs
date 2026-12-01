@@ -34,6 +34,19 @@ const AARCH64_TEXT: [u32; 5] = [
     0x17fffffe, // 401010: b   0x401008
 ];
 
+/// The entry function is last in the file. It calls a function before
+/// it, and that one calls the first function.
+#[rustfmt::skip]
+const X86_64_CALLEES_BEFORE_ENTRY: [u8; 23] = [
+    0xc3,                         // 401000: ret
+    0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+    0xe8, 0xf3, 0xff, 0xff, 0xff, // 401008: call 0x401000
+    0xc3,                         // 40100d: ret
+    0xcc, 0xcc,
+    0xe8, 0xf3, 0xff, 0xff, 0xff, // 401010: call 0x401008
+    0x0f, 0x0b,                   // 401015: ud2
+];
+
 struct Analysis {
     /// start → (end, stop reason) for every stored function bound.
     bounds: BTreeMap<u64, (u64, String)>,
@@ -193,4 +206,67 @@ fn aarch64_stripped_program_gets_its_entry_and_the_function_it_calls() {
 #[test]
 fn aarch64_program_with_no_section_headers_gets_the_same_functions() {
     check_aarch64(false);
+}
+
+#[test]
+fn x86_64_calls_are_followed_through_functions_before_the_entry() {
+    let analysis = analyze(stripped_program(
+        EM_X86_64,
+        TEXT,
+        &X86_64_CALLEES_BEFORE_ENTRY,
+        0x401010,
+        true,
+    ));
+    assert_eq!(
+        analysis.seeds,
+        kinds(&[
+            (0x401000, "call_target"),
+            (0x401008, "call_target"),
+            (0x401010, "entry_point"),
+        ])
+    );
+    assert_eq!(
+        analysis.bounds,
+        BTreeMap::from([
+            bound(0x401000, 0x401001, "return"),
+            bound(0x401008, 0x40100e, "return"),
+            bound(0x401010, 0x401017, "trap"),
+        ])
+    );
+    let mut xrefs = analysis.xrefs;
+    xrefs.sort();
+    assert_eq!(
+        xrefs,
+        vec![
+            (
+                "0x401008".to_string(),
+                "call|to=function:0x401000".to_string()
+            ),
+            (
+                "0x401010".to_string(),
+                "call|to=function:0x401008".to_string()
+            ),
+        ]
+    );
+}
+
+/// A file with a symbol table keeps its seeds: the entry point is a
+/// named function already, and nothing new is found.
+#[test]
+fn a_file_with_symbols_gets_no_new_seed() {
+    use support::synth::{
+        BOUNDS_X86_64_FUNCTIONS, BOUNDS_X86_64_TEXT, BOUNDS_X86_64_VADDR, Extent, code_image,
+    };
+    let analysis = analyze(code_image(
+        EM_X86_64,
+        BOUNDS_X86_64_VADDR,
+        &BOUNDS_X86_64_TEXT,
+        &BOUNDS_X86_64_FUNCTIONS,
+        Extent::Unknown,
+    ));
+    let expected: BTreeMap<u64, Vec<String>> = BOUNDS_X86_64_FUNCTIONS
+        .iter()
+        .map(|(_, start, _)| (*start, vec!["symbol_table".to_string()]))
+        .collect();
+    assert_eq!(analysis.seeds, expected);
 }
