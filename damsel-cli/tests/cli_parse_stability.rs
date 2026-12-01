@@ -411,7 +411,7 @@ batch --inputs inputs --out out extra
 
 # decompile
 decompile project
-decompile project --function function --all --out out --assert reg=value --assert reg=value1
+decompile project --function function --all --out out --assert reg=value --assert reg=value1 --addresses
 # rejected
 decompile
 decompile project --no-such-flag

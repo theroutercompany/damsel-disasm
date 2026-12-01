@@ -272,6 +272,7 @@ fn run(cli: Cli, output_settings: output::OutputSettings) -> Result<CliRunOutcom
             all,
             out,
             r#assert,
+            addresses,
         }) => {
             if all {
                 handle_decompile_all(project, out, &output_settings)?;
@@ -279,7 +280,7 @@ fn run(cli: Cli, output_settings: output::OutputSettings) -> Result<CliRunOutcom
                 let function = function.ok_or_else(|| {
                     CliRunError::invalid_args("decompile requires --function or --all")
                 })?;
-                handle_decompile(project, &function, &r#assert, &output_settings)?;
+                handle_decompile(project, &function, &r#assert, addresses, &output_settings)?;
             }
         }
         Command::Recon(ReconArgs { path }) => {

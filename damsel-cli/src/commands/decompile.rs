@@ -44,34 +44,47 @@ pub(crate) struct DecompiledFunction {
     pub unknown_count: usize,
 }
 
-/// Decompile one function from an already-materialized image (the CLI
-/// loads the image fresh; the MCP server keeps it cached across calls).
-/// Decompile with user type hints applied to the rendering (plan
-/// feature 7, slice 2).
-pub(crate) fn decompile_project_function_with_types(
-    image: &BinaryImage,
-    selector: &str,
-    hints: &damsel_decomp::TypeHints,
-) -> Result<DecompiledFunction, CliRunError> {
-    // v1: apply hints by re-rendering through the typed entry point —
-    // lift once, render twice (typed wins).
-    let request = damsel_core::DisassemblyRequestV2 {
-        target: if let Some(hex) = selector.strip_prefix("0x") {
-            damsel_core::DisassemblyTarget::Address(
-                u64::from_str_radix(hex, 16)
-                    .map_err(|_| CliRunError::invalid_args("bad address"))?,
-            )
-        } else {
-            damsel_core::DisassemblyTarget::Symbol(selector.to_string())
-        },
+/// An engine request for `target` with `limit`, annotations on.
+fn disassembly_request(
+    target: damsel_core::DisassemblyTarget,
+    limit: damsel_core::DisassemblyLimit,
+) -> damsel_core::DisassemblyRequestV2 {
+    damsel_core::DisassemblyRequestV2 {
+        target,
         range: None,
-        limit: damsel_core::DisassemblyLimit::Unlimited,
+        limit,
         options: damsel_core::DisassemblyOptions {
             include_annotations: true,
             include_value_flow: false,
         },
+    }
+}
+
+/// The engine's window for a selector: a `0x` address or a symbol name,
+/// decoded to the end of its section or symbol.
+fn selector_request(selector: &str) -> Result<damsel_core::DisassemblyRequestV2, CliRunError> {
+    let target = if let Some(hex) = selector.strip_prefix("0x") {
+        damsel_core::DisassemblyTarget::Address(
+            u64::from_str_radix(hex, 16).map_err(|_| CliRunError::invalid_args("bad address"))?,
+        )
+    } else {
+        damsel_core::DisassemblyTarget::Symbol(selector.to_string())
     };
-    let result = disassemble_v2(image, &request).map_err(map_macho_error)?;
+    Ok(disassembly_request(
+        target,
+        damsel_core::DisassemblyLimit::Unlimited,
+    ))
+}
+
+/// Disassemble `request`, lift and render it; with `hints`, through the
+/// typed renderer. Returns the start address of the window too.
+fn lift_request(
+    image: &BinaryImage,
+    request: &damsel_core::DisassemblyRequestV2,
+    selector: &str,
+    hints: Option<&damsel_decomp::TypeHints>,
+) -> Result<(DecompiledFunction, u64), CliRunError> {
+    let result = disassemble_v2(image, request).map_err(map_macho_error)?;
     if result.instructions.is_empty() {
         return Err(CliRunError::command(
             "function_not_found",
@@ -79,50 +92,33 @@ pub(crate) fn decompile_project_function_with_types(
         ));
     }
     let function = damsel_decomp::lift_arm64(&result.instructions);
-    let pseudocode = damsel_decomp::render_pseudocode_with_types(&function, Some(selector), hints);
-    Ok(DecompiledFunction {
-        frame: serde_json::to_value(damsel_decomp::analyze_stack_frame(&function))
-            .unwrap_or_default(),
-        pseudocode,
-        unknown_count: function.unknown_count,
-    })
+    let pseudocode = match hints {
+        Some(hints) => {
+            damsel_decomp::render_pseudocode_with_types(&function, Some(selector), hints)
+        }
+        None => damsel_decomp::render_pseudocode(&function, Some(selector)),
+    };
+    Ok((
+        DecompiledFunction {
+            frame: serde_json::to_value(damsel_decomp::analyze_stack_frame(&function))
+                .unwrap_or_default(),
+            unknown_count: function.unknown_count,
+            pseudocode,
+        },
+        result.start_address,
+    ))
 }
 
+/// Decompile one function from an already-materialized image (the
+/// server and the MCP tools; the MCP server keeps the image cached across
+/// calls). The window is the engine's selector window; the CLI's
+/// `decompile` uses the stored function bound instead.
 pub(crate) fn decompile_project_function(
     image: &BinaryImage,
     selector: &str,
 ) -> Result<DecompiledFunction, CliRunError> {
-    let request = damsel_core::DisassemblyRequestV2 {
-        target: if let Some(hex) = selector.strip_prefix("0x") {
-            damsel_core::DisassemblyTarget::Address(
-                u64::from_str_radix(hex, 16)
-                    .map_err(|_| CliRunError::invalid_args("bad address"))?,
-            )
-        } else {
-            damsel_core::DisassemblyTarget::Symbol(selector.to_string())
-        },
-        range: None,
-        limit: damsel_core::DisassemblyLimit::Unlimited,
-        options: damsel_core::DisassemblyOptions {
-            include_annotations: true,
-            include_value_flow: false,
-        },
-    };
-    let result = disassemble_v2(image, &request).map_err(map_macho_error)?;
-    if result.instructions.is_empty() {
-        return Err(CliRunError::command(
-            "function_not_found",
-            selector.to_string(),
-        ));
-    }
-    let function = damsel_decomp::lift_arm64(&result.instructions);
-    let pseudocode = damsel_decomp::render_pseudocode(&function, Some(selector));
-    Ok(DecompiledFunction {
-        frame: serde_json::to_value(damsel_decomp::analyze_stack_frame(&function))
-            .unwrap_or_default(),
-        unknown_count: function.unknown_count,
-        pseudocode,
-    })
+    lift_request(image, &selector_request(selector)?, selector, None)
+        .map(|(decompiled, _)| decompiled)
 }
 
 /// A parsed steering assertion: register = value, optionally pinned at
@@ -219,76 +215,345 @@ pub(crate) struct DecompileArgs {
         help = "Value assertion (steering): pin a register at a site, e.g. x8=0x1000 or x8@0x1004=0x1000; persisted as user_asserted facts"
     )]
     pub(crate) r#assert: Vec<String>,
+    #[arg(
+        long,
+        help = "Prefix each pseudocode line with the address of its first source instruction (text output)"
+    )]
+    pub(crate) addresses: bool,
+}
+
+/// `0xSTART-0xEND|stop=...` of a `function_bound` payload as a window.
+/// An empty or reversed range is not a window.
+fn bound_window(payload: &str) -> Option<(u64, u64)> {
+    let range = payload.split('|').next()?;
+    let (start, end) = range.split_once('-')?;
+    let start = u64::from_str_radix(start.strip_prefix("0x").unwrap_or(start), 16).ok()?;
+    let end = u64::from_str_radix(end.strip_prefix("0x").unwrap_or(end), 16).ok()?;
+    (end > start).then_some((start, end))
+}
+
+/// One function of the project, as the decompile window needs it.
+#[derive(Clone)]
+struct FunctionEntry {
+    address: u64,
+    /// The user's rename, else the smallest symbol-table name.
+    name: Option<String>,
+    /// The stored `function_bound` payload.
+    bound: Option<String>,
+}
+
+/// The project's facts, read once, as a [`damsel_project::ProjectStore`]
+/// for the summary helpers.
+struct ReadFacts<'a> {
+    store: &'a damsel_project::StoreHandle,
+    facts: Vec<damsel_project::AnalysisFact>,
+}
+
+impl damsel_project::ProjectStore for ReadFacts<'_> {
+    fn meta(&self) -> Result<damsel_project::AnalysisProjectMeta, damsel_project::StoreError> {
+        self.store.meta()
+    }
+
+    fn sources(&self) -> Result<Vec<damsel_project::SourceRecord>, damsel_project::StoreError> {
+        self.store.sources()
+    }
+
+    fn facts(&self) -> Result<Vec<damsel_project::AnalysisFact>, damsel_project::StoreError> {
+        Ok(self.facts.clone())
+    }
+
+    fn export_canonical(&self) -> Result<Vec<u8>, damsel_project::StoreError> {
+        self.store.export_canonical()
+    }
+}
+
+/// The project's functions with their stored bounds, from one read of
+/// the store's facts, sorted by address.
+///
+/// The navigation index would answer each lookup with one indexed query,
+/// but it writes a `nav.db` beside `project.db`, which `analyze
+/// --refresh` and `batch` then refuse to delete; the decompile window
+/// does not create it.
+struct FunctionIndex(Vec<FunctionEntry>);
+
+impl FunctionIndex {
+    fn read(store: &damsel_project::StoreHandle) -> Result<Self, CliRunError> {
+        use damsel_project::ProjectStore;
+        let facts = ReadFacts {
+            store,
+            facts: store.facts().map_err(map_store_error)?,
+        };
+        // Of several bounds for one function the widest wins, as in the
+        // navigation index.
+        let mut bounds: std::collections::BTreeMap<u64, (u64, &str)> =
+            std::collections::BTreeMap::new();
+        for fact in &facts.facts {
+            if fact.kind.as_str() != "function_bound" {
+                continue;
+            }
+            let Some(object) = fact.object_id.as_ref().filter(|o| o.kind() == "function") else {
+                continue;
+            };
+            let key = object.key();
+            let Ok(address) = u64::from_str_radix(key.strip_prefix("0x").unwrap_or(key), 16) else {
+                continue;
+            };
+            let width = bound_window(&fact.payload).map_or(0, |(start, end)| end - start);
+            if bounds.get(&address).is_none_or(|(old, _)| width > *old) {
+                bounds.insert(address, (width, fact.payload.as_str()));
+            }
+        }
+        let functions = damsel_project::function_summaries(&facts)
+            .map_err(map_store_error)?
+            .into_iter()
+            .map(|summary| FunctionEntry {
+                address: summary.address,
+                bound: bounds
+                    .get(&summary.address)
+                    .map(|(_, payload)| payload.to_string()),
+                name: summary.name,
+            })
+            .collect();
+        Ok(Self(functions))
+    }
+
+    /// The function that starts at `address`.
+    fn at(&self, address: u64) -> Option<&FunctionEntry> {
+        self.0
+            .binary_search_by_key(&address, |f| f.address)
+            .ok()
+            .map(|index| &self.0[index])
+    }
+
+    /// Functions named `name`, at most two (enough to tell one from many).
+    fn named(&self, name: &str) -> Vec<&FunctionEntry> {
+        self.0
+            .iter()
+            .filter(|f| f.name.as_deref() == Some(name))
+            .take(2)
+            .collect()
+    }
+
+    /// The function whose bound contains `address` (the nearest start).
+    fn containing(&self, address: u64) -> Option<&FunctionEntry> {
+        self.0
+            .iter()
+            .filter(|f| {
+                f.bound
+                    .as_deref()
+                    .and_then(bound_window)
+                    .is_some_and(|(start, end)| start <= address && address < end)
+            })
+            .max_by_key(|f| f.address)
+    }
+
+    /// The typed error for an address that starts no function.
+    fn no_function_at(&self, address: u64) -> CliRunError {
+        let message = match self.containing(address) {
+            Some(function) => format!(
+                "no function starts at {address:#x}; it is inside the function at {:#x}{}",
+                function.address,
+                function
+                    .name
+                    .as_deref()
+                    .map(|name| format!(" ({name})"))
+                    .unwrap_or_default()
+            ),
+            None => format!("no function starts at {address:#x}"),
+        };
+        CliRunError::command("function_not_found", message)
+    }
+}
+
+fn parse_selector_address(selector: &str) -> Result<Option<u64>, CliRunError> {
+    selector
+        .strip_prefix("0x")
+        .map(|hex| {
+            u64::from_str_radix(hex, 16).map_err(|_| CliRunError::invalid_args("bad address"))
+        })
+        .transpose()
+}
+
+/// The stored bound of a function as a window; a missing, empty or
+/// reversed bound is a typed error.
+fn required_window(function: &FunctionEntry) -> Result<(u64, u64), CliRunError> {
+    let payload = function.bound.as_deref().ok_or_else(|| {
+        CliRunError::command(
+            "function_not_found",
+            format!(
+                "function {:#x} has no stored bound; analysis recovered none",
+                function.address
+            ),
+        )
+    })?;
+    bound_window(payload).ok_or_else(|| {
+        CliRunError::command(
+            "function_not_found",
+            format!(
+                "function {:#x} has an empty or malformed stored bound `{payload}`",
+                function.address
+            ),
+        )
+    })
+}
+
+/// Where the Mach-O lift reads its instructions from.
+enum MachoWindow {
+    /// The stored bound of the function.
+    Bound(u64, u64),
+    /// No stored bound: the engine's address window.
+    Address(u64),
+    /// No stored bound: the engine's symbol window.
+    Symbol,
+}
+
+/// Resolve the Mach-O decompile window. An address selector takes the
+/// stored bound that starts there (a function without a bound keeps the
+/// engine's address window); an address that starts no function is a
+/// typed error. A name selector takes the stored bound of the function of
+/// that name when exactly one has one, else the engine's symbol window.
+fn macho_window(
+    image: &BinaryImage,
+    index: &FunctionIndex,
+    selector: &str,
+) -> Result<MachoWindow, CliRunError> {
+    if let Some(address) = parse_selector_address(selector)? {
+        return match index.at(address) {
+            Some(function) => Ok(match function.bound.as_deref().and_then(bound_window) {
+                Some((start, end)) => MachoWindow::Bound(start, end),
+                None => MachoWindow::Address(address),
+            }),
+            None if image.containing_section(address).is_none() => Err(map_macho_error(
+                damsel_macho::MachoError::AddressNotMapped(address),
+            )),
+            None => Err(index.no_function_at(address)),
+        };
+    }
+    match index.named(selector).as_slice() {
+        [function] => Ok(match function.bound.as_deref().and_then(bound_window) {
+            Some((start, end)) => MachoWindow::Bound(start, end),
+            None => MachoWindow::Symbol,
+        }),
+        _ => Ok(MachoWindow::Symbol),
+    }
+}
+
+/// Text rendering of pseudocode lines. `addresses` prefixes each line
+/// with the first source address in one column (lines without one are
+/// indented to match); otherwise `legacy_column` keeps the Mach-O column
+/// of all source addresses, and without it lines print bare.
+fn print_pseudocode_text(
+    pseudocode: &damsel_decomp::Pseudocode,
+    addresses: bool,
+    legacy_column: bool,
+) {
+    if addresses {
+        let first = |line: &damsel_decomp::PseudocodeLine| {
+            line.source_addresses
+                .first()
+                .map(|address| format!("{address:#x}"))
+                .unwrap_or_default()
+        };
+        let width = pseudocode
+            .lines
+            .iter()
+            .map(|line| first(line).len())
+            .max()
+            .unwrap_or(0);
+        for line in &pseudocode.lines {
+            println!("{:<width$}  {}", first(line), line.text);
+        }
+    } else if legacy_column {
+        for line in &pseudocode.lines {
+            let addresses = line
+                .source_addresses
+                .iter()
+                .map(|a| format!("{a:#x}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            println!("{addresses:>10}  {}", line.text);
+        }
+    } else {
+        for line in &pseudocode.lines {
+            println!("{}", line.text);
+        }
+    }
 }
 
 pub(crate) fn handle_decompile(
     project: PathBuf,
     selector: &str,
     assertions: &[String],
+    addresses: bool,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
-    // v1 lift path: Mach-O arm64 via the engine's symbol/addr windows.
-    // Full project-fact-driven lifting (both formats) follows with D2/D4.
+    // v1 lift path: Mach-O arm64 via the engine inside the function's
+    // stored bound. Full project-fact-driven lifting follows with D2/D4.
     let project_dir = resolve_project_dir(&project)?;
-    // ELF path (Wave 6.5): decode via the x86_64 mapper inside the
-    // function's recovered bound; Mach-O keeps the engine path. ELF
-    // projects never carry a cache descriptor.
-    if let Some(ProjectImageSource::File(target)) = project_image_source(&project_dir)? {
-        if is_elf_file(&target) {
-            return handle_decompile_elf(project, selector, output_settings);
-        }
+    // ELF path (Wave 6.5): decode with the decoder of the file's machine
+    // type inside the function's recovered bound. ELF projects never
+    // carry a cache descriptor.
+    if let Some(ProjectImageSource::File(target)) = project_image_source(&project_dir)?
+        && is_elf_file(&target)
+    {
+        return handle_decompile_elf(project, selector, addresses, output_settings);
     }
 
-    let image = load_project_image(&project_dir)?;
-
-    // User types (plan feature 7, slice 2): declared structs bound to
-    // pointer bases refine the pseudocode rendering — `&sp[0x10]`
-    // becomes `sp->field` when a field is declared at that offset.
-    let type_hints = {
-        use damsel_project::{Create, open_store};
-        let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
-        let store = open_store(
-            &project_dir.join("project.db"),
-            Create::Existing,
-            &meta_for_open,
-        )
-        .map_err(map_store_error)?;
-        project_type_hints(&store)?
-    };
-    let typed_decompile = !type_hints.is_empty();
-
-    // Steering (plan feature 9): parse, persist as user_asserted facts
-    // (provenance steer_v1 + actor), and surface the pins in the output.
+    // Steering (plan feature 9): parse every assertion before anything
+    // else, so a malformed one writes nothing.
     let mut parsed_assertions = Vec::new();
     for raw in assertions {
         parsed_assertions.push(parse_assertion(raw)?);
     }
+
+    let image = load_project_image(&project_dir)?;
+    let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
+    let mut store = damsel_project::open_store(
+        &project_dir.join("project.db"),
+        damsel_project::Create::Existing,
+        &meta_for_open,
+    )
+    .map_err(map_store_error)?;
+
+    // User types (plan feature 7, slice 2): declared structs bound to
+    // pointer bases refine the pseudocode rendering — `&sp[0x10]`
+    // becomes `sp->field` when a field is declared at that offset.
+    let type_hints = project_type_hints(&store)?;
+    let typed_decompile = !type_hints.is_empty();
+    let hints = typed_decompile.then_some(&type_hints);
+
+    // Resolve and lift the function first; facts are written only once
+    // that succeeded.
+    let index = FunctionIndex::read(&store)?;
+    let (target, limit) = match macho_window(&image, &index, selector)? {
+        MachoWindow::Bound(start, end) => (
+            damsel_core::DisassemblyTarget::Address(start),
+            damsel_core::DisassemblyLimit::Bytes((end - start) as usize),
+        ),
+        MachoWindow::Address(address) => (
+            damsel_core::DisassemblyTarget::Address(address),
+            damsel_core::DisassemblyLimit::Unlimited,
+        ),
+        MachoWindow::Symbol => (
+            damsel_core::DisassemblyTarget::Symbol(selector.to_string()),
+            damsel_core::DisassemblyLimit::Unlimited,
+        ),
+    };
+    drop(index);
+    let request = disassembly_request(target, limit);
+    let (decompiled, function_address) = lift_request(&image, &request, selector, hints)?;
+
+    // Persist the assertions as user_asserted facts (provenance steer_v1
+    // + actor) and surface the pins in the output.
     let mut steer_note = String::new();
     if !parsed_assertions.is_empty() {
-        use damsel_project::{Create, ProjectStore, open_store};
-        let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
-        let mut store = open_store(
-            &project_dir.join("project.db"),
-            Create::Existing,
-            &meta_for_open,
-        )
-        .map_err(map_store_error)?;
+        use damsel_project::ProjectStore;
         let source_id = store
             .sources()
             .map_err(map_store_error)?
             .first()
             .map(|record| record.source_id)
             .ok_or_else(|| CliRunError::command("project_not_found", "project has no sources"))?;
-        let function_address = if let Some(hex) = selector.strip_prefix("0x") {
-            u64::from_str_radix(hex, 16).unwrap_or_default()
-        } else {
-            damsel_project::function_summaries(&store)
-                .map_err(map_store_error)?
-                .into_iter()
-                .find(|summary| summary.name.as_deref() == Some(selector))
-                .map(|summary| summary.address)
-                .unwrap_or_default()
-        };
         let actor = annotation_actor();
         let written = steering_facts(
             &mut store,
@@ -299,14 +564,9 @@ pub(crate) fn handle_decompile(
         )?;
         steer_note =
             format!(" // steered: {written} assertion(s) persisted (pass steer_v1, actor {actor})");
-        drop(store);
     }
+    drop(store);
 
-    let decompiled = if typed_decompile {
-        decompile_project_function_with_types(&image, selector, &type_hints)?
-    } else {
-        decompile_project_function(&image, selector)?
-    };
     let DecompiledFunction {
         pseudocode,
         frame,
@@ -331,23 +591,7 @@ pub(crate) fn handle_decompile(
         if !steer_note.is_empty() {
             println!("{steer_note}");
         }
-        for line in &pseudocode.lines {
-            let addresses = line
-                .source_addresses
-                .iter()
-                .map(|a| format!("{a:#x}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            println!(
-                "{:>10}  {}",
-                if addresses.is_empty() {
-                    String::new()
-                } else {
-                    addresses
-                },
-                line.text
-            );
-        }
+        print_pseudocode_text(&pseudocode, addresses, true);
     }
     Ok(())
 }
@@ -355,9 +599,11 @@ pub(crate) fn handle_decompile(
 fn handle_decompile_elf(
     project: PathBuf,
     selector: &str,
+    addresses: bool,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
-    use damsel_project::{Create, ProjectStore, TypedStore, open_store};
+    use damsel_core::Architecture;
+    use damsel_project::{Create, open_store};
 
     let project_dir = resolve_project_dir(&project)?;
     let target_path = project_dir
@@ -371,6 +617,8 @@ fn handle_decompile_elf(
             "decompile requires the target binary next to the project",
         ));
     };
+    // The loader takes the architecture from `e_machine` and refuses any
+    // machine other than x86_64 and aarch64 (`unsupported_input`).
     let image = damsel_elf::load(&target_path)
         .map_err(|e| CliRunError::command("unsupported_input", e.to_string()))?;
 
@@ -381,51 +629,39 @@ fn handle_decompile_elf(
         &meta_for_open,
     )
     .map_err(map_store_error)?;
-    let source = store
-        .sources()
-        .map_err(map_store_error)?
-        .first()
-        .ok_or_else(|| CliRunError::command("project_not_found", "no sources"))?
-        .clone();
 
-    // Resolve the function (by name or address) and its bound.
-    let summaries = damsel_project::function_summaries(&store).map_err(map_store_error)?;
-    let summary = summaries
-        .iter()
-        .find(|f| f.name.as_deref() == Some(selector) || format!("{:#x}", f.address) == selector)
-        .ok_or_else(|| CliRunError::command("function_not_found", selector.to_string()))?;
+    // Resolve the function (by name or address) and its stored bound.
+    let index = FunctionIndex::read(&store)?;
+    drop(store);
+    let function = match parse_selector_address(selector) {
+        Ok(Some(address)) => index
+            .at(address)
+            .ok_or_else(|| index.no_function_at(address))?,
+        _ => index
+            .named(selector)
+            .first()
+            .copied()
+            .ok_or_else(|| CliRunError::command("function_not_found", selector.to_string()))?,
+    }
+    .clone();
+    drop(index);
+    let (start, end) = required_window(&function)?;
 
-    let facts = store
-        .facts_for_source(source.source_id)
-        .map_err(map_store_error)?;
-    let bound = facts
-        .iter()
-        .find(|f| {
-            f.kind.as_str() == "function_bound"
-                && f.object_id
-                    .as_ref()
-                    .is_some_and(|o| o.key() == format!("{:#x}", summary.address))
-        })
-        .and_then(|f| {
-            let (range, _) = f.payload.split_once("|stop=")?;
-            let (start, end) = range.split_once('-')?;
-            Some((
-                u64::from_str_radix(start.trim_start_matches("0x"), 16).ok()?,
-                u64::from_str_radix(end.trim_start_matches("0x"), 16).ok()?,
-            ))
-        })
-        .unwrap_or((summary.address, summary.address));
-
-    let length = (bound.1 - bound.0) as usize;
-    let Some(bytes) = image.read_at_vaddr(bound.0, length) else {
+    let length = usize::try_from(end - start)
+        .map_err(|_| CliRunError::command("function_not_found", "function bound too large"))?;
+    let Some(bytes) = image.read_at_vaddr(start, length) else {
         return Err(CliRunError::command(
             "function_not_found",
             "function bytes unreadable",
         ));
     };
-    let instructions = damsel_core::decode_x86_64(bytes, bound.0, None)
+    let instructions = image
+        .decode(bytes, start)
         .map_err(|e| CliRunError::command("engine_error", e.to_string()))?;
-    let function = damsel_decomp::lift_x86_64(&instructions);
+    let function = match image.architecture {
+        Architecture::Arm64 | Architecture::Arm64e => damsel_decomp::lift_arm64(&instructions),
+        Architecture::X86_64 => damsel_decomp::lift_x86_64(&instructions),
+    };
     let pseudocode = damsel_decomp::render_pseudocode(&function, Some(selector));
 
     if output_settings.format == output::OutputFormat::Json {
@@ -436,9 +672,23 @@ fn handle_decompile_elf(
         });
         println!("{}", project_json(value));
     } else {
-        for line in &pseudocode.lines {
-            println!("{}", line.text);
-        }
+        print_pseudocode_text(&pseudocode, addresses, false);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bound_window;
+
+    #[test]
+    fn bound_window_takes_ordered_ranges_only() {
+        assert_eq!(
+            bound_window("0x1000-0x1018|stop=return"),
+            Some((0x1000, 0x1018))
+        );
+        assert_eq!(bound_window("0x1000-0x1000|stop=return"), None);
+        assert_eq!(bound_window("0x1018-0x1000|stop=return"), None);
+        assert_eq!(bound_window("garbage"), None);
+    }
 }

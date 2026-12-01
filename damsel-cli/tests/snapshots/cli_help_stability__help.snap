@@ -810,6 +810,7 @@ Options:
       --pretty               
       --out <OUT>            Output directory for --all (one .pseudo file per function)
       --assert <REG=VALUE>   Value assertion (steering): pin a register at a site, e.g. x8=0x1000 or x8@0x1004=0x1000; persisted as user_asserted facts
+      --addresses            Prefix each pseudocode line with the address of its first source instruction (text output)
   -h, --help                 Print help
 ===== damsel-cli summary --help
 D0 function summary: calls, imports, strings, problems (Wave 6)
