@@ -198,32 +198,18 @@ async fn project_xrefs(
         }
         .into_response();
     };
-    let Ok(facts) = damsel_project::ProjectStore::facts(&store) else {
-        return ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            error: crate::output::ErrorResponse {
-                code: "store_error",
-                message: "failed to read facts".into(),
-                details: None,
-            },
-        }
-        .into_response();
+    // The navigation index answers this from an indexed table. It is
+    // derived data: if it cannot be opened or read, the facts answer.
+    let indexed = damsel_project::nav::open(&store)
+        .and_then(|(nav, _)| indexed_xrefs_to(&nav, to_addr))
+        .ok();
+    let xrefs = match indexed {
+        Some(xrefs) => xrefs,
+        None => match scanned_xrefs_to(&store, to_addr) {
+            Ok(xrefs) => xrefs,
+            Err(_) => return internal_error("store_error", "failed to read facts"),
+        },
     };
-    let xrefs: Vec<_> = facts
-        .iter()
-        .filter(|f| f.kind.as_str() == "xref")
-        .filter_map(|f| {
-            let object = f.object_id.as_ref()?;
-            if object.kind() != "instruction" { return None; }
-            let from = u64::from_str_radix(object.key().trim_start_matches("0x"), 16).ok()?;
-            let (_, target) = f.payload.split_once("|to=")?;
-            let (_, addr) = target.split_once(':')?;
-            let target_addr = u64::from_str_radix(addr.trim_start_matches("0x"), 16).ok()?;
-            if target_addr == to_addr {
-                Some(json!({ "from": format!("{from:#x}"), "kind": f.payload.split('|').next().unwrap_or(""), "to": target }))
-            } else { None }
-        })
-        .collect();
     Json(json!({ "xrefs": xrefs, "count": xrefs.len() })).into_response()
 }
 
@@ -277,6 +263,66 @@ async fn project_decompile(
         }
         .into_response(),
     }
+}
+
+/// Every reference to `to` from an instruction, in instruction order, read
+/// from the navigation index.
+fn indexed_xrefs_to(
+    nav: &damsel_project::nav::Nav,
+    to: u64,
+) -> Result<Vec<serde_json::Value>, damsel_project::StoreError> {
+    const PAGE: usize = 4096;
+    let target = damsel_project::nav::XrefTarget::Address(to);
+    let mut xrefs = Vec::new();
+    let mut after = None;
+    loop {
+        let page = nav.xrefs_to(&target, None, after, PAGE)?;
+        after = page.last().map(|xref| xref.cursor);
+        let full = page.len() == PAGE;
+        xrefs.extend(page.into_iter().map(|xref| {
+            json!({
+                "from": format!("{:#x}", xref.from),
+                "kind": xref.kind,
+                "to": xref.target,
+            })
+        }));
+        if !full {
+            return Ok(xrefs);
+        }
+    }
+}
+
+/// The same answer as [`indexed_xrefs_to`], from the `xref` facts.
+fn scanned_xrefs_to(
+    store: &damsel_project::StoreHandle,
+    to: u64,
+) -> Result<Vec<serde_json::Value>, damsel_project::StoreError> {
+    let facts = damsel_project::ProjectStore::facts_of_kinds(store, &["xref"])?;
+    let mut xrefs: Vec<(u64, serde_json::Value)> = facts
+        .iter()
+        .filter_map(|f| {
+            let object = f.object_id.as_ref()?;
+            if object.kind() != "instruction" {
+                return None;
+            }
+            let from = u64::from_str_radix(object.key().trim_start_matches("0x"), 16).ok()?;
+            let (_, target) = f.payload.split_once("|to=")?;
+            let (_, addr) = target.split_once(':')?;
+            let target_addr = u64::from_str_radix(addr.trim_start_matches("0x"), 16).ok()?;
+            (target_addr == to).then(|| {
+                (
+                    from,
+                    json!({
+                        "from": format!("{from:#x}"),
+                        "kind": f.payload.split('|').next().unwrap_or(""),
+                        "to": target,
+                    }),
+                )
+            })
+        })
+        .collect();
+    xrefs.sort_by_key(|(from, _)| *from);
+    Ok(xrefs.into_iter().map(|(_, xref)| xref).collect())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1093,12 +1139,11 @@ async fn project_strings(
     let Ok(store) = damsel_project::open_store(&db, damsel_project::Create::Existing, &meta) else {
         return unknown_project().into_response();
     };
-    let Ok(facts) = damsel_project::ProjectStore::facts(&store) else {
+    let Ok(facts) = damsel_project::ProjectStore::facts_of_kinds(&store, &["string"]) else {
         return internal_error("store_error", "failed to read facts");
     };
     let strings: Vec<_> = facts
         .iter()
-        .filter(|f| f.kind.as_str() == "string")
         .filter_map(|f| {
             let object = f.object_id.as_ref()?;
             let address = u64::from_str_radix(object.key().trim_start_matches("0x"), 16).ok()?;
