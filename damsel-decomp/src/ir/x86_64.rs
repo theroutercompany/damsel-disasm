@@ -207,10 +207,7 @@ fn lift_instruction(
 
     // An operand under a relocation the loader did not apply is a
     // placeholder: neither its displacement nor its immediate is a value.
-    if instruction.annotations.iter().any(|annotation| {
-        matches!(annotation, damsel_core::Annotation::Relocation { kind, .. }
-            if kind == damsel_core::UNAPPLIED_RELOCATION)
-    }) {
+    if super::holds_unapplied_relocation(instruction) {
         return None;
     }
 

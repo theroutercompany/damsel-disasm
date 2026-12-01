@@ -147,7 +147,7 @@ GitHub prerelease conventions:
   an instruction that holds one has no call, branch or data reference
   (a load problem `relocations_unapplied|count=<n>` says how many): a
   call there names no callee, never the instruction its placeholder
-  points at, and x86_64 pseudocode prints the instruction as
+  points at, and the pseudocode (x86_64 and arm64) prints the instruction as
   `/* unknown: <mnemonic> */` and no value read from the placeholder
   (the instruction carries a `relocation` annotation of kind
   `unapplied`). An absolute symbol keeps its value and is no function
