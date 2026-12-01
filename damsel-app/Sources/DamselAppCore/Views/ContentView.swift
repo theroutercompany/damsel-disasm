@@ -252,6 +252,19 @@ public struct ContentView: View {
             Task { await store.selectBookmark(.next) }
         case .previousBookmark:
             Task { await store.selectBookmark(.previous) }
+        case .undoAnnotation:
+            Task { await store.undoAnnotation() }
+        case .redoAnnotation:
+            Task { await store.redoAnnotation() }
+        case .renameFunction:
+            // The palette sheet closes first, then the prompt opens.
+            DispatchQueue.main.async {
+                FunctionNotePrompt.renameFunctionOfSelection(in: store)
+            }
+        case .editFunctionComment:
+            DispatchQueue.main.async {
+                FunctionNotePrompt.editCommentOfSelection(in: store)
+            }
         }
     }
 

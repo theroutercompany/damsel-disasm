@@ -141,7 +141,11 @@ Current strengths:
   Show Symbol Labels shows or hides the label lines of the listing and has
   no shortcut.
 - Help menu supports Copy Diagnostics.
-- Edit menu exposes generic Undo and Redo selectors plus copy commands.
+- Edit menu supports Undo, Redo, the copy commands, Rename Function, and
+  Edit Comment. Rename Function and Edit Comment act on the function that
+  holds the selected instruction, need an open project, and have no
+  shortcut. Undo and Redo act on the renames and comments of the open
+  project. While a text field is edited they act on the typed text.
 - Menu validation gates some commands through `WorkbenchStore` state.
 - `InstructionSurfaceView` listens for notification-based focus and clear
   filter commands.
@@ -853,6 +857,7 @@ The current app has only a few shortcuts:
 
 - Command-O for Open Binary
 - Shift-Command-O for Open Project
+- Command-Z for Undo and Shift-Command-Z for Redo
 - Command-Return for Disassemble
 - Command-R for Refresh Disassembly
 - Command-period for Cancel Analysis

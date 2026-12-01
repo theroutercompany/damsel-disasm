@@ -56,9 +56,9 @@ fn snapshot_of_this_process_lists_its_regions_and_a_parked_thread() {
             .threads
             .iter()
             .find(|thread| thread.name == "observe-parked")
-            // The state and the system call are read from two files,
-            // one after the other: a thread that goes to sleep in
-            // between is seen running in one and waiting in the other.
+            // The state and the system call are read from two files in
+            // turn; wait for a snapshot in which both show the thread
+            // parked.
             .filter(|thread| thread.state == ThreadState::Sleeping)
             .filter(|thread| matches!(thread.activity, ThreadActivity::InSyscall(_)))
             .cloned();
