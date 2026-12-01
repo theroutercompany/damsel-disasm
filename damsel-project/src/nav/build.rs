@@ -162,6 +162,20 @@ fn is_user_annotation(kind: &str, confidence: &str, pass: &str) -> bool {
     kind == ANNOTATION_FACT_KIND && confidence == "user_asserted" && pass == ANNOTATION_PASS
 }
 
+/// A value no other build has: the time, the process and a count.
+fn build_token() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static BUILDS: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    format!(
+        "{nanos:x}-{:x}-{:x}",
+        std::process::id(),
+        BUILDS.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 /// Fill `nav` from `project`. Runs inside the caller's transaction on
 /// `nav`; the caller holds one read snapshot of `project`.
 pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result<(), StoreError> {
@@ -493,6 +507,12 @@ pub(super) fn build(project: &Connection, nav: &Connection, key: &str) -> Result
     nav.execute(
         "INSERT INTO nav_meta (key, value) VALUES ('key', ?1)",
         [key],
+    )?;
+    // Row ids and their order belong to one build: a rebuild of the same
+    // project state may number the names differently.
+    nav.execute(
+        "INSERT INTO nav_meta (key, value) VALUES ('built', ?1)",
+        [build_token()],
     )?;
     // A build joins every spelling of a function's address; a patch reads
     // one object. With another spelling in the project, patches are off.
