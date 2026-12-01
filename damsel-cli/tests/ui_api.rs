@@ -2511,6 +2511,8 @@ fn ui_symbols_fuzzy_mach_o() {
         indexed[1]
     );
     assert_eq!(indexed[1]["total"], 2, "{}", indexed[1]);
+    assert_eq!(indexed[1]["truncated"], false, "{}", indexed[1]);
+    assert_eq!(answer["truncated"], false, "{answer}");
     project.remove_index();
     assert_eq!(answers(), indexed, "no index");
     assert!(

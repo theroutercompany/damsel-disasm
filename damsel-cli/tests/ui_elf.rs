@@ -1566,7 +1566,22 @@ fn fuzzy_rows(answer: &Value, member: &str) -> Vec<(String, i64, Value)> {
         );
     }
     assert_eq!(answer["count"], rows.len(), "{answer}");
+    // Every name was read: the cap on names read is far above these.
+    assert_eq!(answer["truncated"], false, "{answer}");
     rows
+}
+
+/// The status and the body of a GET, as the bytes the server sent.
+fn get_text(server: &UiServer, path: &str) -> (u16, String) {
+    let response = server
+        .client()
+        .get(format!("{}{path}", server.base_url))
+        .send()
+        .expect("get request");
+    (
+        response.status().as_u16(),
+        response.text().expect("a text body"),
+    )
 }
 
 /// `symbols?mode=fuzzy` ranks names by a subsequence score: the exact
@@ -1634,9 +1649,9 @@ fn elf_symbols_fuzzy_rank_and_ranges() {
 }
 
 /// `limit` is 50 by default and at most 500 in fuzzy mode; an empty
-/// query, or one that is not UTF-8, has no results; a query over 128
-/// characters, an unknown mode and a bad `limit` are refused with 400,
-/// never a 500.
+/// query has no results; a query over 128 characters, one that is not
+/// UTF-8, an unknown mode and a bad `limit` are refused with 400, never
+/// a 500.
 #[test]
 fn elf_symbols_fuzzy_limits_and_hostile_queries() {
     let server = UiServer::spawn(&[]);
@@ -1676,8 +1691,6 @@ fn elf_symbols_fuzzy_limits_and_hostile_queries() {
         "q=%20%20&mode=fuzzy".to_string(),
         "q=%00&mode=fuzzy".to_string(),
         "q=%25&mode=fuzzy".to_string(),
-        // A byte that is not UTF-8 decodes as U+FFFD, which no name has.
-        "q=%FF&mode=fuzzy".to_string(),
         format!("q={longest}&mode=fuzzy"),
     ] {
         let (status, answer) = server.get(&route(&query));
@@ -1689,6 +1702,11 @@ fn elf_symbols_fuzzy_limits_and_hostile_queries() {
         format!("q={longest}a&mode=fuzzy"),
         format!("q={}&mode=fuzzy", "m".repeat(20_000)),
         "q=mlc&mode=bogus".to_string(),
+        // Bytes that are not UTF-8: a lone byte, a cut sequence, and one
+        // in a parameter the route does not read.
+        "q=%FF&mode=fuzzy".to_string(),
+        "q=ml%C3&mode=fuzzy".to_string(),
+        "q=mlc&mode=fuzzy&other=%FF".to_string(),
     ] {
         let (status, answer) = server.get(&route(&query));
         assert_eq!(status, 400, "{query}: {answer}");
@@ -1699,6 +1717,100 @@ fn elf_symbols_fuzzy_limits_and_hostile_queries() {
         status_of(&server, &route("q=mlc&mode=fuzzy&limit=many")),
         400
     );
+    // The default mode still reads such a query as U+FFFD, which no name
+    // has.
+    let (status, body) = get_text(&server, &route("q=%FF"));
+    assert_eq!((status, body.as_str()), (200, r#"{"symbols":[]}"#));
+}
+
+/// The ranges count Unicode scalar values: not bytes and not UTF-16 code
+/// units. `𝔵` (U+1D535) is one scalar value, two UTF-16 units and four
+/// bytes; `日` and `本` are one scalar value and three bytes each.
+#[test]
+fn elf_symbols_fuzzy_ranges_count_scalar_values() {
+    let server = UiServer::spawn(&[]);
+    let (status, image) = server.upload("wide.so", fuzzy_elf(&["日本_mlc", "𝔵_mlc", "𝔵m𝔵lc"]));
+    assert_eq!(status, 200, "{image}");
+    let image_id = image["imageId"].as_str().expect("image id");
+    let (status, answer) = server.get(&format!("/api/images/{image_id}/symbols?q=mlc&mode=fuzzy"));
+    assert_eq!(status, 200, "{answer}");
+    let rows: Vec<(String, Value)> = fuzzy_rows(&answer, "symbols")
+        .into_iter()
+        .map(|row| (row.0, row.2))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            // UTF-16 units would give [3, 6], bytes [5, 8].
+            ("𝔵_mlc".to_string(), json!([[2, 5]])),
+            ("日本_mlc".to_string(), json!([[3, 6]])),
+            ("𝔵m𝔵lc".to_string(), json!([[1, 2], [3, 5]])),
+        ],
+        "{answer}"
+    );
+    // A query character outside the BMP matches, percent-encoded.
+    let (status, answer) = server.get(&format!(
+        "/api/images/{image_id}/symbols?q=%F0%9D%94%B5_&mode=fuzzy"
+    ));
+    assert_eq!(status, 200, "{answer}");
+    let rows = fuzzy_rows(&answer, "symbols");
+    assert_eq!(rows.len(), 1, "{answer}");
+    assert_eq!(rows[0].0, "𝔵_mlc", "{answer}");
+    assert_eq!(rows[0].2, json!([[0, 2]]), "{answer}");
+}
+
+/// Without `mode=fuzzy` both routes send the bytes they sent before the
+/// mode existed: the same members in the same order, no `mode`, no
+/// scores. `mode=substring` names the default.
+#[test]
+fn elf_default_search_bytes_unchanged_by_fuzzy_mode() {
+    let scratch = Scratch::new("fuzzy-default");
+    let bytes = fuzzy_elf(&FUZZY_NAMES);
+    let project = scratch.analyze("fuzzy.so", &bytes);
+    let server = UiServer::spawn(&[]);
+    let (status, image) = server.upload("fuzzy.so", bytes);
+    assert_eq!(status, 200, "{image}");
+    let image_id = image["imageId"].as_str().expect("image id");
+    let id = encode_segment(&project.canonicalize().expect("project path"));
+
+    let symbols = r#"{"symbols":["mlc","mlc_init","café_mlc"]}"#;
+    let search = concat!(
+        r#"{"count":3,"results":["#,
+        r#"{"address":"0x10003","kind":"function","name":"café_mlc"},"#,
+        r#"{"address":"0x10004","kind":"function","name":"mlc_init"},"#,
+        r#"{"address":"0x10005","kind":"function","name":"mlc"}]}"#,
+    );
+    for (path, expected) in [
+        (format!("/api/images/{image_id}/symbols?q=mlc"), symbols),
+        (
+            format!("/api/images/{image_id}/symbols?q=mlc&mode=substring"),
+            symbols,
+        ),
+        (
+            format!("/api/images/{image_id}/symbols?q=MLC&limit=2"),
+            r#"{"symbols":["mlc","mlc_init"]}"#,
+        ),
+        (
+            format!("/api/images/{image_id}/symbols?q="),
+            r#"{"symbols":[]}"#,
+        ),
+        (format!("/api/projects/{id}/search?q=mlc"), search),
+        (
+            format!("/api/projects/{id}/search?q=mlc&mode=substring"),
+            search,
+        ),
+        (
+            format!("/api/projects/{id}/search?q=mlc&limit=many"),
+            search,
+        ),
+        (
+            format!("/api/projects/{id}/search?q=%FF"),
+            r#"{"count":0,"results":[]}"#,
+        ),
+    ] {
+        let (status, body) = get_text(&server, &path);
+        assert_eq!((status, body.as_str()), (200, expected), "{path}");
+    }
 }
 
 /// The project search route in fuzzy mode: the functions of an ELF
@@ -1800,7 +1912,7 @@ fn elf_project_fuzzy_search_same_in_every_index_state() {
         (format!("q={}&mode=fuzzy", "a".repeat(129)), 400),
         ("q=mlc&mode=bogus".to_string(), 400),
         ("q=mlc&mode=fuzzy&limit=many".to_string(), 400),
-        ("q=%FF&mode=fuzzy".to_string(), 200),
+        ("q=%FF&mode=fuzzy".to_string(), 400),
         ("q=&mode=fuzzy".to_string(), 200),
         ("mode=fuzzy".to_string(), 200),
     ] {
