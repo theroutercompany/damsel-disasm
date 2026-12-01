@@ -299,7 +299,10 @@ pub fn summarize(function: &IrFunction) -> IntraSummary {
         for statement in &block.statements {
             if let IrStatement::Call { target, site } = statement {
                 match target {
-                    IrCallTarget::Function(callee) => {
+                    IrCallTarget::Function(callee)
+                    | IrCallTarget::Named {
+                        address: callee, ..
+                    } => {
                         summary.call_transfers.push((
                             *site,
                             *callee,

@@ -84,6 +84,85 @@ pub enum IrCallTarget {
     /// Indirect call through a register (arm64 `blr` family).
     Register(String),
     Unknown(String),
+    /// Direct call whose callee the disassembly names.
+    Named {
+        address: u64,
+        name: String,
+    },
+}
+
+/// Target of a direct call to `address`: named when a stub reference or
+/// a target-symbol annotation of the calling instruction names exactly
+/// that address, by address otherwise.
+pub(crate) fn direct_call_target(
+    instruction: &damsel_core::DecodedInstruction,
+    address: u64,
+) -> IrCallTarget {
+    match callee_name(instruction, address) {
+        Some(name) => IrCallTarget::Named { address, name },
+        None => IrCallTarget::Function(address),
+    }
+}
+
+fn callee_name(instruction: &damsel_core::DecodedInstruction, address: u64) -> Option<String> {
+    let stub = instruction.references.iter().find_map(|r| match r {
+        damsel_core::Reference::Stub {
+            stub_address,
+            section,
+            name: Some(name),
+            ..
+        } if *stub_address == address => {
+            // Mach-O prefixes C names with one underscore; its section
+            // names start with two. Other formats keep the name as is.
+            let mach_o = section.as_deref().is_some_and(|s| s.starts_with("__"));
+            Some((name.as_str(), mach_o))
+        }
+        _ => None,
+    });
+    let symbol = instruction.annotations.iter().find_map(|a| match a {
+        damsel_core::Annotation::TargetSymbol {
+            address: symbol_address,
+            name,
+        } if *symbol_address == address => Some(name.as_str()),
+        _ => None,
+    });
+    match (stub, symbol) {
+        // The stub tables and the symbol table name the same address
+        // differently: neither is printed.
+        (Some((import, _)), Some(symbol)) if import != symbol => None,
+        (Some((import, mach_o)), _) => {
+            let c_name = import
+                .strip_prefix('_')
+                .filter(|c_name| mach_o && printable_callee_name(c_name));
+            c_name
+                .or(printable_callee_name(import).then_some(import))
+                .map(str::to_string)
+        }
+        (None, Some(symbol)) => printable_callee_name(symbol).then(|| symbol.to_string()),
+        (None, None) => None,
+    }
+}
+
+/// Words that would read as a statement of the pseudocode, not as a call.
+const CALLEE_KEYWORDS: &[&str] = &[
+    "break", "case", "continue", "default", "do", "else", "fn", "for", "goto", "if", "return",
+    "sizeof", "switch", "while",
+];
+
+/// Symbol names come from the analysed file. Only a name that reads as
+/// one identifier is printed as a callee, and never one in the form the
+/// renderer uses for calls it could not name.
+fn printable_callee_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 512
+        && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && !CALLEE_KEYWORDS.contains(&name)
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.' | '@'))
+        && !["sub_", "call_via_", "call_unknown", "objc:"]
+            .iter()
+            .any(|reserved| name.starts_with(reserved))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
