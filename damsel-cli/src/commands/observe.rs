@@ -129,11 +129,14 @@ fn owned_by(path: &Path, uid: Option<u32>) -> bool {
 }
 
 /// Whether no user but `uid` and root can change what `dir` names: `dir`
-/// is absolute, and every directory from the root down to it is a
-/// directory (not a link), belongs to one of them and is writable by
-/// no one else, unless it is sticky
-/// (`/tmp`), where others may add entries but not rename or remove one
-/// of theirs. A project is opened by its path some time after it was
+/// is absolute and in plain form, and every directory from the root
+/// down to it is a directory (not a link), belongs to one of them and
+/// is writable by no one else. Two exceptions: a directory on the way
+/// that is sticky (`/tmp`), where others may add entries but not rename
+/// or remove ours; and a directory of a user other than root, without
+/// an ACL, that only the user's private group can write (umask 002 with
+/// user private groups). The project directory itself is never open to
+/// others. A project is opened by its path some time after it was
 /// looked at; in a directory another user can change, that user could
 /// put another project there in between.
 pub(crate) fn trusted_dir(dir: &Path, uid: Option<u32>) -> bool {
@@ -174,7 +177,15 @@ pub(crate) fn trusted_dir(dir: &Path, uid: Option<u32>) -> bool {
                     return false;
                 }
                 let mode = metadata.mode();
-                let group_ok = mode & 0o020 == 0 || (owner == uid && private_to_user(metadata.gid()));
+                // Root has no private group of a login user: a group-writable
+                // directory of root is one an ACL or an administrator
+                // opened. With an ACL the group bits are its mask, and
+                // the users it names are not in the group.
+                let group_ok = mode & 0o020 == 0
+                    || (uid != 0
+                        && owner == uid
+                        && !has_acl(component)
+                        && private_to_user(metadata.gid()));
                 let closed = group_ok && mode & 0o002 == 0;
                 // Sticky directories (`/tmp`) on the way are fine: others
                 // may add entries there but not rename or remove ours.
@@ -187,6 +198,38 @@ pub(crate) fn trusted_dir(dir: &Path, uid: Option<u32>) -> bool {
     {
         let _ = (dir, uid);
         false
+    }
+}
+
+/// Whether `path` itself (a link is not followed) has an access ACL.
+/// Anything but a clear "no" counts as yes.
+fn has_acl(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return true;
+        };
+        // SAFETY: both strings are NUL-terminated and live for the call;
+        // a null buffer of size 0 asks only for the size.
+        let size = unsafe {
+            libc::lgetxattr(
+                path.as_ptr(),
+                c"system.posix_acl_access".as_ptr(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if size >= 0 {
+            return true;
+        }
+        let error = std::io::Error::last_os_error().raw_os_error();
+        !matches!(error, Some(libc::ENODATA) | Some(libc::ENOTSUP))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        true
     }
 }
 
@@ -212,17 +255,21 @@ pub(crate) fn private_group(gid: u32, uid: u32, passwd: &str, group: &str) -> bo
     else {
         return false;
     };
-    let Some(entry) = entries(group)
-        .into_iter()
-        .find(|fields| fields[2].parse::<u32>() == Ok(gid))
-    else {
+    // Every entry with the number counts: the system takes members
+    // from all of them.
+    let groups = entries(group);
+    let mut named = groups
+        .iter()
+        .filter(|fields| fields[2].parse::<u32>() == Ok(gid))
+        .peekable();
+    if named.peek().is_none() {
         return false;
-    };
-    let no_members = entry[3].trim().is_empty();
+    }
+    let only_the_user = named.all(|entry| entry[0] == user[0] && entry[3].trim().is_empty());
     let others_primary = users.iter().any(|fields| {
         fields[2].parse::<u32>() != Ok(uid) && fields[3].parse::<u32>() == Ok(gid)
     });
-    entry[0] == user[0] && no_members && !others_primary
+    only_the_user && !others_primary
 }
 
 /// The project directory beside the file at `path`, when it holds a
@@ -1001,11 +1048,14 @@ mod tests {
 
         // An ACL shows in the group bits as its mask, and names other
         // users: the private group says nothing about them.
+        #[cfg(target_os = "linux")]
+        assert!(!super::has_acl(&project));
         let acl = std::process::Command::new("setfacl")
             .args(["-m", "u:65534:rwx"])
             .arg(&project)
             .status();
         if acl.is_ok_and(|status| status.success()) {
+            assert!(super::has_acl(&project));
             assert!(!trusted_dir(&project, Some(own)));
         } else {
             eprintln!("skipped the ACL case: setfacl did not run");

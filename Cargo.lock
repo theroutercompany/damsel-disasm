@@ -470,6 +470,7 @@ dependencies = [
  "damsel-project",
  "damsel-recon-catalog",
  "insta",
+ "libc",
  "predicates",
  "regex",
  "regex-syntax",
