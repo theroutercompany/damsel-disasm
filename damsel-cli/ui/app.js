@@ -473,6 +473,15 @@ function buildDisasmRequest() {
   };
 }
 
+// The target kind for the decode that follows an upload. `before` and
+// `after` are the image ids. When another image replaces the loaded one, an
+// address or a symbol typed for the old image says nothing about the new
+// one, so its default section is decoded.
+function targetKindAfterLoad(kind, before, after) {
+  const replaced = before !== null && before !== undefined && before !== after;
+  return replaced ? "section" : kind;
+}
+
 async function loadImage(file) {
   // The decode that follows the upload is a request of its own.
   const payload = await requests.run("uploading", (request) => {
@@ -494,6 +503,7 @@ async function loadImage(file) {
 
   // Loading the same file again keeps the section that was selected.
   const keptSection = file === state.file ? elements.sectionSelect.value : null;
+  const imageBefore = state.imageId;
   state.file = file;
   adoptImage(payload);
 
@@ -513,9 +523,12 @@ async function loadImage(file) {
   if (pending !== null && (await jumpToAddress(pending))) {
     return;
   }
-  if (waited) {
-    // The address target was set for the place that did not open.
-    document.querySelector('input[name="target-kind"][value="section"]').checked = true;
+  const kindNow = document.querySelector('input[name="target-kind"]:checked')?.value;
+  const kind = waited ? "section" : targetKindAfterLoad(kindNow, imageBefore, state.imageId);
+  if (kind !== kindNow) {
+    // The address target was set for a place that did not open, or for
+    // the image that this one replaced.
+    document.querySelector(`input[name="target-kind"][value="${kind}"]`).checked = true;
     updateTargetControls();
   }
   await runDisasm();
@@ -3739,6 +3752,7 @@ export {
   storeFilters,
   tokenizeRendered,
   bytesFromHexRows,
+  targetKindAfterLoad,
   copyText,
   createNavigator,
   createRequestSlot,
