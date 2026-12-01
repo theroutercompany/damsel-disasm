@@ -598,3 +598,28 @@ test("goto_parses_forms", async () => {
   assert.deepEqual(shortcutAction("g"), { action: "goto", prefix: null });
   assert.deepEqual(shortcutAction("g", { typing: true }), { action: null, prefix: null });
 });
+
+test("new_file_opens_its_default_section", async () => {
+  const { targetKindAfterLoad } = await import("../app.js");
+
+  // Another file replaced the one the page had: an address or a symbol
+  // typed for the old file says nothing about the new one.
+  assert.equal(targetKindAfterLoad("address", "a.out", "libfoo.dylib"), "section");
+  assert.equal(targetKindAfterLoad("symbol", "a.out", "libfoo.dylib"), "section");
+  assert.equal(targetKindAfterLoad("section", "a.out", "libfoo.dylib"), "section");
+  // The same file again keeps the target. That holds when the server gave
+  // it a new image id too: the names are compared, not the ids.
+  assert.equal(targetKindAfterLoad("address", "a.out", "a.out"), "address");
+  assert.equal(targetKindAfterLoad("symbol", "a.out", "a.out"), "symbol");
+  // The first file of the page: a target typed before the file is kept.
+  assert.equal(targetKindAfterLoad("address", null, "a.out"), "address");
+  assert.equal(targetKindAfterLoad("symbol", undefined, "a.out"), "symbol");
+  assert.equal(targetKindAfterLoad("address", "", "a.out"), "address");
+  assert.equal(targetKindAfterLoad("section", null, "a.out"), "section");
+
+  // The same rule clears a typed range, also when the target is a section.
+  const { fileReplaced } = await import("../app.js");
+  assert.equal(fileReplaced("a.out", "libfoo.dylib"), true);
+  assert.equal(fileReplaced("a.out", "a.out"), false);
+  assert.equal(fileReplaced(null, "a.out"), false);
+});

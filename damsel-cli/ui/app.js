@@ -72,6 +72,9 @@ const state = {
   entryPoint: null,
   sections: [],
   defaultSection: null,
+  // The name of the last file the page had. It outlives `forgetImage`, so
+  // that the file loaded next can be told from the same file loaded again.
+  lastFileName: null,
   disasm: null,
   selectedInstructionIndex: 0,
   symbolLookupTimer: null,
@@ -479,6 +482,21 @@ function buildDisasmRequest() {
   };
 }
 
+// The target kind for the decode that follows an upload. `before` is the
+// name of the file the page had last, `after` the name of the one loaded
+// now. When another file replaces it, an address or a symbol typed for the
+// old file says nothing about the new one, so its default section is
+// decoded. The same file again keeps its target, also when the server gave
+// it a new image id (it dropped the image, or it is another launch).
+function targetKindAfterLoad(kind, before, after) {
+  return fileReplaced(before, after) ? "section" : kind;
+}
+
+// True if the file named `after` replaces another one, named `before`.
+function fileReplaced(before, after) {
+  return typeof before === "string" && before !== "" && before !== after;
+}
+
 async function loadImage(file) {
   // The decode that follows the upload is a request of its own.
   const payload = await requests.run("uploading", (request) => {
@@ -500,6 +518,7 @@ async function loadImage(file) {
 
   // Loading the same file again keeps the section that was selected.
   const keptSection = file === state.file ? elements.sectionSelect.value : null;
+  const nameBefore = state.lastFileName;
   state.file = file;
   adoptImage(payload);
 
@@ -519,10 +538,18 @@ async function loadImage(file) {
   if (pending !== null && (await jumpToAddress(pending))) {
     return;
   }
-  if (waited) {
-    // The address target was set for the place that did not open.
-    document.querySelector('input[name="target-kind"][value="section"]').checked = true;
+  const kindNow = document.querySelector('input[name="target-kind"]:checked')?.value;
+  const kind = waited ? "section" : targetKindAfterLoad(kindNow, nameBefore, state.fileName);
+  if (kind !== kindNow) {
+    // The address target was set for a place that did not open, or for
+    // the file that this one replaced.
+    document.querySelector(`input[name="target-kind"][value="${kind}"]`).checked = true;
     updateTargetControls();
+  }
+  if (!waited && fileReplaced(nameBefore, state.fileName)) {
+    // The range was typed in addresses of the file that is gone.
+    elements.fromInput.value = "";
+    elements.toInput.value = "";
   }
   await runDisasm();
 }
@@ -556,6 +583,7 @@ function forgetImage() {
 function adoptImage(image) {
   state.imageId = image.imageId;
   state.fileName = image.fileName;
+  state.lastFileName = image.fileName;
   state.architecture = image.architecture;
   state.entryPoint = image.entryPoint;
   state.sections = image.sections || [];
@@ -4023,6 +4051,8 @@ export {
   storeFilters,
   tokenizeRendered,
   bytesFromHexRows,
+  targetKindAfterLoad,
+  fileReplaced,
   expandHex,
   copyText,
   createNavigator,
