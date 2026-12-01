@@ -128,9 +128,10 @@ fn owned_by(path: &Path, uid: Option<u32>) -> bool {
     }
 }
 
-/// Whether no user but `uid` and root can change what `dir` names: every
-/// directory from the root down to it, the links followed, belongs to
-/// one of them and is writable by no one else, unless it is sticky
+/// Whether no user but `uid` and root can change what `dir` names: `dir`
+/// is absolute, and every directory from the root down to it is a
+/// directory (not a link), belongs to one of them and is writable by
+/// no one else, unless it is sticky
 /// (`/tmp`), where others may add entries but not rename or remove one
 /// of theirs. A project is opened by its path some time after it was
 /// looked at; in a directory another user can change, that user could
@@ -142,10 +143,17 @@ pub(crate) fn trusted_dir(dir: &Path, uid: Option<u32>) -> bool {
         let Some(uid) = uid else {
             return false;
         };
-        let Ok(real) = std::fs::canonicalize(dir) else {
+        // The path as given, not looked up again: a link anywhere on it
+        // is not a directory to `symlink_metadata`, so it is refused.
+        // A path with `..` could leave the directories judged.
+        if !dir.is_absolute()
+            || dir
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
             return false;
-        };
-        real.ancestors().all(|component| {
+        }
+        dir.ancestors().all(|component| {
             std::fs::symlink_metadata(component).is_ok_and(|metadata| {
                 let owner_trusted = metadata.uid() == uid || metadata.uid() == 0;
                 let others_write = metadata.mode() & 0o022 != 0;
