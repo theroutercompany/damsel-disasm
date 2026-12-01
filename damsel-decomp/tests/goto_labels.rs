@@ -114,6 +114,19 @@ fn every_goto_has_one_label() {
     );
 }
 
+#[test]
+fn no_label_is_unused() {
+    let pseudocode = render(&FOUR_RETURNS, FOUR_RETURNS_ADDRESS);
+    let targets = goto_targets(&pseudocode, "L_");
+    for label in labels(&pseudocode).keys() {
+        assert!(
+            targets.contains_key(label),
+            "unused label {label:#x} in:\n{}",
+            listing(&pseudocode)
+        );
+    }
+}
+
 /// The label is the line before the first line of the block it names.
 #[test]
 fn label_sits_where_its_block_starts() {
@@ -138,4 +151,22 @@ fn label_sits_where_its_block_starts() {
         seen += 1;
     }
     assert!(seen > 0, "no labels in:\n{}", listing(&pseudocode));
+}
+
+/// A jump out of the function has no block to label. It keeps the
+/// function-style target and gets no label line.
+#[test]
+fn jump_out_of_the_function_keeps_its_target_name() {
+    let pseudocode = render(
+        &[
+            0x7100041f, // cmp  w0, #0x1
+            0x54000040, // b.eq 0x100c
+            0x14000800, // b    0x3008
+            0xd65f03c0, // ret
+        ],
+        0x1000,
+    );
+    let text = listing(&pseudocode);
+    assert!(text.contains("goto sub_3008;"), "{text}");
+    assert!(!text.contains("L_3008"), "{text}");
 }

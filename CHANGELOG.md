@@ -10,6 +10,9 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- Pseudocode labels: a `goto` that stays inside the function reads
+  `goto L_<address>;` and the listing has one `L_<address>:` line where
+  that block starts. A jump out of the function keeps its `sub_` name.
 - MCP server-side caches (stores, project images, shared-cache sessions)
   and in-process `damsel_decompile` that resolves project names — renames
   included — to addresses; repeated agent decompiles on a cache project
