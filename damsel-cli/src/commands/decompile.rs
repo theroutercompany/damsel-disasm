@@ -10,14 +10,50 @@ use damsel_core::BinaryImage;
 use damsel_macho::disassemble_v2;
 use std::path::PathBuf;
 
+/// The project's user types (plan feature 7, slice 2), from facts that
+/// were already read: the same table `TypeTable::from_store` builds, so a
+/// decompile reads the project's facts once.
+fn project_type_table(
+    facts: &ReadFacts<'_>,
+) -> Result<damsel_recon_catalog::types::TypeTable, CliRunError> {
+    use damsel_recon_catalog::types::{StructDecl, TypeTable};
+    let mut table = TypeTable::default();
+    for annotation in damsel_project::list_annotations(facts).map_err(map_store_error)? {
+        if annotation.kind != damsel_project::AnnotationKind::Tag {
+            continue;
+        }
+        if let Some(decl) = StructDecl::parse_payload(&annotation.value) {
+            table.structs.insert(decl.name.clone(), decl);
+            continue;
+        }
+        if let Some((register, struct_name)) = bind_payload(&annotation.value) {
+            table
+                .bindings
+                .insert(register.to_ascii_lowercase(), struct_name);
+        }
+    }
+    Ok(table)
+}
+
+/// `bind|reg=fp|struct=Frame` → `("fp", "Frame")`, the binding payload
+/// `TypeTable::bind` writes.
+fn bind_payload(payload: &str) -> Option<(String, String)> {
+    let mut parts = payload.split('|');
+    if parts.next()? != "bind" {
+        return None;
+    }
+    let register = parts.next()?.strip_prefix("reg=")?.to_string();
+    let struct_name = parts.next()?.strip_prefix("struct=")?.to_string();
+    if register.is_empty() || struct_name.is_empty() {
+        return None;
+    }
+    Some((register, struct_name))
+}
+
 /// Convert a project's type table into renderer hints (plan feature 7,
 /// slice 2): bindings whose struct is declared survive; dangling ones
 /// are dropped, never guessed.
-fn project_type_hints(
-    store: &damsel_project::StoreHandle,
-) -> Result<damsel_decomp::TypeHints, CliRunError> {
-    use damsel_recon_catalog::types::TypeTable;
-    let table = TypeTable::from_store(store).map_err(|e| CliRunError::command("type_error", e))?;
+fn project_type_hints(table: &damsel_recon_catalog::types::TypeTable) -> damsel_decomp::TypeHints {
     let mut hints = damsel_decomp::TypeHints::new();
     for (base, struct_name) in &table.bindings {
         let Some(decl) = table.structs.get(struct_name) else {
@@ -34,7 +70,7 @@ fn project_type_hints(
                 .collect(),
         );
     }
-    Ok(hints)
+    hints
 }
 
 /// Lifted result shared by the CLI renderer and the MCP in-process tool.
@@ -242,11 +278,22 @@ struct FunctionEntry {
     bound: Option<String>,
 }
 
-/// The project's facts, read once, as a [`damsel_project::ProjectStore`]
-/// for the summary helpers.
+/// The project's facts, read once per decompile, as a
+/// [`damsel_project::ProjectStore`] for the summary and annotation
+/// helpers (type hints, function names, bounds).
 struct ReadFacts<'a> {
     store: &'a damsel_project::StoreHandle,
     facts: Vec<damsel_project::AnalysisFact>,
+}
+
+impl<'a> ReadFacts<'a> {
+    fn read(store: &'a damsel_project::StoreHandle) -> Result<Self, CliRunError> {
+        use damsel_project::ProjectStore;
+        Ok(Self {
+            store,
+            facts: store.facts().map_err(map_store_error)?,
+        })
+    }
 }
 
 impl damsel_project::ProjectStore for ReadFacts<'_> {
@@ -267,22 +314,21 @@ impl damsel_project::ProjectStore for ReadFacts<'_> {
     }
 }
 
-/// The project's functions with their stored bounds, from one read of
-/// the store's facts, sorted by address.
+/// The project's functions with their stored bounds, from the facts
+/// read once per decompile, sorted by address, plus every bound start.
 ///
 /// The navigation index would answer each lookup with one indexed query,
 /// but it writes a `nav.db` beside `project.db`, which `analyze
 /// --refresh` and `batch` then refuse to delete; the decompile window
 /// does not create it.
-struct FunctionIndex(Vec<FunctionEntry>);
+struct FunctionIndex {
+    functions: Vec<FunctionEntry>,
+    /// Bound payloads by start address (the widest of several).
+    bounds: std::collections::BTreeMap<u64, String>,
+}
 
 impl FunctionIndex {
-    fn read(store: &damsel_project::StoreHandle) -> Result<Self, CliRunError> {
-        use damsel_project::ProjectStore;
-        let facts = ReadFacts {
-            store,
-            facts: store.facts().map_err(map_store_error)?,
-        };
+    fn read(facts: &ReadFacts<'_>) -> Result<Self, CliRunError> {
         // Of several bounds for one function the widest wins, as in the
         // navigation index.
         let mut bounds: std::collections::BTreeMap<u64, (u64, &str)> =
@@ -303,31 +349,51 @@ impl FunctionIndex {
                 bounds.insert(address, (width, fact.payload.as_str()));
             }
         }
-        let functions = damsel_project::function_summaries(&facts)
+        let bounds: std::collections::BTreeMap<u64, String> = bounds
+            .into_iter()
+            .map(|(address, (_, payload))| (address, payload.to_string()))
+            .collect();
+        let functions = damsel_project::function_summaries(facts)
             .map_err(map_store_error)?
             .into_iter()
             .map(|summary| FunctionEntry {
                 address: summary.address,
-                bound: bounds
-                    .get(&summary.address)
-                    .map(|(_, payload)| payload.to_string()),
+                bound: bounds.get(&summary.address).cloned(),
                 name: summary.name,
             })
             .collect();
-        Ok(Self(functions))
+        Ok(Self { functions, bounds })
     }
 
-    /// The function that starts at `address`.
-    fn at(&self, address: u64) -> Option<&FunctionEntry> {
-        self.0
-            .binary_search_by_key(&address, |f| f.address)
-            .ok()
-            .map(|index| &self.0[index])
+    /// The first function start or bound start above `address`.
+    fn next_start_after(&self, address: u64) -> Option<u64> {
+        let index = self.functions.partition_point(|f| f.address <= address);
+        let function = self.functions.get(index).map(|f| f.address);
+        let bound = self
+            .bounds
+            .range(address.saturating_add(1)..)
+            .next()
+            .map(|(start, _)| *start)
+            .filter(|_| address < u64::MAX);
+        function.into_iter().chain(bound).min()
+    }
+
+    /// The function that starts at `address`: a seeded function, or a
+    /// stored bound that starts there.
+    fn at(&self, address: u64) -> Option<FunctionEntry> {
+        match self.functions.binary_search_by_key(&address, |f| f.address) {
+            Ok(index) => Some(self.functions[index].clone()),
+            Err(_) => self.bounds.get(&address).map(|bound| FunctionEntry {
+                address,
+                name: None,
+                bound: Some(bound.clone()),
+            }),
+        }
     }
 
     /// Functions named `name`, at most two (enough to tell one from many).
     fn named(&self, name: &str) -> Vec<&FunctionEntry> {
-        self.0
+        self.functions
             .iter()
             .filter(|f| f.name.as_deref() == Some(name))
             .take(2)
@@ -336,7 +402,7 @@ impl FunctionIndex {
 
     /// The function whose bound contains `address` (the nearest start).
     fn containing(&self, address: u64) -> Option<&FunctionEntry> {
-        self.0
+        self.functions
             .iter()
             .filter(|f| {
                 f.bound
@@ -399,43 +465,83 @@ fn required_window(function: &FunctionEntry) -> Result<(u64, u64), CliRunError> 
 
 /// Where the Mach-O lift reads its instructions from.
 enum MachoWindow {
-    /// The stored bound of the function.
-    Bound(u64, u64),
-    /// No stored bound: the engine's address window.
-    Address(u64),
-    /// No stored bound: the engine's symbol window.
-    Symbol,
+    /// `start..end` from the stored function data.
+    Range(u64, u64),
+    /// The engine's window for the selector: no function of that name in
+    /// the project, several, or a start outside every section (the engine
+    /// then reports the same error as before).
+    Engine,
 }
 
-/// Resolve the Mach-O decompile window. An address selector takes the
-/// stored bound that starts there (a function without a bound keeps the
-/// engine's address window); an address that starts no function is a
-/// typed error. A name selector takes the stored bound of the function of
-/// that name when exactly one has one, else the engine's symbol window.
+/// Resolve the Mach-O decompile window.
+///
+/// The start is a function start: the function or stored bound that
+/// starts at an address selector (an address that starts none is a typed
+/// error), or the one function of a name selector. The window runs from
+/// there to the larger of the stored bound's end and an upper limit, the
+/// smallest of the end of a symbol at the start (its size, else the next
+/// symbol in its section, as the engine's symbol window), the next
+/// function or bound start, and the section end. Recovery ends a bound at
+/// the last `ret`, so code after it that branches reach (overflow traps)
+/// stays in the window, and the next function never enters it.
 fn macho_window(
     image: &BinaryImage,
     index: &FunctionIndex,
     selector: &str,
 ) -> Result<MachoWindow, CliRunError> {
-    if let Some(address) = parse_selector_address(selector)? {
-        return match index.at(address) {
-            Some(function) => Ok(match function.bound.as_deref().and_then(bound_window) {
-                Some((start, end)) => MachoWindow::Bound(start, end),
-                None => MachoWindow::Address(address),
-            }),
-            None if image.containing_section(address).is_none() => Err(map_macho_error(
-                damsel_macho::MachoError::AddressNotMapped(address),
-            )),
-            None => Err(index.no_function_at(address)),
-        };
+    let function = match parse_selector_address(selector)? {
+        Some(address) => match index.at(address) {
+            Some(function) => function,
+            None if image.containing_section(address).is_none() => {
+                return Err(map_macho_error(damsel_macho::MachoError::AddressNotMapped(
+                    address,
+                )));
+            }
+            None => return Err(index.no_function_at(address)),
+        },
+        None => match index.named(selector).as_slice() {
+            [function] => (*function).clone(),
+            _ => return Ok(MachoWindow::Engine),
+        },
+    };
+    let start = function.address;
+    let Some(section) = image.containing_section(start) else {
+        return Ok(MachoWindow::Engine);
+    };
+    let section_end = section.address.saturating_add(section.size);
+
+    // The engine's symbol window at `start`: the symbol's size, else the
+    // next defined symbol in the section.
+    let mut sized_end = None;
+    let mut next_symbol = None::<u64>;
+    let mut symbol_at_start = false;
+    for symbol in image.symbols() {
+        if !symbol.defined {
+            continue;
+        }
+        if symbol.address == start {
+            symbol_at_start = true;
+            if symbol.size > 0 && (sized_end.is_none() || symbol.name == selector) {
+                sized_end = Some(start.saturating_add(symbol.size));
+            }
+        } else if symbol.address > start && symbol.address < section_end {
+            next_symbol = Some(next_symbol.map_or(symbol.address, |n| n.min(symbol.address)));
+        }
     }
-    match index.named(selector).as_slice() {
-        [function] => Ok(match function.bound.as_deref().and_then(bound_window) {
-            Some((start, end)) => MachoWindow::Bound(start, end),
-            None => MachoWindow::Symbol,
-        }),
-        _ => Ok(MachoWindow::Symbol),
-    }
+    let symbol_end = symbol_at_start.then(|| sized_end.or(next_symbol).unwrap_or(section_end));
+
+    let upper = [symbol_end, index.next_start_after(start), Some(section_end)]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(section_end);
+    let bound_end = function
+        .bound
+        .as_deref()
+        .and_then(bound_window)
+        .map(|(_, end)| end);
+    let end = bound_end.map_or(upper, |bound_end| bound_end.max(upper));
+    Ok(MachoWindow::Range(start, end))
 }
 
 /// Text rendering of pseudocode lines. `addresses` prefixes each line
@@ -518,29 +624,27 @@ pub(crate) fn handle_decompile(
     // User types (plan feature 7, slice 2): declared structs bound to
     // pointer bases refine the pseudocode rendering — `&sp[0x10]`
     // becomes `sp->field` when a field is declared at that offset.
-    let type_hints = project_type_hints(&store)?;
+    // The project's facts are read once and shared by the type hints and
+    // the function lookups.
+    let facts = ReadFacts::read(&store)?;
+    let type_hints = project_type_hints(&project_type_table(&facts)?);
     let typed_decompile = !type_hints.is_empty();
     let hints = typed_decompile.then_some(&type_hints);
 
     // Resolve and lift the function first; facts are written only once
     // that succeeded.
-    let index = FunctionIndex::read(&store)?;
-    let (target, limit) = match macho_window(&image, &index, selector)? {
-        MachoWindow::Bound(start, end) => (
+    let index = FunctionIndex::read(&facts)?;
+    drop(facts);
+    let request = match macho_window(&image, &index, selector)? {
+        MachoWindow::Range(start, end) => disassembly_request(
             damsel_core::DisassemblyTarget::Address(start),
-            damsel_core::DisassemblyLimit::Bytes((end - start) as usize),
+            damsel_core::DisassemblyLimit::Bytes(
+                usize::try_from(end - start).unwrap_or(usize::MAX),
+            ),
         ),
-        MachoWindow::Address(address) => (
-            damsel_core::DisassemblyTarget::Address(address),
-            damsel_core::DisassemblyLimit::Unlimited,
-        ),
-        MachoWindow::Symbol => (
-            damsel_core::DisassemblyTarget::Symbol(selector.to_string()),
-            damsel_core::DisassemblyLimit::Unlimited,
-        ),
+        MachoWindow::Engine => selector_request(selector)?,
     };
     drop(index);
-    let request = disassembly_request(target, limit);
     let (decompiled, function_address) = lift_request(&image, &request, selector, hints)?;
 
     // Persist the assertions as user_asserted facts (provenance steer_v1
@@ -631,7 +735,7 @@ fn handle_decompile_elf(
     .map_err(map_store_error)?;
 
     // Resolve the function (by name or address) and its stored bound.
-    let index = FunctionIndex::read(&store)?;
+    let index = FunctionIndex::read(&ReadFacts::read(&store)?)?;
     drop(store);
     let function = match parse_selector_address(selector) {
         Ok(Some(address)) => index
@@ -640,10 +744,9 @@ fn handle_decompile_elf(
         _ => index
             .named(selector)
             .first()
-            .copied()
+            .map(|function| (*function).clone())
             .ok_or_else(|| CliRunError::command("function_not_found", selector.to_string()))?,
-    }
-    .clone();
+    };
     drop(index);
     let (start, end) = required_window(&function)?;
 
