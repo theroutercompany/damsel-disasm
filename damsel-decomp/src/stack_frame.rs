@@ -13,11 +13,11 @@ use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StackFrameFacts {
-    /// Bytes the first sp-lowering block takes off sp: `sub sp, sp, #N`
-    /// plus pushes and pre-indexed stores (frame allocation).
+    /// Deepest point the first sp-lowering block reaches below its entry
+    /// sp: `sub sp, sp, #N` plus pushes and pre-indexed stores.
     pub frame_size: Option<u64>,
-    /// Bytes the last sp-raising block gives back: `add sp, sp, #N` plus
-    /// pops and post-indexed loads, when present.
+    /// Bytes the last sp-raising block gives back after its last
+    /// lowering: `add sp, sp, #N` plus pops and post-indexed loads.
     pub epilogue_restore: Option<u64>,
     /// Saved registers (fp/lr/x29/x30/x19..x28) stored to sp/fp slots.
     pub saved_registers: Vec<String>,
@@ -34,8 +34,11 @@ pub fn analyze_stack_frame(function: &IrFunction) -> StackFrameFacts {
     for block in &function.blocks {
         // A frame can be set up in steps (a pre-indexed push, then
         // `sub sp`), so the adjustments of one block add up. The first
-        // block that lowers sp gives the frame size, the last block that
-        // raises it the restore.
+        // block that lowers sp gives the frame size: the deepest point
+        // it reaches, so space that is released and taken again counts
+        // once. The last block that raises sp gives the restore: what
+        // it raises after its last lowering.
+        let mut offset: u64 = 0; // bytes below the block's entry sp
         let mut lowered: Option<u64> = None;
         let mut raised: Option<u64> = None;
         for statement in &block.statements {
@@ -58,10 +61,13 @@ pub fn analyze_stack_frame(function: &IrFunction) -> StackFrameFacts {
                             };
                             match op {
                                 IrBinOp::Sub => {
-                                    lowered = Some(lowered.unwrap_or(0).wrapping_add(*amount));
+                                    offset = offset.saturating_add(*amount);
+                                    lowered = Some(lowered.unwrap_or(0).max(offset));
+                                    raised = None;
                                 }
                                 IrBinOp::Add => {
-                                    raised = Some(raised.unwrap_or(0).wrapping_add(*amount));
+                                    offset = offset.saturating_sub(*amount);
+                                    raised = Some(raised.unwrap_or(0).saturating_add(*amount));
                                 }
                                 _ => {}
                             }

@@ -163,6 +163,13 @@ fn emulator_follows_writeback() {
     let frame = analyze_stack_frame(&function);
     assert_eq!(frame.frame_size, Some(0x30));
     assert_eq!(frame.epilogue_restore, Some(0x30));
+
+    // sub sp, sp, #16; add sp, sp, #16, twice: the same 16 bytes are
+    // taken and released, so the frame is 16.
+    let (lower, raise) = ([0xff, 0x43, 0x00, 0xd1], [0xff, 0x43, 0x00, 0x91]);
+    let frame = analyze_stack_frame(&arm64(&[lower, raise, lower, raise]));
+    assert_eq!(frame.frame_size, Some(16));
+    assert_eq!(frame.epilogue_restore, Some(16));
 }
 
 #[test]
