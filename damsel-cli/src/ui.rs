@@ -136,17 +136,6 @@ async fn project_functions(
     let Ok(store) = damsel_project::open_store(&db, damsel_project::Create::Existing, &meta) else {
         return unknown_project().into_response();
     };
-    let Ok(functions) = damsel_project::function_summaries(&store) else {
-        return ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            error: crate::output::ErrorResponse {
-                code: "store_error",
-                message: "failed to list functions".into(),
-                details: None,
-            },
-        }
-        .into_response();
-    };
     let limit = query
         .get("limit")
         .and_then(|v| v.parse::<usize>().ok())
@@ -164,29 +153,27 @@ async fn project_functions(
             let (Some(from), Some(to)) = (parsed(from, 0), parsed(to, u64::MAX)) else {
                 return bad_request("invalid_args", "invalid `from` or `to` address");
             };
-            let first = functions
-                .iter()
-                .map(|f| f.address)
-                .filter(|address| *address <= from)
-                .max()
-                .unwrap_or(from);
-            Some(first..=to)
+            Some(from..=to)
         }
+    };
+    let pattern = query.get("name");
+    // From the navigation index when the project has a fresh one, else
+    // from the facts, with the same rows.
+    let Ok(functions) = damsel_project::list_functions(&store, window, limit, |name| {
+        pattern.is_none_or(|pattern| name.is_some_and(|name| name.contains(pattern.as_str())))
+    }) else {
+        return ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            error: crate::output::ErrorResponse {
+                code: "store_error",
+                message: "failed to list functions".into(),
+                details: None,
+            },
+        }
+        .into_response();
     };
     let filtered: Vec<_> = functions
         .into_iter()
-        .filter(|f| window.as_ref().is_none_or(|window| window.contains(&f.address)))
-        .filter(|f| {
-            query
-                .get("name")
-                .map(|pattern| {
-                    f.name
-                        .as_deref()
-                        .is_some_and(|n| n.contains(pattern.as_str()))
-                })
-                .unwrap_or(true)
-        })
-        .take(limit)
         .map(|f| {
             json!({
                 "address": format!("{:#x}", f.address),
@@ -1731,17 +1718,20 @@ async fn project_search(
     let Ok(store) = damsel_project::open_store(&db, damsel_project::Create::Existing, &meta) else {
         return unknown_project().into_response();
     };
-    let Ok(functions) = damsel_project::function_summaries(&store) else {
+    let limit = query
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50);
+    let needle = q.to_lowercase();
+    // From the navigation index when the project has a fresh one, else
+    // from the facts, with the same rows.
+    let Ok(functions) = damsel_project::list_functions(&store, None, limit, |name| {
+        name.is_some_and(|name| name.to_lowercase().contains(&needle))
+    }) else {
         return internal_error("store_error", "failed to list functions");
     };
     let results: Vec<_> = functions
         .into_iter()
-        .filter(|f| {
-            f.name
-                .as_deref()
-                .is_some_and(|n| n.to_lowercase().contains(&q.to_lowercase()))
-        })
-        .take(query.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(50))
         .map(|f| json!({ "kind": "function", "name": f.name, "address": format!("{:#x}", f.address) }))
         .collect();
     Json(json!({ "results": results, "count": results.len() })).into_response()
