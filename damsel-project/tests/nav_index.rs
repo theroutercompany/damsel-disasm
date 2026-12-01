@@ -680,3 +680,165 @@ fn concurrent_opens_build_once_each_gets_an_index() {
         "one builder, the others find it built"
     );
 }
+
+fn rename(store: &mut StoreHandle, object: &str, name: &str) {
+    put_annotation(
+        store,
+        &ObjectId::parse(object).unwrap(),
+        AnnotationKind::Rename,
+        name,
+        "tester",
+    )
+    .unwrap();
+}
+
+fn name_at(index: &nav::Nav, address: u64) -> Option<String> {
+    index.function_at(address).unwrap().unwrap().name
+}
+
+#[test]
+fn two_writers_queued_behind_a_build_both_reach_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, store) = project(dir.path());
+    drop(nav::open(&store).unwrap());
+    let events = |store: &StoreHandle| list_annotations(store).unwrap().len();
+    let start = events(&store);
+
+    // Hold the index's write lock, as a build in another process does.
+    let lock = rusqlite::Connection::open(db.with_file_name(nav::NAV_FILE)).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let writers: Vec<_> = [("function:0x1000", "first"), ("function:0x1100", "second")]
+        .into_iter()
+        .map(|(object, name)| {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                let mut store = open_store(&db, Create::Existing, &meta()).unwrap();
+                rename(&mut store, object, name);
+            })
+        })
+        .collect();
+    // Both renames commit to the project; both index updates wait.
+    for _ in 0..500 {
+        if events(&store) == start + 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(events(&store), start + 2, "both renames are committed");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    lock.execute_batch("COMMIT").unwrap();
+    drop(lock);
+    for writer in writers {
+        writer.join().unwrap();
+    }
+
+    // Fresh or rebuilt, the index must hold both names.
+    let (index, _) = nav::open(&store).unwrap();
+    assert_eq!(name_at(&index, 0x1000).as_deref(), Some("first"));
+    assert_eq!(name_at(&index, 0x1100).as_deref(), Some("second"));
+}
+
+#[test]
+fn bounds_sharing_a_start_use_the_widest_like_the_call_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, mut store) = project(dir.path());
+    let second = store
+        .add_source(SourceRecord {
+            source_id: 0,
+            kind: AnalysisSourceKind::MachOImage,
+            label: Some("slice".to_string()),
+            content_hash: Some("def".to_string()),
+            parent_source_id: None,
+            address_spaces: vec![AddressSpaceId::new(damsel_project::names::IMAGE_VMADDR)],
+        })
+        .unwrap();
+    // The same function recovered wider in a second source, with a call
+    // in the part only the wider bound covers.
+    put(
+        &mut store,
+        second,
+        "function:0x1000",
+        "function_bound",
+        "0x1000-0x10c0|stop=return",
+    );
+    put(
+        &mut store,
+        second,
+        "instruction:0x10a0",
+        "xref",
+        "call|to=function:0x2500",
+    );
+    let graph = CallGraph::from_facts(&store.facts().unwrap());
+    assert!(graph.callers(0x2500).contains(&0x1000));
+
+    let (index, _) = nav::open(&store).unwrap();
+    assert_eq!(index.function_containing(0x10a0).unwrap(), Some(0x1000));
+    assert_eq!(index.callers(0x2500).unwrap(), graph.callers(0x2500));
+    let callees: Vec<u64> = graph.callees(0x1000).unwrap().iter().copied().collect();
+    assert_eq!(index.callees(0x1000).unwrap(), callees);
+}
+
+#[test]
+fn an_index_built_inside_a_rolled_back_batch_is_not_fresh_afterwards() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, mut store) = project(dir.path());
+    drop(nav::open(&store).unwrap());
+
+    store.begin_batch().unwrap();
+    rename(&mut store, "function:0x1000", "ghost");
+    drop(nav::open(&store).unwrap());
+    store.rollback_batch().unwrap();
+
+    // The next committed write reuses the rolled-back event number.
+    rename(&mut store, "function:0x1100", "kept");
+    let (index, _) = nav::open(&store).unwrap();
+    assert_eq!(name_at(&index, 0x1000).as_deref(), Some("_fn_alloc_00"));
+    assert_eq!(name_at(&index, 0x1100).as_deref(), Some("kept"));
+}
+
+#[test]
+fn a_patch_through_another_spelling_of_the_address_matches_a_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, mut store) = project(dir.path());
+    drop(nav::open(&store).unwrap());
+    let spelled = ObjectId::parse("function:0x01000").unwrap();
+    put_annotation(
+        &mut store,
+        &spelled,
+        AnnotationKind::Rename,
+        "padded",
+        "tester",
+    )
+    .unwrap();
+    assert!(
+        remove_annotation(
+            &mut store,
+            &spelled,
+            AnnotationKind::Rename,
+            "padded",
+            "tester"
+        )
+        .unwrap()
+    );
+    let (index, _) = nav::open(&store).unwrap();
+    let patched = name_at(&index, 0x1000);
+    drop(index);
+    let rebuilt = name_at(&nav::rebuild(&store).unwrap(), 0x1000);
+    assert_eq!(patched, rebuilt);
+    assert_eq!(rebuilt.as_deref(), Some("_fn_alloc_00"));
+}
+
+#[test]
+fn a_nul_in_a_name_query_matches_nothing_without_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, store) = project(dir.path());
+    let (index, _) = nav::open(&store).unwrap();
+    assert!(index.search_names("al\0loc", None, 10).unwrap().is_empty());
+    assert!(
+        index
+            .functions(None, Some("al\0loc"), 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(index.function_count(Some("al\0loc")).unwrap(), 0);
+}
