@@ -667,42 +667,175 @@ fn goto_targets(body: &Value) -> Vec<u64> {
         .collect()
 }
 
+/// The listing of each shape covers its symbol extent and nothing else.
+fn assert_covers_shapes(target: &Path, fixture: &str, shapes: &[ElfShape]) {
+    for &(name, start, size, returns, trap) in shapes {
+        let end = start + size;
+        let body = decompile_json(target, &["--function", name]);
+        let addresses = source_addresses(&body);
+        assert!(
+            addresses.iter().all(|a| (start..end).contains(a)),
+            "{fixture} {name}: a line outside the symbol: {addresses:x?}"
+        );
+        // Every goto stays inside the symbol. The JSON lines carry block
+        // starts, not block ends, and the x86_64 lift does not split a
+        // block at a jump into its middle, so a target may sit inside a
+        // listed block; the `return` count and the trap block show the
+        // listing reaches the end of the symbol.
+        for target in goto_targets(&body) {
+            assert!(
+                (start..end).contains(&target),
+                "{fixture} {name}: goto {target:#x} outside the symbol: {body:#}"
+            );
+        }
+        let return_lines = lines(&body)
+            .iter()
+            .filter(|line| line["text"].as_str().unwrap_or_default().trim() == "return;")
+            .count();
+        assert_eq!(return_lines, returns, "{fixture} {name}: {body:#}");
+        if let Some(trap) = trap {
+            assert!(
+                addresses.contains(&trap),
+                "{fixture} {name}: trap block {trap:#x} missing: {addresses:x?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn elf_window_covers_the_symbol_extent() {
     for (fixture, shapes) in ELF_SHAPES {
         let target = analyzed_fixture(fixture, "elf-extent");
-        for (name, start, size, returns, trap) in shapes {
-            let end = start + size;
-            let body = decompile_json(&target, &["--function", name]);
-            let addresses = source_addresses(&body);
-            assert!(
-                addresses.iter().all(|a| (start..end).contains(a)),
-                "{fixture} {name}: a line outside the symbol: {addresses:x?}"
-            );
-            // Every goto stays inside the symbol. The JSON lines carry block
-            // starts, not block ends, and the x86_64 lift does not split a
-            // block at a jump into its middle, so a target may sit inside a
-            // listed block; the `return` count and the trap block show the
-            // listing reaches the end of the symbol.
-            for target in goto_targets(&body) {
-                assert!(
-                    (start..end).contains(&target),
-                    "{fixture} {name}: goto {target:#x} outside the symbol: {body:#}"
-                );
-            }
-            let return_lines = lines(&body)
-                .iter()
-                .filter(|line| line["text"].as_str().unwrap_or_default().trim() == "return;")
-                .count();
-            assert_eq!(return_lines, returns, "{fixture} {name}: {body:#}");
-            if let Some(trap) = trap {
-                assert!(
-                    addresses.contains(&trap),
-                    "{fixture} {name}: trap block {trap:#x} missing: {addresses:x?}"
-                );
-            }
-        }
+        assert_covers_shapes(&target, fixture, &shapes);
     }
+}
+
+/// Rebuild the project of `target` with the stored bound of the function
+/// at each start replaced by `start..end` (`stop=return`), the bound that
+/// recovery stored before it covered whole functions (projects analyzed
+/// then keep it). The store only inserts facts, so the project is
+/// rebuilt through the store API from its own sources and facts.
+fn with_short_bounds(target: &Path, bounds: &[(u64, u64)]) {
+    use damsel_project::{
+        AnalysisProjectMeta, Create, FactKind, ProjectId, ProjectStore, TypedStore, open_store,
+    };
+    let name = target.file_name().unwrap().to_str().unwrap();
+    let project = target.with_file_name(format!("{name}.damsel"));
+    let probe = AnalysisProjectMeta {
+        project_id: ProjectId::new("probe"),
+        name: name.to_string(),
+        analyzer_version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    let (meta, sources, facts) = {
+        let store = open_store(&project.join("project.db"), Create::Existing, &probe).unwrap();
+        (
+            store.meta().unwrap(),
+            store.sources().unwrap(),
+            store.facts().unwrap(),
+        )
+    };
+    std::fs::remove_dir_all(&project).unwrap();
+    std::fs::create_dir(&project).unwrap();
+    let mut store = open_store(&project.join("project.db"), Create::New, &meta).unwrap();
+    let mut source_ids = std::collections::BTreeMap::new();
+    for source in sources {
+        let old = source.source_id;
+        let parent = source.parent_source_id.map(|id| source_ids[&id]);
+        let new = store
+            .add_source(damsel_project::SourceRecord {
+                parent_source_id: parent,
+                ..source
+            })
+            .unwrap();
+        source_ids.insert(old, new);
+    }
+    let replaced = |fact: &damsel_project::AnalysisFact| {
+        fact.kind.as_str() == "function_bound"
+            && fact
+                .object_id
+                .as_ref()
+                .and_then(|object| {
+                    bounds.iter().find(|(start, _)| {
+                        object.kind() == "function" && object.key() == format!("{start:#x}")
+                    })
+                })
+                .is_some()
+    };
+    let mut written = 0;
+    for mut fact in facts {
+        fact.source_id = source_ids[&fact.source_id];
+        if replaced(&fact) {
+            let key = fact.object_id.as_ref().unwrap().key().to_string();
+            let (start, end) = bounds
+                .iter()
+                .find(|(start, _)| key == format!("{start:#x}"))
+                .unwrap();
+            fact.payload = format!("{start:#x}-{end:#x}|stop=return");
+            fact.kind = FactKind::new("function_bound");
+            written += 1;
+        }
+        store.put_fact(fact).unwrap();
+    }
+    assert!(written >= bounds.len(), "a stored bound per start");
+}
+
+#[test]
+fn elf_window_covers_the_extent_past_a_short_stored_bound() {
+    for (fixture, shapes) in ELF_SHAPES {
+        let target = analyzed_fixture(fixture, "elf-short-bound");
+        let bounds: Vec<(u64, u64)> = shapes
+            .iter()
+            .map(|(_, start, _, _, _)| (*start, start + 4))
+            .collect();
+        with_short_bounds(&target, &bounds);
+        assert_covers_shapes(&target, fixture, &shapes);
+    }
+    // An address past the short bound names its function.
+    let target = analyzed_fixture("elf-x86_64-sample", "elf-short-inside");
+    with_short_bounds(&target, &[(0x20_1390, 0x20_1394)]);
+    let out = decompile_text(&target, &["--function", "0x20139a"]);
+    assert_eq!(error_code(&out), "function_not_found");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("inside the function at 0x201390 (checked_div)"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn macho_window_covers_traps_past_a_short_stored_bound() {
+    let target = analyzed_fixture("swift-sample", "macho-short-bound");
+    let bounds: Vec<(u64, u64)> = SWIFT_TRAPS
+        .iter()
+        .map(|(_, start, _, _)| {
+            let start = u64::from_str_radix(start.trim_start_matches("0x"), 16).unwrap();
+            (start, start + 4)
+        })
+        .collect();
+    with_short_bounds(&target, &bounds);
+    for (name, address, traps, next) in SWIFT_TRAPS {
+        let by_name = decompile_json(&target, &["--function", name]);
+        let addresses = source_addresses(&by_name);
+        for trap in traps {
+            assert!(
+                addresses.contains(trap),
+                "{name}: trap block {trap:#x} missing: {addresses:x?}"
+            );
+        }
+        assert!(
+            addresses.iter().all(|a| *a < next),
+            "{name}: a line of the next function: {addresses:x?}"
+        );
+        let by_address = decompile_json(&target, &["--function", address]);
+        assert_eq!(body_lines(&by_name), body_lines(&by_address), "{name}");
+    }
+    let out = decompile_text(&target, &["--function", "0x10000086c"]);
+    assert_eq!(error_code(&out), "function_not_found");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("inside the function at 0x100000840"),
+        "{stderr}"
+    );
 }
 
 /// File offset of the section header named `name`.
