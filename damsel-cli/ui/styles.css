@@ -1402,3 +1402,38 @@ body[data-density="compact"] #instruction-rows .label-row td {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+/* Bookmarks: a mark beside the address of a bookmarked row, and the list. */
+#instruction-rows tr.is-bookmarked .instruction-address {
+  /* Inside the selection bar at the row's left edge, so both show. */
+  box-shadow: inset 7px 0 0 -3px var(--warning);
+}
+
+.bookmark-item {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+}
+
+.bookmark-item .recent-item {
+  min-width: 0;
+}
+
+.bookmark-remove {
+  flex: none;
+  padding: 2px 8px;
+  border: 0;
+  background: none;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.bookmark-remove:hover,
+.bookmark-remove:focus-visible {
+  color: var(--text-strong);
+}
+
+.bookmark-remove:focus-visible {
+  outline: none;
+  box-shadow: var(--focus);
+}
