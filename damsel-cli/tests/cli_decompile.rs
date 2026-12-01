@@ -689,3 +689,92 @@ fn elf_window_covers_the_symbol_extent() {
         }
     }
 }
+
+/// File offset of the section header named `name`.
+fn section_header(bytes: &[u8], name: &[u8]) -> Option<usize> {
+    let u16_at = |at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
+    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    let shoff = u64_at(0x28) as usize;
+    let shentsize = u16_at(0x3a) as usize;
+    let shnum = u16_at(0x3c) as usize;
+    let names = u64_at(shoff + u16_at(0x3e) as usize * shentsize + 0x18) as usize;
+    (0..shnum)
+        .map(|index| shoff + index * shentsize)
+        .find(|header| {
+            let at = names + u32_at(*header) as usize;
+            bytes[at..].starts_with(name) && bytes[at + name.len()] == 0
+        })
+}
+
+/// An ELF64 copy of `elf-x86_64-sample` without frame information (the
+/// `.eh_frame` section renamed), with `edit` applied to the `.symtab`
+/// entry at `address` (its value and size fields).
+fn tampered_x86_64(scratch: &str, address: u64, edit: impl Fn(&mut [u8])) -> PathBuf {
+    let mut bytes = std::fs::read(repo_root().join("fixtures/bin/elf-x86_64-sample")).unwrap();
+    let eh_frame = section_header(&bytes, b".eh_frame").expect(".eh_frame");
+    let shoff = u64::from_le_bytes(bytes[0x28..0x30].try_into().unwrap()) as usize;
+    let shentsize = u16::from_le_bytes(bytes[0x3a..0x3c].try_into().unwrap()) as usize;
+    let shstrndx = u16::from_le_bytes(bytes[0x3e..0x40].try_into().unwrap()) as usize;
+    let names = u64::from_le_bytes(
+        bytes[shoff + shstrndx * shentsize + 0x18..shoff + shstrndx * shentsize + 0x20]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let name =
+        names + u32::from_le_bytes(bytes[eh_frame..eh_frame + 4].try_into().unwrap()) as usize;
+    bytes[name + ".eh_fram".len()] = b'x';
+
+    let symtab = section_header(&bytes, b".symtab").expect(".symtab");
+    let offset =
+        u64::from_le_bytes(bytes[symtab + 0x18..symtab + 0x20].try_into().unwrap()) as usize;
+    let size = u64::from_le_bytes(bytes[symtab + 0x20..symtab + 0x28].try_into().unwrap()) as usize;
+    let entry = (offset..offset + size)
+        .step_by(24)
+        .find(|entry| {
+            u64::from_le_bytes(bytes[entry + 8..entry + 16].try_into().unwrap()) == address
+        })
+        .expect("symbol at address");
+    edit(&mut bytes[entry + 8..entry + 24]);
+
+    let dir = scratch_dir(scratch);
+    let target = dir.join("elf-x86_64-sample");
+    std::fs::write(&target, bytes).unwrap();
+    damsel().arg("analyze").arg(&target).assert().success();
+    target
+}
+
+#[test]
+fn elf_window_keeps_the_bound_past_a_short_symbol() {
+    // several_returns (0x2013a0) with a 4-byte symbol and no FDE: the
+    // window still covers the stored bound (to its first `ret`).
+    let target = tampered_x86_64("short-symbol", 0x20_13a0, |field| {
+        field[8..16].copy_from_slice(&4u64.to_le_bytes());
+    });
+    let body = decompile_json(&target, &["--function", "several_returns"]);
+    let returns = lines(&body)
+        .iter()
+        .filter(|line| line["text"].as_str().unwrap_or_default().trim() == "return;")
+        .count();
+    assert!(returns >= 1, "the bound reaches a return: {body:#}");
+    assert!(
+        source_addresses(&body).iter().any(|a| *a > 0x20_13a4),
+        "past the symbol size: {body:#}"
+    );
+}
+
+#[test]
+fn elf_window_stops_at_the_symbol_extent() {
+    // checked_div (0x201390) loses its symbol and has no FDE, so nothing
+    // starts there: early_return's window ends at its symbol size
+    // (0x20138e), not at the next function start (0x2013a0).
+    let target = tampered_x86_64("unseeded-next", 0x20_1390, |field| {
+        field[0..8].copy_from_slice(&0u64.to_le_bytes());
+    });
+    let body = decompile_json(&target, &["--function", "early_return"]);
+    let addresses = source_addresses(&body);
+    assert!(
+        addresses.iter().all(|a| *a < 0x20_138e),
+        "checked_div's code in early_return: {addresses:x?}"
+    );
+}
