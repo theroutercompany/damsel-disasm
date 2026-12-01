@@ -74,7 +74,14 @@ fn assert_project_same(project: &Path) -> usize {
         let report = summarize_named(&store, source, &by_address).unwrap();
         with_evidence += usize::from(!report.calls.is_empty());
     }
-    for selector in ["no_such_function", "", "0x", "0xzz", "0x1", "0xffffffffffffffff"] {
+    for selector in [
+        "no_such_function",
+        "",
+        "0x",
+        "0xzz",
+        "0x1",
+        "0xffffffffffffffff",
+    ] {
         assert_same(&store, source, selector);
     }
     with_evidence
@@ -147,5 +154,49 @@ fn without_a_fresh_index_the_facts_answer() {
         outcome(summarize_named_indexed(&store, source, &address)),
         outcome(summarize_named(&store, source, &address))
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn problems_of_the_function_are_in_both_answers() {
+    use damsel_project::{
+        AnalysisFact, Confidence, FactKind, FactProvenance, ObjectId, TypedStore,
+    };
+
+    let (dir, project) = analyzed("arm64-symbolized", "problems");
+    let (address, other, source) = {
+        let mut store = open(&project);
+        let source = store.sources().unwrap()[0].source_id;
+        let functions = function_summaries(&store).unwrap();
+        let (address, other) = (functions[0].address, functions[1].address);
+        for (function, payload) in [
+            (address, "overlap|function:0x1|0x1-0x2"),
+            (address, "a second problem"),
+            (other, "a problem of another function"),
+        ] {
+            store
+                .put_fact(AnalysisFact {
+                    source_id: source,
+                    object_id: Some(ObjectId::new("function", format!("{function:#x}"))),
+                    kind: FactKind::new("function_problem"),
+                    payload: payload.to_string(),
+                    confidence: Confidence::Ambiguous,
+                    provenance: FactProvenance::analyzer("test", env!("CARGO_PKG_VERSION")),
+                })
+                .unwrap();
+        }
+        (address, other, source)
+    };
+    damsel().arg("index").arg(&project).assert().success();
+    let store = open(&project);
+    for (function, count) in [(address, 2), (other, 1)] {
+        let selector = format!("{function:#x}");
+        let report = summarize_from_index(&store, source, &selector)
+            .unwrap()
+            .expect("the index answers")
+            .unwrap();
+        assert_eq!(report.problems.len(), count, "{:?}", report.problems);
+        assert_same(&store, source, &selector);
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
