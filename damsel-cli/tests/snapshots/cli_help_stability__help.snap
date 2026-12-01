@@ -49,6 +49,9 @@ Commands:
   strings        List strings harvested from an analyzed project
   xrefs          Query stored cross-references by direction
   cache          
+  resolve        Resolve an expression to an address and its function, section and segment
+  at             Show what is at an address: segment, section, function and offset, string
+  inspect        Report on one function: name, bound, seeds, callers, callees, strings
   help           Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1287,3 +1290,82 @@ Options:
       --show-values                          
       --analysis                             
   -h, --help                                 Print help
+===== damsel-cli resolve --help
+Resolve an expression to an address and its function, section and segment.
+
+Forms, the first that matches wins: a number (0x1f00, decimal 7936; never a name); a function name, a renamed name or a symbol name, tried as the whole text before any split; import:NAME (an import has no address); sub_1f00 (the printed name of a function without one); SECTION:offset (__TEXT:__text:0x40, __text:0x40, .text:0x40); 1f00h (a leading digit is required); and any of these with + or - one offset (_main+0x10).
+
+Reads the project only, never the binary: the navigation index when it is up to date, the stored facts otherwise, with the same answer. An address in no section of the project is reported as `unmapped`.
+
+Usage: damsel-cli resolve [OPTIONS] <PROJECT> <EXPR>
+
+Arguments:
+  <PROJECT>
+          Project directory or analyzed binary
+
+  <EXPR>
+          Address or expression: 0x1f00, 1f00h, 7936, a function or symbol name, name+0x10, sub_1f00, import:NAME, SECTION:offset
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --pretty
+          
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli at --help
+Show what is at an address: segment, section, function and offset, and the string that holds it.
+
+Takes the expressions of `damsel resolve`. The text of a string is read from the analyzed binary; when the binary cannot be read, the string is reported without it.
+
+Usage: damsel-cli at [OPTIONS] <PROJECT> <EXPR>
+
+Arguments:
+  <PROJECT>
+          Project directory or analyzed binary
+
+  <EXPR>
+          Address or expression: 0x1f00, 1f00h, 7936, a function or symbol name, name+0x10, sub_1f00, import:NAME, SECTION:offset
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --pretty
+          
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli inspect --help
+Report on one function: name, bound, seeds, callers, callees and the strings it refers to.
+
+The target is an expression of `damsel resolve` that lands at or inside a function. Each list prints its exact total and at most --limit items. Callers and callees follow the stored bound, as `damsel query --callers-of` does.
+
+Usage: damsel-cli inspect [OPTIONS] <PROJECT> <TARGET>
+
+Arguments:
+  <PROJECT>
+          Project directory or analyzed binary
+
+  <TARGET>
+          Address or expression: 0x1f00, 1f00h, 7936, a function or symbol name, name+0x10, sub_1f00, import:NAME, SECTION:offset
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --limit <LIMIT>
+          Maximum items to print per list
+          
+          [default: 20]
+
+      --pretty
+          
+
+  -h, --help
+          Print help (see a summary with '-h')

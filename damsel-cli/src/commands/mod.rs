@@ -17,6 +17,7 @@ pub(crate) mod index;
 pub(crate) mod listing;
 pub(crate) mod name_filter;
 pub(crate) mod refine;
+pub(crate) mod resolve;
 pub(crate) mod serve;
 pub(crate) mod summary;
 pub(crate) mod types;

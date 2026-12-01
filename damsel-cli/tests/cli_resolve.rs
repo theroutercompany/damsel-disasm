@@ -1069,9 +1069,16 @@ fn inspect_report() {
 
     // The strings a function refers to, with their values.
     let main = project.json("inspect", &["_main"]).json();
+    // `_decorate`, and four stubs, which are call targets without a name.
     assert_eq!(
         main["callees"]["items"],
-        json!([{ "address": "0x100000510", "name": "_decorate" }])
+        json!([
+            { "address": "0x100000510", "name": "_decorate" },
+            { "address": "0x100000594", "name": null },
+            { "address": "0x1000005a0", "name": null },
+            { "address": "0x1000005ac", "name": null },
+            { "address": "0x1000005b8", "name": null },
+        ])
     );
     assert_eq!(
         main["strings"]["items"],
