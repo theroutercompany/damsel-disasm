@@ -57,10 +57,11 @@ GitHub prerelease conventions:
   memory changes replayed, with an alarm when memory the program wrote
   is made executable (`writable_to_executable`), naming the function
   that made the call. The traced program and its logs are treated as
-  hostile: what is read and replayed is bounded (256 MiB of logs, about
-  1.5 GiB of memory at every limit) and a note says when a bound was
-  met; files are taken by the path strace printed and marked
-  `identity: unverified`; `--help` lists what raises no alarm.
+  hostile: what is read and replayed is bounded (256 MiB of logs, up to
+  about 2 GiB of memory for a trace at every limit, besides the symbol
+  indexes of its files) and a note says when a bound was met; files are
+  taken by the path strace printed and marked `identity: unverified`;
+  `--help` lists what raises no alarm.
 - MCP server-side caches (stores, project images, shared-cache sessions)
   and in-process `damsel_decompile` that resolves project names — renames
   included — to addresses; repeated agent decompiles on a cache project
