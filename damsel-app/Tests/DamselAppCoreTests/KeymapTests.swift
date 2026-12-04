@@ -267,7 +267,13 @@ final class KeymapTests: XCTestCase {
         // Enter is Return, and Backspace is Delete.
         XCTAssertEqual(KeyRecording.outcome(characters: "\u{3}", modifiers: [.command]), .shortcut(DamselCommandShortcut("\r")))
         XCTAssertEqual(KeyRecording.outcome(characters: "\r", modifiers: [.command]), .shortcut(DamselCommandShortcut("\r")))
-        XCTAssertEqual(KeyRecording.outcome(characters: "\u{8}", modifiers: [.command]), .shortcut(DamselCommandShortcut("\u{7f}")))
+        // The Delete key of a Mac keyboard arrives as 0x7F. A menu item
+        // takes 0x08 for that key; 0x7F there is Forward Delete.
+        XCTAssertEqual(KeyRecording.outcome(characters: "\u{8}", modifiers: [.command]), .shortcut(DamselCommandShortcut("\u{8}")))
+        XCTAssertEqual(KeyRecording.outcome(characters: "\u{7f}", modifiers: [.command]), .shortcut(DamselCommandShortcut("\u{8}")))
+        XCTAssertEqual(KeymapCodec.encode(DamselCommandShortcut("\u{8}")), "cmd+delete")
+        XCTAssertEqual(KeymapCodec.decode("cmd+delete"), DamselCommandShortcut("\u{8}"))
+        XCTAssertNotNil(KeymapRules.plainKeyReason("\u{8}"))
         XCTAssertEqual(
             KeyRecording.outcome(characters: "\u{F700}", modifiers: [.command]),
             .shortcut(DamselCommandShortcut("\u{F700}"))
@@ -309,7 +315,7 @@ final class KeymapTests: XCTestCase {
             DamselCommandShortcut("\r"),
             DamselCommandShortcut(" ", modifiers: [.control, .shift]),
             DamselCommandShortcut("\u{F700}"),
-            DamselCommandShortcut("\u{7f}", modifiers: [.command, .shift]),
+            DamselCommandShortcut("\u{8}", modifiers: [.command, .shift]),
             DamselCommandShortcut("[", modifiers: [.control]),
             DamselCommandShortcut("1"),
         ]
