@@ -676,8 +676,8 @@ fn open_by_path_refuses_a_pipe_and_does_not_wait_for_it() {
 #[test]
 fn open_by_path_refuses_a_socket() {
     let server = UiServer::spawn();
-    let scratch = Scratch::new("socket");
-    let path = scratch.path("a-socket");
+    let scratch = Scratch::new("sock");
+    let path = scratch.path("s");
     let _listener = std::os::unix::net::UnixListener::bind(&path).expect("bind socket");
     assert_error(
         open(&server, &path),
@@ -1024,7 +1024,7 @@ impl Drop for WaitingWriter {
         use std::os::unix::fs::OpenOptionsExt as _;
         let _reader = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(0o4000)
+            .custom_flags(libc::O_NONBLOCK)
             .open(&self.fifo);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
