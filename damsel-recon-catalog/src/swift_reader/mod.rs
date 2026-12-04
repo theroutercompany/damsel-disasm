@@ -127,8 +127,12 @@ pub enum Style {
 /// short and the full text); on a stop it is what was written before the stop,
 /// and a text that was started and then dropped still counts.
 ///
-/// A name refused before any work (over `MAX_MANGLED_BYTES`) reports
-/// `Usage::default()`: nothing is charged for the length check.
+/// A name refused before any work (over `MAX_MANGLED_BYTES`, or without
+/// a mangling prefix the reader knows) reports `Usage::default()`:
+/// nothing is charged for those checks, so a caller that keeps a running
+/// total over arbitrary strings should count such calls itself.
+/// `output_bytes` counts text that reached the call's output, not text
+/// built for a nested name and dropped; it is not a memory figure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Usage {
     /// Steps charged.
