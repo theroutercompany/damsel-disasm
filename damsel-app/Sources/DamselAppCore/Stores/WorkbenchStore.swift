@@ -241,6 +241,9 @@ public final class WorkbenchStore: ObservableObject {
     /// Calls panel, and the functions, images and projects that were
     /// shown. An answer for an older count is dropped (issue 402).
     private var callsRequestIDs: [CallDirection: Int] = [:]
+    /// The selected instruction that the lists of the Calls panel were
+    /// last checked for. Nil while no function is shown.
+    private var callsSelectionAddress: UInt64?
     /// The check of the Calls panel against the selection, after the
     /// newest change of the selection.
     private(set) var callsSyncTask: Task<Void, Never>?
@@ -2152,6 +2155,8 @@ public final class WorkbenchStore: ObservableObject {
         await reloadProjectAnnotations(in: context)
         if annotation.kind == ProjectAnnotationKind.rename.rawValue, let address = annotation.address {
             await refreshProjectFunctionRow(at: address, in: context)
+            // The Calls panel lists functions by name.
+            await reloadCallsAfterRename()
         }
     }
 
@@ -5002,10 +5007,21 @@ extension WorkbenchStore {
             return
         }
         guard project != nil, let start = selectionFunction?.start else {
-            // A name filter hides the Functions list from the selection,
-            // so an unknown function under a filter keeps the lists.
-            if callsFunctionStart != nil, project == nil || listedFunctionsNameFilter == nil {
-                resetProjectCalls()
+            // A name filter hides the Functions list from the selection.
+            // The lists stay only when that is all that changed: the
+            // same instruction is selected and a filter is listed.
+            let onlyTheFilterHides = project != nil
+                && listedFunctionsNameFilter != nil
+                && selectedInstructionAddress != nil
+                && selectedInstructionAddress == callsSelectionAddress
+            if callsFunctionStart != nil {
+                if onlyTheFilterHides {
+                    // The kept function can still be asked for the
+                    // direction that was not listed yet.
+                    await loadCallsIfNeeded(callsDirection)
+                } else {
+                    resetProjectCalls()
+                }
             }
             return
         }
@@ -5013,6 +5029,7 @@ extension WorkbenchStore {
             resetProjectCalls()
             callsFunctionStart = start
         }
+        callsSelectionAddress = selectedInstructionAddress
         await loadCallsIfNeeded(callsDirection)
     }
 
@@ -5194,5 +5211,22 @@ extension WorkbenchStore {
         callers = ProjectCalls()
         callees = ProjectCalls()
         callsFunctionStart = nil
+        callsSelectionAddress = nil
+    }
+
+    /// Asks again for the calls of the function of the panel after a
+    /// rename, its undo or its redo: the answers hold the names of the
+    /// functions. Both lists start again, an answer that is on its way
+    /// is dropped, and the shown direction is asked for at once. The
+    /// other direction is asked for when it is shown.
+    fileprivate func reloadCallsAfterRename() async {
+        guard showsCallsPanel, let function = callsFunctionStart else {
+            return
+        }
+        let selection = callsSelectionAddress
+        resetProjectCalls()
+        callsFunctionStart = function
+        callsSelectionAddress = selection
+        await loadCalls(callsDirection)
     }
 }
