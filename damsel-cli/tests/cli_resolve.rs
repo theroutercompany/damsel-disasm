@@ -1085,6 +1085,9 @@ fn inspect_report() {
         json!([
             { "address": "0x1000005d0", "encoding": "utf8", "len": 6, "class": null,
               "value": "damsel" },
+            // A string with a newline in it is a string a reader wants.
+            { "address": "0x1000005d7", "encoding": "utf8", "len": 11, "class": "format",
+              "value": "stderr: %s\n" },
             { "address": "0x1000005e3", "encoding": "utf8", "len": 17, "class": null,
               "value": "hello, damsel (6)" },
         ])
