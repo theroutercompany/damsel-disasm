@@ -25,7 +25,8 @@ pub enum ViewKind {
 }
 
 impl ViewKind {
-    /// Every view, in the order the number keys select them.
+    /// Every view. The first six are the views the number keys 1 to 6
+    /// select, in that order; `Xrefs`, which has no number key, is last.
     pub const ALL: [ViewKind; 7] = [
         ViewKind::Functions,
         ViewKind::Disasm,
@@ -126,14 +127,16 @@ impl History {
         self.forward.len()
     }
 
-    /// The places `back` can return to, oldest first.
+    /// The places `back` can return to, oldest first: the last entry is the
+    /// one the next `back` goes to.
     pub fn entries_back(&self) -> &[Location] {
-        &[]
+        &self.back
     }
 
-    /// The places `forward` can return to; the last is the next one.
+    /// The places `forward` can return to: the last entry is the one the
+    /// next `forward` goes to.
     pub fn entries_forward(&self) -> &[Location] {
-        &[]
+        &self.forward
     }
 
     /// Go to another place: another function, a search result, a mark or
