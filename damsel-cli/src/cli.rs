@@ -19,6 +19,7 @@ use crate::commands::dynamic::{
     DebugArgs, EmulateArgs, FridaArgs, TraceArgs, handle_debug, handle_emulate, handle_frida,
     handle_trace,
 };
+use crate::commands::callgraph::{CallgraphArgs, handle_callgraph};
 use crate::commands::explain::{ExplainArgs, handle_explain};
 use crate::commands::graph::{QueryArgs, handle_query};
 use crate::commands::hexdump::{HexdumpArgs, handle_hexdump};
@@ -103,6 +104,7 @@ enum Command {
     Type(TypeArgs),
     Refine(RefineArgs),
     Query(QueryArgs),
+    Callgraph(CallgraphArgs),
     Match(MatchArgs),
     Timeline(TimelineArgs),
     Diff(DiffArgs),
@@ -364,23 +366,11 @@ fn run(cli: Cli, output_settings: output::OutputSettings) -> Result<CliRunOutcom
         }) => {
             handle_refine(project, apply, llm, &output_settings)?;
         }
-        Command::Query(QueryArgs {
-            project,
-            from,
-            to,
-            callers_of,
-            taint_from,
-            taint_to,
-        }) => {
-            handle_query(
-                project,
-                from.as_deref(),
-                to.as_deref(),
-                callers_of.as_deref(),
-                taint_from.as_deref(),
-                taint_to.as_deref(),
-                &output_settings,
-            )?;
+        Command::Query(args) => {
+            handle_query(args, &output_settings)?;
+        }
+        Command::Callgraph(args) => {
+            handle_callgraph(args, &output_settings)?;
         }
         Command::Match(MatchArgs {
             left,

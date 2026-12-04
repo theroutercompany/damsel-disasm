@@ -37,6 +37,7 @@ Commands:
   type           Declare and list user struct types (applied in pseudocode)
   refine         Model-refine function names from context (provenance-tagged, undoable)
   query          Query the call graph: paths, reachability, callers/callees
+  callgraph      Export the neighbourhood of a function in the call graph (edges, JSON, DOT)
   match          Match functions across two analyzed projects and transfer annotations
   timeline       Version timeline: chain diffs across N analyzed builds
   diff           Diff two analyzed projects (function-level, Wave 7)
@@ -143,7 +144,7 @@ Options:
       --regex              Treat --name as a regular expression (unanchored; ignores case unless -S is given)
   -i, --ignore-case        Ignore case in --name with Unicode case folding (the default folds only ASCII)
   -S, --smart-case         Ignore case in --name unless it has an upper-case letter; then match case exactly (stricter than the default)
-      --raw-names          Leave display_name out of JSON. Text and --name always use raw names; JSON demangles Swift names in process
+      --raw-names          Leave display_name out of JSON. Text and --name always use raw names; JSON demangles Swift and C++ names in process
   -h, --help               Print help
 ===== damsel-cli imports --help
 Usage: damsel-cli imports [OPTIONS] <PATH>
@@ -500,7 +501,7 @@ Options:
       --regex            Treat the name filter as a regular expression (unanchored)
   -i, --ignore-case      Match the name filter without regard to case
   -S, --smart-case       Match without regard to case unless the filter has an upper-case letter (escapes such as \S do not count)
-      --raw-names        Show and match raw names only, with no display_name in JSON. By default Swift names are demangled in process; a name over 4096 bytes stays raw
+      --raw-names        Show and match raw names only, with no display_name in JSON. By default Swift and C++ names are demangled in process; a name over 4096 bytes stays raw
   -h, --help             Print help
 ===== damsel-cli recon --help
 First-touch triage: stripped-ness, entropy, packers, anti-analysis (Wave 7)
@@ -740,7 +741,9 @@ Options:
 ===== damsel-cli query --help
 Query the call graph derived from stored xref facts.
 
---from/--to resolve names (renames included) or 0xADDR and report the shortest call path; --from alone lists reachable functions; --callers lists direct callers. Every edge is a stored fact — paths carry provenance by construction.
+--from/--to resolve names (renames included) or 0xADDR and report the shortest call path; --from alone lists reachable functions; --callers-of and --callees-of list the direct callers or callees, and with --depth N the callers of the callers (or the callees of the callees) as a tree, to N levels. A function that was already listed is shown again as a leaf marked repeated and is not expanded twice; a tree holds at most --max-nodes functions (default 10000, but no bound at depth 1 unless you pass it) and says when it was cut. Every edge is a stored fact — paths carry provenance by construction. --callers-of and --callees-of read the navigation index when they can and the stored facts otherwise, with the same output (DAMSEL_NAV_INDEX=auto|off|require).
+
+Example: damsel query app.damsel --callers-of _helper --depth 3
 
 Usage: damsel-cli query [OPTIONS] <PROJECT>
 
@@ -763,13 +766,66 @@ Options:
           Sink function (0xADDR or name)
 
       --callers-of <TARGET>
-          List direct callers of a function
+          List the callers of a function (with --depth, a tree of callers)
+
+      --callees-of <TARGET>
+          List the callees of a function (with --depth, a tree of callees)
+
+      --depth <N>
+          Levels of --callers-of/--callees-of to follow, 1 to 32 [default: 1]
+
+      --max-nodes <N>
+          Most functions in a --callers-of/--callees-of answer, 1 to 1000000; without it, depth 1 lists every function and deeper answers stop at 10000
 
       --taint-from <TARGET>
           Taint source: the function whose parameters are the taint source
 
       --taint-to <TARGET>
           Taint sink: does the source reach this function's parameters?
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli callgraph --help
+Export the callees or the callers of a function, to a depth, as a graph.
+
+Text prints one `caller -> callee` edge per line with addresses and names; --format json prints `nodes` and `edges`; --dot prints a Graphviz digraph (one node per function: the address is the id and the name the label) for `dot -Tsvg`. The walk goes level by level, a function is expanded once, and an answer holds at most --max-nodes functions; a graph that was cut says so. Reads the navigation index when it can and the stored facts otherwise, with the same output (DAMSEL_NAV_INDEX=auto|off|require).
+
+Example: damsel callgraph app.damsel --root _main --depth 3 --dot | dot -Tsvg > main.svg
+
+Usage: damsel-cli callgraph [OPTIONS] --root <TARGET> <PROJECT>
+
+Arguments:
+  <PROJECT>
+          Project directory or analyzed binary
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --root <TARGET>
+          Function to start from (0xADDR or name)
+
+      --depth <N>
+          Levels to follow, 1 to 32 [default: 2]
+
+      --pretty
+          
+
+      --direction <DIRECTION>
+          Follow the callees or the callers of the root
+
+          Possible values:
+          - callees: The functions a function calls
+          - callers: The functions that call a function
+          
+          [default: callees]
+
+      --max-nodes <N>
+          Most functions in the answer, 1 to 1000000 [default: 10000]
+
+      --dot
+          Print a Graphviz digraph (text format only)
 
   -h, --help
           Print help (see a summary with '-h')
@@ -917,7 +973,7 @@ Options:
       --regex            Treat the query as a regular expression (unanchored)
   -i, --ignore-case      Match the query without regard to case
   -S, --smart-case       Match without regard to case unless the query has an upper-case letter (escapes such as \S do not count)
-      --raw-names        Show and match raw names only, with no display_name in JSON. By default Swift names are demangled in process; a name over 4096 bytes stays raw
+      --raw-names        Show and match raw names only, with no display_name in JSON. By default Swift and C++ names are demangled in process; a name over 4096 bytes stays raw
   -h, --help             Print help
 ===== damsel-cli annotate --help
 Add, list, or undo user annotations.

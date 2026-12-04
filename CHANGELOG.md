@@ -34,6 +34,38 @@ GitHub prerelease conventions:
   branch or a PC-relative reference with the name there, the function
   and offset, and the references from and to the address that the
   project records.
+- Call graph views. `query --callers-of F --depth N` lists the callers
+  of the callers to N levels (1 to 32), and the new
+  `query --callees-of F [--depth N]` goes downwards, as an indented tree
+  (JSON: a `tree` beside the direct `callers`/`callees`). A function
+  seen before is a leaf marked `repeated` and is not expanded twice, and
+  an answer holds at most `--max-nodes` functions, the root included
+  (at most 1,000,000), and says when it was cut. The default bound is
+  10,000 above depth 1 and in `callgraph`; at depth 1 of `query` there
+  is no default bound, so every direct caller or callee is listed unless
+  `--max-nodes` is passed. Without `--depth`, `--callers-of` prints what
+  it printed before. The new
+  `damsel callgraph <project> --root F [--depth N] [--direction
+  callees|callers] [--max-nodes N] [--dot]` prints the neighbourhood as
+  `caller -> callee` edges, as `nodes` and `edges` in JSON, or as a
+  Graphviz digraph with escaped names. `summary` lists the callers of
+  the function (a `callers` array in JSON; at most 9,999 of them, then
+  a marker row and `callers_truncated`). These read the navigation
+  index when it is usable and the stored facts otherwise, with the same
+  output (`DAMSEL_NAV_INDEX`: `query --callers-of` and `summary` now
+  follow it too, so a value that is not `auto`, `off` or `require` is
+  an error there); `query --callers-of` no longer loads every call edge
+  of the project when the index answers. `summary --markdown` is
+  unchanged and does not read the index.
+- Itanium C++ names (`_Z…`, and `__Z…` on Mach-O) are shown in their
+  readable form in the `functions` table and as `display_name` in the
+  JSON of `functions`, `search` and `symbols`, as Swift names are. A
+  search matches the readable or the raw form. `--raw-names` keeps the
+  raw output byte for byte. A name the demangler does not read, or one
+  over 4096 bytes, keeps its raw name. Readable names in the navigation
+  index are tracked in #371. `inspect` shows the readable form of a C++
+  function name too: a `readable:` line in the text output, and
+  `display_name` in the JSON.
 - Pseudocode prints an Objective-C message send in bracket form:
   `[x0 title];`, `[x0 setName:x2 age:x3]; /* arguments as integer
   registers */`. It used to print the stub name with two fixed
@@ -41,6 +73,13 @@ GitHub prerelease conventions:
   and each colon of the selector takes the next integer register from
   `x2`; a floating-point or struct argument is passed elsewhere, so a
   send with arguments carries that comment. arm64 selector stubs only.
+- Readable Swift names in pseudocode: a call to a Swift function,
+  method, getter, setter or initializer prints its demangled name
+  (`Swift.print();`, `Swift.Array.count.getter();`, `main.Foo.init();`),
+  and so does the `fn` header line. JSON keeps the mangled name in
+  `name`. Names that are not a plain declaration in Swift's own reading
+  (thunks, specializations, value operations, metadata, closures, local
+  functions, members of extensions in another module) stay mangled.
 - ELF function recovery from the entry point: the entry point of an
   ELF file is a function seed (`entry_point`) when no symbol or
   `.eh_frame` entry names it, and the target of a direct call from a
@@ -148,6 +187,9 @@ GitHub prerelease conventions:
 - Portable self-tests for the real-cache evidence packaging and audit gates.
 
 ### Changed
+- `query --callers-of` prints function names for a line of text, as the
+  other listings do: a control or invisible character or a backslash in
+  a name is written as an escape (JSON keeps the name as it is).
 - The summary of one function (`damsel summary`, the server's summary
   routes and the MCP summary tool) is read from the navigation index
   when the project has a fresh one and a single source, instead of from
@@ -161,6 +203,15 @@ GitHub prerelease conventions:
   cannot be read any more (changed or cut after analysis), `strings`
   now prints the values it finds through the program headers, where it
   printed rows without values before.
+- The Swift name reader (`swift_reader`) spends one step budget per call:
+  the parse and every print of `read` or `read_both` share
+  `Limits::steps`, which used to be given to each of the three phases
+  anew, so one `read_both` could spend three times the limit. The new
+  `read_with_usage` and `read_both_with_usage` return the steps and the
+  output bytes a call used, on success and on a stop, so a caller that
+  reads many names can keep a running total. No reading changes: the
+  corpus needs at most 628 steps for both styles, against a limit of
+  400,000.
 - `damsel decompile --all` follows `--format`: the default text format
   prints pseudocode, and JSON lines need `--format json` (before, stdout
   was always JSON lines). It covers functions without a name and ELF

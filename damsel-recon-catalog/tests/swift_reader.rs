@@ -7,7 +7,8 @@
 //! * The stop tests show each way a reading ends without text.
 
 use damsel_recon_catalog::swift_reader::{
-    DEFAULT_LIMITS, Limits, MAX_MANGLED_BYTES, Stop, Style, read, read_both,
+    DEFAULT_LIMITS, Limits, MAX_MANGLED_BYTES, Stop, Style, Usage, read, read_both,
+    read_both_with_usage, read_with_usage,
 };
 
 const CORPUS: &str = include_str!("data/swift_reader_corpus.tsv");
@@ -244,6 +245,175 @@ fn stop_output() {
         ..DEFAULT_LIMITS
     };
     assert_eq!(read("$s4main3fooSiyF", Style::Complete, roomy), Ok(text));
+}
+
+// ---- the work a reading used -----------------------------------------------
+
+/// Ordinary names of several shapes: a function, a variable, a witness, a
+/// specialization, a conformance.
+const USAGE_NAMES: [&str; 5] = [
+    "$s4main3fooSiyF",
+    "$s4main3FooV1xSivpWvi",
+    "$s4main3BarV3fooyyF3bazL_yyFTf4n_n",
+    "$s4Qain3fooyyAA1P_AA1xCmYc",
+    "$s4tain3FooAAP1TOTOyQo2MmyQo2MQ",
+];
+
+#[test]
+fn one_step_budget_covers_the_parse_and_both_prints() {
+    for name in USAGE_NAMES {
+        let (reading, usage) = read_both_with_usage(name, DEFAULT_LIMITS);
+        assert!(reading.is_ok(), "{name} reads");
+        let n = usage.steps;
+        assert!(n > 0, "{name} reports its steps");
+        let exact = Limits {
+            steps: n,
+            ..DEFAULT_LIMITS
+        };
+        assert_eq!(read_both(name, exact), reading, "{name} with N steps");
+        assert_eq!(read_both_with_usage(name, exact).1.steps, n);
+        let short = Limits {
+            steps: n - 1,
+            ..DEFAULT_LIMITS
+        };
+        assert_eq!(
+            read_both(name, short),
+            Err(Stop::Steps),
+            "{name} with N - 1 steps"
+        );
+    }
+}
+
+#[test]
+fn one_step_budget_covers_a_single_style_too() {
+    for name in USAGE_NAMES {
+        for style in [Style::NameOnly, Style::Complete] {
+            let (reading, usage) = read_with_usage(name, style, DEFAULT_LIMITS);
+            assert!(reading.is_ok());
+            assert!(usage.steps > 0);
+            let exact = Limits {
+                steps: usage.steps,
+                ..DEFAULT_LIMITS
+            };
+            assert_eq!(read(name, style, exact), reading);
+            let short = Limits {
+                steps: usage.steps - 1,
+                ..DEFAULT_LIMITS
+            };
+            assert_eq!(read(name, style, short), Err(Stop::Steps));
+        }
+    }
+}
+
+#[test]
+fn a_stop_reports_the_work_done_before_it() {
+    // Steps: the whole budget was spent.
+    let name = "$s4main3BarV3fooyyF3bazL_yyFTf4n_n";
+    let tight = Limits {
+        steps: 12,
+        ..DEFAULT_LIMITS
+    };
+    let (reading, usage) = read_with_usage(name, Style::Complete, tight);
+    assert_eq!(reading, Err(Stop::Steps));
+    assert_eq!(usage.steps, 12);
+    let (reading, usage) = read_both_with_usage(name, tight);
+    assert_eq!(reading, Err(Stop::Steps));
+    assert_eq!(usage.steps, 12);
+
+    // Steps in the second phase: the parse and the first print are counted.
+    let (_, whole) = read_both_with_usage("$s4main3fooSiyF", DEFAULT_LIMITS);
+    let (_, short_only) = read_with_usage("$s4main3fooSiyF", Style::NameOnly, DEFAULT_LIMITS);
+    assert!(short_only.steps < whole.steps);
+    let between = Limits {
+        steps: whole.steps - 1,
+        ..DEFAULT_LIMITS
+    };
+    let (reading, usage) = read_both_with_usage("$s4main3fooSiyF", between);
+    assert_eq!(reading, Err(Stop::Steps));
+    assert_eq!(usage.steps, between.steps);
+    assert!(usage.output_bytes > 0, "the short text was written");
+
+    // Output: some text was written, less than the cap.
+    let small = Limits {
+        output_bytes: 8,
+        ..DEFAULT_LIMITS
+    };
+    let (reading, usage) = read_with_usage("$s4main3fooSiyF", Style::Complete, small);
+    assert_eq!(reading, Err(Stop::Output));
+    assert!(usage.steps > 0);
+    assert!(usage.output_bytes > 0 && usage.output_bytes < 8);
+
+    // Malformed after some parsing.
+    for name in ["$s4mai", "$s4main3fooSiyF!"] {
+        let (reading, usage) = read_with_usage(name, Style::Complete, DEFAULT_LIMITS);
+        assert_eq!(reading, Err(Stop::Malformed), "{name}");
+        assert!(usage.steps > 0, "{name} did some work");
+        assert_eq!(usage.output_bytes, 0, "{name} wrote nothing");
+    }
+
+    // Depth.
+    let nested = format!("$s4main1fSi{}yF", "Sg".repeat(200));
+    let (reading, usage) = read_both_with_usage(&nested, DEFAULT_LIMITS);
+    assert_eq!(reading, Err(Stop::Depth));
+    assert!(usage.steps > 0);
+}
+
+#[test]
+fn a_name_refused_before_any_work_reports_no_usage() {
+    let long = format!("$s4main3foo{}yF", "A".repeat(MAX_MANGLED_BYTES));
+    let (reading, usage) = read_both_with_usage(&long, DEFAULT_LIMITS);
+    assert_eq!(reading, Err(Stop::Malformed));
+    assert_eq!(usage, Usage::default());
+    let (reading, usage) = read_with_usage(&long, Style::NameOnly, DEFAULT_LIMITS);
+    assert_eq!(reading, Err(Stop::Malformed));
+    assert_eq!(usage, Usage::default());
+}
+
+#[test]
+fn the_short_form_never_costs_more_than_both() {
+    for name in USAGE_NAMES {
+        let (_, short) = read_with_usage(name, Style::NameOnly, DEFAULT_LIMITS);
+        let (_, full) = read_with_usage(name, Style::Complete, DEFAULT_LIMITS);
+        let (_, both) = read_both_with_usage(name, DEFAULT_LIMITS);
+        assert!(short.steps > 0, "{name}");
+        assert!(short.steps <= both.steps, "{name}");
+        assert!(full.steps <= both.steps, "{name}");
+    }
+}
+
+#[test]
+fn output_bytes_are_the_length_of_the_texts() {
+    for name in USAGE_NAMES {
+        for style in [Style::NameOnly, Style::Complete] {
+            let (reading, usage) = read_with_usage(name, style, DEFAULT_LIMITS);
+            assert_eq!(usage.output_bytes, reading.expect("read").len(), "{name}");
+        }
+        let (reading, usage) = read_both_with_usage(name, DEFAULT_LIMITS);
+        let (short, full) = reading.expect("read");
+        assert_eq!(usage.output_bytes, short.len() + full.len(), "{name}");
+    }
+}
+
+#[test]
+fn the_plain_calls_equal_the_calls_with_usage_over_the_corpus() {
+    for row in rows() {
+        assert_eq!(
+            read_both(row.mangled, DEFAULT_LIMITS),
+            read_both_with_usage(row.mangled, DEFAULT_LIMITS).0,
+            "{}",
+            row.mangled
+        );
+        for style in [Style::NameOnly, Style::Complete] {
+            assert_eq!(
+                read(row.mangled, style, DEFAULT_LIMITS),
+                read_with_usage(row.mangled, style, DEFAULT_LIMITS).0,
+                "{}",
+                row.mangled
+            );
+        }
+        let (_, usage) = read_both_with_usage(row.mangled, DEFAULT_LIMITS);
+        assert!(usage.steps > 0, "{}", row.mangled);
+    }
 }
 
 // ---- meaning: names where the Swift demangler's text is known to be wrong ----
