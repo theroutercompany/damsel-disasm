@@ -226,6 +226,101 @@ fn a_newline_in_a_name_cannot_start_a_line_of_the_report() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn an_alarm_for_a_call_that_failed_part_way_says_that_it_failed() {
+    // Two pages read-write, the second unmapped, one `mprotect` over
+    // both: the kernel makes the first page executable and fails at the
+    // hole.
+    let dir = work_dir("failed-call");
+    std::fs::write(
+        dir.join("trace.300"),
+        "1796134001.000000 mmap(NULL, 8192, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f0000000000 <0.000001>\n\
+         1796134001.000001 munmap(0x7f0000001000, 4096) = 0 <0.000001>\n\
+         1796134001.000002 mprotect(0x7f0000000000, 8192, PROT_READ|PROT_EXEC) = -1 ENOMEM (Cannot allocate memory) <0.000001>\n\
+         1796134001.000003 +++ exited with 0 +++\n",
+    )
+    .expect("write log");
+    let report = json_of(
+        damsel()
+            .args(["observe", "trace", "--import"])
+            .arg(dir.join("trace"))
+            .args(["--format", "json"]),
+    );
+    assert_eq!(report["alarms"][0]["call_failed"], "ENOMEM", "{report:#}");
+    assert_eq!(report["alarms"][0]["length"], 4096);
+    assert_eq!(report["replay_stopped_at"], Value::Null);
+
+    let output = damsel()
+        .args(["observe", "trace", "--import"])
+        .arg(dir.join("trace"))
+        .output()
+        .expect("run damsel-cli");
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).expect("utf-8 text");
+    assert!(text.contains("\nalarms: 1\n"), "{text}");
+    assert!(
+        text.contains(
+            "    the call failed (ENOMEM): the kernel changes pages up to the place it fails at"
+        ),
+        "{text}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_count_of_alarms_says_when_memory_was_not_followed_to_the_end() {
+    // 3,000 pages side by side that never become one range, and 3,000
+    // calls over all of them: more than is followed for a log of this
+    // size. The line with the count says so, where it is read.
+    let dir = work_dir("stopped");
+    let mut log = String::new();
+    for page in 0..3_000u64 {
+        let protection = if page % 2 == 0 {
+            "PROT_READ|PROT_WRITE"
+        } else {
+            "PROT_READ"
+        };
+        let address = 0x7f00_0000_0000u64 + page * 0x1000;
+        log.push_str(&format!(
+            "1796134001.{page:06} mmap({address:#x}, 4096, {protection}, MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS, -1, 0) = {address:#x}\n"
+        ));
+    }
+    for call in 0..3_000u64 {
+        let protection = if call % 2 == 0 {
+            "PROT_READ"
+        } else {
+            "PROT_NONE"
+        };
+        log.push_str(&format!(
+            "1796134002.{call:06} mprotect(0x7f0000000000, {}, {protection}) = 0\n",
+            3_000 * 4096
+        ));
+    }
+    log.push_str(
+        "1796134003.000000 mmap(NULL, 4096, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7e0000000000\n",
+    );
+    std::fs::write(dir.join("trace.400"), log).expect("write log");
+    let output = damsel()
+        .args(["observe", "trace", "--import"])
+        .arg(dir.join("trace"))
+        .output()
+        .expect("run damsel-cli");
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).expect("utf-8 text");
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("alarms: "))
+        .unwrap_or_else(|| panic!("no alarms line:\n{}", &text[..text.len().min(2_000)]));
+    // The mapping that is writable and executable at once is still
+    // reported.
+    assert!(
+        line.starts_with("alarms: 1 (incomplete: memory was followed up to event "),
+        "{line}"
+    );
+    assert!(text.contains("  writable_and_executable, executable_without_file  event 6000"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_syscall_class_that_is_not_one_is_refused_before_anything_runs() {
     let dir = work_dir("classes");
     let marker = dir.join("ran");
