@@ -208,6 +208,14 @@ GitHub prerelease conventions:
   2 (#407).
 
 ### Fixed
+- Loading a Mach-O file whose dyld info (`LC_DYLD_INFO`, `LC_DYLD_INFO_ONLY`)
+  is malformed no longer panics or runs for a very long time. The loader
+  checks the rebase, bind, weak bind, lazy bind and export ranges against
+  the file and returns an error that names the range. It reads the bind
+  and lazy bind streams itself and returns an error for a bind that names
+  a library or segment the file does not have, for an address that
+  overflows, for an operand past the end of the stream, and for more than
+  1,048,576 binds. Imports of well-formed files are unchanged (#436).
 - Lifting arm64 or x86_64 code that ends at the top of the address space
   (the last instruction ends at 2^64) no longer panics in a debug build
   or wraps to address 0 in a release build. The last block ends there

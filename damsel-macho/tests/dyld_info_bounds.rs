@@ -345,3 +345,19 @@ fn seeded_mutations_of_the_dyld_info_and_the_bind_streams_always_return() {
         "no mutation produced an error: the mutations do nothing"
     );
 }
+
+#[test]
+fn a_bind_stream_that_starts_at_the_top_of_the_file_returns() {
+    // The stream is then the Mach-O header read as opcodes, which describe
+    // tens of millions of binds.
+    let mut bytes = read_fixture("lazy-got-sample");
+    let command = dyld_info_command(&bytes).expect("dyld info command");
+    put_u32(&mut bytes, field(command, 2), 0);
+    match load_guarded(bytes) {
+        Outcome::Returned(Err(message), elapsed) => {
+            assert!(message.contains("bind"), "{message}");
+            assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        }
+        other => panic!("a stream that over-describes must be an error: {other:?}"),
+    }
+}
