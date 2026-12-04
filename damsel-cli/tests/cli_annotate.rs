@@ -1347,3 +1347,480 @@ fn input_exactly_at_the_line_and_file_limits_is_accepted() {
     assert_eq!(run.code, Some(1));
     assert!(run.err.contains("limit_exceeded"), "{}", run.err);
 }
+
+// ---------------------------------------------------------------------
+// Fix round 1
+// ---------------------------------------------------------------------
+
+fn import_file(project: &Path, name: &str, lines: &[String]) -> PathBuf {
+    write_file(
+        project.parent().unwrap(),
+        name,
+        format!("{}\n", lines.join("\n")).as_bytes(),
+    )
+}
+
+fn entry(address: &str, kind: &str, value: &str, actor: &str) -> String {
+    serde_json::json!({"address": address, "kind": kind, "value": value, "actor": actor})
+        .to_string()
+}
+
+#[test]
+fn a_comment_on_a_mid_function_address_is_shown_by_list_and_by_disasm() {
+    let project = project("disasm-comment");
+    assert!(annotate(&project, &["--at", MAIN_MID, "--comment", "mid note"]).ok());
+    assert!(annotate(&project, &["--list"]).out.contains("mid note"));
+    let run = run(&[
+        "disasm",
+        project.to_str().unwrap(),
+        "--at",
+        "_main",
+        "--count",
+        "6",
+    ]);
+    assert!(run.ok(), "{}", run.err);
+    let lines: Vec<&str> = run.out.lines().collect();
+    let at = lines.iter().position(|line| *line == "; mid note");
+    let at = at.unwrap_or_else(|| panic!("no comment line in {}", run.out));
+    assert!(lines[at + 1].contains("0x1000004c0"), "{}", run.out);
+}
+
+#[test]
+fn at_refuses_an_address_that_no_section_holds() {
+    let project = project("at-unmapped");
+    for place in ["0x5", "0x100000800", "0x4b8"] {
+        let run = annotate(&project, &["--at", place, "--comment", "x"]);
+        assert_eq!(run.code, Some(1), "{place}: {}", run.out);
+        assert!(run.err.contains("invalid_args"), "{place}: {}", run.err);
+        assert!(run.err.contains("not in the image"), "{place}: {}", run.err);
+    }
+    assert!(listed(&project).is_empty(), "nothing is written");
+}
+
+#[test]
+fn import_skips_a_row_at_an_unmapped_address() {
+    let project = project("import-unmapped");
+    let file = import_file(
+        &project,
+        "in.jsonl",
+        &[
+            entry("0x5", "comment", "nowhere", "cli"),
+            entry(MAIN_MID, "comment", "here", "cli"),
+        ],
+    );
+    let run = annotate(
+        &project,
+        &[
+            "--import",
+            file.to_str().unwrap(),
+            "--apply",
+            "--format",
+            "json",
+        ],
+    );
+    assert!(run.ok(), "{}", run.err);
+    let body = run.json();
+    assert_eq!(body["written"], 1);
+    assert_eq!(body["skipped"]["count"], 1);
+    assert_eq!(body["skipped"]["rows"][0]["line"], 1);
+    assert_eq!(listed(&project).len(), 1);
+}
+
+#[test]
+fn at_does_not_combine_with_list() {
+    let project = project("at-list");
+    let run = annotate(&project, &["--list", "--at", MAIN]);
+    assert_eq!(run.code, Some(2), "{}", run.err);
+}
+
+#[test]
+fn the_error_texts_name_at() {
+    let project = project("at-texts");
+    let none = annotate(&project, &["--comment", "x"]);
+    assert!(none.err.contains("--at"), "{}", none.err);
+    let nothing = annotate(&project, &["--at", MAIN]);
+    assert_eq!(nothing.code, Some(1));
+    assert!(
+        nothing.err.contains("--rename, --comment, or --tag"),
+        "{}",
+        nothing.err
+    );
+}
+
+#[test]
+fn import_dry_run_shows_what_a_rename_replaces() {
+    let project = project("import-previous");
+    assert!(annotate(&project, &["--function", "_helper", "--rename", "mine"]).ok());
+    let file = import_file(
+        &project,
+        "in.jsonl",
+        &[entry(HELPER, "rename", "theirs", "bob")],
+    );
+    let text = annotate(&project, &["--import", file.to_str().unwrap()]);
+    assert!(text.ok(), "{}", text.err);
+    assert!(text.out.contains("mine -> theirs"), "{}", text.out);
+    let json = annotate(
+        &project,
+        &["--import", file.to_str().unwrap(), "--format", "json"],
+    )
+    .json();
+    assert_eq!(json["rows"][0]["previous"], "mine");
+    assert_eq!(json["rows"][0]["value"], "theirs");
+}
+
+#[test]
+fn a_bad_pattern_leaves_no_control_character_on_stderr() {
+    let project = project("regex-stderr");
+    let run = annotate(&project, &["--rename-regex", "(\u{1b}[31m", "--to", "x"]);
+    assert_eq!(run.code, Some(1));
+    assert!(
+        run.err.contains("invalid regular expression"),
+        "{}",
+        run.err
+    );
+    for ch in run.err.chars() {
+        assert!(ch == '\n' || !ch.is_control(), "{:?}", run.err);
+    }
+    assert!(
+        run.err.lines().count() > 1,
+        "the line breaks stay: {:?}",
+        run.err
+    );
+}
+
+#[test]
+fn a_new_name_may_not_equal_the_name_of_an_untouched_function() {
+    let project = project("collide-untouched");
+    let run = annotate(
+        &project,
+        &["--rename-regex", "^_helper$", "--to", "_main", "--apply"],
+    );
+    assert_eq!(run.code, Some(1));
+    assert!(run.err.contains("`_main`"), "{}", run.err);
+    assert!(listed(&project).is_empty());
+    // A swap is fine: both names go.
+    let swap = annotate(
+        &project,
+        &[
+            "--rename-regex",
+            "^_(helper|main)$",
+            "--to",
+            "t_$1",
+            "--apply",
+        ],
+    );
+    assert!(swap.ok(), "{}", swap.err);
+    // A name another function leaves in the same change is free.
+    let chain = annotate(
+        &project,
+        &["--rename-regex", "^t_(helper|main)$", "--to", "_$1"],
+    );
+    assert!(chain.ok(), "{}", chain.err);
+}
+
+#[test]
+fn import_refuses_names_that_collide_and_skip_duplicates_leaves_them_out() {
+    let project = project("import-collide");
+    let file = import_file(
+        &project,
+        "in.jsonl",
+        &[
+            entry(HELPER, "rename", "same", "cli"),
+            entry(SUM, "rename", "same", "cli"),
+            entry(MAIN, "rename", "_exported_sum", "cli"),
+            entry(MAIN_MID, "comment", "kept", "cli"),
+        ],
+    );
+    let path = file.to_str().unwrap();
+    let refused = annotate(&project, &["--import", path, "--apply"]);
+    assert_eq!(refused.code, Some(1));
+    assert!(refused.err.contains("`same`"), "{}", refused.err);
+    assert!(refused.err.contains("`_exported_sum`"), "{}", refused.err);
+    assert!(listed(&project).is_empty());
+
+    let run = annotate(
+        &project,
+        &[
+            "--import",
+            path,
+            "--apply",
+            "--skip-duplicates",
+            "--format",
+            "json",
+        ],
+    );
+    assert!(run.ok(), "{}", run.err);
+    let body = run.json();
+    assert_eq!(body["duplicates"]["count"], 3, "{body}");
+    assert_eq!(body["duplicates"]["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(body["written"], 1, "only the comment is left: {body}");
+    assert_eq!(listed(&project).len(), 1);
+}
+
+#[test]
+fn symbol_import_checks_names_against_untouched_functions_and_can_skip() {
+    let project = project("symbols-collide");
+    let file = csv_file(
+        &project,
+        "syms.csv",
+        &format!("{HELPER},_main\n{SUM},fine\n"),
+    );
+    let refused = import_symbols(&project, &file, &["--from", "csv", "--apply"]);
+    assert_eq!(refused.code, Some(1));
+    assert!(refused.err.contains("`_main`"), "{}", refused.err);
+    assert!(listed(&project).is_empty());
+    let run = import_symbols(
+        &project,
+        &file,
+        &[
+            "--from",
+            "csv",
+            "--apply",
+            "--skip-duplicates",
+            "--format",
+            "json",
+        ],
+    );
+    assert!(run.ok(), "{}", run.err);
+    let body = run.json();
+    assert_eq!(body["duplicates"]["count"], 1);
+    assert_eq!(body["written"], 1);
+    assert!(names_contain(&project, "fine"));
+    assert!(names_contain(&project, "_helper"));
+}
+
+#[test]
+fn skip_duplicates_belongs_to_import_and_import_symbols_only() {
+    let project = project("skip-flag");
+    let run = annotate(
+        &project,
+        &["--rename-regex", "^_", "--to", "x", "--skip-duplicates"],
+    );
+    assert_eq!(run.code, Some(2), "{}", run.err);
+    assert!(run.err.contains("--import"), "{}", run.err);
+    let run = annotate(&project, &["--list", "--skip-duplicates"]);
+    assert_eq!(run.code, Some(2), "{}", run.err);
+    assert!(run.err.contains("--import"), "{}", run.err);
+}
+
+#[test]
+fn a_template_that_names_a_missing_group_is_refused() {
+    let project = project("regex-groups-missing");
+    for to in ["$2_x", "${3}", "$2_$1", "${nope}", "$1_$name", "$1x"] {
+        let run = annotate(&project, &["--rename-regex", "^_([a-z].*)$", "--to", to]);
+        assert_eq!(run.code, Some(1), "{to}: {}", run.out);
+        assert!(run.err.contains("invalid_args"), "{to}: {}", run.err);
+        assert!(run.err.contains("group"), "{to}: {}", run.err);
+    }
+    for to in ["${1}_x", "$1", "$$1", "a$", "${", "$0"] {
+        let run = annotate(&project, &["--rename-regex", "^_(helper)$", "--to", to]);
+        assert!(run.ok(), "{to}: {}", run.err);
+    }
+    let help = run(&["annotate", "--help"]);
+    assert!(help.out.contains("${1}_x"), "{}", help.out);
+}
+
+#[test]
+fn of_several_renames_for_one_address_the_last_counts() {
+    let project = project("import-last-rename");
+    let file = import_file(
+        &project,
+        "in.jsonl",
+        &[
+            entry(HELPER, "rename", "r1", "cli"),
+            entry(HELPER, "rename", "r2", "cli"),
+        ],
+    );
+    let path = file.to_str().unwrap();
+    let run = annotate(&project, &["--import", path, "--apply", "--format", "json"]);
+    assert!(run.ok(), "{}", run.err);
+    let body = run.json();
+    assert_eq!(body["to_add"], 1, "{body}");
+    assert_eq!(body["superseded"], 1, "{body}");
+    assert!(names_contain(&project, "r2"));
+    let again = annotate(&project, &["--import", path, "--apply", "--format", "json"]).json();
+    assert_eq!(again["to_add"], 0, "{again}");
+    assert_eq!(again["written"], 0);
+    assert!(names_contain(&project, "r2"));
+}
+
+#[test]
+fn import_strips_a_byte_order_mark() {
+    let project = project("import-bom");
+    let mut bytes = vec![0xef, 0xbb, 0xbf];
+    bytes.extend_from_slice(entry(MAIN_MID, "tag", "t", "cli").as_bytes());
+    bytes.push(b'\n');
+    let file = write_file(project.parent().unwrap(), "bom.jsonl", &bytes);
+    let run = annotate(&project, &["--import", file.to_str().unwrap(), "--apply"]);
+    assert!(run.ok(), "{}", run.err);
+    assert_eq!(listed(&project).len(), 1);
+}
+
+#[test]
+fn a_symbol_file_with_no_recognised_line_says_so() {
+    let project = project("symbols-wrong-from");
+    let file = csv_file(&project, "syms.csv", &format!("{HELPER},a\n{MAIN},b\n"));
+    let run = import_symbols(&project, &file, &["--from", "idc"]);
+    assert!(run.ok(), "{}", run.err);
+    assert!(
+        run.out.contains("no recognised line; wrong --from?"),
+        "{}",
+        run.out
+    );
+    let json = import_symbols(&project, &file, &["--from", "idc", "--format", "json"]).json();
+    assert_eq!(json["note"], "no recognised line; wrong --from?");
+    let good = csv_file(&project, "ok.csv", &format!("{HELPER},a\n"));
+    let run = import_symbols(&project, &good, &["--from", "csv"]);
+    assert!(!run.out.contains("wrong --from"), "{}", run.out);
+    let help = run_help_of_import_symbols();
+    assert!(help.contains("decimal"), "{help}");
+}
+
+fn run_help_of_import_symbols() -> String {
+    run(&["import-symbols", "--help"]).out
+}
+
+#[test]
+fn a_dry_run_with_nothing_to_write_does_not_offer_to_apply() {
+    let project = project("zero-changes");
+    let run = annotate(&project, &["--rename-regex", "^zzz$", "--to", "y"]);
+    assert!(run.ok(), "{}", run.err);
+    let last = run.out.lines().last().unwrap();
+    assert!(last.contains("nothing to write"), "{last}");
+    assert!(!last.contains("--apply"), "{last}");
+}
+
+#[cfg(unix)]
+#[test]
+fn export_replaces_the_target_whole_and_leaves_no_temporary_file() {
+    let project = annotated("export-atomic");
+    let dir = project.parent().unwrap();
+    let target = dir.join("out.jsonl");
+    std::fs::write(&target, "old content\n".repeat(100)).unwrap();
+    let before: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(annotate(&project, &["--export", target.to_str().unwrap()]).ok());
+    assert_eq!(lines_of(&target).len(), 4);
+    let after: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(before.len(), after.len(), "{before:?} {after:?}");
+
+    // A symlink is replaced, not followed.
+    let real = dir.join("real.txt");
+    std::fs::write(&real, "keep me").unwrap();
+    let link = dir.join("link.jsonl");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(annotate(&project, &["--export", link.to_str().unwrap()]).ok());
+    assert_eq!(std::fs::read_to_string(&real).unwrap(), "keep me");
+    assert_eq!(lines_of(&link).len(), 4);
+
+    // A directory is not overwritten and nothing is left beside it.
+    let subdir = dir.join("subdir");
+    std::fs::create_dir(&subdir).unwrap();
+    let count = std::fs::read_dir(dir).unwrap().count();
+    let run = annotate(&project, &["--export", subdir.to_str().unwrap()]);
+    assert_eq!(run.code, Some(1));
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), count);
+}
+
+// Tests for edits that had survived.
+
+#[cfg(unix)]
+#[test]
+fn input_from_a_pipe_is_bounded_by_the_file_limit() {
+    let project = project("pipe-limit");
+    let blank = format!("{}\n", " ".repeat(64 * 1024 - 1));
+    let mut input = blank.repeat(1024);
+    input.push_str(&blank);
+    let output = damsel()
+        .args([
+            "annotate",
+            project.to_str().unwrap(),
+            "--import",
+            "/dev/stdin",
+        ])
+        .write_stdin(input)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("limit_exceeded"));
+}
+
+#[test]
+fn a_repeated_identical_csv_row_is_counted_not_refused() {
+    let project = project("csv-repeated");
+    let file = csv_file(&project, "syms.csv", &format!("{HELPER},a\n{HELPER},a\n"));
+    let run = import_symbols(&project, &file, &["--from", "csv"]);
+    assert!(run.ok(), "{}", run.err);
+    assert!(run.out.contains("1 repeated"), "{}", run.out);
+    assert!(run.out.contains("1 renames"), "{}", run.out);
+}
+
+#[test]
+fn identical_lines_in_an_import_file_are_added_once() {
+    let project = project("import-dup-lines");
+    let line = entry(MAIN_MID, "comment", "same", "cli");
+    let file = import_file(&project, "in.jsonl", &[line.clone(), line]);
+    let body = annotate(
+        &project,
+        &["--import", file.to_str().unwrap(), "--format", "json"],
+    )
+    .json();
+    assert_eq!(body["to_add"], 1);
+    assert_eq!(body["already_present"], 1);
+}
+
+#[test]
+fn the_tail_of_the_skipped_list_counts_the_rest() {
+    let project = project("skipped-tail");
+    let mut text = String::new();
+    for index in 0..23 {
+        text.push_str(&format!("{:#x},n{index}\n", 0x2000 + index));
+    }
+    let file = csv_file(&project, "syms.csv", &text);
+    let run = import_symbols(&project, &file, &["--from", "csv"]);
+    assert!(run.out.contains("... and 3 more skipped"), "{}", run.out);
+}
+
+#[test]
+fn a_backslash_in_a_value_is_shown_as_it_is() {
+    let project = project("backslash");
+    let run = annotate(&project, &["--at", MAIN_MID, "--comment", r"C:\dir\file"]);
+    assert!(run.out.contains(r"`C:\dir\file`"), "{}", run.out);
+    let list = annotate(&project, &["--list"]);
+    assert!(list.out.contains(r"C:\dir\file  [cli]"), "{}", list.out);
+}
+
+#[test]
+fn rename_by_pattern_refuses_a_new_name_over_the_value_limit() {
+    let project = project("regex-long");
+    let long = "x".repeat(4097);
+    let run = annotate(&project, &["--rename-regex", "^_helper$", "--to", &long]);
+    assert_eq!(run.code, Some(1));
+    assert!(run.err.contains("limit_exceeded"), "{}", run.err);
+    let ok = "x".repeat(4096);
+    assert!(annotate(&project, &["--rename-regex", "^_helper$", "--to", &ok]).ok());
+}
+
+#[test]
+fn import_refuses_an_actor_over_the_value_limit() {
+    let project = project("import-actor");
+    let at_limit = import_file(
+        &project,
+        "ok.jsonl",
+        &[entry(MAIN_MID, "tag", "t", &"a".repeat(4096))],
+    );
+    assert!(annotate(&project, &["--import", at_limit.to_str().unwrap()]).ok());
+    let over = import_file(
+        &project,
+        "over.jsonl",
+        &[entry(MAIN_MID, "tag", "t", &"a".repeat(4097))],
+    );
+    let run = annotate(&project, &["--import", over.to_str().unwrap()]);
+    assert_eq!(run.code, Some(1));
+    assert!(run.err.contains("limit_exceeded"), "{}", run.err);
+}
