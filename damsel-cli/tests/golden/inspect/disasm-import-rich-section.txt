@@ -1,0 +1,75 @@
+target: __TEXT:__text start=0x100000460 end=0x100000588 bytes=0x128 decoded=0x128 instructions=74 stop=TargetRangeEnd
+       0x100000460  d10303ff  sub sp, sp, #0xc0 ; range start | symbol _main
+       0x100000464  a90b7bfd  stp fp, lr, [sp, #0xb0]
+       0x100000468  9102c3fd  add fp, sp, #0xb0
+       0x10000046c  90000028  adrp x8, 0x100004000 ; import /usr/lib/libSystem.B.dylib:___snprintf_chk | binding-evidence /usr/lib/libSystem.B.dylib:___snprintf_chk addr=0x100004000 off=0x4000 addend=0 kind=ChainedFixup source=ChainedFixup | binding-evidence /usr/lib/libSystem.B.dylib:___snprintf_chk addr=0x100004000 off=0x4000 addend=0 kind=NonLazy source=IndirectSymbol
+       0x100000470  f9400908  ldr x8, [x8, #0x10]
+       0x100000474  f9400108  ldr x8, [x8]
+       0x100000478  f81f83a8  stur x8, [fp, #0xfffffffffffffff8]
+       0x10000047c  b90027ff  str wzr, [sp, #0x24]
+       0x100000480  90000000  adrp x0, 0x100000000 ; target __mh_execute_header (0x100000000)
+       0x100000484  91174000  add x0, x0, #0x5d0
+       0x100000488  9100a3e1  add x1, sp, #0x28
+       0x10000048c  d2801002  mov x2, #0x80
+       0x100000490  94000020  bl 0x100000510 ; target _decorate (0x100000510)
+       0x100000494  f9000fe0  str x0, [sp, #0x18]
+       0x100000498  f9400fe0  ldr x0, [sp, #0x18]
+       0x10000049c  94000044  bl 0x1000005ac ; binding-evidence /usr/lib/libSystem.B.dylib:_puts addr=0x100004028 off=- addend=0 kind=NonLazy source=Stub
+       0x1000004a0  90000028  adrp x8, 0x100004000 ; import /usr/lib/libSystem.B.dylib:___snprintf_chk | binding-evidence /usr/lib/libSystem.B.dylib:___snprintf_chk addr=0x100004000 off=0x4000 addend=0 kind=ChainedFixup source=ChainedFixup | binding-evidence /usr/lib/libSystem.B.dylib:___snprintf_chk addr=0x100004000 off=0x4000 addend=0 kind=NonLazy source=IndirectSymbol
+       0x1000004a4  f9400d08  ldr x8, [x8, #0x18]
+       0x1000004a8  f9400100  ldr x0, [x8]
+       0x1000004ac  f9400fe8  ldr x8, [sp, #0x18]
+       0x1000004b0  910003e9  mov x9, sp
+       0x1000004b4  f9000128  str x8, [x9]
+       0x1000004b8  90000001  adrp x1, 0x100000000 ; target __mh_execute_header (0x100000000)
+       0x1000004bc  91175c21  add x1, x1, #0x5d7
+       0x1000004c0  94000038  bl 0x1000005a0 ; binding-evidence /usr/lib/libSystem.B.dylib:_fprintf addr=0x100004020 off=- addend=0 kind=NonLazy source=Stub
+       0x1000004c4  f9400fe0  ldr x0, [sp, #0x18]
+       0x1000004c8  90000001  adrp x1, 0x100000000 ; target __mh_execute_header (0x100000000)
+       0x1000004cc  91178c21  add x1, x1, #0x5e3
+       0x1000004d0  9400003a  bl 0x1000005b8 ; binding-evidence /usr/lib/libSystem.B.dylib:_strcmp addr=0x100004030 off=- addend=0 kind=NonLazy source=Stub
+       0x1000004d4  71000008  subs w8, w0, #0x0
+       0x1000004d8  1a9f07e8  cset w8, ne
+       0x1000004dc  b90017e8  str w8, [sp, #0x14]
+       0x1000004e0  f85f83a9  ldur x9, [fp, #0xfffffffffffffff8]
+       0x1000004e4  90000028  adrp x8, 0x100004000 ; import /usr/lib/libSystem.B.dylib:___snprintf_chk | binding-evidence /usr/lib/libSystem.B.dylib:___snprintf_chk addr=0x100004000 off=0x4000 addend=0 kind=ChainedFixup source=ChainedFixup | binding-evidence /usr/lib/libSystem.B.dylib:___snprintf_chk addr=0x100004000 off=0x4000 addend=0 kind=NonLazy source=IndirectSymbol
+       0x1000004e8  f9400908  ldr x8, [x8, #0x10]
+       0x1000004ec  f9400108  ldr x8, [x8]
+       0x1000004f0  eb090108  subs x8, x8, x9
+       0x1000004f4  54000060  b.eq 0x100000500
+       0x1000004f8  14000001  b 0x1000004fc
+       0x1000004fc  94000026  bl 0x100000594 ; binding-evidence /usr/lib/libSystem.B.dylib:___stack_chk_fail addr=0x100004008 off=- addend=0 kind=NonLazy source=Stub
+       0x100000500  b94017e0  ldr w0, [sp, #0x14]
+       0x100000504  a94b7bfd  ldp fp, lr, [sp, #0xb0]
+       0x100000508  910303ff  add sp, sp, #0xc0
+       0x10000050c  d65f03c0  ret
+       0x100000510  d10143ff  sub sp, sp, #0x50 ; symbol _decorate
+       0x100000514  a9047bfd  stp fp, lr, [sp, #0x40]
+       0x100000518  910103fd  add fp, sp, #0x40
+       0x10000051c  f81f83a0  stur x0, [fp, #0xfffffffffffffff8]
+       0x100000520  f81f03a1  stur x1, [fp, #0xfffffffffffffff0]
+       0x100000524  f81e83a2  stur x2, [fp, #0xffffffffffffffe8]
+       0x100000528  f85f03a8  ldur x8, [fp, #0xfffffffffffffff0]
+       0x10000052c  f90013e8  str x8, [sp, #0x20]
+       0x100000530  f85e83a8  ldur x8, [fp, #0xffffffffffffffe8]
+       0x100000534  f9000fe8  str x8, [sp, #0x18]
+       0x100000538  f85f83a8  ldur x8, [fp, #0xfffffffffffffff8]
+       0x10000053c  f9000be8  str x8, [sp, #0x10]
+       0x100000540  f85f83a0  ldur x0, [fp, #0xfffffffffffffff8]
+       0x100000544  94000020  bl 0x1000005c4 ; binding-evidence /usr/lib/libSystem.B.dylib:_strlen addr=0x100004038 off=- addend=0 kind=NonLazy source=Stub
+       0x100000548  f9400bea  ldr x10, [sp, #0x10]
+       0x10000054c  f9400fe1  ldr x1, [sp, #0x18]
+       0x100000550  aa0003e8  mov x8, x0
+       0x100000554  f94013e0  ldr x0, [sp, #0x20]
+       0x100000558  910003e9  mov x9, sp
+       0x10000055c  f900012a  str x10, [x9]
+       0x100000560  f9000528  str x8, [x9, #0x8]
+       0x100000564  52800002  mov w2, #0x0
+       0x100000568  92800003  mov x3, #0xffffffffffffffff
+       0x10000056c  90000004  adrp x4, 0x100000000 ; target __mh_execute_header (0x100000000)
+       0x100000570  9117d484  add x4, x4, #0x5f5
+       0x100000574  94000005  bl 0x100000588 ; binding-evidence /usr/lib/libSystem.B.dylib:___snprintf_chk addr=0x100004000 off=- addend=0 kind=NonLazy source=Stub
+       0x100000578  f85f03a0  ldur x0, [fp, #0xfffffffffffffff0]
+       0x10000057c  a9447bfd  ldp fp, lr, [sp, #0x40]
+       0x100000580  910143ff  add sp, sp, #0x50
+       0x100000584  d65f03c0  ret

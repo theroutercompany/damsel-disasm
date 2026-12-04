@@ -201,6 +201,10 @@ disasm path --objc-selector selector --objc-owner Owner
 disasm path --objc-selector selector --objc-owner Owner --objc-method-kind instance
 disasm path --objc-selector selector --objc-owner Owner --objc-method-kind class
 disasm path --symbol symbol --summary
+disasm path --function main_entry
+disasm path --function -[Speaker-init] --no-annotations --show-references
+disasm path --at 0x1f00
+disasm path --at main_entry+0x10 --count 8
 disasm path --symbol symbol --objc-owner Owner
 # rejected
 disasm
@@ -230,6 +234,19 @@ disasm path --symbol symbol --from nope
 disasm path --symbol symbol --to nope
 disasm path --symbol symbol --no-such-flag
 disasm path --symbol symbol extra
+disasm path --function main_entry --at 0x1f00
+disasm path --function main_entry --symbol symbol
+disasm path --at 0x1f00 --addr 4096
+disasm path --symbol symbol --at 0x1f00
+disasm path --swift-symbol swift_symbol --function main_entry
+disasm path --swift-symbol swift_symbol --at 0x1f00
+disasm path --addr 4096 --function main_entry
+disasm path --section section --function main_entry
+disasm path --section section --at 0x1f00
+disasm path --objc-selector selector --objc-owner Owner --function main_entry
+disasm path --objc-selector selector --objc-owner Owner --at 0x1f00
+disasm path --function
+disasm path --at
 
 # ui
 ui
@@ -855,6 +872,30 @@ inspect project target --limit nope
 inspect project target --limit 7 --limit 8
 inspect project target extra
 inspect project target --no-such-flag
+
+# hexdump
+hexdump project place
+hexdump project place --len 64
+hexdump project -4
+hexdump project --len 64 place
+# rejected
+hexdump
+hexdump project
+hexdump project place --len
+hexdump project place --len nope
+hexdump project place --len -1
+hexdump project place --len 1 --len 2
+hexdump project place extra
+hexdump project place --no-such-flag
+
+# explain
+explain project place
+explain project -[Speaker-init]
+# rejected
+explain
+explain project
+explain project place extra
+explain project place --no-such-flag
 "#;
 
 struct Case {
