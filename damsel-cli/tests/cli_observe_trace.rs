@@ -333,6 +333,7 @@ fn imported_logs_of_a_thread_with_no_end_leave_the_count_of_alarms_incomplete() 
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_thread_that_went_on_by_execve_does_not_leave_the_count_of_alarms_incomplete() {
     // A thread that is not the first ran `execve`: its log has no line
@@ -360,6 +361,7 @@ fn a_thread_that_went_on_by_execve_does_not_leave_the_count_of_alarms_incomplete
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn imported_logs_are_followed_in_the_page_size_given() {
     // A log does not say how large a page was where it was recorded.
@@ -425,6 +427,7 @@ fn imported_logs_are_followed_in_the_page_size_given() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn an_alarm_for_what_another_mapping_of_shared_memory_did_says_so() {
     // A file mapped shared and executable, a second mapping of it made
