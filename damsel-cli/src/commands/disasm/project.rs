@@ -571,6 +571,10 @@ const MAX_INSTRUCTION_BYTES: usize = 15;
 /// holds the address.
 const UNBOUNDED_WINDOW: usize = 4096;
 
+/// A decoded window and, for a machine with instructions of varying length,
+/// the bytes of each instruction.
+type DecodedWindow = (DisassemblyExecution, Option<Vec<Vec<u8>>>);
+
 /// Decodes the window of an ELF image with the decoder of its machine.
 fn decode_elf(
     image: &damsel_elf::ElfImage,
@@ -578,7 +582,7 @@ fn decode_elf(
     window_bytes: Option<usize>,
     count: Option<usize>,
     include_annotations: bool,
-) -> Result<(DisassemblyExecution, Option<Vec<Vec<u8>>>), CliRunError> {
+) -> Result<DecodedWindow, CliRunError> {
     let range_end = image
         .executable_ranges()
         .into_iter()

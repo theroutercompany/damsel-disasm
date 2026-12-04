@@ -177,7 +177,7 @@ fn check_start(
         Target::Elf(image) => image.architecture,
     };
     if architecture != Architecture::X86_64 {
-        if address % 4 != 0 {
+        if !address.is_multiple_of(4) {
             return Err(CliRunError::command(
                 "decode_error",
                 format!(
