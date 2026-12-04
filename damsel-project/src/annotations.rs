@@ -357,7 +357,7 @@ pub fn remove_annotation(
 /// All annotations in canonical order (by object, kind, value).
 pub fn list_annotations(store: &impl ProjectStore) -> Result<Vec<AnnotationRecord>, StoreError> {
     let mut out = Vec::new();
-    for fact in store.facts()? {
+    for fact in store.facts_of_kinds(&[ANNOTATION_FACT_KIND])? {
         if !is_user_annotation(&fact) {
             continue;
         }
