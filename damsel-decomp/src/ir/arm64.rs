@@ -518,8 +518,9 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                         site,
                     });
                 } else {
-                    // The destination is no register: nothing is modelled,
-                    // and the instruction is listed as elided.
+                    // The destination is no register and `madd` sets no flags,
+                    // so the result is discarded with no other effect: the
+                    // instruction is listed as elided.
                     statements.push(super::elided_marker(&lower, site));
                 }
             }
@@ -654,12 +655,15 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
         if !is_boundary {
             let first_statement = current.statements.len();
             statement_for(instruction, &mut current.statements, &mut unknown_count);
-            // An instruction that left no statement (no register to write,
-            // no register to store) is listed as elided, not dropped.
+            // An instruction that left no statement (a pair load or store
+            // with no register operand) still writes memory or registers:
+            // it is an unknown, not a dropped line.
             if current.statements.len() == first_statement {
-                current
-                    .statements
-                    .push(super::elided_marker(&lower, instruction.address));
+                unknown_count += 1;
+                current.statements.push(IrStatement::Unknown {
+                    mnemonic: lower.clone(),
+                    site: instruction.address,
+                });
             }
             mark_unmodelled_effects(
                 instruction,

@@ -15,7 +15,8 @@
 //! - `if (...) {` of an if/else: the conditional branch;
 //! - `} else {` and `}` of an if/else: the jumps that end the then arm and
 //!   the else arm (the arms' jumps to the merge block have no line of their
-//!   own);
+//!   own); each belongs to the block of the arm whose jump it names (the
+//!   condition block when no jump is recorded);
 //! - the `goto` printed after an if/else when the merge block is not next:
 //!   the conditional branch;
 //! - `do {`: the branch of the `} while (...);` that closes the loop.
@@ -34,7 +35,7 @@ pub struct PseudocodeLine {
     pub id: String,
     /// What the line is: `signature`, `stmt`, `branch`, `if`, `else`,
     /// `close`, `do`, `while`, `goto`, `return`, `trap`, `unknown-end`,
-    /// `label` or `end`.
+    /// `label` or `end` (`end-of-window` is never printed).
     #[serde(default)]
     pub kind: String,
     /// Start of the block the line belongs to; `None` for the signature
@@ -693,10 +694,15 @@ fn render_pseudocode_impl(
             // Each arm ends in a jump to the merge block, which has no line
             // of its own: the line that closes the arm stands for it
             // (`} else {` for the then arm, `}` for the else arm).
+            // The line belongs to the block of the arm whose jump it names;
+            // with no jump recorded it names the condition branch and
+            // belongs to the condition block.
             let arm_end = |arm_id: usize| {
-                crate::structure::block_by_id(function, arm_id)
-                    .and_then(|arm| arm.terminator_site)
-                    .map_or_else(|| terminator_source(block), |site| vec![site])
+                let arm = crate::structure::block_by_id(function, arm_id);
+                match arm.and_then(|arm| arm.terminator_site.map(|site| (arm, site))) {
+                    Some((arm, site)) => (vec![site], Some(arm.start_address)),
+                    None => (terminator_source(block), Some(block.start_address)),
+                }
             };
             for arm_id in [diamond.then_block, diamond.else_block] {
                 let is_else = arm_id == diamond.else_block;
@@ -704,10 +710,10 @@ fn render_pseudocode_impl(
                     lines.push(PseudocodeLine {
                         id: String::new(),
                         kind: "else".to_string(),
-                        block_address: Some(block.start_address),
+                        block_address: arm_end(diamond.then_block).1,
                         indent: 1,
                         text: "} else {".to_string(),
-                        source_addresses: arm_end(diamond.then_block),
+                        source_addresses: arm_end(diamond.then_block).0,
                         warnings: Vec::new(),
                     });
                 }
@@ -736,10 +742,10 @@ fn render_pseudocode_impl(
             lines.push(PseudocodeLine {
                 id: String::new(),
                 kind: "close".to_string(),
-                block_address: Some(block.start_address),
+                block_address: arm_end(diamond.else_block).1,
                 indent: 1,
                 text: "}".to_string(),
-                source_addresses: arm_end(diamond.else_block),
+                source_addresses: arm_end(diamond.else_block).0,
                 warnings: Vec::new(),
             });
             // Both arms end in a jump to the merge block. When that
