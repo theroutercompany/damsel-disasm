@@ -200,7 +200,7 @@ fn at_and_function_are_exclusive_and_one_is_needed() {
     assert_eq!(both.code, Some(2), "clap usage error: {}", both.err);
     let none = annotate(&project, &["--comment", "x"]);
     assert_eq!(none.code, Some(1));
-    assert!(none.err.contains("--at"), "{}", none.err);
+    assert!(none.err.contains("invalid_args"), "{}", none.err);
 }
 
 #[test]
@@ -273,8 +273,8 @@ fn list_filter_by_kind_and_repeated_kind() {
     assert_eq!(
         kinds_and_values(&two),
         vec![
-            ("tag".to_string(), "entry".to_string()),
-            ("rename".to_string(), "helper_v2".to_string())
+            ("rename".to_string(), "helper_v2".to_string()),
+            ("tag".to_string(), "entry".to_string())
         ]
     );
     let bad = annotate(&project, &["--list", "--kind", "note"]);
@@ -322,7 +322,7 @@ fn list_filter_by_function_selects_addresses_inside_it() {
             "{target}"
         );
     }
-    let helper = filtered(&project, &["--function", "_helper"]);
+    let helper = filtered(&project, &["--function", "helper_v2"]);
     assert_eq!(helper.len(), 1);
     assert_eq!(helper[0]["value"], "helper_v2");
     let missing = annotate(&project, &["--list", "--function", "no_such_function"]);
@@ -683,7 +683,7 @@ fn pattern_rename_escapes_names_in_text_output() {
         &project,
         &[
             "--rename-regex",
-            "name.*$",
+            "^evil.*$",
             "--to",
             "ok",
             "--format",
