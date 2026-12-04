@@ -12,7 +12,8 @@ use damsel_cli::navigator::keymap::{EditAction, Mode};
 use damsel_cli::navigator::location::{HISTORY_CAP, Location, ViewKind};
 use damsel_cli::navigator::reducer::update;
 use damsel_cli::navigator::state::{
-    Fetch, ListKind, ListQuery, PromptKind, Severity, State, Total,
+    Fetch, ListKind, ListQuery, ListRow, ListState, MAX_PAGE_SIZE, PromptKind, Severity, State,
+    Total, visible_rows,
 };
 use damsel_project::nav::{FunctionCursor, NavFunction, NavString, NavXref, XrefCursor};
 
@@ -528,7 +529,11 @@ fn the_page_size_is_twice_the_visible_rows_and_at_least_100() {
     assert_eq!(size_for(80, 54), 102);
     assert_eq!(size_for(200, 103), 200);
     assert_eq!(size_for(10, 0), 100);
-    assert_eq!(size_for(10, u16::MAX), 2 * (usize::from(u16::MAX) - 3));
+    // A screen that reports a nonsense size does not make a huge query.
+    assert_eq!(size_for(10, 1_000), 2 * 997);
+    assert_eq!(size_for(10, 1_003), MAX_PAGE_SIZE);
+    assert_eq!(size_for(10, u16::MAX), MAX_PAGE_SIZE);
+    assert_eq!(MAX_PAGE_SIZE, 2_000);
 }
 
 #[test]
@@ -791,12 +796,13 @@ fn a_previous_page_is_added_in_front_and_the_selection_keeps_its_key() {
 }
 
 #[test]
-fn a_selection_in_the_part_that_is_cut_moves_to_the_nearest_row_left() {
+fn a_page_that_would_cut_the_selected_row_is_not_added() {
     let mut state = three_pages(249);
-    let (generation, _) = only_request(&run(&mut state, "down"));
+    let (generation, _) = only_request(&run(&mut state, "down")); // asks for the next page
     run(&mut state, "top"); // inside the window: selects row 0
     assert_eq!(selected(&state), Some(0));
-    respond(
+    let before = window(&state);
+    let effects = respond(
         &mut state,
         generation,
         Response::Functions(Page {
@@ -804,9 +810,19 @@ fn a_selection_in_the_part_that_is_cut_moves_to_the_nearest_row_left() {
             exhausted: false,
         }),
     );
-    assert_eq!(window(&state).first(), Some(&100));
-    assert_eq!(selected(&state), Some(100));
+    // The selection keeps its key; the window and its end flags are as they
+    // were; nothing is on its way and nothing is asked for.
+    assert!(effects.is_empty(), "{effects:?}");
+    assert_eq!(window(&state), before);
+    assert_eq!(selected(&state), Some(0));
+    assert!(state.functions.at_start && !state.functions.at_end);
+    assert_eq!(state.functions.loading, None);
+    assert!(state.pending.is_empty());
     assert!(state.check_invariants().is_ok());
+    // The page is asked for again when the selection nears that end.
+    let effects = run(&mut state, "down 260");
+    let (_, request) = only_request(&effects);
+    assert_eq!(functions_at(&request).0, PageAt::After(fkey(299)));
 }
 
 #[test]
@@ -1093,13 +1109,25 @@ fn a_resolved_place_is_a_history_jump_in_a_code_view() {
 fn a_resolved_place_opens_the_default_code_view_from_a_list_and_asks_for_what_it_needs() {
     // The default code view is the split view on a wide screen and the
     // disassembly on a narrow one.
-    for (width, view) in [
-        (80, ViewKind::Disasm),
-        (99, ViewKind::Disasm),
-        (100, ViewKind::Split),
-        (160, ViewKind::Split),
+    // Split when the centre pane has 80 columns or more, or the body (the
+    // height less 3) has 36 rows or more. The centre pane is the width below
+    // 100 columns, the width less 32 from 100 to 159, the width less 76 from
+    // 160.
+    for (width, height, view) in [
+        (79, 24, ViewKind::Disasm),
+        (80, 24, ViewKind::Split),
+        (99, 24, ViewKind::Split),
+        (100, 24, ViewKind::Disasm),
+        (111, 24, ViewKind::Disasm),
+        (112, 24, ViewKind::Split),
+        (159, 24, ViewKind::Split),
+        (160, 24, ViewKind::Split),
+        (79, 38, ViewKind::Disasm),
+        (79, 39, ViewKind::Split),
+        (100, 38, ViewKind::Disasm),
+        (100, 39, ViewKind::Split),
     ] {
-        let mut state = State::new(at(ViewKind::Functions, 0), (width, 24));
+        let mut state = State::new(at(ViewKind::Functions, 0), (width, height));
         run(&mut state, "goto main");
         respond(
             &mut state,
@@ -1110,12 +1138,12 @@ fn a_resolved_place_opens_the_default_code_view_from_a_list_and_asks_for_what_it
                 address: 0x1000,
             }),
         );
-        assert_eq!(state.history.current().view, view, "width {width}");
+        assert_eq!(state.history.current().view, view, "{width}x{height}");
     }
 }
 
 #[test]
-fn a_resolved_place_in_a_list_view_shows_the_list_of_that_view_when_the_view_is_xrefs() {
+fn a_resolved_place_from_the_cross_reference_view_opens_a_code_view() {
     let mut state = State::new(at(ViewKind::Xrefs, 0x10), (80, 24));
     run(&mut state, "goto main");
     let effects = respond(
@@ -1322,7 +1350,7 @@ fn following_a_function_row_opens_that_function_in_the_default_code_view() {
         *state.history.current(),
         Location {
             source_id: 1,
-            view: ViewKind::Disasm,
+            view: ViewKind::Split,
             function: Some(0x20),
             address: 0x20
         }
@@ -1344,7 +1372,7 @@ fn following_a_cross_reference_row_jumps_to_its_site() {
         *state.history.current(),
         Location {
             source_id: 1,
-            view: ViewKind::Disasm,
+            view: ViewKind::Split,
             function: Some(0x10),
             address: 0x44
         }
@@ -1533,11 +1561,13 @@ fn the_line_never_holds_more_than_the_line_limit() {
 }
 
 #[test]
-fn typed_line_breaks_and_control_characters_are_left_out() {
+fn typed_line_breaks_become_blanks_and_other_controls_are_left_out() {
     let mut state = new_state(ViewKind::Disasm);
     run(&mut state, "palette");
-    text(&mut state, "a\nb\r\tc\u{1b}d");
-    assert_eq!(state.active_line().expect("line").text(), "abcd");
+    text(&mut state, "a\nb\r\tc\u{1b}d\u{2028}e\u{2029}f\u{7}g");
+    // A tab, a line break and a line or paragraph separator each become one
+    // blank; other controls are dropped.
+    assert_eq!(state.active_line().expect("line").text(), "a b  cd e fg");
 }
 
 #[test]
@@ -1929,6 +1959,702 @@ fn a_filter_in_a_view_without_a_list_says_so() {
 }
 
 // ---------------------------------------------------------------------
+// Windows measured in rows, and a worker that answers exactly
+
+/// The most answers a single input may cause in the tests below.
+const SETTLE_BOUND: usize = 12;
+
+fn requests_of(effects: &[Effect]) -> Vec<(u64, Request)> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Request {
+                generation,
+                request,
+            } => Some((*generation, request.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The rows `at` asks for in a list of `n` rows, and whether the end of the
+/// list was reached in the direction asked.
+fn slice(n: u64, at: &PageAt<u64>, size: u64) -> (Range<u64>, bool) {
+    match at {
+        PageAt::First => (0..size.min(n), size >= n),
+        PageAt::Last => (n.saturating_sub(size)..n, size >= n),
+        PageAt::After(i) => ((i + 1).min(n)..(i + 1 + size).min(n), i + 1 + size >= n),
+        PageAt::Before(i) => (i.saturating_sub(size)..*i, size >= *i),
+    }
+}
+
+/// A worker that answers function requests from the list of `n` functions
+/// at addresses 0 to n - 1. With `limit`, a page holds at most that many
+/// rows and is not marked as the end unless the end is reached.
+fn function_worker(n: u64, limit: Option<u64>, request: &Request) -> Response {
+    match request {
+        Request::Functions { at, size, .. } => {
+            let size = limit.map_or(*size as u64, |l| l.min(*size as u64));
+            let at = match at {
+                PageAt::First => PageAt::First,
+                PageAt::Last => PageAt::Last,
+                PageAt::After(k) => PageAt::After(k.address),
+                PageAt::Before(k) => PageAt::Before(k.address),
+            };
+            let (range, exhausted) = slice(n, &at, size);
+            Response::Functions(Page {
+                rows: range.map(func).collect(),
+                exhausted,
+            })
+        }
+        Request::Count { list, .. } => Response::Count {
+            list: *list,
+            count: n,
+        },
+        other => panic!("unexpected request {other:?}"),
+    }
+}
+
+/// Answer every request until none is left; the number of answers that
+/// counted.
+fn settle(state: &mut State, effects: Vec<Effect>, n: u64, limit: Option<u64>) -> usize {
+    let mut queue = requests_of(&effects);
+    let mut answers = 0;
+    while let Some((generation, request)) = queue.pop() {
+        assert!(answers <= 400, "the answers do not end");
+        let response = function_worker(n, limit, &request);
+        let live = state.pending.get(&request.kind()) == Some(&generation);
+        let effects = respond(state, generation, response);
+        answers += usize::from(live);
+        queue.extend(requests_of(&effects));
+    }
+    answers
+}
+
+fn assert_window_is_a_run(state: &State, n: u64) {
+    let rows = window(state);
+    for pair in rows.windows(2) {
+        assert_eq!(
+            pair[1],
+            pair[0] + 1,
+            "a gap in {:?}",
+            &rows[..rows.len().min(8)]
+        );
+    }
+    if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
+        assert!(*last < n);
+        assert!(!state.functions.at_start || *first == 0);
+        assert!(!state.functions.at_end || *last == n - 1);
+    }
+}
+
+fn open_exact(n: u64, size: (u16, u16), limit: Option<u64>) -> State {
+    let mut state = State::new(at(ViewKind::Functions, 0), size);
+    let effects = update(&mut state, Event::Resize(size.0, size.1));
+    settle(&mut state, effects, n, limit);
+    state
+}
+
+fn move_and_settle(state: &mut State, n: u64, limit: Option<u64>, line: &str) -> usize {
+    let effects = run(state, line);
+    settle(state, effects, n, limit)
+}
+
+#[test]
+fn a_taller_screen_ends_the_exchange_with_the_worker() {
+    let n = 350;
+    let mut state = open_exact(n, (80, 24), None);
+    move_and_settle(&mut state, n, None, "down 60");
+    move_and_settle(&mut state, n, None, "down 100");
+    assert_eq!(state.functions.len(), 300);
+    let effects = update(&mut state, Event::Resize(80, 404));
+    let answers = settle(&mut state, effects, n, None);
+    assert!(answers <= SETTLE_BOUND, "{answers} answers");
+    assert_window_is_a_run(&state, n);
+    assert_eq!(selected(&state), Some(160));
+    assert!(state.check_invariants().is_ok());
+}
+
+#[test]
+fn a_taller_screen_does_not_slide_the_window_back_and_forth() {
+    let n = 5_000;
+    for height in [104u16, 106, 107, 110, 150, 203, 404, 1_000] {
+        let mut state = open_exact(n, (80, 24), None);
+        move_and_settle(&mut state, n, None, "down 60");
+        move_and_settle(&mut state, n, None, "down 90");
+        let effects = update(&mut state, Event::Resize(80, height));
+        let answers = settle(&mut state, effects, n, None);
+        assert!(
+            answers <= SETTLE_BOUND,
+            "height {height}: {answers} answers"
+        );
+        assert_window_is_a_run(&state, n);
+        assert_eq!(selected(&state), Some(150), "height {height}");
+        assert!(state.check_invariants().is_ok());
+    }
+}
+
+#[test]
+fn short_pages_that_are_not_the_end_grow_the_window_and_end_the_exchange() {
+    // Pages of 10 rows for a request of 100, and no end until it is reached.
+    let n = 400;
+    let mut state = State::new(at(ViewKind::Functions, 0), (80, 24));
+    let effects = update(&mut state, Event::Resize(80, 24));
+    let answers = settle(&mut state, effects, n, Some(10));
+    assert!(answers <= SETTLE_BOUND, "{answers} answers");
+    assert_window_is_a_run(&state, n);
+    assert_eq!(selected(&state), Some(0));
+    for line in ["down 30", "down 100", "up 150", "bottom", "top"] {
+        let answers = move_and_settle(&mut state, n, Some(10), line);
+        assert!(answers <= SETTLE_BOUND, "{line}: {answers} answers");
+        assert_window_is_a_run(&state, n);
+        assert!(state.check_invariants().is_ok());
+    }
+}
+
+#[test]
+fn the_window_keeps_at_least_three_pages_of_rows_and_cuts_whole_pages() {
+    let mut state = three_pages(249);
+    // Three pages of 100 are the window; the fourth page cuts the first.
+    let (generation, _) = only_request(&run(&mut state, "down"));
+    respond(
+        &mut state,
+        generation,
+        Response::Functions(Page {
+            rows: funcs(300..400),
+            exhausted: false,
+        }),
+    );
+    assert_eq!(window(&state).len(), 300);
+    // A short page does not cut: 250 rows would be left of 300 wanted.
+    let (generation, _) = only_request(&run(&mut state, "down 100"));
+    respond(
+        &mut state,
+        generation,
+        Response::Functions(Page {
+            rows: funcs(400..450),
+            exhausted: false,
+        }),
+    );
+    assert_eq!(window(&state).first(), Some(&100));
+    assert_eq!(window(&state).len(), 350);
+}
+
+#[test]
+fn an_arriving_page_is_cut_to_the_rows_asked_for_and_known_keys_are_dropped() {
+    let mut state = three_pages(249);
+    let (generation, request) = only_request(&run(&mut state, "down"));
+    assert_eq!(functions_at(&request).1, 100);
+    // 150 rows for a request of 100, the first 5 already in the window.
+    respond(
+        &mut state,
+        generation,
+        Response::Functions(Page {
+            rows: funcs(295..445),
+            exhausted: false,
+        }),
+    );
+    let rows = window(&state);
+    assert_eq!(rows.last(), Some(&394));
+    let mut sorted = rows.clone();
+    sorted.dedup();
+    assert_eq!(sorted, rows);
+    for pair in rows.windows(2) {
+        assert_eq!(pair[1], pair[0] + 1);
+    }
+}
+
+#[test]
+fn repeated_keys_in_one_page_are_kept_once() {
+    let mut state = new_state(ViewKind::Functions);
+    let (generation, _) = only_request(&update(&mut state, Event::Resize(80, 24)));
+    let mut rows = funcs(0..5);
+    rows.extend(funcs(0..5));
+    respond(
+        &mut state,
+        generation,
+        Response::Functions(Page {
+            rows,
+            exhausted: true,
+        }),
+    );
+    assert_eq!(window(&state), vec![0, 1, 2, 3, 4]);
+    run(&mut state, "down 10");
+    assert_eq!(selected(&state), Some(4));
+}
+
+// ---------------------------------------------------------------------
+// The place and the selection
+
+#[test]
+fn the_place_follows_the_selection_after_a_page_answer() {
+    let n = 5_000;
+    let mut state = open_exact(n, (80, 24), None);
+    run(&mut state, "down 5");
+    assert_eq!(state.history.current().address, 5);
+    let effects = run(&mut state, "bottom");
+    settle(&mut state, effects, n, None);
+    assert_eq!(selected(&state), Some(4_999));
+    assert_eq!(
+        run(&mut state, "copy address"),
+        vec![Effect::CopyToClipboard("0x1387".to_string())]
+    );
+    assert_eq!(state.history.current().function, Some(4_999));
+    let effects = run(&mut state, "top");
+    settle(&mut state, effects, n, None);
+    assert_eq!(state.history.current().address, 0);
+}
+
+#[test]
+fn the_place_follows_the_selection_after_a_filter_and_a_sort() {
+    let mut state = open_functions(0..10, true);
+    run(&mut state, "down 5");
+    let (generation, _) = only_request(&run(&mut state, "filter x"));
+    respond(
+        &mut state,
+        generation,
+        Response::Functions(Page {
+            rows: funcs(40..45),
+            exhausted: true,
+        }),
+    );
+    assert_eq!(selected(&state), Some(40));
+    assert_eq!(state.history.current().address, 40);
+    let (generation, _) = only_request(&run(&mut state, "sort name desc"));
+    respond(
+        &mut state,
+        generation,
+        Response::Functions(Page {
+            rows: funcs(70..72),
+            exhausted: true,
+        }),
+    );
+    assert_eq!(state.history.current().address, 70);
+}
+
+#[test]
+fn the_first_page_selects_the_row_of_the_place_when_it_is_there() {
+    let mut state = State::new(at(ViewKind::Disasm, 7), (80, 24));
+    let (generation, _) = only_request(&run(&mut state, "view functions"));
+    respond(
+        &mut state,
+        generation,
+        Response::Functions(Page {
+            rows: funcs(0..20),
+            exhausted: true,
+        }),
+    );
+    assert_eq!(selected(&state), Some(7));
+    assert_eq!(state.history.current().address, 7);
+}
+
+#[test]
+fn a_move_in_the_string_list_moves_the_place_to_the_string() {
+    let mut state = new_state(ViewKind::Strings);
+    let (generation, _) = only_request(&update(&mut state, Event::Resize(80, 24)));
+    respond(
+        &mut state,
+        generation,
+        Response::Strings(Page {
+            rows: vec![string(0x500), string(0x510), string(0x520)],
+            exhausted: true,
+        }),
+    );
+    run(&mut state, "down");
+    let current = state.history.current();
+    assert_eq!(current.address, 0x510);
+    assert_eq!(current.function, None);
+}
+
+fn history_with_a_list_place(selected_row: u64) -> State {
+    let mut state = open_functions(0..100, true);
+    run(&mut state, "down 5");
+    run(&mut state, "goto main");
+    let generation = state.next_generation() - 1;
+    respond(
+        &mut state,
+        generation,
+        Response::Resolved(Place {
+            source_id: 1,
+            function: Some(0x1000),
+            address: 0x1000,
+        }),
+    );
+    run(&mut state, "view functions");
+    run(&mut state, &format!("down {selected_row}"));
+    state
+}
+
+#[test]
+fn back_to_a_list_place_selects_its_row_when_it_is_loaded() {
+    let mut state = history_with_a_list_place(20);
+    assert_eq!(selected(&state), Some(25));
+    run(&mut state, "back");
+    assert_eq!(state.history.current().address, 5);
+    assert_eq!(selected(&state), Some(5));
+}
+
+#[test]
+fn back_to_a_list_place_whose_row_is_not_loaded_leaves_the_selection() {
+    let mut state = history_with_a_list_place(20);
+    state.functions.pages = vec![funcs(200..300), funcs(300..400)];
+    state.functions.at_start = false;
+    state.functions.at_end = false;
+    state.functions.selected = Some(fkey(300));
+    let effects = run(&mut state, "back");
+    assert!(effects.is_empty(), "{effects:?}");
+    assert_eq!(state.history.current().address, 5);
+    assert_eq!(selected(&state), Some(300));
+}
+
+// ---------------------------------------------------------------------
+// Smaller rules
+
+#[test]
+fn a_count_below_the_rows_that_are_loaded_is_ignored() {
+    let mut state = new_state(ViewKind::Functions);
+    let (generation, _) = only_request(&update(&mut state, Event::Resize(80, 24)));
+    let effects = respond(
+        &mut state,
+        generation,
+        Response::Functions(Page {
+            rows: funcs(0..100),
+            exhausted: false,
+        }),
+    );
+    let (count_generation, _) = only_request(&effects);
+    let effects = respond(
+        &mut state,
+        count_generation,
+        Response::Count {
+            list: ListKind::Functions,
+            count: 5,
+        },
+    );
+    assert!(effects.is_empty());
+    assert_eq!(state.functions.total, Total::AtLeast(100));
+    assert!(state.pending.is_empty());
+}
+
+#[test]
+fn top_and_bottom_again_while_their_page_is_pending_ask_for_nothing() {
+    for line in ["top", "bottom"] {
+        let mut state = new_state(ViewKind::Functions);
+        state.functions.pages = vec![funcs(100..200)];
+        state.functions.at_start = false;
+        state.functions.at_end = false;
+        state.functions.selected = Some(fkey(150));
+        let first = run(&mut state, line);
+        assert_eq!(first.len(), 1, "{line}");
+        let before = state.clone();
+        assert!(run(&mut state, line).is_empty(), "{line}");
+        assert_eq!(state, before, "{line}");
+    }
+}
+
+#[test]
+fn the_default_code_view_has_one_rule() {
+    use damsel_cli::navigator::reducer::default_code_view;
+    assert_eq!(default_code_view((79, 24)), ViewKind::Disasm);
+    assert_eq!(default_code_view((80, 24)), ViewKind::Split);
+    assert_eq!(default_code_view((100, 24)), ViewKind::Disasm);
+    assert_eq!(default_code_view((100, 39)), ViewKind::Split);
+}
+
+#[test]
+fn while_the_help_page_is_open_text_and_editing_steps_change_nothing() {
+    let mut state = new_state(ViewKind::Disasm);
+    run(&mut state, "palette");
+    text(&mut state, "abc");
+    run(&mut state, "help");
+    let before = state.clone();
+    assert!(text(&mut state, "more").is_empty());
+    for action in [
+        EditAction::Clear,
+        EditAction::CursorLeft,
+        EditAction::DeleteBefore,
+        EditAction::Submit,
+    ] {
+        assert!(edit(&mut state, action).is_empty());
+    }
+    assert_eq!(state, before);
+    assert_eq!(state.active_line().expect("line").text(), "abc");
+}
+
+#[test]
+fn a_status_is_never_cut_inside_a_written_escape() {
+    let mut state = new_state(ViewKind::Disasm);
+    run(&mut state, "goto a");
+    update(
+        &mut state,
+        Event::Failed {
+            generation: 1,
+            kind: RequestKind::Resolve,
+            error: format!("a{}", "\u{1b}".repeat(3_000)),
+        },
+    );
+    let shown = status(&state).expect("a status");
+    assert!(shown.len() <= MAX_LINE_BYTES);
+    assert!(shown.ends_with("\\x1b"), "{:?}", &shown[shown.len() - 6..]);
+    assert_eq!(shown.len(), 1 + 4 * 1_023);
+}
+
+#[test]
+fn an_empty_comment_prompt_is_accepted_and_runs_the_comment() {
+    let mut state = new_state(ViewKind::Disasm);
+    run(&mut state, "comment");
+    edit(&mut state, EditAction::Submit);
+    assert_eq!(state.mode, Mode::Normal);
+    assert_eq!(status(&state), Some("not available yet: comment \"\""));
+}
+
+#[test]
+fn history_and_not_available_statuses_are_information() {
+    let mut state = new_state(ViewKind::Disasm);
+    run(&mut state, "back");
+    assert_eq!(
+        state.status.as_ref().map(|s| s.severity),
+        Some(Severity::Info)
+    );
+    run(&mut state, "undo");
+    assert_eq!(
+        state.status.as_ref().map(|s| s.severity),
+        Some(Severity::Info)
+    );
+}
+
+#[test]
+fn help_is_shown_once_however_often_it_is_asked_for() {
+    let mut state = new_state(ViewKind::Disasm);
+    run(&mut state, "help");
+    run(&mut state, "help");
+    assert!(state.help);
+}
+
+#[test]
+fn a_resolved_place_takes_the_source_of_the_answer() {
+    let mut state = new_state(ViewKind::Disasm);
+    run(&mut state, "goto main");
+    respond(
+        &mut state,
+        1,
+        Response::Resolved(Place {
+            source_id: 2,
+            function: None,
+            address: 0x40,
+        }),
+    );
+    assert_eq!(state.history.current().source_id, 2);
+}
+
+#[test]
+fn a_search_backward_sets_the_highlight_too() {
+    let mut state = new_state(ViewKind::Disasm);
+    run(&mut state, "search backward y");
+    assert_eq!(state.search.as_deref(), Some("y"));
+}
+
+#[test]
+fn filter_clear_also_clears_the_regex_flag() {
+    let mut state = open_functions(0..10, true);
+    run(&mut state, "filter regex x");
+    assert!(state.functions.query.regex);
+    run(&mut state, "filter clear");
+    assert!(!state.functions.query.regex);
+    assert_eq!(state.functions.query.filter, "");
+}
+
+#[test]
+fn a_page_move_on_a_screen_without_rows_moves_one_row() {
+    let mut state = open_functions(0..10, true);
+    update(&mut state, Event::Resize(80, 3));
+    assert_eq!(visible_rows(state.size), 0);
+    run(&mut state, "page down");
+    assert_eq!(selected(&state), Some(1));
+    run(&mut state, "page down half");
+    assert_eq!(selected(&state), Some(2));
+}
+
+#[test]
+fn a_goto_expression_is_cut_to_the_line_limit() {
+    let mut state = new_state(ViewKind::Disasm);
+    let long = "a".repeat(5_000);
+    let effects = update(&mut state, Event::Command(Command::Goto(Some(long))));
+    match only_request(&effects).1 {
+        Request::Resolve { expression } => assert_eq!(expression.len(), MAX_LINE_BYTES),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn the_at_least_total_never_goes_down_when_pages_are_cut() {
+    let mut state = three_pages(249);
+    state.functions.total = Total::AtLeast(500);
+    let (generation, _) = only_request(&run(&mut state, "down"));
+    respond(
+        &mut state,
+        generation,
+        Response::Functions(Page {
+            rows: funcs(300..400),
+            exhausted: false,
+        }),
+    );
+    assert_eq!(window(&state).len(), 300);
+    assert_eq!(state.functions.total, Total::AtLeast(500));
+}
+
+#[test]
+fn a_function_row_opens_the_split_view_on_a_wide_screen_and_the_disassembly_on_a_narrow_one() {
+    for (width, view) in [(120, ViewKind::Split), (79, ViewKind::Disasm)] {
+        let mut state = State::new(at(ViewKind::Functions, 0), (width, 24));
+        state.functions.pages = vec![vec![func(0x10)]];
+        state.functions.at_start = true;
+        state.functions.at_end = true;
+        state.functions.selected = Some(fkey(0x10));
+        run(&mut state, "follow");
+        assert_eq!(state.history.current().view, view, "{width}");
+    }
+}
+
+#[test]
+fn the_first_page_of_an_end_of_the_list_marks_both_ends() {
+    // `bottom` on a list shorter than a page.
+    let mut state = new_state(ViewKind::Functions);
+    state.functions.pages = vec![funcs(100..110)];
+    state.functions.at_start = false;
+    state.functions.at_end = false;
+    state.functions.selected = Some(fkey(100));
+    let (generation, _) = only_request(&run(&mut state, "bottom"));
+    let effects = respond(
+        &mut state,
+        generation,
+        Response::Functions(Page {
+            rows: funcs(0..10),
+            exhausted: true,
+        }),
+    );
+    assert!(effects.is_empty(), "{effects:?}");
+    assert!(state.functions.at_start && state.functions.at_end);
+    assert_eq!(state.functions.total, Total::Exact(10));
+}
+
+#[test]
+fn a_top_or_bottom_page_that_is_not_the_whole_list_asks_for_the_count() {
+    for line in ["top", "bottom"] {
+        let mut state = new_state(ViewKind::Functions);
+        state.functions.pages = vec![funcs(100..200)];
+        state.functions.at_start = false;
+        state.functions.at_end = false;
+        state.functions.selected = Some(fkey(150));
+        let (generation, _) = only_request(&run(&mut state, line));
+        let effects = respond(
+            &mut state,
+            generation,
+            Response::Functions(Page {
+                rows: funcs(500..600),
+                exhausted: false,
+            }),
+        );
+        let (_, request) = only_request(&effects);
+        assert!(matches!(request, Request::Count { .. }), "{line}");
+    }
+}
+
+#[test]
+fn a_previous_page_cuts_the_back_and_the_window_no_longer_ends_the_list() {
+    let mut state = new_state(ViewKind::Functions);
+    state.functions.pages = vec![funcs(100..200), funcs(200..300), funcs(300..400)];
+    state.functions.at_start = false;
+    state.functions.at_end = true;
+    state.functions.selected = Some(fkey(121));
+    let (generation, _) = only_request(&run(&mut state, "up"));
+    respond(
+        &mut state,
+        generation,
+        Response::Functions(Page {
+            rows: funcs(0..100),
+            exhausted: false,
+        }),
+    );
+    assert!(!state.functions.at_end);
+    assert_eq!(window(&state).last(), Some(&299));
+}
+
+#[test]
+fn a_short_window_that_ends_the_list_asks_for_the_rows_before_it() {
+    let mut state = new_state(ViewKind::Functions);
+    state.functions.pages = vec![funcs(100..110)];
+    state.functions.at_start = false;
+    state.functions.at_end = true;
+    state.functions.selected = None;
+    let (_, request) = only_request(&update(&mut state, Event::Resize(80, 40)));
+    assert_eq!(functions_at(&request).0, PageAt::Before(fkey(100)));
+}
+
+#[test]
+fn the_not_available_commands_also_say_so_in_a_list_view_with_a_selected_row() {
+    let lines = [
+        "rename new_name",
+        "comment a note",
+        "tag hot",
+        "mark set a",
+        "undo",
+        "redo",
+        "inspect",
+        "inspect main",
+        "print",
+        "print lines 5",
+        "xrefs to main",
+        "xrefs from",
+        "xrefs from main kind=call",
+        "search next",
+        "search prev",
+    ];
+    for line in lines {
+        let mut state = open_functions(0..10, true);
+        run(&mut state, "down 2");
+        let mut expected = state.clone();
+        let effects = run(&mut state, line);
+        assert!(effects.is_empty(), "{line}: {effects:?}");
+        let shown = command(line).to_string();
+        assert_eq!(
+            status(&state),
+            Some(format!("not available yet: {shown}").as_str()),
+            "{line}"
+        );
+        state.status = None;
+        expected.status = None;
+        assert_eq!(state, expected, "{line}");
+    }
+}
+
+#[test]
+fn the_not_available_commands_say_so_in_every_code_view() {
+    for view in [
+        ViewKind::Disasm,
+        ViewKind::Pseudo,
+        ViewKind::Split,
+        ViewKind::Hex,
+    ] {
+        for line in ["follow", "follow 3", "xrefs to kind=call", "xrefs to"] {
+            let mut state = new_state(view);
+            let mut expected = state.clone();
+            let effects = run(&mut state, line);
+            assert!(effects.is_empty(), "{view:?} {line}: {effects:?}");
+            let shown = command(line).to_string();
+            assert_eq!(
+                status(&state),
+                Some(format!("not available yet: {shown}").as_str()),
+                "{view:?} {line}"
+            );
+            state.status = None;
+            expected.status = None;
+            assert_eq!(state, expected, "{view:?} {line}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
 // 9. Random sequences
 
 struct Rng(u64);
@@ -2193,7 +2919,17 @@ fn run_case(case: u64, events: usize, commands: &[Command]) {
         let event = random_event(&mut rng, &state, commands);
         let stale = is_stale(&state, &event);
         let before = stale.then(|| state.clone());
+        let mut twin = state.clone();
+        let twin_effects = update(&mut twin, event.clone());
         let effects = update(&mut state, event);
+        assert_eq!(
+            state, twin,
+            "case {case} step {step}: the same event on a copy"
+        );
+        assert_eq!(
+            effects, twin_effects,
+            "case {case} step {step}: effects of a copy"
+        );
         if let Some(before) = before {
             assert_eq!(
                 state, before,
@@ -2265,4 +3001,339 @@ fn the_random_events_reach_the_rules_they_are_meant_for() {
     assert_eq!(modes.len(), 4, "{modes:?}");
     assert!(answered > 500, "{answered}");
     assert!(jumped);
+}
+
+// ---------------------------------------------------------------------
+// A worker that answers exactly
+
+impl Rng {
+    fn chance(&mut self, n: usize) -> bool {
+        self.below(n) == 0
+    }
+
+    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[self.below(items.len())]
+    }
+}
+
+/// The length of a list of the model: it depends on the list, the query and
+/// the target only.
+fn model_len(list: ListKind, query: &ListQuery, target: Option<u64>) -> u64 {
+    const LENS: [u64; 19] = [
+        0, 1, 2, 49, 50, 51, 99, 100, 101, 150, 199, 200, 201, 299, 300, 301, 350, 1_000, 3_000,
+    ];
+    if query.filter.is_empty() && query.kind.is_none() && list != ListKind::Xrefs {
+        return 3_000;
+    }
+    let mut h: u64 = match list {
+        ListKind::Functions => 7,
+        ListKind::Strings => 11,
+        ListKind::Xrefs => 13,
+    };
+    for b in query.filter.bytes() {
+        h = h.wrapping_mul(31).wrapping_add(u64::from(b));
+    }
+    h = h.wrapping_mul(31).wrapping_add(u64::from(query.regex));
+    h = h
+        .wrapping_mul(31)
+        .wrapping_add(query.kind.as_ref().map_or(0, |k| k.len() as u64));
+    h = h.wrapping_mul(31).wrapping_add(target.unwrap_or(0) % 5);
+    LENS[(h % 19) as usize]
+}
+
+fn model_function(i: u64) -> NavFunction {
+    func(0x1000 + i * 4)
+}
+
+fn model_string(i: u64) -> NavString {
+    string(0x80_0000 + i * 8)
+}
+
+fn model_xref_key(i: u64) -> XrefCursor {
+    XrefCursor {
+        from: 0x100 + i / 3,
+        n: (i % 3) as u32,
+    }
+}
+
+fn model_xref(i: u64) -> NavXref {
+    let key = model_xref_key(i);
+    xref(key.from, key.n)
+}
+
+fn map_at<K>(at: &PageAt<K>, index: impl Fn(&K) -> u64) -> PageAt<u64> {
+    match at {
+        PageAt::First => PageAt::First,
+        PageAt::Last => PageAt::Last,
+        PageAt::After(k) => PageAt::After(index(k)),
+        PageAt::Before(k) => PageAt::Before(index(k)),
+    }
+}
+
+/// What the worker of the model answers. With `short`, a page holds half of
+/// the rows asked for and is not marked as the end until the end is reached.
+fn model_answer(request: &Request, short: bool, rng: &mut Rng) -> Response {
+    let take = |size: usize| -> u64 {
+        assert!(size <= MAX_PAGE_SIZE, "a request of {size} rows");
+        let size = size as u64;
+        if short { (size / 2).max(1) } else { size }
+    };
+    match request {
+        Request::Resolve { .. } => Response::Resolved(Place {
+            source_id: 1,
+            function: rng.pick(&[None, Some(0x1000)]),
+            address: rng.pick(&[0x1000, 0x1004, 0x80_0000, 0x40, 0x41]),
+        }),
+        Request::Functions { query, at, size } => {
+            let n = model_len(ListKind::Functions, query, None);
+            let at = map_at(at, |k| (k.address - 0x1000) / 4);
+            let (range, exhausted) = slice(n, &at, take(*size));
+            Response::Functions(Page {
+                rows: range.map(model_function).collect(),
+                exhausted,
+            })
+        }
+        Request::Strings { query, at, size } => {
+            let n = model_len(ListKind::Strings, query, None);
+            let at = map_at(at, |k| (k.0 - 0x80_0000) / 8);
+            let (range, exhausted) = slice(n, &at, take(*size));
+            Response::Strings(Page {
+                rows: range.map(model_string).collect(),
+                exhausted,
+            })
+        }
+        Request::Xrefs {
+            query,
+            target,
+            at,
+            size,
+        } => {
+            let n = model_len(ListKind::Xrefs, query, Some(*target));
+            let at = map_at(at, |k| (k.from - 0x100) * 3 + u64::from(k.n));
+            let (range, exhausted) = slice(n, &at, take(*size));
+            Response::Xrefs(Page {
+                rows: range.map(model_xref).collect(),
+                exhausted,
+            })
+        }
+        Request::Count {
+            list,
+            query,
+            target,
+        } => Response::Count {
+            list: *list,
+            count: model_len(*list, query, *target),
+        },
+    }
+}
+
+fn model_input(rng: &mut Rng) -> Event {
+    const LINES: [&str; 43] = [
+        "down",
+        "down",
+        "down",
+        "down 7",
+        "down 30",
+        "down 60",
+        "down 120",
+        "down 999999999",
+        "up",
+        "up",
+        "up 7",
+        "up 60",
+        "up 130",
+        "top",
+        "bottom",
+        "page down",
+        "page down",
+        "page up",
+        "page down half",
+        "page up half",
+        "view functions",
+        "view functions",
+        "view strings",
+        "view xrefs",
+        "view disasm",
+        "view split",
+        "follow",
+        "back",
+        "forward",
+        "goto x",
+        "filter a",
+        "filter b",
+        "filter ccc",
+        "filter regex d",
+        "filter clear",
+        "sort name",
+        "sort addr desc",
+        "xrefs to",
+        "xrefs to kind=call",
+        "cancel jobs",
+        "copy address",
+        "cancel",
+        "search forward q",
+    ];
+    if rng.chance(6) {
+        let heights = [
+            10, 24, 24, 40, 53, 54, 60, 80, 104, 110, 150, 207, 300, 404, 1_000,
+        ];
+        return Event::Resize(rng.pick(&[80, 120, 200]), rng.pick(&heights));
+    }
+    Event::Command(command(LINES[rng.below(LINES.len())]))
+}
+
+fn assert_model_window<R: ListRow>(
+    name: &str,
+    list: &ListState<R>,
+    n: u64,
+    index: impl Fn(&R) -> u64,
+    context: &str,
+) {
+    let rows: Vec<u64> = list.rows().map(index).collect();
+    for pair in rows.windows(2) {
+        assert_eq!(
+            pair[1],
+            pair[0] + 1,
+            "{context}: {name} has a gap or a repeat"
+        );
+    }
+    if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
+        assert!(*last < n, "{context}: {name} has a row past the list");
+        assert!(!list.at_start || *first == 0, "{context}: {name} at_start");
+        assert!(!list.at_end || *last == n - 1, "{context}: {name} at_end");
+    } else if list.at_start && list.at_end {
+        assert_eq!(n, 0, "{context}: {name} is empty with both ends");
+    }
+    match list.total {
+        Total::Exact(t) => assert_eq!(t, n, "{context}: {name} total"),
+        Total::AtLeast(t) => assert!(t <= n, "{context}: {name} at least {t} of {n}"),
+        Total::Unknown => {}
+    }
+}
+
+/// One case: returns the longest exchange one input caused.
+fn run_model_case(case: u64, inputs: usize, short: bool) -> usize {
+    let mut rng = Rng(0xA11C_E000 + case);
+    let mut state = State::new(at(ViewKind::Functions, 0), (80, 24));
+    let mut longest = 0;
+    let mut pending: Vec<(u64, Request)> = requests_of(&update(&mut state, Event::Resize(80, 24)));
+    for step in 0..inputs {
+        let event = model_input(&mut rng);
+        let label = format!("{event:?}");
+        let moves = matches!(&event, Event::Command(c) if matches!(c,
+                Command::Down(_) | Command::Up(_) | Command::Top | Command::Bottom
+                | Command::Page { .. } | Command::Filter(_) | Command::Sort { .. }));
+        let effects = update(&mut state, event);
+        pending.extend(requests_of(&effects));
+        // Answer what is on its way, newest first, until nothing is left.
+        let mut chain = 0;
+        while let Some((generation, request)) = pending.pop() {
+            let live = state.pending.get(&request.kind()) == Some(&generation);
+            let response = model_answer(&request, short, &mut rng);
+            let effects = update(
+                &mut state,
+                Event::Response {
+                    generation,
+                    response,
+                },
+            );
+            if live {
+                chain += 1;
+            } else {
+                assert!(
+                    effects.is_empty(),
+                    "case {case} step {step}: a late answer had effects"
+                );
+            }
+            assert!(
+                chain <= 40,
+                "case {case} step {step} after {label}: the answers do not end"
+            );
+            pending.extend(requests_of(&effects));
+        }
+        longest = longest.max(chain);
+        let context = format!("case {case} step {step} after {label}");
+        assert!(
+            chain <= SETTLE_BOUND,
+            "{context}: {chain} answers for one input"
+        );
+        if let Err(why) = state.check_invariants() {
+            panic!("{context}: {why}");
+        }
+        let nf = model_len(ListKind::Functions, &state.functions.query, None);
+        assert_model_window(
+            "functions",
+            &state.functions,
+            nf,
+            |r| (r.address - 0x1000) / 4,
+            &context,
+        );
+        let ns = model_len(ListKind::Strings, &state.strings.query, None);
+        assert_model_window(
+            "strings",
+            &state.strings,
+            ns,
+            |r| (r.address - 0x80_0000) / 8,
+            &context,
+        );
+        match state.xrefs.anchor {
+            Some(anchor) => {
+                let nx = model_len(ListKind::Xrefs, &state.xrefs.query, Some(anchor));
+                assert_model_window(
+                    "xrefs",
+                    &state.xrefs,
+                    nx,
+                    |r| (r.cursor.from - 0x100) * 3 + u64::from(r.cursor.n),
+                    &context,
+                );
+            }
+            None => assert!(state.xrefs.is_empty(), "{context}: rows without an anchor"),
+        }
+        // After a move, a filter or a sort the address of the place is the
+        // address of the selected row.
+        if moves {
+            let place = *state.history.current();
+            let row = match place.view {
+                ViewKind::Functions => state.functions.selected_row().map(|r| r.address),
+                ViewKind::Strings => state.strings.selected_row().map(|r| r.address),
+                _ => None,
+            };
+            if let Some(address) = row {
+                assert_eq!(
+                    place.address, address,
+                    "{context}: the place and the selection"
+                );
+            }
+        }
+    }
+    longest
+}
+
+#[test]
+fn an_exact_worker_keeps_every_window_a_run_of_the_list_and_every_input_settles() {
+    const CASES: u64 = 24;
+    const INPUTS: usize = 1_500;
+    let longest = std::thread::scope(|scope| {
+        let cases: Vec<u64> = (0..CASES).collect();
+        let handles: Vec<_> = cases
+            .chunks(6)
+            .map(|chunk| {
+                let chunk = chunk.to_vec();
+                scope.spawn(move || {
+                    chunk
+                        .into_iter()
+                        .map(|case| run_model_case(case, INPUTS, case % 2 == 1))
+                        .max()
+                        .unwrap_or(0)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("a case"))
+            .max()
+            .unwrap_or(0)
+    });
+    println!("the longest exchange caused by one input: {longest} answers");
+    assert!(longest <= SETTLE_BOUND);
 }

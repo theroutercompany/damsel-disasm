@@ -253,7 +253,7 @@ fn text_commands(text: &str) -> Vec<Command> {
         out.push(Command::Xrefs {
             direction,
             target: Some(t()),
-            kind: Some(kind("string_ref")),
+            kind: Some(kind("relocation_evidence")),
         });
     }
     out
@@ -910,15 +910,15 @@ fn argument_words_are_checked() {
     assert_eq!(MarkSlot::new('k').map(MarkSlot::letter), Some('k'));
     for good in [
         "call",
-        "tail_call",
         "branch",
         "indirect_call",
         "indirect_branch",
         "data",
-        "stub",
         "import",
         "import_binding",
-        "string_ref",
+        "stub",
+        "stub_helper",
+        "relocation_evidence",
     ] {
         assert_eq!(
             XrefKind::new(good).map(|k| k.as_str().to_string()),
@@ -934,6 +934,8 @@ fn argument_words_are_checked() {
         "Call",
         "calls",
         "data-ref_2",
+        "tail_call",
+        "string_ref",
     ] {
         assert!(XrefKind::new(bad).is_none(), "{bad:?}");
     }
@@ -2181,6 +2183,8 @@ const FORBIDDEN: &[&str] = &[
     "std::io",
     "std::net",
     "std::process",
+    "std::env",
+    "std::os",
     "std::time",
     "std::thread",
     "println!",
@@ -2190,7 +2194,7 @@ const FORBIDDEN: &[&str] = &[
     "dbg!",
 ];
 
-const FORBIDDEN_MODULES: &[&str] = &["fs", "io", "net", "process", "time", "thread"];
+const FORBIDDEN_MODULES: &[&str] = &["fs", "io", "net", "process", "env", "os", "time", "thread"];
 
 /// `source` without its comments.
 fn without_comments(source: &str) -> String {
@@ -2248,6 +2252,11 @@ fn io_uses(source: &str) -> Vec<String> {
 
 #[test]
 fn the_source_check_sees_what_it_should() {
+    assert!(io_uses("let v = std::env::var(\"X\");").contains(&"std::env".to_string()));
+    assert!(io_uses("use std::env;").contains(&"std::env".to_string()));
+    assert!(io_uses("use std::{fmt, env};").contains(&"std::{env}".to_string()));
+    assert!(io_uses("use std::os::unix::net::UnixStream;").contains(&"std::os".to_string()));
+    assert!(io_uses("use std::{fmt, os::fd};").contains(&"std::{os}".to_string()));
     assert!(io_uses("use std::fs;").contains(&"std::fs".to_string()));
     assert!(io_uses("let _ = std :: io :: stdin();").contains(&"std::io".to_string()));
     assert!(!io_uses("println!(\"x\");").is_empty());
@@ -2292,7 +2301,7 @@ fn the_navigator_module_does_no_io() {
 }
 
 // ---------------------------------------------------------------------
-// Review points of the first change: what the parser refuses
+// What the parser refuses
 
 #[test]
 fn a_parse_error_says_which_kind_of_error_it_is() {
@@ -2393,11 +2402,11 @@ fn a_pane_or_a_kind_that_is_not_in_the_set_is_refused_at_parse_time() {
         let error = parse(line).expect_err(line);
         assert_eq!(error.kind(), ParseErrorKind::BadArgument, "{line}");
     }
-    assert!(parse("xrefs to main kind=tail_call").is_ok());
+    assert!(parse("xrefs to main kind=stub_helper").is_ok());
 }
 
 // ---------------------------------------------------------------------
-// Review points of the first change: the history
+// The history: the cursor leaves its function
 
 #[test]
 fn the_cursor_can_leave_its_function_without_a_push() {
@@ -2425,7 +2434,7 @@ fn replacing_the_current_place_keeps_the_forward_stack() {
 }
 
 // ---------------------------------------------------------------------
-// Review points of the first change: one outcome per key
+// One outcome per key
 
 #[test]
 fn a_key_in_a_text_mode_has_one_outcome_including_the_editing_steps() {
