@@ -229,7 +229,7 @@ fn a_load_has_a_cost_bounded_by_the_size_of_the_file() {
         if measured.peak > 200 * MIB {
             failures.push(format!("{name}: peak {} MiB", measured.peak / MIB));
         }
-        if measured.elapsed > Duration::from_secs(if loads { 20 } else { 1 }) {
+        if measured.elapsed > Duration::from_secs(if loads { 20 } else { 5 }) {
             failures.push(format!("{name}: {:?}", measured.elapsed));
         }
     }

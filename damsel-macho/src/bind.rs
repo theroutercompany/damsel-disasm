@@ -48,12 +48,20 @@ fn bind_limit(slice_len: usize, pointer_size: u64) -> usize {
     MAX_BINDS.min(slice_len / (pointer_size as usize).max(1))
 }
 
-/// The most bytes of symbol and library names, counted once per bind, in
-/// the binds of one file. Each import owns a copy of its names, so a short
-/// stream that binds many slots of a very long name would otherwise cost
-/// the count times the name length. Real files stay far below this: 10^5
-/// binds with 40-byte names are 4 MB.
+/// The floor of the budget for symbol and library names, counted once per
+/// bind, in the binds of one file; see [`name_limit`]. Each import owns a
+/// copy of its names, so a short stream that binds many slots of a very
+/// long name would otherwise cost the count times the name length.
 pub(crate) const MAX_NAME_BYTES: usize = 32 << 20;
+
+/// The most bytes of names, counted once per bind, for a file of
+/// `slice_len` bytes: `max(MAX_NAME_BYTES, 4 * slice_len)`. A fixed budget
+/// would refuse a large real file (300,000 binds of 100-byte names are
+/// over 32 MiB), so above the floor the budget follows the size of the
+/// file, as the bind limit does.
+fn name_limit(slice_len: usize) -> usize {
+    MAX_NAME_BYTES.max(slice_len.saturating_mul(4))
+}
 
 /// One bind of the bind or lazy bind stream.
 #[derive(Debug)]
@@ -218,6 +226,8 @@ struct Place<'a, 'b> {
     limit: usize,
     /// Bytes of names in the records so far.
     name_bytes: usize,
+    /// The most bytes of names for this file.
+    name_limit: usize,
     libs: &'b [&'a str],
     segments: &'b [goblin::mach::segment::Segment<'b>],
 }
@@ -256,10 +266,13 @@ fn push<'a>(
     place.name_bytes = place
         .name_bytes
         .saturating_add(state.symbol.len() + dylib.len());
-    if place.name_bytes > MAX_NAME_BYTES {
+    if place.name_bytes > place.name_limit {
         return Err(malformed(
             name,
-            &format!("the binds name more than {MAX_NAME_BYTES} bytes of symbols"),
+            &format!(
+                "the binds name more than {} bytes of symbols",
+                place.name_limit
+            ),
         ));
     }
     let (offset, address) = if threaded {
@@ -342,6 +355,7 @@ pub(crate) fn read_binds<'a>(
             pointer_size,
             limit,
             name_bytes,
+            name_limit: name_limit(bytes.len()),
             libs,
             segments,
         };
