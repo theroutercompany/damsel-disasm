@@ -284,6 +284,45 @@
             </div>
           </section>
 
+          <!-- The minimap is fixed to the window (app.js places it) and lies between the listing and the
+               inspector: after the listing in the tab order, and outside the panes, because a pane that
+               pulses after a decode carries a transform, which would move a fixed child with it. -->
+          <div class="minimap" id="minimap" data-component="minimap" hidden>
+            <div
+              class="minimap-strip"
+              id="minimap-strip"
+              role="slider"
+              tabindex="0"
+              aria-orientation="vertical"
+              aria-label="Map of the section"
+              aria-describedby="minimap-legend"
+              aria-valuemin="0"
+              aria-valuemax="0"
+              aria-valuenow="0"
+            >
+              <canvas class="minimap-layer" id="minimap-data" aria-hidden="true"></canvas>
+              <canvas class="minimap-layer" id="minimap-marks" aria-hidden="true"></canvas>
+            </div>
+            <div class="minimap-tip" id="minimap-tip" aria-hidden="true" hidden>
+              <p class="minimap-tip-words" id="minimap-tip-words"></p>
+              <p class="minimap-tip-legend" id="minimap-tip-legend">
+                Bar: bytes covered by functions, solid where known, hatched where estimated. Left ticks:
+                strings. Right ticks: reference targets. Bracket: rows in view. Line with a triangle:
+                selected row. Dots: bookmarks. Dashed box: this stretch.
+              </p>
+            </div>
+            <p class="minimap-legend" id="minimap-legend">
+              Map of the section of the selected row, from its first byte at the top. The width of
+              a bar is the share of that stretch that functions cover: solid where the bounds are
+              known, hatched where they are estimated from the next function start. Ticks at the
+              left are strings and ticks at the right are addresses that something refers to. A
+              bracket marks the rows in view, a line with a triangle the selected row, dots the
+              bookmarks and a dashed box the stretch in focus. Click or drag to go there, or use
+              the arrow keys, Page Up, Page Down, Home and End to move and Enter to go. M hides
+              the map.
+            </p>
+          </div>
+
           <aside class="pane inspector-pane" data-component="inspector-pane">
             <section class="pseudo-pane" id="pseudo-pane" aria-label="Pseudocode of the selected row's function" hidden>
               <p class="micro-label" id="pseudo-title">Pseudocode</p>

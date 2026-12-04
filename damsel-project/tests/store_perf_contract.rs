@@ -297,6 +297,63 @@ fn facts_of_kinds_equals_the_filtered_full_read() {
 }
 
 #[test]
+fn fact_count_is_the_length_of_the_full_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, sources) = store_with_sources(dir.path(), &["first", "second"]);
+    let agree = |store: &StoreHandle| {
+        let count = store.fact_count().unwrap();
+        assert_eq!(count, store.facts().unwrap().len() as u64);
+        count
+    };
+    assert_eq!(agree(&store), 0);
+    for (i, source) in sources.iter().enumerate() {
+        for n in 0..20u64 {
+            let address = 0x1000 + n * 0x10 + i as u64;
+            // Two facts on one object, and the same fact written twice.
+            let object = format!("function:{address:#x}");
+            put(&mut store, *source, &object, "seed", "function_starts");
+            put(&mut store, *source, &object, "seed", "function_starts");
+            put(&mut store, *source, &object, "seed", "entry_point");
+        }
+    }
+    let with_objects = agree(&store);
+    assert!(with_objects >= 80);
+    store
+        .put_fact(AnalysisFact {
+            source_id: sources[0],
+            object_id: None,
+            kind: FactKind::new("project_note"),
+            payload: "ingest_complete".to_string(),
+            confidence: Confidence::Exact,
+            provenance: FactProvenance::analyzer("ingest_v1", "0.1.0"),
+        })
+        .unwrap();
+    assert_eq!(agree(&store), with_objects + 1);
+    put_annotation(
+        &mut store,
+        &ObjectId::parse("function:0x1000").unwrap(),
+        AnnotationKind::Rename,
+        "renamed",
+        "tester",
+    )
+    .unwrap();
+    let before_batch = agree(&store);
+    assert!(before_batch > with_objects + 1);
+    // Inside an open batch both see its rows, and after the commit too.
+    store.begin_batch().unwrap();
+    put(
+        &mut store,
+        sources[1],
+        "string:0x9000",
+        "string",
+        "utf8|len=3",
+    );
+    assert_eq!(agree(&store), before_batch + 1);
+    store.commit_batch().unwrap();
+    assert_eq!(agree(&store), before_batch + 1);
+}
+
+#[test]
 fn a_rename_stored_on_a_source_without_the_function_still_names_it() {
     let dir = tempfile::tempdir().unwrap();
     let (mut store, sources) = store_with_sources(dir.path(), &["first", "second"]);

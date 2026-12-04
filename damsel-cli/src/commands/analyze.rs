@@ -769,7 +769,7 @@ pub(crate) fn handle_project_command(
             .map_err(map_store_error)?;
             let meta = store.meta().map_err(map_store_error)?;
             let sources = store.sources().map_err(map_store_error)?;
-            let facts = store.facts().map_err(map_store_error)?;
+            let facts = store.fact_count().map_err(map_store_error)?;
             if output_settings.format == output::OutputFormat::Json {
                 let value = serde_json::json!({
                     "command": "project_show",
@@ -780,7 +780,7 @@ pub(crate) fn handle_project_command(
                         "label": s.label,
                         "address_spaces": s.address_spaces.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
                     })).collect::<Vec<_>>(),
-                    "facts": facts.len(),
+                    "facts": facts,
                 });
                 println!("{}", project_json(value));
             } else {
@@ -799,7 +799,7 @@ pub(crate) fn handle_project_command(
                             .collect::<Vec<_>>()
                     );
                 }
-                println!("  facts    = {}", facts.len());
+                println!("  facts    = {facts}");
             }
         }
         ProjectCommand::Export { project, out } => {
