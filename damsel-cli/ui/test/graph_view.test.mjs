@@ -946,3 +946,46 @@ test("graph_view_is_built_from_dom_calls_and_labelled", async () => {
   assert.match(page, /id="graph-close"/);
   assert.match(page, /id="graph-list"/);
 });
+
+test("graph_fit_shows_the_whole_drawing_up_to_scale_one", async () => {
+  const { GRAPH_ZOOM, graphFit } = await loadApp();
+
+  const area = { width: 800, height: 600 };
+  // Larger than the area: scaled down, in the middle.
+  const big = graphFit({ width: 1600, height: 1000 }, area);
+  assert.equal(big.k, 0.5);
+  assert.equal(big.x, 0);
+  assert.equal(big.y, (600 - 500) / 2);
+  // Smaller: not scaled up, in the middle.
+  const small = graphFit({ width: 400, height: 200 }, area);
+  assert.deepEqual(small, { x: 200, y: 200, k: 1 });
+  // Never below the zoom limit.
+  assert.equal(graphFit({ width: 100000, height: 100000 }, area).k, GRAPH_ZOOM.min);
+  // An empty drawing is no division by zero.
+  assert.ok(Number.isFinite(graphFit({ width: 0, height: 0 }, area).k));
+});
+
+test("graph_tag_takes_room_in_the_title_line_and_labels_name_the_block", async () => {
+  const { graphModel, graphLayout, graphBlockLabel } = await loadApp();
+
+  const model = graphModel(chain());
+  const plain = new Map(model.nodes.map((node) => [node.id, { lines: [], more: 0, rows: 0 }]));
+  const tagged = new Map(plain);
+  tagged.set(at(0), { lines: [], more: 0, rows: 0, tag: "a much longer tag than the title" });
+  const widthOf = (layout, id) => layout.boxes.find((box) => box.id === id).width;
+  assert.ok(
+    widthOf(graphLayout(model, { content: tagged }), at(0)) >
+      widthOf(graphLayout(model, { content: plain }), at(0)),
+  );
+
+  const layout = graphLayout(model, { content: plain });
+  const [first, second] = model.nodes;
+  assert.equal(
+    graphBlockLabel(first, { lines: ["ret"], more: 0, rows: 1 }, layout, true),
+    "Block 0x1000, 1 instruction, 1 successor, 0 predecessors, holds the row selected in the listing",
+  );
+  assert.equal(
+    graphBlockLabel(second, { lines: [], more: 0, rows: null }, layout, false),
+    "Block 0x1010, 4 statements, 1 successor, 1 predecessor",
+  );
+});
