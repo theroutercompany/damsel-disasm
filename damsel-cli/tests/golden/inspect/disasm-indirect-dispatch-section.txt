@@ -1,0 +1,28 @@
+target: __TEXT:__text start=0x1000003e0 end=0x10000044c bytes=0x6c decoded=0x6c instructions=27 stop=TargetRangeEnd
+       0x1000003e0  11007800  add w0, w0, #0x1e ; range start | symbol _exported_gamma
+       0x1000003e4  d65f03c0  ret
+       0x1000003e8  12000008  and w8, w0, #0x1 ; symbol _dispatch_value
+       0x1000003ec  90000029  adrp x9, 0x100004000 ; target _TRANSFORMS (0x100004000)
+       0x1000003f0  91000129  add x9, x9, #0x0
+       0x1000003f4  f8685922  ldr x2, [x9, w8, uxtw #3]
+       0x1000003f8  aa0103e0  mov x0, x1
+       0x1000003fc  d61f0040  br x2 ; indirect branch via x2 | indirect branch via x2
+       0x100000400  90000028  adrp x8, 0x100004000 ; symbol _dispatch_second_slot | target _TRANSFORMS (0x100004000)
+       0x100000404  f9400501  ldr x1, [x8, #0x8]
+       0x100000408  d61f0020  br x1 ; indirect branch via x1 | indirect branch via x1
+       0x10000040c  90000028  adrp x8, 0x100004000 ; symbol _load_export_target | target _TRANSFORMS (0x100004000)
+       0x100000410  f9400900  ldr x0, [x8, #0x10]
+       0x100000414  d65f03c0  ret
+       0x100000418  90000028  adrp x8, 0x100004000 ; symbol _load_function_target | target _TRANSFORMS (0x100004000)
+       0x10000041c  f9400d00  ldr x0, [x8, #0x18]
+       0x100000420  d65f03c0  ret
+       0x100000424  12000008  and w8, w0, #0x1 ; symbol _main
+       0x100000428  90000029  adrp x9, 0x100004000 ; target _TRANSFORMS (0x100004000)
+       0x10000042c  91000129  add x9, x9, #0x0
+       0x100000430  f8685921  ldr x1, [x9, w8, uxtw #3]
+       0x100000434  11000400  add w0, w0, #0x1
+       0x100000438  d61f0020  br x1 ; indirect branch via x1 | indirect branch via x1
+       0x10000043c  11002800  add w0, w0, #0xa ; symbol _dispatch_alpha
+       0x100000440  d65f03c0  ret
+       0x100000444  11005000  add w0, w0, #0x14 ; symbol _dispatch_beta
+       0x100000448  d65f03c0  ret

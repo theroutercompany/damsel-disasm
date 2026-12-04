@@ -1,0 +1,13 @@
+target: 0x100000460 start=0x100000460 end=0x100000490 bytes=0x30 decoded=0x30 instructions=12 stop=InstructionLimitReached
+       0x100000460  d10303ff  sub sp, sp, #0xc0 ; range start | symbol _main
+       0x100000464  a90b7bfd  stp fp, lr, [sp, #0xb0]
+       0x100000468  9102c3fd  add fp, sp, #0xb0
+       0x10000046c  90000028  adrp x8, 0x100004000 ; import /usr/lib/libSystem.B.dylib:___snprintf_chk | binding-evidence /usr/lib/libSystem.B.dylib:___snprintf_chk addr=0x100004000 off=0x4000 addend=0 kind=ChainedFixup source=ChainedFixup | binding-evidence /usr/lib/libSystem.B.dylib:___snprintf_chk addr=0x100004000 off=0x4000 addend=0 kind=NonLazy source=IndirectSymbol
+       0x100000470  f9400908  ldr x8, [x8, #0x10]
+       0x100000474  f9400108  ldr x8, [x8]
+       0x100000478  f81f83a8  stur x8, [fp, #0xfffffffffffffff8]
+       0x10000047c  b90027ff  str wzr, [sp, #0x24]
+       0x100000480  90000000  adrp x0, 0x100000000 ; target __mh_execute_header (0x100000000)
+       0x100000484  91174000  add x0, x0, #0x5d0
+       0x100000488  9100a3e1  add x1, sp, #0x28
+       0x10000048c  d2801002  mov x2, #0x80

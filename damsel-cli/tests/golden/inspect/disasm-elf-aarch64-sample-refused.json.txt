@@ -1,0 +1,4 @@
+exit: Some(1)
+stdout:
+stderr:
+{"schema_version":1,"command":"error","data":{"code":"unsupported_input","message":"unsupported input kind: Elf64","details":null}}
