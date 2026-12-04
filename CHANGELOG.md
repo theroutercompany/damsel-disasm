@@ -17,6 +17,13 @@ GitHub prerelease conventions:
   and each colon of the selector takes the next integer register from
   `x2`; a floating-point or struct argument is passed elsewhere, so a
   send with arguments carries that comment. arm64 selector stubs only.
+- Readable Swift names in pseudocode: a call to a Swift function,
+  method, getter, setter or initializer prints its demangled name
+  (`Swift.print();`, `Swift.Array.count.getter();`, `main.Foo.init();`),
+  and so does the `fn` header line. JSON keeps the mangled name in
+  `name`. Names that are not a plain declaration in Swift's own reading
+  (thunks, specializations, value operations, metadata, closures, local
+  functions, members of extensions in another module) stay mangled.
 - ELF function recovery from the entry point: the entry point of an
   ELF file is a function seed (`entry_point`) when no symbol or
   `.eh_frame` entry names it, and the target of a direct call from a

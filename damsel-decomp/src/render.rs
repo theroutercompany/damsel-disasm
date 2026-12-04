@@ -543,7 +543,8 @@ fn render_pseudocode_impl(
         indent: 0,
         text: format!(
             "fn {}() {{",
-            name.unwrap_or(&function.function_id_placeholder())
+            name.map(display_name)
+                .unwrap_or_else(|| function.function_id_placeholder())
         ),
         source_addresses: vec![function.entry_address],
         warnings: Vec::new(),
@@ -781,7 +782,7 @@ fn render_statement(statement: &IrStatement) -> (String, Vec<String>) {
         ),
         IrStatement::Call { target, .. } => match target {
             IrCallTarget::Function(address) => (format!("sub_{address:x}();"), Vec::new()),
-            IrCallTarget::Named { name, .. } => (format!("{name}();"), Vec::new()),
+            IrCallTarget::Named { name, .. } => (format!("{}();", display_name(name)), Vec::new()),
             IrCallTarget::Register(register) => (format!("call_via_{register}();"), Vec::new()),
             IrCallTarget::Unknown(via) if via.starts_with("objc:") => {
                 match objc_message_send(via) {
@@ -1005,6 +1006,41 @@ fn render_expr(expression: &IrExpr) -> String {
             }
         }
     }
+}
+
+/// Swift names longer than this are not parsed; real names are far shorter.
+const MAX_SWIFT_NAME_BYTES: usize = 4096;
+
+/// How a symbol name prints in pseudocode: the readable form of a Swift
+/// name when the demangler reads the whole entity, else the name as it is.
+fn display_name(name: &str) -> String {
+    readable_swift_name(name).unwrap_or_else(|| name.to_string())
+}
+
+/// The readable form of a Swift function, method, getter, setter or
+/// allocating initializer. The demangler gives no readable name for a
+/// shape it reads only in part, and labels a thunk or something the
+/// compiler made for a type (`Swift.print (default argument 1)`); a
+/// callee printed by a label would not read as a call to that entity, so
+/// those keep the mangled name too.
+fn readable_swift_name(name: &str) -> Option<String> {
+    if name.len() > MAX_SWIFT_NAME_BYTES || !(name.starts_with("_$s") || name.starts_with("$s")) {
+        return None;
+    }
+    // A static member ends in `Z` after its kind.
+    let entity = name.strip_suffix('Z').unwrap_or(name);
+    let callable = entity.ends_with('F')
+        || entity.ends_with("vg")
+        || entity.ends_with("vs")
+        || entity.ends_with("fC");
+    if !callable {
+        return None;
+    }
+    let demangled = damsel_recon_catalog::swift::demangle(name)?;
+    if demangled.is_thunk {
+        return None;
+    }
+    Some(demangled.display)
 }
 
 /// ABI-aware register display: well-known registers get human-readable
