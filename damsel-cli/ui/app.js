@@ -6683,6 +6683,13 @@ const FUNCTIONS_MAX_HEIGHT = 16_000_000;
 const FUNCTIONS_KEPT_PAGES = 40;
 // The wait after a key in the filter before the server is asked.
 const FUNCTIONS_FILTER_DELAY = 250;
+// How long the view must rest on the same pages before a page that only a
+// position leads to is asked for. A scroll bar dragged across the list
+// passes thousands of pages in a second; none of them is asked for.
+const FUNCTIONS_SETTLE_MS = 100;
+// The most page requests on their way at once. The server reads one request
+// at a time, and a request that is given up may still be read.
+const FUNCTIONS_IN_FLIGHT = 2;
 const FUNCTIONS_SORTS = ["address", "name"];
 
 // The URL of one page of the functions route: of the order `sort` and the
@@ -6842,6 +6849,7 @@ function createFunctionList({ size = FUNCTIONS_PAGE, kept = FUNCTIONS_KEPT_PAGES
   let pages = new Map();
   const list = {
     generation: 0,
+    size,
     sort: "address",
     filter: "",
     // The number of rows of the listing, null until a page says.
@@ -6852,6 +6860,10 @@ function createFunctionList({ size = FUNCTIONS_PAGE, kept = FUNCTIONS_KEPT_PAGES
     },
     get failed() {
       return [...pages.values()].some((entry) => entry.state === "failed");
+    },
+    // The requests on their way: the tickets of the pages asked for.
+    get loading() {
+      return [...pages.values()].filter((entry) => entry.state === "loading").map((entry) => entry.ticket);
     },
     reset({ sort = "address", filter = "" } = {}) {
       list.generation += 1;
@@ -6878,6 +6890,13 @@ function createFunctionList({ size = FUNCTIONS_PAGE, kept = FUNCTIONS_KEPT_PAGES
     // first page is asked for. A page asked for, held or failed is not
     // asked for again.
     plan(first, last) {
+      const found = list.wanted(first, last);
+      found.forEach(list.begin);
+      return found;
+    },
+    // The requests `plan` would make, not yet marked as asked: the caller
+    // says which of them it sends, with `begin`.
+    wanted(first, last) {
       const found = [];
       const count = list.total === null ? 1 : Math.ceil(list.total / size);
       const from = list.total === null ? 0 : Math.max(Math.floor(first / size), 0);
@@ -6888,7 +6907,6 @@ function createFunctionList({ size = FUNCTIONS_PAGE, kept = FUNCTIONS_KEPT_PAGES
         }
         const before = pages.get(page - 1);
         const after = page > 0 && before?.state === "loaded" ? before.next : null;
-        pages.set(page, { state: "loading" });
         found.push({
           generation: list.generation,
           page,
@@ -6898,11 +6916,24 @@ function createFunctionList({ size = FUNCTIONS_PAGE, kept = FUNCTIONS_KEPT_PAGES
       }
       return found;
     },
+    // Marks the page of `ticket` as asked for.
+    begin(ticket) {
+      pages.set(ticket.page, { state: "loading", ticket });
+    },
+    // Gives up a request on its way: its page is as if never asked for, and
+    // an answer that comes anyway is not used. False when it is not on its
+    // way (answered, failed, or of an older listing).
+    cancel(ticket) {
+      if (ticket.generation !== list.generation || pages.get(ticket.page)?.ticket !== ticket) {
+        return false;
+      }
+      return pages.get(ticket.page).state === "loading" && pages.delete(ticket.page);
+    },
     // Takes the answer to a request, a `functionsPage`. False for an
     // answer to a question of an older listing, one asked for no longer,
     // or one of another order than the list's.
     accept(ticket, page) {
-      if (ticket.generation !== list.generation || pages.get(ticket.page)?.state !== "loading") {
+      if (!list.asked(ticket)) {
         return false;
       }
       if (page.sort !== null && page.sort !== list.sort) {
@@ -6930,11 +6961,16 @@ function createFunctionList({ size = FUNCTIONS_PAGE, kept = FUNCTIONS_KEPT_PAGES
     },
     // Marks the page of a request that failed; false for an old request.
     fail(ticket) {
-      if (ticket.generation !== list.generation || pages.get(ticket.page)?.state !== "loading") {
+      if (!list.asked(ticket)) {
         return false;
       }
       pages.set(ticket.page, { state: "failed" });
       return true;
+    },
+    // Whether `ticket` is a request on its way for this listing.
+    asked(ticket) {
+      const entry = pages.get(ticket.page);
+      return ticket.generation === list.generation && entry?.state === "loading" && entry.ticket === ticket;
     },
     // Lets the pages that failed be asked for again.
     retry() {
@@ -6946,6 +6982,80 @@ function createFunctionList({ size = FUNCTIONS_PAGE, kept = FUNCTIONS_KEPT_PAGES
     },
   };
   return list;
+}
+
+// Which of the pages the view needs are asked of the server, and which
+// requests are given up, as the view moves over time. `look` is called with
+// the rows in view, `first` up to `last`, at the time `now` (milliseconds),
+// whenever the view may have moved or an answer has come; it marks what it
+// sends as asked of `list` and answers `{ send, abort, wait }`: the tickets
+// to send, the tickets on their way to give up (the caller aborts their
+// requests), and when to look again if a page is being waited for.
+//
+// A page that a key leads to (the one after a page held, and the first) is
+// sent as soon as it is wanted: one comes after the other as the answers do,
+// which is how a list is read from its top. A page that only a position
+// leads to is a jump, and is sent once the view has rested on the same pages
+// for `settle` ms, or at once when `immediate` says the reader asked for it
+// (a key). At most `inflight` requests are on their way; the pages the rows
+// in view are in come before the pages read ahead (`ahead` rows each side),
+// and a request for a page the view has moved away from is given up.
+function createFunctionFetcher(
+  list,
+  { settle = FUNCTIONS_SETTLE_MS, inflight = FUNCTIONS_IN_FLIGHT, ahead = FUNCTIONS_PAGE / 2 } = {},
+) {
+  let place = "";
+  let since = 0;
+  return {
+    look({ first, last, now, immediate = false }) {
+      const size = list.size;
+      const from = Math.max(first, 0);
+      const to = Math.max(last, from + 1);
+      const needed = [Math.floor(from / size), Math.floor((to - 1) / size)];
+      const near = [Math.floor(Math.max(from - ahead, 0) / size), Math.floor((to - 1 + ahead) / size)];
+      // The view has moved when the pages the rows are in are others.
+      const here = `${list.generation}:${needed[0]}:${needed[1]}`;
+      if (here !== place) {
+        place = here;
+        since = now;
+      }
+      if (immediate) {
+        since = Math.min(since, now - settle);
+      }
+      const abort = [];
+      if (list.total !== null) {
+        for (const ticket of list.loading) {
+          if ((ticket.page < near[0] || ticket.page > near[1]) && list.cancel(ticket)) {
+            abort.push(ticket);
+          }
+        }
+      }
+      const rank = (ticket) => (ticket.page >= needed[0] && ticket.page <= needed[1] ? 0 : 1);
+      const wanted = list
+        .wanted(Math.max(from - ahead, 0), to + ahead)
+        .sort(
+          (a, b) =>
+            rank(a) - rank(b) ||
+            (rank(a) === 0
+              ? a.page - b.page
+              : Math.abs(a.page - needed[0]) - Math.abs(b.page - needed[0])),
+        );
+      const rested = now - since >= settle;
+      let room = Math.max(inflight - list.loading.length, 0);
+      let wait = null;
+      const send = [];
+      for (const ticket of wanted) {
+        if (ticket.after === null && ticket.page !== 0 && !rested) {
+          wait = Math.max(settle - (now - since), 1);
+        } else if (room > 0) {
+          list.begin(ticket);
+          send.push(ticket);
+          room -= 1;
+        }
+      }
+      return { send, abort, wait };
+    },
+  };
 }
 
 // The line over the list: how many functions match the filter of how many
@@ -6999,9 +7109,23 @@ const functionsBox = {
   timer: null,
   frame: 0,
   opener: null,
-  abort: null,
+  // The requests on their way, by ticket, each with the means to give it up.
+  requests: new Map(),
+  // The wait for the view to rest, when a page is waiting for it.
+  settleTimer: null,
   watcher: null,
 };
+functionsBox.fetcher = createFunctionFetcher(functionsBox.list);
+
+// Gives up every request on its way: the listing they were for is gone.
+function abortFunctionRequests() {
+  for (const controller of functionsBox.requests.values()) {
+    controller?.abort();
+  }
+  functionsBox.requests.clear();
+  clearTimeout(functionsBox.settleTimer);
+  functionsBox.settleTimer = null;
+}
 
 function functionsOpen() {
   return !elements.functionsPane.hidden;
@@ -7055,7 +7179,7 @@ function functionRowNode(index, row, top) {
 
 // The status line, the buttons and the rows in the document for the scroll
 // position the box is at; then the pages those rows need are asked for.
-function renderFunctions() {
+function renderFunctions({ immediate = false } = {}) {
   const list = functionsBox.list;
   const found = functionsWindow({ ...functionsView() });
   elements.functionsSpace.style.height = `${found.height}px`;
@@ -7082,8 +7206,9 @@ function renderFunctions() {
   elements.functionsMessage.textContent = functionsBox.message;
   elements.functionsMessage.hidden = functionsBox.message === "";
   elements.functionsRetry.hidden = !list.failed;
-  // A few rows more each side are read ahead.
-  loadFunctions(found.first - FUNCTIONS_PAGE / 2, found.last + FUNCTIONS_PAGE / 2);
+  // The pages the rows need, and a few rows more each side, are read
+  // where the view rests; a key press is where the reader wants to be.
+  loadFunctions(found.first, found.last, immediate);
 }
 
 // Draws the list once for the scrolling that came since the last drawing.
@@ -7099,10 +7224,14 @@ function scheduleFunctions() {
   });
 }
 
-// Reads the pages the rows `first` up to `last` need. Each answer is used
-// only if the list it was asked for is still the list: a newer filter or
-// order has started another one.
-function loadFunctions(first, last) {
+// Reads the pages the rows `first` up to `last` need, as the fetcher says:
+// not while the view is on the move, a few at a time, and the requests for
+// pages the view has left are given up. Each answer is used only if the list
+// it was asked for is still the list: a newer filter or order has started
+// another one.
+function loadFunctions(first, last, immediate = false) {
+  clearTimeout(functionsBox.settleTimer);
+  functionsBox.settleTimer = null;
   if (!projectShown() || functionsBox.project === null) {
     return;
   }
@@ -7111,14 +7240,28 @@ function loadFunctions(first, last) {
   const project = functionsBox.project;
   // The count comes with the first page; the pages after it do not ask.
   const counted = list.total !== null;
-  for (const ticket of list.plan(Math.max(first, 0), last)) {
+  const seen = functionsBox.fetcher.look({ first, last, now: performance.now(), immediate });
+  for (const ticket of seen.abort) {
+    functionsBox.requests.get(ticket)?.abort();
+    functionsBox.requests.delete(ticket);
+  }
+  for (const ticket of seen.send) {
     readFunctionPage(ticket, project, sort, filter, !counted);
+  }
+  if (seen.wait !== null) {
+    functionsBox.settleTimer = window.setTimeout(() => {
+      functionsBox.settleTimer = null;
+      if (functionsOpen()) {
+        renderFunctions();
+      }
+    }, seen.wait);
   }
 }
 
 async function readFunctionPage(ticket, project, sort, filter, total) {
   const list = functionsBox.list;
-  const signal = functionsBox.abort?.signal;
+  const controller = typeof AbortController === "undefined" ? null : new AbortController();
+  functionsBox.requests.set(ticket, controller);
   let page = null;
   let failure = "The server could not be reached.";
   try {
@@ -7130,7 +7273,7 @@ async function readFunctionPage(ticket, project, sort, filter, total) {
         offset: ticket.offset,
         total,
       }),
-      { signal },
+      controller ? { signal: controller.signal } : {},
     );
     if (response.ok) {
       page = functionsPage(await response.json());
@@ -7141,7 +7284,9 @@ async function readFunctionPage(ticket, project, sort, filter, total) {
   } catch (error) {
     // The message says so.
   }
-  if (ticket.generation !== list.generation) {
+  functionsBox.requests.delete(ticket);
+  // Given up, or of a listing that is no more: nothing to show for it.
+  if (!list.asked(ticket)) {
     return;
   }
   if (page === null) {
@@ -7163,8 +7308,7 @@ async function readFunctionPage(ticket, project, sort, filter, total) {
 // the first page is read, the list is at its top and no row is chosen. What
 // is on its way for the listing before is given up.
 function restartFunctions() {
-  functionsBox.abort?.abort();
-  functionsBox.abort = typeof AbortController === "undefined" ? null : new AbortController();
+  abortFunctionRequests();
   clearTimeout(functionsBox.timer);
   functionsBox.timer = null;
   functionsBox.list.reset({
@@ -7175,7 +7319,7 @@ function restartFunctions() {
   functionsBox.message = "";
   functionsBox.project = projectShown() ? state.project.id : null;
   elements.functionsList.scrollTop = 0;
-  renderFunctions();
+  renderFunctions({ immediate: true });
 }
 
 // A rename or its undo changes names, and with them the rows and their
@@ -7184,11 +7328,10 @@ function refreshFunctions() {
   if (functionsBox.project === null) {
     return;
   }
-  functionsBox.abort?.abort();
-  functionsBox.abort = typeof AbortController === "undefined" ? null : new AbortController();
+  abortFunctionRequests();
   functionsBox.list.reset({ sort: functionsBox.list.sort, filter: functionsBox.list.filter });
   if (functionsOpen()) {
-    renderFunctions();
+    renderFunctions({ immediate: true });
   }
 }
 
@@ -7204,7 +7347,7 @@ function selectFunction(index, { reveal = true } = {}) {
   if (scrollTop !== null) {
     elements.functionsList.scrollTop = scrollTop;
   }
-  renderFunctions();
+  renderFunctions({ immediate: true });
 }
 
 // Enter or a click: the listing goes to the function, through the page's
@@ -7325,8 +7468,7 @@ function escapeInFunctions() {
 // the filter and the order are the ones a new list starts with.
 function forgetFunctions() {
   closeFunctions();
-  functionsBox.abort?.abort();
-  functionsBox.abort = null;
+  abortFunctionRequests();
   clearTimeout(functionsBox.timer);
   functionsBox.timer = null;
   functionsBox.list.reset();
@@ -7348,7 +7490,7 @@ function installFunctionsHandlers() {
   elements.functionsRetry.addEventListener("click", () => {
     functionsBox.list.retry();
     functionsBox.message = "";
-    renderFunctions();
+    renderFunctions({ immediate: true });
   });
   // The server is asked once no key has come for a moment; a newer filter
   // drops what an older one is waiting for.
@@ -12391,6 +12533,7 @@ export {
   usedByText,
   FUNCTIONS_PAGE,
   FUNCTIONS_ROW_HEIGHT,
+  createFunctionFetcher,
   createFunctionList,
   functionRowParts,
   functionsCountText,

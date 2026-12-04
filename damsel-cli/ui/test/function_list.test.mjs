@@ -567,9 +567,9 @@ test("function_list_fetcher_waits_until_the_view_has_rested_as_long_as_it_says",
   // The view moving within the pages it rests on is not a move.
   const { fetcher: other, answer: answerOther } = await listWith();
   answerOther(other.look({ first: 0, last: 20, now: 0 }).send[0]);
-  other.look({ first: 50_000, last: 50_020, now: 1_000 });
-  other.look({ first: 50_001, last: 50_021, now: 1_060 });
-  assert.equal(other.look({ first: 50_002, last: 50_022, now: 1_100 }).send.length, 2);
+  other.look({ first: 50_000, last: 50_015, now: 1_000 });
+  other.look({ first: 50_001, last: 50_016, now: 1_060 });
+  assert.equal(other.look({ first: 50_002, last: 50_017, now: 1_100 }).send.length, 2);
 });
 
 test("function_list_fetcher_gives_up_the_pages_the_view_has_left", async () => {
