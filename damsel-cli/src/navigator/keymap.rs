@@ -210,21 +210,22 @@ pub fn default_bindings() -> Vec<Binding> {
 /// dropped and the key is looked up as usual, so `Esc` cancels there.
 pub fn translate(seq: &mut KeySeq, mode: Mode, key: KeyInput) -> KeyOutcome {
     let key = normalize(key);
-    if let Some(first) = seq.prefix.take() {
-        if mode == Mode::Normal && key != KeyInput::ctrl('c') {
-            // The second key of a sequence: anything that completes nothing
-            // (Esc included) only clears the prefix.
-            if let (Key::Char(second), false, false) = (key.key, key.mods.ctrl, key.mods.alt) {
-                let found = TABLE.iter().find_map(|row| match row.input {
-                    Input::Seq(f, s) if row.mode == mode && f == first => row.complete(s, second),
-                    _ => None,
-                });
-                if let Some(command) = found {
-                    return KeyOutcome::Command(command);
-                }
+    if let Some(first) = seq.prefix.take()
+        && mode == Mode::Normal
+        && key != KeyInput::ctrl('c')
+    {
+        // The second key of a sequence: anything that completes nothing
+        // (Esc included) only clears the prefix.
+        if let (Key::Char(second), false, false) = (key.key, key.mods.ctrl, key.mods.alt) {
+            let found = TABLE.iter().find_map(|row| match row.input {
+                Input::Seq(f, s) if row.mode == mode && f == first => row.complete(s, second),
+                _ => None,
+            });
+            if let Some(command) = found {
+                return KeyOutcome::Command(command);
             }
-            return KeyOutcome::Unbound;
         }
+        return KeyOutcome::Unbound;
     }
     for row in TABLE.iter().filter(|row| row.mode == mode) {
         match (row.input, &row.target) {

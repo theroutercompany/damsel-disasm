@@ -65,7 +65,7 @@ impl<'a> Pieces<'a> {
                 continue;
             }
             // A character that starts a piece, unless a joiner is before it.
-            let joined = self.text[..start].chars().next_back() == Some(ZERO_WIDTH_JOINER);
+            let joined = self.text[..start].ends_with(ZERO_WIDTH_JOINER);
             self.reads += 1;
             if !joined {
                 break;

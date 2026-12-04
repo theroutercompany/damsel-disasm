@@ -2102,7 +2102,7 @@ fn truncating_a_huge_escaped_text_reads_a_bounded_part() {
     // Text that fits is read once, whatever else is true of it.
     let (same, reads) = truncate_middle_counted("abc", 10);
     assert_eq!(same, "abc");
-    assert!(reads >= 3 && reads <= 64);
+    assert!((3..=64).contains(&reads));
 }
 
 #[test]
