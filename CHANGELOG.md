@@ -190,6 +190,27 @@ GitHub prerelease conventions:
 - Portable self-tests for the real-cache evidence packaging and audit gates.
 
 ### Changed
+- Pseudocode shows the value, not the machine's steps. Within one basic
+  block, an expression of constants is folded, a register that holds a
+  constant (or a copy of another register) reads as that value, and an
+  assignment that the same block overwrites before anything reads it is
+  left out. `x9 = 0x100004000;` then `x9 = (x9 + 0x48);` is one line,
+  `x9 = 0x100004048;`, whose `source_addresses` list both instructions;
+  a line that took the value of an instruction without a line of its own
+  names that instruction too, and its `id` is made from the first of the
+  addresses, as for any line. The text of many lines therefore changes
+  (a constant address in a load or store, `wzr` and `xzr` read as `0x0`,
+  a `movz` and `movk` sequence as one constant). A call, an unlifted
+  instruction and a write of 16 or 8 bits end what is known about the
+  registers they may change; the flags statements, the conditions of
+  `if` and `while`, loads and calls are not rewritten or moved. Only the
+  pseudocode lines come from the simplified blocks: the lifted IR is
+  what SSA, taint, trace, summary, the control-flow views and the
+  structure passes read. The emulator now models register aliasing and
+  width: a write of `w0` or `eax` clears the upper half of `x0` or
+  `rax`, a write of `ax`, `al` or `ah` keeps the rest, a result is cut
+  to the width of its destination, and `xzr` and `wzr` read as zero;
+  before, each name was a register of its own.
 - `query --callers-of` prints function names for a line of text, as the
   other listings do: a control or invisible character or a backslash in
   a name is written as an escape (JSON keeps the name as it is).
