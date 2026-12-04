@@ -226,6 +226,47 @@ fn a_newline_in_a_name_cannot_start_a_line_of_the_report() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_long_file_name_is_cut_on_the_line_of_each_frame_in_it() {
+    // A log names the file of a frame as it likes, and the text shows
+    // the frame of every event: the name is cut at the 255 characters a
+    // file name can have, so that the report is not many times the log.
+    let dir = work_dir("long-name");
+    let name = "n".repeat(2_000);
+    std::fs::write(
+        dir.join("trace.200"),
+        format!(
+            "1796134001.000000 getpid() = 200 <0.000001>\n > /tmp/{name}() [0x10]\n\
+             1796134001.000002 +++ exited with 0 +++\n"
+        ),
+    )
+    .expect("write log");
+    let output = damsel()
+        .args(["observe", "trace", "--import"])
+        .arg(dir.join("trace"))
+        .output()
+        .expect("run damsel-cli");
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).expect("utf-8 text");
+    let from: Vec<&str> = text
+        .lines()
+        .filter(|line| line.trim_start().starts_with("from "))
+        .collect();
+    assert_eq!(from.len(), 1, "{text}");
+    assert!(
+        from[0].contains(&format!(" {}... ", "n".repeat(255))),
+        "{}",
+        from[0]
+    );
+    // The whole path is in the report where the file is listed.
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with(&format!("  /tmp/{name}  "))),
+        "{text}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn an_alarm_for_a_call_that_failed_part_way_says_that_it_failed() {
     // Two pages read-write, the second unmapped, one `mprotect` over
     // both: the kernel makes the first page executable and fails at the
