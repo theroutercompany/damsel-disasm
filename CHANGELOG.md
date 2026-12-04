@@ -169,7 +169,10 @@ GitHub prerelease conventions:
   them, as newer Swift does, and prints `@Sendable` or the isolation
   before the parameters, then `async`, `throws`, ` -> ` and `sending`.
   A function type with two isolation attributes at once still has no
-  reading. `swift::VERSION` is 2 (#407).
+  reading, and one with an isolation attribute and a `sending` result
+  reads only when the mangled name puts the `sending` result first;
+  the order current Swift writes is not read yet. `swift::VERSION` is
+  2 (#407).
 
 ### Fixed
 - Lifting arm64 or x86_64 code that ends at the top of the address space

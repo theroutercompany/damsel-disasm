@@ -302,6 +302,9 @@ fn effects_next_to_a_sending_result_are_printed() {
             "$s6Review1fyySiyYTXEF",
             "Review.f(() -> sending Swift.Int) -> ()",
         ),
+        // The three names with isolation and a sending result are in the
+        // order the ported parser reads (sending result first). Current
+        // Swift writes the isolation first; that order is not read yet.
         (
             "$s6Review1fyySiyYTScMYcXEF",
             "Review.f(@Swift.MainActor () -> sending Swift.Int) -> ()",
