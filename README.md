@@ -134,7 +134,7 @@ damsel functions fixtures/bin/swift-sample
   0x1000008b0  Swift.print
 ```
 
-**C++ demangling** — Itanium C++ names (`_Z…`, and `__Z…` on Mach-O) display as readable names in the same places, and a search matches the readable or the raw form. `--raw-names` keeps the raw names:
+**C++ demangling** — Itanium C++ names (`_Z…`, and `__Z…` on Mach-O) display as readable names in the same places, and a search matches the readable or the raw form (the navigation index stores the readable form, made once when the index is built, so a search does not make names readable again). Names are made readable within a budget for one command; past it the remaining names stay raw and one line on stderr says so. `--raw-names` keeps the raw names:
 
 ```sh
 damsel functions ./your-binary
