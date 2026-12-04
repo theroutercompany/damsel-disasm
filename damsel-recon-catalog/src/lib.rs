@@ -4,6 +4,7 @@
 //! remediation hints. Consumed by `recon` (triage) and `diff`
 //! (version archaeology: `defense_added` findings).
 
+pub mod bounds;
 pub mod catalog;
 pub mod objc_headers;
 

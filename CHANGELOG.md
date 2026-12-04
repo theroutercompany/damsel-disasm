@@ -10,6 +10,12 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- `damsel_recon_catalog::bounds` holds `Limits`, `Stop` and `Usage`, which
+  the Itanium and the Swift name readers now share. `itanium::Limits` and
+  `swift_reader::Limits` are the same type, and so are the two `Stop`s;
+  every existing path still compiles. `itanium::demangle_with_usage`
+  reports the steps and the bytes written by one call. No readable name
+  and no default limit changes.
 - Itanium C++ names (`_Z…`, and `__Z…` on Mach-O) are shown in their
   readable form in the `functions` table and as `display_name` in the
   JSON of `functions`, `search` and `symbols`, as Swift names are. A
