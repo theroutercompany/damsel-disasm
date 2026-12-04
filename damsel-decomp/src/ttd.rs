@@ -125,6 +125,7 @@ fn render_statement(statement: &IrStatement) -> String {
         IrStatement::Assign {
             destination,
             expression,
+            ..
         } => {
             format!("{destination} = {:?}", expression)
         }
@@ -195,6 +196,7 @@ pub fn record_trace(
                 address,
                 value,
                 access,
+                ..
             } = statement
             {
                 if let (Ok(address_value), Ok(stored_value)) = (
@@ -263,6 +265,7 @@ fn exec_one_step(emulator: &mut Emulator, statement: &IrStatement) -> Result<(),
         IrStatement::Assign {
             destination,
             expression,
+            ..
         } => {
             let value = eval_simple(emulator, expression)?;
             emulator.set_register(destination, value);
@@ -272,6 +275,7 @@ fn exec_one_step(emulator: &mut Emulator, statement: &IrStatement) -> Result<(),
             destination,
             address,
             access,
+            ..
         } => {
             let address_value = eval_simple(emulator, address)?;
             let width = access.emulated_bytes();
@@ -291,6 +295,7 @@ fn exec_one_step(emulator: &mut Emulator, statement: &IrStatement) -> Result<(),
             address,
             value,
             access,
+            ..
         } => {
             let address_value = eval_simple(emulator, address)?;
             let value = eval_simple(emulator, value)?;
@@ -386,11 +391,13 @@ mod tests {
                     IrStatement::Assign {
                         destination: "x0".into(),
                         expression: IrExpr::Value(IrValue::Const(0x42)),
+                        site: 0,
                     },
                     IrStatement::Store {
                         address: IrExpr::Value(IrValue::Const(0x2000)),
                         value: IrExpr::Value(IrValue::Register("x0".into())),
                         access: Default::default(),
+                        site: 0,
                     },
                     IrStatement::Assign {
                         destination: "x1".into(),
@@ -399,14 +406,17 @@ mod tests {
                             lhs: Box::new(IrExpr::Value(IrValue::Register("x0".into()))),
                             rhs: Box::new(IrExpr::Value(IrValue::Const(1))),
                         },
+                        site: 0,
                     },
                     IrStatement::Store {
                         address: IrExpr::Value(IrValue::Const(0x2000)),
                         value: IrExpr::Value(IrValue::Register("x1".into())),
                         access: Default::default(),
+                        site: 0,
                     },
                 ],
                 terminator: IrTerminator::Return,
+                terminator_site: None,
             }],
             instruction_count: 4,
             unknown_count: 0,
@@ -453,14 +463,17 @@ mod tests {
                     IrStatement::Assign {
                         destination: "x0".into(),
                         expression: IrExpr::Value(IrValue::Const(0x0807_0605_0403_0201)),
+                        site: 0,
                     },
                     IrStatement::Store {
                         address: IrExpr::Value(IrValue::Const(top)),
                         value: IrExpr::Value(IrValue::Register("x0".into())),
                         access: Default::default(),
+                        site: 0,
                     },
                 ],
                 terminator: IrTerminator::Return,
+                terminator_site: None,
             }],
             instruction_count: 2,
             unknown_count: 0,

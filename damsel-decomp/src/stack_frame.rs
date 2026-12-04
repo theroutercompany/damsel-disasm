@@ -46,6 +46,7 @@ pub fn analyze_stack_frame(function: &IrFunction) -> StackFrameFacts {
                 IrStatement::Assign {
                     destination,
                     expression,
+                    ..
                 } => {
                     if destination != "sp" && destination != "x31" {
                         continue;

@@ -15,12 +15,14 @@ fn flags_block(id: usize, start: u64, op: IrBinOp, lhs: &str, rhs: u64, taken: u
                 lhs: Box::new(IrExpr::Value(IrValue::Register(lhs.into()))),
                 rhs: Box::new(IrExpr::Value(IrValue::Const(rhs))),
             },
+            site: 0,
         }],
         terminator: IrTerminator::CondBranch {
             condition: IrCondition::Raw(mnemonic.into()),
             taken,
             fallthrough: fall,
         },
+        terminator_site: None,
     }
 }
 
@@ -73,6 +75,7 @@ fn missing_flags_stay_unresolved() {
                 taken: 0x20,
                 fallthrough: 0x10,
             },
+            terminator_site: None,
         }],
         instruction_count: 1,
         unknown_count: 0,
@@ -95,8 +98,10 @@ fn diamonds_render_structured_without_gotos() {
                 statements: vec![IrStatement::Assign {
                     destination: "eax".into(),
                     expression: IrExpr::Value(IrValue::Const(1)),
+                    site: 0,
                 }],
                 terminator: IrTerminator::Branch(0x30),
+                terminator_site: None,
             },
             IrBlock {
                 id: 2,
@@ -104,14 +109,17 @@ fn diamonds_render_structured_without_gotos() {
                 statements: vec![IrStatement::Assign {
                     destination: "eax".into(),
                     expression: IrExpr::Value(IrValue::Const(2)),
+                    site: 0,
                 }],
                 terminator: IrTerminator::Branch(0x30),
+                terminator_site: None,
             },
             IrBlock {
                 id: 3,
                 start_address: 0x30,
                 statements: vec![],
                 terminator: IrTerminator::Return,
+                terminator_site: None,
             },
         ],
         instruction_count: 8,
@@ -142,8 +150,10 @@ fn diamonds_are_detected() {
                 statements: vec![IrStatement::Assign {
                     destination: "eax".into(),
                     expression: IrExpr::Value(IrValue::Const(1)),
+                    site: 0,
                 }],
                 terminator: IrTerminator::Branch(0x30),
+                terminator_site: None,
             },
             IrBlock {
                 id: 2,
@@ -151,14 +161,17 @@ fn diamonds_are_detected() {
                 statements: vec![IrStatement::Assign {
                     destination: "eax".into(),
                     expression: IrExpr::Value(IrValue::Const(2)),
+                    site: 0,
                 }],
                 terminator: IrTerminator::Branch(0x30),
+                terminator_site: None,
             },
             IrBlock {
                 id: 3,
                 start_address: 0x30,
                 statements: vec![],
                 terminator: IrTerminator::Return,
+                terminator_site: None,
             },
         ],
         instruction_count: 8,
@@ -187,6 +200,7 @@ fn back_edges_are_detected_and_annotated() {
                 start_address: 0x00,
                 statements: vec![],
                 terminator: IrTerminator::Branch(0x10),
+                terminator_site: None,
             },
             IrBlock {
                 id: 1,
@@ -198,18 +212,21 @@ fn back_edges_are_detected_and_annotated() {
                         lhs: Box::new(IrExpr::Value(IrValue::Register("eax".into()))),
                         rhs: Box::new(IrExpr::Value(IrValue::Const(0))),
                     },
+                    site: 0,
                 }],
                 terminator: IrTerminator::CondBranch {
                     condition: IrCondition::Raw("jne".into()),
                     taken: 0x10,
                     fallthrough: 0x20,
                 },
+                terminator_site: None,
             },
             IrBlock {
                 id: 2,
                 start_address: 0x20,
                 statements: vec![],
                 terminator: IrTerminator::Return,
+                terminator_site: None,
             },
         ],
         instruction_count: 4,
@@ -254,12 +271,14 @@ fn arm64_cmp_and_b_cond_resolve() {
                     lhs: Box::new(IrExpr::Value(IrValue::Register("w0".into()))),
                     rhs: Box::new(IrExpr::Value(IrValue::Const(5))),
                 },
+                site: 0,
             }],
             terminator: IrTerminator::CondBranch {
                 condition: IrCondition::Raw("b.ge".into()),
                 taken: 0x20,
                 fallthrough: 0x10,
             },
+            terminator_site: None,
         }],
         instruction_count: 2,
         unknown_count: 0,
@@ -294,7 +313,7 @@ fn arm64_lift_emits_flags_for_cmp() {
     let function = lift_arm64(&[instruction]);
     let statements = &function.blocks[0].statements;
     assert!(statements.iter().any(|s| matches!(s,
-        IrStatement::Assign { destination, expression }
+        IrStatement::Assign { destination, expression, .. }
             if destination == "flags"
                 && matches!(expression, IrExpr::BinOp { op: IrBinOp::Sub, .. }))));
     assert_eq!(function.unknown_count, 0, "cmp is modeled, not unknown");
@@ -317,6 +336,7 @@ fn do_while_loop_renders_naturally() {
                             lhs: Box::new(IrExpr::Value(IrValue::Register("eax".into()))),
                             rhs: Box::new(IrExpr::Value(IrValue::Const(0))),
                         },
+                        site: 0,
                     },
                 ],
                 terminator: IrTerminator::CondBranch {
@@ -324,12 +344,14 @@ fn do_while_loop_renders_naturally() {
                     taken: 0x00, // back edge to self
                     fallthrough: 0x10,
                 },
+                terminator_site: None,
             },
             IrBlock {
                 id: 1,
                 start_address: 0x10,
                 statements: vec![],
                 terminator: IrTerminator::Return,
+                terminator_site: None,
             },
         ],
         instruction_count: 3,

@@ -432,8 +432,79 @@ test("pseudocode_follows_selection", async () => {
   assert.equal(pseudocodeTarget(listing, 9), null);
   assert.equal(pseudocodeTarget(undefined, 0), null);
 
-  // The answer of the decompile route: a line's first address is the start
-  // of its basic block; a call line also has the address of the call.
+  // The answer of the pseudocode route as it is now (`checked_div` of an
+  // x86_64 ELF): a line has the addresses of the instructions it stands
+  // for, and `block`, the start of its basic block (null for the first and
+  // last lines).
+  const current = {
+    function: "checked_div",
+    lines: [
+      { id: "201390.201390.signature.0", block: null, addresses: ["0x201390"], text: "fn checked_div() {" },
+      { id: "201390.201390.stmt.0", block: "0x201390", addresses: ["0x201390"], text: "flags = (esi & esi);" },
+      { id: "201390.201392.branch.0", block: "0x201390", addresses: ["0x201392"], text: "if ((esi & esi) == 0) { goto L_20139a; } else { goto L_201394; }" },
+      { id: "201390.201394.label.0", block: "0x201394", addresses: ["0x201394"], text: "L_201394:" },
+      { id: "201390.201394.stmt.0", block: "0x201394", addresses: ["0x201394"], text: "eax = edi;" },
+      { id: "201390.201396.stmt.0", block: "0x201394", addresses: ["0x201396"], text: "/* unknown: cdq */" },
+      { id: "201390.201396.stmt.1", block: "0x201394", addresses: ["0x201396"], text: "edx = unknown(cdq);" },
+      { id: "201390.201397.stmt.0", block: "0x201394", addresses: ["0x201397"], text: "/* unknown: idiv esi */" },
+      { id: "201390.201397.stmt.1", block: "0x201394", addresses: ["0x201397"], text: "eax = unknown(idiv);" },
+      { id: "201390.201397.stmt.2", block: "0x201394", addresses: ["0x201397"], text: "edx = unknown(idiv);" },
+      { id: "201390.201399.return.0", block: "0x201394", addresses: ["0x201399"], text: "return;" },
+      { id: "201390.20139a.label.0", block: "0x20139a", addresses: ["0x20139a"], text: "L_20139a:" },
+      { id: "201390.20139a.trap.0", block: "0x20139a", addresses: ["0x20139a"], text: "trap;" },
+      { id: "201390.end", block: null, addresses: [], text: "}" },
+    ],
+  };
+  const currentMarks = (address) => pseudocodeView(current, address).map((line) => line.mark);
+  // The row of an instruction marks the lines that stand for it as exact
+  // and the other lines of its block as block.
+  assert.deepEqual(currentMarks("0x201396"), [
+    "", "", "", "block", "block", "exact", "exact", "block", "block", "block", "block", "", "", "",
+  ]);
+  assert.deepEqual(currentMarks(0x201390), [
+    "exact", "exact", "block", "", "", "", "", "", "", "", "", "", "", "",
+  ]);
+  assert.deepEqual(currentMarks("0x20139a"), [
+    "", "", "", "", "", "", "", "", "", "", "", "exact", "exact", "",
+  ]);
+  // A row no line stands for (inside `idiv`) marks the block it is in.
+  assert.deepEqual(currentMarks("0x201398"), [
+    "", "", "", "block", "block", "block", "block", "block", "block", "block", "block", "", "", "",
+  ]);
+  assert.deepEqual(currentMarks("0x201380"), new Array(14).fill(""));
+  assert.deepEqual(currentMarks(null), new Array(14).fill(""));
+  // A line leads to the row of the instruction it stands for.
+  const currentListing = [0x201390, 0x201392, 0x201394, 0x201396, 0x201397, 0x201399, 0x20139a].map(
+    (value) => ({ address: `0x${value.toString(16)}` }),
+  );
+  const currentLines = pseudocodeView(current, null);
+  assert.equal(pseudocodeRow(currentLines[5], currentListing), 3);
+  assert.equal(pseudocodeRow(currentLines[2], currentListing), 1);
+  assert.equal(pseudocodeRow(currentLines[13], currentListing), -1);
+
+  // An if/else: `} else {` and `}` stand for the jumps that end the arms
+  // and belong to the arms' blocks (an x86_64 diamond at 0x1000).
+  const diamond = {
+    function: "f",
+    lines: [
+      { id: "1000.1000.signature.0", block: null, addresses: ["0x1000"], text: "fn f() {" },
+      { id: "1000.1000.stmt.0", block: "0x1000", addresses: ["0x1000"], text: "flags = (edi - 0x1);" },
+      { id: "1000.1003.if.0", block: "0x1000", addresses: ["0x1003"], text: "if (edi == 0x1) {" },
+      { id: "1000.100c.stmt.0", block: "0x100c", addresses: ["0x100c"], text: "eax = 0x3;" },
+      { id: "1000.1011.else.0", block: "0x100c", addresses: ["0x1011"], text: "} else {" },
+      { id: "1000.1005.stmt.0", block: "0x1005", addresses: ["0x1005"], text: "eax = 0x2;" },
+      { id: "1000.100a.close.0", block: "0x1005", addresses: ["0x100a"], text: "}" },
+      { id: "1000.1013.return.0", block: "0x1013", addresses: ["0x1013"], text: "return;" },
+      { id: "1000.end", block: null, addresses: [], text: "}" },
+    ],
+  };
+  const diamondMarks = (address) => pseudocodeView(diamond, address).map((line) => line.mark);
+  assert.deepEqual(diamondMarks("0x1011"), ["", "", "", "block", "exact", "", "", "", ""]);
+  assert.deepEqual(diamondMarks("0x100a"), ["", "", "", "", "", "block", "exact", "", ""]);
+  assert.deepEqual(diamondMarks("0x1003"), ["", "block", "exact", "", "", "", "", "", ""]);
+
+  // An older answer has no `block`: a line's first address is the start of
+  // its basic block, and a call line also has the address of the call.
   const payload = {
     function: "_main",
     lines: [

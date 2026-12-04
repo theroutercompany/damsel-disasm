@@ -497,17 +497,21 @@ fn functions_panel_escapes_names() {
         .text()
         .expect("app.js body");
     let start = js
-        .find("// --- Project Functions Panel")
+        .find("// --- The functions of the bound project")
         .expect("functions panel");
-    let end = js[start..]
-        .find("// --- Pseudocode Viewer")
-        .map_or(js.len(), |offset| start + offset);
+    let end = js[start + 1..]
+        .find("\n// --- ")
+        .map_or(js.len(), |offset| start + 1 + offset);
     let panel = &js[start..end];
+    assert!(
+        !panel.contains("innerHTML") && !panel.contains("insertAdjacentHTML"),
+        "panel builds markup from text"
+    );
     assert!(
         !panel.contains("${f.name") && !panel.contains("${f.address"),
         "panel interpolates function fields into HTML"
     );
-    assert!(panel.contains("textContent = f.name"), "{panel}");
+    assert!(panel.contains("name.textContent = parts.name"), "{panel}");
 }
 
 /// WEB-D09: a section request without a window bound returns one capped

@@ -2,7 +2,9 @@
 //! answer, pages by key, follows annotation changes, and is rebuilt when
 //! it is missing, stale or damaged.
 
-use damsel_project::nav::{self, NameKind, NavStatus, XrefCursor, XrefTarget};
+use damsel_project::nav::{
+    self, FunctionCursor, FunctionOrder, NameKind, NavStatus, XrefCursor, XrefTarget,
+};
 use damsel_project::{
     AddressSpaceId, AnalysisFact, AnalysisProjectMeta, AnalysisSourceKind, AnnotationKind,
     CallGraph, Confidence, Create, FactKind, FactProvenance, ObjectId, ProjectId, ProjectStore,
@@ -1070,4 +1072,124 @@ fn renames_on_two_spellings_give_the_name_the_summaries_give() {
         .name;
     let (index, _) = nav::open(&store).unwrap();
     assert_eq!(name_at(&index, 0x1000), want);
+}
+
+/// The rows a listing of `order` and `filter` has, from the fact
+/// summaries: a filter keeps the functions whose name contains it
+/// (case-sensitive; an unnamed function never matches), the name order
+/// leaves the unnamed ones out and sorts by name, address, source.
+fn listing_of(
+    store: &StoreHandle,
+    order: FunctionOrder,
+    filter: Option<&str>,
+) -> Vec<(u64, i64, Option<String>)> {
+    let mut rows: Vec<_> = function_summaries(store)
+        .unwrap()
+        .into_iter()
+        .filter(|f| match (filter, &f.name) {
+            (Some(text), name) => name.as_deref().is_some_and(|name| name.contains(text)),
+            (None, name) => order == FunctionOrder::Address || name.is_some(),
+        })
+        .map(|f| (f.address, f.source_id, f.name))
+        .collect();
+    if order == FunctionOrder::Name {
+        rows.sort_by(|a, b| (&a.2, a.0, a.1).cmp(&(&b.2, b.0, b.1)));
+    }
+    rows
+}
+
+#[test]
+fn function_listings_by_name_with_a_filter_page_by_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, store) = project(dir.path());
+    let (index, _) = nav::open(&store).unwrap();
+    // No filter, a filter of three characters or more (through the name
+    // search), one of two, a name no function has, and the empty text.
+    for filter in [
+        None,
+        Some("alloc"),
+        Some("Alloc"),
+        Some("_k"),
+        Some("zzz"),
+        Some(""),
+    ] {
+        let want = listing_of(&store, FunctionOrder::Name, filter);
+        let mut got = Vec::new();
+        let mut after: Option<(String, FunctionCursor)> = None;
+        loop {
+            let page = index
+                .functions_by_name_containing(
+                    after
+                        .as_ref()
+                        .map(|(name, cursor)| (name.as_str(), *cursor)),
+                    filter,
+                    7,
+                )
+                .unwrap();
+            assert!(page.len() <= 7);
+            let Some(last) = page.last() else { break };
+            after = Some((last.name.clone().unwrap(), last.cursor()));
+            got.extend(page.into_iter().map(|f| (f.address, f.source_id, f.name)));
+        }
+        assert_eq!(got, want, "filter {filter:?}");
+        assert_eq!(
+            index.named_function_count(filter).unwrap(),
+            want.len() as u64,
+            "count of {filter:?}"
+        );
+    }
+    assert!(
+        index
+            .functions_by_name_containing(None, Some("al\0loc"), 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(index.named_function_count(Some("al\0loc")).unwrap(), 0);
+}
+
+#[test]
+fn a_function_position_is_the_key_to_page_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, store) = project(dir.path());
+    let (index, _) = nav::open(&store).unwrap();
+    for order in [FunctionOrder::Address, FunctionOrder::Name] {
+        for filter in [None, Some("alloc"), Some("_k"), Some("")] {
+            let want = listing_of(&store, order, filter);
+            for (at, row) in want.iter().enumerate() {
+                let position = index
+                    .function_position(order, filter, at as u64)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{order:?} {filter:?} row {at}"));
+                assert_eq!(
+                    (
+                        position.cursor.address,
+                        position.cursor.source_id,
+                        position.name
+                    ),
+                    *row,
+                    "{order:?} {filter:?} row {at}"
+                );
+            }
+            // Past the last row there is none.
+            assert!(
+                index
+                    .function_position(order, filter, want.len() as u64)
+                    .unwrap()
+                    .is_none(),
+                "{order:?} {filter:?}"
+            );
+            assert!(
+                index
+                    .function_position(order, filter, u64::MAX)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+    assert!(
+        index
+            .function_position(FunctionOrder::Name, Some("al\0loc"), 0)
+            .unwrap()
+            .is_none()
+    );
 }
