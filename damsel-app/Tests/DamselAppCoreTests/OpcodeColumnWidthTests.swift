@@ -50,6 +50,27 @@ final class OpcodeColumnWidthTests: XCTestCase {
         XCTAssertEqual(width([tenBytes]), capped)
     }
 
+    /// With a large font the base width has no room left for an arm64
+    /// word, so the width is at least the whole shown text and the
+    /// padding of the cell.
+    func testALargeFontMakesRoomForTheWholeShownText() {
+        let wide = 10.8
+        let tenBytes = Array(repeating: "90", count: 10).joined(separator: " ")
+        let needed = Double(OpcodeColumnWidth.maxCharacters) * wide + OpcodeColumnWidth.cellPadding
+        XCTAssertEqual(OpcodeColumnWidth.cellPadding, 20)
+        XCTAssertEqual(
+            OpcodeColumnWidth.width(forTexts: [tenBytes], characterWidth: wide),
+            needed,
+            accuracy: 0.001
+        )
+        // An arm64 word at that font is wider than the base width too.
+        XCTAssertEqual(
+            OpcodeColumnWidth.width(forTexts: ["0xd65f03c0"], characterWidth: wide),
+            10 * wide + OpcodeColumnWidth.cellPadding,
+            accuracy: 0.001
+        )
+    }
+
     func testAnEmptyListingKeepsTheBaseWidth() {
         XCTAssertEqual(width([]), OpcodeColumnWidth.baseWidth)
         XCTAssertEqual(width([""]), OpcodeColumnWidth.baseWidth)
