@@ -294,13 +294,15 @@ fn open_failure(error: io::Error) -> OpenFailure {
     OpenFailure::Unreadable(error.to_string())
 }
 
-/// The first bytes a loader needs to tell a Mach-O (thin or fat) or an ELF
-/// from anything else: both are a magic of four bytes.
-const PREFIX_BYTES: usize = 4;
+/// The first bytes of a file that are looked at before the rest is read.
+/// A Mach-O (thin or fat) or an ELF is told by a magic of four bytes; the
+/// kinds a loader names without serving them (a dyld shared cache, an
+/// archive) are told by a longer start, which this covers with room.
+const PREFIX_BYTES: usize = 4096;
 
 /// Whether a loader knows the file that starts with `prefix`. For any
-/// other file the answer is the loader's own refusal, the one an upload of
-/// the same file gets, which does not depend on more than the magic.
+/// other file the answer is the loader's own refusal of those first bytes,
+/// which names the kind as an upload of the same file does.
 fn known_format(prefix: &[u8], name: &str) -> Result<(), OpenFailure> {
     if image::is_elf(prefix) || damsel_macho::has_macho_magic(prefix) {
         return Ok(());
@@ -552,7 +554,7 @@ mod tests {
     }
 
     /// A gigabyte of a format no loader knows is refused from its first
-    /// four bytes: nothing past them is read, and nothing is allocated.
+    /// bytes: nothing past them is read, and nothing is allocated.
     #[test]
     fn an_unknown_format_is_refused_from_its_first_bytes() {
         let mut reader = Zeros {
