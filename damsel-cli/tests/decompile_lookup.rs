@@ -400,7 +400,8 @@ fn an_index_without_its_annotation_table_runs_as_without_an_index() {
 /// The bytes the process `args` and its children read, as the kernel
 /// counts them (`rchar`), without the output of the command. A shell runs
 /// the command and reports its own counter, which includes the children
-/// it waited for. None where the kernel gives no such counter (no `/proc`,
+/// it waited for, whatever its exit code. None
+/// where the kernel gives no such counter (no `/proc`,
 /// or a kernel without task I/O accounting, or a sandbox that hides it).
 #[cfg(target_os = "linux")]
 fn bytes_read(args: &[&std::ffi::OsStr]) -> Option<u64> {
@@ -423,8 +424,9 @@ exit $status"#;
         .args(args)
         .output()
         .unwrap();
+    // The command may fail (an error is an answer); the shell must not.
     assert!(
-        out.status.success(),
+        out.status.code().is_some(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -455,12 +457,16 @@ fn add_many_functions(project: &Analyzed, count: u64) {
                 format!("symbol_table|name=_synthetic_function_{n}|size=64"),
             ))
             .unwrap();
-        store
-            .put_fact(fact(
-                "function_bound",
-                format!("{start:#x}-{:#x}|stop=return", start + 0x40),
-            ))
-            .unwrap();
+        // The last function has no bound: the end of its window is the next
+        // start above it, of which there is none.
+        if n + 1 < count {
+            store
+                .put_fact(fact(
+                    "function_bound",
+                    format!("{start:#x}-{:#x}|stop=return", start + 0x40),
+                ))
+                .unwrap();
+        }
     }
     store.commit_batch().unwrap();
 }
@@ -491,7 +497,16 @@ fn a_fresh_index_spares_the_read_of_every_fact() {
         .unwrap()
         .len();
     assert!(store_size > 8_000_000, "the project is large: {store_size}");
-    for selector in ["_main", "0x1000004a0", "_exported_sum"] {
+    // The last function of the project, and an address above all of them:
+    // nothing above to find.
+    for selector in [
+        "_main",
+        "0x1000004a0",
+        "_exported_sum",
+        "_synthetic_function_59999",
+        "0x7ffffffffff00000",
+        "0x10",
+    ] {
         let fresh = bytes_read(&args(selector));
         project.remove_nav();
         let missing = bytes_read(&args(selector));
@@ -509,6 +524,12 @@ fn a_fresh_index_spares_the_read_of_every_fact() {
         assert!(
             missing > store_size / 2,
             "{selector}: without an index the command read {missing} bytes of a {store_size} byte store"
+        );
+        // The start of the next function or bound is asked from the index
+        // too: that is a seek, not a walk over the keys of the project.
+        assert!(
+            fresh < store_size / 20,
+            "{selector}: with a fresh index the command read {fresh} bytes of a {store_size} byte store"
         );
         assert!(
             fresh * 2 < missing,
