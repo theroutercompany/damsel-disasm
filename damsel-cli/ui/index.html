@@ -191,6 +191,15 @@
               <button class="tool-button" id="pseudo-button" type="button" aria-pressed="false" aria-controls="pseudo-pane">Pseudocode</button>
               <button
                 class="tool-button"
+                id="graph-button"
+                type="button"
+                aria-haspopup="dialog"
+                aria-expanded="false"
+                aria-controls="graph-overlay"
+                title="The control-flow graph of the function of the selected row (f)"
+              >Graph</button>
+              <button
+                class="tool-button"
                 id="strings-button"
                 type="button"
                 aria-pressed="false"
@@ -404,6 +413,26 @@
         <ul class="palette-list" id="palette-list" role="listbox" aria-label="Results"></ul>
         <p class="palette-status" id="palette-status" role="status"></p>
       </div>
+    </div>
+    <div class="graph-overlay" id="graph-overlay" hidden>
+      <section class="graph-panel" id="graph-panel" role="dialog" aria-modal="true" aria-labelledby="graph-title" data-state="loading">
+        <header class="graph-head">
+          <h2 id="graph-title">Graph</h2>
+          <ul class="graph-legend" id="graph-legend" aria-label="Kinds of edge"></ul>
+          <div class="graph-tools">
+            <button class="tool-button" id="graph-zoom-out" type="button" aria-label="Zoom out" title="Zoom out (-)">−</button>
+            <button class="tool-button" id="graph-zoom-in" type="button" aria-label="Zoom in" title="Zoom in (+)">+</button>
+            <button class="tool-button" id="graph-reset" type="button" title="Back to the block of the selected row (0)">Reset</button>
+            <button class="tool-button" id="graph-fit" type="button" title="Show the whole graph">Fit</button>
+            <button class="tool-button" id="graph-close" type="button" title="Close the graph (Esc)">Close</button>
+          </div>
+        </header>
+        <p class="graph-status" id="graph-status" role="status" aria-live="polite"></p>
+        <button class="tool-button graph-retry" id="graph-retry" type="button" hidden>Try again</button>
+        <div class="graph-stage" id="graph-stage"></div>
+        <ol class="graph-list" id="graph-list" aria-label="Blocks of the function" hidden></ol>
+        <p class="graph-announce" id="graph-announce" role="status" aria-live="polite"></p>
+      </section>
     </div>
     <div
       class="shortcut-overlay"
