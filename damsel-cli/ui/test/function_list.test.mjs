@@ -473,3 +473,17 @@ test("function_list_is_reset_wherever_the_other_widgets_are", async () => {
   assert.match(body, /closeFunctions\(\)/);
   assert.match(body, /\.reset\(/);
 });
+
+test("function_list_row_height_is_the_one_of_the_style_sheet", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const { FUNCTIONS_ROW_HEIGHT } = await loadApp();
+  // The layout of the list is computed from the height of a row, so the
+  // style sheet must give the rows exactly that.
+  const css = await readFile(new URL("../styles.css", import.meta.url), "utf8");
+  const declared = /\.functions-pane\s*\{[^}]*--functions-row:\s*(\d+)px/s.exec(css);
+  assert.ok(declared, "the style sheet declares --functions-row");
+  assert.equal(Number(declared[1]), FUNCTIONS_ROW_HEIGHT);
+  assert.match(css, /\.functions-row\s*\{[^}]*height:\s*var\(--functions-row\)/s);
+  // A narrow window keeps the rows one line high: no wrapping text.
+  assert.match(css, /\.functions-row\s*\{[^}]*white-space:\s*nowrap/s);
+});
