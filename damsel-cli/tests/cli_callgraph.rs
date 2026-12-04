@@ -672,7 +672,7 @@ fn recursion_terminates_and_repeats_are_leaves() {
         let deep = project.text(mode, "query", &["--callees-of", &top, "--depth", "32"]);
         assert_eq!(
             deep.ok(),
-            "callees of _top (0x100001024) to depth 32: 6\n  \
+            "callees of _top (0x100001024) to depth 32: 8\n  \
              0x100001000  _leaf\n  \
              0x100001004  _mid\n    \
              0x100001000  _leaf (repeated)\n  \
@@ -693,13 +693,13 @@ fn recursion_terminates_and_repeats_are_leaves() {
             .iter()
             .map(|child| child["name"].as_str().expect("name"))
             .collect();
-        assert_eq!(names, ["_top", "_pong"], "{mode:?}");
-        // `_top` is called by `_outer`; `_pong` by `_ping`, the root: a leaf.
+        assert_eq!(names, ["_pong", "_top"], "{mode:?}");
+        // `_pong` is called by `_ping`, the root: a leaf; `_top` by `_outer`.
         assert_eq!(
-            tree["children"][0]["children"][0]["name"], "_outer",
+            tree["children"][1]["children"][0]["name"], "_outer",
             "{mode:?}"
         );
-        let ping = &tree["children"][1]["children"][0];
+        let ping = &tree["children"][0]["children"][0];
         assert_eq!(ping["name"], "_ping", "{mode:?}");
         assert_eq!(ping["repeated"], true, "{mode:?}");
         assert_eq!(ping["children"], json!([]), "{mode:?}");

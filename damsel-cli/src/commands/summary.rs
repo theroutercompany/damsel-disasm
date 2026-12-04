@@ -1,7 +1,9 @@
+use super::callgraph::{direct_callers, line_text};
 use super::common::{
     AnalysisProjectMetaShim, CliRunError, analyzer_version, map_store_error, project_json,
     resolve_project_dir,
 };
+use super::listing_source::IndexMode;
 use crate::output;
 use clap::Args;
 use std::path::PathBuf;
@@ -43,14 +45,34 @@ pub(crate) fn handle_summary(
     let report = damsel_decomp::summarize_named_indexed(&store, source.source_id, selector)
         .map_err(|e| CliRunError::command("function_not_found", e.to_string()))?;
 
+    // The callers: the functions with a call to this one, from the index
+    // or the facts as the listings choose.
+    let callers = match report
+        .function
+        .strip_prefix("function:0x")
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+    {
+        Some(address) => direct_callers(&store, IndexMode::from_env()?, address)?,
+        None => (Vec::new(), false),
+    };
+
     if markdown {
         print!("{}", damsel_decomp::render_summary_markdown(&report));
         return Ok(());
     }
     if output_settings.format == output::OutputFormat::Json {
+        let mut summary = serde_json::to_value(&report).unwrap_or_default();
+        summary["callers"] = callers
+            .0
+            .iter()
+            .map(|(address, name)| serde_json::json!({ "address": format!("{address:#x}"), "name": name }))
+            .collect();
+        if callers.1 {
+            summary["callers_truncated"] = serde_json::Value::Bool(true);
+        }
         let value = serde_json::json!({
             "command": "summary",
-            "summary": serde_json::to_value(&report).unwrap_or_default(),
+            "summary": summary,
         });
         println!("{}", project_json(value));
     } else {
@@ -66,6 +88,12 @@ pub(crate) fn handle_summary(
         for call in &report.calls {
             let flag = if call.unresolved { " (unresolved)" } else { "" };
             println!("  {}  {} -> {}{}", call.from, call.kind, call.target, flag);
+        }
+        for (address, name) in &callers.0 {
+            println!("  caller  {address:#x}  {}", line_text(name));
+        }
+        if callers.1 {
+            println!("  caller  ... more callers than the list holds");
         }
         for import in &report.imports {
             println!("  import  {import}");

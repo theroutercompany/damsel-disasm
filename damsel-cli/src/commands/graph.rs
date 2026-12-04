@@ -1,7 +1,11 @@
+use super::callgraph::{
+    Direction, check_bounds, function_json, neighbourhood, tree_json, tree_lines, truncated_line,
+};
 use super::common::{
     AnalysisProjectMetaShim, CliRunError, analyzer_version, map_store_error, project_json,
     resolve_project_dir, resolve_query_target,
 };
+use super::listing_source::IndexMode;
 use crate::output;
 use clap::Args;
 use std::collections::BTreeMap;
@@ -141,7 +145,7 @@ fn handle_taint_query(
 #[group(id = "Query")]
 #[command(
     about = "Query the call graph: paths, reachability, callers/callees",
-    long_about = "Query the call graph derived from stored xref facts.\n\n--from/--to resolve names (renames included) or 0xADDR and report the shortest call path; --from alone lists reachable functions; --callers lists direct callers. Every edge is a stored fact — paths carry provenance by construction."
+    long_about = "Query the call graph derived from stored xref facts.\n\n--from/--to resolve names (renames included) or 0xADDR and report the shortest call path; --from alone lists reachable functions; --callers-of and --callees-of list the direct callers or callees, and with --depth N the callers of the callers (or the callees of the callees) as a tree, to N levels. A function that was already listed is shown again as a leaf marked repeated and is not expanded twice; a tree holds at most --max-nodes functions and says when it was cut. Every edge is a stored fact — paths carry provenance by construction. --callers-of and --callees-of read the navigation index when they can and the stored facts otherwise, with the same output (DAMSEL_NAV_INDEX=auto|off|require).\n\nExample: damsel query app.damsel --callers-of _helper --depth 3"
 )]
 pub(crate) struct QueryArgs {
     pub(crate) project: PathBuf,
@@ -152,9 +156,27 @@ pub(crate) struct QueryArgs {
     #[arg(
         long,
         value_name = "TARGET",
-        help = "List direct callers of a function"
+        help = "List the callers of a function (with --depth, a tree of callers)"
     )]
     pub(crate) callers_of: Option<String>,
+    #[arg(
+        long,
+        value_name = "TARGET",
+        help = "List the callees of a function (with --depth, a tree of callees)"
+    )]
+    pub(crate) callees_of: Option<String>,
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Levels of --callers-of/--callees-of to follow, 1 to 32 [default: 1]"
+    )]
+    pub(crate) depth: Option<usize>,
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Most functions in a --callers-of/--callees-of answer, 1 to 1000000 [default: 10000]"
+    )]
+    pub(crate) max_nodes: Option<usize>,
     #[arg(
         long,
         value_name = "TARGET",
@@ -169,16 +191,109 @@ pub(crate) struct QueryArgs {
     pub(crate) taint_to: Option<String>,
 }
 
+/// `--callers-of` and `--callees-of`: the direct list (the format of
+/// `--callers-of` before `--depth` existed) or, above depth 1 or for
+/// callees below depth 2, a tree.
+fn handle_neighbours(
+    store: &damsel_project::StoreHandle,
+    target: &str,
+    direction: Direction,
+    depth: usize,
+    max_nodes: usize,
+    output_settings: &output::OutputSettings,
+) -> Result<(), CliRunError> {
+    let mode = IndexMode::from_env()?;
+    let address = resolve_query_target(store, target)?;
+    let found = neighbourhood(store, mode, address, direction, depth, max_nodes)?;
+    let json_format = output_settings.format == output::OutputFormat::Json;
+    let word = direction.word();
+    let direct = found.direct();
+    // The first level keeps the spelling `--callers-of` always had.
+    let raw = direction == Direction::Callers;
+    let name_of = |a: u64| {
+        if raw { found.label(a) } else { found.shown(a) }
+    };
+    let tree = depth > 1;
+
+    if json_format {
+        let mut value = serde_json::json!({
+            "command": "query",
+            "action": word,
+            "function": found.label(address),
+            "address": format!("{address:#x}"),
+            word: direct.iter().map(|a| function_json(&found, *a)).collect::<Vec<_>>(),
+        });
+        if tree {
+            value["depth"] = serde_json::json!(depth);
+            value["tree"] = tree_json(&found);
+        }
+        if found.walk.truncated {
+            value["truncated"] = serde_json::Value::Bool(true);
+        }
+        println!("{}", project_json(value));
+        return Ok(());
+    }
+    if tree {
+        println!(
+            "{word} of {} ({address:#x}) to depth {depth}: {}",
+            found.shown(address),
+            found.walk.nodes.len() - 1
+        );
+        for line in tree_lines(&found) {
+            println!("{line}");
+        }
+    } else {
+        println!(
+            "{word} of {} ({address:#x}): {}",
+            name_of(address),
+            direct.len()
+        );
+        for a in direct {
+            println!("  {a:#010x}  {}", name_of(a));
+        }
+    }
+    if found.walk.truncated {
+        println!("{}", truncated_line(max_nodes));
+    }
+    Ok(())
+}
+
 pub(crate) fn handle_query(
-    project: PathBuf,
-    from: Option<&str>,
-    to: Option<&str>,
-    callers_of: Option<&str>,
-    taint_from: Option<&str>,
-    taint_to: Option<&str>,
+    args: QueryArgs,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
     use damsel_project::{Create, open_store};
+
+    let QueryArgs {
+        project,
+        from,
+        to,
+        callers_of,
+        callees_of,
+        depth,
+        max_nodes,
+        taint_from,
+        taint_to,
+    } = args;
+    let from = from.as_deref();
+    let to = to.as_deref();
+
+    if callers_of.is_some() && callees_of.is_some() {
+        return Err(CliRunError::invalid_args(
+            "pass --callers-of or --callees-of, not both",
+        ));
+    }
+    let neighbours = callers_of.is_some() || callees_of.is_some();
+    if !neighbours && (depth.is_some() || max_nodes.is_some()) {
+        return Err(CliRunError::invalid_args(
+            "--depth and --max-nodes belong to --callers-of and --callees-of",
+        ));
+    }
+    let bounds = if neighbours {
+        Some(check_bounds(depth, max_nodes, 1)?)
+    } else {
+        None
+    };
 
     let project_dir = resolve_project_dir(&project)?;
     let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
@@ -188,6 +303,25 @@ pub(crate) fn handle_query(
         &meta_for_open,
     )
     .map_err(map_store_error)?;
+
+    if let Some(source_target) = taint_from.as_deref() {
+        return handle_taint_query(
+            project_dir,
+            source_target,
+            taint_to.as_deref(),
+            output_settings,
+        );
+    }
+
+    if let Some((depth, max_nodes)) = bounds {
+        let (target, direction) = match (&callers_of, &callees_of) {
+            (Some(target), _) => (target, Direction::Callers),
+            (_, Some(target)) => (target, Direction::Callees),
+            _ => unreachable!("bounds are checked for the two flags only"),
+        };
+        return handle_neighbours(&store, target, direction, depth, max_nodes, output_settings);
+    }
+
     let graph = damsel_project::CallGraph::from_store(&store).map_err(map_store_error)?;
     let names: BTreeMap<u64, String> = damsel_project::function_summaries(&store)
         .map_err(map_store_error)?
@@ -200,38 +334,6 @@ pub(crate) fn handle_query(
             .cloned()
             .unwrap_or_else(|| format!("sub_{address:x}"))
     };
-
-    if let Some(source_target) = taint_from {
-        return handle_taint_query(project_dir, source_target, taint_to, output_settings);
-    }
-
-    if let Some(target) = callers_of {
-        let address = resolve_query_target(&store, target)?;
-        let callers = graph.callers(address);
-        if output_settings.format == output::OutputFormat::Json {
-            let value = serde_json::json!({
-                "command": "query",
-                "action": "callers",
-                "function": label(address),
-                "address": format!("{address:#x}"),
-                "callers": callers.iter().map(|c| serde_json::json!({
-                    "address": format!("{c:#x}"),
-                    "name": label(*c),
-                })).collect::<Vec<_>>(),
-            });
-            println!("{}", project_json(value));
-        } else {
-            println!(
-                "callers of {} ({address:#x}): {}",
-                label(address),
-                callers.len()
-            );
-            for caller in callers {
-                println!("  {caller:#010x}  {}", label(caller));
-            }
-        }
-        return Ok(());
-    }
 
     let Some(from_target) = from else {
         return Err(CliRunError::invalid_args(
