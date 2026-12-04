@@ -318,13 +318,8 @@ fn decode_for_fingerprint(
 ) -> Option<Vec<(String, Vec<u64>)>> {
     let length = usize::try_from(end.checked_sub(start)?).ok()?;
     let bytes = image.read_at_vaddr(start, length)?;
-    let instructions = damsel_core::decode_x86_64_with_limit(
-        bytes,
-        start,
-        damsel_core::DisassemblyLimit::Unlimited,
-        damsel_core::DisassemblyOptions::default(),
-    )
-    .ok()?;
+    // The image picks the decoder of the file's architecture.
+    let instructions = image.decode(bytes, start).ok()?;
     Some(
         instructions
             .iter()

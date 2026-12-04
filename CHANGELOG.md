@@ -153,6 +153,10 @@ GitHub prerelease conventions:
   few bytes of the top of the address space. An access whose bytes would
   run past the top is refused, not continued at address 0: a store
   writes nothing, and the run ends as unsupported.
+- `damsel identify` and `damsel corpus-export` fingerprint the functions
+  of an arm64 ELF from arm64 instructions. They decoded every ELF
+  function as x86_64, so the instruction count, call count and
+  constants of an arm64 function were noise.
 - ELF object files (ET_REL, the output of `cc -c`, not linked) give a
   usable project: every defined function is a function, and its code
   lists, decompiles and serves. The loader lays the allocated sections
