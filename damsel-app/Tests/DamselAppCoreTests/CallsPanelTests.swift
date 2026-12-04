@@ -800,7 +800,7 @@ private func callsSample(
     case (.callees, callsOther):
         return [
             ProjectCallEdge(address: callsAddress(0), name: "callee_0", calls: 1, sites: [callsOther + 0]),
-            ProjectCallEdge(address: 0x100000a80, name: nil, calls: 3, sites: [callsOther + 4]),
+            ProjectCallEdge(address: 0x100020000, name: nil, calls: 3, sites: [callsOther + 4]),
         ]
     case (.callers, callsOther):
         return [ProjectCallEdge(address: callsHelper, name: "helper", calls: 1, sites: [callsHelper + 4])]
