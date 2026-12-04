@@ -1,0 +1,13 @@
+target: 0x1000004b0 start=0x1000004b0 end=0x1000004e0 bytes=0x30 decoded=0x30 instructions=12 stop=InstructionLimitReached
+       0x1000004b0  d10103ff  sub sp, sp, #0x40 ; range start | symbol _main
+       0x1000004b4  a9024ff4  stp x20, x19, [sp, #0x20]
+       0x1000004b8  a9037bfd  stp fp, lr, [sp, #0x30]
+       0x1000004bc  9100c3fd  add fp, sp, #0x30
+       0x1000004c0  7100081f  cmp w0, #0x2
+       0x1000004c4  5400008b  b.lt 0x1000004d4
+       0x1000004c8  f9400420  ldr x0, [x1, #0x8]
+       0x1000004cc  94000031  bl 0x100000590 ; binding-evidence /usr/lib/libSystem.B.dylib:_atoi addr=0x100004008 off=- addend=0 kind=NonLazy source=Stub
+       0x1000004d0  14000002  b 0x1000004d8
+       0x1000004d4  528000a0  mov w0, #0x5
+       0x1000004d8  b81ec3a0  stur w0, [fp, #0xffffffffffffffec]
+       0x1000004dc  b85ec3a8  ldur w8, [fp, #0xffffffffffffffec]

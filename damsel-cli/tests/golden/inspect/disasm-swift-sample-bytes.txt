@@ -1,0 +1,25 @@
+target: 0x100000688 start=0x100000688 end=0x1000006e8 bytes=0x60 decoded=0x60 instructions=24 stop=ByteLimitReached
+       0x100000688  f9000100  str x0, [x8] ; range start
+       0x10000068c  52800028  mov w8, #0x1
+       0x100000690  aa0803e0  mov x0, x8
+       0x100000694  f81b83a0  stur x0, [fp, #0xffffffffffffffb8]
+       0x100000698  90000028  adrp x8, 0x100004000 ; import /usr/lib/swift/libswiftCore.dylib:_$sSS19stringInterpolationSSs013DefaultStringB0V_tcfC | binding-evidence /usr/lib/swift/libswiftCore.dylib:_$sSS19stringInterpolationSSs013DefaultStringB0V_tcfC addr=0x100004000 off=0x4000 addend=0 kind=ChainedFixup source=ChainedFixup | binding-evidence /usr/lib/swift/libswiftCore.dylib:_$sSS19stringInterpolationSSs013DefaultStringB0V_tcfC addr=0x100004000 off=0x4000 addend=0 kind=NonLazy source=IndirectSymbol
+       0x10000069c  f9403508  ldr x8, [x8, #0x68]
+       0x1000006a0  91002101  add x1, x8, #0x8
+       0x1000006a4  f81d83a1  stur x1, [fp, #0xffffffffffffffd8]
+       0x1000006a8  94000135  bl 0x100000b7c ; binding-evidence /usr/lib/swift/libswiftCore.dylib:_$ss27_allocateUninitializedArrayySayxG_BptBwlF addr=0x100004058 off=- addend=0 kind=NonLazy source=Stub
+       0x1000006ac  f85c03a8  ldur x8, [fp, #0xffffffffffffffc0]
+       0x1000006b0  f9000be0  str x0, [sp, #0x10]
+       0x1000006b4  f9400100  ldr x0, [x8]
+       0x1000006b8  94000062  bl 0x100000840 ; target _$s17DamselSwiftSample9publicAddyS2iF (0x100000840)
+       0x1000006bc  f85d83a1  ldur x1, [fp, #0xffffffffffffffd8]
+       0x1000006c0  aa0003e8  mov x8, x0
+       0x1000006c4  f9400be0  ldr x0, [sp, #0x10]
+       0x1000006c8  90000029  adrp x9, 0x100004000 ; import /usr/lib/swift/libswiftCore.dylib:_$sSS19stringInterpolationSSs013DefaultStringB0V_tcfC | binding-evidence /usr/lib/swift/libswiftCore.dylib:_$sSS19stringInterpolationSSs013DefaultStringB0V_tcfC addr=0x100004000 off=0x4000 addend=0 kind=ChainedFixup source=ChainedFixup | binding-evidence /usr/lib/swift/libswiftCore.dylib:_$sSS19stringInterpolationSSs013DefaultStringB0V_tcfC addr=0x100004000 off=0x4000 addend=0 kind=NonLazy source=IndirectSymbol
+       0x1000006cc  f9401529  ldr x9, [x9, #0x28]
+       0x1000006d0  f9001fe9  str x9, [sp, #0x38]
+       0x1000006d4  f9001c09  str x9, [x0, #0x38]
+       0x1000006d8  f9001008  str x8, [x0, #0x20]
+       0x1000006dc  94000065  bl 0x100000870 ; target _$ss27_finalizeUninitializedArrayySayxGABnlF (0x100000870)
+       0x1000006e0  f9001be0  str x0, [sp, #0x30]
+       0x1000006e4  94000073  bl 0x1000008b0 ; target _$ss5print_9separator10terminatoryypd_S2StFfA0_ (0x1000008b0)

@@ -1,0 +1,4 @@
+exit: Some(1)
+stdout:
+stderr:
+error [unsupported_input]: unsupported input kind: Elf64

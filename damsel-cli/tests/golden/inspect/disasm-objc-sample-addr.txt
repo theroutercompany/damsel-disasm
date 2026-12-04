@@ -1,0 +1,13 @@
+target: 0x100000ab8 start=0x100000ab8 end=0x100000ae8 bytes=0x30 decoded=0x30 instructions=12 stop=InstructionLimitReached
+       0x100000ab8  d10043ff  sub sp, sp, #0x10 ; range start | symbol +[Speaker speakerKind]
+       0x100000abc  f90007e0  str x0, [sp, #0x8]
+       0x100000ac0  f90003e1  str x1, [sp]
+       0x100000ac4  90000020  adrp x0, 0x100004000 ; import /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation:_NSLog | binding-evidence /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation:_NSLog addr=0x100004000 off=0x4000 addend=0 kind=ChainedFixup source=ChainedFixup | binding-evidence /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation:_NSLog addr=0x100004000 off=0x4000 addend=0 kind=NonLazy source=IndirectSymbol
+       0x100000ac8  9100e000  add x0, x0, #0x38
+       0x100000acc  910043ff  add sp, sp, #0x10
+       0x100000ad0  d65f03c0  ret
+       0x100000ad4  d100c3ff  sub sp, sp, #0x30 ; symbol -[Speaker init]
+       0x100000ad8  a9027bfd  stp fp, lr, [sp, #0x20]
+       0x100000adc  910083fd  add fp, sp, #0x20
+       0x100000ae0  f81f83a0  stur x0, [fp, #0xfffffffffffffff8]
+       0x100000ae4  f9000be1  str x1, [sp, #0x10]

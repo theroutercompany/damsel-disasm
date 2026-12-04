@@ -20,7 +20,9 @@ use crate::commands::dynamic::{
     handle_trace,
 };
 use crate::commands::callgraph::{CallgraphArgs, handle_callgraph};
+use crate::commands::explain::{ExplainArgs, handle_explain};
 use crate::commands::graph::{QueryArgs, handle_query};
+use crate::commands::hexdump::{HexdumpArgs, handle_hexdump};
 use crate::commands::identify::{
     CorpusExportArgs, IdentifyArgs, ReconArgs, handle_corpus_export, handle_identify, handle_recon,
 };
@@ -119,6 +121,8 @@ enum Command {
     Resolve(ResolveArgs),
     At(AtArgs),
     Inspect(InspectArgs),
+    Hexdump(HexdumpArgs),
+    Explain(ExplainArgs),
 }
 
 pub fn main() {
@@ -413,6 +417,8 @@ fn run(cli: Cli, output_settings: output::OutputSettings) -> Result<CliRunOutcom
         Command::Resolve(args) => handle_resolve(args, &output_settings)?,
         Command::At(args) => handle_at(args, &output_settings)?,
         Command::Inspect(args) => handle_inspect(args, &output_settings)?,
+        Command::Hexdump(args) => handle_hexdump(args, &output_settings)?,
+        Command::Explain(args) => handle_explain(args, &output_settings)?,
     }
 
     Ok(CliRunOutcome::Success)
