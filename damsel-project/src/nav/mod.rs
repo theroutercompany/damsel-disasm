@@ -43,8 +43,8 @@ pub mod resolve;
 
 pub use listing::FunctionRow;
 pub use query::{
-    FunctionCursor, NameHit, NameKind, NameRow, NavAnnotation, NavFunction, NavString, NavXref,
-    XrefCursor, XrefTarget,
+    FunctionCursor, FunctionOrder, FunctionPosition, NameHit, NameKind, NameRow, NavAnnotation,
+    NavFunction, NavString, NavXref, XrefCursor, XrefTarget,
 };
 
 use crate::object::ObjectId;

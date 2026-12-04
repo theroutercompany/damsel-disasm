@@ -1,0 +1,508 @@
+//! The functions route (`GET /api/projects/{id}/functions`): the functions
+//! of a project a page at a time, filtered by name and in address or name
+//! order, with the number of functions that match.
+//!
+//! The answer, whichever way the rows were read:
+//!
+//! ```json
+//! { "functions": [{ "address": "0x..", "name": "_main", "seeds": ["symbol_table"] }],
+//!   "count": 1, "total": 87650, "sort": "address", "next": "a.1000004b8.1" }
+//! ```
+//!
+//! `count` is the number of rows in the answer. `total` is the number of
+//! rows the listing has end to end for this `name` and `sort`; with
+//! `from` and `to` it is the number of rows of the window. `next` is the
+//! key to pass as `after` for the page after this one; it is absent on
+//! the last page and always for a window. `name` is null for a function
+//! the analysis could not name.
+//!
+//! Request parameters (all optional):
+//!
+//! - `name`: keeps the functions whose name contains the text, as a
+//!   substring and case-sensitive. A function without a name never
+//!   matches, not even an empty text.
+//! - `sort`: `address` (the default; by address, then source) or `name`.
+//!   Name order is by the bytes of the name, then address, then source,
+//!   as the navigation index orders them, and lists the functions that
+//!   have a name only: an unnamed function is a row of the address order
+//!   alone, and `total` counts the rows of the order asked for.
+//! - `limit`: rows in the page (default 100). Once `after`, `sort` or
+//!   `offset` is given, a page is 1 to [`MAX_PAGE`] rows and any other
+//!   value is a 400. A request with none of them keeps the limit of the
+//!   old route, which has no upper bound.
+//! - `after`: the `next` of the page before, for the same `sort`. The key
+//!   is opaque to a client. A key of the other order, or one the route did
+//!   not give, is a 400.
+//! - `offset`: starts the page at that row of the listing (0 is the
+//!   first). It is the way to a page that no key leads to, a jump into the
+//!   list; it costs a scan of the index up to the row (about 10 ms for
+//!   half a million functions) where a key costs nothing. The page it
+//!   answers goes on by its `next`. Not with `after`.
+//! - `from` and `to`: the address window of the old route (the functions
+//!   that start in it and the one that starts at or before `from`), read
+//!   whole; not with `after`, `sort` or `offset`.
+//!
+//! The navigation index answers when it matches the project (the route
+//! never builds or rebuilds it); the facts give the same rows, keys and
+//! total without it.
+
+use super::{bad_request, internal_error, open_meta, project_db, unknown_project};
+use axum::extract::{Path, Query, State};
+use axum::response::{IntoResponse, Response};
+use damsel_project::nav::{FunctionCursor, FunctionOrder, Nav};
+use serde_json::json;
+use std::collections::HashMap;
+use std::ops::RangeInclusive;
+
+/// The most rows of a page of the paged listing.
+pub(super) const MAX_PAGE: usize = 1000;
+/// Rows of an answer when the request has no `limit`.
+const DEFAULT_LIMIT: usize = 100;
+
+/// One function of the listing, from the index or from the facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Row {
+    address: u64,
+    source_id: i64,
+    name: Option<String>,
+    seeds: Vec<String>,
+}
+
+/// The place of a row in a listing: what the page after it is read from.
+/// The name is part of it in name order, where rows are ordered by it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Key {
+    address: u64,
+    source_id: i64,
+    name: Option<String>,
+}
+
+impl Key {
+    fn of(row: &Row, order: FunctionOrder) -> Self {
+        Self {
+            address: row.address,
+            source_id: row.source_id,
+            name: match order {
+                FunctionOrder::Address => None,
+                FunctionOrder::Name => row.name.clone(),
+            },
+        }
+    }
+
+    fn cursor(&self) -> FunctionCursor {
+        FunctionCursor {
+            address: self.address,
+            source_id: self.source_id,
+        }
+    }
+
+    /// `a.<address>.<source>` in address order, `n.<address>.<source>.<name>`
+    /// in name order: lower-case hex digits for the address and for the
+    /// bytes of the name, so that a name of any characters is a key made
+    /// of `[0-9a-f.-]`.
+    fn encode(&self, order: FunctionOrder) -> String {
+        match order {
+            FunctionOrder::Address => format!("a.{:x}.{}", self.address, self.source_id),
+            FunctionOrder::Name => format!(
+                "n.{:x}.{}.{}",
+                self.address,
+                self.source_id,
+                hex(self.name.as_deref().unwrap_or_default().as_bytes())
+            ),
+        }
+    }
+
+    /// The key `text` spells for `order`, or `None` for anything the route
+    /// would not have written.
+    fn decode(text: &str, order: FunctionOrder) -> Option<Self> {
+        let mut parts = text.split('.');
+        let (kind, address, source) = (parts.next()?, parts.next()?, parts.next()?);
+        let name = match (order, kind) {
+            (FunctionOrder::Address, "a") => None,
+            (FunctionOrder::Name, "n") => Some(String::from_utf8(unhex(parts.next()?)?).ok()?),
+            _ => return None,
+        };
+        let key = Self {
+            address: u64::from_str_radix(address, 16).ok()?,
+            source_id: source.parse().ok()?,
+            name,
+        };
+        // Only the spelling the route writes: one key for one row.
+        (key.encode(order) == text).then_some(key)
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if text.len() & 1 == 1 || !text.is_ascii() {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).ok())
+        .collect()
+}
+
+/// Where a page starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Start {
+    First,
+    After(Key),
+    Offset(u64),
+}
+
+/// What a request asks for.
+struct Request {
+    order: FunctionOrder,
+    filter: Option<String>,
+    limit: usize,
+    start: Start,
+    window: Option<RangeInclusive<u64>>,
+}
+
+impl Request {
+    /// The request as the query spells it, or the 400 to answer.
+    fn parse(query: &HashMap<String, String>) -> Result<Self, String> {
+        let order = match query.get("sort").map(String::as_str) {
+            None | Some("address") => FunctionOrder::Address,
+            Some("name") => FunctionOrder::Name,
+            Some(_) => {
+                return Err("invalid `sort`: expected `address` or `name`".to_string());
+            }
+        };
+        let paged = ["sort", "after", "offset"]
+            .iter()
+            .any(|name| query.contains_key(*name));
+        let limit = match query.get("limit") {
+            None => DEFAULT_LIMIT,
+            Some(text) => match text.parse::<usize>() {
+                Ok(limit) if !paged || (1..=MAX_PAGE).contains(&limit) => limit,
+                Ok(_) => {
+                    return Err(format!("invalid `limit`: a page is 1 to {MAX_PAGE} rows"));
+                }
+                Err(_) => {
+                    return Err("invalid `limit`: expected a number of rows".to_string());
+                }
+            },
+        };
+        let start = match (query.get("after"), query.get("offset")) {
+            (Some(_), Some(_)) => {
+                return Err("`after` and `offset` cannot be combined".to_string());
+            }
+            (Some(text), None) => match Key::decode(text, order) {
+                Some(key) => Start::After(key),
+                None => {
+                    return Err("invalid `after`: not a key of this listing; pass the `next` of the page before, with the same `sort`".to_string());
+                }
+            },
+            (None, Some(text)) => match text.parse::<u64>() {
+                Ok(offset) => Start::Offset(offset),
+                Err(_) => {
+                    return Err("invalid `offset`: expected a row number".to_string());
+                }
+            },
+            (None, None) => Start::First,
+        };
+        // `from` and `to` ask for the functions of an address window: those
+        // that start in it, and the one that starts at or before `from`,
+        // which is the function `from` itself is in.
+        let window = match (query.get("from"), query.get("to")) {
+            (None, None) => None,
+            (from, to) => {
+                if paged {
+                    return Err(
+                        "`from` and `to` cannot be combined with `after`, `sort` or `offset`"
+                            .to_string(),
+                    );
+                }
+                let parsed = |value: Option<&String>, default: u64| match value {
+                    Some(text) => crate::parse_address(text).ok(),
+                    None => Some(default),
+                };
+                let (Some(from), Some(to)) = (parsed(from, 0), parsed(to, u64::MAX)) else {
+                    return Err("invalid `from` or `to` address".to_string());
+                };
+                Some(from..=to)
+            }
+        };
+        Ok(Self {
+            order,
+            filter: query.get("name").cloned(),
+            limit,
+            start,
+            window,
+        })
+    }
+}
+
+/// `limit + 1` rows at most, so that the caller sees whether a page
+/// follows, and the number of rows of the whole listing.
+type Found = (Vec<Row>, u64);
+
+pub(super) async fn project_functions(
+    State(_state): State<super::AppState>,
+    Path(project_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let db = match project_db(&project_id) {
+        Ok(db) => db,
+        Err(error) => return error.into_response(),
+    };
+    let Ok(store) = damsel_project::open_store(&db, damsel_project::Create::Existing, &open_meta())
+    else {
+        return unknown_project().into_response();
+    };
+    let request = match Request::parse(&query) {
+        Ok(request) => request,
+        Err(message) => return bad_request("invalid_args", &message),
+    };
+    let found = match &request.window {
+        Some(window) => windowed(&store, &request, window.clone()),
+        None => {
+            // From the navigation index when the project has a fresh one,
+            // else from the facts, with the same rows.
+            let indexed = match damsel_project::nav::open_fresh(&store) {
+                Ok(Ok(nav)) => indexed_page(&nav, &request).ok(),
+                Ok(Err(_)) | Err(_) => None,
+            };
+            match indexed {
+                Some(found) => Ok(found),
+                None => scanned_page(&store, &request),
+            }
+        }
+    };
+    let (mut rows, total) = match found {
+        Ok(found) => found,
+        Err(_) => return internal_error("store_error", "failed to list functions"),
+    };
+    // The row after the page tells that another page follows.
+    let next = (request.window.is_none() && rows.len() > request.limit)
+        .then(|| request.limit.checked_sub(1).and_then(|last| rows.get(last)))
+        .flatten()
+        .map(|last| Key::of(last, request.order).encode(request.order));
+    rows.truncate(request.limit);
+    let functions: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            json!({
+                "address": format!("{:#x}", row.address),
+                "name": row.name,
+                "seeds": row.seeds,
+            })
+        })
+        .collect();
+    let mut answer = json!({
+        "functions": functions,
+        "count": functions.len(),
+        "total": total,
+        "sort": match request.order {
+            FunctionOrder::Address => "address",
+            FunctionOrder::Name => "name",
+        },
+    });
+    if let Some(next) = next {
+        answer["next"] = json!(next);
+    }
+    axum::Json(answer).into_response()
+}
+
+/// The rows of an address window, all of them, and their number: the
+/// route's old answer. Read from the index when there is one.
+fn windowed(
+    store: &damsel_project::StoreHandle,
+    request: &Request,
+    window: RangeInclusive<u64>,
+) -> Result<Found, damsel_project::StoreError> {
+    let pattern = request.filter.as_deref();
+    let rows = damsel_project::list_functions(store, Some(window), usize::MAX, |name| {
+        pattern.is_none_or(|pattern| name.is_some_and(|name| name.contains(pattern)))
+    })?;
+    let rows: Vec<Row> = rows
+        .into_iter()
+        .map(|row| Row {
+            address: row.address,
+            source_id: row.source_id,
+            name: row.name,
+            seeds: row.seeds,
+        })
+        .collect();
+    let total = rows.len() as u64;
+    Ok((rows, total))
+}
+
+/// The page from the navigation index: keyed queries and a count, no scan
+/// of all the functions (a position is a scan of the index up to it).
+fn indexed_page(nav: &Nav, request: &Request) -> Result<Found, damsel_project::StoreError> {
+    let filter = request.filter.as_deref();
+    let after = match &request.start {
+        Start::First | Start::Offset(0) => None,
+        Start::After(key) => Some(key.clone()),
+        Start::Offset(at) => {
+            // The row before the page, and the page after it.
+            match nav.function_position(request.order, filter, at - 1)? {
+                Some(position) => Some(Key {
+                    address: position.cursor.address,
+                    source_id: position.cursor.source_id,
+                    name: position.name,
+                }),
+                None => return Ok((Vec::new(), total_of(nav, request)?)),
+            }
+        }
+    };
+    let want = request.limit.saturating_add(1);
+    let page = match request.order {
+        FunctionOrder::Address => nav.functions(after.as_ref().map(Key::cursor), filter, want)?,
+        FunctionOrder::Name => nav.functions_by_name_containing(
+            after
+                .as_ref()
+                .and_then(|key| Some((key.name.as_deref()?, key.cursor()))),
+            filter,
+            want,
+        )?,
+    };
+    let rows = page
+        .into_iter()
+        .map(|function| Row {
+            address: function.address,
+            source_id: function.source_id,
+            name: function.name,
+            seeds: function.seeds,
+        })
+        .collect();
+    Ok((rows, total_of(nav, request)?))
+}
+
+fn total_of(nav: &Nav, request: &Request) -> Result<u64, damsel_project::StoreError> {
+    let filter = request.filter.as_deref();
+    match request.order {
+        FunctionOrder::Address => nav.function_count(filter),
+        FunctionOrder::Name => nav.named_function_count(filter),
+    }
+}
+
+/// The same page from the facts: every function is read, kept, ordered and
+/// cut, which is what the index saves.
+fn scanned_page(
+    store: &damsel_project::StoreHandle,
+    request: &Request,
+) -> Result<Found, damsel_project::StoreError> {
+    let mut rows: Vec<Row> = damsel_project::function_summaries(store)?
+        .into_iter()
+        .filter(|function| match (&request.filter, &function.name) {
+            (Some(text), name) => name.as_deref().is_some_and(|name| name.contains(text)),
+            (None, name) => request.order == FunctionOrder::Address || name.is_some(),
+        })
+        .map(|function| Row {
+            address: function.address,
+            source_id: function.source_id,
+            name: function.name,
+            seeds: function.seeds,
+        })
+        .collect();
+    if request.order == FunctionOrder::Name {
+        rows.sort_by(|a, b| {
+            (&a.name, a.address, a.source_id).cmp(&(&b.name, b.address, b.source_id))
+        });
+    }
+    let total = rows.len() as u64;
+    let from = match &request.start {
+        Start::First => 0,
+        Start::Offset(at) => usize::try_from(*at).map_or(rows.len(), |at| at.min(rows.len())),
+        Start::After(key) => rows.partition_point(|row| {
+            let here = Key::of(row, request.order);
+            match request.order {
+                FunctionOrder::Address => {
+                    (here.address, here.source_id) <= (key.address, key.source_id)
+                }
+                FunctionOrder::Name => {
+                    (&here.name, here.address, here.source_id)
+                        <= (&key.name, key.address, key.source_id)
+                }
+            }
+        }),
+    };
+    let to = from
+        .saturating_add(request.limit.saturating_add(1))
+        .min(rows.len());
+    Ok((rows[from..to].to_vec(), total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_round_trips_for_any_name() {
+        for name in [
+            "",
+            "_main",
+            "a.b:c/d e",
+            "caf\u{e9}",
+            "\u{1f600}\n\0%41&=?#",
+        ] {
+            let key = Key {
+                address: u64::MAX,
+                source_id: -3,
+                name: Some(name.to_string()),
+            };
+            let text = key.encode(FunctionOrder::Name);
+            assert!(
+                text.bytes()
+                    .all(|b| b.is_ascii_hexdigit() || b == b'.' || b == b'-' || b == b'n')
+            );
+            assert_eq!(Key::decode(&text, FunctionOrder::Name), Some(key.clone()));
+            // A key is of one order.
+            assert_eq!(Key::decode(&text, FunctionOrder::Address), None);
+        }
+        let key = Key {
+            address: 0x1000004b8,
+            source_id: 1,
+            name: None,
+        };
+        let text = key.encode(FunctionOrder::Address);
+        assert_eq!(text, "a.1000004b8.1");
+        assert_eq!(Key::decode(&text, FunctionOrder::Address), Some(key));
+        assert_eq!(Key::decode(&text, FunctionOrder::Name), None);
+    }
+
+    #[test]
+    fn a_text_the_route_does_not_write_is_no_key() {
+        for text in [
+            "",
+            "a",
+            "a.1",
+            "a.1.1.",
+            "a..1",
+            "a.1.",
+            "a.0x10.1",
+            "a.10.+1",
+            "a.010.1",
+            "a.1.01",
+            "a.FF.1",
+            "a.10000000000000000.1",
+            "a.1.1.extra",
+            "x.1.1",
+        ] {
+            assert_eq!(Key::decode(text, FunctionOrder::Address), None, "{text:?}");
+        }
+        for text in [
+            "n.1.1",
+            "n.1.1.6",
+            "n.1.1.zz",
+            "n.1.1.ff",
+            "n.1.1.4A",
+            "n.1.1.61.62",
+        ] {
+            assert_eq!(Key::decode(text, FunctionOrder::Name), None, "{text:?}");
+        }
+        // Valid UTF-8 in hex is the one thing that is a name.
+        assert!(Key::decode("n.1.1.6162", FunctionOrder::Name).is_some());
+    }
+}

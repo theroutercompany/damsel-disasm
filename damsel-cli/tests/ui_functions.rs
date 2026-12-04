@@ -462,7 +462,7 @@ fn offset_starts_the_page_at_a_position() {
                 let from = offset.min(want.len());
                 let to = (offset + 4).min(want.len());
                 assert_eq!(
-                    rows(&[page.clone()]),
+                    rows(std::slice::from_ref(&page)),
                     want[from..to],
                     "indexed={indexed} {sort} {filter:?} offset {offset}"
                 );
@@ -504,13 +504,19 @@ fn a_request_without_the_new_parameters_answers_as_before() {
     assert!(cut["next"].is_string());
     // The largest limit of the old route stays: a window of a listing.
     assert_eq!(project.get("limit=100000")["count"], 4);
-    // A window answers its rows, the total of the project's listing and
-    // no key.
+    // A window answers its rows, the number of them and no key, even when
+    // `limit` cuts the answer.
     let window = project.get("from=0x1000004a8&to=0x1000004b8");
     assert_eq!(window["count"], 2);
     assert_eq!(window["sort"], "address");
-    assert_eq!(window["total"], 4);
+    assert_eq!(window["total"], 2);
     assert!(window.get("next").is_none());
+    let cut = project.get("from=0x0&limit=1");
+    assert_eq!(
+        (cut["count"].clone(), cut["total"].clone()),
+        (json!(1), json!(4))
+    );
+    assert!(cut.get("next").is_none());
 }
 
 /// A value the route cannot use is a 400 of the usual shape that says

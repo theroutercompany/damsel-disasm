@@ -43,6 +43,25 @@ impl NavFunction {
     }
 }
 
+/// The order of a function listing. In name order the functions without a
+/// name are not listed: the order is that of the name index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionOrder {
+    /// By address, then source.
+    Address,
+    /// By name (bytes of the UTF-8 text), then address, then source.
+    Name,
+}
+
+/// The place of one row of a function listing: what a page that follows
+/// it is asked for by. `name` is the row's name; a name order lists
+/// named functions only, so it is set there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionPosition {
+    pub cursor: FunctionCursor,
+    pub name: Option<String>,
+}
+
 /// The target of a cross reference: an address, or a key that is not one
 /// (an import name, a register).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,6 +303,129 @@ impl Nav {
         let rows =
             statement.query_map(params![name, addr, source, sql_limit(limit)], function_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Functions in name order whose name contains `name_contains` (every
+    /// named function when `None`): up to `limit` after the `(name,
+    /// position)` of the last row of the page before. The filter is the
+    /// one of [`Nav::functions`]: case-sensitive, and an unnamed function
+    /// never matches.
+    pub fn functions_by_name_containing(
+        &self,
+        after: Option<(&str, FunctionCursor)>,
+        name_contains: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<NavFunction>, StoreError> {
+        let Some(text) = name_contains else {
+            return self.functions_by_name(after, limit);
+        };
+        if has_nul(text) {
+            return Ok(Vec::new());
+        }
+        let (name, addr, source) = match after {
+            Some((name, cursor)) => (
+                Some(name),
+                Some(key_of(cursor.address)),
+                Some(cursor.source_id),
+            ),
+            None => (None, None, None),
+        };
+        let seek = if after.is_some() {
+            "(f.name, f.addr, f.source_id) > (?1, ?2, ?3)"
+        } else {
+            "?1 IS NULL AND ?2 IS NULL AND ?3 IS NULL"
+        };
+        let limit = sql_limit(limit);
+        let (clause, query) = contains_clause(text, "f.name", "f.name_id", 5, 6);
+        let sql = format!(
+            "SELECT {FUNCTION_COLUMNS} FROM nav_function f
+             WHERE {seek} AND {clause}
+             ORDER BY f.name, f.addr, f.source_id LIMIT ?4"
+        );
+        let mut values: Vec<&dyn ToSql> = vec![&name, &addr, &source, &limit, &text];
+        if let Some(query) = &query {
+            values.push(query);
+        }
+        let mut statement = self.conn.prepare_cached(&sql)?;
+        let rows = statement.query_map(values.as_slice(), function_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Number of functions that have a name, optionally only those whose
+    /// name contains `name_contains`: the length of a name-order listing.
+    pub fn named_function_count(&self, name_contains: Option<&str>) -> Result<u64, StoreError> {
+        match name_contains {
+            Some(text) => self.function_count(Some(text)),
+            None => {
+                let count: i64 = self.conn.query_row(
+                    "SELECT count(*) FROM nav_function WHERE name IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(count as u64)
+            }
+        }
+    }
+
+    /// The place of the row at `index` (from 0) of the listing of `order`
+    /// and `name_contains`, or `None` when the listing is shorter. The
+    /// page that starts after it is the one at `index + 1`, read by key:
+    /// a jump to a position without a walk over the pages before. Costs
+    /// a scan of the index up to the row, and reads no more than the
+    /// columns of the key.
+    pub fn function_position(
+        &self,
+        order: FunctionOrder,
+        name_contains: Option<&str>,
+        index: u64,
+    ) -> Result<Option<FunctionPosition>, StoreError> {
+        if name_contains.is_some_and(has_nul) {
+            return Ok(None);
+        }
+        // A position past what SQLite counts is past the end.
+        let Ok(skip) = i64::try_from(index) else {
+            return Ok(None);
+        };
+        let mut conditions = Vec::new();
+        let mut values: Vec<&dyn ToSql> = vec![&skip];
+        let fts;
+        if let Some(text) = &name_contains {
+            let (clause, query) = contains_clause(text, "f.name", "f.name_id", 2, 3);
+            conditions.push(clause);
+            values.push(text);
+            fts = query;
+            if let Some(query) = &fts {
+                values.push(query);
+            }
+        }
+        if order == FunctionOrder::Name && name_contains.is_none() {
+            conditions.push("f.name IS NOT NULL".to_string());
+        }
+        let filter = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conditions.join(" AND "))
+        };
+        let order_by = match order {
+            FunctionOrder::Address => "f.addr, f.source_id",
+            FunctionOrder::Name => "f.name, f.addr, f.source_id",
+        };
+        let sql = format!(
+            "SELECT f.addr, f.source_id, f.name FROM nav_function f
+             {filter} ORDER BY {order_by} LIMIT 1 OFFSET ?1"
+        );
+        let mut statement = self.conn.prepare_cached(&sql)?;
+        Ok(statement
+            .query_row(values.as_slice(), |row| {
+                Ok(FunctionPosition {
+                    cursor: FunctionCursor {
+                        address: address_of(row.get(0)?),
+                        source_id: row.get(1)?,
+                    },
+                    name: row.get(2)?,
+                })
+            })
+            .optional()?)
     }
 
     /// Number of functions, optionally only those whose name contains
