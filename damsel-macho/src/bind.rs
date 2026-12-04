@@ -28,16 +28,25 @@ const BIND_OPCODE_THREADED: u8 = 0xd0;
 const BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB: u8 = 0x00;
 const BIND_SYMBOL_FLAGS_WEAK_IMPORT: u8 = 0x1;
 
-/// The most binds read from the bind and lazy bind streams of one file.
+/// The absolute ceiling on the binds read from one file.
 ///
-/// A bind fills one pointer-sized slot of a data segment, and the largest
-/// real binaries have on the order of 10^5 of them. A repeat opcode can
-/// describe any number of binds in a few bytes, so the stream length does
-/// not bound the count; this limit does. The loader keeps one import
-/// (about 0.5 KiB with its two names, the bind record and the map entry
-/// it passes through) for each bind, so 2^18 binds cost about 130 MiB at
-/// the limit, and 2^20 would cost over 500 MiB.
-pub(crate) const MAX_BINDS: usize = 1 << 18;
+/// The limit for a file is `min(MAX_BINDS, slice_len / pointer_size)`, see
+/// [`bind_limit`]. A bind fills one pointer-sized slot of initialised
+/// data, so a file cannot hold more binds than it has pointer-sized
+/// slots, and a repeat opcode that describes more is malformed. This
+/// keeps the cost of a load growing with the size of the file, and a 50 KB
+/// file to about 6,000 binds. The ceiling covers the largest files.
+///
+/// Residual: at the ceiling (a file of 8 MiB or more) a load can cost
+/// about 0.5 KiB per bind, roughly 500 MiB, because the loader's import
+/// type owns its strings. Lowering that needs a change to the import
+/// type.
+pub(crate) const MAX_BINDS: usize = 1 << 20;
+
+/// The most binds read from the streams of a file of `slice_len` bytes.
+fn bind_limit(slice_len: usize, pointer_size: u64) -> usize {
+    MAX_BINDS.min(slice_len / (pointer_size as usize).max(1))
+}
 
 /// The most bytes of symbol and library names, counted once per bind, in
 /// the binds of one file. Each import owns a copy of its names, so a short
@@ -205,6 +214,8 @@ struct Place<'a, 'b> {
     name: &'static str,
     sequence: u64,
     pointer_size: u64,
+    /// The most binds for this file.
+    limit: usize,
     /// Bytes of names in the records so far.
     name_bytes: usize,
     libs: &'b [&'a str],
@@ -221,10 +232,13 @@ fn push<'a>(
     threaded: bool,
 ) -> Result<()> {
     let name = place.name;
-    if records.len() >= MAX_BINDS {
+    if records.len() >= place.limit {
         return Err(malformed(
             name,
-            &format!("more than {MAX_BINDS} binds, which is more than a file holds"),
+            &format!(
+                "more than {} binds, which is more than the file has room for",
+                place.limit
+            ),
         ));
     }
     let dylib = match state.special {
@@ -287,7 +301,7 @@ fn push<'a>(
 /// dependency does for a stream that is well formed: the same binds, in
 /// the same order, with the same fields. A bind that names a library or a
 /// segment the file does not have, an address sum that overflows, an operand
-/// past the end of the stream, or more than [`MAX_BINDS`] binds is an
+/// past the end of the stream, or more binds than [`bind_limit`] allows is an
 /// error.
 pub(crate) fn read_binds<'a>(
     bytes: &'a [u8],
@@ -302,6 +316,7 @@ pub(crate) fn read_binds<'a>(
         return Ok(records);
     };
     let mut name_bytes = 0;
+    let limit = bind_limit(bytes.len(), pointer_size);
     for (is_lazy, name, offset, size) in [
         (false, "bind", info.bind_off, info.bind_size),
         (true, "lazy bind", info.lazy_bind_off, info.lazy_bind_size),
@@ -325,6 +340,7 @@ pub(crate) fn read_binds<'a>(
             name,
             sequence: 0,
             pointer_size,
+            limit,
             name_bytes,
             libs,
             segments,
@@ -387,11 +403,11 @@ pub(crate) fn read_binds<'a>(
                     // bind lists its symbol and its slots stay unresolved.
                     if immediate == BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB {
                         let size = cursor.uleb()?;
-                        if size > MAX_BINDS as u64 {
+                        if size > limit as u64 {
                             return Err(malformed(
                                 name,
                                 &format!(
-                                    "a threaded ordinal table of {size} entries is more than a file holds"
+                                    "a threaded ordinal table of {size} entries is more than the file has room for"
                                 ),
                             ));
                         }
@@ -403,11 +419,11 @@ pub(crate) fn read_binds<'a>(
                     let skip = cursor.uleb()?;
                     let step = skip.wrapping_add(pointer_size);
                     // Stops at the limit and does not loop `count` times.
-                    if count > (MAX_BINDS - records.len()) as u64 {
+                    if count > limit.saturating_sub(records.len()) as u64 {
                         return Err(malformed(
                             name,
                             &format!(
-                                "a repeat describes {count} binds, which is more than a file holds"
+                                "a repeat describes {count} binds, which is more than the file has room for"
                             ),
                         ));
                     }

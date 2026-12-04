@@ -421,8 +421,9 @@ GitHub prerelease conventions:
   It reads the bind and lazy bind streams itself and returns an error
   for a bind that names a library or segment the file does not have, for
   a slot outside its segment, for an operand past the end of the
-  stream, and for more than 262,144 binds or 32 MiB of names. A library
-  ordinal keeps its full value, and the special ordinals (self, main
+  stream, for more binds than the file has pointer-sized slots for
+  (never more than 1,048,576), and for more than 32 MiB of names. A
+  library ordinal keeps its full value, and the special ordinals (self, main
   executable, flat lookup, weak lookup) name what they stand for, as in
   chained fixups. Threaded binds (`BIND_OPCODE_THREADED`, older arm64e
   files) list their symbol names as imports without a slot address; the
