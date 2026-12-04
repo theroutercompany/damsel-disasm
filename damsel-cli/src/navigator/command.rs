@@ -93,6 +93,13 @@ impl XrefKind {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PaneName(&'static str);
 
+impl Default for PaneName {
+    /// The first pane, the one the focus starts in.
+    fn default() -> PaneName {
+        PaneName(PaneName::ALL[0])
+    }
+}
+
 impl PaneName {
     /// Every pane, in the order `focus next` visits them.
     pub const ALL: [&'static str; 3] = ["navigator", "main", "side"];
