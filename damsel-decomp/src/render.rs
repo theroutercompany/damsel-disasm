@@ -40,7 +40,7 @@ pub struct ElidedInstruction {
     pub address: u64,
     pub mnemonic: String,
     /// Why it has no line: `pointer authentication`, `branch target
-    /// marker` or `no operation`.
+    /// marker`, `no operation` or `no modelled effect`.
     pub reason: String,
 }
 
@@ -56,7 +56,8 @@ fn elided_instructions(function: &IrFunction) -> Vec<ElidedInstruction> {
             reason: match mnemonic {
                 "bti" | "endbr64" => "branch target marker",
                 "nop" => "no operation",
-                _ => "pointer authentication",
+                m if m.starts_with("pac") || m.starts_with("aut") => "pointer authentication",
+                _ => "no modelled effect",
             }
             .to_string(),
         })
@@ -352,8 +353,8 @@ pub fn render_pseudocode_with_loops(
     // do-while when the code after the loop is the next block in the
     // listing. Any other jump to an address at or before the block it is
     // in is marked as a loop back.
-    // (first line of the block, its branch line, condition text, address)
-    let mut do_whiles: Vec<(usize, usize, String, u64)> = Vec::new();
+    // (first line of the block, its branch line, condition text)
+    let mut do_whiles: Vec<(usize, usize, String)> = Vec::new();
     for index in 0..pseudocode.lines.len() {
         let text = &pseudocode.lines[index].text;
         while started < block_starts.len() && block_starts[started].1 <= index {
@@ -395,7 +396,7 @@ pub fn render_pseudocode_with_loops(
             });
         match own_branch {
             Some(condition) if taken == block_address && next_in_listing == Some(fallthrough) => {
-                do_whiles.push((first_line, index, condition, block_address));
+                do_whiles.push((first_line, index, condition));
             }
             _ => {
                 pseudocode.lines[index].text = text.replace(
@@ -406,26 +407,30 @@ pub fn render_pseudocode_with_loops(
         }
     }
     if !do_whiles.is_empty() {
-        // Line of each `do {`, in rising order, with the block address.
-        let mut openings: Vec<(usize, u64)> = Vec::with_capacity(do_whiles.len());
-        for (first_line, branch_line, condition, block_address) in do_whiles {
+        // Line of each `do {`, in rising order, with the instruction of
+        // the branch that closes the loop.
+        let mut openings: Vec<(usize, Vec<u64>)> = Vec::with_capacity(do_whiles.len());
+        for (first_line, branch_line, condition) in do_whiles {
             pseudocode.lines[branch_line].text = format!("}} while ({condition});");
             for line in &mut pseudocode.lines[first_line..branch_line] {
                 line.indent += 1;
             }
-            openings.push((first_line, block_address));
+            openings.push((
+                first_line,
+                pseudocode.lines[branch_line].source_addresses.clone(),
+            ));
         }
         // One pass puts every `do {` line in.
         let old_lines = std::mem::take(&mut pseudocode.lines);
         let mut lines = Vec::with_capacity(old_lines.len() + openings.len());
         let mut next_opening = openings.iter().peekable();
         for (index, line) in old_lines.into_iter().enumerate() {
-            if let Some((_, block_address)) = next_opening.next_if(|(at, _)| *at == index) {
+            if let Some((_, source)) = next_opening.next_if(|(at, _)| *at == index) {
                 lines.push(PseudocodeLine {
                     id: String::new(),
                     indent: 1,
                     text: "do {".to_string(),
-                    source_addresses: vec![*block_address],
+                    source_addresses: source.clone(),
                     warnings: Vec::new(),
                 });
             }
@@ -438,7 +443,67 @@ pub fn render_pseudocode_with_loops(
         }
     }
     label_goto_targets(&mut pseudocode, &block_starts);
+    assign_line_ids(&mut pseudocode.lines, function.entry_address);
     pseudocode
+}
+
+/// The kind of a line, as far as an id is concerned: what the line is for,
+/// read from its text. Two lines of one kind that start at one address
+/// are told apart by their order.
+fn line_kind(text: &str) -> &'static str {
+    let text = text.trim();
+    if text == "}" {
+        "close"
+    } else if text == "} else {" {
+        "else"
+    } else if text.starts_with("} while") {
+        "while"
+    } else if text == "do {" {
+        "do"
+    } else if text.starts_with("if (") && text.ends_with('{') {
+        "if"
+    } else if text.starts_with("if (") {
+        "branch"
+    } else if text.starts_with("goto ") {
+        "goto"
+    } else if text == "return;" {
+        "return"
+    } else if text == "trap;" {
+        "trap"
+    } else if text.starts_with("/* terminator unknown") {
+        "unknown-end"
+    } else if text.starts_with("L_") && text.ends_with(':') {
+        "label"
+    } else {
+        "stmt"
+    }
+}
+
+/// Give every line its id: `<entry>.<first address>.<kind>.<n>`, all hex
+/// but the kind, where `n` counts the lines of that kind that start at
+/// that address, in order. A line with no address (the closing brace of
+/// the function) has `n<index>` in place of the address. The id is made
+/// of the function and what the line stands for, so it stays the same
+/// across renders and when other lines come or go; it never depends on
+/// hashing, iteration order or the machine.
+fn assign_line_ids(lines: &mut [PseudocodeLine], entry: u64) {
+    let mut seen: std::collections::BTreeMap<(String, &'static str), usize> = Default::default();
+    for (index, line) in lines.iter_mut().enumerate() {
+        let kind = if index == 0 {
+            "signature"
+        } else if line.indent == 0 && line.text == "}" {
+            "end"
+        } else {
+            line_kind(&line.text)
+        };
+        let anchor = match line.source_addresses.first() {
+            Some(address) => format!("{address:x}"),
+            None => format!("n{index}"),
+        };
+        let count = seen.entry((anchor.clone(), kind)).or_insert(0);
+        line.id = format!("{entry:x}.{anchor}.{kind}.{count}");
+        *count += 1;
+    }
 }
 
 /// Every address that follows `goto sub_` in `text`.
@@ -588,7 +653,7 @@ fn render_pseudocode_impl(
                     id: String::new(),
                     indent: 1,
                     text,
-                    source_addresses: vec![block.start_address],
+                    source_addresses: statement_source(statement, block.start_address),
                     warnings,
                 });
             }
@@ -604,9 +669,17 @@ fn render_pseudocode_impl(
                 id: String::new(),
                 indent: 1,
                 text: format!("if ({condition_text}) {{"),
-                source_addresses: vec![block.start_address],
+                source_addresses: terminator_source(block),
                 warnings: Vec::new(),
             });
+            // Each arm ends in a jump to the merge block, which has no line
+            // of its own: the line that closes the arm stands for it
+            // (`} else {` for the then arm, `}` for the else arm).
+            let arm_end = |arm_id: usize| {
+                crate::structure::block_by_id(function, arm_id)
+                    .and_then(|arm| arm.terminator_site)
+                    .map_or_else(|| terminator_source(block), |site| vec![site])
+            };
             for arm_id in [diamond.then_block, diamond.else_block] {
                 let is_else = arm_id == diamond.else_block;
                 if is_else {
@@ -614,7 +687,7 @@ fn render_pseudocode_impl(
                         id: String::new(),
                         indent: 1,
                         text: "} else {".to_string(),
-                        source_addresses: vec![block.start_address],
+                        source_addresses: arm_end(diamond.then_block),
                         warnings: Vec::new(),
                     });
                 }
@@ -628,18 +701,11 @@ fn render_pseudocode_impl(
                             continue;
                         }
                         let (text, warnings) = render_statement_at(statement, stale_before);
-                        let mut source = vec![arm.start_address];
-                        match statement {
-                            IrStatement::Call { site, .. } | IrStatement::Unknown { site, .. } => {
-                                source.push(*site)
-                            }
-                            _ => {}
-                        }
                         lines.push(PseudocodeLine {
                             id: String::new(),
                             indent: 2,
                             text,
-                            source_addresses: source,
+                            source_addresses: statement_source(statement, arm.start_address),
                             warnings,
                         });
                     }
@@ -649,7 +715,7 @@ fn render_pseudocode_impl(
                 id: String::new(),
                 indent: 1,
                 text: "}".to_string(),
-                source_addresses: vec![block.start_address],
+                source_addresses: arm_end(diamond.else_block),
                 warnings: Vec::new(),
             });
             // Both arms end in a jump to the merge block. When that
@@ -664,7 +730,7 @@ fn render_pseudocode_impl(
                     id: String::new(),
                     indent: 1,
                     text: format!("goto sub_{:x};", diamond.merge_address),
-                    source_addresses: vec![block.start_address],
+                    source_addresses: terminator_source(block),
                     warnings: Vec::new(),
                 });
             }
@@ -682,18 +748,11 @@ fn render_pseudocode_impl(
                 continue;
             }
             let (text, warnings) = render_statement_at(statement, stale_before);
-            let mut source = vec![block.start_address];
-            match statement {
-                IrStatement::Call { site, .. } | IrStatement::Unknown { site, .. } => {
-                    source.push(*site)
-                }
-                _ => {}
-            }
             lines.push(PseudocodeLine {
                 id: String::new(),
                 indent: 1,
                 text,
-                source_addresses: source,
+                source_addresses: statement_source(statement, block.start_address),
                 warnings,
             });
         }
@@ -703,7 +762,7 @@ fn render_pseudocode_impl(
                 id: String::new(),
                 indent: 1,
                 text,
-                source_addresses: vec![block.start_address],
+                source_addresses: terminator_source(block),
                 warnings,
             });
         }
@@ -724,6 +783,25 @@ fn render_pseudocode_impl(
         elided: elided_instructions(function),
     };
     (pseudocode, block_starts)
+}
+
+/// The instruction a statement was lifted from. IR stored before sites
+/// were recorded has 0 there; the line then names the block start.
+fn statement_source(statement: &IrStatement, block_start: u64) -> Vec<u64> {
+    let site = match statement {
+        IrStatement::Assign { site, .. }
+        | IrStatement::Load { site, .. }
+        | IrStatement::Store { site, .. }
+        | IrStatement::Call { site, .. }
+        | IrStatement::Unknown { site, .. } => *site,
+    };
+    vec![if site == 0 { block_start } else { site }]
+}
+
+/// The instruction that ends a block, or the block start when the IR has
+/// none (IR stored before sites were recorded).
+fn terminator_source(block: &crate::ir::IrBlock) -> Vec<u64> {
+    vec![block.terminator_site.unwrap_or(block.start_address)]
 }
 
 impl IrFunction {

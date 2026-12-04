@@ -482,12 +482,12 @@ fn x86_diamond() -> Function {
         Arch::X86_64,
         &[
             0x83, 0xff, 0x01, // 0x1000 cmp edi, 1
-            0x74, 0x0a, // 0x1003 je 0x100f
+            0x74, 0x07, // 0x1003 je 0x100c
             0xb8, 0x02, 0x00, 0x00, 0x00, // 0x1005 mov eax, 2
-            0xeb, 0x0a, // 0x100a jmp 0x1016
-            0xb8, 0x03, 0x00, 0x00, 0x00, // 0x100f mov eax, 3
-            0xeb, 0x00, // 0x1014 jmp 0x1016
-            0xc3, // 0x1016 ret
+            0xeb, 0x07, // 0x100a jmp 0x1013
+            0xb8, 0x03, 0x00, 0x00, 0x00, // 0x100c mov eax, 3
+            0xeb, 0x00, // 0x1011 jmp 0x1013
+            0xc3, // 0x1013 ret
         ],
         0x1000,
     )
@@ -519,11 +519,11 @@ fn if_else_lines_stand_for_their_branches() {
             x86_diamond(),
             0x1000,
             0x1003,
-            0x1014,
+            0x1011,
             0x100a,
-            ("eax = 0x3;", 0x100f),
+            ("eax = 0x3;", 0x100c),
             ("eax = 0x2;", 0x1005),
-            0x1016,
+            0x1013,
         ),
         (
             arm64_diamond(),
@@ -542,7 +542,11 @@ fn if_else_lines_stand_for_their_branches() {
             let found: Vec<&Vec<u64>> = pseudocode
                 .lines
                 .iter()
-                .filter(|line| line.text.trim().starts_with(needle))
+                .filter(|line| {
+                    let text = line.text.trim();
+                    line.indent > 0
+                        && (text == needle || (needle != "}" && text.starts_with(needle)))
+                })
                 .map(|line| &line.source_addresses)
                 .collect();
             assert_eq!(found.len(), 1, "`{needle}` in {text:#?}");
@@ -723,4 +727,103 @@ fn pseudocode_written_before_ids_still_reads() {
     let old: Pseudocode = serde_json::from_value(json).unwrap();
     assert_eq!(old.lines.len(), pseudocode.lines.len());
     assert!(old.lines.iter().all(|line| line.id.is_empty()));
+}
+
+// ---------------------------------------------------------------------------
+// Instructions with no statement of their own
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sme_moves_and_loads_without_a_register_destination_are_elided() {
+    // mov za0h.s[w12, 0], p0/m, z0.s ; ldr za[w12, 0], [x13] ; ret
+    let function = bytes_function(
+        "sme",
+        Arch::Arm64,
+        &[
+            [0x00, 0x00, 0x80, 0xc0],
+            [0xa0, 0x01, 0x00, 0xe1],
+            [0xc0, 0x03, 0x5f, 0xd6],
+        ]
+        .concat(),
+        0x1000,
+    );
+    let pseudocode = render(&function);
+    let elided: Vec<(u64, &str, &str)> = pseudocode
+        .elided
+        .iter()
+        .map(|entry| {
+            (
+                entry.address,
+                entry.mnemonic.as_str(),
+                entry.reason.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        elided,
+        [
+            (0x1000, "mov", "no modelled effect"),
+            (0x1004, "ldr", "no modelled effect")
+        ]
+    );
+    assert_eq!(only_line(&pseudocode, "return;"), [0x1008]);
+}
+
+/// Windows of random instruction words and bytes: whatever the decoder
+/// makes of them, every instruction is on a line or elided, no line names
+/// a foreign address, and the ids are unique.
+#[test]
+fn random_instruction_streams_are_covered() {
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut covered = 0usize;
+    for window in 0..400 {
+        let arm_bytes: Vec<u8> = (0..48)
+            .flat_map(|_| (next() as u32).to_le_bytes())
+            .collect();
+        let x86_bytes: Vec<u8> = (0..160).map(|_| next() as u8).collect();
+        for (arch, bytes) in [(Arch::Arm64, arm_bytes), (Arch::X86_64, x86_bytes)] {
+            let decoded = match arch {
+                Arch::Arm64 => damsel_core::decode_aarch64(&bytes, 0x1000, None),
+                Arch::X86_64 => damsel_core::decode_x86_64(&bytes, 0x1000, None),
+            };
+            let Ok(instructions) = decoded else { continue };
+            let function = Function {
+                label: format!("window {window}"),
+                arch,
+                instructions,
+            };
+            let pseudocode = render(&function);
+            let own: BTreeSet<u64> = function.instructions.iter().map(|i| i.address).collect();
+            let named: BTreeSet<u64> = pseudocode
+                .lines
+                .iter()
+                .flat_map(|line| line.source_addresses.iter().copied())
+                .chain(pseudocode.elided.iter().map(|entry| entry.address))
+                .collect();
+            for instruction in &function.instructions {
+                assert!(
+                    named.contains(&instruction.address),
+                    "window {window}: {:#x} {} is on no line: {:#?}",
+                    instruction.address,
+                    instruction.render(),
+                    listing(&pseudocode)
+                );
+            }
+            assert!(named.is_subset(&own), "window {window}: {named:x?}");
+            let ids: BTreeSet<&str> = pseudocode
+                .lines
+                .iter()
+                .map(|line| line.id.as_str())
+                .collect();
+            assert_eq!(ids.len(), pseudocode.lines.len(), "window {window}");
+            covered += function.instructions.len();
+        }
+    }
+    assert!(covered > 10_000, "{covered}");
 }

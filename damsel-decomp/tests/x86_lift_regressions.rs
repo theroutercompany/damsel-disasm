@@ -78,9 +78,52 @@ fn stack_slot(displacement: i64) -> IrExpr {
     }
 }
 
+/// The statement with the site of its instruction cleared: these cases
+/// pin what an instruction means; `statement_sites.rs` pins where it is.
+fn without_site(statement: IrStatement) -> IrStatement {
+    match statement {
+        IrStatement::Assign {
+            destination,
+            expression,
+            ..
+        } => IrStatement::Assign {
+            destination,
+            expression,
+            site: 0,
+        },
+        IrStatement::Load {
+            destination,
+            address,
+            access,
+            ..
+        } => IrStatement::Load {
+            destination,
+            address,
+            access,
+            site: 0,
+        },
+        IrStatement::Store {
+            address,
+            value,
+            access,
+            ..
+        } => IrStatement::Store {
+            address,
+            value,
+            access,
+            site: 0,
+        },
+        other => other,
+    }
+}
+
 fn assert_lifts_to(bytes: &[u8], expected: Vec<IrStatement>) {
     let function = lift(bytes);
-    assert_eq!(statements(&function), expected, "bytes {bytes:02x?}");
+    let lifted: Vec<IrStatement> = statements(&function)
+        .into_iter()
+        .map(without_site)
+        .collect();
+    assert_eq!(lifted, expected, "bytes {bytes:02x?}");
     assert_eq!(function.unknown_count, 0, "bytes {bytes:02x?}");
 }
 

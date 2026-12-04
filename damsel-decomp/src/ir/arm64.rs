@@ -195,6 +195,11 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                         expression: operand_expr(instruction.operands.get(1)),
                         site,
                     });
+                } else {
+                    // The destination is no register (an SME tile slice):
+                    // nothing is modelled, and the instruction is listed
+                    // as elided, not dropped.
+                    statements.push(super::elided_marker(&lower, site));
                 }
             }
             "stp" | "stp.nu" => {
@@ -334,6 +339,9 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                             site,
                         });
                     }
+                } else {
+                    // The destination is no register (an SME tile slice).
+                    statements.push(super::elided_marker(&lower, site));
                 }
             }
             "str" | "stur" | "strb" | "sturb" | "strh" | "sturh" | "stlr" | "stlrb" | "stlrh" => {
@@ -480,6 +488,11 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                         expression: operand_expr(instruction.operands.get(1)),
                         site,
                     });
+                } else {
+                    // The destination is no register (an SME tile slice):
+                    // nothing is modelled, and the instruction is listed
+                    // as elided, not dropped.
+                    statements.push(super::elided_marker(&lower, site));
                 }
             }
             "madd" | "msub" => {
