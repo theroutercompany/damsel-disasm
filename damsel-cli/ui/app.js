@@ -260,6 +260,7 @@ function syncWorkbenchState() {
   const selectedInstruction = state.disasm?.instructions?.[state.selectedInstructionIndex];
   elements.body.dataset.hasImage = state.imageId ? "true" : "false";
   elements.body.dataset.hasSelection = selectedInstruction ? "true" : "false";
+  syncMinimap();
 }
 
 // What the run button shows and does in a workbench phase, and whether the
@@ -304,6 +305,7 @@ function setWorkbenchPhase(phase) {
 // phase of each request that starts, and "idle" when the current one ends.
 function createRequestSlot(onPhase) {
   let current = null;
+  let currentPhase = null;
   return {
     // Run `work(request)` as the current request; `request` is its
     // AbortController. A request still in flight is aborted first, so
@@ -313,12 +315,14 @@ function createRequestSlot(onPhase) {
       current?.abort();
       const request = new AbortController();
       current = request;
+      currentPhase = phase;
       try {
         onPhase(phase);
         return await work(request);
       } finally {
         if (current === request) {
           current = null;
+          currentPhase = null;
           onPhase("idle");
         }
       }
@@ -326,6 +330,22 @@ function createRequestSlot(onPhase) {
     // The browser drops the request. The server is not told and may finish it.
     cancel() {
       current?.abort();
+    },
+    // The request in flight is dropped without a word when it is of `phase`
+    // (a decode that a place in the listing has superseded): it stops
+    // counting as the request the page waits for, so that nothing says it
+    // was cancelled, and the phase is "idle" at once. True if one was
+    // dropped.
+    drop(phase) {
+      if (current === null || currentPhase !== phase) {
+        return false;
+      }
+      const request = current;
+      current = null;
+      currentPhase = null;
+      request.abort();
+      onPhase("idle");
+      return true;
     },
     // False once a newer request has replaced `request`, or it has ended.
     isCurrent(request) {
@@ -357,6 +377,7 @@ function pulseSurface(node) {
 function updateFileSummary() {
   elements.stringsButton.hidden = state.project === null;
   elements.callsButton.hidden = state.project === null;
+  syncMinimap();
   const label = elements.fileSummary.querySelector(".summary-label");
   const value = elements.fileSummary.querySelector(".summary-value");
 
@@ -668,6 +689,7 @@ function forgetImage() {
   previews.clear();
   hidePreview();
   forgetSession(pageStorage("sessionStorage"));
+  forgetMinimap();
   populateSections();
   updateFileSummary();
   renderDisasm();
@@ -698,6 +720,7 @@ function adoptImage(image) {
   forgetCalls();
   forgetGraph();
   previews.clear();
+  forgetMinimap();
   populateSections();
   updateFileSummary();
   renderRecent();
@@ -1037,8 +1060,10 @@ async function runDisasm() {
     return false;
   }
 
-  const payload = await requests.run("decoding", (request) =>
-    exchange(
+  let sent = null;
+  const payload = await requests.run("decoding", (request) => {
+    sent = request;
+    return exchange(
       request,
       `/api/images/${state.imageId}/disasm`,
       {
@@ -1049,9 +1074,11 @@ async function runDisasm() {
         body: JSON.stringify(buildDisasmRequest()),
       },
       { action: "disasm", fileName: state.fileName },
-    ),
-  );
-  if (payload === null) {
+    );
+  });
+  // An answer that was dropped or replaced while it came (a row of the
+  // listing was chosen since) must not replace the listing.
+  if (payload === null || sent?.signal.aborted) {
     return false;
   }
 
@@ -1293,6 +1320,7 @@ function renderDisasm() {
     }
 
     const row = document.createElement("tr");
+    row.dataset.index = String(index);
     row.classList.toggle("is-selected", index === state.selectedInstructionIndex);
     row.classList.toggle("is-bookmarked", bookmarked.has(rowAddress));
     row.addEventListener("click", (event) => {
@@ -2260,14 +2288,16 @@ function createNavigator(win, onLocation) {
   });
   return {
     current,
-    visit(address) {
+    // With `replace`, the place takes the entry the page is on instead of
+    // a new one: the steps of one drag make one entry.
+    visit(address, replace = false) {
       const place = normalAddress(address);
       const now = current();
       if (place === null || place === now) {
         return;
       }
       const url = win.location.pathname + win.location.search + formatLocationHash(place);
-      if (now === null) {
+      if (now === null || replace) {
         // The entry the page was opened with has no place yet.
         win.history.replaceState({ address: place }, "", url);
       } else {
@@ -2432,6 +2462,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   density: "comfortable",
   hex: false,
   pseudocode: false,
+  minimap: true,
 });
 
 // The stored fields that take one value of a list.
@@ -2449,7 +2480,7 @@ function loadSettings(storage) {
   if (stored === null || typeof stored !== "object" || Array.isArray(stored)) {
     return settings;
   }
-  for (const key of ["annotations", "valueFlow", "analysis", "hex", "pseudocode"]) {
+  for (const key of ["annotations", "valueFlow", "analysis", "hex", "pseudocode", "minimap"]) {
     if (typeof stored[key] === "boolean") {
       settings[key] = stored[key];
     }
@@ -2477,6 +2508,7 @@ function saveSettings(storage, settings) {
     density,
     hex,
     pseudocode,
+    minimap,
   } = settings;
   writeStored(storage, "damsel-settings", {
     annotations,
@@ -2489,6 +2521,7 @@ function saveSettings(storage, settings) {
     density,
     hex,
     pseudocode,
+    minimap,
   });
 }
 
@@ -4447,6 +4480,15 @@ const SHORTCUTS = [
     run: () => togglePseudocode(),
   },
   {
+    action: "minimap",
+    match: [{ key: "m" }],
+    title: "Show or hide the minimap",
+    description:
+      "Show or hide the strip beside the listing that maps the section of the selected row (project only)",
+    available: needsProject,
+    run: () => toggleMinimap(),
+  },
+  {
     action: "next-function",
     match: [{ key: "]" }],
     title: "Next function start",
@@ -5014,13 +5056,14 @@ function installEventHandlers() {
   installPaletteHandlers();
   elements.hexButton.addEventListener("click", toggleHex);
   installPseudocodeHandlers();
+  installMinimapHandlers();
   installGraphHandlers();
 }
 
 // The elements that take Space themselves: on them it presses, selects or
 // types, and never toggles the bookmark of the listing's row.
 const SPACE_KEEPERS =
-  "button, a, input, select, summary, [role='button'], [role='listbox'], [role='tree']";
+  "button, a, input, select, summary, [role='button'], [role='listbox'], [role='tree'], [role='slider']";
 
 // `window.localStorage` and `window.sessionStorage` can throw on access.
 function pageStorage(name) {
@@ -5045,6 +5088,11 @@ function isTextEntry(target) {
 }
 
 function selectInstruction(index) {
+  // A row of the listing drawn now is the place asked for last: a decode
+  // still on its way (an earlier jump) must not replace the listing and
+  // the cursor afterwards. It ends without a banner; nothing was cancelled
+  // by the reader.
+  requests.drop("decoding");
   state.selectedInstructionIndex = index;
   renderDisasm();
   renderInspector();
@@ -5073,6 +5121,7 @@ function applySettings(settings) {
     density: settings.density,
     hex: settings.hex,
     pseudocode: settings.pseudocode,
+    minimap: settings.minimap,
   };
   elements.themeSelect.value = settings.theme;
   elements.fontSizeSelect.value = String(settings.fontSize);
@@ -9614,7 +9663,7 @@ function recordPlace() {
   if (address === null) {
     return;
   }
-  places.visit(address);
+  places.visit(address, minimapLanding(address));
   state.pendingLocation = null;
   state.recent = recordRecent(state.recent, {
     address,
@@ -9654,6 +9703,7 @@ function toggleSelectedBookmark() {
 }
 
 function renderBookmarks() {
+  syncMinimap();
   elements.bookmarkSection.hidden = state.bookmarks.length === 0;
   elements.bookmarkList.replaceChildren(
     ...state.bookmarks.map((mark) => {
@@ -9813,6 +9863,7 @@ function cancelLayers() {
   elements.copyMenu.hidden = true;
   closeSettings();
   hidePreview();
+  minimapEndDrag();
   if (state.highlight !== null) {
     state.highlight = null;
     renderDisasm();
@@ -9984,6 +10035,1373 @@ async function restorePlace() {
   await jumpToAddress(place);
 }
 
+// --- The minimap.
+
+// A strip beside the listing that shows the section of the selected row
+// from the coverage route: how much of each stretch of the section the
+// functions cover, where the strings and the much-referenced addresses
+// are, and where the reader is (the rows in view, the cursor, the
+// bookmarks). A click or a drag on it goes to that address.
+//
+// The strip is two canvases and no element for each bucket: a section is
+// cut into as many buckets as the strip has pixels to spare, up to 4096,
+// and that many elements would cost more to lay out than the whole
+// listing. One canvas holds the numbers of the route and is drawn when an
+// answer, the size or the theme changes; the other holds the marks and is
+// drawn again when the page scrolls or the cursor moves. What a screen
+// reader or a keyboard sees is the one element around them (a slider
+// whose value is the bucket in focus and whose text is the words for it).
+//
+// The pure helpers come first, then the page's own part.
+
+const MINIMAP_PIXELS_PER_BUCKET = 4;
+const MINIMAP_MAX_BUCKETS = 4096;
+// Answers kept, by section and count: enough to go back and forth
+// between a few sections and a resize without asking again.
+const MINIMAP_HELD = 6;
+// The wait after the strip's size stops changing, before the server is
+// asked for the new count.
+const MINIMAP_SETTLE_MS = 250;
+// The wait before a section or a count that is not held is asked for.
+const MINIMAP_ASK_MS = 120;
+// A drag goes to a new address at most this often, and at the end.
+const MINIMAP_DRAG_GAP_MS = 250;
+// How long a drag's history entry stays open after the pointer is up, for
+// the answer still on its way.
+const MINIMAP_DRAG_GRACE_MS = 4000;
+
+// Buckets to ask for a strip `height` pixels high: one for each few
+// pixels, from 1 to the route's most. Null when the strip has no height.
+function minimapBucketCount(height) {
+  if (typeof height !== "number" || !Number.isFinite(height) || height <= 0) {
+    return null;
+  }
+  return Math.min(
+    MINIMAP_MAX_BUCKETS,
+    Math.max(1, Math.floor(height / MINIMAP_PIXELS_PER_BUCKET)),
+  );
+}
+
+// The route's address for a section cut into `buckets`, or, with no
+// section, for the list of the sections.
+function minimapUrl(project, section, buckets) {
+  const base = `/api/projects/${encodeURIComponent(project)}/coverage`;
+  return section === null
+    ? base
+    : `${base}?section=${encodeURIComponent(section)}&buckets=${buckets}`;
+}
+
+function minimapAddress(value) {
+  return typeof value === "string" && /^0x[0-9a-f]+$/i.test(value) ? addressBigInt(value) : null;
+}
+
+function minimapNumber(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+// The answer of the route for one section as the page uses it, with the
+// addresses as BigInt, or null if it is not an answer the page can draw.
+function minimapAnswer(payload) {
+  const section = payload?.section;
+  if (section === null || typeof section !== "object" || typeof section.name !== "string") {
+    return null;
+  }
+  const start = minimapAddress(section.start);
+  const end = minimapAddress(section.end);
+  const width = minimapNumber(payload.bucket_bytes);
+  if (
+    start === null ||
+    end === null ||
+    end < start ||
+    width === null ||
+    !Array.isArray(payload.buckets) ||
+    payload.buckets.length > MINIMAP_MAX_BUCKETS ||
+    (payload.buckets.length > 0 && width === 0)
+  ) {
+    return null;
+  }
+  const buckets = [];
+  for (const entry of payload.buckets) {
+    const from = minimapAddress(entry?.start);
+    const to = minimapAddress(entry?.end);
+    const counts = [
+      entry?.functions,
+      entry?.function_bytes,
+      entry?.estimated_bytes,
+      entry?.xref_targets,
+      entry?.strings,
+    ].map(minimapNumber);
+    if (from === null || to === null || to <= from || counts.includes(null)) {
+      return null;
+    }
+    buckets.push({
+      start: from,
+      end: to,
+      functions: counts[0],
+      functionBytes: counts[1],
+      estimatedBytes: counts[2],
+      xrefTargets: counts[3],
+      strings: counts[4],
+    });
+  }
+  return { name: section.name, start, end, bucketBytes: BigInt(width), buckets };
+}
+
+// The sections of the route's list: `{ name, start, end }`. An entry that
+// is not one is left out.
+function minimapSections(payload) {
+  const list = [];
+  for (const entry of Array.isArray(payload?.sections) ? payload.sections : []) {
+    const start = minimapAddress(entry?.start);
+    const end = minimapAddress(entry?.end);
+    if (typeof entry?.name === "string" && start !== null && end !== null && end >= start) {
+      list.push({ name: entry.name, start, end });
+    }
+  }
+  return list;
+}
+
+// The name of the first section of `list` that holds `address`, or null.
+function minimapSectionAt(list, address) {
+  const at = addressBigInt(address);
+  if (at === null || !Array.isArray(list)) {
+    return null;
+  }
+  return list.find((section) => at >= section.start && at < section.end)?.name ?? null;
+}
+
+// The geometry of an answer: the section's range, the width of a bucket
+// and how many there are. Null for a section with no bytes.
+function minimapLayout(answer) {
+  if (
+    !answer ||
+    answer.bucketBytes <= 0n ||
+    answer.end <= answer.start ||
+    answer.buckets.length === 0
+  ) {
+    return null;
+  }
+  return {
+    start: answer.start,
+    end: answer.end,
+    bucketBytes: answer.bucketBytes,
+    count: answer.buckets.length,
+  };
+}
+
+// The bucket that holds `address`, or null outside the section.
+function minimapBucketOf(layout, address) {
+  const at = addressBigInt(address);
+  if (!layout || at === null || at < layout.start || at >= layout.end) {
+    return null;
+  }
+  return Math.min(Number((at - layout.start) / layout.bucketBytes), layout.count - 1);
+}
+
+// The first address of bucket `index`, and the first one after it (the
+// end of the last bucket is the end of the section).
+function minimapBucketStart(layout, index) {
+  if (!layout || !Number.isInteger(index) || index < 0 || index >= layout.count) {
+    return null;
+  }
+  return layout.start + BigInt(index) * layout.bucketBytes;
+}
+
+function minimapBucketEnd(layout, index) {
+  const start = minimapBucketStart(layout, index);
+  if (start === null) {
+    return null;
+  }
+  const end = start + layout.bucketBytes;
+  return end < layout.end ? end : layout.end;
+}
+
+// A strip of `height` pixels shows the section from its first byte at the
+// top to its end at the bottom. Pixel row `row` is the address at its top
+// edge, and a bucket is drawn on the rows from `minimapPixelOf` of its
+// start to that of its end, so a row inside a bucket always gives an
+// address inside it.
+function minimapAddressAt(layout, row, height) {
+  if (!layout || !Number.isInteger(height) || height <= 0 || !Number.isFinite(row)) {
+    return null;
+  }
+  const pixel = Math.min(Math.max(Math.floor(row), 0), height - 1);
+  const size = layout.end - layout.start;
+  return `0x${(layout.start + (BigInt(pixel) * size) / BigInt(height)).toString(16)}`;
+}
+
+// Where a click or a key on the strip lands. A pixel gives any byte of its
+// bucket, and a listing that starts in the middle of an instruction decodes
+// as data. So: the place of `known` ("0x..." addresses of rows of the
+// listing and starts of functions, whatever the page holds) nearest to the
+// address inside its bucket (the lower one on a tie); else, on arm64 and
+// arm64e, the address aligned down to 4 from the start of the section (never
+// below it); else, on x86_64 where any byte can start an instruction, and
+// when the architecture or the address is not known, the address as it came.
+function minimapSnap({ address, layout, architecture, known = [] }) {
+  const at = addressBigInt(address);
+  const index = minimapBucketOf(layout, address);
+  if (at === null || index === null) {
+    return address;
+  }
+  const low = minimapBucketStart(layout, index);
+  const high = minimapBucketEnd(layout, index);
+  let best = null;
+  for (const entry of Array.isArray(known) ? known : []) {
+    const place = addressBigInt(entry);
+    if (place === null || place < low || place >= high) {
+      continue;
+    }
+    const gap = place > at ? place - at : at - place;
+    if (best === null || gap < best.gap || (gap === best.gap && place < best.place)) {
+      best = { place, gap };
+    }
+  }
+  if (best !== null) {
+    return `0x${best.place.toString(16)}`;
+  }
+  if (architecture === "arm64" || architecture === "arm64e") {
+    return `0x${(at - ((at - layout.start) % 4n)).toString(16)}`;
+  }
+  return address;
+}
+
+// The first pixel row of a strip of `height` rows that is at or past
+// `address`; the end of the section is row `height`. Null outside.
+function minimapPixelOf(layout, address, height) {
+  const at = addressBigInt(address);
+  if (
+    !layout ||
+    at === null ||
+    !Number.isInteger(height) ||
+    height <= 0 ||
+    at < layout.start ||
+    at > layout.end
+  ) {
+    return null;
+  }
+  const size = layout.end - layout.start;
+  return Number(((at - layout.start) * BigInt(height) + size - 1n) / size);
+}
+
+// The rows to mark on a strip of `height` rows: `window` is the stretch of
+// addresses in view (`from` up to, not including, `to`), `cursor` an
+// address, `bookmarks` addresses. Each is a pixel row, or for the window
+// `{ top, bottom }` (at least one row); what is outside the section has no
+// mark, and a window is cut at the ends. Bookmarks that share a row are one
+// mark, in order from the top.
+function minimapMarks({ layout, height, window = null, cursor = null, bookmarks = [] }) {
+  const none = { window: null, cursor: null, bookmarks: [] };
+  if (!layout || !Number.isInteger(height) || height <= 0) {
+    return none;
+  }
+  const size = layout.end - layout.start;
+  const rowOf = (value) => {
+    const at = addressBigInt(value);
+    if (at === null || at < layout.start || at >= layout.end) {
+      return null;
+    }
+    return Math.min(Number(((at - layout.start) * BigInt(height)) / size), height - 1);
+  };
+  let band = null;
+  const from = addressBigInt(window?.from);
+  const to = addressBigInt(window?.to);
+  if (from !== null && to !== null && from < layout.end && (to > layout.start || from >= layout.start)) {
+    const low = from > layout.start ? from : layout.start;
+    const stop = to > from ? to : from;
+    const high = stop < layout.end ? stop : layout.end;
+    const top = Math.min(Number(((low - layout.start) * BigInt(height)) / size), height - 1);
+    const bottom = Math.min(
+      Math.max(minimapPixelOf(layout, high, height), top + 1),
+      height,
+    );
+    band = { top, bottom };
+  }
+  const rows = new Set();
+  for (const mark of Array.isArray(bookmarks) ? bookmarks : []) {
+    const row = rowOf(mark);
+    if (row !== null) {
+      rows.add(row);
+    }
+  }
+  return {
+    window: band,
+    cursor: rowOf(cursor),
+    bookmarks: [...rows].sort((a, b) => a - b),
+  };
+}
+
+// How a bucket is shaded: `kind` is "empty" with no byte covered by a
+// function, "estimated" when half or more of the covered bytes rest on the
+// next function start alone, else "known"; `known` and `estimated` are the
+// parts of the bucket (0 to 1) covered by each sort, which together are the
+// share a function covers. `span` is the width of the bucket in bytes.
+function minimapShade(bucket, span) {
+  const width = Number(span);
+  const covered = bucket?.functionBytes ?? 0;
+  if (!(covered > 0) || !(width > 0)) {
+    return { kind: "empty", known: 0, estimated: 0 };
+  }
+  const guess = Math.min(Math.max(bucket.estimatedBytes ?? 0, 0), covered);
+  const known = Math.min((covered - guess) / width, 1);
+  const estimated = Math.min(guess / width, 1 - known);
+  return { kind: guess * 2 >= covered ? "estimated" : "known", known, estimated };
+}
+
+function minimapPlural(count, one, many) {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+// What a bucket holds, in words, for the tooltip and for a screen reader:
+// where it is, then the numbers of the route. `index` counts from 0.
+function minimapWords(name, layout, index, bucket) {
+  const start = minimapBucketStart(layout, index);
+  const end = minimapBucketEnd(layout, index);
+  if (start === null || !bucket) {
+    return "";
+  }
+  const span = Number(end - start);
+  const where =
+    `${name}, bucket ${index + 1} of ${layout.count}: 0x${start.toString(16)} up to ` +
+    `0x${end.toString(16)}, ${minimapPlural(span, "byte", "bytes")}.`;
+  const functions =
+    bucket.functions === 0
+      ? "No function starts here."
+      : `${minimapPlural(bucket.functions, "function starts", "functions start")} here.`;
+  let covered = "No byte is covered by a function.";
+  if (bucket.functionBytes > 0) {
+    const guess =
+      bucket.estimatedBytes > 0
+        ? `, ${bucket.estimatedBytes} of them estimated from the next function start`
+        : "";
+    covered = `Functions cover ${bucket.functionBytes} of ${minimapPlural(span, "byte", "bytes")}${guess}.`;
+  }
+  const targets =
+    bucket.xrefTargets === 0
+      ? "No reference target."
+      : `${minimapPlural(bucket.xrefTargets, "reference target", "reference targets")}.`;
+  const strings =
+    bucket.strings === 0 ? "No string." : `${minimapPlural(bucket.strings, "string", "strings")}.`;
+  return [where, functions, covered, targets, strings].join(" ");
+}
+
+// What a key does on the strip: `{ index, go }` for the bucket to be in
+// focus next and whether to go there, or null for a key the strip does not
+// take. `index` is the bucket now in focus, or null when none is yet.
+function minimapKeyStep(key, index, count) {
+  if (!Number.isInteger(count) || count <= 0) {
+    return null;
+  }
+  const page = Math.max(1, Math.round(count / 10));
+  const moves = {
+    ArrowDown: 1,
+    ArrowRight: 1,
+    ArrowUp: -1,
+    ArrowLeft: -1,
+    PageDown: page,
+    PageUp: -page,
+  };
+  const clamp = (value) => Math.min(Math.max(value, 0), count - 1);
+  if (key === "Home") {
+    return { index: 0, go: false };
+  }
+  if (key === "End") {
+    return { index: count - 1, go: false };
+  }
+  if (key === "Enter") {
+    return index === null ? null : { index: clamp(index), go: true };
+  }
+  if (!Object.hasOwn(moves, key)) {
+    return null;
+  }
+  if (index === null) {
+    return { index: moves[key] > 0 ? 0 : count - 1, go: false };
+  }
+  return { index: clamp(index + moves[key]), go: false };
+}
+
+// The rows of a list of `count` that show in `clip` (`{ top, bottom }`),
+// as `{ first, last }`, or null. `rectOf(index)` is the row's rectangle;
+// the rows run down the page, so two searches find the ends and only the
+// rows they look at are measured.
+function minimapVisibleRange(count, rectOf, clip) {
+  if (!(count > 0) || !(clip.bottom > clip.top)) {
+    return null;
+  }
+  let low = 0;
+  let high = count;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (rectOf(middle).bottom > clip.top) {
+      high = middle;
+    } else {
+      low = middle + 1;
+    }
+  }
+  const first = low;
+  if (first >= count || rectOf(first).top >= clip.bottom) {
+    return null;
+  }
+  high = count;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (rectOf(middle).top < clip.bottom) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  return { first, last: low - 1 };
+}
+
+function minimapCacheKey(project, section, count) {
+  return JSON.stringify([project, section, count]);
+}
+
+// The last `limit` answers used, by key; the one used longest ago goes.
+function createMinimapCache(limit) {
+  const bound = Math.max(1, Math.floor(limit) || 1);
+  const held = new Map();
+  return {
+    get size() {
+      return held.size;
+    },
+    get(key) {
+      if (!held.has(key)) {
+        return undefined;
+      }
+      const value = held.get(key);
+      held.delete(key);
+      held.set(key, value);
+      return value;
+    },
+    set(key, value) {
+      held.delete(key);
+      held.set(key, value);
+      while (held.size > bound) {
+        held.delete(held.keys().next().value);
+      }
+    },
+    clear() {
+      held.clear();
+    },
+  };
+}
+
+// The one request that counts: a new `begin()` aborts the one before, so
+// an answer that comes late can tell that it is no longer wanted.
+function createMinimapLatest() {
+  let current = null;
+  return {
+    begin() {
+      current?.controller.abort();
+      const controller = new AbortController();
+      current = { controller, signal: controller.signal };
+      return current;
+    },
+    isCurrent(token) {
+      return token !== null && token === current;
+    },
+    cancel() {
+      current?.controller.abort();
+      current = null;
+    },
+  };
+}
+
+// What one drag does to the history: the first place it lands on is a new
+// entry (so that Back returns to where the drag began) and every later
+// place takes that entry, so that the whole drag is one. `clock()` gives
+// milliseconds; after `release()` the drag lives for a short while, for
+// the answer still on its way, and then it is over.
+function createDragHistory(clock) {
+  let made = false;
+  let until = Infinity;
+  const expired = () => clock() > until;
+  return {
+    replacing: () => !expired() && made,
+    // A step found its place in the listing and made the entry itself.
+    made() {
+      made = true;
+    },
+    // A place was landed on: true if it takes the entry the drag made.
+    landed() {
+      if (expired()) {
+        return false;
+      }
+      const replace = made;
+      made = true;
+      return replace;
+    },
+    release() {
+      until = clock() + MINIMAP_DRAG_GRACE_MS;
+    },
+    expired,
+  };
+}
+
+// Passes the places of a drag on to `go`: the first at once, then at most
+// one in each `gap` milliseconds (the latest one), and the last when the
+// drag ends. The clock and the timers are given, for the tests.
+function createDragStepper({ gap, now, schedule, cancel, go }) {
+  let sentAt = null;
+  let sent = null;
+  let latest = null;
+  let timer = null;
+  const send = (address) => {
+    sentAt = now();
+    sent = address;
+    go(address);
+  };
+  return {
+    move(address) {
+      latest = address;
+      const wait = sentAt === null ? 0 : sentAt + gap - now();
+      if (wait <= 0) {
+        if (timer !== null) {
+          cancel(timer);
+          timer = null;
+        }
+        if (address !== sent) {
+          send(address);
+        }
+      } else if (timer === null) {
+        timer = schedule(() => {
+          timer = null;
+          if (latest !== sent) {
+            send(latest);
+          }
+        }, wait);
+      }
+    },
+    end() {
+      if (timer !== null) {
+        cancel(timer);
+        timer = null;
+      }
+      if (latest !== null && latest !== sent) {
+        send(latest);
+      }
+    },
+  };
+}
+
+// The page's part: what the strip holds, and how it is drawn, kept up to
+// date and driven by the pointer and the keys.
+
+const MINIMAP_BODY_X = 7;
+
+const minimap = {
+  // The section asked about (null if none holds the selected row), the
+  // bucket count last asked for, and the key of the last request, so
+  // that the same one is not made twice.
+  section: null,
+  asked: null,
+  // The strip's height when the count was last chosen. A resize changes
+  // it only after it has settled.
+  height: 0,
+  answer: null,
+  layout: null,
+  message: "",
+  held: createMinimapCache(MINIMAP_HELD),
+  latest: createMinimapLatest(),
+  // The sections of the project, for a row that the page's own list of
+  // sections does not place: `{ project, list }`, the list null until read.
+  ranges: null,
+  pageSections: null,
+  // The bucket in keyboard focus and the one under the pointer.
+  probe: null,
+  hover: null,
+  drag: null,
+  frame: 0,
+  settle: 0,
+  waiting: 0,
+  // What the number layer was last drawn from; see `minimapDrawData`.
+  drawn: null,
+  hatch: null,
+};
+
+if (inPage) {
+  Object.assign(elements, {
+    minimap: document.getElementById("minimap"),
+    minimapStrip: document.getElementById("minimap-strip"),
+    minimapData: document.getElementById("minimap-data"),
+    minimapMarks: document.getElementById("minimap-marks"),
+    minimapTip: document.getElementById("minimap-tip"),
+    minimapTipWords: document.getElementById("minimap-tip-words"),
+    minimapShell: document.querySelector(".table-shell"),
+  });
+}
+
+// True when the strip is to show: there is a project, its file is the one
+// loaded, a row is selected and the reader has not hidden the strip.
+function minimapWanted() {
+  return (
+    Boolean(state.view?.minimap) &&
+    projectShown() &&
+    Boolean(state.disasm?.instructions?.[state.selectedInstructionIndex])
+  );
+}
+
+// The strip is drawn again soon, once for any number of calls before then.
+function syncMinimap() {
+  if (!inPage || minimap.frame !== 0) {
+    return;
+  }
+  minimap.frame = window.requestAnimationFrame(minimapFrame);
+}
+
+// The file or the project of the page changed: nothing held is of the new
+// one, and a request or a drag still going must not act on it.
+function forgetMinimap() {
+  if (!inPage) {
+    return;
+  }
+  minimap.latest.cancel();
+  minimap.held.clear();
+  if (minimap.drag !== null) {
+    minimap.drag.dead = true;
+  }
+  Object.assign(minimap, {
+    section: null,
+    asked: null,
+    answer: null,
+    layout: null,
+    message: "",
+    ranges: null,
+    probe: null,
+    hover: null,
+    drag: null,
+    drawn: null,
+  });
+  hideMinimapTip();
+  syncMinimap();
+}
+
+// The key `m` or the command: shows or hides the strip, and remembers it.
+function toggleMinimap() {
+  if (!projectShown()) {
+    setBanner(needsProject(commandContext()) ?? "", "info");
+    return;
+  }
+  state.view = { ...state.view, minimap: !state.view.minimap };
+  saveSettings(pageStorage("localStorage"), currentSettings());
+  if (state.view.minimap && !minimapWanted()) {
+    setBanner("The minimap shows once a row of the listing is selected.", "info");
+  }
+  syncMinimap();
+}
+
+// The visible window of the listing as `{ from, to }` addresses (`to` is
+// past the last row in view), or null.
+function minimapWindow() {
+  const rows = elements.instructionRows.querySelectorAll("tr[data-index]");
+  const instructions = state.disasm?.instructions;
+  if (rows.length === 0 || !Array.isArray(instructions)) {
+    return null;
+  }
+  const clip = { top: 0, bottom: window.innerHeight };
+  const shell = elements.minimapShell.getBoundingClientRect();
+  clip.top = Math.max(clip.top, shell.top);
+  clip.bottom = Math.min(clip.bottom, shell.bottom);
+  // The header of the table stays at the top and covers the rows under it.
+  const head = elements.minimapShell.querySelector("thead");
+  if (head) {
+    clip.top = Math.max(clip.top, head.getBoundingClientRect().bottom);
+  }
+  const range = minimapVisibleRange(rows.length, (index) => rows[index].getBoundingClientRect(), clip);
+  if (range === null) {
+    return null;
+  }
+  const at = (row) => addressBigInt(formatAddress(instructions[Number(row.dataset.index)]?.address));
+  const from = at(rows[range.first]);
+  const last = at(rows[range.last]);
+  return from === null || last === null ? null : { from, to: last + 1n };
+}
+
+// The sections of the loaded file as the page holds them (`state.sections`),
+// as ranges for `minimapSectionAt`; made again only when the file changes.
+function minimapPageSections() {
+  if (minimap.pageSections?.source !== state.sections) {
+    minimap.pageSections = {
+      source: state.sections,
+      list: state.sections.flatMap((section) => {
+        const start = addressBigInt(formatAddress(section?.address));
+        const size = addressBigInt(formatAddress(section?.size));
+        return typeof section?.name === "string" && start !== null && size !== null
+          ? [{ name: section.name, start, end: start + size }]
+          : [];
+      }),
+    };
+  }
+  return minimap.pageSections.list;
+}
+
+// Reads the sections of the project once, for a row that the page's list
+// of sections does not place, and draws again with them.
+async function minimapLoadRanges(project) {
+  const ranges = { project, list: null };
+  minimap.ranges = ranges;
+  let list = [];
+  try {
+    const response = await apiFetch(minimapUrl(project, null, null));
+    if (response.ok) {
+      list = minimapSections(await response.json());
+    }
+  } catch (error) {
+    // The row then has no section.
+  }
+  if (minimap.ranges === ranges) {
+    ranges.list = list;
+    syncMinimap();
+  }
+}
+
+// Where the strip is: at the right edge of the listing, as high as the
+// window shows the listing, and as tall as the window allows. The page
+// scrolls and the strip stays in view, so it is placed from the listing's
+// rectangle each time (the listing's own frame cuts off a sticky strip).
+function minimapPlace() {
+  const strip = elements.minimapStrip;
+  const pane = elements.listingPane.getBoundingClientRect();
+  const shell = elements.minimapShell.getBoundingClientRect();
+  // The pane moves two pixels for a moment after each decode (a pulse);
+  // the strip stays where the pane rests.
+  const lift = new DOMMatrix(window.getComputedStyle(elements.listingPane).transform).f;
+  const height = strip.offsetHeight;
+  const gap = 12;
+  const rest = shell.top - lift;
+  const top = Math.max(Math.min(Math.max(rest + 8, gap), pane.bottom - lift - gap - height), gap);
+  const inView = pane.bottom > height / 2 && rest < window.innerHeight - 48;
+  elements.minimap.style.left = `${Math.round(pane.right - strip.offsetWidth - 6)}px`;
+  elements.minimap.style.top = `${Math.round(top)}px`;
+  elements.minimap.style.visibility = inView ? "" : "hidden";
+}
+
+// Brings the strip up to date with the page: shown or hidden, the section
+// of the selected row, the request for it, and the drawing.
+function minimapFrame() {
+  minimap.frame = 0;
+  const wanted = minimapWanted();
+  elements.minimap.hidden = !wanted;
+  elements.body.dataset.minimap = wanted ? "on" : "off";
+  if (!wanted) {
+    minimap.latest.cancel();
+    minimap.asked = null;
+    minimap.height = 0;
+    minimap.hover = null;
+    minimap.probe = null;
+    hideMinimapTip();
+    if (elements.minimap.contains(document.activeElement)) {
+      document.activeElement.blur();
+    }
+    return;
+  }
+  minimapPlace();
+  const height = elements.minimapStrip.clientHeight;
+  if (minimap.height === 0 && height > 0) {
+    minimap.height = height;
+  } else if (height !== minimap.height) {
+    minimapSettleSoon();
+  }
+
+  // The section of the selected row: the page's own list of sections
+  // names it, as it does for the inspector's header; where that has none
+  // the project's list is asked.
+  const project = state.project.id;
+  const cursor = selectedRowAddress();
+  let name = minimapSectionAt(minimapPageSections(), cursor);
+  if (name === null) {
+    if (minimap.ranges?.project !== project) {
+      minimapLoadRanges(project);
+    }
+    name = minimapSectionAt(minimap.ranges?.list, cursor);
+  }
+  if (name !== minimap.section) {
+    minimap.latest.cancel();
+    Object.assign(minimap, {
+      section: name,
+      asked: null,
+      answer: null,
+      layout: null,
+      probe: null,
+      hover: null,
+      message: name === null ? "No section holds the selected row." : "",
+    });
+    hideMinimapTip();
+  }
+  minimapAsk();
+  minimapDraw();
+}
+
+// The strip changed size: the count of buckets is chosen again once the
+// size has stopped changing for a moment.
+function minimapSettleSoon() {
+  window.clearTimeout(minimap.settle);
+  minimap.settle = window.setTimeout(() => {
+    minimap.settle = 0;
+    const height = elements.minimapStrip.clientHeight;
+    if (height > 0 && minimapWanted() && height !== minimap.height) {
+      minimap.height = height;
+      minimapAsk();
+    }
+    syncMinimap();
+  }, MINIMAP_SETTLE_MS);
+}
+
+// Asks the route for the section in as many buckets as the strip has room
+// for, unless that was asked already; an answer held is used at once.
+function minimapAsk() {
+  const name = minimap.section;
+  const count = minimapBucketCount(minimap.height);
+  if (name === null || count === null || !projectShown()) {
+    return;
+  }
+  const project = state.project.id;
+  const key = minimapCacheKey(project, name, count);
+  if (key === minimap.asked) {
+    return;
+  }
+  minimap.asked = key;
+  window.clearTimeout(minimap.waiting);
+  const held = minimap.held.get(key);
+  if (held !== undefined) {
+    minimapTake(held);
+    return;
+  }
+  // A moment's wait, so that a cursor that crosses sections quickly asks
+  // only for the one it stops in. A new key, a reset or a hidden strip
+  // makes the request stale before it is made.
+  minimap.waiting = window.setTimeout(() => {
+    if (minimap.asked === key) {
+      minimapRead(project, name, count, key);
+    }
+  }, MINIMAP_ASK_MS);
+}
+
+function minimapTake(answer) {
+  minimap.answer = answer;
+  minimap.layout = minimapLayout(answer);
+  minimap.message = minimap.layout === null ? "The section has no bytes." : "";
+  minimap.drawn = null;
+  syncMinimap();
+}
+
+// One request. An answer that comes after a newer request or after the
+// strip was reset is dropped.
+async function minimapRead(project, name, count, key) {
+  const token = minimap.latest.begin();
+  let answer = null;
+  let message = "The server could not be reached.";
+  try {
+    const response = await apiFetch(minimapUrl(project, name, count), { signal: token.signal });
+    if (response.ok) {
+      answer = minimapAnswer(await response.json());
+      message = "The server did not answer with a map of the section.";
+    } else {
+      message = await refusal(response);
+    }
+  } catch (error) {
+    // Aborted by a newer request, or the server did not answer.
+  }
+  if (!minimap.latest.isCurrent(token) || state.project?.id !== project) {
+    return;
+  }
+  if (answer === null) {
+    minimap.message = `The map could not be read. ${message}`;
+    minimap.drawn = null;
+    syncMinimap();
+    return;
+  }
+  minimap.held.set(key, answer);
+  minimapTake(answer);
+}
+
+// The theme's colours for the strip, from the custom properties that
+// styles.css gives it.
+function minimapColors() {
+  const style = window.getComputedStyle(elements.minimap);
+  const read = (name, fallback) => style.getPropertyValue(name).trim() || fallback;
+  return {
+    known: read("--minimap-known", "#82c3ff"),
+    estimated: read("--minimap-estimated", "#82c3ff"),
+    string: read("--minimap-string", "#8fdc8f"),
+    target: read("--minimap-target", "#ffc44d"),
+    track: read("--minimap-track", "#222222"),
+    window: read("--minimap-window", "#f2f2f2"),
+    cursor: read("--minimap-cursor", "#ffc44d"),
+    bookmark: read("--minimap-bookmark", "#ff6b5c"),
+    edge: read("--minimap-edge", "#181818"),
+  };
+}
+
+// A canvas at the pixel size of the screen, cleared, drawn in CSS pixels.
+function minimapFit(canvas) {
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  const ratio = window.devicePixelRatio || 1;
+  const ctx = canvas.getContext("2d");
+  if (!ctx || width === 0 || height === 0) {
+    return null;
+  }
+  if (canvas.width !== Math.round(width * ratio) || canvas.height !== Math.round(height * ratio)) {
+    canvas.width = Math.round(width * ratio);
+    canvas.height = Math.round(height * ratio);
+  }
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+  return { ctx, width, height };
+}
+
+// Diagonal lines on a lighter ground: the fill of the bytes that are only
+// estimated, which a shade of the same colour could not tell from the
+// known ones.
+function minimapHatch(ctx, color) {
+  if (minimap.hatch?.color !== color) {
+    const tile = document.createElement("canvas");
+    tile.width = 6;
+    tile.height = 6;
+    const pen = tile.getContext("2d");
+    pen.fillStyle = color;
+    pen.globalAlpha = 0.28;
+    pen.fillRect(0, 0, 6, 6);
+    pen.globalAlpha = 1;
+    pen.strokeStyle = color;
+    pen.lineWidth = 1.2;
+    pen.beginPath();
+    pen.moveTo(-1, 7);
+    pen.lineTo(7, -1);
+    pen.moveTo(-1, 1);
+    pen.lineTo(1, -1);
+    pen.moveTo(5, 7);
+    pen.lineTo(7, 5);
+    pen.stroke();
+    minimap.hatch = { color, pattern: ctx.createPattern(tile, "repeat") };
+  }
+  return minimap.hatch.pattern;
+}
+
+// The numbers of the route. The bar of a bucket is as wide as the share
+// of the bucket that functions cover: solid where the bounds are known,
+// hatched where they are estimated. Strings are ticks at the left edge and
+// the reference targets ticks at the right edge, longer for more.
+function minimapDrawData() {
+  const frame = minimapFit(elements.minimapData);
+  if (frame === null) {
+    return;
+  }
+  const { ctx, width, height } = frame;
+  const colors = minimapColors();
+  const bodyWidth = width - 2 * MINIMAP_BODY_X;
+  ctx.fillStyle = colors.track;
+  ctx.fillRect(MINIMAP_BODY_X, 0, bodyWidth, height);
+  const { layout, answer } = minimap;
+  if (layout === null || answer === null) {
+    return;
+  }
+  const most = (key) => Math.max(1, ...answer.buckets.map((bucket) => bucket[key]));
+  const mostStrings = most("strings");
+  const mostTargets = most("xrefTargets");
+  const hatch = minimapHatch(ctx, colors.estimated);
+  for (const bucket of answer.buckets) {
+    const top = minimapPixelOf(layout, bucket.start, height);
+    const bottom = minimapPixelOf(layout, bucket.end, height);
+    if (top === null || bottom === null || bottom <= top) {
+      continue;
+    }
+    // A thin line of the track's colour between buckets that are tall
+    // enough to spare it.
+    const high = bottom - top > 2 ? bottom - top - 1 : bottom - top;
+    const shade = minimapShade(bucket, bucket.end - bucket.start);
+    let x = MINIMAP_BODY_X;
+    if (shade.known > 0) {
+      const known = Math.max(1, Math.round(shade.known * bodyWidth));
+      ctx.fillStyle = colors.known;
+      ctx.fillRect(x, top, known, high);
+      x += known;
+    }
+    if (shade.estimated > 0) {
+      const guess = Math.min(
+        Math.max(2, Math.round(shade.estimated * bodyWidth)),
+        MINIMAP_BODY_X + bodyWidth - x,
+      );
+      if (guess > 0) {
+        ctx.fillStyle = hatch;
+        ctx.fillRect(x, top, guess, high);
+      }
+    }
+    if (bucket.strings > 0) {
+      ctx.fillStyle = colors.string;
+      ctx.fillRect(0, top, 2 + Math.round((3 * bucket.strings) / mostStrings), high);
+    }
+    if (bucket.xrefTargets > 0) {
+      const tick = 2 + Math.round((3 * bucket.xrefTargets) / mostTargets);
+      ctx.fillStyle = colors.target;
+      ctx.fillRect(width - tick, top, tick, high);
+    }
+  }
+}
+
+// The marks over the numbers; see `minimapMarks`. Each has a shape of its
+// own: the window is a bracket at both edges around a faint band, the
+// cursor a line with a triangle, a bookmark a dot, the bucket in focus or
+// under the pointer a dashed box.
+function minimapDrawMarks() {
+  const frame = minimapFit(elements.minimapMarks);
+  if (frame === null || minimap.layout === null) {
+    return;
+  }
+  const { ctx, width, height } = frame;
+  const colors = minimapColors();
+  const { layout, answer } = minimap;
+  const marks = minimapMarks({
+    layout,
+    height,
+    window: minimapWindow(),
+    cursor: selectedRowAddress(),
+    bookmarks: state.bookmarks.map((mark) => mark.address),
+  });
+  if (marks.window !== null) {
+    // A window of a few rows in a section of megabytes is a hair; the
+    // bracket is drawn at least a little taller, around the same place.
+    const middle = (marks.window.top + marks.window.bottom) / 2;
+    const top = Math.max(0, Math.min(marks.window.top, Math.round(middle - 5)));
+    const bottom = Math.min(height, Math.max(marks.window.bottom, Math.round(middle + 5)));
+    ctx.globalAlpha = 0.16;
+    ctx.fillStyle = colors.window;
+    ctx.fillRect(0, top, width, bottom - top);
+    ctx.globalAlpha = 1;
+    ctx.fillRect(0, top, width, 1);
+    ctx.fillRect(0, bottom - 1, width, 1);
+    // The serifs of the bracket: both ends turn in towards the window.
+    ctx.fillRect(0, top, 2, Math.min(5, bottom - top));
+    ctx.fillRect(width - 2, top, 2, Math.min(5, bottom - top));
+    ctx.fillRect(0, Math.max(top, bottom - 5), 2, Math.min(5, bottom - top));
+    ctx.fillRect(width - 2, Math.max(top, bottom - 5), 2, Math.min(5, bottom - top));
+  }
+  for (const row of marks.bookmarks) {
+    ctx.beginPath();
+    // Kept whole at the ends of the strip.
+    ctx.arc(width / 2, Math.min(Math.max(row + 0.5, 4), height - 4), 3.5, 0, Math.PI * 2);
+    ctx.fillStyle = colors.bookmark;
+    ctx.fill();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = colors.edge;
+    ctx.stroke();
+  }
+  if (marks.cursor !== null) {
+    const row = marks.cursor;
+    ctx.fillStyle = colors.cursor;
+    ctx.fillRect(0, row, width, 2);
+    ctx.beginPath();
+    ctx.moveTo(0, row - 4);
+    ctx.lineTo(7, row + 1);
+    ctx.lineTo(0, row + 6);
+    ctx.closePath();
+    ctx.fill();
+  }
+  const focused = minimap.hover ?? minimap.probe;
+  if (focused !== null && answer !== null) {
+    const top = minimapPixelOf(layout, minimapBucketStart(layout, focused), height);
+    const bottom = minimapPixelOf(layout, minimapBucketEnd(layout, focused), height);
+    if (top !== null && bottom !== null) {
+      ctx.setLineDash([3, 2]);
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = colors.window;
+      ctx.strokeRect(0.5, top + 0.5, width - 1, Math.max(bottom - top, 4) - 1);
+      ctx.setLineDash([]);
+    }
+  }
+}
+
+// The strip as the page and a reader that cannot see it know it: the
+// section, the bucket in focus and its words.
+function minimapDescribe() {
+  const strip = elements.minimapStrip;
+  const { layout, answer } = minimap;
+  strip.setAttribute(
+    "aria-label",
+    minimap.section === null ? "Map of the section" : `Map of the section ${minimap.section}`,
+  );
+  if (layout === null || answer === null) {
+    strip.setAttribute("aria-valuemax", "0");
+    strip.setAttribute("aria-valuenow", "0");
+    strip.setAttribute("aria-valuetext", minimap.message || "Reading the map of the section.");
+    return;
+  }
+  const index =
+    minimap.probe ?? minimapBucketOf(layout, selectedRowAddress()) ?? 0;
+  strip.setAttribute("aria-valuemax", String(layout.count - 1));
+  strip.setAttribute("aria-valuenow", String(index));
+  strip.setAttribute(
+    "aria-valuetext",
+    minimapWords(answer.name, layout, index, answer.buckets[index]),
+  );
+}
+
+function minimapDraw() {
+  const height = elements.minimapStrip.clientHeight;
+  const key = `${minimap.answer?.name}|${minimap.answer?.buckets.length}|${height}|${document.documentElement.dataset.theme}|${window.devicePixelRatio}|${elements.minimapData.clientWidth}`;
+  if (minimap.drawn !== key || minimap.layout === null) {
+    minimap.drawn = key;
+    minimapDrawData();
+  }
+  minimapDrawMarks();
+  minimapDescribe();
+  // The words under the pointer or at the focus follow the answer.
+  const shown = minimap.hover ?? minimap.probe;
+  if (shown === null && !elements.minimapTip.hidden && !minimap.drag?.active) {
+    hideMinimapTip();
+  } else if (shown !== null) {
+    showMinimapTip(shown);
+  }
+}
+
+function hideMinimapTip() {
+  if (elements.minimapTip) {
+    elements.minimapTip.hidden = true;
+  }
+}
+
+// The words for bucket `index` beside the strip, with the legend under
+// them. Set as text.
+function showMinimapTip(index) {
+  const { layout, answer } = minimap;
+  const tip = elements.minimapTip;
+  const words =
+    layout === null || answer === null
+      ? minimap.message
+      : minimapWords(answer.name, layout, index, answer.buckets[index]);
+  if (words === "") {
+    hideMinimapTip();
+    return;
+  }
+  elements.minimapTipWords.textContent = words;
+  tip.hidden = false;
+  const height = elements.minimapStrip.clientHeight;
+  const top =
+    layout === null
+      ? 0
+      : minimapPixelOf(layout, minimapBucketStart(layout, index), height) ?? 0;
+  // Beside the bucket, kept inside the window.
+  const stripTop = elements.minimapMarks.getBoundingClientRect().top;
+  const room = window.innerHeight - tip.offsetHeight - 8;
+  const at = Math.min(Math.max(stripTop + top - tip.offsetHeight / 2, 8), Math.max(room, 8));
+  tip.style.top = `${Math.round(at - elements.minimap.getBoundingClientRect().top)}px`;
+}
+
+// The bucket under a pointer event.
+function minimapBucketAt(event) {
+  // Rows count from the top of the canvases, inside the strip's border.
+  const row = event.clientY - elements.minimapMarks.getBoundingClientRect().top;
+  const address = minimapAddressAt(minimap.layout, row, elements.minimapMarks.clientHeight);
+  return { address, bucket: address === null ? null : minimapBucketOf(minimap.layout, address) };
+}
+
+// The place the page goes to for the address `pointed` on the strip: a row
+// of the listing or a function start inside its bucket, else an address the
+// architecture can start an instruction at; see `minimapSnap`.
+function minimapTarget(pointed) {
+  const known = (state.disasm?.instructions ?? []).map((instruction) =>
+    formatAddress(instruction?.address),
+  );
+  if (projectShown()) {
+    for (const entry of state.functions) {
+      known.push(entry.address);
+    }
+  }
+  return minimapSnap({
+    address: pointed,
+    layout: minimap.layout,
+    architecture: state.architecture,
+    known,
+  });
+}
+
+// A step of a drag, or a click: the first goes through the page's history
+// like any jump (Back returns to where the reader was); the rest of the
+// same drag take the entry that the first made.
+function minimapGo(pointed, drag) {
+  if (drag.dead || !projectShown()) {
+    return;
+  }
+  minimap.probe = minimapBucketOf(minimap.layout, pointed);
+  const address = minimapTarget(pointed);
+  if (!drag.history.replacing()) {
+    drag.awaiting = address;
+    goWithHistory(address);
+    if (selectedRowAddress() === address) {
+      drag.awaiting = null;
+      drag.history.made();
+    }
+    return;
+  }
+  const row = (state.disasm?.instructions ?? []).findIndex(
+    (instruction) => normalAddress(formatAddress(instruction?.address)) === address,
+  );
+  if (row >= 0) {
+    drag.awaiting = null;
+    showAddress(address);
+    places.visit(address, true);
+  } else {
+    drag.awaiting = address;
+    jumpToAddress(address);
+  }
+}
+
+// A decode landed on `address`: true if it is the place that a drag is
+// waiting for and the drag has made its entry already, so that the place
+// replaces the entry instead of adding one.
+function minimapLanding(address) {
+  const drag = minimap.drag;
+  if (!inPage || drag === null) {
+    return false;
+  }
+  if (drag.history.expired()) {
+    minimap.drag = null;
+    return false;
+  }
+  if (drag.awaiting !== address) {
+    return false;
+  }
+  drag.awaiting = null;
+  return drag.history.landed();
+}
+
+// The pointer is up (or Escape was pressed): the drag goes to where it is
+// and is over. Its entry in the history stays open a moment for the answer
+// still on its way.
+function minimapEndDrag() {
+  const drag = minimap?.drag;
+  if (!drag || !drag.active) {
+    return;
+  }
+  drag.active = false;
+  drag.stepper.end();
+  drag.history.release();
+  try {
+    elements.minimapStrip.releasePointerCapture(drag.pointer);
+  } catch (error) {
+    // The pointer is gone already.
+  }
+}
+
+function installMinimapHandlers() {
+  const strip = elements.minimapStrip;
+  const follow = (event, drag) => {
+    const { address, bucket } = minimapBucketAt(event);
+    if (address === null) {
+      return;
+    }
+    minimap.hover = bucket;
+    if (drag) {
+      drag.stepper.move(address);
+    }
+    syncMinimap();
+  };
+  strip.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || minimap.layout === null) {
+      return;
+    }
+    event.preventDefault();
+    strip.focus({ preventScroll: true });
+    try {
+      strip.setPointerCapture(event.pointerId);
+    } catch (error) {
+      // The drag still works while the pointer stays over the strip.
+    }
+    minimapEndDrag();
+    const drag = {
+      pointer: event.pointerId,
+      active: true,
+      dead: false,
+      awaiting: null,
+      history: createDragHistory(() => Date.now()),
+      stepper: null,
+    };
+    drag.stepper = createDragStepper({
+      gap: MINIMAP_DRAG_GAP_MS,
+      now: () => Date.now(),
+      schedule: (run, wait) => window.setTimeout(run, wait),
+      cancel: (timer) => window.clearTimeout(timer),
+      go: (address) => minimapGo(address, drag),
+    });
+    minimap.drag = drag;
+    follow(event, drag);
+  });
+  strip.addEventListener("pointermove", (event) => {
+    const drag = minimap.drag;
+    follow(event, drag?.active && drag.pointer === event.pointerId ? drag : null);
+  });
+  for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    strip.addEventListener(name, (event) => {
+      if (minimap.drag?.pointer === event.pointerId) {
+        minimapEndDrag();
+      }
+    });
+  }
+  strip.addEventListener("pointerleave", () => {
+    if (!minimap.drag?.active) {
+      minimap.hover = null;
+      syncMinimap();
+    }
+  });
+  strip.addEventListener("focus", () => {
+    // Focus from the keyboard starts at the bucket of the cursor and shows
+    // its words; focus from a click shows nothing until a key or the
+    // pointer asks.
+    if (minimap.layout !== null && minimap.probe === null && strip.matches(":focus-visible")) {
+      minimap.probe = minimapBucketOf(minimap.layout, selectedRowAddress()) ?? 0;
+    }
+    syncMinimap();
+  });
+  strip.addEventListener("blur", () => {
+    minimap.probe = null;
+    hideMinimapTip();
+    syncMinimap();
+  });
+  strip.addEventListener("keydown", (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+    if (event.key === " ") {
+      // Space is not a key of the strip, and never toggles the bookmark.
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    const layout = minimap.layout;
+    const from = minimap.probe ?? (layout === null ? null : minimapBucketOf(layout, selectedRowAddress()));
+    const step = layout === null ? null : minimapKeyStep(event.key, from, layout.count);
+    if (step === null) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    minimap.probe = step.index;
+    if (step.go && !event.repeat) {
+      const address = minimapBucketStart(layout, step.index);
+      goWithHistory(minimapTarget(`0x${address.toString(16)}`));
+    }
+    syncMinimap();
+  });
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(() => {
+      syncMinimap();
+      minimapSettleSoon();
+    }).observe(strip);
+  }
+  document.addEventListener("scroll", syncMinimap, { capture: true, passive: true });
+  window.addEventListener("resize", syncMinimap);
+  // A change of theme draws the strip again in the new colours.
+  new MutationObserver(syncMinimap).observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["data-theme"],
+  });
+}
+
+// --- end of the minimap.
+
 const places = inPage ? createNavigator(window, openLocation) : null;
 
 if (inPage) {
@@ -10072,6 +11490,30 @@ if (inPage) {
 
 // Pure helpers, for the tests in ui/test/. The page imports nothing from here.
 export {
+  MINIMAP_MAX_BUCKETS,
+  MINIMAP_PIXELS_PER_BUCKET,
+  createDragHistory,
+  createDragStepper,
+  createMinimapCache,
+  createMinimapLatest,
+  minimapAddressAt,
+  minimapAnswer,
+  minimapBucketCount,
+  minimapBucketEnd,
+  minimapBucketOf,
+  minimapBucketStart,
+  minimapCacheKey,
+  minimapKeyStep,
+  minimapLayout,
+  minimapMarks,
+  minimapPixelOf,
+  minimapSectionAt,
+  minimapSections,
+  minimapShade,
+  minimapSnap,
+  minimapUrl,
+  minimapVisibleRange,
+  minimapWords,
   GRAPH_BLOCK_LINES,
   GRAPH_MAX_BLOCKS,
   GRAPH_MAX_EDGES,
