@@ -27,6 +27,7 @@ damsel functions <project>        # List discovered functions
 damsel xrefs <project> --to 0x…   # Cross-references (both directions)
 damsel strings <project>          # Harvested strings
 damsel search <project> <query>   # Unified search (functions/symbols/imports/strings)
+DAMSEL_NAV_INDEX=off damsel functions <project>  # Listings read nav.db; off: facts only, require: index or error
 ```
 
 ### Decompiler

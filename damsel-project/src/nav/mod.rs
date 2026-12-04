@@ -35,6 +35,7 @@
 //! reader.
 
 mod build;
+mod coverage;
 pub mod fuzzy;
 mod query;
 pub mod resolve;

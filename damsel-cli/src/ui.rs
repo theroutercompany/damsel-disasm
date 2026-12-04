@@ -20,7 +20,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// the server stops anyway.
 const SHUTDOWN_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
+mod coverage;
 mod image;
+#[cfg(test)]
+mod project_image_tests;
+mod project_images;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_JS: &str = include_str!("../ui/app.js");
@@ -58,6 +62,8 @@ struct AppState {
     /// The `project` member of the session answer: the project the server
     /// was started with, or null.
     project: Arc<serde_json::Value>,
+    /// The loaded binaries of the projects the server is not bound to.
+    project_images: Arc<project_images::ProjectImages>,
 }
 
 /// Uploaded images, bounded by count and bytes (WEB-D17). The same bytes
@@ -715,6 +721,7 @@ pub(crate) fn run(config: UiConfig) -> Result<(), CliRunError> {
     let state = AppState {
         store: Arc::new(store),
         project: Arc::new(project),
+        project_images: Arc::new(project_images::ProjectImages::new()),
     };
     // The watcher starts here, outside any runtime and before the URL is
     // printed, so a signal sent as soon as the URL appears is handled.
@@ -772,6 +779,7 @@ async fn run_async(
             "/api/projects/{project_id}/callgraph",
             get(project_callgraph),
         )
+        .route("/api/projects/{project_id}/coverage", get(project_coverage))
         .route("/api/projects/{project_id}/resolve", get(project_resolve))
         .route(
             "/api/projects/{project_id}/summary/{function}",
@@ -1126,24 +1134,23 @@ async fn project_pseudocode(
     Path((project_id, function)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
     require_project(&project_id)?;
-    if let Some(lifted) = elf_project_function(&state, &project_id, &function)? {
-        let pseudocode = damsel_decomp::render_pseudocode(&lifted, Some(&function));
-        return Ok(Json(json!({
-            "function": function,
-            "unknown_count": lifted.unknown_count,
-            "lines": pseudocode_lines(&pseudocode),
-        }))
-        .into_response());
-    }
-    let project_dir = std::path::PathBuf::from(&project_id);
-    let image = crate::load_project_image(&project_dir).map_err(ApiError::from)?;
-    let sized = MachoFunction::new(
-        &image,
-        project_function_target(&function),
-        Some(&project_id),
-    )?;
-    let sized = fit_macho_function(&image, sized)?;
-    let decompiled = sized.decompile(&image, &function).map_err(|error| {
+    let image = project_image(&state, &project_id)?;
+    let image = match &*image {
+        ServedImage::MachO(image) => image,
+        ServedImage::Elf(image) => {
+            let lifted = elf_project_function(image, &project_id, &function)?;
+            let pseudocode = damsel_decomp::render_pseudocode(&lifted, Some(&function));
+            return Ok(Json(json!({
+                "function": function,
+                "unknown_count": lifted.unknown_count,
+                "lines": pseudocode_lines(&pseudocode),
+            }))
+            .into_response());
+        }
+    };
+    let sized = MachoFunction::new(image, project_function_target(&function), Some(&project_id))?;
+    let sized = fit_macho_function(image, sized)?;
+    let decompiled = sized.decompile(image, &function).map_err(|error| {
         let status = if matches!(error.code, "function_not_found" | "symbol_not_found") {
             StatusCode::NOT_FOUND
         } else {
@@ -1191,17 +1198,15 @@ fn lift_failure(error: CliRunError) -> ApiError {
     }
 }
 
-/// The ELF image of a project: the bound project's image, which the server
-/// holds, or the project's file loaded now. `None` for a project that was
-/// not analysed from an ELF.
-fn project_elf(
-    state: &AppState,
-    project_id: &str,
-) -> Result<Option<Arc<ServedImage>>, CliRunError> {
-    if let Some(bound) = bound_image(state, project_id) {
-        return Ok(matches!(*bound, ServedImage::Elf(_)).then_some(bound));
+/// The image of a project, for the routes that read its binary: the bound
+/// project's image, which the server holds for its life, or the image of
+/// the project's file, which the server keeps while the file stays what it
+/// was (`project_images`). The error is that of loading the file.
+fn project_image(state: &AppState, project_id: &str) -> Result<Arc<ServedImage>, CliRunError> {
+    match bound_image(state, project_id) {
+        Some(bound) => Ok(bound),
+        None => state.project_images.image(project_id),
     }
-    Ok(ServedImage::elf_of_project(std::path::Path::new(project_id))?.map(Arc::new))
 }
 
 /// The image of the project the server is bound to, if `project_id` is
@@ -1215,8 +1220,7 @@ fn bound_image(state: &AppState, project_id: &str) -> Option<Arc<ServedImage>> {
 }
 
 /// For a project analysed from an ELF: the function a project route's
-/// `{function}` names, lifted. `None` for any other project, which the
-/// caller serves from the Mach-O image.
+/// `{function}` names, lifted.
 ///
 /// The function is the current name of a function of the project, else
 /// `0x` and an address, else a defined symbol of the image. It ends with
@@ -1224,16 +1228,10 @@ fn bound_image(state: &AppState, project_id: &str) -> Option<Arc<ServedImage>> {
 /// its section; see `image::elf_function`, also for a function over the
 /// limits. An unknown name is a 404 `function_not_found`.
 fn elf_project_function(
-    state: &AppState,
+    image: &damsel_elf::ElfImage,
     project_id: &str,
     selector: &str,
-) -> Result<Option<damsel_decomp::IrFunction>, ApiError> {
-    let Some(image) = project_elf(state, project_id)? else {
-        return Ok(None);
-    };
-    let ServedImage::Elf(image) = &*image else {
-        return Ok(None);
-    };
+) -> Result<damsel_decomp::IrFunction, ApiError> {
     let store = project_store(project_id)?;
     let functions = damsel_project::function_summaries(&store).map_err(store_failure)?;
     let named = functions
@@ -1256,9 +1254,7 @@ fn elf_project_function(
     // with a stored bound.
     let bounds = stored_bounds(&store)?;
     let bound = bound_and_next_start(&functions, &bounds, start);
-    image::elf_function(image, start, bound)
-        .map(Some)
-        .map_err(lift_failure)
+    image::elf_function(image, start, bound).map_err(lift_failure)
 }
 
 /// The stored bound of the function at `start`, if it has one: its
@@ -1325,18 +1321,17 @@ async fn project_cfg(
     Path((project_id, function)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
     require_project(&project_id)?;
-    if let Some(lifted) = elf_project_function(&state, &project_id, &function)? {
-        return Ok(Json(cfg_payload(&function, &lifted)).into_response());
-    }
-    let project_dir = std::path::PathBuf::from(&project_id);
-    let image = crate::load_project_image(&project_dir).map_err(ApiError::from)?;
-    let sized = MachoFunction::new(
-        &image,
-        project_function_target(&function),
-        Some(&project_id),
-    )?;
-    let sized = fit_macho_function(&image, sized)?;
-    let result = damsel_macho::disassemble_v2(&image, &sized.request(None))
+    let image = project_image(&state, &project_id)?;
+    let image = match &*image {
+        ServedImage::MachO(image) => image,
+        ServedImage::Elf(image) => {
+            let lifted = elf_project_function(image, &project_id, &function)?;
+            return Ok(Json(cfg_payload(&function, &lifted)).into_response());
+        }
+    };
+    let sized = MachoFunction::new(image, project_function_target(&function), Some(&project_id))?;
+    let sized = fit_macho_function(image, sized)?;
+    let result = damsel_macho::disassemble_v2(image, &sized.request(None))
         .map_err(|_| ApiError::not_found("function_not_found", function.clone()))?;
     if result.instructions.is_empty() {
         return Err(ApiError::not_found("function_not_found", function));
@@ -1963,11 +1958,7 @@ async fn project_strings(
     let image = if page.is_empty() {
         None
     } else {
-        bound_image(&state, &project_id).or_else(|| {
-            ServedImage::from_project(std::path::Path::new(&project_id))
-                .ok()
-                .map(Arc::new)
-        })
+        project_image(&state, &project_id).ok()
     };
     let strings: Vec<_> = page
         .iter()
@@ -2120,6 +2111,157 @@ fn string_text(image: &ServedImage, string: &ProjectString) -> Option<(String, b
         None => decoded,
     };
     Some((text, truncated))
+}
+
+/// GET /api/projects/{id}/coverage?section=NAME&buckets=N — what the
+/// analysis recovered across the sections of the image: where functions,
+/// strings and much-referenced addresses lie, in one cheap request, for a
+/// strip or a minimap.
+///
+/// Without `section` the answer lists the sections of the image, in the
+/// order of the image's own listing, with their totals:
+///
+/// ```json
+/// { "sections": [{ "name": "__TEXT:__text",
+///                  "start": "0x100000460", "end": "0x1000004f4",
+///                  "functions": 3, "function_bytes": 148,
+///                  "estimated_bytes": 0, "xref_targets": 2, "strings": 0 }] }
+/// ```
+///
+/// With `section` it cuts that section into buckets of equal width:
+///
+/// ```json
+/// { "section": { "name": "__TEXT:__text", "start": "0x100000460", .. },
+///   "bucket_bytes": 37,
+///   "buckets": [{ "start": "0x100000460", "end": "0x100000485",
+///                 "functions": 1, "function_bytes": 37,
+///                 "estimated_bytes": 0, "xref_targets": 1, "strings": 0 }] }
+/// ```
+///
+/// **Names.** A section is named as the image listing and the resolve
+/// route name it: `__TEXT:__text` in a Mach-O (segment, colon, section;
+/// not the short name and not a comma), `.text` in an ELF (`load@0x..`
+/// for an image with no section headers). The match is exact, of the
+/// whole name, with case; the first section of the name answers. A name
+/// that no section has is a 404 `section_not_found`. A Mach-O section
+/// with no bytes is listed with zero counts and has no buckets.
+///
+/// **Ranges.** `start` is the first address of the section and `end` the
+/// first one after it, as `0x` strings like every address of the page.
+/// Counts and byte counts are numbers.
+///
+/// **Buckets.** `buckets` is the number of buckets asked for: 256 when
+/// absent, from 1 to 4096; anything else (zero, a sign, a fraction, text,
+/// a number over 4096) is a 400 `invalid_args`, with or without `section`,
+/// before the project is read. The width, `bucket_bytes`, is the section's
+/// size divided by it, rounded up, so the answer has at most that many
+/// buckets: `ceil(size / bucket_bytes)`. All buckets are that wide and
+/// the last one is shorter where the size is no multiple; none is empty. A
+/// section smaller than `buckets` has one bucket per byte. A bucket's
+/// range is `start..end`, and the buckets tile the section.
+///
+/// **What is counted.** `functions` counts the function starts in the
+/// bucket; a function is a function seed of the project or the start of a
+/// stored bound (the functions of `decompile --all`). `strings` counts the
+/// strings of the project that start in it. `xref_targets` counts the
+/// distinct addresses in it that some reference points at, whatever its
+/// kind: ten calls to one function make one target. A reference whose
+/// target is no address (an import, a register) is in no bucket. The sum
+/// over the buckets of every count is the count of the section, and the
+/// section entry is the one the list gives; an address of the image that
+/// no section holds is in no entry.
+///
+/// **Function extent.** `function_bytes` counts the bytes of the bucket
+/// that functions cover, each byte once however many functions overlap
+/// it, and only inside the section the function starts in. A function's
+/// extent follows the rule of the pseudocode route and `decompile --all`
+/// for the stored bounds of older projects, which end at the first return
+/// and so are a lower bound: where the image has a size for the symbol
+/// at the start (ELF), that long; else it runs from its start to the next
+/// function start or the end of its section, or to the end of its stored
+/// bound if that is further. The bytes that only the second rule gives,
+/// past the end of a stored bound or a symbol, or all of a function with
+/// neither, are an estimate, and `estimated_bytes` counts them: it is the
+/// part of `function_bytes` that is not certain, so `0` means that every
+/// covered byte is a stored bound or a symbol size. The numbers of a
+/// project analysed by an older version differ from those of a newer one
+/// only through those estimates.
+///
+/// **Cost.** The functions of the section are read once; the strings and
+/// the targets are counted by the index in SQL, one pass over the rows of
+/// the section, whatever the number of buckets, with no query per bucket.
+/// The navigation index answers when it matches the project, like the
+/// cross-reference route: this route never builds or rebuilds it, creates
+/// no file and takes no write lock, and the facts give the same numbers
+/// without it.
+async fn project_coverage(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    // The parameters are checked before anything is read.
+    let invalid = |message: String| ApiError::from(CliRunError::invalid_args(message));
+    let requested = match query.get("buckets") {
+        None => coverage::DEFAULT_BUCKETS,
+        Some(text) => Some(text)
+            .filter(|text| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|text| text.parse::<u64>().ok())
+            .filter(|buckets| (1..=coverage::MAX_BUCKETS).contains(buckets))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "`buckets` must be a whole number from 1 to {}",
+                    coverage::MAX_BUCKETS
+                ))
+            })?,
+    };
+
+    let store = project_store(&project_id)?;
+    let image = resolve_image(&state, &project_id)?;
+    let sections = image.section_ranges();
+    let wanted = match query.get("section") {
+        None => None,
+        Some(name) => Some(
+            sections
+                .iter()
+                .find(|(found, _)| found == name)
+                .ok_or_else(|| {
+                    ApiError::not_found(
+                        "section_not_found",
+                        format!("the image has no section named `{name}`"),
+                    )
+                })?,
+        ),
+    };
+
+    let sizes = image.symbol_sizes();
+    let Some((name, range)) = wanted else {
+        // One bucket for each section: its totals.
+        let listed = coverage::with_rows(&store, |rows| {
+            sections
+                .iter()
+                .map(|(name, range)| {
+                    let tally = coverage::tally(rows, &sizes, range, 1)?;
+                    Ok(tally.totals().entry(Some(name), range))
+                })
+                .collect::<Result<Vec<_>, damsel_project::StoreError>>()
+        })
+        .map_err(store_failure)?;
+        return Ok(Json(json!({ "sections": listed })));
+    };
+    let tally = coverage::with_rows(&store, |rows| {
+        coverage::tally(rows, &sizes, range, requested)
+    })
+    .map_err(store_failure)?;
+    let buckets: Vec<_> = tally
+        .buckets
+        .iter()
+        .map(|(bucket, counts)| counts.entry(None, bucket))
+        .collect();
+    Ok(Json(json!({
+        "section": tally.totals().entry(Some(name), range),
+        "bucket_bytes": tally.bucket_bytes,
+        "buckets": buckets,
+    })))
 }
 
 /// The most edges one page of the callgraph route holds; a larger `limit`
@@ -2628,8 +2770,9 @@ const MAX_RESOLVE_EXPR_BYTES: usize = 1024;
 /// functions route), and the image for the segments and sections, which
 /// the store does not hold in a form that needs no scan of all facts. The
 /// bound project's image is already loaded; any other project's binary is
-/// loaded for the request, like the pseudocode route does. The route
-/// writes nothing and does not open the navigation index.
+/// loaded once and kept while its file stays what it was, as for the
+/// pseudocode route (`project_image`). The route writes nothing and does
+/// not open the navigation index.
 async fn project_resolve(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
@@ -2740,12 +2883,8 @@ fn resolve_number(text: &str) -> Option<u64> {
     u64::from_str_radix(digits, radix).ok()
 }
 
-/// The image of a project for the resolve route: the bound project's
-/// image, which the server holds, or the project's binary loaded now.
+/// The image of a project for the resolve route, with the route's errors.
 fn resolve_image(state: &AppState, project_id: &str) -> Result<Arc<ServedImage>, ApiError> {
-    if let Some(image) = bound_image(state, project_id) {
-        return Ok(image);
-    }
     // The store opened but its binary cannot be read.
     let failure = |error: CliRunError| {
         let status = if error.code == "project_not_found" {
@@ -2758,9 +2897,7 @@ fn resolve_image(state: &AppState, project_id: &str) -> Result<Arc<ServedImage>,
             error: error.to_error_response(),
         }
     };
-    ServedImage::from_project(std::path::Path::new(project_id))
-        .map(Arc::new)
-        .map_err(failure)
+    project_image(state, project_id).map_err(failure)
 }
 
 /// The address a name stands for, or `None` for a name the project does
