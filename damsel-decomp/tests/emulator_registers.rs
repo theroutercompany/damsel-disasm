@@ -185,3 +185,22 @@ fn r8_views_alias_like_the_legacy_ones() {
     assert_eq!(registers["r9"], 0xffff_ffff_ffff_ff00);
     assert_eq!(registers["r10"], 2);
 }
+
+#[test]
+fn a_wide_write_after_a_narrow_one_keeps_every_name_in_step() {
+    // `esi` was written, so a 32-bit name is held; the 64-bit write after
+    // it must not leave `esi` standing for the whole register.
+    let registers = run(
+        &[
+            ("rsi", 0x1111_2222_3333_4444),
+            ("rcx", 0x5555_6666_7777_8888),
+        ],
+        vec![
+            assign("esi", bin(IrBinOp::Add, reg("esi"), konst(1))),
+            assign("rsi", reg("rcx")),
+            assign("sil", konst(0x01)),
+            assign("rdx", reg("rsi")),
+        ],
+    );
+    assert_eq!(registers["rdx"], 0x5555_6666_7777_8801);
+}

@@ -204,7 +204,7 @@ impl Emulator {
         };
         let value = value & view.mask();
         let old_full = self.whole_register(&view.canonical);
-        let new_full = if view.zero_extends {
+        let new_full = if view.zero_extends || view.bits == 64 {
             Some(value)
         } else {
             old_full.map(|old| view.insert(old, value))
@@ -233,16 +233,21 @@ impl Emulator {
         self.registers.insert(name.to_string(), value);
     }
 
-    /// The 64 bits of the register `canonical`, when a held name gives them.
+    /// The 64 bits of the register `canonical`, when a held name gives
+    /// them: a 64-bit name, else a 32-bit name, whose write left the upper
+    /// half zero.
     fn whole_register(&self, canonical: &str) -> Option<u64> {
-        self.registers.iter().find_map(|(name, value)| {
-            let Register::View(held) = classify(name) else {
-                return None;
-            };
-            let whole = held.canonical == canonical
-                && (held.bits == 64 || (held.zero_extends && held.shift == 0));
-            whole.then_some(*value)
-        })
+        let held = |wanted: &dyn Fn(&View) -> bool| {
+            self.registers
+                .iter()
+                .find_map(|(name, value)| match classify(name) {
+                    Register::View(held) if held.canonical == canonical && wanted(&held) => {
+                        Some(*value)
+                    }
+                    _ => None,
+                })
+        };
+        held(&|held| held.bits == 64).or_else(|| held(&|held| held.zero_extends && held.shift == 0))
     }
 
     /// Run a lifted function to completion (or an honest stop).
