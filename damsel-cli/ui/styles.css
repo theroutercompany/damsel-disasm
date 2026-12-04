@@ -903,11 +903,16 @@ code,
 }
 
 .recent-file-name {
-  flex: none;
+  min-width: 0;
+  overflow: hidden;
   color: var(--text-strong);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .recent-file-folder {
+  flex: 0 1000 auto;
+  min-width: 0;
   overflow: hidden;
   color: var(--text-muted);
   text-overflow: ellipsis;

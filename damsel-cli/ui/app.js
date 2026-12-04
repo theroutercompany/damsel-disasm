@@ -320,9 +320,17 @@ function renderRecentFiles() {
       forget.setAttribute("aria-label", `Forget ${file.name}`);
       forget.title = "Forget this file";
       forget.addEventListener("click", () => {
+        const index = state.recentFiles.findIndex((other) => other.path === file.path);
+        const next = focusAfterForget(state.recentFiles.length, index);
         state.recentFiles = forgetRecentFile(state.recentFiles, file.path);
         saveRecentFiles(pageStorage("localStorage"), state.recentFiles);
         renderRecentFiles();
+        // The button that had the focus is gone: not the page's body.
+        if (next === null) {
+          elements.openPathInput.focus();
+        } else {
+          elements.recentFilesList.children[next]?.querySelector(".recent-file-open")?.focus();
+        }
       });
       const item = document.createElement("li");
       item.append(open, forget);
@@ -702,6 +710,11 @@ async function loadImage(file) {
   if (payload === null) {
     return;
   }
+  const unusable = unusableAnswer(payload);
+  if (unusable !== null) {
+    showFailure({ ...unusable, recovery: null });
+    return;
+  }
   await showLoadedImage(payload, file);
 }
 
@@ -729,6 +742,12 @@ async function openByPath(text) {
     });
   });
   if (payload === null) {
+    return false;
+  }
+  // Nothing is recorded or shown for an answer that is no image.
+  const unusable = unusableAnswer(payload);
+  if (unusable !== null) {
+    showOpenError(openFailureText(unusable));
     return false;
   }
   state.recentFiles = recordRecentFile(state.recentFiles, {
@@ -1415,6 +1434,35 @@ function openFailureText(failure) {
   return failure.fix ? `${failure.message} ${failure.fix}` : failure.message;
 }
 
+// The reason an error answer gives, or "" when it gives none: a missing
+// message, or one that is not text, says nothing.
+function serverReason(payload) {
+  const message = payload?.message;
+  return typeof message === "string" ? message.trim() : "";
+}
+
+// Why the answer to a load (an upload or an open by path) cannot be taken
+// as an image, as `{ message, fix }`, or null when it can. A server of
+// another version, or something else on the port, may answer 200 with
+// anything.
+function unusableAnswer(answer) {
+  if (usableImage(answer)) {
+    return null;
+  }
+  return {
+    message: "The server's answer could not be used: it does not describe a loaded binary.",
+    fix: "Check that the page and `damsel ui` are of the same version, then try again.",
+  };
+}
+
+// Where the focus goes when the entry at `index` of a list of `length`
+// entries is forgotten: the entry that takes its place, else the one before
+// it, else (null) the field.
+function focusAfterForget(length, index) {
+  const left = length - 1;
+  return left <= 0 ? null : Math.min(index, left - 1);
+}
+
 // A server message as a sentence of the page.
 function sentence(text) {
   return typeof text === "string" && text !== ""
@@ -1430,6 +1478,7 @@ function sentence(text) {
 // opened by path.
 function describeRequestFailure({ action, status, payload = null, fileName, fileSize, path }) {
   const code = payload?.code;
+  const reason = serverReason(payload);
   const named = fileName || pathFileName(path);
   if (status === 401) {
     return {
@@ -1461,7 +1510,7 @@ function describeRequestFailure({ action, status, payload = null, fileName, file
     };
   }
   if (action === "open" && status !== 0 && status !== 401) {
-    const opened = describeOpenRefusal(code, payload, path, named);
+    const opened = describeOpenRefusal(code, reason, path, named);
     if (opened !== null) {
       return opened;
     }
@@ -1499,7 +1548,9 @@ function describeRequestFailure({ action, status, payload = null, fileName, file
     // can load. The other codes carry their cause in the server's message
     // (another architecture, a damaged Mach-O or ELF, an empty file).
     return {
-      message: `Could not load ${fileName || "the file"}: ${payload.message}.`,
+      message: reason
+        ? `Could not load ${fileName || "the file"}: ${reason}.`
+        : `Could not load ${fileName || "the file"}.`,
       fix:
         code === "unsupported_input"
           ? "The web UI loads Mach-O binaries for arm64 or arm64e and ELF64 binaries for arm64 or x86_64. Choose another file."
@@ -1508,7 +1559,11 @@ function describeRequestFailure({ action, status, payload = null, fileName, file
     };
   }
   return {
-    message: code ? `${code}: ${payload.message}` : `Request failed with status ${status}.`,
+    message: code
+      ? reason
+        ? `${code}: ${reason}`
+        : `Request failed with status ${status} (${code}).`
+      : `Request failed with status ${status}.`,
     fix: null,
     recovery: null,
   };
@@ -1517,7 +1572,7 @@ function describeRequestFailure({ action, status, payload = null, fileName, file
 // The words for a refused open by path, or null for a code with none of its
 // own. The refusal of the loader reads as for an upload; no button is
 // offered, as the field to type another path is next to the text.
-function describeOpenRefusal(code, payload, path, named) {
+function describeOpenRefusal(code, reason, path, named) {
   switch (code) {
     case "file_not_found":
       return {
@@ -1534,7 +1589,7 @@ function describeOpenRefusal(code, payload, path, named) {
     case "file_unreadable":
       return {
         message: `Could not read ${path}.`,
-        fix: `The server said: ${sentence(payload.message)}`,
+        fix: reason ? `The server said: ${sentence(reason)}` : "The server gave no reason.",
         recovery: null,
       };
     case "empty_file":
@@ -1542,17 +1597,23 @@ function describeOpenRefusal(code, payload, path, named) {
     case "file_too_large":
       return {
         message: `${named || "The file"} is too large to open by path.`,
-        fix: sentence(payload.message),
+        fix: sentence(reason) || "Use the command line for a file this large.",
         recovery: null,
       };
     case "invalid_args":
-      return { message: sentence(payload.message), fix: null, recovery: null };
+      return {
+        message: sentence(reason) || "The server did not accept the path.",
+        fix: null,
+        recovery: null,
+      };
     case "load_error":
     case "malformed_input":
     case "unsupported_architecture":
     case "unsupported_input":
       return {
-        message: `Could not load ${named || "the file"}: ${payload.message}.`,
+        message: reason
+          ? `Could not load ${named || "the file"}: ${reason}.`
+          : `Could not load ${named || "the file"}.`,
         fix:
           code === "unsupported_input"
             ? "The web UI loads Mach-O binaries for arm64 or arm64e and ELF64 binaries for arm64 or x86_64. Name another file."
@@ -12986,6 +13047,9 @@ export {
   fileReplaced,
   RECENT_FILES_LIMIT,
   checkTypedPath,
+  focusAfterForget,
+  openFailureText,
+  unusableAnswer,
   cleanTypedPath,
   forgetRecentFile,
   loadRecentFiles,
