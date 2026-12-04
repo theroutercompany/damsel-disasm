@@ -21,9 +21,16 @@ use damsel_project::nav::{self, NameKind, Nav, NavFunction, NavXref, XrefTarget}
 use damsel_project::{ProjectStore, StoreError, StoreHandle, function_summaries};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
 
 /// The environment variable that picks the source of the listings.
 pub(crate) const NAV_INDEX_ENV: &str = "DAMSEL_NAV_INDEX";
+
+/// How long a listing waits for another process that holds the index (a
+/// build in progress). Past it, `auto` reads the facts and `require`
+/// reports `store_error`. The budget bounds waiting only: when nothing
+/// holds the index and it is missing or stale, the listing builds it.
+const INDEX_WAIT: Duration = Duration::from_millis(250);
 
 /// Rows read from the index per call where a listing scans a table.
 const PAGE: usize = 4096;
@@ -58,6 +65,18 @@ impl IndexMode {
     }
 }
 
+/// The `store_error` for an index that another process still held after
+/// [`INDEX_WAIT`].
+fn busy_error(reason: nav::NotReady) -> CliRunError {
+    CliRunError {
+        code: "store_error",
+        message: format!(
+            "the navigation index is not ready ({reason:?}): another process holds it"
+        ),
+        details: None,
+    }
+}
+
 /// A page of rows and the number of all matching rows.
 pub(crate) struct Page<T> {
     pub(crate) rows: Vec<T>,
@@ -78,8 +97,17 @@ impl<'a> ListingSource<'a> {
     pub(crate) fn open(store: &'a StoreHandle, mode: IndexMode) -> Result<Self, CliRunError> {
         let index = match mode {
             IndexMode::Off => None,
-            IndexMode::Auto => nav::open(store).ok().map(|(index, _)| index),
-            IndexMode::Require => Some(nav::open(store).map_err(map_store_error)?.0),
+            // Any error, locked or not, leaves the facts as the source.
+            IndexMode::Auto => match nav::open_within(store, INDEX_WAIT) {
+                Ok(Ok(index)) => Some(index),
+                Ok(Err(_)) | Err(_) => None,
+            },
+            IndexMode::Require => {
+                match nav::open_within(store, INDEX_WAIT).map_err(map_store_error)? {
+                    Ok(index) => Some(index),
+                    Err(reason) => return Err(busy_error(reason)),
+                }
+            }
         };
         Ok(Self { store, index, mode })
     }
