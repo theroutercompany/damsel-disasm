@@ -201,8 +201,12 @@ fn import_keeps_its_underscore_when_the_rest_is_no_identifier() {
             .any(|line| line == "swift_bridgeObjectRelease();"),
         "{calls:#?}"
     );
+    // A Swift name that prints mangled (a default-argument thunk has no
+    // readable form) keeps its underscore.
     assert!(
-        calls.iter().any(|line| line == "_$sSa5countSivg();"),
+        calls
+            .iter()
+            .any(|line| line == "_$ss5print_9separator10terminatoryypd_S2StFfA0_();"),
         "{calls:#?}"
     );
     assert!(

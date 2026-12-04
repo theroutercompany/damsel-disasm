@@ -898,6 +898,10 @@ pub(super) fn elf_disassembly(
         },
         false,
         labels,
+        |row| {
+            let offset = usize::try_from(row.address.checked_sub(start)?).ok()?;
+            code.get(offset..offset.checked_add(usize::from(row.size))?)
+        },
     ))
 }
 
