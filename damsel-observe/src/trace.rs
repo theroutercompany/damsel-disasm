@@ -1444,8 +1444,51 @@ impl Replay {
                 };
                 if old_length == 0 {
                     // A second mapping of the same shared pages. The
-                    // old one stays.
-                    like(space, old, new, new_end);
+                    // old one stays. The kernel makes it one area with
+                    // the protection of the area at `old`, as long as
+                    // the call asks, and each of its pages is the page
+                    // at the same place after `old`: a page that was
+                    // writable there was writable here. Pages after
+                    // `old` that this replay does not know are new to
+                    // it, as after a `mmap`.
+                    let Some(first) = space.find(old).map(|(_, range)| *range) else {
+                        space.unmap(new, new_end, budget);
+                        return effect;
+                    };
+                    let source_end = old.saturating_add(new_length);
+                    let Some(keys) = space.cut(old, source_end, budget) else {
+                        return Some(None);
+                    };
+                    let written: Vec<(u64, u64)> = keys
+                        .iter()
+                        .filter_map(|key| space.ranges.get(key).map(|range| (*key, *range)))
+                        .filter(|(_, range)| range.were_writable)
+                        .map(|(start, range)| (start, range.end))
+                        .collect();
+                    // The cut left the old ranges as they were, in
+                    // more pieces.
+                    space.join(old, source_end, None, budget);
+                    let second = Range {
+                        end: new_end,
+                        were_writable: first.protection.write,
+                        ..first
+                    };
+                    space.map(new, new_end, second, budget);
+                    if !second.were_writable {
+                        for (start, end) in written {
+                            let (to, to_end) = (start - old + new, end - old + new);
+                            space.map(
+                                to,
+                                to_end,
+                                Range {
+                                    end: to_end,
+                                    were_writable: true,
+                                    ..second
+                                },
+                                budget,
+                            );
+                        }
+                    }
                     return effect;
                 }
                 if new == old {
