@@ -2696,8 +2696,9 @@ const MAX_RESOLVE_EXPR_BYTES: usize = 1024;
 /// project has a fresh one (`FunctionLookup`: it is never built, written
 /// or waited for here), so a name and the function at an address cost a
 /// few index seeks. Without one the route reads the seed and annotation
-/// facts, once; so does a name that is no current function name, which
-/// the index cannot tell from a symbol name of a renamed function. The
+/// facts, once. A name that is no current function name, or an expression
+/// with an offset, is answered from the index too: the symbol names of
+/// the renamed functions are read from their own seed facts. The
 /// image is needed for the segments and sections, which the store does
 /// not hold in a form that needs no scan of all facts. The bound
 /// project's image is already loaded; any other project's binary is

@@ -6,6 +6,7 @@
 //! extends this in later units; the read model stays fact-derived so the
 //! canonical export remains the single source of truth.
 
+use crate::annotations::AnnotationKind;
 use crate::facts::AnalysisFact;
 use crate::store::{ProjectStore, StoreError};
 use std::collections::BTreeMap;
@@ -56,6 +57,22 @@ fn parse_function_address(object_key: &str) -> Option<u64> {
 fn seed_tag(payload: &str) -> &str {
     // Payloads are `<source>|...` — the first segment is the tag.
     payload.split('|').next().unwrap_or(payload)
+}
+
+/// The smallest `symbol_table` name among the seed facts of one function.
+fn smallest_symbol_name(facts: &[AnalysisFact]) -> Option<&str> {
+    let mut best: Option<&str> = None;
+    for fact in facts {
+        if seed_tag(&fact.payload) != SEED_SYMBOL_TABLE {
+            continue;
+        }
+        if let Some(name) = symbol_name(&fact.payload)
+            && best.is_none_or(|current| name < current)
+        {
+            best = Some(name);
+        }
+    }
+    best
 }
 
 fn symbol_name(payload: &str) -> Option<&str> {
@@ -346,10 +363,87 @@ impl<'a> FunctionLookup<'a> {
             .map(|function| function.source_id))
     }
 
-    /// Like [`FunctionLookup::named_addresses`], for the symbol name: what
-    /// a function is named without a user rename. The index holds the
-    /// current name only, so this reads the facts.
+    /// Like [`FunctionLookup::named_addresses`], for the symbol name: the
+    /// smallest `symbol_table` name of a function, whatever the user
+    /// renamed it to.
+    ///
+    /// The index holds the current name, which is the symbol name for a
+    /// function that no rename reaches. A rename reaches the functions at
+    /// its address: the one of its own source, and where that source has
+    /// none, every function there without a rename of its own. So the
+    /// functions with the symbol name `name` are those with that current
+    /// name at an address no rename names, and those at an address a
+    /// rename names whose seed facts (an index seek each) say so. Where a
+    /// project has an address under another spelling the facts are
+    /// read whole instead.
     pub fn symbol_named_addresses(&self, name: &str) -> Result<Vec<u64>, StoreError> {
+        let Some(nav) = &self.nav else {
+            return self.symbol_named_from_summaries(name);
+        };
+        if nav.other_spellings()? {
+            return self.symbol_named_from_summaries(name);
+        }
+        let mut renamed: std::collections::BTreeSet<u64> = Default::default();
+        for annotation in nav.annotations()? {
+            if annotation.kind != AnnotationKind::Rename.as_str() {
+                continue;
+            }
+            if let Some(address) = annotation
+                .object
+                .strip_prefix("function:")
+                .and_then(crate::nav::parse_address)
+            {
+                renamed.insert(address);
+            }
+        }
+        let mut found: std::collections::BTreeSet<(u64, i64)> = Default::default();
+        // No rename reaches these: the current name is the symbol name.
+        const PAGE: usize = 64;
+        let mut cursor = crate::nav::FunctionCursor {
+            address: 0,
+            source_id: i64::MIN,
+        };
+        loop {
+            let page = nav.functions_by_name(Some((name, cursor)), PAGE)?;
+            for function in &page {
+                if function.name.as_deref() != Some(name) {
+                    break;
+                }
+                cursor = function.cursor();
+                if !renamed.contains(&function.address) {
+                    found.insert((function.address, function.source_id));
+                }
+            }
+            if page.len() < PAGE || page.last().is_some_and(|f| f.name.as_deref() != Some(name)) {
+                break;
+            }
+        }
+        // A rename names these: their own seed facts say what the symbol is.
+        for &address in &renamed {
+            for function in nav.scan_functions(address..=address, usize::MAX, |_| true)? {
+                let object = crate::ObjectId::new("function", format!("{address:#x}"));
+                let facts = self
+                    .store
+                    .facts_of_object(function.source_id, &object, "seed")?;
+                if smallest_symbol_name(&facts) == Some(name) {
+                    found.insert((address, function.source_id));
+                }
+            }
+        }
+        // Only the function of the lowest source at an address counts.
+        let mut addresses = Vec::new();
+        for (address, source_id) in found {
+            let lowest = nav.function_at(address)?;
+            if lowest.is_some_and(|lowest| lowest.source_id == source_id)
+                && addresses.last() != Some(&address)
+            {
+                addresses.push(address);
+            }
+        }
+        Ok(addresses)
+    }
+
+    fn symbol_named_from_summaries(&self, name: &str) -> Result<Vec<u64>, StoreError> {
         let mut addresses: Vec<u64> = Vec::new();
         for function in self.summaries()? {
             if function.symbol_name.as_deref() == Some(name)
@@ -400,18 +494,7 @@ impl<'a> FunctionLookup<'a> {
                 let facts = self
                     .store
                     .facts_of_object(found.source_id, &object, "seed")?;
-                let mut best: Option<&str> = None;
-                for fact in &facts {
-                    if seed_tag(&fact.payload) != SEED_SYMBOL_TABLE {
-                        continue;
-                    }
-                    if let Some(name) = symbol_name(&fact.payload)
-                        && best.is_none_or(|current| name < current)
-                    {
-                        best = Some(name);
-                    }
-                }
-                best.map(str::to_string)
+                smallest_symbol_name(&facts).map(str::to_string)
             }
             (Some(_), true) => self
                 .summaries()?
