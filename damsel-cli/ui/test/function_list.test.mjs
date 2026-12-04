@@ -22,44 +22,45 @@ test("function_list_requests_ask_for_a_page_by_key_or_by_position", async () => 
   assert.ok(FUNCTIONS_PAGE > 0 && FUNCTIONS_PAGE <= 1000, "the route refuses more than 1000");
   assert.equal(
     functionsRequest("/projects/a b.damsel"),
-    `/api/projects/%2Fprojects%2Fa%20b.damsel/functions?limit=${FUNCTIONS_PAGE}&sort=address`,
+    `/api/projects/%2Fprojects%2Fa%20b.damsel/functions?limit=${FUNCTIONS_PAGE}&sort=address&total=1`,
   );
   // The filter and the order are the server's; a key is sent as it came.
   assert.equal(
     functionsRequest("p", { sort: "name", filter: "a b&c=d", after: "n.10.1.6162", limit: 50 }),
-    "/api/projects/p/functions?limit=50&sort=name&name=a+b%26c%3Dd&after=n.10.1.6162",
+    "/api/projects/p/functions?limit=50&sort=name&name=a+b%26c%3Dd&after=n.10.1.6162&total=1",
   );
   // A position is for a page that no key leads to: a jump.
   assert.equal(
     functionsRequest("p", { offset: 4200, limit: 100 }),
-    "/api/projects/p/functions?limit=100&sort=address&offset=4200",
+    "/api/projects/p/functions?limit=100&sort=address&offset=4200&total=1",
   );
   // The first page has neither; a key wins over a position; nothing the
   // server would refuse is sent.
   assert.equal(
     functionsRequest("p", { offset: 0, limit: 10 }),
-    "/api/projects/p/functions?limit=10&sort=address",
+    "/api/projects/p/functions?limit=10&sort=address&total=1",
   );
   assert.equal(
     functionsRequest("p", { after: "a.1.1", offset: 7, limit: 10 }),
-    "/api/projects/p/functions?limit=10&sort=address&after=a.1.1",
+    "/api/projects/p/functions?limit=10&sort=address&after=a.1.1&total=1",
   );
   assert.equal(
     functionsRequest("p", { sort: "size", offset: -3, limit: 10 }),
-    "/api/projects/p/functions?limit=10&sort=address",
+    "/api/projects/p/functions?limit=10&sort=address&total=1",
   );
   assert.equal(
     functionsRequest("p", { limit: 5000 }),
-    "/api/projects/p/functions?limit=1000&sort=address",
+    "/api/projects/p/functions?limit=1000&sort=address&total=1",
   );
-  // A page whose reader has the count already does not ask for it again.
+  // The count is asked for in words, not left to a default; a page whose
+  // reader has it already does not ask for it again.
   assert.equal(
     functionsRequest("p", { sort: "name", after: "n.10.1.61", total: false }),
     "/api/projects/p/functions?limit=100&sort=name&after=n.10.1.61&total=0",
   );
   assert.equal(
     functionsRequest("p", { total: true }),
-    "/api/projects/p/functions?limit=100&sort=address",
+    "/api/projects/p/functions?limit=100&sort=address&total=1",
   );
 });
 
@@ -634,4 +635,202 @@ test("function_list_fetcher_goes_at_once_for_a_key_press_and_for_a_slow_scroll",
     keyed.forEach(answer);
     assert.equal(list.failed, false);
   }
+});
+
+// The rest of what the review of the list found.
+
+test("function_list_text_is_set_only_when_it_changes", async () => {
+  const { setTextIfChanged } = await loadApp();
+  // A live region announces what is written to it, even the same text.
+  let writes = 0;
+  let held = "";
+  const node = {
+    get textContent() {
+      return held;
+    },
+    set textContent(value) {
+      writes += 1;
+      held = value;
+    },
+  };
+  assert.equal(setTextIfChanged(node, "1,501 functions"), true);
+  assert.equal(setTextIfChanged(node, "1,501 functions"), false);
+  assert.equal(setTextIfChanged(node, "1,501 functions"), false);
+  assert.equal(writes, 1);
+  assert.equal(setTextIfChanged(node, ""), true);
+  assert.equal(writes, 2);
+
+  const { readFile } = await import("node:fs/promises");
+  const script = await readFile(new URL("../app.js", import.meta.url), "utf8");
+  const start = script.indexOf("function renderFunctions(");
+  const body = script.slice(start, script.indexOf("\n}\n", start));
+  assert.doesNotMatch(body, /functionsStatus\.textContent\s*=|functionsMessage\.textContent\s*=/);
+  assert.match(body, /setTextIfChanged\(elements\.functionsStatus/);
+  assert.match(body, /setTextIfChanged\(elements\.functionsMessage/);
+});
+
+test("function_list_refresh_keeps_the_count_and_asks_for_the_pages_again", async () => {
+  const { createFunctionList, functionsPage } = await loadApp();
+  const list = createFunctionList({ size: 10, kept: 40 });
+  list.reset({ sort: "name", filter: "a" });
+  const [first] = list.plan(0, 10);
+  assert.equal(list.take(first, functionsPage(answerOf(0, 10, { total: 95, sort: "name" }))), "loaded");
+  const [second] = list.plan(10, 20);
+  // A rename: the rows are read again, the list keeps its length and place.
+  const before = list.generation;
+  list.refresh();
+  assert.ok(list.generation > before);
+  assert.equal(list.total, 95);
+  assert.equal(list.sort, "name");
+  assert.equal(list.filter, "a");
+  assert.equal(list.row(3), null);
+  assert.equal(list.counting, true, "the first page read again counts again");
+  assert.equal(list.take(second, functionsPage(answerOf(10, 20, { total: 95, sort: "name" }))), "stale");
+  const [again] = list.plan(40, 50);
+  assert.deepEqual(again, { generation: list.generation, page: 4, after: null, offset: 40 });
+  // The new count is used: the rename made a function a named one.
+  assert.equal(list.take(again, functionsPage(answerOf(40, 50, { total: 96, sort: "name" }))), "loaded");
+  assert.equal(list.total, 96);
+  assert.equal(list.counting, false);
+  // A restart is not a refresh: the count goes.
+  list.refresh();
+  list.reset({ sort: "name", filter: "a" });
+  assert.equal(list.total, null);
+  assert.equal(list.counting, true);
+});
+
+test("function_list_count_of_all_the_functions_does_not_depend_on_the_first_page", async () => {
+  const { functionsCountText, functionsKnownTotal, functionsNeedsAll, functionsRequest } = await loadApp();
+  // "By name" before the first page came: the list has the named ones only.
+  assert.equal(functionsCountText({ total: 1501, all: null, sort: "name" }), "1,501 named");
+  assert.equal(functionsCountText({ total: 1501, all: 11512, sort: "name" }), "1,501 named of 11,512");
+  // What the count of all the functions is learned from.
+  assert.equal(functionsKnownTotal(null, { sort: "address", filter: "", total: 11512 }), 11512);
+  assert.equal(functionsKnownTotal(null, { sort: "name", filter: "", total: 1501 }), null);
+  assert.equal(functionsKnownTotal(null, { sort: "address", filter: "a", total: 30 }), null);
+  assert.equal(functionsKnownTotal(11512, { sort: "address", filter: "a", total: 30 }), 11512);
+  assert.equal(functionsKnownTotal(11512, { sort: "address", filter: "", total: 11513 }), 11513);
+  assert.equal(functionsKnownTotal(11512, { sort: "address", filter: "", total: null }), 11512);
+  // When it has to be asked for: once, when the list cannot tell it.
+  const need = { all: null, sort: "name", filter: "", total: 1501, asked: false };
+  assert.equal(functionsNeedsAll(need), true);
+  assert.equal(functionsNeedsAll({ ...need, sort: "address", filter: "a" }), true);
+  assert.equal(functionsNeedsAll({ ...need, asked: true }), false);
+  assert.equal(functionsNeedsAll({ ...need, all: 11512 }), false);
+  assert.equal(functionsNeedsAll({ ...need, sort: "address" }), false, "the first page gives it");
+  assert.equal(functionsNeedsAll({ ...need, total: null }), false, "after the first page");
+  assert.equal(functionsRequest("p", { limit: 1 }), "/api/projects/p/functions?limit=1&sort=address&total=1");
+});
+
+test("function_list_a_page_with_fewer_rows_than_the_count_says_is_a_failure", async () => {
+  const { createFunctionList, functionsPage } = await loadApp();
+  const list = createFunctionList({ size: 10, kept: 40 });
+  list.reset({ sort: "address", filter: "" });
+  const [first] = list.plan(0, 10);
+  assert.equal(list.take(first, functionsPage(answerOf(0, 10, { total: 25 }))), "loaded");
+  const [one, two] = list.plan(10, 30);
+  // The page after says it has 4 rows where 10 are counted: no row is left
+  // waiting for a row that will not come.
+  assert.equal(list.take(one, functionsPage(answerOf(10, 14, { total: 25 }))), "failed");
+  assert.match(list.failure, /fewer functions than/);
+  assert.equal(list.state(1), "failed");
+  assert.equal(list.rowState(12), "failed");
+  assert.equal(list.rowState(5), "loaded");
+  // The last page is short by right.
+  assert.equal(list.take(two, functionsPage(answerOf(20, 25, { total: 25, next: null }))), "loaded");
+  assert.equal(list.rowState(24), "loaded");
+  // The first page too: 3 rows of 25.
+  list.reset({ sort: "address", filter: "" });
+  const [short] = list.plan(0, 10);
+  assert.equal(list.take(short, functionsPage(answerOf(0, 3, { total: 25 }))), "failed");
+  assert.equal(list.total, null);
+  assert.equal(list.failed, true);
+  list.retry();
+  assert.equal(list.plan(0, 10).length, 1);
+});
+
+test("function_list_a_first_page_without_a_usable_count_is_a_failure", async () => {
+  const { createFunctionList, functionsPage } = await loadApp();
+  const list = createFunctionList({ size: 10, kept: 40 });
+  for (const bad of [undefined, null, -1, "12", 1.5, 2 ** 53, 1e300, NaN, true, [], {}]) {
+    list.reset({ sort: "address", filter: "" });
+    const [ticket] = list.plan(0, 10);
+    const answer = answerOf(0, 10, {});
+    if (bad === undefined) {
+      delete answer.total;
+    } else {
+      answer.total = bad;
+    }
+    assert.equal(list.take(ticket, functionsPage(answer)), "failed", String(bad));
+    assert.equal(list.total, null);
+    assert.match(list.failure, /how many functions/);
+    // The retry asks again, and a good answer ends it.
+    list.retry();
+    assert.equal(list.failed, false);
+    const [again] = list.plan(0, 10);
+    assert.equal(list.take(again, functionsPage(answerOf(0, 10, { total: 10, next: null }))), "loaded");
+    assert.equal(list.total, 10);
+  }
+  // A page that did not ask for the count needs none.
+  list.reset({ sort: "address", filter: "" });
+  const [head] = list.plan(0, 10);
+  list.take(head, functionsPage(answerOf(0, 10, { total: 50 })));
+  const [next] = list.plan(10, 20);
+  const bare = answerOf(10, 20, {});
+  delete bare.total;
+  assert.equal(list.take(next, functionsPage(bare)), "loaded");
+  assert.equal(list.total, 50);
+});
+
+test("function_list_a_failed_page_says_so_until_the_reader_asks_again", async () => {
+  const { createFunctionList, functionsPage } = await loadApp();
+  const list = createFunctionList({ size: 10, kept: 40 });
+  list.reset({ sort: "address", filter: "" });
+  const [first] = list.plan(0, 10);
+  list.take(first, functionsPage(answerOf(0, 10, { total: 100 })));
+  const [one, two] = list.plan(10, 30);
+  assert.equal(list.take(one, null, "The server could not be reached."), "failed");
+  assert.equal(list.rowState(15), "failed");
+  assert.equal(list.rowState(25), "loading");
+  // Another page arrives: the one that failed is still said to have failed,
+  // and still has its retry.
+  assert.equal(list.take(two, functionsPage(answerOf(20, 30, { total: 100 }))), "loaded");
+  assert.equal(list.failure, "The server could not be reached.");
+  assert.equal(list.failed, true);
+  assert.equal(list.rowState(15), "failed");
+  assert.equal(list.rowState(25), "loaded");
+  assert.equal(list.rowState(55), "missing");
+  assert.equal(list.state(1), "failed");
+  // Scrolling does not ask for it again; the retry does.
+  assert.deepEqual(list.plan(10, 20), []);
+  list.retry();
+  assert.equal(list.failure, "");
+  assert.equal(list.rowState(15), "missing");
+  assert.equal(list.plan(10, 20).length, 1);
+  // An answer of another order is a failure that says so, not a wait.
+  list.reset({ sort: "name", filter: "" });
+  const [named] = list.plan(0, 10);
+  assert.equal(list.take(named, functionsPage(answerOf(0, 10, { sort: "address" }))), "failed");
+  assert.match(list.failure, /another order/);
+  // An answer to a request of a listing that is gone is none.
+  assert.equal(list.take(first, functionsPage(answerOf(0, 10, { total: 100 }))), "stale");
+  assert.equal(list.take(first, null, "no"), "stale");
+});
+
+test("function_list_rows_say_what_became_of_them_and_the_space_is_no_content", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const script = await readFile(new URL("../app.js", import.meta.url), "utf8");
+  const start = script.indexOf("function functionRowNode(");
+  const body = script.slice(start, script.indexOf("\n}\n", start));
+  // A row that failed is not busy, and says it could not be read.
+  assert.match(body, /is-failed/);
+  assert.match(body, /aria-busy/);
+  const css = await readFile(new URL("../styles.css", import.meta.url), "utf8");
+  assert.match(css, /\.functions-row\.is-failed/);
+  const page = await readFile(new URL("../index.html", import.meta.url), "utf8");
+  assert.match(page, /id="functions-space"[^>]*role="presentation"|role="presentation"[^>]*id="functions-space"/s);
+  // A rename keeps the place of the reader and the row they chose.
+  const refresh = script.slice(script.indexOf("function refreshFunctions("), script.indexOf("\n}\n", script.indexOf("function refreshFunctions(")));
+  assert.match(refresh, /list\.refresh\(\)/);
+  assert.doesNotMatch(refresh, /scrollTop\s*=|active\s*=|\.reset\(/);
 });
