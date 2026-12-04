@@ -832,8 +832,10 @@ fn a_filter_empties_the_window_and_asks_for_a_first_page() {
     let mut state = three_pages(42);
     let effects = run(&mut state, "filter alpha");
     let (_, request) = only_request(&effects);
-    let mut query = ListQuery::default();
-    query.filter = "alpha".to_string();
+    let query = ListQuery {
+        filter: "alpha".to_string(),
+        ..ListQuery::default()
+    };
     assert_eq!(
         request,
         Request::Functions {
@@ -867,7 +869,7 @@ fn the_selection_stays_when_the_new_first_page_holds_its_key() {
 fn the_first_row_is_selected_when_the_new_first_page_lacks_the_key() {
     let mut state = three_pages(42);
     let (generation, _) = only_request(&run(&mut state, "sort size desc"));
-    assert_eq!(state.functions.query.descending, true);
+    assert!(state.functions.query.descending);
     respond(
         &mut state,
         generation,
@@ -1336,8 +1338,10 @@ fn the_cross_references_command_opens_the_list_for_the_selected_row() {
     run(&mut state, "down 2");
     let effects = run(&mut state, "xrefs to kind=call");
     let (_, request) = only_request(&effects);
-    let mut query = ListQuery::default();
-    query.kind = Some("call".to_string());
+    let query = ListQuery {
+        kind: Some("call".to_string()),
+        ..ListQuery::default()
+    };
     assert_eq!(
         request,
         Request::Xrefs {

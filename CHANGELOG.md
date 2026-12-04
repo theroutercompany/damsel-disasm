@@ -10,6 +10,8 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- The terminal navigator has a session state and an update function (no
+  command uses them yet).
 - Pseudocode prints an Objective-C message send in bracket form:
   `[x0 title];`, `[x0 setName:x2 age:x3]; /* arguments as integer
   registers */`. It used to print the stub name with two fixed
