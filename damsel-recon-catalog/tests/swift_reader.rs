@@ -118,7 +118,7 @@ fn the_name_cap_is_one_number() {
         MAX_MANGLED_BYTES
     );
     assert_eq!(MAX_MANGLED_BYTES, 4096);
-    assert_eq!(damsel_recon_catalog::swift::VERSION, 1);
+    assert_eq!(damsel_recon_catalog::swift::VERSION, 2);
     let long = format!("$s4main3foo{}yF", "A".repeat(MAX_MANGLED_BYTES));
     assert_eq!(damsel_recon_catalog::swift::demangle(&long), None);
 }
@@ -272,21 +272,36 @@ fn a_private_init_keeps_its_discriminator() {
 }
 
 /// Effects next to a sending result: the Swift demangler this reader was
-/// ported from prints the type without `async` and `throws`. The reader gives
-/// no reading for that shape, and still reads the neighbours.
+/// ported from checks the function-type annotations in another order than the
+/// one its parser adds them in, and prints the type without the effects. The
+/// reader walks them in the parser's order and prints the effects.
 #[test]
-fn effects_next_to_a_sending_result_give_no_reading() {
-    let wrong = "$s6Review1fyySiyYaKYTXEF";
-    // The full form prints the type; the short form does not print it, so its
-    // text is the name, which is right. Together (the way the product reads a
-    // name) there is no reading.
-    assert_eq!(
-        read(wrong, Style::Complete, DEFAULT_LIMITS),
-        Err(Stop::Unsupported)
-    );
-    assert_eq!(read_both(wrong, DEFAULT_LIMITS), Err(Stop::Unsupported));
-    assert_eq!(damsel_recon_catalog::swift::demangle(wrong), None);
-    let kept = [
+fn effects_next_to_a_sending_result_are_printed() {
+    let cases = [
+        (
+            "$s6Review1fyySiyYaKYTXEF",
+            "Review.f(() async throws -> sending Swift.Int) -> ()",
+        ),
+        (
+            "$s6Review1fyySiyYaYTXEF",
+            "Review.f(() async -> sending Swift.Int) -> ()",
+        ),
+        (
+            "$s6Review1fyySiyKYTXEF",
+            "Review.f(() throws -> sending Swift.Int) -> ()",
+        ),
+        (
+            "$s6Review1fyySiyYbYTXEF",
+            "Review.f(@Sendable () -> sending Swift.Int) -> ()",
+        ),
+        (
+            "$s6Review1fyySiyYaYbKYTXEF",
+            "Review.f(@Sendable () async throws -> sending Swift.Int) -> ()",
+        ),
+        (
+            "$s6Review1fyySiyYTXEF",
+            "Review.f(() -> sending Swift.Int) -> ()",
+        ),
         (
             "$s6Review1fyySiyYaKXEF",
             "Review.f(() async throws -> Swift.Int) -> ()",
@@ -299,18 +314,30 @@ fn effects_next_to_a_sending_result_give_no_reading() {
             "$s6Review1fyySiyKXEF",
             "Review.f(() throws -> Swift.Int) -> ()",
         ),
-        (
-            "$s6Review1fyySiyYTXEF",
-            "Review.f(() -> sending Swift.Int) -> ()",
-        ),
     ];
-    for (name, text) in kept {
+    for (name, text) in cases {
         assert_eq!(
             read(name, Style::Complete, DEFAULT_LIMITS),
             Ok(text.to_owned()),
             "{name}"
         );
+        let (short, full) = read_both(name, DEFAULT_LIMITS).expect(name);
+        assert_eq!(full, text, "{name}");
+        assert_eq!(short, "Review.f", "{name}");
+        let named = damsel_recon_catalog::swift::demangle(name).expect(name);
+        assert_eq!(named.display, text, "{name}");
     }
+    let name = "$s6Review1fyySiyYaKYTXEF";
+    assert!(
+        damsel_recon_catalog::swift::demangle(name)
+            .expect("a name")
+            .display
+            .contains("async throws -> sending Swift.Int")
+    );
+    assert_eq!(
+        read(name, Style::NameOnly, DEFAULT_LIMITS),
+        Ok("Review.f".to_owned())
+    );
 }
 
 /// An unmangled suffix after function attributes: the Swift demangler this
