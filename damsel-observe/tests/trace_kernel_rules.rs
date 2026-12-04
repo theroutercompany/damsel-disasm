@@ -265,6 +265,36 @@ fn a_written_mprotect_that_fails_with_einval_changes_nothing_and_raises_nothing(
     assert_eq!(frame_memory(&report, probe)["protection"], "rw-");
 }
 
+#[test]
+fn a_range_that_a_failed_mprotect_may_have_made_writable_raises_its_alarm_when_executable_again() {
+    // An executable page, then a page of a shared file opened for
+    // reading. A `mprotect` to read-write over both fails at the file
+    // (`EACCES`) after the kernel made the first page writable. The
+    // replay cannot tell how far the call came: the first page is held
+    // as writable, without execute, so that the call that makes it
+    // executable again is the flip it is.
+    let mut log = Log::new();
+    log.call(&format!(
+        "mmap({A:#x}, 4096, {RX}, MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS, -1, 0) = {A:#x}"
+    ));
+    log.call(&format!(
+        "mmap({:#x}, 4096, {R}, MAP_SHARED|MAP_FIXED, 3</tmp/f>, 0) = {:#x}",
+        A + 0x1000,
+        A + 0x1000
+    ));
+    log.call(&format!(
+        "mprotect({A:#x}, 8192, {RW}) = -1 EACCES (Permission denied)"
+    ));
+    let between = log.probe(A + 0x10);
+    let flip = log.protect(A, 4096, RX);
+    let report = log.report();
+    assert_eq!(frame_memory(&report, between)["protection"], "rw-");
+    let flips = alarms_with(&report, "writable_to_executable");
+    assert_eq!(flips.len(), 1, "{:?}", report["alarms"]);
+    assert_eq!(flips[0]["event"], flip);
+    assert_eq!(flips[0]["before"], "rw-");
+}
+
 // `mremap` that leaves the old range (`e2.c`).
 
 #[test]
@@ -357,6 +387,58 @@ fn a_second_mapping_has_one_protection_and_the_history_of_each_page() {
     assert_eq!(frame_memory(&report, first)["were_writable"], false);
     assert_eq!(frame_memory(&report, second)["protection"], "r--");
     assert_eq!(frame_memory(&report, second)["were_writable"], true);
+}
+
+#[test]
+fn a_page_that_was_never_writable_is_not_one_in_a_second_mapping() {
+    // The first page of the two: no page of the second mapping takes
+    // what another page was.
+    let mut log = second_mapping_of_a_written_page("MAP_SHARED|MAP_ANONYMOUS, -1");
+    log.protect(B, 4096, RX);
+    let report = log.report();
+    assert_eq!(kinds(&report), [["executable_without_file"]]);
+}
+
+#[test]
+fn a_first_page_that_was_writable_does_not_make_the_pages_after_it_so_in_a_second_mapping() {
+    let mut log = Log::new();
+    log.call(&format!(
+        "mmap(NULL, 8192, PROT_READ, MAP_SHARED|MAP_ANONYMOUS, -1, 0) = {A:#x}"
+    ));
+    log.protect(A, 4096, RW);
+    log.protect(A, 4096, R);
+    second_mapping(&mut log, A, 8192, B);
+    let first = log.probe(B + 0x10);
+    let second = log.probe(B + 0x1010);
+    let report = log.report();
+    assert_eq!(frame_memory(&report, first)["were_writable"], true);
+    assert_eq!(frame_memory(&report, second)["were_writable"], false);
+}
+
+#[test]
+fn a_second_mapping_longer_than_the_pages_known_at_the_old_address_is_known_to_its_end() {
+    // One writable page, and a second mapping of two: the kernel maps
+    // both with the protection of the first (checked on Linux 6.18).
+    let mut log = Log::new();
+    log.call(&format!(
+        "mmap(NULL, 4096, {RW}, MAP_SHARED|MAP_ANONYMOUS, -1, 0) = {A:#x}"
+    ));
+    second_mapping(&mut log, A, 8192, B);
+    let after = log.probe(B + 0x1010);
+    let flip = log.protect(B + 0x1000, 4096, RX);
+    let report = log.report();
+    assert_eq!(frame_memory(&report, after)["protection"], "rw-");
+    assert_eq!(kinds(&report), [W_TO_X]);
+    assert_eq!(report["alarms"][0]["event"], flip);
+}
+
+#[test]
+fn a_second_mapping_of_pages_the_replay_does_not_know_is_not_known_either() {
+    let mut log = Log::new();
+    second_mapping(&mut log, A, 4096, B);
+    let probe = log.probe(B + 0x10);
+    let report = log.report();
+    assert!(frame_memory(&report, probe).is_null());
 }
 
 // `mremap` that moves pages with different histories (`e6.c`).
@@ -513,6 +595,12 @@ fn a_frame_with_a_relative_path_is_not_placed_and_no_file_is_asked_for() {
 /// all of them alternately to read-only and to no access. No two ranges
 /// can join: a neighbour was writable and the next one never was.
 fn ranges_that_never_join(pages: u64, calls: u64) -> Log {
+    ranges_that_never_join_but(pages, calls, None)
+}
+
+/// The same, but for the event `other.0`, which asks for the protection
+/// `other.1`.
+fn ranges_that_never_join_but(pages: u64, calls: u64, other: Option<(usize, &str)>) -> Log {
     let mut log = Log::new();
     for page in 0..pages {
         let protection = if page % 2 == 0 { RW } else { R };
@@ -523,7 +611,11 @@ fn ranges_that_never_join(pages: u64, calls: u64) -> Log {
         ));
     }
     for call in 0..calls {
-        let protection = if call % 2 == 0 { R } else { "PROT_NONE" };
+        let protection = match other {
+            Some((event, protection)) if event == log.events => protection,
+            _ if call % 2 == 0 => R,
+            _ => "PROT_NONE",
+        };
         log.protect(A, pages * 4096, protection);
     }
     log
@@ -552,6 +644,32 @@ fn alarms_that_need_no_history_still_come_after_the_replay_stopped() {
     let protect_alarm = at(protect).unwrap_or_else(|| panic!("no alarm for the mprotect"));
     assert_eq!(
         protect_alarm["kinds"],
+        serde_json::json!(["writable_and_executable"])
+    );
+}
+
+#[test]
+fn the_call_at_which_the_replay_stops_still_raises_the_alarm_it_tells_alone() {
+    // The same log twice: the second time the call the replay stopped
+    // at asks for writable and executable pages. The work for it runs
+    // out at the same place, and the alarm that needs no history is
+    // raised for it too.
+    let stopped = ranges_that_never_join(3_200, 3_200).report()["replay_stopped_at"]
+        .as_u64()
+        .expect("the replay stops") as usize;
+    assert!(stopped >= 3_200, "stopped at {stopped}, at a mapping");
+    let log = ranges_that_never_join_but(
+        3_200,
+        3_200,
+        Some((stopped, "PROT_READ|PROT_WRITE|PROT_EXEC")),
+    );
+    let report = log.report();
+    assert_eq!(report["replay_stopped_at"], stopped);
+    let found = report["alarms"].as_array().expect("alarms");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["event"], stopped);
+    assert_eq!(
+        found[0]["kinds"],
         serde_json::json!(["writable_and_executable"])
     );
 }

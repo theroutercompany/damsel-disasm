@@ -2398,6 +2398,28 @@ mod replay_pins {
     }
 
     #[test]
+    fn a_second_mapping_leaves_the_ranges_of_the_first_as_they_were() {
+        // The second mapping is of the middle page of three: the range
+        // they are is cut for it and set back.
+        let mut replay = Replay::new(0);
+        let mut alarms = Vec::new();
+        let map = call(
+            "mmap",
+            "NULL, 12288, PROT_READ, MAP_SHARED|MAP_ANONYMOUS, -1, 0",
+            A,
+        );
+        replay.apply(0, 100, None, &map, &mut alarms);
+        let second = call(
+            "mremap",
+            &format!("{:#x}, 0, 4096, MREMAP_MAYMOVE", A + PAGE_BYTES),
+            A + 64 * PAGE_BYTES,
+        );
+        replay.apply(1, 100, None, &second, &mut alarms);
+        assert_eq!(held(&replay), 2);
+        assert_eq!(replay.budget.live, 2);
+    }
+
+    #[test]
     fn a_fork_costs_one_unit_more_than_the_ranges_it_copies() {
         let mut replay = Replay::new(0);
         let mut alarms = Vec::new();
