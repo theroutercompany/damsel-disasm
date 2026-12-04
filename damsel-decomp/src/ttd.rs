@@ -187,7 +187,10 @@ pub fn record_trace(
             };
 
             // Capture the store target/value before executing (direct
-            // observation, no diff ambiguity on repeated writes).
+            // observation, no diff ambiguity on repeated writes). It is
+            // recorded only once the store succeeded: a refused store
+            // writes nothing.
+            let mut pending_write = None;
             if let IrStatement::Store {
                 address,
                 value,
@@ -198,10 +201,10 @@ pub fn record_trace(
                     eval_simple(&replay_emulator, address),
                     eval_simple(&replay_emulator, value),
                 ) {
-                    step.memory_writes.insert(
+                    pending_write = Some((
                         address_value,
                         stored_value.to_le_bytes()[..access.emulated_bytes()].to_vec(),
-                    );
+                    ));
                 }
             }
 
@@ -209,6 +212,9 @@ pub fn record_trace(
             match exec_one_step(&mut replay_emulator, statement) {
                 Ok(()) => {}
                 Err(_) => break 'outer,
+            }
+            if let Some((address_value, bytes)) = pending_write {
+                step.memory_writes.insert(address_value, bytes);
             }
 
             // Record registers written (diff against before state).
@@ -291,8 +297,7 @@ fn exec_one_step(emulator: &mut Emulator, statement: &IrStatement) -> Result<(),
             emulator.memory.write_bytes(
                 address_value,
                 &value.to_le_bytes()[..access.emulated_bytes()],
-            );
-            Ok(())
+            )
         }
         IrStatement::Call { .. } => Err("call not modeled".to_string()),
         IrStatement::Unknown { mnemonic, .. } => Err(format!("unsupported: {mnemonic}")),
@@ -434,6 +439,42 @@ mod tests {
         // Writes to a range.
         let range_writes = trace.writes_to_range(0x1000, 0x3000);
         assert_eq!(range_writes.len(), 2);
+    }
+
+    #[test]
+    fn store_crossing_the_top_of_the_address_space_records_no_write() {
+        let top = 0xffff_ffff_ffff_fffc_u64;
+        let function = IrFunction {
+            entry_address: 0x1000,
+            blocks: vec![IrBlock {
+                id: 1,
+                start_address: 0x1000,
+                statements: vec![
+                    IrStatement::Assign {
+                        destination: "x0".into(),
+                        expression: IrExpr::Value(IrValue::Const(0x0807_0605_0403_0201)),
+                    },
+                    IrStatement::Store {
+                        address: IrExpr::Value(IrValue::Const(top)),
+                        value: IrExpr::Value(IrValue::Register("x0".into())),
+                        access: Default::default(),
+                    },
+                ],
+                terminator: IrTerminator::Return,
+            }],
+            instruction_count: 2,
+            unknown_count: 0,
+        };
+        let (trace, outcome) = record_trace(&function, &BTreeMap::new(), 100);
+        assert!(
+            matches!(outcome, EmulationOutcome::Unsupported { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(trace.outcome, "unsupported");
+        assert!(trace.steps.iter().all(|step| step.memory_writes.is_empty()));
+        assert!(trace.writes_to(top).is_empty());
+        assert!(trace.writes_to(0).is_empty());
+        assert_eq!(trace.total_writes, 0);
     }
 
     #[test]
