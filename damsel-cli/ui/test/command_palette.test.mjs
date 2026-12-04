@@ -110,7 +110,7 @@ test("subsequence_match_scores_the_better_match_higher", async () => {
 test("command_table_has_one_entry_per_command", async () => {
   const { SHORTCUTS } = await loadApp();
 
-  assert.equal(SHORTCUTS.length, 26);
+  assert.equal(SHORTCUTS.length, 27);
   assert.equal(new Set(SHORTCUTS.map((command) => command.action)).size, SHORTCUTS.length);
   for (const command of SHORTCUTS) {
     assert.equal(typeof command.action, "string");
@@ -492,8 +492,9 @@ test("help_overlay_and_palette_read_one_table", async () => {
     match[2],
   ]);
   assert.deepEqual(rows.slice(0, HELP_BEFORE.length), HELP_BEFORE);
-  // The additions are the graph command, then the palette's own key.
-  assert.equal(rows.length, HELP_BEFORE.length + 2);
+  // The additions are the graph command, the function list, then the
+  // palette's own key.
+  assert.equal(rows.length, HELP_BEFORE.length + 3);
   assert.equal(rows[rows.length - 1][0], "Ctrl K");
   assert.match(rows[rows.length - 1][1], /palette/i);
 
