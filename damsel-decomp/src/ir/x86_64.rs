@@ -50,6 +50,8 @@ struct FlagWriter {
     logical: bool,
     /// Statement index just after the writer's own statements.
     end: usize,
+    /// Address of the instruction that wrote the flags.
+    site: u64,
 }
 
 pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
@@ -125,6 +127,7 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
                 }
             };
             current.terminator = terminator;
+            current.terminator_site = Some(site);
             blocks.push(std::mem::replace(
                 &mut current,
                 IrBlock {
@@ -154,11 +157,15 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
             .and_then(|instruction| lift_instruction(instruction, op, &lower));
         match lifted {
             Some((statements, flags)) => {
-                current.statements.extend(statements);
+                current
+                    .statements
+                    .extend(statements.into_iter().map(|s| s.with_site(site)));
                 match flags {
                     Flags::Unchanged => {}
                     Flags::Exact(expression) => {
-                        current.statements.push(assign("flags", expression));
+                        current
+                            .statements
+                            .push(assign("flags", expression).with_site(site));
                         writer = None;
                     }
                     Flags::Written { zero, logical } => {
@@ -167,6 +174,7 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
                             zero,
                             logical,
                             end: current.statements.len(),
+                            site,
                         });
                     }
                 }
@@ -179,16 +187,17 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
                     site,
                 });
                 for register in written_registers(source, strip_lock(op), &lower, &read_names) {
-                    current.statements.push(assign(
-                        &register,
-                        IrExpr::Value(IrValue::Unknown(op.to_string())),
-                    ));
+                    current.statements.push(
+                        assign(&register, IrExpr::Value(IrValue::Unknown(op.to_string())))
+                            .with_site(site),
+                    );
                 }
                 writer = Some(FlagWriter {
                     mnemonic: op.to_string(),
                     zero: None,
                     logical: false,
                     end: current.statements.len(),
+                    site,
                 });
             }
         }
@@ -609,10 +618,15 @@ fn branch_condition(
         // (e2/e1/e0 rel8) counts rcx; an address-size prefix counts ecx.
         "loop" | "loope" | "loopz" | "loopne" | "loopnz" => {
             if instruction.size != 2 {
-                statements.push(assign("rcx", IrExpr::Value(IrValue::Unknown(op.to_string()))));
+                statements.push(
+                    assign("rcx", IrExpr::Value(IrValue::Unknown(op.to_string())))
+                        .with_site(instruction.address),
+                );
                 return IrCondition::Raw(op.to_string());
             }
-            statements.push(assign("rcx", bin(IrBinOp::Sub, reg("rcx"), konst(1))));
+            statements.push(
+                assign("rcx", bin(IrBinOp::Sub, reg("rcx"), konst(1))).with_site(instruction.address),
+            );
             return if op == "loop" {
                 count_test("rcx", true)
             } else {
@@ -631,20 +645,19 @@ fn branch_condition(
         .filter(|register| !statements[writer.end..].iter().any(|s| defines(s, register)));
     match zero {
         Some(register) if writer.logical => {
-            statements.push(assign(
-                "flags",
-                bin(IrBinOp::Sub, reg(&register), konst(0)),
-            ));
+            statements.push(
+                assign("flags", bin(IrBinOp::Sub, reg(&register), konst(0))).with_site(writer.site),
+            );
             IrCondition::Raw(op.to_string())
         }
         Some(register) if matches!(op, "je" | "jz" | "jne" | "jnz") => {
             count_test(&register, op.starts_with("jn"))
         }
         _ => {
-            statements.push(assign(
-                "flags",
-                IrExpr::Value(IrValue::Unknown(writer.mnemonic)),
-            ));
+            statements.push(
+                assign("flags", IrExpr::Value(IrValue::Unknown(writer.mnemonic)))
+                    .with_site(writer.site),
+            );
             IrCondition::Raw(op.to_string())
         }
     }

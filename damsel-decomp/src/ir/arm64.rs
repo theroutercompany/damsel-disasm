@@ -77,7 +77,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                         destination: temp.to_string(),
                         address: address.clone(),
                         access: MemAccess::UNKNOWN,
-                        site: 0,
+                        site,
                     });
                     statements.push(IrStatement::Store {
                         address,
@@ -87,7 +87,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                             rhs: Box::new(value),
                         },
                         access: MemAccess::UNKNOWN,
-                        site: 0,
+                        site,
                     });
                     return;
                 }
@@ -106,7 +106,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                     lhs: Box::new(operand_expr(instruction.operands.get(flag_lhs))),
                     rhs: Box::new(operand_expr(instruction.operands.get(flag_rhs))),
                 },
-                site: 0,
+                site,
             });
             if has_destination {
                 let dst = destination.clone().unwrap();
@@ -117,7 +117,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                         lhs: Box::new(operand_expr(instruction.operands.get(1))),
                         rhs: Box::new(operand_expr(instruction.operands.get(2))),
                     },
-                    site: 0,
+                    site,
                 });
             }
             return;
@@ -130,7 +130,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                     lhs: Box::new(operand_expr(instruction.operands.get(1))),
                     rhs: Box::new(operand_expr(instruction.operands.get(2))),
                 },
-                site: 0,
+                site,
             });
             return;
         }
@@ -174,7 +174,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                             }),
                             rhs: Box::new(IrExpr::Value(IrValue::Const(immediate << shift))),
                         },
-                        site: 0,
+                        site,
                     })
                 });
                 match merged {
@@ -193,7 +193,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                     statements.push(IrStatement::Assign {
                         destination: dst,
                         expression: operand_expr(instruction.operands.get(1)),
-                        site: 0,
+                        site,
                     });
                 }
             }
@@ -216,7 +216,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                                 },
                                 value: IrExpr::Value(IrValue::Register(register)),
                                 access,
-                                site: 0,
+                                site,
                             });
                         }
                     }
@@ -248,7 +248,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                                     displacement: displacement + pair_stride(access) * index as i64,
                                 },
                                 access,
-                                site: 0,
+                                site,
                             });
                         }
                     }
@@ -272,7 +272,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                             "cond:{}",
                             lower.trim_start_matches("cset")
                         ))),
-                        site: 0,
+                        site,
                     });
                 } else {
                     *unknowns += 1;
@@ -295,7 +295,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                     statements.push(IrStatement::Assign {
                         destination: dst,
                         expression: IrExpr::Value(IrValue::Const(target)),
-                        site: 0,
+                        site,
                     });
                 } else {
                     *unknowns += 1;
@@ -324,7 +324,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                             destination: dst,
                             address,
                             access,
-                            site: 0,
+                            site,
                         });
                         statements.extend(after);
                     } else {
@@ -356,7 +356,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                         address,
                         value,
                         access,
-                        site: 0,
+                        site,
                     });
                     statements.extend(after);
                 } else {
@@ -389,12 +389,12 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                         address,
                         value: IrExpr::Value(IrValue::Register(value)),
                         access,
-                        site: 0,
+                        site,
                     });
                     statements.push(IrStatement::Assign {
                         destination: status,
                         expression: IrExpr::Value(IrValue::Unknown(format!("{lower} status"))),
-                        site: 0,
+                        site,
                     });
                 } else {
                     *unknowns += 1;
@@ -461,7 +461,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                             taken: Box::new(taken),
                             not_taken: Box::new(not_taken),
                         },
-                        site: 0,
+                        site,
                     });
                 } else {
                     *unknowns += 1;
@@ -478,7 +478,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                     statements.push(IrStatement::Assign {
                         destination: dst,
                         expression: operand_expr(instruction.operands.get(1)),
-                        site: 0,
+                        site,
                     });
                 }
             }
@@ -502,7 +502,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                                 rhs: Box::new(operand_expr(instruction.operands.get(2))),
                             }),
                         },
-                        site: 0,
+                        site,
                     });
                 }
             }
@@ -528,7 +528,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                     statements.push(IrStatement::Assign {
                         destination: dst,
                         expression: value,
-                        site: 0,
+                        site,
                     });
                 } else {
                     *unknowns += 1;
@@ -710,6 +710,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                 }
             };
         current.terminator = terminator;
+        current.terminator_site = Some(instruction.address);
         blocks.push(std::mem::replace(
             &mut current,
             IrBlock {
@@ -768,7 +769,7 @@ fn mark_unmodelled_effects(
             statements.push(IrStatement::Assign {
                 destination: register,
                 expression: unknown(),
-                site: 0,
+                site: instruction.address,
             });
         }
     }
@@ -776,7 +777,7 @@ fn mark_unmodelled_effects(
         statements.push(IrStatement::Assign {
             destination: "flags".to_string(),
             expression: unknown(),
-            site: 0,
+            site: instruction.address,
         });
     }
 }
@@ -997,7 +998,7 @@ fn memory_operand(instruction: &DecodedInstruction) -> Option<MemoryOperand> {
                 lhs: Box::new(IrExpr::Value(IrValue::Register(base.clone()))),
                 rhs: Box::new(IrExpr::Value(IrValue::Const(amount.unsigned_abs()))),
             },
-            site: 0,
+            site: instruction.address,
         })
     };
     let address = IrExpr::AddrOf {

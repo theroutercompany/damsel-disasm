@@ -312,6 +312,21 @@ pub enum IrStatement {
     },
 }
 
+impl IrStatement {
+    /// The statement with the address of the instruction it comes from
+    /// set. Calls and unknown statements keep the site they were built
+    /// with.
+    pub(crate) fn with_site(mut self, address: u64) -> Self {
+        match &mut self {
+            Self::Assign { site, .. } | Self::Load { site, .. } | Self::Store { site, .. } => {
+                *site = address;
+            }
+            Self::Call { .. } | Self::Unknown { .. } => {}
+        }
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IrCondition {
     /// Flag condition not yet modeled — kept as the mnemonic so
@@ -378,7 +393,7 @@ fn elided_marker(mnemonic: &str, site: u64) -> IrStatement {
     IrStatement::Assign {
         destination: format!("{ELIDED_PREFIX}{mnemonic}"),
         expression: IrExpr::Value(IrValue::Const(site)),
-        site: 0,
+        site,
     }
 }
 
