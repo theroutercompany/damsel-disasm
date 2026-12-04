@@ -231,10 +231,12 @@ fn every_request_belongs_to_a_kind() {
 
 #[test]
 fn a_response_has_the_kind_of_its_request() {
-    let page = |rows| Page {
-        rows,
-        exhausted: true,
-    };
+    fn page<T>(rows: Vec<T>) -> Page<T> {
+        Page {
+            rows,
+            exhausted: true,
+        }
+    }
     assert_eq!(
         Response::Resolved(Place {
             source_id: 1,

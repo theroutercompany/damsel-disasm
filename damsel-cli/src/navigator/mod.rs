@@ -10,5 +10,6 @@ pub mod command;
 pub mod effect;
 pub mod keymap;
 pub mod location;
+pub mod reducer;
 pub mod state;
 pub mod text;
