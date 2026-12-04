@@ -37,9 +37,11 @@
 mod build;
 mod coverage;
 pub mod fuzzy;
+mod listing;
 mod query;
 pub mod resolve;
 
+pub use listing::FunctionRow;
 pub use query::{
     FunctionCursor, NameHit, NameKind, NameRow, NavAnnotation, NavFunction, NavString, NavXref,
     XrefCursor, XrefTarget,

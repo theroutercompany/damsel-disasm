@@ -311,7 +311,7 @@ final class WorkbenchStoreTests: XCTestCase {
     @MainActor
     func testDisassemblyActionHelpSurfacesDisabledReason() async {
         let unloadedStore = WorkbenchStore(client: nil)
-        XCTAssertEqual(unloadedStore.disassemblyActionHelp, "Load a Mach-O binary before disassembling.")
+        XCTAssertEqual(unloadedStore.disassemblyActionHelp, "Load a Mach-O or ELF binary before disassembling.")
 
         let loadedStore = WorkbenchStore(client: SuggestionClient(response: []), loadedImage: Self.sampleImage())
         loadedStore.limitText = ""
@@ -331,7 +331,7 @@ final class WorkbenchStoreTests: XCTestCase {
 
         XCTAssertFalse(didRun)
         XCTAssertEqual(server.startCount, 0)
-        XCTAssertEqual(store.bannerMessage, "Load a Mach-O before requesting disassembly.")
+        XCTAssertEqual(store.bannerMessage, "Load a Mach-O or ELF binary before requesting disassembly.")
         XCTAssertEqual(store.statusText, "Awaiting local binary")
     }
 
@@ -359,7 +359,7 @@ final class WorkbenchStoreTests: XCTestCase {
         let unloadedStore = WorkbenchStore(client: nil)
         XCTAssertEqual(
             unloadedStore.commandAvailability(for: .runDisassembly),
-            .disabled("Load a Mach-O binary before disassembling.")
+            .disabled("Load a Mach-O or ELF binary before disassembling.")
         )
         XCTAssertEqual(
             unloadedStore.commandAvailability(for: .copySelectedRow),
@@ -540,7 +540,7 @@ final class WorkbenchStoreTests: XCTestCase {
         await store.loadFile(textFile)
 
         XCTAssertEqual(store.statusText, "Load failed")
-        XCTAssertEqual(store.bannerMessage, "Selected file is not a Mach-O or universal binary: notes.txt")
+        XCTAssertEqual(store.bannerMessage, "Selected file is not a Mach-O, universal or ELF64 binary: notes.txt")
         XCTAssertNil(store.loadedImage)
         let uploadedFilePath = await client.uploadedFilePath
         XCTAssertNil(uploadedFilePath)
