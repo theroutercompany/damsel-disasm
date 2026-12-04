@@ -65,7 +65,26 @@ damsel annotate <project> --function _main --rename main_entry
                                    # User rename (comment/tag too)
 damsel annotate <project> --list   # List annotations
 damsel annotate <project> --undo   # Undo newest (set DAMSEL_ACTOR)
+damsel annotate <project> --at _main+0x10 --comment "loads the key"
+                                   # Comment or tag on any address
+damsel annotate <project> --list --kind comment --function _main
+                                   # Filter: --kind --value --actor --function
+damsel annotate <project> --rename-regex '^_(.*)' --to 'fn_$1' [--apply]
+                                   # Rename by pattern (dry run without --apply)
+damsel annotate <project> --export notes.jsonl
+damsel annotate <project> --import notes.jsonl [--apply]
+                                   # Move annotations between projects
+damsel import-symbols <project> names.csv --from csv [--apply]
+                                   # Names from CSV or IDC (--from idc)
 ```
+
+Bulk commands (`--rename-regex`, `--import`, `import-symbols`) write
+nothing unless `--apply` is passed, read and check everything before the
+first write, and refuse input over their limits: a file of at most 64 MiB,
+a line of at most 64 KiB, a name or value of at most 4096 bytes, and at
+most `--max-changes` changes (default 10,000, at most 1,000,000). Each
+annotation is written on its own, so a large `--apply` takes time (see the
+change log).
 
 ### Running Processes (Linux)
 ```sh

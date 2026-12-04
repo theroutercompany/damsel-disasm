@@ -10,6 +10,27 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- Annotations in bulk. `annotate <project> --at <place> --comment|--tag`
+  puts a comment or tag on any address the place resolver accepts
+  (`_main+0x10`, `0x1f04`); `--rename` with `--at` needs the start of a
+  function. `annotate --list` takes `--kind` (repeatable), `--value`,
+  `--actor` and `--function` (annotations on addresses inside that
+  function); with `--list`, `--function` is a filter and was ignored
+  before. `--rename-regex PATTERN --to TEMPLATE` renames every function
+  whose name matches (the first match is replaced; `$1` and `${name}` work)
+  and, like `--import FILE` and the new
+  `import-symbols <project> <file> --from csv|idc`, writes nothing unless
+  `--apply` is passed. They refuse, before any write, duplicate new names,
+  empty names, names with control characters, files over 64 MiB, lines
+  over 64 KiB, values over 4096 bytes and more than `--max-changes`
+  changes (default 10,000, at most 1,000,000). `--export FILE` (`-` for
+  stdout) writes one JSON object per annotation (`address`, `kind`,
+  `value`, `actor`, and `source` when the project has several sources);
+  `--import` adds what the project lacks and adds nothing the second time.
+  Measured on a project of 13,146 functions (x86_64 Linux container,
+  debug build): 1,000 renames applied in about 9 s and 10,000 in about
+  280 s, because each annotation is a transaction of its own; a batch
+  write in the project crate is a separate change.
 - Call graph views. `query --callers-of F --depth N` lists the callers
   of the callers to N levels (1 to 32), and the new
   `query --callees-of F [--depth N]` goes downwards, as an indented tree
