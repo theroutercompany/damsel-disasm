@@ -38,12 +38,20 @@ impl ViewKind {
 
     /// The word the command language uses for this view.
     pub fn name(self) -> &'static str {
-        unimplemented!()
+        match self {
+            ViewKind::Functions => "functions",
+            ViewKind::Disasm => "disasm",
+            ViewKind::Pseudo => "pseudo",
+            ViewKind::Split => "split",
+            ViewKind::Hex => "hex",
+            ViewKind::Strings => "strings",
+            ViewKind::Xrefs => "xrefs",
+        }
     }
 
     /// The view a command word names, or `None`.
     pub fn from_name(name: &str) -> Option<ViewKind> {
-        unimplemented!()
+        ViewKind::ALL.into_iter().find(|view| view.name() == name)
     }
 }
 
@@ -71,7 +79,10 @@ pub enum HistoryEdge {
 
 impl fmt::Display for HistoryEdge {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        unimplemented!()
+        f.write_str(match self {
+            HistoryEdge::Start => "history start",
+            HistoryEdge::End => "history end",
+        })
     }
 }
 
@@ -84,54 +95,76 @@ pub struct History {
 }
 
 impl History {
+    fn push_back(&mut self, location: Location) {
+        if self.back.len() == HISTORY_CAP {
+            self.back.remove(0);
+        }
+        self.back.push(location);
+    }
+
     /// A history that starts at `start`, with nothing before or after.
     pub fn new(start: Location) -> History {
-        unimplemented!()
+        History {
+            back: Vec::new(),
+            current: start,
+            forward: Vec::new(),
+        }
     }
 
     /// Where the analyst is now.
     pub fn current(&self) -> &Location {
-        unimplemented!()
+        &self.current
     }
 
     /// How many places `back` can still return to.
     pub fn back_len(&self) -> usize {
-        unimplemented!()
+        self.back.len()
     }
 
     /// How many places `forward` can still return to.
     pub fn forward_len(&self) -> usize {
-        unimplemented!()
+        self.forward.len()
     }
 
     /// Go to another place: another function, a search result, a mark or
     /// `goto`. The current place is kept for `back` and the forward stack
     /// is cleared. A jump to the place already current changes nothing.
     pub fn jump(&mut self, to: Location) {
-        unimplemented!()
+        if to == self.current {
+            return;
+        }
+        let from = std::mem::replace(&mut self.current, to);
+        self.push_back(from);
+        self.forward.clear();
     }
 
     /// Move the cursor inside the current function: the address replaces
     /// the current one and nothing is kept for `back`.
     pub fn move_cursor(&mut self, address: u64) {
-        unimplemented!()
+        self.current.address = address;
     }
 
     /// Show the current address in another view; nothing is kept for
     /// `back`.
     pub fn switch_view(&mut self, view: ViewKind) {
-        unimplemented!()
+        self.current.view = view;
     }
 
     /// Return to the previous place, or say that there is none.
     #[must_use = "at the start of the history the caller has to say so"]
     pub fn back(&mut self) -> Result<&Location, HistoryEdge> {
-        unimplemented!()
+        let previous = self.back.pop().ok_or(HistoryEdge::Start)?;
+        let from = std::mem::replace(&mut self.current, previous);
+        self.forward.push(from);
+        Ok(&self.current)
     }
 
     /// Return to the place `back` came from, or say that there is none.
     #[must_use = "at the end of the history the caller has to say so"]
     pub fn forward(&mut self) -> Result<&Location, HistoryEdge> {
-        unimplemented!()
+        let next = self.forward.pop().ok_or(HistoryEdge::End)?;
+        let from = std::mem::replace(&mut self.current, next);
+        self.push_back(from);
+        Ok(&self.current)
     }
 }
