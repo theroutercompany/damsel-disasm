@@ -214,6 +214,17 @@ GitHub prerelease conventions:
 - Portable self-tests for the real-cache evidence packaging and audit gates.
 
 ### Changed
+- The server builds the lookup tables of a Mach-O image (its symbols,
+  imports and stubs) once for each image it holds, on the first request
+  that disassembles a function, and not on every request. The tables are
+  counted with the image against the cache's byte bound, and are dropped
+  with it. A request on a function of a synthetic 79 MB arm64 image of one
+  million symbols went from about 1 s to about 1.3 ms for the pseudocode and
+  the control-flow graph of a project function, and from 0.3 to 1 s to
+  about 1 ms or less for an uploaded image's disassembly, decompilation
+  and control-flow graph (median of five requests after the first). The
+  first request on an image pays for the tables, about 0.1 s here. The
+  tables of that image take about 32 MB. No response changes.
 - `query --callers-of` prints function names for a line of text, as the
   other listings do: a control or invisible character or a backslash in
   a name is written as an escape (JSON keeps the name as it is).
