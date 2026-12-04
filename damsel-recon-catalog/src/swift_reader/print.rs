@@ -303,11 +303,12 @@ impl<'t> Printer<'t> {
     // ---- output ------------------------------------------------------
 
     /// Appends text. The reading must stay shorter than the cap.
+    /// The check comes first: text that would reach the cap is not appended.
     pub(super) fn w(&mut self, s: &str) -> P {
-        self.out.push_str(s);
-        if self.out.len() >= self.cap {
+        if self.out.len().saturating_add(s.len()) >= self.cap {
             return Err(Stop::Output);
         }
+        self.out.push_str(s);
         Ok(())
     }
 
@@ -1144,7 +1145,14 @@ impl<'t> Printer<'t> {
 
     /// `demangleSymbolAsString(text)` with the default options: the reading, or the
     /// text itself when it is not a name the demangler reads.
+    ///
+    /// A nested name over `MAX_MANGLED_BYTES` is `Stop::Output`, the same stop
+    /// as a text over `MAX_TEXT_BYTES`: both are too much text for a reading.
+    /// (Node text is already capped, so a name from a node is never over it.)
     pub(super) fn demangle_symbol_as_string(&mut self, text: &str) -> Result<String, Stop> {
+        if text.len() > super::MAX_MANGLED_BYTES {
+            return Err(Stop::Output);
+        }
         let meter = self.meter.clone();
         let (outcome, meter) = super::parse::demangle_symbol_metered(text.as_bytes(), meter);
         self.meter = meter;

@@ -9,13 +9,26 @@
 //! (`_T`) mangling and symbolic references (bytes `\x01`..`\x1f`) are not read.
 
 use super::node::{Id, Kind, Payload, Tree};
-use super::{Limits, Meter, Stop};
+use super::{Limits, MAX_TEXT_BYTES, Meter, Stop};
 
 type N = Option<Id>;
 type R = Result<N, Stop>;
 
 const MAX_NUM_WORDS: usize = 26;
 const MAX_REPEAT_COUNT: i32 = 2048;
+
+/// Appends to an identifier under construction. The text of a node is at most
+/// `MAX_TEXT_BYTES`, so an identifier that word substitutions or a decoded
+/// punycode string would grow past it stops here, before the bytes are added.
+fn extend_identifier(identifier: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Stop> {
+    match identifier.len().checked_add(bytes.len()) {
+        Some(total) if total <= MAX_TEXT_BYTES => {
+            identifier.extend_from_slice(bytes);
+            Ok(())
+        }
+        _ => Err(Stop::Output),
+    }
+}
 
 fn is_digit(c: u8) -> bool {
     c.is_ascii_digit()
@@ -349,9 +362,19 @@ impl<'a> Demangler<'a> {
         let Some(node) = node else {
             return Ok(None);
         };
+        // The copy costs the children and the text, charged before it is made.
+        let (child_count, text_len) = {
+            let source = self.tree.node(node)?;
+            let text_len = match &source.payload {
+                Payload::Text(text) => text.len(),
+                _ => 0,
+            };
+            (source.children.len(), text_len)
+        };
+        self.meter
+            .charge(child_count.saturating_add(text_len / 16).saturating_add(1))?;
         let payload = self.tree.node(node)?.payload.clone();
         let children = self.tree.node(node)?.children.clone();
-        self.meter.charge(children.len().saturating_add(1))?;
         let new_node = self.tree.push(new_kind, payload)?;
         for child in children {
             self.tree.add_child(new_node, child)?;
@@ -849,7 +872,7 @@ impl<'a> Demangler<'a> {
                     return Ok(None);
                 };
                 self.meter.charge((slice.len() / 16).saturating_add(1))?;
-                identifier.extend_from_slice(slice);
+                extend_identifier(&mut identifier, slice)?;
             }
             if self.next_if(b'0') {
                 break;
@@ -869,13 +892,14 @@ impl<'a> Demangler<'a> {
             let slice: &'a [u8] = self.text.get(self.pos..end).ok_or(Stop::Malformed)?;
             self.meter.charge((slice.len() / 8).saturating_add(1))?;
             if is_punycoded {
-                let Some(decoded) = super::punycode::decode_punycode_utf8(slice) else {
+                let Some(decoded) = super::punycode::decode_punycode_utf8(slice, &mut self.meter)?
+                else {
                     return Ok(None);
                 };
                 self.meter.charge((decoded.len() / 8).saturating_add(1))?;
-                identifier.extend_from_slice(decoded.as_bytes());
+                extend_identifier(&mut identifier, decoded.as_bytes())?;
             } else {
-                identifier.extend_from_slice(slice);
+                extend_identifier(&mut identifier, slice)?;
                 let mut word_start_pos: Option<usize> = None;
                 let len = slice.len();
                 for idx in 0..=len {

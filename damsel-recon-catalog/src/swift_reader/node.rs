@@ -468,7 +468,15 @@ pub(crate) struct Tree {
 
 impl Tree {
     /// Appends a node. The caller charges the step budget.
+    ///
+    /// This is the one place where a node is made, so it is where the text cap
+    /// holds: a text over `MAX_TEXT_BYTES` is `Stop::Output`.
     pub(crate) fn push(&mut self, kind: Kind, payload: Payload) -> Result<Id, Stop> {
+        if let Payload::Text(text) = &payload
+            && text.len() > super::MAX_TEXT_BYTES
+        {
+            return Err(Stop::Output);
+        }
         let id = u32::try_from(self.nodes.len()).map_err(|_| Stop::Steps)?;
         self.nodes.push(Node {
             kind,

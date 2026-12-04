@@ -2,6 +2,16 @@
 //!
 //! Derived from the Swift project's demangler (lib/Demangling), Apache License 2.0 with
 //! Runtime Library Exception; see LICENSE-SWIFT.txt.
+//!
+//! Bounds. The input is at most `MAX_MANGLED_BYTES` (4,096): the caller refuses
+//! longer names, nested ones included. So the loops that walk the input or the
+//! decoded scalars (the basic part, the digits, `encode_to_utf8`) run at most
+//! 4,096 times, and the caller has charged the step counter for the input
+//! length. The one loop whose cost grows faster than the input is the insert in
+//! the middle of the vector (quadratic); it charges the counter for the
+//! elements it moves.
+
+use super::{Meter, Stop};
 
 const BASE: i32 = 36;
 const TMIN: i32 = 1;
@@ -53,8 +63,9 @@ fn adapt(delta: i32, numpoints: i32, firsttime: bool) -> i32 {
     )
 }
 
-/// `decodePunycode`: code points, or `None` for the C++ `false`.
-fn decode_punycode(input: &[u8]) -> Option<Vec<u32>> {
+/// `decodePunycode`: code points, `None` for the C++ `false`, or the stop that
+/// the step counter gave.
+fn decode_punycode(input: &[u8], meter: &mut Meter) -> Option<Result<Vec<u32>, Stop>> {
     let mut out: Vec<u32> = Vec::new();
     let mut n: u32 = INITIAL_N;
     let mut i: i32 = 0;
@@ -121,10 +132,14 @@ fn decode_punycode(input: &[u8]) -> Option<Vec<u32>> {
         if at > out.len() {
             return None;
         }
+        // One step for 16 elements moved by the insert (and one for the insert).
+        if let Err(stop) = meter.charge((out.len().saturating_sub(at) / 16).saturating_add(1)) {
+            return Some(Err(stop));
+        }
         out.insert(at, n);
         i = i.wrapping_add(1);
     }
-    Some(out)
+    Some(Ok(out))
 }
 
 /// `encodeToUTF8` for scalars that `decode_punycode` made.
@@ -144,8 +159,14 @@ fn encode_to_utf8(scalars: &[u32]) -> Option<String> {
     Some(out)
 }
 
-/// `decodePunycodeUTF8`.
-pub(super) fn decode_punycode_utf8(input: &[u8]) -> Option<String> {
-    let code_points = decode_punycode(input)?;
-    encode_to_utf8(&code_points)
+/// `decodePunycodeUTF8`: the text, `Ok(None)` for the C++ `false`, or a stop.
+pub(super) fn decode_punycode_utf8(
+    input: &[u8],
+    meter: &mut Meter,
+) -> Result<Option<String>, Stop> {
+    match decode_punycode(input, meter) {
+        None => Ok(None),
+        Some(Err(stop)) => Err(stop),
+        Some(Ok(code_points)) => Ok(encode_to_utf8(&code_points)),
+    }
 }

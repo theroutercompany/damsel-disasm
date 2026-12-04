@@ -74,8 +74,19 @@ pub const DEFAULT_LIMITS: Limits = Limits {
     output_bytes: 4096,
 };
 
-/// The longest mangled name read.
+/// The longest mangled name read. The same bound holds for a name nested in
+/// another one (a specialization names a function by its mangled name): a
+/// nested name over it is not read (`Stop::Output`).
 pub const MAX_MANGLED_BYTES: usize = 4096;
+
+/// The most text one node carries (an identifier, a literal). A reading is
+/// shorter than `DEFAULT_LIMITS.output_bytes` (4,096), so a longer piece of text
+/// can never be part of one. The cap is checked where a node is made
+/// (`Tree::push`) and while an identifier is built from word substitutions
+/// and punycode, so no text in the tree is longer than this, and every loop
+/// over a text, a nested name or a decoded identifier runs at most this many
+/// times. Over the cap: `Stop::Output`.
+pub(crate) const MAX_TEXT_BYTES: usize = 4096;
 
 /// Which of the two readings to produce.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
