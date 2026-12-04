@@ -10,6 +10,22 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- Call graph views. `query --callers-of F --depth N` lists the callers
+  of the callers to N levels (1 to 32), and the new
+  `query --callees-of F [--depth N]` goes downwards, as an indented tree
+  (JSON: a `tree` beside the direct `callers`/`callees`). A function
+  seen before is a leaf marked `repeated` and is not expanded twice, and
+  an answer holds at most `--max-nodes` functions (default 10,000, at
+  most 1,000,000) and says when it was cut. Without `--depth`,
+  `--callers-of` prints what it printed before. The new
+  `damsel callgraph <project> --root F [--depth N] [--direction
+  callees|callers] [--max-nodes N] [--dot]` prints the neighbourhood as
+  `caller -> callee` edges, as `nodes` and `edges` in JSON, or as a
+  Graphviz digraph with escaped names. `summary` lists the callers of
+  the function (a `callers` array in JSON). These read the navigation
+  index when it is usable and the stored facts otherwise, with the same
+  output (`DAMSEL_NAV_INDEX`); `query --callers-of` no longer loads
+  every call edge of the project when the index answers.
 - Pseudocode prints an Objective-C message send in bracket form:
   `[x0 title];`, `[x0 setName:x2 age:x3]; /* arguments as integer
   registers */`. It used to print the stub name with two fixed

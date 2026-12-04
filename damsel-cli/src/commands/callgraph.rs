@@ -565,7 +565,7 @@ pub(crate) fn direct_callers(
 mod tests {
     use super::*;
 
-    fn edges_of(list: &[(u64, &[u64])]) -> impl FnMut(u64) -> Result<Vec<u64>, ()> + '_ {
+    fn edges_of<'a>(list: &'a [(u64, &'a [u64])]) -> impl FnMut(u64) -> Result<Vec<u64>, ()> + 'a {
         move |function| {
             Ok(list
                 .iter()
