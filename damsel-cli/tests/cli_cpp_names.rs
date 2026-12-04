@@ -644,36 +644,51 @@ fn doubling_names_have_long_readable_forms() {
     }
 }
 
-/// What a measured run left behind: its exit code, the start of its output,
-/// the size of the output, its number of lines, what it wrote to stderr and
-/// the peak resident memory of the process in KiB.
+/// Runs `damsel` with `args` as a child under `RLIMIT_DATA` of `data_mib`
+/// MiB, set between `fork` and `exec`: the child fails (its allocation is
+/// refused) if it needs more. The limit is the child's own, so the size of
+/// the test process, whose peak a child's reported peak would include, does
+/// not enter into it. Returns the exit code, the start of the output, the
+/// size of the output, its number of lines and what was written to stderr;
+/// the output is read as it comes and not kept.
 #[cfg(target_os = "linux")]
-struct Measured {
-    code: i32,
+struct Limited {
+    code: Option<i32>,
     head: Vec<u8>,
     len: u64,
     lines: u64,
     stderr: Vec<u8>,
-    peak_kib: u64,
 }
 
-/// Runs `damsel` with `args`, reading its output as it comes without
-/// keeping it, so the test itself stays small.
-// `wait4` below waits for the child, which `Child::wait` cannot do with the
-// resource usage.
-#[allow(clippy::zombie_processes)]
 #[cfg(target_os = "linux")]
-fn run_measured(args: &[&str]) -> Measured {
+fn run_limited(args: &[&str], data_mib: u64) -> Limited {
     use std::io::Read;
+    use std::os::unix::process::CommandExt;
     use std::process::Stdio;
 
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+    let limit = data_mib * 1024 * 1024;
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_damsel-cli"));
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start damsel");
+        .stderr(Stdio::piped());
+    // SAFETY: the closure only calls `setrlimit`, which is async-signal-safe
+    // and allocates nothing.
+    unsafe {
+        command.pre_exec(move || {
+            let rlimit = libc::rlimit {
+                rlim_cur: limit,
+                rlim_max: limit,
+            };
+            if libc::setrlimit(libc::RLIMIT_DATA, &rlimit) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+    let mut child = command.spawn().expect("start damsel");
     let mut stderr = child.stderr.take().expect("stderr");
     let errors = std::thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -694,40 +709,31 @@ fn run_measured(args: &[&str]) -> Measured {
         lines += chunk[..read].iter().filter(|byte| **byte == b'\n').count() as u64;
     }
     let stderr = errors.join().expect("stderr reader");
-    let mut status = 0;
-    // SAFETY: `rusage` is plain data that `wait4` fills in, and the child
-    // is waited for exactly once, here.
-    let usage = unsafe {
-        let mut usage: libc::rusage = std::mem::zeroed();
-        let pid = libc::wait4(child.id() as libc::pid_t, &mut status, 0, &mut usage);
-        assert_eq!(pid, child.id() as libc::pid_t, "wait4");
-        usage
-    };
-    assert!(libc::WIFEXITED(status), "damsel did not exit: {status}");
-    Measured {
-        code: libc::WEXITSTATUS(status),
+    let status = child.wait().expect("wait");
+    Limited {
+        code: status.code(),
         head,
         len,
         lines,
         stderr,
-        peak_kib: u64::try_from(usage.ru_maxrss).expect("maxrss"),
     }
 }
 
 /// Names for the memory tests: enough that all their readable forms
-/// together are 330 MB, in a file of 2.6 MB.
+/// together would be 330 MB, in a file of 2.6 MB.
 #[cfg(target_os = "linux")]
 const MEMORY_TEST_NAMES: usize = 20_000;
 
-/// The peak memory, in KiB, that a default `search` and a text `functions`
-/// may use on those names. The process itself needs about 30 to 50 MB.
+/// The data segment, in MiB, that a default `search` and a text `functions`
+/// may use on those names, as a limit on the child. A run needs under
+/// 16 MiB in a debug build; the limit leaves room for a slower machine.
 #[cfg(target_os = "linux")]
-const SEARCH_PEAK_KIB: u64 = 120 * 1024;
+const SEARCH_DATA_MIB: u64 = 64;
 #[cfg(target_os = "linux")]
-const FUNCTIONS_PEAK_KIB: u64 = 100 * 1024;
+const FUNCTIONS_DATA_MIB: u64 = 64;
 
 /// A search that matches nothing does not keep the readable forms of the
-/// names it looked at.
+/// names it looked at: it runs under a data limit of its own.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_default_search_does_not_hold_every_readable_form() {
@@ -737,9 +743,13 @@ fn a_default_search_does_not_hold_every_readable_form() {
     let project = analyzed(&dir, &refs);
     drop(names);
 
-    let run = run_measured(&["search", &project, "zzzz"]);
-    eprintln!("search zzzz: peak {} KiB", run.peak_kib);
-    assert_eq!(run.code, 0, "{}", String::from_utf8_lossy(&run.stderr));
+    let run = run_limited(&["search", &project, "zzzz"], SEARCH_DATA_MIB);
+    assert_eq!(
+        run.code,
+        Some(0),
+        "search under {SEARCH_DATA_MIB} MiB of data: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&run.head),
         "search `zzzz`: 0\n",
@@ -750,15 +760,12 @@ fn a_default_search_does_not_hold_every_readable_form() {
         "{}",
         String::from_utf8_lossy(&run.stderr)
     );
-    assert!(
-        run.peak_kib < SEARCH_PEAK_KIB,
-        "search used {} KiB, over {SEARCH_PEAK_KIB} KiB",
-        run.peak_kib
-    );
 }
 
 /// The text listing makes the readable form of a row when it prints the
-/// row, so its memory does not grow with the size of its output.
+/// row, so its memory does not grow with the size of its output, and the
+/// budget of the command keeps the output to a stated size: past it the
+/// rows stay raw and one line on stderr says so.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_functions_listing_does_not_hold_every_readable_form() {
@@ -766,15 +773,19 @@ fn the_functions_listing_does_not_hold_every_readable_form() {
     let names = doubling_names(MEMORY_TEST_NAMES);
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let project = analyzed(&dir, &refs);
+    let raw_row = names[0].len() as u64 + 64;
     drop(names);
 
-    let run = run_measured(&["functions", &project]);
-    eprintln!("functions: peak {} KiB, {} bytes", run.peak_kib, run.len);
-    assert_eq!(run.code, 0, "{}", String::from_utf8_lossy(&run.stderr));
-    assert!(
-        run.stderr.is_empty(),
-        "{}",
+    let run = run_limited(&["functions", &project], FUNCTIONS_DATA_MIB);
+    assert_eq!(
+        run.code,
+        Some(0),
+        "functions under {FUNCTIONS_DATA_MIB} MiB of data: {}",
         String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stderr),
+        "note: some names are shown raw because the name budget for this project was reached\n"
     );
     assert!(
         run.head.starts_with(b"functions: 20000\n"),
@@ -782,12 +793,14 @@ fn the_functions_listing_does_not_hold_every_readable_form() {
         String::from_utf8_lossy(&run.head[..64.min(run.head.len())])
     );
     assert_eq!(run.lines, MEMORY_TEST_NAMES as u64 + 1);
-    // Every row shows its readable form, which is far longer than its name.
-    assert!(run.len > 300_000_000, "{} bytes", run.len);
+    // The first rows show their readable form, which is far longer than the
+    // name; the budget (1 MiB and 1,536 bytes a name) ends that.
+    let allowed = 1_048_576 + 1_536 * MEMORY_TEST_NAMES as u64 + 16_384;
+    assert!(run.len > 1_000_000, "{} bytes", run.len);
     assert!(
-        run.peak_kib < FUNCTIONS_PEAK_KIB,
-        "functions used {} KiB, over {FUNCTIONS_PEAK_KIB} KiB",
-        run.peak_kib
+        run.len < allowed + MEMORY_TEST_NAMES as u64 * raw_row,
+        "{} bytes",
+        run.len
     );
 }
 

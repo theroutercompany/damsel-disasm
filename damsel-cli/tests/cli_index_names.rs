@@ -643,10 +643,12 @@ fn the_listings_without_the_index_keep_to_the_same_budget() {
         "{} bytes",
         shown.len()
     );
-    // The same names under the default `functions` through the index.
+    // `functions` makes names readable per row with the index too, within
+    // the same budget, and says so once.
     let with_index = damsel().args(["functions", &project]).output().unwrap();
     assert!(with_index.status.success());
-    assert_eq!(stderr_lines(&with_index, BUDGET_LINE), 0);
+    assert_eq!(stderr_lines(&with_index, BUDGET_LINE), 1);
+    assert_eq!(text_of(&with_index), shown);
 }
 
 // ---------------------------------------------------------------------------
