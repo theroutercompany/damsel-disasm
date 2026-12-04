@@ -287,7 +287,11 @@ fn listings_print_the_recorded_bytes_for_each_fixture() {
     // An ELF target whose section table can no longer be read (its offset
     // points past the end of the file). The strings are in the segments, and
     // the listings read them through the program headers: values are printed.
-    let odd = analyzed_bytes(&dir, "odd-sections-elf", &damsel_elf::synth::shared_object());
+    let odd = analyzed_bytes(
+        &dir,
+        "odd-sections-elf",
+        &damsel_elf::synth::shared_object(),
+    );
     let mut bytes = damsel_elf::synth::shared_object();
     let past_the_end = bytes.len() as u64 + 0x10_0000;
     bytes[0x28..0x30].copy_from_slice(&past_the_end.to_le_bytes());
@@ -443,6 +447,82 @@ mod bytes_read {
                 failures.push(format!(
                     "{args:?}: success {ok}, read {read} bytes of a {size} byte target"
                 ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Bytes a command may read beyond what the same command reads when the
+    /// target is gone: a look at the first block of the target.
+    const NO_TARGET_SLACK: u64 = 16 * 1024;
+
+    /// Bytes `args` read of `target` beyond the bytes they read when the
+    /// target is not there. The target is moved aside for the second run and
+    /// put back.
+    fn rchar_over_missing_target(target: &Path, scratch: &Path, args: &[&str]) -> (u64, bool) {
+        let (read, ok) = rchar_of(target, scratch, args);
+        let aside = scratch.join("aside");
+        std::fs::rename(target, &aside).unwrap();
+        let (baseline, _) = rchar_of(target, scratch, args);
+        std::fs::rename(&aside, target).unwrap();
+        (read.saturating_sub(baseline), ok)
+    }
+
+    /// A 16 MiB Mach-O file: the fixture and zeros after it.
+    fn padded_macho() -> Vec<u8> {
+        let mut bytes = fixture_bytes("arm64-symbolized");
+        bytes.resize(FILE_SIZE, 0);
+        bytes
+    }
+
+    #[test]
+    fn listings_of_a_macho_project_read_a_prefix_of_a_large_target() {
+        let _serial = serial();
+        let dir = scratch_dir("rchar-macho-prefix");
+        let target = analyzed_bytes(&dir, "big-macho", &padded_macho());
+        let size = std::fs::metadata(&target).unwrap().len();
+        let mut failures = Vec::new();
+        for args in [
+            &["strings", "--limit", "10"][..],
+            &["search", "a"],
+            &["search", "a", "--kind", "string"],
+        ] {
+            let (read, ok) = rchar_of(&target, &dir, args);
+            if !ok || read >= LIMIT {
+                failures.push(format!(
+                    "{args:?}: success {ok}, read {read} bytes of a {size} byte target"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A command that needs no string value does not open the target, for
+    /// each format: kinds that leave out strings, and a page without rows.
+    #[test]
+    fn listings_that_need_no_value_read_nothing_of_the_target() {
+        let _serial = serial();
+        let dir = scratch_dir("rchar-no-values");
+        let targets = [
+            ("macho", analyzed_bytes(&dir, "big-macho", &padded_macho())),
+            (
+                "elf",
+                analyzed_bytes(&dir, "libbig.so.1", &padded_elf(FILE_SIZE)),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (format, target) in &targets {
+            for args in [
+                &["search", "a", "--kind", "function"][..],
+                &["search", "a", "--kind", "function,symbol"],
+                &["strings", "--class", "no-such-class"],
+            ] {
+                let (extra, ok) = rchar_over_missing_target(target, &dir, args);
+                if !ok || extra > NO_TARGET_SLACK {
+                    failures.push(format!(
+                        "{format} {args:?}: success {ok}, read {extra} bytes of the target"
+                    ));
+                }
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
