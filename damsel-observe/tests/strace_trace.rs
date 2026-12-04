@@ -648,6 +648,29 @@ fn a_name_that_many_symbols_share_is_checked_without_a_walk_over_them() {
         assert_eq!(symbols.name_starts_at(name, 0x1000), Some(true));
     }
     assert_eq!(symbols.name_starts_at("h", 0x1000), None);
+
+    // A name that is the other name of the symbols at low addresses
+    // and the name kept at high ones is found at both.
+    let entries = (0..2_000u64).flat_map(|at| {
+        let address = 0x1000 + at * 4;
+        let first = (at < 1_000).then(|| (address, 4, "a".to_string()));
+        first.into_iter().chain([(address, 4, "x".to_string())])
+    });
+    let symbols = SymbolIndex::from_entries(entries, [(0x1000, 0x1000 + 2_000 * 4)]);
+    for at in 0..2_000u64 {
+        let address = 0x1000 + at * 4;
+        assert_eq!(symbols.name_starts_at("x", address), Some(true), "{at}");
+        assert_eq!(
+            symbols.name_starts_at("x", address + 1),
+            Some(false),
+            "{at}"
+        );
+        assert_eq!(
+            symbols.name_starts_at("a", address),
+            (at < 1_000).then_some(true).or(Some(false)),
+            "{at}"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

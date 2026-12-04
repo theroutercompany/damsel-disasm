@@ -1007,6 +1007,18 @@ fn anonymous(flags: &str) -> bool {
     })
 }
 
+/// The mapping grows downward when the page below it is touched
+/// (`MAP_GROWSDOWN`, 0x100 on x86_64 and arm64): pages the trace has no
+/// call for.
+fn grows_down(flags: &str) -> bool {
+    flags.split('|').any(|flag| {
+        let flag = flag.trim();
+        flag == "MAP_GROWSDOWN"
+            || (flag.starts_with(|character: char| character.is_ascii_digit())
+                && number(flag).is_some_and(|bits| bits & 0x100 != 0))
+    })
+}
+
 /// The mapping is shared (`MAP_SHARED`, `MAP_SHARED_VALIDATE`): what is
 /// written through it is in the file, and in every other mapping of it.
 fn shared(flags: &str) -> bool {
@@ -1036,6 +1048,10 @@ struct Replay {
     /// Calls that change memory and were not understood, and the first.
     not_followed: u64,
     first_not_followed: Option<usize>,
+    /// Calls that worked at an address that is no multiple of `page`:
+    /// the memory was traced with smaller pages than the replay uses.
+    off_page: u64,
+    first_off_page: Option<usize>,
     /// The shared memories that ranges name, all address spaces
     /// together: a forked process has the memory of its parent.
     shared: Vec<SharedMemory>,
@@ -1069,6 +1085,8 @@ impl Replay {
             copies_left_out: 0,
             not_followed: 0,
             first_not_followed: None,
+            off_page: 0,
+            first_off_page: None,
             shared: Vec::new(),
             shared_of_file: HashMap::new(),
         }
@@ -1234,6 +1252,28 @@ impl Replay {
         Some(())
     }
 
+    /// Whether a call that changed memory names or returns an address
+    /// that is no multiple of the page size. The kernel refuses such a
+    /// `mprotect`, `munmap` or `mremap` for its arguments (`EINVAL`,
+    /// which is not followed) and returns no such address from `mmap`
+    /// or `mremap`: the size the replay uses is larger than the one
+    /// that was traced, and a call it rounds to its own pages can cover
+    /// a page the real call left alone.
+    fn off_page(&self, call: &Call) -> bool {
+        let off = |address: Option<u64>| address.is_some_and(|address| address % self.page != 0);
+        let named = || {
+            split_top_level(&call.arguments)
+                .first()
+                .and_then(|address| number(address))
+        };
+        match call.name.as_str() {
+            "mmap" | "mmap2" => off(returned(call)),
+            "mprotect" | "pkey_mprotect" | "munmap" => off(named()),
+            "mremap" => off(named()) || off(returned(call)),
+            _ => false,
+        }
+    }
+
     /// The memory effect of `call` and the alarms it raises.
     fn apply(
         &mut self,
@@ -1266,6 +1306,10 @@ impl Replay {
             // The call failed, or did not return: nothing changed.
             _ => return None,
         };
+        if self.off_page(call) {
+            self.off_page += 1;
+            self.first_off_page.get_or_insert(index);
+        }
         if self.budget.exhausted {
             self.alarms_without_history(index, tid, time_us, call, failed, alarms);
             return None;
@@ -1374,6 +1418,14 @@ impl Replay {
             "clone" | "clone3" | "fork" | "vfork" => self.created(tid, call).map(|()| None),
             "mmap" | "mmap2" => {
                 let (first, end, protection, backing) = mapping(call, &arguments, self.page)?;
+                // The mapping grows downward when the page below it is
+                // touched, with no call. Those pages are not followed:
+                // the pages named are mapped as for any call, and the
+                // call is counted.
+                if arguments.get(3).is_some_and(|flags| grows_down(flags)) {
+                    self.not_followed += 1;
+                    self.first_not_followed.get_or_insert(index);
+                }
                 let without_file = backing.without_file();
                 let shared = arguments
                     .get(3)
@@ -2091,7 +2143,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
             // Another thread ran `execve` and goes on under this id:
             // that is the end of that thread, which has no line for it
             // in its own log.
-            EventKind::Superseded { by } => became.push((*by, tid)),
+            EventKind::Superseded { by } if *by != tid => became.push((*by, tid)),
             EventKind::Exited { code } => summary.end = Some(format!("exited with {code}")),
             EventKind::Killed { signal } => summary.end = Some(format!("killed by {signal}")),
             _ => {}
@@ -2495,9 +2547,17 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
     }
     if replay.not_followed > 0 {
         notes.push(format!(
-            "{} calls that change memory were not followed (the first is event {}): `shmat`, `remap_file_pages`, a `mprotect` with `PROT_GROWSDOWN` or `PROT_GROWSUP` beyond the pages it names, or arguments that were not understood; the alarms may be incomplete",
+            "{} calls that change memory were not followed (the first is event {}): `shmat`, `remap_file_pages`, a `mmap` with `MAP_GROWSDOWN` below the pages it maps, a `mprotect` with `PROT_GROWSDOWN` or `PROT_GROWSUP` beyond the pages it names, or arguments that were not understood; the alarms may be incomplete",
             replay.not_followed,
             replay.first_not_followed.unwrap_or(0)
+        ));
+    }
+    if replay.off_page > 0 {
+        notes.push(format!(
+            "{} calls that change memory name an address that is not a multiple of {} bytes (the first is event {}): the memory was traced with smaller pages than the size given, so calls are followed over pages they did not change; the alarms may be incomplete",
+            replay.off_page,
+            replay.page,
+            replay.first_off_page.unwrap_or(0)
         ));
     }
     if tool_symbols_absent > 0 {
@@ -2526,6 +2586,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
             || replay.budget.dropped > 0
             || replay.copies_left_out > 0
             || replay.not_followed > 0
+            || replay.off_page > 0
             || unknown_memory_lines > 0
             || dropped_events > 0
             || long_lines > 0

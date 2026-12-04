@@ -275,6 +275,10 @@ struct ByName {
 /// enough to hold it. Symbols nest rarely and not deeply.
 const NESTING_SEARCH: usize = 32;
 
+/// How many entries with the hash of a name are looked at for one of
+/// that name, when none of that name is at the address asked for.
+const NAME_SEARCH: usize = 32;
+
 impl SymbolIndex {
     /// Index the defined code symbols of `image`.
     pub fn from_elf(image: &ElfImage) -> Self {
@@ -371,22 +375,42 @@ impl SymbolIndex {
         });
         let hash = by_name.hasher.hash_one(name);
         let first = by_name.order.partition_point(|(other, _)| *other < hash);
-        let mut found = None;
-        for (_, position) in by_name.order[first..]
-            .iter()
-            .take_while(|(other, _)| *other == hash)
-        {
-            let Some((address, other)) = self.named(*position) else {
-                continue;
-            };
-            if other == name {
-                if address == start {
-                    return Some(true);
+        let run = &by_name.order[first..];
+        let run = &run[..run.partition_point(|(other, _)| *other == hash)];
+        // A file can give one name to every symbol it has, so the
+        // entries of one name are not walked. They are in order of
+        // position, which is the order of address among `symbols` and
+        // again among `aliases`: the address is searched in each.
+        let aliases =
+            run.partition_point(|(_, position)| (*position as usize) < self.symbols.len());
+        for part in [&run[..aliases], &run[aliases..]] {
+            let at = part.partition_point(|(_, position)| {
+                self.named(*position)
+                    .is_some_and(|(address, _)| address < start)
+            });
+            // More than one entry at an address has this hash only when
+            // two names have the same hash.
+            for (_, position) in &part[at..] {
+                match self.named(*position) {
+                    Some((address, other)) if address == start => {
+                        if other == name {
+                            return Some(true);
+                        }
+                    }
+                    _ => break,
                 }
-                found = Some(false);
             }
         }
-        found
+        // Not at `start`: whether the name is there at all. Entries of
+        // another name with the same hash come first only by chance,
+        // and a few are looked at.
+        run.iter()
+            .take(NAME_SEARCH)
+            .any(|(_, position)| {
+                self.named(*position)
+                    .is_some_and(|(_, other)| other == name)
+            })
+            .then_some(false)
     }
 
     pub fn len(&self) -> usize {

@@ -1349,6 +1349,9 @@ fn a_page_size_larger_than_the_one_traced_shows_in_the_addresses_and_marks_the_c
         format!("mprotect({off:#x}, 4096, {R}) = 0"),
         format!("pkey_mprotect({off:#x}, 4096, {R}, 0) = 0"),
         format!("munmap({off:#x}, 4096) = 0"),
+        // Failed at a hole after the pages before it: the kernel had
+        // taken the address.
+        format!("mprotect({off:#x}, 4096, {R}) = -1 ENOMEM (Cannot allocate memory)"),
         format!(
             "mremap({off:#x}, 4096, 8192, MREMAP_MAYMOVE) = {:#x}",
             A + 0x10_0000
