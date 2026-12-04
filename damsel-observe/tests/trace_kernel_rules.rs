@@ -1212,7 +1212,7 @@ fn a_mprotect_that_reaches_to_the_end_of_a_mapping_that_grows_is_counted_as_not_
     for grows in ["PROT_GROWSDOWN", "PROT_GROWSUP", "0x1000000", "0x2000000"] {
         let mut log = Log::new();
         log.call(&format!(
-            "mmap(NULL, 12288, {RX}, MAP_PRIVATE|MAP_ANONYMOUS|MAP_GROWSDOWN, -1, 0) = {A:#x}"
+            "mmap(NULL, 12288, {RX}, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = {A:#x}"
         ));
         log.call(&format!(
             "mprotect({:#x}, 4096, {RW}|{grows}) = 0",
@@ -1234,6 +1234,151 @@ fn a_mprotect_that_reaches_to_the_end_of_a_mapping_that_grows_is_counted_as_not_
     log.protect(A + 0x1000, 4096, &format!("{RW}|PROT_SEM|0x10"));
     let report = log.report();
     assert_eq!(report["alarms_incomplete"], false);
+}
+
+#[test]
+fn a_mapping_that_grows_down_is_counted_as_not_followed() {
+    // A touch below a mapping made with `MAP_GROWSDOWN` extends it
+    // downward with no call, as writable as the mapping is (seen on
+    // Linux 6.18: one page mapped, the page below written, and the
+    // area in `/proc/self/maps` is two pages). A later `mprotect` of
+    // such a page to executable is a flip the replay cannot see, so
+    // the count of alarms says that it may not be whole.
+    for flags in [
+        "MAP_PRIVATE|MAP_ANONYMOUS|MAP_GROWSDOWN",
+        "MAP_PRIVATE|MAP_ANONYMOUS|0x100",
+        "0x122",
+    ] {
+        let mut log = Log::new();
+        log.call(&format!("mmap(NULL, 4096, {RW}, {flags}, -1, 0) = {A:#x}"));
+        log.protect(A - 0x1000, 4096, RX);
+        let inside = log.probe(A + 0x10);
+        let report = log.report();
+        // The pages it names are followed as for any mapping.
+        assert_eq!(
+            frame_memory(&report, inside)["protection"],
+            "rw-",
+            "{flags}"
+        );
+        assert!(
+            has_note(&report, "1 calls that change memory were not followed"),
+            "{flags}: {:?}",
+            notes(&report)
+        );
+        assert_eq!(report["alarms_incomplete"], true, "{flags}");
+    }
+    // A mapping that does not grow is followed whole. `MAP_STACK`
+    // (0x20000) and `MAP_FIXED` (0x10) do not make one grow.
+    for flags in [
+        "MAP_PRIVATE|MAP_ANONYMOUS|MAP_STACK",
+        "MAP_PRIVATE|MAP_ANONYMOUS|0x20010",
+    ] {
+        let mut log = Log::new();
+        log.call(&format!("mmap(NULL, 4096, {RW}, {flags}, -1, 0) = {A:#x}"));
+        let report = log.report();
+        assert_eq!(report["alarms_incomplete"], false, "{flags}");
+    }
+    // A call that failed mapped nothing.
+    let mut log = Log::new();
+    log.call(&format!(
+        "mmap(NULL, 4096, {RW}, MAP_PRIVATE|MAP_ANONYMOUS|MAP_GROWSDOWN, -1, 0) = -1 ENOMEM (Cannot allocate memory)"
+    ));
+    assert_eq!(log.report()["alarms_incomplete"], false);
+}
+
+/// The log of a kernel with pages of 4 KiB: a page mapped writable, the
+/// page before it mapped read-only, and the first made executable.
+fn two_small_pages(page_size: Option<u64>) -> Value {
+    let mut log = Log::new();
+    log.call(&format!(
+        "mmap(NULL, 4096, {RW}, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = {:#x}",
+        A + 0x2000
+    ));
+    log.call(&format!(
+        "mmap(NULL, 4096, {R}, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = {:#x}",
+        A + 0x1000
+    ));
+    log.protect(A + 0x2000, 4096, RX);
+    let mut read = read(&[(100, &log.text)]);
+    read.page_size = page_size;
+    report(read, &mut Files::default())
+}
+
+#[test]
+fn a_page_size_larger_than_the_one_traced_shows_in_the_addresses_and_marks_the_count() {
+    // With the size that was traced the flip raises its alarm.
+    let right = two_small_pages(None);
+    assert_eq!(kinds(&right), [W_TO_X]);
+    assert_eq!(right["alarms_incomplete"], false);
+    assert!(!has_note(
+        &right,
+        "1 calls that change memory name an address"
+    ));
+    // With a larger size given, the second mapping takes the place of
+    // the first in the replay and the alarm is lost. The log shows the
+    // mistake: every call that changes memory and worked starts on a
+    // page of the kernel, and here three do not.
+    for size in [16_384u64, 65_536] {
+        let wrong = two_small_pages(Some(size));
+        assert_eq!(wrong["alarms_incomplete"], true, "{size}");
+        assert!(
+            has_note(
+                &wrong,
+                &format!(
+                    "3 calls that change memory name an address that is not a multiple of {size} bytes (the first is event 0)"
+                )
+            ),
+            "{size}: {:?}",
+            notes(&wrong)
+        );
+    }
+    // Each call that names an address counts, by the address it names
+    // or returns; one that failed changed nothing and proves nothing.
+    let one = |call: String| {
+        let mut log = Log::new();
+        log.call(&format!(
+            "mmap(NULL, 131072, {RW}, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = {A:#x}"
+        ));
+        log.call(&call);
+        let mut read = read(&[(100, &log.text)]);
+        read.page_size = Some(65_536);
+        report(read, &mut Files::default())
+    };
+    let off = A + 0x1000;
+    for call in [
+        format!("mprotect({off:#x}, 4096, {R}) = 0"),
+        format!("pkey_mprotect({off:#x}, 4096, {R}, 0) = 0"),
+        format!("munmap({off:#x}, 4096) = 0"),
+        format!(
+            "mremap({off:#x}, 4096, 8192, MREMAP_MAYMOVE) = {:#x}",
+            A + 0x10_0000
+        ),
+        format!(
+            "mremap({A:#x}, 4096, 8192, MREMAP_MAYMOVE) = {:#x}",
+            A + 0x10_1000
+        ),
+    ] {
+        let report = one(call.clone());
+        assert!(
+            has_note(
+                &report,
+                "1 calls that change memory name an address that is not a multiple of 65536 bytes (the first is event 1)"
+            ),
+            "{call}: {:?}",
+            notes(&report)
+        );
+        assert_eq!(report["alarms_incomplete"], true, "{call}");
+    }
+    for call in [
+        format!("mprotect({A:#x}, 4096, {R}) = 0"),
+        format!("munmap({:#x}, 4096) = 0", A + 0x1_0000),
+        format!("mprotect({off:#x}, 4096, {R}) = -1 EINVAL (Invalid argument)"),
+        format!("munmap({off:#x}, 4096) = -1 EINVAL (Invalid argument)"),
+        format!("brk({:#x}) = {:#x}", A + 0x20_0123, A + 0x20_0123),
+    ] {
+        let report = one(call.clone());
+        assert_eq!(report["alarms_incomplete"], false, "{call}");
+    }
 }
 
 #[test]

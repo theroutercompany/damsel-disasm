@@ -562,6 +562,94 @@ fn a_thread_that_went_on_as_the_first_thread_by_execve_has_an_end() {
     assert_eq!(end_of(32684).as_deref(), Some("exited with 0"));
 }
 
+#[test]
+fn a_line_about_execve_gives_an_end_only_to_another_thread_that_has_none() {
+    let ends = |threads: &[(u32, &str)]| {
+        let mut reader = StraceReader::new(ParseLimits::default());
+        for (tid, text) in threads {
+            reader
+                .read_thread_log(Some(*tid), text.as_bytes())
+                .expect("log");
+        }
+        let report = build_trace_report(reader.finish(), &mut Files::default());
+        report
+            .threads
+            .iter()
+            .map(|thread| (thread.tid, thread.end.clone()))
+            .collect::<Vec<_>>()
+    };
+    // A thread that has an end keeps it.
+    assert_eq!(
+        ends(&[
+            (
+                300,
+                "1.000000 getpid() = 300\n1.000003 +++ superseded by execve in pid 301 +++\n1.000009 +++ exited with 0 +++\n"
+            ),
+            (
+                301,
+                "1.000001 getpid() = 300\n1.000002 +++ exited with 7 +++\n"
+            ),
+        ]),
+        [
+            (300, Some("exited with 0".to_string())),
+            (301, Some("exited with 7".to_string())),
+        ]
+    );
+    // A thread does not go on as itself: the line in its own log about
+    // its own id is no end, and what follows it may be cut.
+    assert_eq!(
+        ends(&[(
+            300,
+            "1.000000 +++ superseded by execve in pid 300 +++\n1.000001 getpid() = 300\n"
+        )]),
+        [(300, None)]
+    );
+}
+
+#[test]
+fn a_name_that_many_symbols_share_is_checked_without_a_walk_over_them() {
+    // A file can give one name to every symbol it has, and the name a
+    // frame was printed with is checked for every frame. So the check
+    // does not walk the symbols of that name: it finds the one at the
+    // address. `f` is the name kept at each address, `g` its other
+    // name.
+    const SYMBOLS: u64 = 300_000;
+    let entries = (0..SYMBOLS).flat_map(|at| {
+        let address = 0x1000 + at * 4;
+        [(address, 4, "f".to_string()), (address, 4, "g".to_string())]
+    });
+    let symbols = SymbolIndex::from_entries(entries, [(0x1000, 0x1000 + SYMBOLS * 4)]);
+    // The first ask puts the names in order.
+    assert_eq!(symbols.name_starts_at("f", 0x1000), Some(true));
+    let started = std::time::Instant::now();
+    for ask in 0..20_000u64 {
+        let address = 0x1000 + (SYMBOLS - 1 - ask * 7) * 4;
+        for name in ["f", "g"] {
+            assert_eq!(symbols.name_starts_at(name, address), Some(true), "{name}");
+            assert_eq!(
+                symbols.name_starts_at(name, address + 1),
+                Some(false),
+                "{name}"
+            );
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{ask} asks took {:?}",
+            started.elapsed()
+        );
+    }
+    // Before the first and after the last, and a name no symbol has.
+    for name in ["f", "g"] {
+        assert_eq!(symbols.name_starts_at(name, 0xfff), Some(false));
+        assert_eq!(
+            symbols.name_starts_at(name, 0x1000 + SYMBOLS * 4),
+            Some(false)
+        );
+        assert_eq!(symbols.name_starts_at(name, 0x1000), Some(true));
+    }
+    assert_eq!(symbols.name_starts_at("h", 0x1000), None);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn the_page_size_of_this_kernel_is_read() {
