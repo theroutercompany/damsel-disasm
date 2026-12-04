@@ -505,7 +505,7 @@ pub(super) fn build(
                 key_of(address),
                 name,
                 name_id,
-                function.seeds.join(","),
+                super::join_seeds(&function.seeds),
                 function.bound,
                 size,
                 callers.get(&address).copied().unwrap_or(0) as i64,
