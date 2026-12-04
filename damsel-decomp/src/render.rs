@@ -139,6 +139,11 @@ impl TypeHints {
         self.bindings.is_empty()
     }
 
+    /// The lowercase names the bindings are declared on.
+    pub(crate) fn bound_names(&self) -> std::collections::BTreeSet<String> {
+        self.bindings.keys().cloned().collect()
+    }
+
     /// Number of active bindings.
     pub fn len(&self) -> usize {
         self.bindings.len()
@@ -245,18 +250,16 @@ fn stale_arguments_at_entry(function: &IrFunction) -> std::collections::BTreeMap
         .iter()
         .enumerate()
         .map(|(index, block)| match &block.terminator {
-            IrTerminator::Return | IrTerminator::Trap => Vec::new(),
-            IrTerminator::Branch(target) => containing(target).into_iter().collect(),
-            IrTerminator::CondBranch {
-                taken, fallthrough, ..
-            } => containing(taken)
-                .into_iter()
-                .chain(containing(fallthrough))
-                .collect(),
             // No hard end: the code runs on into the next block.
             IrTerminator::WindowEnd | IrTerminator::Unknown { .. } => (index + 1 < count)
                 .then_some(index + 1)
                 .into_iter()
+                .collect(),
+            terminator => terminator
+                .branch_targets()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(containing)
                 .collect(),
         })
         .collect();
@@ -285,12 +288,13 @@ fn stale_arguments_at_entry(function: &IrFunction) -> std::collections::BTreeMap
     // not. Nothing is known about the registers in that block then.
     if let Some((last_start, last)) = index_at.iter().next_back() {
         let past_start = |target: &u64| target > last_start && *target < outside_from;
-        let unknown_entry = function.blocks.iter().any(|block| match &block.terminator {
-            IrTerminator::Branch(target) => past_start(target),
-            IrTerminator::CondBranch {
-                taken, fallthrough, ..
-            } => past_start(taken) || past_start(fallthrough),
-            _ => false,
+        let unknown_entry = function.blocks.iter().any(|block| {
+            block
+                .terminator
+                .branch_targets()
+                .unwrap_or_default()
+                .iter()
+                .any(past_start)
         });
         if unknown_entry {
             at_entry[*last] = u16::MAX;
@@ -631,7 +635,13 @@ fn render_pseudocode_impl(
     let stale_at_entry = stale_arguments_at_entry(function);
     // The statements the body shows; the conditions, the diamonds and the
     // argument registers come from the lifted function.
-    let simplified = crate::simplify::simplify(function);
+    let bound = TYPE_HINTS.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(TypeHints::bound_names)
+            .unwrap_or_default()
+    });
+    let simplified = crate::simplify::simplify(function, &bound);
     let position_of = |block: &crate::ir::IrBlock| {
         function
             .blocks

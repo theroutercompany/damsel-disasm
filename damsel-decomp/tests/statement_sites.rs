@@ -707,7 +707,7 @@ fn ir_json_from_before_sites_is_read_from_text() {
             "fn f() {",
             "x0 = 0x1;",
             "x1 = *(&sp[0x8]);",
-            "*(&sp[0x8]) = 0x1;",
+            "*(&sp[0x8]) = x0;",
             "return;",
             "}"
         ]

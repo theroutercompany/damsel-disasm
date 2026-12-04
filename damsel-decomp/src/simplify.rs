@@ -1,18 +1,37 @@
 //! Block simplifier: the pseudocode shows the value, not the machine's
 //! steps (`x9 = 0x100004000; x9 = x9 + 0x48;` is `x9 = 0x100004048;`).
 //!
-//! One basic block at a time, forward, with what is known about the
-//! registers at each point: a register holds a constant, or holds a copy
-//! of another register as it was. The pass
+//! One segment at a time, forward, with what is known about the registers
+//! at each point: a register holds a constant, or holds a copy of another
+//! register as it was. A segment is a maximal run of the instructions of a
+//! lifted block that no branch enters: the lifter closes a block only at a
+//! terminator, so a branch target can lie inside one, and what the code
+//! above such a target did does not hold when the branch arrives.
+//!
+//! An entry is the first instruction of a block and every instruction that
+//! is the target of a terminator of the function (both arms of a
+//! conditional branch). At an entry everything is dropped: no constant,
+//! no copy, no pending removal and no provenance crosses it. When some
+//! terminator of the function has targets that are not listed (an
+//! indirect branch: arm64 `br`, x86 `jmp` through a register or memory, a
+//! jump table, or any other `Unknown` terminator) any instruction may be
+//! entered, so every instruction is an entry and the pass works only
+//! within the statements of one instruction (`ldp`, `push`, a compare
+//! that writes flags and a register). A statement with no site (IR stored
+//! before sites were recorded) cannot be told from its neighbours: it is an
+//! entry too.
+//!
+//! The pass
 //!
 //! - folds an expression whose operands are all constant, through
 //!   [`IrBinOp::eval`], the code the emulator runs;
 //! - replaces a read of a register by the constant it holds, and a read of
 //!   a copy by the register it copies, in the right side of an assignment
 //!   and in the address and value of a store and the address of a load
-//!   (a copy goes into a plain read only: never into an address, so a
-//!   type binding of a register name stays where it was put);
-//! - removes an assignment that a later statement of the same block
+//!   (a copy goes into a plain read only: never into an address; and a
+//!   register that a type binding names is never replaced in an address,
+//!   so the binding still reads `x19->count`);
+//! - removes an assignment that a later statement of the same segment
 //!   overwrites with nothing reading the register in between.
 //!
 //! The result is plain IR, so the emulator runs it. What each kind of
@@ -38,12 +57,14 @@
 //! semantics) is left as it is, and counts as a read of everything.
 //!
 //! `Asr` and `Sdiv` read the width of their left operand from its register
-//! name, so a register there is never replaced: the statement either folds
-//! to a constant as a whole or keeps its left operand.
+//! name, so nothing is put into either operand: the statement either folds
+//! to a constant as a whole or is left as it was. A shift (`Shl`, `Shr`)
+//! reads its width from a register on the left in the same way: that
+//! register is never replaced, the count may be.
 //!
 //! An assignment is removed only when a later write of the same register
 //! covers every bit it wrote, and no statement in between reads any name of
-//! the register, calls, or is unknown; the end of the block and its
+//! the register, calls, or is unknown; the end of the segment and its
 //! terminator count as reads. The instruction of a removed assignment is
 //! named by the statements that took its value (or, when none did, by the
 //! statement that overwrote it), so no instruction loses its line.
@@ -53,7 +74,7 @@ use crate::ir::{
     indexed_address_value,
 };
 use crate::registers::{Register, View, classify};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A simplified function and where its statements come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,22 +87,48 @@ pub struct Simplified {
     /// without its own. Keyed by the position of the block in the function
     /// and the position of the statement in the simplified block.
     pub absorbed: BTreeMap<(usize, usize), Vec<u64>>,
+    /// Where each segment starts: the position of the block in the
+    /// function, the address of the instruction that starts the segment and
+    /// the position in the simplified block of its first statement. A
+    /// machine that enters at the address continues from that statement.
+    pub segment_starts: Vec<(usize, u64, usize)>,
 }
 
-/// Simplify every block of `function`.
-pub fn simplify(function: &IrFunction) -> Simplified {
+/// Simplify every block of `function`. `bound` holds the lowercase names of
+/// the registers a type binding is declared on: none of them is replaced in
+/// an address.
+pub fn simplify(function: &IrFunction, bound: &BTreeSet<String>) -> Simplified {
     let mut result = function.clone();
     let mut absorbed = BTreeMap::new();
+    let mut segment_starts = Vec::new();
+    let entries = function.branch_entries();
+    let bound: BTreeSet<String> = bound
+        .iter()
+        .flat_map(|name| {
+            let canonical = match classify(name) {
+                Register::View(view) => Some(view.canonical),
+                _ => None,
+            };
+            [Some(name.to_ascii_lowercase()), canonical]
+        })
+        .flatten()
+        .collect();
     for (index, block) in function.blocks.iter().enumerate() {
-        let (statements, extra) = simplify_block(block);
+        let (statements, extra, starts) = simplify_block(block, entries.as_ref(), &bound);
         result.blocks[index].statements = statements;
         for (position, addresses) in extra {
             absorbed.insert((index, position), addresses);
         }
+        segment_starts.extend(
+            starts
+                .into_iter()
+                .map(|(address, position)| (index, address, position)),
+        );
     }
     Simplified {
         function: result,
         absorbed,
+        segment_starts,
     }
 }
 
@@ -120,6 +167,8 @@ struct Entry {
     /// Output statements that took a value this one defined.
     consumers: Vec<usize>,
     removed: bool,
+    /// The address of the instruction this statement starts a segment for.
+    starts_segment: Option<u64>,
 }
 
 fn site_of(statement: &IrStatement) -> u64 {
@@ -132,12 +181,37 @@ fn site_of(statement: &IrStatement) -> u64 {
     }
 }
 
-fn simplify_block(block: &IrBlock) -> (Vec<IrStatement>, BTreeMap<usize, Vec<u64>>) {
+type Simplest = (
+    Vec<IrStatement>,
+    BTreeMap<usize, Vec<u64>>,
+    Vec<(u64, usize)>,
+);
+
+fn simplify_block(
+    block: &IrBlock,
+    branch_entries: Option<&BTreeSet<u64>>,
+    bound: &BTreeSet<String>,
+) -> Simplest {
     let mut known = Known::default();
     let mut entries: Vec<Entry> = Vec::with_capacity(block.statements.len());
+    let mut previous_site = None;
     for statement in &block.statements {
         let index = entries.len();
         let mut used = Vec::new();
+        // The first statement of an instruction that a branch enters (or of
+        // any instruction, when the branches are not all listed) starts a
+        // segment; so does the first of the block. A statement with no site
+        // cannot be told from its neighbours: it is an entry itself.
+        let site = site_of(statement);
+        let starts_segment = (index == 0
+            || site == 0
+            || (previous_site != Some(site)
+                && branch_entries.is_none_or(|entries| entries.contains(&site))))
+        .then_some(site);
+        previous_site = Some(site);
+        if starts_segment.is_some() {
+            known.forget_all();
+        }
         let statement = match statement {
             _ if elided_instruction(statement).is_some() => statement.clone(),
             IrStatement::Assign {
@@ -183,7 +257,7 @@ fn simplify_block(block: &IrBlock) -> (Vec<IrStatement>, BTreeMap<usize, Vec<u64
                 access,
                 site,
             } => {
-                let address = rewrite_address(address, &known, &mut used);
+                let address = rewrite_address(address, &known, &mut used, bound);
                 if let Register::View(view) = classify(destination) {
                     known.forget(&view.canonical);
                 }
@@ -200,7 +274,7 @@ fn simplify_block(block: &IrBlock) -> (Vec<IrStatement>, BTreeMap<usize, Vec<u64
                 access,
                 site,
             } => IrStatement::Store {
-                address: rewrite_address(address, &known, &mut used),
+                address: rewrite_address(address, &known, &mut used, bound),
                 value: rewrite(value, &known, &mut used).unwrap_or_else(|| value.clone()),
                 access: *access,
                 site: *site,
@@ -220,12 +294,17 @@ fn simplify_block(block: &IrBlock) -> (Vec<IrStatement>, BTreeMap<usize, Vec<u64
             absorbed: Vec::new(),
             consumers: Vec::new(),
             removed: false,
+            starts_segment,
         });
     }
     remove_overwritten(&mut entries);
     let mut statements = Vec::new();
     let mut absorbed = BTreeMap::new();
+    let mut starts = Vec::new();
     for entry in entries {
+        if let Some(address) = entry.starts_segment {
+            starts.push((address, statements.len()));
+        }
         if entry.removed {
             continue;
         }
@@ -241,7 +320,7 @@ fn simplify_block(block: &IrBlock) -> (Vec<IrStatement>, BTreeMap<usize, Vec<u64
         }
         statements.push(entry.statement);
     }
-    (statements, absorbed)
+    (statements, absorbed, starts)
 }
 
 /// Record what the assignment of `expression` to `destination` made known.
@@ -359,10 +438,17 @@ fn rewrite(expression: &IrExpr, known: &Known, used: &mut Vec<usize>) -> Option<
             used.extend(*origin);
             Some(IrExpr::Value(IrValue::Register(source.clone())))
         }
+        // The signed operators read the width of the left operand from its
+        // register name, and a count or divisor is read at that width: they
+        // fold as a whole (above) or stay as they are.
+        IrExpr::BinOp {
+            op: crate::ir::IrBinOp::Asr | crate::ir::IrBinOp::Sdiv,
+            ..
+        } => None,
         IrExpr::BinOp { op, lhs, rhs } => {
-            // The signed operators take their width from a register on the
-            // left: it stays.
-            let keeps_left = matches!(op, crate::ir::IrBinOp::Asr | crate::ir::IrBinOp::Sdiv)
+            // A shift takes its count mod the width of a register on its
+            // left: that register stays (the count may be replaced).
+            let keeps_left = matches!(op, crate::ir::IrBinOp::Shl | crate::ir::IrBinOp::Shr)
                 && matches!(**lhs, IrExpr::Value(IrValue::Register(_)));
             let new_left = if keeps_left {
                 None
@@ -384,8 +470,17 @@ fn rewrite(expression: &IrExpr, known: &Known, used: &mut Vec<usize>) -> Option<
 }
 
 /// An address: constant when its registers are known, else as it was. A
-/// copy never goes into an address.
-fn rewrite_address(address: &IrExpr, known: &Known, used: &mut Vec<usize>) -> IrExpr {
+/// copy never goes into an address, and nothing goes into one that names a
+/// register a type binding is declared on.
+fn rewrite_address(
+    address: &IrExpr,
+    known: &Known,
+    used: &mut Vec<usize>,
+    bound: &BTreeSet<String>,
+) -> IrExpr {
+    if names_bound(address, bound) {
+        return address.clone();
+    }
     match address {
         IrExpr::AddrOf { .. } | IrExpr::IndexedAddr { .. } => constant_value(address, known, used)
             .map_or_else(
@@ -393,6 +488,25 @@ fn rewrite_address(address: &IrExpr, known: &Known, used: &mut Vec<usize>) -> Ir
                 |value| IrExpr::Value(IrValue::Const(value)),
             ),
         other => rewrite(other, known, used).unwrap_or_else(|| other.clone()),
+    }
+}
+
+/// Whether `expression` reads a register that is in `bound` (by its own
+/// name or as a view of the register named there).
+fn names_bound(expression: &IrExpr, bound: &BTreeSet<String>) -> bool {
+    if bound.is_empty() {
+        return false;
+    }
+    let is_bound = |name: &str| {
+        bound.contains(&name.to_ascii_lowercase())
+            || matches!(classify(name), Register::View(view) if bound.contains(&view.canonical))
+    };
+    match expression {
+        IrExpr::Value(IrValue::Register(name)) => is_bound(name),
+        IrExpr::AddrOf { base, .. } => is_bound(base),
+        IrExpr::IndexedAddr { base, index, .. } => is_bound(base) || is_bound(index),
+        IrExpr::BinOp { lhs, rhs, .. } => names_bound(lhs, bound) || names_bound(rhs, bound),
+        _ => false,
     }
 }
 
@@ -454,6 +568,10 @@ fn remove_overwritten(entries: &mut [Entry]) {
         let site = *site;
         let mut overwriter = None;
         for (later, entry) in entries.iter().enumerate().skip(index + 1) {
+            // A branch may arrive here: what is above is not what runs.
+            if entry.starts_segment.is_some() {
+                break;
+            }
             if entry.removed || elided_instruction(&entry.statement).is_some() {
                 continue;
             }

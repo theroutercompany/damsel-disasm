@@ -738,6 +738,10 @@ struct Tally {
     statements_before: u64,
     statements_after: u64,
     removed_blocks: u64,
+    /// Runs that started at an interior entry (not the first statement of
+    /// the block), and those of them compared (the rest stopped).
+    entry_runs: u64,
+    entry_runs_compared: u64,
 }
 
 impl Tally {
@@ -749,66 +753,152 @@ impl Tally {
         self.statements_before += other.statements_before;
         self.statements_after += other.statements_after;
         self.removed_blocks += other.removed_blocks;
+        self.entry_runs += other.entry_runs;
+        self.entry_runs_compared += other.entry_runs_compared;
     }
 }
 
-/// Compare one block, original against simplified, on a few random inputs.
-fn check_block(arch: Arch, label: &str, block: &IrBlock, seed: u64, tally: &mut Tally) {
-    let function = IrFunction {
-        entry_address: block.start_address,
-        blocks: vec![block.clone()],
-        instruction_count: block.statements.len(),
-        unknown_count: 0,
-    };
-    let simplified = simplify(&function);
-    let after = &simplified.function.blocks[0].statements;
-    assert!(
-        after.len() <= block.statements.len(),
-        "{label}: the block grew"
-    );
-    tally.blocks += 1;
-    tally.statements_before += block.statements.len() as u64;
-    tally.statements_after += after.len() as u64;
-    tally.removed_blocks += u64::from(after.len() < block.statements.len());
-    if !block.statements.iter().any(is_barrier) {
-        tally.blocks_without_barrier += 1;
-    }
-    let before_pieces = pieces(&block.statements);
-    let after_pieces = pieces(after);
+/// Compare original against simplified on a few random inputs, piece by
+/// piece. With `first_only` only the first piece is compared (a run that
+/// started at an entry: the pieces after a call or an unlifted
+/// instruction are those of the whole-block run).
+#[allow(clippy::too_many_arguments)]
+fn compare_pieces(
+    arch: Arch,
+    label: &str,
+    original: &[IrStatement],
+    simplified: &[IrStatement],
+    seed: u64,
+    first_only: bool,
+    compared: &mut u64,
+    stopped: &mut u64,
+) {
+    let before_pieces = pieces(original);
+    let after_pieces = pieces(simplified);
     assert_eq!(
         before_pieces.len(),
         after_pieces.len(),
         "{label}: a statement the pass must keep went away\n{}",
-        describe(block, after)
+        describe_statements(original, simplified)
     );
-    for (original, simple) in before_pieces.iter().zip(&after_pieces) {
+    let count = if first_only { 1 } else { usize::MAX };
+    for (original_piece, simple) in before_pieces.iter().zip(&after_pieces).take(count) {
         for input in 0..3 {
             let seed = seed.wrapping_mul(31).wrapping_add(input);
-            let before = run(arch, original, seed);
+            let before = run(arch, original_piece, seed);
             let after = run(arch, simple, seed);
             match (before, after) {
                 (Run::Done(before), Run::Done(after)) => {
-                    tally.pieces_compared += 1;
+                    *compared += 1;
                     assert_eq!(
                         before,
                         after,
                         "{label}: seed {seed}: the simplified piece computes something else\n{}",
-                        describe(block, &simplified.function.blocks[0].statements)
+                        describe_statements(original, simplified)
                     );
                 }
                 (Run::Done(_), Run::Stopped(why)) => panic!(
                     "{label}: the simplified piece stops where the original runs: {why}\n{}",
-                    describe(block, &simplified.function.blocks[0].statements)
+                    describe_statements(original, simplified)
                 ),
-                (Run::Stopped(_), _) => tally.pieces_stopped += 1,
+                (Run::Stopped(_), _) => *stopped += 1,
             }
         }
     }
 }
 
-fn describe(block: &IrBlock, after: &[IrStatement]) -> String {
+/// Compare every block of one function, original against simplified: a run
+/// from the start of the block, and a run from each interior entry (the
+/// first statement of each segment after the first), each with random
+/// registers and memory, comparing the registers and the stores at the end.
+fn check_function(arch: Arch, label: &str, function: &IrFunction, seed: u64, tally: &mut Tally) {
+    let simplified = simplify(function, &BTreeSet::new());
+    for (position, block) in function.blocks.iter().enumerate() {
+        let after = &simplified.function.blocks[position].statements;
+        let label = format!("{label} block {position}");
+        assert!(
+            after.len() <= block.statements.len(),
+            "{label}: the block grew"
+        );
+        tally.blocks += 1;
+        tally.statements_before += block.statements.len() as u64;
+        tally.statements_after += after.len() as u64;
+        tally.removed_blocks += u64::from(after.len() < block.statements.len());
+        if !block.statements.iter().any(is_barrier) {
+            tally.blocks_without_barrier += 1;
+        }
+        compare_pieces(
+            arch,
+            &label,
+            &block.statements,
+            after,
+            seed,
+            false,
+            &mut tally.pieces_compared,
+            &mut tally.pieces_stopped,
+        );
+        // Every target of a branch of the function that is an instruction
+        // of this block starts a segment of it (and, with an indirect
+        // branch, every instruction does).
+        let starts: BTreeSet<u64> = simplified
+            .segment_starts
+            .iter()
+            .filter(|(at, _, _)| *at == position)
+            .map(|(_, address, _)| *address)
+            .collect();
+        for statement in &block.statements {
+            let site = site_of(statement);
+            let entered = function
+                .branch_entries()
+                .is_none_or(|entries| entries.contains(&site));
+            assert!(
+                !entered || starts.contains(&site),
+                "{label}: {site:#x} is entered by a branch and starts no segment"
+            );
+        }
+        for (_, address, out_index) in simplified
+            .segment_starts
+            .iter()
+            .filter(|(at, _, _)| *at == position)
+            .skip(1)
+        {
+            let Some(in_index) = block
+                .statements
+                .iter()
+                .position(|statement| site_of(statement) == *address)
+            else {
+                continue;
+            };
+            let (mut compared, mut stopped) = (0, 0);
+            compare_pieces(
+                arch,
+                &format!("{label} entered at {address:#x}"),
+                &block.statements[in_index..],
+                &after[*out_index..],
+                seed.wrapping_add(*address),
+                true,
+                &mut compared,
+                &mut stopped,
+            );
+            tally.entry_runs += compared + stopped;
+            tally.entry_runs_compared += compared;
+        }
+    }
+}
+
+fn site_of(statement: &IrStatement) -> u64 {
+    match statement {
+        IrStatement::Assign { site, .. }
+        | IrStatement::Load { site, .. }
+        | IrStatement::Store { site, .. }
+        | IrStatement::Call { site, .. }
+        | IrStatement::Unknown { site, .. } => *site,
+    }
+}
+
+fn describe_statements(before: &[IrStatement], after: &[IrStatement]) -> String {
     let mut text = String::from("--- lifted\n");
-    for statement in &block.statements {
+    for statement in before {
         text.push_str(&format!("{statement:?}\n"));
     }
     text.push_str("--- simplified\n");
@@ -855,6 +945,45 @@ fn random_block(arch: Arch, seed: u64) -> Option<(IrFunction, Vec<DecodedInstruc
     Some((function, instructions))
 }
 
+/// The function with branches into the block: each instruction after the
+/// first is an entry with chance one in three, named by the branch of a
+/// block of its own; one function in six also has an indirect branch, so
+/// that every instruction is an entry.
+fn with_entries(function: &IrFunction, seed: u64) -> IrFunction {
+    let mut rng = Rng::new(seed ^ 0xe47e_e47e);
+    let mut result = function.clone();
+    let sites: BTreeSet<u64> = function.blocks[0].statements.iter().map(site_of).collect();
+    let mut chosen = Vec::new();
+    for site in sites.iter().skip(1) {
+        if rng.below(3) == 0 {
+            chosen.push(*site);
+        }
+    }
+    let mut next = 0x8000u64;
+    for target in chosen {
+        result.blocks.push(IrBlock {
+            id: result.blocks.len() + 1,
+            start_address: next,
+            statements: Vec::new(),
+            terminator: IrTerminator::Branch(target),
+            terminator_site: None,
+        });
+        next += 4;
+    }
+    if rng.below(6) == 0 {
+        result.blocks.push(IrBlock {
+            id: result.blocks.len() + 1,
+            start_address: next,
+            statements: Vec::new(),
+            terminator: IrTerminator::Unknown {
+                mnemonic: "br".to_string(),
+            },
+            terminator_site: None,
+        });
+    }
+    result
+}
+
 /// Every instruction of the window is on a line of the pseudocode, or
 /// listed as elided.
 fn assert_covered(label: &str, function: &IrFunction, instructions: &[DecodedInstruction]) {
@@ -889,14 +1018,15 @@ fn random_blocks(arch: Arch) -> Tally {
         };
         let label = format!("seed {this}");
         let mut tally = Tally::default();
-        check_block(arch, &label, &function.blocks[0], this, &mut tally);
+        let with_entries = with_entries(&function, this);
+        check_function(arch, &label, &with_entries, this, &mut tally);
         assert_covered(&label, &function, &instructions);
         total.add(&tally);
     }
     eprintln!(
         "{}: {} blocks ({} tried), {} without a call or unlifted instruction, \
          {} pieces compared, {} stopped in the original; statements {} -> {}, \
-         {} blocks got shorter",
+         {} blocks got shorter; {} runs started at an interior entry, {} compared",
         if arch == Arch::Arm64 {
             "arm64"
         } else {
@@ -910,6 +1040,8 @@ fn random_blocks(arch: Arch) -> Tally {
         total.statements_before,
         total.statements_after,
         total.removed_blocks,
+        total.entry_runs,
+        total.entry_runs_compared,
     );
     let runs = total.pieces_compared + total.pieces_stopped;
     assert!(
@@ -1048,12 +1180,9 @@ fn every_fixture_block_computes_the_same() {
             Arch::X86_64 => lift_x86_64(&function.instructions),
         };
         functions += 1;
-        for (index, block) in lifted.blocks.iter().enumerate() {
-            let label = format!("{} block {index}", function.label);
-            let mut tally = Tally::default();
-            check_block(function.arch, &label, block, index as u64 + 7, &mut tally);
-            total.add(&tally);
-        }
+        let mut tally = Tally::default();
+        check_function(function.arch, &function.label, &lifted, 7, &mut tally);
+        total.add(&tally);
         assert_covered(&function.label, &lifted, &function.instructions);
     }
     eprintln!("fixtures: {functions} functions; {total:?}");

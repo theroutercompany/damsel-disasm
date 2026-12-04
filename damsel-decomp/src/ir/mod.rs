@@ -56,6 +56,18 @@ impl IrBinOp {
             Self::And => left & right,
             Self::Or => left | right,
             Self::Xor => left ^ right,
+            // A shift of a 32-bit register takes its count mod 32 (arm64
+            // `lslv`/`lsrv` on `w` registers), as `eval_signed` does for
+            // `Asr`; the x86 lift masks the count itself. Any other width
+            // shifts the 64 bits by the count mod 64.
+            Self::Shl | Self::Shr if Self::is_narrow(lhs) => {
+                let (left, count) = (left as u32, right as u32);
+                u64::from(if self == Self::Shl {
+                    left.wrapping_shl(count)
+                } else {
+                    left.wrapping_shr(count)
+                })
+            }
             Self::Shl => left.wrapping_shl(right as u32),
             Self::Shr => left.wrapping_shr(right as u32),
             Self::Asr | Self::Sdiv => self.eval_signed(lhs, left, right),
@@ -66,15 +78,19 @@ impl IrBinOp {
         }
     }
 
-    /// Value of a signed operator (`Asr`, `Sdiv`) at the width of its
-    /// left operand: 32 bits for a 32-bit register, else 64.
-    pub(crate) fn eval_signed(self, lhs: &IrExpr, left: u64, right: u64) -> u64 {
-        let narrow = matches!(
+    /// Whether the left operand is a register of 32 bits.
+    fn is_narrow(lhs: &IrExpr) -> bool {
+        matches!(
             lhs,
             IrExpr::Value(IrValue::Register(register))
                 if crate::structure::register_width(register) == Some(32)
-        );
-        if narrow {
+        )
+    }
+
+    /// Value of a signed operator (`Asr`, `Sdiv`) at the width of its
+    /// left operand: 32 bits for a 32-bit register, else 64.
+    pub(crate) fn eval_signed(self, lhs: &IrExpr, left: u64, right: u64) -> u64 {
+        if Self::is_narrow(lhs) {
             let (left, right) = (left as u32 as i32, right as u32);
             let value = match self {
                 Self::Asr => left.wrapping_shr(right),
@@ -390,6 +406,38 @@ pub enum IrTerminator {
     Unknown {
         mnemonic: String,
     },
+}
+
+impl IrTerminator {
+    /// The addresses this terminator branches to, both arms of a
+    /// conditional branch included. `None` when it can go somewhere that is
+    /// not listed: an indirect branch (`br`, `jmp` through a register or
+    /// memory, a jump table), or any other `Unknown` terminator.
+    pub fn branch_targets(&self) -> Option<Vec<u64>> {
+        match self {
+            Self::Return | Self::Trap | Self::WindowEnd => Some(Vec::new()),
+            Self::Branch(target) => Some(vec![*target]),
+            Self::CondBranch {
+                taken, fallthrough, ..
+            } => Some(vec![*taken, *fallthrough]),
+            Self::Unknown { .. } => None,
+        }
+    }
+}
+
+impl IrFunction {
+    /// Every address that a branch of the function enters, or `None` when
+    /// some terminator has targets that are not listed (see
+    /// [`IrTerminator::branch_targets`]): then any instruction may be
+    /// entered. The start of a block is an entry as well, but is not
+    /// listed here unless a branch names it.
+    pub fn branch_entries(&self) -> Option<std::collections::BTreeSet<u64>> {
+        let mut entries = std::collections::BTreeSet::new();
+        for block in &self.blocks {
+            entries.extend(block.terminator.branch_targets()?);
+        }
+        Some(entries)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
