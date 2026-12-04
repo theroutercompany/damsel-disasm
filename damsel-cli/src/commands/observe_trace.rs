@@ -342,8 +342,9 @@ fn add_trace_project_names(
 /// that came full has room for the names that take their place.
 ///
 /// What is kept of a project's answers is one entry for an address, and
-/// a log chooses how many addresses it names: a project is asked about
-/// `addresses` different ones at most.
+/// a log chooses how many addresses it names and in how many files with
+/// a project: the projects are asked about `addresses` different ones
+/// at most, all together.
 fn name_frames<S: FunctionSource>(
     report: &mut TraceReport,
     opened: &mut [Result<OpenedProject<S>, String>],
@@ -383,8 +384,10 @@ fn name_frames<S: FunctionSource>(
     // (project, module, place in `functions`) of each function to name.
     let mut to_name: Vec<(usize, usize, u32)> = Vec::new();
     let mut frames_named: HashMap<usize, u64> = HashMap::new();
-    // Frames a project was not asked about, at its limit of addresses.
+    // Frames a project was not asked about, at the limit of addresses.
     let mut not_asked = 0u64;
+    // Answers about addresses kept by all the projects together.
+    let mut kept_in_all = 0usize;
     let gave_up = |project: &mut ProjectUse, named: u64, error: &str| {
         project.used = named > 0;
         project.detail = Some(if named > 0 {
@@ -405,7 +408,12 @@ fn name_frames<S: FunctionSource>(
         let Ok(project) = &mut opened[index] else {
             continue;
         };
-        let start = match project.start_at_within(address, addresses) {
+        // The limit is for the trace: what this project may still keep
+        // is what all of them together have not used.
+        let kept = project.addresses_kept();
+        let asked = project.start_at_within(address, kept + addresses.saturating_sub(kept_in_all));
+        kept_in_all += project.addresses_kept() - kept;
+        let start = match asked {
             Ok(Some(Some(start))) => start,
             Ok(Some(None)) => continue,
             Ok(None) => {
@@ -488,7 +496,7 @@ fn name_frames<S: FunctionSource>(
     report.drop_unused_functions();
     if not_asked > 0 {
         report.notes.push(format!(
-            "{not_asked} stack frames were not looked up in a project: a project is asked about {addresses} different addresses at most for one trace; those frames keep the names of the file's symbols"
+            "{not_asked} stack frames were not looked up in a project: the projects of one trace are asked about {addresses} different addresses at most, all together; those frames keep the names of the file's symbols"
         ));
     }
     let left_out = names_left_out(report);
@@ -512,6 +520,8 @@ pub(crate) struct TraceRequest<'a> {
     pub(crate) syscalls: &'a [String],
     pub(crate) projects: &'a [PathBuf],
     pub(crate) keep: Option<&'a Path>,
+    /// The size of a page where imported logs were recorded.
+    pub(crate) page_size: Option<u64>,
     pub(crate) timeline: usize,
 }
 
@@ -525,7 +535,10 @@ pub(crate) fn handle_trace(
             if !cfg!(target_os = "linux") {
                 return Err(map_trace_error(TraceError::UnsupportedPlatform));
             }
-            let log = read_logs(path, ParseLimits::default()).map_err(map_trace_error)?;
+            let mut log = read_logs(path, ParseLimits::default()).map_err(map_trace_error)?;
+            // A log does not say how large a page was where it was
+            // recorded.
+            log.page_size = request.page_size;
             let info = RunInfo {
                 mode: "import",
                 tool: "strace",
@@ -545,8 +558,10 @@ pub(crate) fn handle_trace(
                     "name a program to run after `--`, or a saved log with `--import`",
                 ));
             }
-            let (log, info, dir) =
+            let (mut log, info, dir) =
                 run_strace(request.program, request.syscalls, request.keep, json)?;
+            // The program ran on this kernel.
+            log.page_size = damsel_observe::kernel_page_size();
             (log, info, Some(dir))
         }
     };
@@ -558,20 +573,25 @@ pub(crate) fn handle_trace(
             "this strace was built without stack support, so calls have no callers".to_string(),
         );
     }
-    if info.mode == "run" {
-        // strace writes a line for the end of every thread it traced
-        // to its end.
-        let open = report
-            .threads
-            .iter()
-            .filter(|thread| thread.end.is_none())
-            .count();
-        if open > 0 {
-            report.alarms_incomplete = true;
-            report.notes.push(format!(
+    // strace writes a line for the end of every thread it traced to its
+    // end. Without it, what the thread did after the last line is not
+    // in the logs.
+    let open = report
+        .threads
+        .iter()
+        .filter(|thread| thread.end.is_none())
+        .count();
+    if open > 0 {
+        report.alarms_incomplete = true;
+        report.notes.push(if info.mode == "run" {
+            format!(
                 "{open} threads have no end in the logs: strace stopped before the program did, so the trace ends early and the exit status is strace's own (strace 6.8 stops this way when a thread that is not the first runs `execve` with stacks on)"
-            ));
-        }
+            )
+        } else {
+            format!(
+                "{open} threads have no end in the logs: the recording stopped before they did, or the logs were cut, so what they did after it is not in the trace"
+            )
+        });
     }
     if info.unwinder == Some("libdw") {
         report.notes.push(
@@ -1323,7 +1343,7 @@ mod tests {
         );
         assert!(
             report.notes.iter().any(|note| note.starts_with(
-                "10 stack frames were not looked up in a project: a project is asked about 6 different addresses at most for one trace"
+                "10 stack frames were not looked up in a project: the projects of one trace are asked about 6 different addresses at most, all together"
             )),
             "{:?}",
             report.notes

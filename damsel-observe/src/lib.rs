@@ -90,7 +90,15 @@ pub fn report(pid: u32) -> Result<ProcessReport, ObserveError> {
 /// The size of a page of memory in the kernel this process runs on, in
 /// bytes; `None` where it cannot be read.
 pub fn kernel_page_size() -> Option<u64> {
-    None
+    // The kernel hands the size to every process in its auxiliary
+    // vector: pairs of words, the size under the key `AT_PAGESZ`.
+    const AT_PAGESZ: u64 = 6;
+    let vector = std::fs::read("/proc/self/auxv").ok()?;
+    vector.chunks_exact(16).find_map(|pair| {
+        let key = u64::from_ne_bytes(pair[..8].try_into().ok()?);
+        let value = u64::from_ne_bytes(pair[8..].try_into().ok()?);
+        (key == AT_PAGESZ).then_some(value)
+    })
 }
 
 /// Place a parsed trace: memory replayed, alarms raised, every stack

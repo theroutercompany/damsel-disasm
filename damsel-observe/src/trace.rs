@@ -21,7 +21,10 @@ fn hex<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
 /// The page size protections are kept at. 4 KiB on x86_64 and on most
 /// arm64 kernels; a 16 KiB or 64 KiB kernel rounds the same calls to
 /// larger pages, which only widens ranges that are tracked here.
+/// The size of a page where the traced kernel's is not known.
 const PAGE: u64 = 4096;
+/// The largest page a kernel of a supported architecture has (arm64).
+const MAX_PAGE: u64 = 65_536;
 
 /// Times at or past this many microseconds are dates (after September
 /// 2001): `-ttt` times. Smaller ones are times of day (`-tt`) and
@@ -430,7 +433,8 @@ pub struct MemoryEffect {
 pub struct FrameUnresolved {
     /// `no_file`, `file_deleted`, `file_changed`, `file_over_limit`,
     /// `not_an_image`, `file_unreadable`, `file_mismatch`,
-    /// `path_ambiguous`, `outside_segments`, `ambiguous_offset`.
+    /// `path_ambiguous`, `outside_segments`, `ambiguous_offset`,
+    /// `too_many_segments`.
     pub reason: &'static str,
 }
 
@@ -457,6 +461,9 @@ impl FrameUnresolved {
                 "the trace names more files than are looked at for one trace; the path was not kept"
             }
             "outside_segments" => "the file offset is in no loadable segment",
+            "too_many_segments" => {
+                "the file has more loadable segments than are searched for a frame (1,024)"
+            }
             "ambiguous_offset" => "the file offset is in more than one loadable segment",
             _ => "the file could not be read",
         }
@@ -712,6 +719,9 @@ pub struct TraceReport {
     pub threads: Vec<ThreadSummary>,
     pub events: Vec<EventReport>,
     pub alarms: Vec<Alarm>,
+    /// The size of a page of memory the replay took the traced kernel
+    /// to have, in bytes.
+    pub page_size: u64,
     /// The event at which the replay of memory stopped for lack of
     /// work; `None` when it went to the end. After it the only alarms
     /// are those a call raises by itself (writable and executable at
@@ -852,14 +862,14 @@ fn number(text: &str) -> Option<u64> {
     }
 }
 
-fn round_up(value: u64) -> Option<u64> {
-    value.checked_add(PAGE - 1).map(|value| value & !(PAGE - 1))
+fn round_up(value: u64, page: u64) -> Option<u64> {
+    value.checked_add(page - 1).map(|value| value & !(page - 1))
 }
 
 /// `[start, end)` of `length` bytes at `start`, in whole pages.
-fn pages(start: u64, length: u64) -> Option<(u64, u64)> {
-    let first = start & !(PAGE - 1);
-    let end = round_up(start.checked_add(length)?)?;
+fn pages(start: u64, length: u64, page: u64) -> Option<(u64, u64)> {
+    let first = start & !(page - 1);
+    let end = round_up(start.checked_add(length)?, page)?;
     (end > first).then_some((first, end))
 }
 
@@ -884,7 +894,11 @@ fn descriptor_backing(argument: &str) -> Option<MemoryBacking> {
 
 /// What a `mmap` that returned maps: its pages, their protection and
 /// what stands behind them.
-fn mapping(call: &Call, arguments: &[&str]) -> Option<(u64, u64, Protection, MemoryBacking)> {
+fn mapping(
+    call: &Call,
+    arguments: &[&str],
+    page: u64,
+) -> Option<(u64, u64, Protection, MemoryBacking)> {
     let start = returned(call)?;
     let length = number(arguments.get(1)?)?;
     let protection = Protection::parse(arguments.get(2)?)?;
@@ -896,16 +910,16 @@ fn mapping(call: &Call, arguments: &[&str]) -> Option<(u64, u64, Protection, Mem
             .and_then(|argument| descriptor_backing(argument))
             .unwrap_or(MemoryBacking::Unknown)
     };
-    let (first, end) = pages(start, length)?;
+    let (first, end) = pages(start, length, page)?;
     Some((first, end, protection, backing))
 }
 
 /// The pages a `mprotect` names and the protection it asks for.
-fn protecting(arguments: &[&str]) -> Option<(u64, u64, Protection)> {
+fn protecting(arguments: &[&str], page: u64) -> Option<(u64, u64, Protection)> {
     let start = number(arguments.first()?)?;
     let length = number(arguments.get(1)?)?;
     let protection = Protection::parse(arguments.get(2)?)?;
-    let (first, end) = pages(start, length)?;
+    let (first, end) = pages(start, length, page)?;
     Some((first, end, protection))
 }
 
@@ -1013,11 +1027,15 @@ struct Replay {
     /// The shared memory of a file, by a hash of its path. Two paths
     /// with one hash are taken for one file: that errs toward an alarm.
     shared_of_file: HashMap<u64, u32>,
+    /// The size of a page in the traced kernel: every call changes
+    /// whole pages of it.
+    page: u64,
 }
 
 impl Replay {
     fn new(log_bytes: u64) -> Self {
         Self {
+            page: PAGE,
             spaces: Vec::new(),
             free: Vec::new(),
             space_of: HashMap::new(),
@@ -1275,7 +1293,8 @@ impl Replay {
         let mut kinds = Vec::new();
         let (first, end, protection, backing, mapped_by) = match call.name.as_str() {
             "mmap" | "mmap2" => {
-                let Some((first, end, protection, backing)) = mapping(call, &arguments) else {
+                let Some((first, end, protection, backing)) = mapping(call, &arguments, self.page)
+                else {
                     return;
                 };
                 if protection.execute && protection.write {
@@ -1287,7 +1306,7 @@ impl Replay {
                 (first, end, protection, backing, Some(index))
             }
             "mprotect" | "pkey_mprotect" => {
-                let Some((first, end, protection)) = protecting(&arguments) else {
+                let Some((first, end, protection)) = protecting(&arguments, self.page) else {
                     return;
                 };
                 if protection.execute && protection.write {
@@ -1339,7 +1358,7 @@ impl Replay {
             }
             "clone" | "clone3" | "fork" | "vfork" => self.created(tid, call).map(|()| None),
             "mmap" | "mmap2" => {
-                let (first, end, protection, backing) = mapping(call, &arguments)?;
+                let (first, end, protection, backing) = mapping(call, &arguments, self.page)?;
                 let without_file = backing.without_file();
                 let shared = arguments
                     .get(3)
@@ -1408,7 +1427,7 @@ impl Replay {
                 }))
             }
             "mprotect" | "pkey_mprotect" => {
-                let (first, end, protection) = protecting(&arguments)?;
+                let (first, end, protection) = protecting(&arguments, self.page)?;
                 let unknown = self.backing(MemoryBacking::Unknown);
                 let heap = self.backing(MemoryBacking::Heap);
                 let space_index = self.space(tid);
@@ -1578,7 +1597,7 @@ impl Replay {
             "munmap" => {
                 let start = number(arguments.first()?)?;
                 let length = number(arguments.get(1)?)?;
-                let (first, end) = pages(start, length)?;
+                let (first, end) = pages(start, length, self.page)?;
                 let space = self.space(tid);
                 self.spaces[space].unmap(first, end, &mut self.budget);
                 Some(Some(MemoryEffect {
@@ -1591,11 +1610,12 @@ impl Replay {
             }
             "mremap" => {
                 let old = number(arguments.first()?)?;
-                let old_length = round_up(number(arguments.get(1)?)?)?;
-                let new_length = round_up(number(arguments.get(2)?)?)?;
+                let page = self.page;
+                let old_length = round_up(number(arguments.get(1)?)?, page)?;
+                let new_length = round_up(number(arguments.get(2)?)?, page)?;
                 let flags = remap_flags(arguments.get(3)?)?;
                 let new = returned(call)?;
-                if old % PAGE != 0 || new % PAGE != 0 || new_length == 0 {
+                if old % page != 0 || new % page != 0 || new_length == 0 {
                     return None;
                 }
                 let old_end = old.checked_add(old_length)?;
@@ -1782,6 +1802,7 @@ impl Replay {
                 Some(Some(effect))
             }
             "brk" => {
+                let page = self.page;
                 let now = returned(call)?;
                 let heap = self.backing(MemoryBacking::Heap);
                 let space_index = self.space(tid);
@@ -1790,7 +1811,7 @@ impl Replay {
                 let old_end = space.heap_end.unwrap_or(heap_start);
                 space.heap_end = Some(now);
                 if now > old_end {
-                    let (first, end) = pages(old_end, now - old_end)?;
+                    let (first, end) = pages(old_end, now - old_end, page)?;
                     let protection = Protection {
                         read: true,
                         write: true,
@@ -1821,7 +1842,7 @@ impl Replay {
                         backing: Some(heap as usize),
                     }));
                 }
-                let (kept_end, old_page_end) = (round_up(now)?, round_up(old_end)?);
+                let (kept_end, old_page_end) = (round_up(now, page)?, round_up(old_end, page)?);
                 if kept_end < old_page_end {
                     space.unmap(kept_end, old_page_end, &mut self.budget);
                 }
@@ -1865,6 +1886,11 @@ impl Replay {
 /// there (a program whose last instruction is `syscall`).
 pub fn static_address_of_offset(image: &ModuleImage, offset: u64) -> Result<u64, &'static str> {
     let segments = &image.layout.segments;
+    // Every frame of a log is looked for in every segment: a file is
+    // taken with as many as the loader of a process takes.
+    if segments.len() > crate::resolve::MAX_SEGMENTS {
+        return Err("too_many_segments");
+    }
     let mut holders = segments.iter().filter(|segment| {
         offset >= segment.file_offset && offset - segment.file_offset < segment.file_size
     });
@@ -1993,13 +2019,18 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         unknown_memory_lines,
         frames_past_module_limit,
         module_limit,
-        page_size: _,
+        page_size,
     } = log;
+    // A size no supported kernel has is not taken.
+    let page_size = page_size
+        .filter(|size| size.is_power_of_two() && (PAGE..=MAX_PAGE).contains(size))
+        .unwrap_or(PAGE);
     let name_budget = trace_name_budget(bytes);
     let mut names_left = name_budget;
     let mut names_left_out = 0usize;
 
     let mut replay = Replay::new(bytes);
+    replay.page = page_size;
     let mut alarms = Vec::new();
     let mut loaded: HashMap<Arc<str>, Loaded> = HashMap::new();
     let mut functions: Vec<TraceFunction> = Vec::new();
@@ -2352,6 +2383,9 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
             "the log has no dates (record with `-ttt`), so a file that changed after the trace cannot be told from the traced one; only the names strace printed are checked against it".to_string(),
         );
     }
+    if page_size != PAGE {
+        notes.push(format!("memory is followed in pages of {page_size} bytes"));
+    }
     if dropped_events > 0 {
         notes.push(format!(
             "{dropped_events} events past the limit were left out; the timeline, the alarms and the files are of the events kept"
@@ -2447,6 +2481,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         threads: threads.into_values().collect(),
         events: reports,
         alarms,
+        page_size,
         replay_stopped_at: replay.stopped_at,
         alarms_incomplete: replay.stopped_at.is_some()
             || replay.budget.dropped > 0

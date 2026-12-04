@@ -7347,6 +7347,7 @@ Cli {
             projects: [],
             keep: None,
             import: None,
+            page_size: None,
             timeline: 200,
             program: [
                 "/bin/true",
@@ -7368,6 +7369,7 @@ Cli {
             projects: [],
             keep: None,
             import: None,
+            page_size: None,
             timeline: 200,
             program: [
                 "/bin/true",
@@ -7390,6 +7392,7 @@ Cli {
             projects: [],
             keep: None,
             import: None,
+            page_size: None,
             timeline: 200,
             program: [
                 "/bin/true",
@@ -7411,6 +7414,7 @@ Cli {
             ],
             keep: None,
             import: None,
+            page_size: None,
             timeline: 200,
             program: [
                 "/bin/true",
@@ -7431,6 +7435,7 @@ Cli {
                 "logs",
             ),
             import: None,
+            page_size: None,
             timeline: 200,
             program: [
                 "/bin/true",
@@ -7449,6 +7454,7 @@ Cli {
             projects: [],
             keep: None,
             import: None,
+            page_size: None,
             timeline: 0,
             program: [
                 "/bin/true",
@@ -7469,6 +7475,7 @@ Cli {
             import: Some(
                 "logs/trace",
             ),
+            page_size: None,
             timeline: 200,
             program: [],
         },
@@ -7489,7 +7496,71 @@ Cli {
             import: Some(
                 "logs/trace",
             ),
+            page_size: None,
             timeline: 5,
+            program: [],
+        },
+    },
+}
+
+$ damsel-cli observe trace --import logs/trace --page-size 4096
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Trace {
+            syscalls: [],
+            projects: [],
+            keep: None,
+            import: Some(
+                "logs/trace",
+            ),
+            page_size: Some(
+                "4096",
+            ),
+            timeline: 200,
+            program: [],
+        },
+    },
+}
+
+$ damsel-cli observe trace --import logs/trace --page-size 16384
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Trace {
+            syscalls: [],
+            projects: [],
+            keep: None,
+            import: Some(
+                "logs/trace",
+            ),
+            page_size: Some(
+                "16384",
+            ),
+            timeline: 200,
+            program: [],
+        },
+    },
+}
+
+$ damsel-cli observe trace --import logs/trace --page-size 65536
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Trace {
+            syscalls: [],
+            projects: [],
+            keep: None,
+            import: Some(
+                "logs/trace",
+            ),
+            page_size: Some(
+                "65536",
+            ),
+            timeline: 200,
             program: [],
         },
     },
@@ -7555,6 +7626,31 @@ For more information, try '--help'.
 $ damsel-cli observe trace --keep -- /bin/true
 InvalidValue, exit code 2
 error: a value is required for '--keep <DIR>' but none was supplied
+
+For more information, try '--help'.
+
+$ damsel-cli observe trace --import logs/trace --page-size 5000
+InvalidValue, exit code 2
+error: invalid value '5000' for '--page-size <BYTES>'
+  [possible values: 4096, 16384, 65536]
+
+For more information, try '--help'.
+
+$ damsel-cli observe trace --page-size 4096
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --import <PATH>
+  <PROGRAM>...
+
+Usage: damsel-cli observe trace --import <PATH> --page-size <BYTES> -- <PROGRAM>...
+
+For more information, try '--help'.
+
+$ damsel-cli observe trace --page-size 4096 -- /bin/true
+ArgumentConflict, exit code 2
+error: the argument '--page-size <BYTES>' cannot be used with '[PROGRAM]...'
+
+Usage: damsel-cli observe trace --import <PATH> --page-size <BYTES> [-- <PROGRAM>...]
 
 For more information, try '--help'.
 
