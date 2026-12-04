@@ -14,6 +14,15 @@ pub struct PseudocodeLine {
     /// Stable id of the line, unique within its function.
     #[serde(default)]
     pub id: String,
+    /// What the line is: `signature`, `stmt`, `branch`, `if`, `else`,
+    /// `close`, `do`, `while`, `goto`, `return`, `trap`, `unknown-end`,
+    /// `label` or `end`.
+    #[serde(default)]
+    pub kind: String,
+    /// Start of the block the line belongs to; `None` for the signature
+    /// and the closing line of the function.
+    #[serde(default)]
+    pub block_address: Option<u64>,
     pub indent: usize,
     pub text: String,
     /// Addresses this line derives from (v1: block start + statement
@@ -428,6 +437,8 @@ pub fn render_pseudocode_with_loops(
             if let Some((_, source)) = next_opening.next_if(|(at, _)| *at == index) {
                 lines.push(PseudocodeLine {
                     id: String::new(),
+                    kind: String::new(),
+                    block_address: None,
                     indent: 1,
                     text: "do {".to_string(),
                     source_addresses: source.clone(),
@@ -561,6 +572,8 @@ fn label_goto_targets(pseudocode: &mut Pseudocode, block_starts: &[(u64, usize)]
     inserts.sort_unstable();
     let label = |address: u64| PseudocodeLine {
         id: String::new(),
+        kind: String::new(),
+        block_address: None,
         indent: 0,
         text: format!("L_{address:x}:"),
         source_addresses: vec![address],
@@ -611,6 +624,8 @@ fn render_pseudocode_impl(
     let stale_at_entry = stale_arguments_at_entry(function);
     let mut lines = vec![PseudocodeLine {
         id: String::new(),
+        kind: String::new(),
+        block_address: None,
         indent: 0,
         text: format!(
             "fn {}() {{",
@@ -651,6 +666,8 @@ fn render_pseudocode_impl(
                 let (text, warnings) = render_statement_at(statement, stale_before);
                 lines.push(PseudocodeLine {
                     id: String::new(),
+                    kind: String::new(),
+                    block_address: None,
                     indent: 1,
                     text,
                     source_addresses: statement_source(statement, block.start_address),
@@ -667,6 +684,8 @@ fn render_pseudocode_impl(
             };
             lines.push(PseudocodeLine {
                 id: String::new(),
+                kind: String::new(),
+                block_address: None,
                 indent: 1,
                 text: format!("if ({condition_text}) {{"),
                 source_addresses: terminator_source(block),
@@ -685,6 +704,8 @@ fn render_pseudocode_impl(
                 if is_else {
                     lines.push(PseudocodeLine {
                         id: String::new(),
+                        kind: String::new(),
+                        block_address: None,
                         indent: 1,
                         text: "} else {".to_string(),
                         source_addresses: arm_end(diamond.then_block),
@@ -703,6 +724,8 @@ fn render_pseudocode_impl(
                         let (text, warnings) = render_statement_at(statement, stale_before);
                         lines.push(PseudocodeLine {
                             id: String::new(),
+                            kind: String::new(),
+                            block_address: None,
                             indent: 2,
                             text,
                             source_addresses: statement_source(statement, arm.start_address),
@@ -713,6 +736,8 @@ fn render_pseudocode_impl(
             }
             lines.push(PseudocodeLine {
                 id: String::new(),
+                kind: String::new(),
+                block_address: None,
                 indent: 1,
                 text: "}".to_string(),
                 source_addresses: arm_end(diamond.else_block),
@@ -728,6 +753,8 @@ fn render_pseudocode_impl(
             if next_in_listing != Some(diamond.merge_address) {
                 lines.push(PseudocodeLine {
                     id: String::new(),
+                    kind: String::new(),
+                    block_address: None,
                     indent: 1,
                     text: format!("goto sub_{:x};", diamond.merge_address),
                     source_addresses: terminator_source(block),
@@ -750,6 +777,8 @@ fn render_pseudocode_impl(
             let (text, warnings) = render_statement_at(statement, stale_before);
             lines.push(PseudocodeLine {
                 id: String::new(),
+                kind: String::new(),
+                block_address: None,
                 indent: 1,
                 text,
                 source_addresses: statement_source(statement, block.start_address),
@@ -760,6 +789,8 @@ fn render_pseudocode_impl(
         if !text.is_empty() {
             lines.push(PseudocodeLine {
                 id: String::new(),
+                kind: String::new(),
+                block_address: None,
                 indent: 1,
                 text,
                 source_addresses: terminator_source(block),
@@ -770,6 +801,8 @@ fn render_pseudocode_impl(
 
     lines.push(PseudocodeLine {
         id: String::new(),
+        kind: String::new(),
+        block_address: None,
         indent: 0,
         text: "}".to_string(),
         source_addresses: Vec::new(),

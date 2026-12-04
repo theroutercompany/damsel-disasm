@@ -769,11 +769,8 @@ fn sme_moves_and_loads_without_a_register_destination_are_elided() {
     assert_eq!(only_line(&pseudocode, "return;"), [0x1008]);
 }
 
-/// Windows of random instruction words and bytes: whatever the decoder
-/// makes of them, every instruction is on a line or elided, no line names
-/// a foreign address, and the ids are unique.
-#[test]
-fn random_instruction_streams_are_covered() {
+/// Windows of random instruction words and bytes, from a fixed seed.
+fn random_windows() -> Vec<Function> {
     let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut next = move || {
         state ^= state << 13;
@@ -781,7 +778,7 @@ fn random_instruction_streams_are_covered() {
         state ^= state << 17;
         state
     };
-    let mut covered = 0usize;
+    let mut windows = Vec::new();
     for window in 0..400 {
         let arm_bytes: Vec<u8> = (0..48)
             .flat_map(|_| (next() as u32).to_le_bytes())
@@ -792,38 +789,353 @@ fn random_instruction_streams_are_covered() {
                 Arch::Arm64 => damsel_core::decode_aarch64(&bytes, 0x1000, None),
                 Arch::X86_64 => damsel_core::decode_x86_64(&bytes, 0x1000, None),
             };
-            let Ok(instructions) = decoded else { continue };
-            let function = Function {
-                label: format!("window {window}"),
-                arch,
-                instructions,
-            };
-            let pseudocode = render(&function);
-            let own: BTreeSet<u64> = function.instructions.iter().map(|i| i.address).collect();
-            let named: BTreeSet<u64> = pseudocode
-                .lines
-                .iter()
-                .flat_map(|line| line.source_addresses.iter().copied())
-                .chain(pseudocode.elided.iter().map(|entry| entry.address))
-                .collect();
-            for instruction in &function.instructions {
-                assert!(
-                    named.contains(&instruction.address),
-                    "window {window}: {:#x} {} is on no line: {:#?}",
-                    instruction.address,
-                    instruction.render(),
-                    listing(&pseudocode)
-                );
+            if let Ok(instructions) = decoded {
+                windows.push(Function {
+                    label: format!("window {window}"),
+                    arch,
+                    instructions,
+                });
             }
-            assert!(named.is_subset(&own), "window {window}: {named:x?}");
-            let ids: BTreeSet<&str> = pseudocode
-                .lines
-                .iter()
-                .map(|line| line.id.as_str())
-                .collect();
-            assert_eq!(ids.len(), pseudocode.lines.len(), "window {window}");
-            covered += function.instructions.len();
         }
     }
+    windows
+}
+
+/// Whatever the decoder makes of random windows, every instruction is on a
+/// line or elided, no line names a foreign address, and the ids are unique.
+#[test]
+fn random_instruction_streams_are_covered() {
+    let mut covered = 0usize;
+    for function in random_windows() {
+        let label = &function.label;
+        let pseudocode = render(&function);
+        let own: BTreeSet<u64> = function.instructions.iter().map(|i| i.address).collect();
+        let named: BTreeSet<u64> = pseudocode
+            .lines
+            .iter()
+            .flat_map(|line| line.source_addresses.iter().copied())
+            .chain(pseudocode.elided.iter().map(|entry| entry.address))
+            .collect();
+        for instruction in &function.instructions {
+            assert!(
+                named.contains(&instruction.address),
+                "{label}: {:#x} {} is on no line: {:#?}",
+                instruction.address,
+                instruction.render(),
+                listing(&pseudocode)
+            );
+        }
+        assert!(named.is_subset(&own), "{label}: {named:x?}");
+        let ids: BTreeSet<&str> = pseudocode
+            .lines
+            .iter()
+            .map(|line| line.id.as_str())
+            .collect();
+        assert_eq!(ids.len(), pseudocode.lines.len(), "{label}");
+        covered += function.instructions.len();
+    }
     assert!(covered > 10_000, "{covered}");
+}
+
+// ---------------------------------------------------------------------------
+// The IR itself: sites
+// ---------------------------------------------------------------------------
+
+fn statement_site(statement: &damsel_decomp::IrStatement) -> u64 {
+    use damsel_decomp::IrStatement::*;
+    match statement {
+        Assign { site, .. }
+        | Load { site, .. }
+        | Store { site, .. }
+        | Call { site, .. }
+        | Unknown { site, .. } => *site,
+    }
+}
+
+/// Every statement site is the address of an instruction of its own block,
+/// and the terminator site is the last instruction of a block that ends in
+/// an instruction.
+fn check_ir_sites(function: &Function) {
+    let ir = lift(function);
+    let label = &function.label;
+    for (position, block) in ir.blocks.iter().enumerate() {
+        let end = ir.blocks.get(position + 1).map(|next| next.start_address);
+        let own: Vec<u64> = function
+            .instructions
+            .iter()
+            .map(|instruction| instruction.address)
+            .filter(|address| {
+                *address >= block.start_address && end.is_none_or(|end| *address < end)
+            })
+            .collect();
+        for statement in &block.statements {
+            let site = statement_site(statement);
+            assert!(
+                site != 0 && own.contains(&site),
+                "{label}: block {:#x}: {statement:?} has site {site:#x}",
+                block.start_address
+            );
+        }
+        match block.terminator {
+            damsel_decomp::IrTerminator::WindowEnd => {
+                assert_eq!(
+                    block.terminator_site, None,
+                    "{label}: {:#x}",
+                    block.start_address
+                )
+            }
+            _ => assert_eq!(
+                block.terminator_site,
+                own.last().copied(),
+                "{label}: block {:#x}",
+                block.start_address
+            ),
+        }
+    }
+}
+
+#[test]
+fn ir_sites_are_instructions_of_their_own_block() {
+    for function in fixture_functions() {
+        check_ir_sites(&function);
+    }
+    for function in random_windows() {
+        check_ir_sites(&function);
+    }
+}
+
+#[test]
+fn writeback_statements_take_the_site_of_their_instruction() {
+    // ldr x0, [x1, #8]! ; ldr x2, [x3], #16 ; ret
+    let function = bytes_function(
+        "writeback",
+        Arch::Arm64,
+        &[
+            [0x20, 0x8c, 0x40, 0xf8],
+            [0x62, 0x04, 0x41, 0xf8],
+            [0xc0, 0x03, 0x5f, 0xd6],
+        ]
+        .concat(),
+        0x1000,
+    );
+    let ir = lift(&function);
+    let sites: Vec<u64> = ir.blocks[0].statements.iter().map(statement_site).collect();
+    assert_eq!(
+        sites,
+        [0x1000, 0x1000, 0x1004, 0x1004],
+        "{:#?}",
+        ir.blocks[0]
+    );
+    let pseudocode = render(&function);
+    let lines: Vec<(String, Vec<u64>)> = pseudocode
+        .lines
+        .iter()
+        .filter(|line| line.indent > 0)
+        .map(|line| (line.text.clone(), line.source_addresses.clone()))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            ("x1 = (arg1 + 0x8);".to_string(), vec![0x1000]),
+            ("x0 = *(uint64_t *)(x1);".to_string(), vec![0x1000]),
+            ("x2 = *(uint64_t *)(x3);".to_string(), vec![0x1004]),
+            ("x3 = (arg3 + 0x10);".to_string(), vec![0x1004]),
+            ("return;".to_string(), vec![0x1008]),
+        ]
+    );
+}
+
+#[test]
+fn a_flags_statement_made_at_a_branch_takes_the_site_of_the_flag_writer() {
+    // add eax, 1 ; mov ecx, edx ; jl +0 ; ret
+    let function = bytes_function(
+        "writer",
+        Arch::X86_64,
+        &[0x83, 0xc0, 0x01, 0x89, 0xd1, 0x7c, 0x00, 0xc3],
+        0x1000,
+    );
+    let ir = lift(&function);
+    let flags = ir.blocks[0]
+        .statements
+        .iter()
+        .find(|statement| {
+            matches!(statement, damsel_decomp::IrStatement::Assign { destination, .. } if destination == "flags")
+        })
+        .expect("a flags statement");
+    // The `add` at 0x1000 wrote the flags; the `jl` at 0x1005 reads them.
+    assert_eq!(statement_site(flags), 0x1000, "{:#?}", ir.blocks[0]);
+    assert_eq!(ir.blocks[0].terminator_site, Some(0x1005));
+    let pseudocode = render(&function);
+    let flags_lines: Vec<&Vec<u64>> = pseudocode
+        .lines
+        .iter()
+        .filter(|line| line.text.trim().starts_with("flags ="))
+        .map(|line| &line.source_addresses)
+        .collect();
+    assert_eq!(flags_lines, [&vec![0x1000]], "{:#?}", listing(&pseudocode));
+}
+
+// ---------------------------------------------------------------------------
+// Instructions whose destination is no register
+// ---------------------------------------------------------------------------
+
+/// The instruction at `index` with its first operand replaced by an
+/// immediate, the way an operand the lift does not model looks.
+fn without_register_destination(mut function: Function, index: usize, operands: usize) -> Function {
+    for operand in function.instructions[index]
+        .operands
+        .iter_mut()
+        .take(operands)
+    {
+        *operand = damsel_core::Operand::ImmediateUnsigned(0);
+    }
+    function
+}
+
+#[test]
+fn arm64_instructions_with_no_register_destination_are_elided_not_dropped() {
+    // madd w0, w1, w2, w3 ; stp x0, x1, [sp] ; ldp x0, x1, [sp] ; ret
+    let base = bytes_function(
+        "no-destination",
+        Arch::Arm64,
+        &[
+            [0x20, 0x0c, 0x02, 0x1b],
+            [0xe0, 0x07, 0x00, 0xa9],
+            [0xe0, 0x07, 0x40, 0xa9],
+            [0xc0, 0x03, 0x5f, 0xd6],
+        ]
+        .concat(),
+        0x1000,
+    );
+    // `madd` and `ldp` with no register to write, `stp` with nothing to store.
+    for (index, operands) in [(0, 1), (1, 2), (2, 2)] {
+        let function = without_register_destination(
+            Function {
+                label: base.label.clone(),
+                arch: base.arch,
+                instructions: base.instructions.clone(),
+            },
+            index,
+            operands,
+        );
+        let address = function.instructions[index].address;
+        let pseudocode = render(&function);
+        assert!(
+            pseudocode
+                .elided
+                .iter()
+                .any(|entry| entry.address == address && entry.reason == "no modelled effect"),
+            "{:#x} is elided: {:#?} {:#?}",
+            address,
+            pseudocode.elided,
+            listing(&pseudocode)
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kinds and ids
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_statement_whose_text_looks_like_a_keyword_keeps_its_kind() {
+    // A call to a function named like a keyword prints as `return();`,
+    // `goto();` and so on: still statements.
+    use damsel_decomp::{IrBlock, IrCallTarget, IrFunction, IrTerminator};
+    let call = |name: &str, site: u64| damsel_decomp::IrStatement::Call {
+        target: IrCallTarget::Named {
+            address: 0x2000,
+            name: name.to_string(),
+        },
+        site,
+    };
+    let function = IrFunction {
+        entry_address: 0x1000,
+        blocks: vec![IrBlock {
+            id: 0,
+            start_address: 0x1000,
+            statements: vec![
+                call("return", 0x1000),
+                call("goto", 0x1004),
+                call("L_1000:", 0x1008),
+            ],
+            terminator: IrTerminator::Return,
+            terminator_site: Some(0x100c),
+        }],
+        instruction_count: 4,
+        unknown_count: 0,
+    };
+    let pseudocode = render_pseudocode(&function, Some("f"));
+    let kinds: Vec<(&str, &str)> = pseudocode
+        .lines
+        .iter()
+        .map(|line| (line.text.trim(), line.kind.as_str()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("fn f() {", "signature"),
+            ("return();", "stmt"),
+            ("goto();", "stmt"),
+            ("L_1000:();", "stmt"),
+            ("return;", "return"),
+            ("}", "end"),
+        ]
+    );
+    assert_eq!(pseudocode.lines.last().unwrap().id, "1000.end");
+    assert_eq!(pseudocode.lines[1].id, "1000.1000.stmt.0");
+    assert_eq!(pseudocode.lines[4].id, "1000.100c.return.0");
+    // The blocks the lines belong to.
+    let blocks: Vec<Option<u64>> = pseudocode
+        .lines
+        .iter()
+        .map(|line| line.block_address)
+        .collect();
+    assert_eq!(
+        blocks,
+        [
+            None,
+            Some(0x1000),
+            Some(0x1000),
+            Some(0x1000),
+            Some(0x1000),
+            None
+        ]
+    );
+}
+
+#[test]
+fn lines_have_a_kind_and_a_block() {
+    let pseudocode = render(&x86_diamond());
+    let shape: Vec<(&str, Option<u64>)> = pseudocode
+        .lines
+        .iter()
+        .map(|line| (line.kind.as_str(), line.block_address))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            ("signature", None),
+            ("stmt", Some(0x1000)),
+            ("if", Some(0x1000)),
+            ("stmt", Some(0x100c)),
+            ("else", Some(0x1000)),
+            ("stmt", Some(0x1005)),
+            ("close", Some(0x1000)),
+            ("return", Some(0x1013)),
+            ("end", None),
+        ],
+        "{:#?}",
+        listing(&pseudocode)
+    );
+    let pseudocode = render(&x86_do_while());
+    let shape: Vec<&str> = pseudocode
+        .lines
+        .iter()
+        .map(|line| line.kind.as_str())
+        .collect();
+    assert_eq!(
+        shape,
+        ["signature", "do", "stmt", "stmt", "while", "return", "end"]
+    );
 }
