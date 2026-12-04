@@ -53,8 +53,22 @@ fn a_project_of_the_previous_layout_opens_and_behaves() {
         .unwrap();
     assert_eq!(filled, 4, "the migration fills the column of the old events");
 
+    let undone_events = || -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM events WHERE kind = 'annotation_undone'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(undone_events(), 1, "alice's first rename was replaced by bob's");
     // The rename of the old file is found and replaced.
     put_annotation(&mut store, &f0, AnnotationKind::Rename, "c", "alice").unwrap();
+    assert_eq!(
+        undone_events(),
+        2,
+        "bob's rename is retired once; the already retired one is left alone"
+    );
     let names: Vec<_> = list_annotations(&store)
         .unwrap()
         .into_iter()
@@ -100,4 +114,42 @@ fn the_rename_lookup_is_an_index_search() {
         plan.contains("USING INDEX events_kind_subject (kind=? AND subject=?)"),
         "plan: {plan}"
     );
+}
+
+#[test]
+fn several_active_renames_are_retired_oldest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, mut store) = project(dir.path(), 2);
+    let object = function(0);
+    // Two active rename events of one object, as two sources can leave.
+    {
+        let conn = Connection::open(&db).unwrap();
+        for value in ["x", "y"] {
+            let payload = serde_json::json!({
+                "source_id": 1, "object": object.as_str(), "kind": "rename", "value": value,
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO events (actor, origin, kind, payload, subject)
+                 VALUES ('alice', 'annotation', 'annotation_added', ?1, ?2)",
+                rusqlite::params![payload, object.as_str()],
+            )
+            .unwrap();
+        }
+    }
+    put_annotation(&mut store, &object, AnnotationKind::Rename, "z", "alice").unwrap();
+    let conn = Connection::open(&db).unwrap();
+    let retired: Vec<String> = conn
+        .prepare("SELECT payload FROM events WHERE kind = 'annotation_undone' ORDER BY seq")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let seqs: Vec<i64> = retired
+        .iter()
+        .map(|p| serde_json::from_str::<serde_json::Value>(p).unwrap()["added_seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(seqs.len(), 2);
+    assert_eq!(seqs[1], seqs[0] + 1, "the older rename first");
 }

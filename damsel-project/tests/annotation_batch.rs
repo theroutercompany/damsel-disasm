@@ -215,6 +215,31 @@ fn a_failing_item_stores_nothing() {
     put_annotations(&mut store, &items(&[(1, Comment, "fine")]), "alice").unwrap();
 }
 
+#[test]
+fn an_undone_rename_is_not_retired_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, mut store) = project(dir.path(), 2);
+    put_annotation(&mut store, &function(0), Rename, "a", "alice").unwrap();
+    undo_last_annotation(&mut store, "alice").unwrap().unwrap();
+    put_annotations(&mut store, &items(&[(0, Rename, "b")]), "alice").unwrap();
+    let undone = events(&db).iter().filter(|e| e.3 == "annotation_undone").count();
+    assert_eq!(undone, 1, "only the undo itself is an undone event");
+}
+
+#[test]
+fn an_unusual_spelling_leaves_the_index_to_a_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, mut store) = project(dir.path(), 2);
+    drop(nav::open(&store).unwrap());
+    let odd = damsel_project::ObjectId::new("function", "0x01000");
+    let mut batch = items(&[(1, Rename, "fine")]);
+    batch.push(NewAnnotation { object_id: odd, kind: Rename, value: "odd".to_string() });
+    put_annotations(&mut store, &batch, "alice").unwrap();
+    let (index, status) = nav::open(&store).unwrap();
+    assert_eq!(status, NavStatus::Rebuilt, "the index was not moved to a key it does not match");
+    assert_eq!(index.function_at(0x1100).unwrap().unwrap().name.as_deref(), Some("fine"));
+}
+
 /// Steps of a batch of `count` renames, each object renamed twice.
 fn batch_steps(count: u64) -> u64 {
     install_step_counter();
