@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PseudocodeLine {
+    /// Stable id of the line, unique within its function.
+    #[serde(default)]
+    pub id: String,
     pub indent: usize,
     pub text: String,
     /// Addresses this line derives from (v1: block start + statement
@@ -419,6 +422,7 @@ pub fn render_pseudocode_with_loops(
         for (index, line) in old_lines.into_iter().enumerate() {
             if let Some((_, block_address)) = next_opening.next_if(|(at, _)| *at == index) {
                 lines.push(PseudocodeLine {
+                    id: String::new(),
                     indent: 1,
                     text: "do {".to_string(),
                     source_addresses: vec![*block_address],
@@ -491,6 +495,7 @@ fn label_goto_targets(pseudocode: &mut Pseudocode, block_starts: &[(u64, usize)]
         .collect();
     inserts.sort_unstable();
     let label = |address: u64| PseudocodeLine {
+        id: String::new(),
         indent: 0,
         text: format!("L_{address:x}:"),
         source_addresses: vec![address],
@@ -540,6 +545,7 @@ fn render_pseudocode_impl(
     let mut block_starts: Vec<(u64, usize)> = Vec::new();
     let stale_at_entry = stale_arguments_at_entry(function);
     let mut lines = vec![PseudocodeLine {
+        id: String::new(),
         indent: 0,
         text: format!(
             "fn {}() {{",
@@ -579,6 +585,7 @@ fn render_pseudocode_impl(
                 }
                 let (text, warnings) = render_statement_at(statement, stale_before);
                 lines.push(PseudocodeLine {
+                    id: String::new(),
                     indent: 1,
                     text,
                     source_addresses: vec![block.start_address],
@@ -594,6 +601,7 @@ fn render_pseudocode_impl(
                 _ => crate::structure::render_condition_text(&diamond.condition),
             };
             lines.push(PseudocodeLine {
+                id: String::new(),
                 indent: 1,
                 text: format!("if ({condition_text}) {{"),
                 source_addresses: vec![block.start_address],
@@ -603,6 +611,7 @@ fn render_pseudocode_impl(
                 let is_else = arm_id == diamond.else_block;
                 if is_else {
                     lines.push(PseudocodeLine {
+                        id: String::new(),
                         indent: 1,
                         text: "} else {".to_string(),
                         source_addresses: vec![block.start_address],
@@ -627,6 +636,7 @@ fn render_pseudocode_impl(
                             _ => {}
                         }
                         lines.push(PseudocodeLine {
+                            id: String::new(),
                             indent: 2,
                             text,
                             source_addresses: source,
@@ -636,6 +646,7 @@ fn render_pseudocode_impl(
                 }
             }
             lines.push(PseudocodeLine {
+                id: String::new(),
                 indent: 1,
                 text: "}".to_string(),
                 source_addresses: vec![block.start_address],
@@ -650,6 +661,7 @@ fn render_pseudocode_impl(
                 .map(|later| later.start_address);
             if next_in_listing != Some(diamond.merge_address) {
                 lines.push(PseudocodeLine {
+                    id: String::new(),
                     indent: 1,
                     text: format!("goto sub_{:x};", diamond.merge_address),
                     source_addresses: vec![block.start_address],
@@ -678,6 +690,7 @@ fn render_pseudocode_impl(
                 _ => {}
             }
             lines.push(PseudocodeLine {
+                id: String::new(),
                 indent: 1,
                 text,
                 source_addresses: source,
@@ -687,6 +700,7 @@ fn render_pseudocode_impl(
         let (text, warnings) = render_terminator(&block.terminator, function, block.id);
         if !text.is_empty() {
             lines.push(PseudocodeLine {
+                id: String::new(),
                 indent: 1,
                 text,
                 source_addresses: vec![block.start_address],
@@ -696,6 +710,7 @@ fn render_pseudocode_impl(
     }
 
     lines.push(PseudocodeLine {
+        id: String::new(),
         indent: 0,
         text: "}".to_string(),
         source_addresses: Vec::new(),
@@ -756,6 +771,7 @@ fn render_statement(statement: &IrStatement) -> (String, Vec<String>) {
         IrStatement::Assign {
             destination,
             expression,
+            ..
         } => (
             format!("{destination} = {};", render_expr(expression)),
             Vec::new(),
@@ -764,6 +780,7 @@ fn render_statement(statement: &IrStatement) -> (String, Vec<String>) {
             destination,
             address,
             access,
+            ..
         } => (
             format!("{destination} = {};", render_dereference(address, *access)),
             Vec::new(),
@@ -772,6 +789,7 @@ fn render_statement(statement: &IrStatement) -> (String, Vec<String>) {
             address,
             value,
             access,
+            ..
         } => (
             format!(
                 "{} = {};",

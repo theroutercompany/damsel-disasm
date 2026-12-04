@@ -59,6 +59,7 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
         start_address: instructions.first().map(|i| i.address).unwrap_or(0),
         statements: Vec::new(),
         terminator: IrTerminator::WindowEnd,
+        terminator_site: None,
     };
     let mut unknown_count = 0usize;
     let mut writer: Option<FlagWriter> = None;
@@ -133,6 +134,7 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
                     start_address: next.unwrap_or(original.address),
                     statements: Vec::new(),
                     terminator: IrTerminator::WindowEnd,
+                    terminator_site: None,
                 },
             ));
             writer = None;
@@ -256,11 +258,13 @@ fn lift_instruction(
                             destination: temp.to_string(),
                             address: address.clone(),
                             access,
+                            site: 0,
                         },
                         IrStatement::Store {
                             address,
                             value: bin(bin_op, reg(temp), value),
                             access,
+                            site: 0,
                         },
                     ],
                     Flags::Written {
@@ -374,6 +378,7 @@ fn lift_instruction(
                         access: register_access(&dst),
                         destination: dst,
                         address: memory_address(instruction, second)?,
+                        site: 0,
                     }
                 } else {
                     assign(&dst, operand_expr(Some(second)))
@@ -385,6 +390,7 @@ fn lift_instruction(
                     value: operand_expr(Some(second)),
                     access: register_of(second)
                         .map_or(MemAccess::UNKNOWN, |src| register_access(&src)),
+                    site: 0,
                 }
             };
             (vec![statement], Flags::Unchanged)
@@ -445,6 +451,7 @@ fn lift_instruction(
                     destination: "rbp".to_string(),
                     address: stack_slot(0),
                     access: MemAccess::unsigned(8),
+                    site: 0,
                 },
                 adjust_stack(IrBinOp::Add, 8),
             ],
@@ -470,6 +477,7 @@ fn lift_instruction(
                         address: stack_slot(-i64::from(size)),
                         value,
                         access: MemAccess::unsigned(size as u8),
+                        site: 0,
                     },
                     adjust_stack(IrBinOp::Sub, u64::from(size)),
                 ],
@@ -483,6 +491,7 @@ fn lift_instruction(
                 destination: dst.clone(),
                 address: stack_slot(0),
                 access: MemAccess::unsigned(size as u8),
+                site: 0,
             }];
             // pop rsp leaves the loaded value in rsp.
             if dst != STACK_POINTER {
@@ -510,11 +519,13 @@ fn lift_instruction(
                     access: vector_access(&dst),
                     destination: dst,
                     address: memory_address(instruction, second)?,
+                    site: 0,
                 },
                 (None, Some(src)) => IrStatement::Store {
                     address: memory_address(instruction, first)?,
                     access: vector_access(&src),
                     value: reg(&src),
+                    site: 0,
                 },
                 (None, None) => return None,
             };
@@ -955,6 +966,7 @@ fn assign(destination: &str, expression: IrExpr) -> IrStatement {
     IrStatement::Assign {
         destination: destination.to_string(),
         expression,
+        site: 0,
     }
 }
 

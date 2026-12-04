@@ -67,6 +67,7 @@ fn assign(destination: &str, expression: IrExpr) -> IrStatement {
     IrStatement::Assign {
         destination: destination.to_string(),
         expression,
+        site: 0,
     }
 }
 
@@ -99,6 +100,7 @@ fn assert_unknown_with_kills(bytes: &[u8], kills: &[&str]) {
             IrStatement::Assign {
                 destination,
                 expression: IrExpr::Value(IrValue::Unknown(_)),
+                ..
             } => destination.as_str(),
             other => panic!("bytes {bytes:02x?}: only kills follow the op, got {other:?}"),
         })
@@ -177,6 +179,7 @@ fn no_fabricated_x86_semantics() {
                 displacement: 0x28,
             },
             access: MemAccess::unsigned(8),
+            site: 0,
         }],
     );
     // RIP-relative operands address the next instruction plus the
@@ -187,6 +190,7 @@ fn no_fabricated_x86_semantics() {
             destination: "eax".to_string(),
             address: konst(BASE + 6 + 0x100),
             access: MemAccess::unsigned(4),
+            site: 0,
         }],
     );
     assert_lifts_to(
@@ -195,6 +199,7 @@ fn no_fabricated_x86_semantics() {
             address: konst(BASE + 6 + 0x100),
             value: reg("eax"),
             access: MemAccess::unsigned(4),
+            site: 0,
         }],
     );
     assert_lifts_to(
@@ -203,6 +208,7 @@ fn no_fabricated_x86_semantics() {
             destination: "eax".to_string(),
             address: konst(0x404000),
             access: MemAccess::unsigned(4),
+            site: 0,
         }],
     );
     // Shift counts are masked to 5 bits (6 for 64-bit operands).
@@ -281,24 +287,28 @@ fn push_pop_adjust_rsp() {
                 address: stack_slot(-8),
                 value: reg("rbp"),
                 access: MemAccess::unsigned(8),
+                site: 0,
             },
             assign("sp", bin(IrBinOp::Sub, reg("sp"), konst(8))),
             IrStatement::Store {
                 address: stack_slot(-8),
                 value: reg("rbx"),
                 access: MemAccess::unsigned(8),
+                site: 0,
             },
             assign("sp", bin(IrBinOp::Sub, reg("sp"), konst(8))),
             IrStatement::Load {
                 destination: "rbx".to_string(),
                 address: stack_slot(0),
                 access: MemAccess::unsigned(8),
+                site: 0,
             },
             assign("sp", bin(IrBinOp::Add, reg("sp"), konst(8))),
             IrStatement::Load {
                 destination: "rbp".to_string(),
                 address: stack_slot(0),
                 access: MemAccess::unsigned(8),
+                site: 0,
             },
             assign("sp", bin(IrBinOp::Add, reg("sp"), konst(8))),
         ],
@@ -317,6 +327,7 @@ fn push_pop_adjust_rsp() {
                 destination: "rbp".to_string(),
                 address: stack_slot(0),
                 access: MemAccess::unsigned(8),
+                site: 0,
             },
             assign("sp", bin(IrBinOp::Add, reg("sp"), konst(8))),
         ],
@@ -329,6 +340,7 @@ fn push_pop_adjust_rsp() {
                 address: stack_slot(-2),
                 value: reg("ax"),
                 access: MemAccess::unsigned(2),
+                site: 0,
             },
             assign("sp", bin(IrBinOp::Sub, reg("sp"), konst(2))),
         ],
@@ -342,12 +354,14 @@ fn push_pop_adjust_rsp() {
                 address: stack_slot(-8),
                 value: reg("sp"),
                 access: MemAccess::unsigned(8),
+                site: 0,
             },
             assign("sp", bin(IrBinOp::Sub, reg("sp"), konst(8))),
             IrStatement::Load {
                 destination: "sp".to_string(),
                 address: stack_slot(0),
                 access: MemAccess::unsigned(8),
+                site: 0,
             },
         ],
     );
@@ -464,6 +478,7 @@ fn assert_redefined(bytes: &[u8], register: &str) {
         IrStatement::Assign {
             destination,
             expression,
+            ..
         } if destination == register => Some(expression),
         _ => None,
     });
