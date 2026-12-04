@@ -1597,10 +1597,10 @@ fn skip_duplicates_belongs_to_import_and_import_symbols_only() {
         &["--rename-regex", "^_", "--to", "x", "--skip-duplicates"],
     );
     assert_eq!(run.code, Some(2), "{}", run.err);
-    assert!(run.err.contains("--import"), "{}", run.err);
+    assert!(run.err.contains("--skip-duplicates"), "{}", run.err);
     let run = annotate(&project, &["--list", "--skip-duplicates"]);
     assert_eq!(run.code, Some(2), "{}", run.err);
-    assert!(run.err.contains("--import"), "{}", run.err);
+    assert!(run.err.contains("--skip-duplicates"), "{}", run.err);
 }
 
 #[test]

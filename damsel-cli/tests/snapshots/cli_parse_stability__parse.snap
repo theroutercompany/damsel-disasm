@@ -4356,6 +4356,7 @@ Cli {
         to: None,
         export: None,
         import: None,
+        skip_duplicates: false,
         apply: false,
         max_changes: 10000,
     },
@@ -4389,6 +4390,7 @@ Cli {
         to: None,
         export: None,
         import: None,
+        skip_duplicates: false,
         apply: false,
         max_changes: 10000,
     },
@@ -4422,6 +4424,7 @@ Cli {
         to: None,
         export: None,
         import: None,
+        skip_duplicates: false,
         apply: false,
         max_changes: 10000,
     },
@@ -4457,6 +4460,7 @@ Cli {
         to: None,
         export: None,
         import: None,
+        skip_duplicates: false,
         apply: false,
         max_changes: 10000,
     },
@@ -4486,6 +4490,7 @@ Cli {
         ),
         export: None,
         import: None,
+        skip_duplicates: false,
         apply: true,
         max_changes: 7,
     },
@@ -4515,6 +4520,7 @@ Cli {
         ),
         export: None,
         import: None,
+        skip_duplicates: false,
         apply: false,
         max_changes: 10000,
     },
@@ -4542,6 +4548,7 @@ Cli {
             "file",
         ),
         import: None,
+        skip_duplicates: false,
         apply: false,
         max_changes: 10000,
     },
@@ -4569,6 +4576,7 @@ Cli {
             "-",
         ),
         import: None,
+        skip_duplicates: false,
         apply: false,
         max_changes: 10000,
     },
@@ -4596,8 +4604,37 @@ Cli {
         import: Some(
             "file",
         ),
+        skip_duplicates: false,
         apply: true,
         max_changes: 1000000,
+    },
+}
+
+$ damsel-cli annotate project --import file --skip-duplicates --apply
+Cli {
+    format: Text,
+    pretty: false,
+    command: Annotate {
+        project: "project",
+        function: None,
+        at: None,
+        rename: None,
+        comment: None,
+        tag: None,
+        list: false,
+        undo: false,
+        kind: [],
+        value: None,
+        actor: None,
+        rename_regex: None,
+        to: None,
+        export: None,
+        import: Some(
+            "file",
+        ),
+        skip_duplicates: true,
+        apply: true,
+        max_changes: 10000,
     },
 }
 
@@ -4633,6 +4670,39 @@ ArgumentConflict, exit code 2
 error: the argument '--at <PLACE>' cannot be used with '--function <TARGET>'
 
 Usage: damsel-cli annotate --at <PLACE> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --at place --list
+ArgumentConflict, exit code 2
+error: the argument '--at <PLACE>' cannot be used with '--list'
+
+Usage: damsel-cli annotate --at <PLACE> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --skip-duplicates
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --import <FILE>
+
+Usage: damsel-cli annotate --import <FILE> --skip-duplicates <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --rename-regex pattern --to template --skip-duplicates
+ArgumentConflict, exit code 2
+error: the argument '--rename-regex <PATTERN>' cannot be used with '--skip-duplicates'
+
+Usage: damsel-cli annotate --rename-regex <PATTERN> --to <TEMPLATE> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --list --skip-duplicates
+ArgumentConflict, exit code 2
+error: the argument '--list' cannot be used with '--skip-duplicates'
+
+Usage: damsel-cli annotate --list <PROJECT>
 
 For more information, try '--help'.
 
@@ -4791,6 +4861,7 @@ Cli {
         from: Csv,
         apply: false,
         max_changes: 10000,
+        skip_duplicates: false,
     },
 }
 
@@ -4804,6 +4875,21 @@ Cli {
         from: Idc,
         apply: true,
         max_changes: 7,
+        skip_duplicates: false,
+    },
+}
+
+$ damsel-cli import-symbols project file --from csv --skip-duplicates
+Cli {
+    format: Text,
+    pretty: false,
+    command: ImportSymbols {
+        project: "project",
+        file: "file",
+        from: Csv,
+        apply: false,
+        max_changes: 10000,
+        skip_duplicates: true,
     },
 }
 

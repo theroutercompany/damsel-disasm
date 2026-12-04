@@ -42,7 +42,7 @@ impl KindArg {
 #[command(
     group(ArgGroup::new("bulk").args(["rename_regex", "import"])),
     about = "Add, list, or undo user annotations (renames, comments, tags); bulk rename, export, import",
-    long_about = "Add, list, or undo user annotations.\n\nAnnotations are user_asserted facts with a full audit trail and appear in canonical exports. Renames immediately replace the displayed function name in `functions`, `search`, and exports. Undo pops the newest annotation for the acting user (set DAMSEL_ACTOR to attribute writes).\n\nA comment or tag goes on any address: --function takes 0xADDR or a function name, --at takes anything `damsel resolve` accepts (0x1f00, _main+0x10, sub_1f00). A rename needs the start of a function.\n\n--list prints every annotation; --kind (repeatable), --value (contains the text), --actor (is the name) and --function (addresses inside that function) narrow it.\n\nBulk changes: --rename-regex PATTERN --to TEMPLATE renames every function whose current name matches the pattern (the regex of `search --regex`; the first match is replaced, and the template may use $1 or ${name}). --export FILE (`-` for stdout) writes every annotation as one JSON object per line: address, kind, value, actor, and source (the source number) when the project has more than one source. --import FILE reads that format and adds what the project does not hold yet; a rename replaces the function's rename. Rename by pattern and import write nothing unless --apply is passed; everything is read and checked before the first write, and a write that fails part way says how many were written. For names from another tool, see `import-symbols`.\n\nLimits: an input file is at most 64 MiB, a line at most 64 KiB (65536 bytes), a name, comment, tag or actor at most 4096 bytes; a change set is at most --max-changes (default 10000, at most 1000000). Over a limit the command stops before it writes anything."
+    long_about = "Add, list, or undo user annotations.\n\nAnnotations are user_asserted facts with a full audit trail and appear in canonical exports. Renames immediately replace the displayed function name in `functions`, `search`, and exports. Undo pops the newest annotation for the acting user (set DAMSEL_ACTOR to attribute writes).\n\nA comment or tag goes on any address: --function takes 0xADDR or a function name, --at takes anything `damsel resolve` accepts (0x1f00, _main+0x10, sub_1f00). A rename needs the start of a function.\n\n--list prints every annotation; --kind (repeatable), --value (contains the text), --actor (is the name) and --function (addresses inside that function) narrow it.\n\nBulk changes: --rename-regex PATTERN --to TEMPLATE renames every function whose current name matches the pattern (the regex of `search --regex`; the first match is replaced, and the template may use $1 or ${name}; a group number followed by a letter, a digit or an underscore needs braces, so write ${1}_x, not $1_x, which names the group `1_`; a template that names a group the pattern lacks is refused). --export FILE (`-` for stdout) writes every annotation as one JSON object per line: address, kind, value, actor, and source (the source number) when the project has more than one source. --import FILE reads that format and adds what the project does not hold yet; a rename replaces the function's rename. Names stay unique: after the change no two functions have the same name, the functions the command leaves as they are included; --import (and `import-symbols`) take --skip-duplicates to leave out the rows that would break that, count them and list the first 20, and write the rest. Rename by pattern and import write nothing unless --apply is passed; everything is read and checked before the first write, and a write that fails part way says how many were written. For names from another tool, see `import-symbols`.\n\nLimits: an input file is at most 64 MiB, a line at most 64 KiB (65536 bytes), a name, comment, tag or actor at most 4096 bytes; a change set is at most --max-changes (default 10000, at most 1000000). Over a limit the command stops before it writes anything."
 )]
 pub(crate) struct AnnotateArgs {
     pub(crate) project: PathBuf,
@@ -55,7 +55,7 @@ pub(crate) struct AnnotateArgs {
     #[arg(
         long,
         value_name = "PLACE",
-        conflicts_with = "function",
+        conflicts_with_all = ["function", "list"],
         allow_hyphen_values = true,
         help = "Target place: any address or name `resolve` accepts (a rename needs a function start)"
     )]
@@ -122,6 +122,13 @@ pub(crate) struct AnnotateArgs {
         help = "Add the annotations of an --export file that the project lacks (dry run unless --apply)"
     )]
     pub(crate) import: Option<PathBuf>,
+    #[arg(
+        long = "skip-duplicates",
+        requires = "import",
+        conflicts_with_all = ["rename_regex", "list"],
+        help = "With --import: leave out the renames whose new name another function has, instead of refusing"
+    )]
+    pub(crate) skip_duplicates: bool,
     #[arg(
         long,
         requires = "bulk",
@@ -222,6 +229,11 @@ fn object_at(store: &StoreHandle, place: &str, renames: bool) -> Result<ObjectId
             "an import has no address; pass an address or a function",
         ));
     };
+    if resolved.kind == Kind::Unmapped {
+        return Err(CliRunError::invalid_args(format!(
+            "{address:#x} is not in the image; no section of the project holds it"
+        )));
+    }
     if renames && resolved.kind != Kind::Function {
         return Err(CliRunError::invalid_args(format!(
             "{address:#x} is not the start of a function; --rename needs the start of a function"
@@ -379,6 +391,7 @@ pub(crate) fn handle_annotate(
             file,
             args.apply,
             args.max_changes,
+            args.skip_duplicates,
             output_settings,
         );
     }
@@ -401,7 +414,7 @@ pub(crate) fn handle_annotate(
         (None, Some(target)) => resolve_function_object(&store, target)?,
         (None, None) => {
             return Err(CliRunError::invalid_args(
-                "pass --function <0xADDR|name> plus one of --rename/--comment/--tag, or --list/--undo",
+                "pass --function <0xADDR|name> or --at <place> plus one of --rename/--comment/--tag, or --list/--undo",
             ));
         }
     };

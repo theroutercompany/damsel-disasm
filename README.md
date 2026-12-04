@@ -84,7 +84,15 @@ first write, and refuse input over their limits: a file of at most 64 MiB,
 a line of at most 64 KiB, a name or value of at most 4096 bytes, and at
 most `--max-changes` changes (default 10,000, at most 1,000,000). Each
 annotation is written on its own, so a large `--apply` takes time (see the
-change log).
+change log). After a bulk change no two functions have the same name,
+the functions the command leaves as they are included: the command is
+refused and lists the first 20 collisions, or, with `--skip-duplicates`
+(`--import`, `import-symbols`), leaves those rows out, counts them and
+writes the rest. In a `--to` template a group number followed by a letter,
+a digit or an underscore needs braces: `${1}_x`, because `$1_x` names the
+group `1_`, and a template that names a group the pattern lacks is refused.
+`--at` refuses an address that no section of the project holds. Bare digits
+in a symbol file are decimal (`4096` is 0x1000).
 
 ### Running Processes (Linux)
 ```sh

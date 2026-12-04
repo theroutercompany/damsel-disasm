@@ -10,17 +10,19 @@
 
 use super::annotate::{annotation_actor, open_annotation_store};
 use super::annotate_bulk::{
-    DEFAULT_MAX_CHANGES, MAX_SKIPPED_SHOWN, MAX_VALUE_BYTES, check_change_count,
-    check_unique_names, for_each_line, function_object, hex, limit_error, name_problem,
-    parse_max_changes, write_all,
+    DEFAULT_MAX_CHANGES, DuplicateRow, MAX_SKIPPED_SHOWN, MAX_VALUE_BYTES, check_change_count,
+    dry_run_line, duplicates_json, first_per_address, for_each_line, function_object, hex,
+    left_out_note, limit_error, name_problem, parse_max_changes, print_duplicates, settle_names,
+    write_all,
 };
 use super::callgraph::line_text;
 use super::common::{CliRunError, map_store_error, project_json};
 use crate::output;
 use clap::{Args, ValueEnum};
+use damsel_project::nav::resolve::{Kind, Resolver};
 use damsel_project::{AnnotationKind, ProjectStore, StoreHandle};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -47,6 +49,39 @@ fn function_address(object: &damsel_project::ObjectId) -> Option<u64> {
 // ---------------------------------------------------------------------
 // Export
 // ---------------------------------------------------------------------
+
+/// Write `lines` to a new file beside `target` and rename it over the
+/// target, so that a failed write leaves the target as it was and no cut
+/// file. A symbolic link at the target is replaced, not followed.
+fn write_replacing(target: &Path, lines: &[String]) -> std::io::Result<()> {
+    let name = target
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("the path has no file name"))?;
+    let dir = match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let mut temporary = std::ffi::OsString::from(".");
+    temporary.push(name);
+    temporary.push(format!(".{}.tmp", std::process::id()));
+    let temporary = dir.join(temporary);
+    let written = (|| {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        let mut out = std::io::BufWriter::new(file);
+        for line in lines {
+            writeln!(out, "{line}")?;
+        }
+        out.flush()?;
+        std::fs::rename(&temporary, target)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
 
 pub(crate) fn handle_export(
     store: &StoreHandle,
@@ -88,21 +123,16 @@ pub(crate) fn handle_export(
         eprintln!("exported {} annotations ({skipped} skipped)", lines.len());
         return Ok(());
     }
-    let created = std::fs::File::create(file).map_err(|error| {
+    write_replacing(Path::new(file), &lines).map_err(|error| {
         CliRunError::command(
             "write_failed",
             format!(
-                "cannot create `{}`: {}",
+                "cannot write `{}`: {}",
                 line_text(file),
                 line_text(&error.to_string())
             ),
         )
     })?;
-    let mut out = std::io::BufWriter::new(created);
-    for line in &lines {
-        writeln!(out, "{line}").map_err(write_error)?;
-    }
-    out.flush().map_err(write_error)?;
     if output_settings.format == output::OutputFormat::Json {
         println!(
             "{}",
@@ -134,6 +164,8 @@ struct Entry {
     kind: AnnotationKind,
     value: String,
     actor: String,
+    /// For a rename: the name the function has now.
+    previous: Option<String>,
 }
 
 struct Skipped {
@@ -209,6 +241,7 @@ fn parse_entry(line: usize, bytes: &[u8]) -> Result<Entry, CliRunError> {
         kind,
         value: value.to_string(),
         actor: actor.to_string(),
+        previous: None,
     })
 }
 
@@ -236,24 +269,21 @@ fn skipped_json(skipped: &[Skipped]) -> Value {
     })
 }
 
-/// The start addresses of the functions of the project.
-fn function_starts(store: &StoreHandle) -> Result<BTreeSet<u64>, CliRunError> {
-    Ok(damsel_project::function_summaries(store)
-        .map_err(map_store_error)?
-        .iter()
-        .map(|summary| summary.address)
-        .collect())
-}
-
 pub(crate) fn handle_import(
     store: &mut StoreHandle,
     file: &Path,
     apply: bool,
     max_changes: usize,
+    skip_duplicates: bool,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
     let mut entries = Vec::new();
     for_each_line(file, |number, bytes| {
+        let bytes = if number == 1 {
+            bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+        } else {
+            bytes
+        };
         if bytes.iter().all(u8::is_ascii_whitespace) {
             return Ok(());
         }
@@ -278,22 +308,44 @@ pub(crate) fn handle_import(
             record.actor.clone(),
         ));
     }
-    let starts = if entries
-        .iter()
-        .any(|entry| entry.kind == AnnotationKind::Rename)
-    {
-        function_starts(store)?
-    } else {
-        BTreeSet::new()
+    let summaries = damsel_project::function_summaries(store).map_err(map_store_error)?;
+    let (functions, left_out) = first_per_address(&summaries);
+    let mapped: Vec<bool> = {
+        let resolver = Resolver::open(store).map_err(map_store_error)?;
+        let mut mapped = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            let located = resolver.locate(entry.address).map_err(map_store_error)?;
+            mapped.push(located.kind != Kind::Unmapped);
+        }
+        mapped
     };
+
+    // Of several renames for one address the last one counts.
+    let mut last_rename: HashMap<u64, usize> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.kind == AnnotationKind::Rename {
+            last_rename.insert(entry.address, index);
+        }
+    }
 
     let read = entries.len();
     let mut to_add: Vec<Entry> = Vec::new();
     let mut skipped: Vec<Skipped> = Vec::new();
     let mut already = 0usize;
-    for entry in entries {
+    let mut superseded = 0usize;
+    for (index, mut entry) in entries.into_iter().enumerate() {
+        if !mapped[index] {
+            skipped.push(Skipped {
+                line: entry.line,
+                address: entry.address,
+                reason: format!("{} is not in the image", hex(entry.address)),
+            });
+            continue;
+        }
         if entry.kind == AnnotationKind::Rename {
-            if !starts.contains(&entry.address) {
+            if last_rename.get(&entry.address) != Some(&index) {
+                superseded += 1;
+            } else if !functions.contains_key(&entry.address) {
                 skipped.push(Skipped {
                     line: entry.line,
                     address: entry.address,
@@ -302,7 +354,7 @@ pub(crate) fn handle_import(
             } else if renames.get(&entry.address) == Some(&entry.value) {
                 already += 1;
             } else {
-                renames.insert(entry.address, entry.value.clone());
+                entry.previous = functions[&entry.address].name.clone();
                 to_add.push(entry);
             }
             continue;
@@ -319,6 +371,41 @@ pub(crate) fn handle_import(
             already += 1;
         }
     }
+
+    // One name for one function, counting the functions that stay as they are.
+    let current: BTreeMap<u64, Option<&str>> = functions
+        .iter()
+        .map(|(&address, summary)| (address, summary.name.as_deref()))
+        .collect();
+    let rename_at: Vec<usize> = to_add
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.kind == AnnotationKind::Rename)
+        .map(|(index, _)| index)
+        .collect();
+    let changes: Vec<(u64, &str)> = rename_at
+        .iter()
+        .map(|&index| (to_add[index].address, to_add[index].value.as_str()))
+        .collect();
+    let (alive, dropped) = settle_names(&current, &changes, skip_duplicates)?;
+    let duplicates: Vec<DuplicateRow> = dropped
+        .iter()
+        .map(|item| {
+            let entry = &to_add[rename_at[item.index]];
+            DuplicateRow {
+                line: Some(entry.line),
+                address: entry.address,
+                name: entry.value.clone(),
+                other: item.other,
+            }
+        })
+        .collect();
+    let mut keep = vec![true; to_add.len()];
+    for (slot, &index) in rename_at.iter().enumerate() {
+        keep[index] = alive[slot];
+    }
+    let mut flags = keep.into_iter();
+    to_add.retain(|_| flags.next().unwrap_or(true));
     check_change_count(to_add.len(), max_changes)?;
 
     let written = if apply {
@@ -347,7 +434,10 @@ pub(crate) fn handle_import(
                 "read": read,
                 "to_add": to_add.len(),
                 "already_present": already,
+                "superseded": superseded,
                 "skipped": skipped_json(&skipped),
+                "duplicates": duplicates_json(&duplicates),
+                "left_out": left_out,
                 "written": written,
                 "max_changes": max_changes,
                 "rows": to_add.iter().map(|entry| json!({
@@ -356,23 +446,42 @@ pub(crate) fn handle_import(
                     "kind": entry.kind.as_str(),
                     "value": entry.value,
                     "actor": entry.actor,
+                    "previous": entry.previous,
                 })).collect::<Vec<_>>(),
             }))
         );
     } else {
-        println!(
+        for entry in to_add
+            .iter()
+            .filter(|entry| entry.kind == AnnotationKind::Rename)
+        {
+            let old = entry
+                .previous
+                .clone()
+                .unwrap_or_else(|| format!("sub_{:x}", entry.address));
+            println!("  {} -> {}", line_text(&old), line_text(&entry.value));
+        }
+        let mut summary = format!(
             "import: {read} annotations read, {} to add, {already} already present, {} skipped",
             to_add.len(),
             skipped.len()
         );
+        if superseded > 0 {
+            summary.push_str(&format!(", {superseded} superseded by a later rename"));
+        }
+        if !duplicates.is_empty() {
+            summary.push_str(&format!(", {} left out for their name", duplicates.len()));
+        }
+        println!("{summary}");
         print_skipped(&skipped);
+        print_duplicates(&duplicates);
+        if left_out > 0 {
+            println!("{}", left_out_note(left_out));
+        }
         if apply {
             println!("written: {written} annotations");
         } else {
-            println!(
-                "dry run: nothing written; run again with --apply to write {} annotations",
-                to_add.len()
-            );
+            println!("{}", dry_run_line(to_add.len(), "annotations"));
         }
     }
     Ok(())
@@ -392,7 +501,7 @@ pub(crate) enum SymbolFormat {
 #[group(id = "ImportSymbols")]
 #[command(
     about = "Rename functions from a symbol list of another tool (CSV or IDC)",
-    long_about = "Rename functions from a symbol list of another tool.\n\n--from csv: rows of `address,name`, an optional header line (`address,name`), addresses in hex (0x1f00) or decimal, fields in double quotes when they hold a comma (a quote inside is written twice).\n--from idc: the lines `MakeName(0x1f00, \"name\");` and `set_name(0x1f00, \"name\", flags);`, with optional spaces, single or double quotes, and backslash escapes (\\\\ \\\" \\' \\n \\t \\r \\xHH). Every other line is counted as ignored.\n\nA row whose address is the start of a function becomes a rename of that function. Any other row is reported as skipped (the first 20 are listed) and creates nothing. A name that the function already has is counted as unchanged. The command refuses, before it writes, a malformed CSV row, one address with two names, and two functions that would get one name. Nothing is written unless --apply is passed; the last line of a dry run says so.\n\nLimits: an input file is at most 64 MiB, a line at most 64 KiB (65536 bytes), a name, comment, tag or actor at most 4096 bytes; a change set is at most --max-changes (default 10000, at most 1000000). Over a limit the command stops before it writes anything."
+    long_about = "Rename functions from a symbol list of another tool.\n\n--from csv: rows of `address,name`, an optional header line (`address,name`), addresses in hex with 0x (0x1f00) or decimal (bare digits are decimal, not hex: 1f00 is refused and 4096 is 0x1000), fields in double quotes when they hold a comma (a quote inside is written twice).\n--from idc: the lines `MakeName(0x1f00, \"name\");` and `set_name(0x1f00, \"name\", flags);`, with optional spaces, single or double quotes, and backslash escapes (\\\\ \\\" \\' \\n \\t \\r \\xHH). Every other line is counted as ignored.\n\nA row whose address is the start of a function becomes a rename of that function. Any other row is reported as skipped (the first 20 are listed) and creates nothing. A name that the function already has is counted as unchanged. The command refuses, before it writes, a malformed CSV row, one address with two names, and a new name that another function has (a function that the command leaves as it is counts); with --skip-duplicates the rows with such a name are left out instead, counted, and the first 20 listed. Nothing is written unless --apply is passed; the last line of a dry run says so.\n\nLimits: an input file is at most 64 MiB, a line at most 64 KiB (65536 bytes), a name, comment, tag or actor at most 4096 bytes; a change set is at most --max-changes (default 10000, at most 1000000). Over a limit the command stops before it writes anything."
 )]
 pub(crate) struct ImportSymbolsArgs {
     #[arg(help = "Project directory or analyzed binary")]
@@ -411,6 +520,11 @@ pub(crate) struct ImportSymbolsArgs {
         help = "Refuse a change of more than N renames (1 to 1000000)"
     )]
     pub(crate) max_changes: usize,
+    #[arg(
+        long = "skip-duplicates",
+        help = "Leave out the rows whose new name another function has, instead of refusing"
+    )]
+    pub(crate) skip_duplicates: bool,
 }
 
 struct SymbolRow {
@@ -635,7 +749,7 @@ pub(crate) fn handle_import_symbols(
 
     // One name for one address: a second row for it must agree.
     let mut first_name: BTreeMap<u64, (usize, &str)> = BTreeMap::new();
-    let mut duplicates = 0usize;
+    let mut repeated = 0usize;
     let mut distinct: Vec<&SymbolRow> = Vec::new();
     for row in &rows {
         match first_name.get(&row.address) {
@@ -643,7 +757,7 @@ pub(crate) fn handle_import_symbols(
                 first_name.insert(row.address, (row.line, &row.name));
                 distinct.push(row);
             }
-            Some(&(_, name)) if name == row.name => duplicates += 1,
+            Some(&(_, name)) if name == row.name => repeated += 1,
             Some(&(first_line, name)) => {
                 return Err(bad_line(
                     row.line,
@@ -659,12 +773,11 @@ pub(crate) fn handle_import_symbols(
     }
 
     let summaries = damsel_project::function_summaries(&store).map_err(map_store_error)?;
-    let mut current: BTreeMap<u64, Option<&str>> = BTreeMap::new();
-    for summary in &summaries {
-        current
-            .entry(summary.address)
-            .or_insert(summary.name.as_deref());
-    }
+    let (functions, left_out) = first_per_address(&summaries);
+    let current: BTreeMap<u64, Option<&str>> = functions
+        .iter()
+        .map(|(&address, summary)| (address, summary.name.as_deref()))
+        .collect();
     let mut renames: Vec<Rename> = Vec::new();
     let mut skipped: Vec<Skipped> = Vec::new();
     let mut unchanged = 0usize;
@@ -684,6 +797,25 @@ pub(crate) fn handle_import_symbols(
             }),
         }
     }
+    let changes: Vec<(u64, &str)> = renames
+        .iter()
+        .map(|rename| (rename.address, rename.new.as_str()))
+        .collect();
+    let (alive, dropped) = settle_names(&current, &changes, args.skip_duplicates)?;
+    let duplicates: Vec<DuplicateRow> = dropped
+        .iter()
+        .map(|item| {
+            let rename = &renames[item.index];
+            DuplicateRow {
+                line: Some(rename.line),
+                address: rename.address,
+                name: rename.new.clone(),
+                other: item.other,
+            }
+        })
+        .collect();
+    let mut flags = alive.into_iter();
+    renames.retain(|_| flags.next().unwrap_or(true));
     check_change_count(renames.len(), args.max_changes)?;
     let labels: Vec<String> = renames
         .iter()
@@ -694,12 +826,6 @@ pub(crate) fn handle_import_symbols(
                 .unwrap_or_else(|| format!("sub_{:x}", rename.address))
         })
         .collect();
-    let names: Vec<(u64, &str, &str)> = renames
-        .iter()
-        .zip(&labels)
-        .map(|(rename, label)| (rename.address, label.as_str(), rename.new.as_str()))
-        .collect();
-    check_unique_names(&names)?;
 
     let actor = annotation_actor();
     let written = if args.apply {
@@ -722,6 +848,7 @@ pub(crate) fn handle_import_symbols(
         SymbolFormat::Csv => "csv",
         SymbolFormat::Idc => "idc",
     };
+    let note = (rows.is_empty() && ignored > 0).then_some("no recognised line; wrong --from?");
     if output_settings.format == output::OutputFormat::Json {
         println!(
             "{}",
@@ -732,9 +859,12 @@ pub(crate) fn handle_import_symbols(
                 "read": rows.len(),
                 "renames": renames.len(),
                 "unchanged": unchanged,
-                "duplicates": duplicates,
+                "repeated": repeated,
                 "ignored": ignored,
                 "skipped": skipped_json(&skipped),
+                "duplicates": duplicates_json(&duplicates),
+                "left_out": left_out,
+                "note": note,
                 "written": written,
                 "max_changes": args.max_changes,
                 "rows": renames.iter().map(|rename| json!({
@@ -758,18 +888,25 @@ pub(crate) fn handle_import_symbols(
         if args.from == SymbolFormat::Idc {
             summary.push_str(&format!(", {ignored} ignored"));
         }
-        if duplicates > 0 {
-            summary.push_str(&format!(", {duplicates} repeated"));
+        if repeated > 0 {
+            summary.push_str(&format!(", {repeated} repeated"));
+        }
+        if !duplicates.is_empty() {
+            summary.push_str(&format!(", {} left out for their name", duplicates.len()));
         }
         println!("{summary}");
+        if let Some(note) = note {
+            println!("note: {note}");
+        }
         print_skipped(&skipped);
+        print_duplicates(&duplicates);
+        if left_out > 0 {
+            println!("{}", left_out_note(left_out));
+        }
         if args.apply {
             println!("written: {written} annotations");
         } else {
-            println!(
-                "dry run: nothing written; run again with --apply to write {} renames",
-                renames.len()
-            );
+            println!("{}", dry_run_line(renames.len(), "renames"));
         }
     }
     Ok(())

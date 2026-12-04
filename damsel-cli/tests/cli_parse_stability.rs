@@ -515,11 +515,16 @@ annotate project --rename-regex pattern --to -
 annotate project --export file
 annotate project --export -
 annotate project --import file --apply --max-changes 1000000
+annotate project --import file --skip-duplicates --apply
 # rejected
 annotate
 annotate project --no-such-flag
 annotate project extra
 annotate project --at place --function target
+annotate project --at place --list
+annotate project --skip-duplicates
+annotate project --rename-regex pattern --to template --skip-duplicates
+annotate project --list --skip-duplicates
 annotate project --list --kind nope
 annotate project --kind rename
 annotate project --value text
@@ -542,6 +547,7 @@ annotate project --import file --max-changes many
 # import-symbols
 import-symbols project file --from csv
 import-symbols project file --from idc --apply --max-changes 7
+import-symbols project file --from csv --skip-duplicates
 # rejected
 import-symbols
 import-symbols project

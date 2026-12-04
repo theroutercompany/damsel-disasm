@@ -90,16 +90,7 @@ impl NameMatcher {
         } else {
             regex::escape(pattern)
         };
-        let compile = |expression: &str| {
-            RegexBuilder::new(expression)
-                .case_insensitive(insensitive)
-                .build()
-                .map_err(|error| CliRunError {
-                    code: "invalid_args",
-                    message: format!("invalid regular expression `{pattern}`"),
-                    details: Some(error.to_string()),
-                })
-        };
+        let compile = |expression: &str| compile_regex(pattern, expression, insensitive);
         let any = compile(&source)?;
         // The anchored forms for ranking. A verbose-mode (`(?x)`) pattern
         // that ends in a comment swallows the closing parenthesis; a newline
@@ -169,6 +160,23 @@ impl NameMatcher {
             }
         }
     }
+}
+
+/// The regex of a search: `expression` built with the default size limits.
+/// `pattern` is what the error names.
+pub(crate) fn compile_regex(
+    pattern: &str,
+    expression: &str,
+    insensitive: bool,
+) -> Result<Regex, CliRunError> {
+    RegexBuilder::new(expression)
+        .case_insensitive(insensitive)
+        .build()
+        .map_err(|error| CliRunError {
+            code: "invalid_args",
+            message: format!("invalid regular expression `{pattern}`"),
+            details: Some(error.to_string()),
+        })
 }
 
 /// Whether smart case sees an upper-case letter. In a regex only literal
