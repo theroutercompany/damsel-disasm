@@ -2,10 +2,15 @@
 //!
 //! The reader is a port of the Swift project's demangler: `parse` follows
 //! `Demangler.cpp`, `print` follows `NodePrinter.cpp`, `punycode` follows
-//! `Punycode.cpp`. It gives the same text as the Swift demangler for every name
-//! it reads and gives no reading otherwise. Every step, every level of
-//! nesting, and every byte of output is counted, so a hostile name ends in a
-//! [`Stop`] and never in a crash or a long wait.
+//! `Punycode.cpp`. Its readings are compared with the snapshot of the Swift
+//! demangler it was ported from (the one in `symbolic-demangle` 12.18.3), not
+//! with newer Swift versions. Where that snapshot is known to print a wrong
+//! reading (effects next to a sending result, an unmangled suffix after
+//! function attributes) the reader gives no reading, and it gives no reading
+//! for every part of the grammar it does not carry. Time, stack, memory and
+//! output are bounded per name: every step, every level of nesting, every
+//! byte of node text and every byte of output is counted or capped, so a
+//! hostile name ends in a [`Stop`] and never in a crash or a long wait.
 //!
 //! Stack. The reader recurses only where the Swift demangler does, and every
 //! recursive call counts one level of `Limits::depth` (64 by default). The
@@ -13,14 +18,19 @@
 //! functions so that a debug build, whose frames are the largest, reads the
 //! deepest names the limit allows in less than 200 KB of stack, and a release
 //! build in less than 40 KB (measured over millions of changed names). The
-//! tests run the reader on a 256 KB thread.
+//! reader needs a stack of at least 256 KB at the default depth; the tests
+//! run it on a 256 KB thread. The reader does not check the stack itself: a
+//! caller with a smaller stack, or a larger `Limits::depth`, must give it
+//! more room.
 //!
 //! The two [`Style`]s reproduce the two option sets of the Swift demangler that
 //! the product used before: the short form (`name_only`) and the full form
 //! (`complete`).
 //!
-//! The Swift project's code is under the Apache License 2.0 with Runtime Library
-//! Exception; see `LICENSE-SWIFT.txt`.
+//! The ported files are derived from the Swift project's demangler, which is
+//! under the Apache License 2.0 with Runtime Library Exception and carries the
+//! line "Copyright (c) 2014 - 2017 Apple Inc. and the Swift project authors";
+//! see `LICENSE-SWIFT.txt`.
 
 #![deny(
     clippy::indexing_slicing,

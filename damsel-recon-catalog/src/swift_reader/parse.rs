@@ -2,6 +2,7 @@
 //!
 //! Derived from the Swift project's demangler (lib/Demangling), Apache License 2.0 with
 //! Runtime Library Exception; see LICENSE-SWIFT.txt.
+//! Copyright (c) 2014 - 2017 Apple Inc. and the Swift project authors
 //!
 //! Function names follow the C++ ones (in snake case) so the two can be read side by
 //! side. A C++ `NodePointer` that may be null is an `Option<Id>` here. Every C++
@@ -507,13 +508,16 @@ impl<'a> Demangler<'a> {
     }
 
     /// `Demangler::demangleOperator`. The `\x01`..`\x0c` symbolic references (and
-    /// `\xff`, which the C++ skips) cannot be read here: the resolver of the
+    /// `\xff`, which the C++ skips and this reader refuses) cannot be read here: the resolver of the
     /// C++ library is null, so they end the parse, as they do there.
     fn demangle_operator(&mut self) -> R {
         self.meter.tick()?;
         let c = self.next_char();
         match c {
-            0xFF => self.demangle_operator(),
+            // The C++ skips byte 0xFF and reads on (a self-call with no depth
+            // count). A `&str` never holds that byte; a reader fed raw bytes
+            // would refuse it.
+            0xFF => Err(Stop::Unsupported),
             1..=12 => Ok(None),
             b'A' => self.demangle_multi_substitutions(),
             b'B' => self.demangle_builtin_type(),
@@ -635,7 +639,10 @@ impl<'a> Demangler<'a> {
         }
     }
 
-    /// `demangleNatural`: an `int` that wraps like the C++ one; -1000 is no number.
+    /// `demangleNatural`: an `int`; -1000 is no number. The C++ wraps on
+    /// overflow (and a ten-digit count may wrap to a different positive number);
+    /// here a number that does not fit in an `int` is no number, so the name
+    /// is not read.
     fn demangle_natural(&mut self) -> i32 {
         if !is_digit(self.peek_char()) {
             return -1000;
@@ -647,10 +654,9 @@ impl<'a> Demangler<'a> {
                 return num;
             }
             let digit = i32::from(c.wrapping_sub(b'0'));
-            let new_num = num.wrapping_mul(10).wrapping_add(digit);
-            if new_num < num {
+            let Some(new_num) = num.checked_mul(10).and_then(|n| n.checked_add(digit)) else {
                 return -1000;
-            }
+            };
             num = new_num;
             self.next_char();
         }
@@ -913,6 +919,9 @@ impl<'a> Demangler<'a> {
                 extend_identifier(&mut identifier, slice)?;
                 let mut word_start_pos: Option<usize> = None;
                 let len = slice.len();
+                // Not charged per byte: `slice` is part of the input, which is at
+                // most `MAX_MANGLED_BYTES` (a nested name is refused over it too),
+                // and the slice was charged `len / 8 + 1` above.
                 for idx in 0..=len {
                     let c = if idx < len {
                         slice.get(idx).copied().unwrap_or(0)

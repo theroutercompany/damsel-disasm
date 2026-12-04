@@ -2,6 +2,7 @@
 //!
 //! Derived from the Swift project's demangler (lib/Demangling), Apache License 2.0 with
 //! Runtime Library Exception; see LICENSE-SWIFT.txt.
+//! Copyright (c) 2014 - 2017 Apple Inc. and the Swift project authors
 //!
 //! Function names follow the C++ ones (in snake case). A C++ `NodePointer` that may be
 //! null is an `Option<Id>`. Every C++ assertion, `printer_unreachable` and
@@ -120,6 +121,11 @@ pub(super) fn print(tree: &Tree, root: Id, style: Style, limits: Limits) -> Resu
 }
 
 /// `DemanglerPrinter << QuotedString`.
+///
+/// The loop is not charged to the step counter: `value` is the text of a node,
+/// which is at most `MAX_TEXT_BYTES` (4,096) bytes (`Tree::push`), and each
+/// byte adds at most four bytes (`\xNN`) to a string that the caller writes
+/// with `w`, which stops at the output cap.
 fn quoted_string(value: &str) -> String {
     let mut out = String::from("\"");
     for &c in value.as_bytes() {
@@ -466,9 +472,11 @@ impl<'t> Printer<'t> {
         Ok(self.kind(node)? == Kind::Identifier && self.text(node)? == desired)
     }
 
-    fn is_simple_type(&self, node: Id) -> Result<bool, Stop> {
+    fn is_simple_type(&mut self, node: Id) -> Result<bool, Stop> {
         let mut node = node;
         loop {
+            // One step for each `Type` wrapper it looks through.
+            self.meter.tick()?;
             let kind = self.kind(node)?;
             if kind == Kind::Type {
                 node = self.child_req(node, 0)?;
@@ -2013,10 +2021,12 @@ impl<'t> Printer<'t> {
             Kind::DefaultArgumentInitializer => {
                 self.arm_a19(node, kind, depth, as_prefix_context)?
             }
-            Kind::DeclContext | Kind::Type => {
+            Kind::Type => {
                 self.pc(node, 0, depth)?;
                 done
             }
+            // Never made by the `$s` parser: a name that has one is not read.
+            Kind::DeclContext => return Err(Stop::Unsupported),
             Kind::TypeMangling => self.arm_a20(node, kind, depth, as_prefix_context)?,
             Kind::Class
             | Kind::Structure
@@ -2141,10 +2151,8 @@ impl<'t> Printer<'t> {
     fn print_chunk_a11(&mut self, node: Id, kind: Kind, depth: u32, as_prefix_context: bool) -> R {
         let done: N = None;
         let r = match kind {
-            Kind::VTableAttribute => {
-                self.w("override ")?;
-                done
-            }
+            // Never made by the `$s` parser: a name that has one is not read.
+            Kind::VTableAttribute => return Err(Stop::Unsupported),
             Kind::FunctionSignatureSpecialization => {
                 self.print_specialization_prefix(
                     node,
@@ -2404,9 +2412,9 @@ impl<'t> Printer<'t> {
             Kind::ProtocolListWithAnyObject => {
                 self.arm_b75(node, kind, depth, as_prefix_context)?
             }
-            Kind::AssociatedType | Kind::OpaqueReturnTypeIndex | Kind::OpaqueReturnTypeParent => {
-                done
-            }
+            // `AssociatedType` is never made by the `$s` parser: not read.
+            Kind::AssociatedType => return Err(Stop::Unsupported),
+            Kind::OpaqueReturnTypeIndex | Kind::OpaqueReturnTypeParent => done,
             _ => return Err(Stop::Unsupported),
         };
         Ok(r)

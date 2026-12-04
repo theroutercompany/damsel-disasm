@@ -2,6 +2,7 @@
 //!
 //! Derived from the Swift project's demangler (lib/Demangling), Apache License 2.0 with
 //! Runtime Library Exception; see LICENSE-SWIFT.txt.
+//! Copyright (c) 2014 - 2017 Apple Inc. and the Swift project authors
 //!
 //! Bounds. The input is at most `MAX_MANGLED_BYTES` (4,096): the caller refuses
 //! longer names, nested ones included. So the loops that walk the input or the

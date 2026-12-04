@@ -2,6 +2,8 @@
 //!
 //! Derived from the Swift project's demangler (lib/Demangling, include/swift/Demangling),
 //! Apache License 2.0 with Runtime Library Exception; see LICENSE-SWIFT.txt.
+//! Copyright (c) 2014 - 2017 Apple Inc. and the Swift project authors (DemangleNodes.def)
+//! Copyright (c) 2014 - 2019 Apple Inc. and the Swift project authors (Demangle.h)
 
 use super::Stop;
 
