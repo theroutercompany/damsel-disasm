@@ -1529,3 +1529,374 @@ fn macho_with_text(words: &[u32], symbols: &[(&str, u64)]) -> Vec<u8> {
     bytes.extend(linkedit);
     bytes
 }
+
+// ---------------------------------------------------------------------------
+// Fix round: names after a rename, instruction starts, the x86_64 encoding
+// column, the bound of `--at`, the marker of a cut, data, message grammar
+// ---------------------------------------------------------------------------
+
+#[test]
+fn explain_after_a_rename_shows_only_the_new_name() {
+    // (fixture, rename of, old name, caller, callee start)
+    for (fixture, callee, old, caller) in [
+        (
+            "arm64-symbolized",
+            "0x100000460",
+            "_exported_sum",
+            "0x1000004dc",
+        ),
+        ("elf-x86_64-sample", "0x2012c0", "add_bias", "0x2012e3"),
+        ("elf-aarch64-sample", "0x2102d4", "add_bias", "0x210304"),
+    ] {
+        let project = Project::fixture(fixture);
+        project.rename(callee, "new_name");
+        for place in [caller, callee] {
+            let text = project.text("explain", &[place]);
+            text.ok();
+            assert!(
+                !text.stdout.contains(old),
+                "{fixture} {place}: {}",
+                text.stdout
+            );
+            let json = project.json("explain", &[place]);
+            json.ok();
+            assert!(
+                !json.stdout.contains(old),
+                "{fixture} {place}: {}",
+                json.stdout
+            );
+        }
+        let call = explain(&project, caller);
+        assert_eq!(target(&call, "call")["name"], "new_name", "{fixture}");
+        let text = project.text("explain", &[caller]);
+        assert!(
+            text.stdout.contains("new_name"),
+            "{fixture}: {}",
+            text.stdout
+        );
+    }
+}
+
+#[test]
+fn explain_refuses_an_address_that_is_not_an_instruction_start() {
+    // arm64: not a multiple of four.
+    for (fixture, place) in [
+        ("arm64-symbolized", "0x1000004dd"),
+        ("elf-aarch64-sample", "0x2102d5"),
+    ] {
+        let project = Project::fixture(fixture);
+        let error = project.json("explain", &[place]).error();
+        assert_eq!(error["code"], "decode_error", "{fixture}: {error}");
+        let message = error["message"].as_str().expect("message");
+        assert!(message.contains("aligned"), "{fixture}: {message}");
+        assert!(message.contains(&place[2..]), "{fixture}: {message}");
+    }
+    // x86_64 inside a known function: `sub ecx, eax` is at 0x2013d2, 2 bytes.
+    let project = Project::fixture("elf-x86_64-sample");
+    let error = project.json("explain", &["0x2013d3"]).error();
+    assert_eq!(error["code"], "decode_error");
+    let message = error["message"].as_str().expect("message");
+    assert!(message.contains("0x2013d2"), "{message}");
+    assert!(message.contains("2 bytes"), "{message}");
+    // The start itself, and its neighbours, explain.
+    let at_start = explain(&project, "0x2013d2");
+    assert_eq!(at_start["mnemonic"], "sub");
+    assert_eq!(at_start["start_checked"], true);
+    // x86_64 outside any known function: explained, and said to be unchecked.
+    let padding = explain(&project, "0x2012c4");
+    assert_eq!(padding["function"], Value::Null);
+    assert_eq!(padding["start_checked"], false);
+    let text = project.text("explain", &["0x2012c4"]);
+    text.ok();
+    assert!(text.stdout.contains("note:"), "{}", text.stdout);
+    assert!(
+        text.stdout.contains("could not be checked"),
+        "{}",
+        text.stdout
+    );
+    // M8: a memory operand with an index and no modifier has scale 1.
+    let memory = operand(&padding, "memory");
+    assert_eq!(memory["base"], "rax");
+    assert_eq!(memory["index"], "rax");
+    assert_eq!(memory["scale"], 1);
+}
+
+#[test]
+fn x86_64_listing_shows_the_bytes_of_each_instruction() {
+    let project = Project::fixture("elf-x86_64-sample");
+    let text = project.text("disasm", &["--function", "sum_to"]);
+    text.ok();
+    let rows = instruction_lines(&text.stdout);
+    assert!(
+        !rows.iter().any(|row| row.contains("00000000")),
+        "{}",
+        text.stdout
+    );
+    let row = |address: &str| {
+        rows.iter()
+            .find(|row| row.trim_start().starts_with(&format!("{address} ")))
+            .unwrap_or_else(|| panic!("no row at {address}"))
+            .to_string()
+    };
+    assert!(row("0x2012d0").contains("  55  "), "{}", row("0x2012d0"));
+    assert!(row("0x2012d1").contains("  41 56  "), "{}", row("0x2012d1"));
+    assert!(
+        row("0x2012e3").contains("  e8 d8 ff ff ff  "),
+        "{}",
+        row("0x2012e3")
+    );
+    let json = project.json("disasm", &["--function", "sum_to"]).json();
+    let rows = json["data"]["instructions"].as_array().expect("rows");
+    assert_eq!(rows[1]["bytes"], "4156");
+    for row in rows {
+        assert!(row.get("opcode").is_none(), "{row}");
+        let bytes = row["bytes"].as_str().expect("bytes");
+        assert_eq!(bytes.len(), 2 * row["size"].as_u64().unwrap() as usize);
+    }
+    // arm64 keeps its opcode word and has no `bytes`.
+    let project = Project::fixture("elf-aarch64-sample");
+    let json = project.json("disasm", &["--function", "add_bias"]).json();
+    let rows = json["data"]["instructions"].as_array().expect("rows");
+    assert_eq!(rows[0]["opcode"], 0x1100_1400_u64);
+    assert!(rows[0].get("bytes").is_none());
+    let text = project.text("disasm", &["--function", "add_bias"]);
+    assert!(text.stdout.contains("  11001400  add"), "{}", text.stdout);
+}
+
+#[test]
+fn elf_x86_64_at_with_long_instructions_keeps_the_count() {
+    // `movl $0, 0x1086(%rip)` is 10 bytes: two instructions are 11 bytes.
+    let project = Project::fixture("elf-x86_64-sample");
+    let json = project
+        .json("disasm", &["--at", "0x201350", "--count", "2"])
+        .json();
+    let addresses: Vec<u64> = json["data"]["instructions"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| row["address"].as_u64().unwrap())
+        .collect();
+    assert_eq!(addresses, [0x201350, 0x20135a]);
+}
+
+#[test]
+fn at_without_count_stops_at_the_end_of_the_function() {
+    let project = Project::fixture("arm64-symbolized");
+    // `_helper` is 0x1000004a0 to 0x1000004b8.
+    let text = project.text("disasm", &["--at", "0x1000004a4"]);
+    text.ok();
+    let rows = instruction_lines(&text.stdout);
+    assert_eq!(rows.len(), 5, "{}", text.stdout);
+    assert!(rows[4].trim_start().starts_with("0x1000004b4 "), "{rows:?}");
+    assert_eq!(
+        text.stdout.lines().last().unwrap(),
+        "; stopped at the end of _helper"
+    );
+    let json = project.json("disasm", &["--at", "0x1000004a4"]).json();
+    assert_eq!(json["data"]["stopped"], "function_end");
+    assert_eq!(json["data"]["instruction_count"], 5);
+    // `--count` is not a stop for the default: no line, no field.
+    let counted = project.text("disasm", &["--at", "0x1000004a4", "--count", "3"]);
+    assert!(!counted.stdout.contains("stopped"), "{}", counted.stdout);
+    let json = project
+        .json("disasm", &["--at", "0x1000004a4", "--count", "3"])
+        .json();
+    assert_eq!(json["data"]["stopped"], Value::Null);
+    // An ELF project: to the end of the function, in both machines.
+    let project = Project::fixture("elf-aarch64-sample");
+    let json = project.json("disasm", &["--at", "0x2102dc"]).json();
+    assert_eq!(json["data"]["stopped"], "function_end");
+    assert_eq!(json["data"]["instruction_count"], 0x58 / 4);
+    let project = Project::fixture("elf-x86_64-sample");
+    let json = project.json("disasm", &["--at", "0x2012d0"]).json();
+    assert_eq!(json["data"]["stopped"], "function_end");
+    assert_eq!(json["data"]["instruction_count"], 22);
+}
+
+#[test]
+fn at_without_count_outside_a_function_lists_256_instructions() {
+    // 20000 nops, and a function that starts after the place.
+    let words = vec![NOP; 20_000];
+    let project = Project::of_bytes(
+        "nofunction",
+        &macho_with_text(&words, &[("_start", MACHO_TEXT + 0x10000)]),
+    );
+    let place = format!("{MACHO_TEXT:#x}");
+    let text = project.text("disasm", &["--at", place.as_str()]);
+    text.ok();
+    assert_eq!(
+        instruction_lines(&text.stdout).len(),
+        256,
+        "{}",
+        text.stdout.len()
+    );
+    assert_eq!(
+        text.stdout.lines().last().unwrap(),
+        "; stopped after 256 instructions, pass --count for more"
+    );
+    let json = project.json("disasm", &["--at", place.as_str()]).json();
+    assert_eq!(json["data"]["stopped"], "default_count");
+    assert_eq!(json["data"]["instruction_count"], 256);
+    // With a count, the count rules.
+    let counted = project
+        .json("disasm", &["--at", place.as_str(), "--count", "300"])
+        .json();
+    assert_eq!(counted["data"]["instruction_count"], 300);
+    assert_eq!(counted["data"]["stopped"], Value::Null);
+}
+
+#[test]
+fn at_count_must_be_from_1_to_1000000() {
+    let project = Project::fixture("arm64-symbolized");
+    for count in ["0", "1000001", "18446744073709551615"] {
+        let error = project
+            .json("disasm", &["--at", "0x1000004a0", "--count", count])
+            .error();
+        assert_eq!(error["code"], "invalid_args", "--count {count}: {error}");
+    }
+    let one = project
+        .json("disasm", &["--at", "0x1000004a0", "--count", "1"])
+        .json();
+    assert_eq!(one["data"]["instruction_count"], 1);
+}
+
+#[test]
+fn hexdump_cut_at_a_segment_end_says_segment() {
+    let project = Project::fixture("elf-x86_64-sample");
+    // `.eh_frame_hdr` ends at 0x2001e0; the segment goes on to 0x2002bc.
+    let dump = project.text("hexdump", &["0x200190", "--len", "700"]);
+    dump.ok();
+    let marker = dump
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("; truncated"))
+        .expect("marker");
+    assert!(marker.contains("0x2002bc"), "{marker}");
+    assert!(marker.contains("(end of segment)"), "{marker}");
+    assert!(!marker.contains(".eh_frame_hdr"), "{marker}");
+    // A cut at the end of a section names the section.
+    let dump = project.text("hexdump", &["0x2013d0", "--len", "700"]);
+    dump.ok();
+    let marker = dump
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("; truncated"))
+        .expect("marker");
+    assert!(marker.contains("(end of .text)"), "{marker}");
+}
+
+#[test]
+fn hexdump_marker_gives_the_exact_end_and_dumps_show_del_as_a_dot() {
+    let project = Project::fixture("arm64-symbolized");
+    let dump = project.text("hexdump", &["0x1000004f0", "--len", "16"]);
+    dump.ok();
+    assert!(
+        dump.stdout.contains("end at 0x1000004f4"),
+        "{}",
+        dump.stdout
+    );
+    // A 0x7f byte is not printable.
+    let words = [0x7f7f_7f7f_u32, 0x2020_207e, RET];
+    let project = Project::of_bytes("del", &macho_with_text(&words, &[("_start", MACHO_TEXT)]));
+    let place = format!("{MACHO_TEXT:#x}");
+    let dump = project.text("hexdump", &[place.as_str(), "--len", "12"]);
+    dump.ok();
+    let rows = hex_rows(&dump.stdout);
+    assert_eq!(rows[0].2, "....~   .._.");
+}
+
+#[test]
+fn explain_return_is_not_indirect() {
+    let project = Project::fixture("elf-aarch64-sample");
+    let ret = explain(&project, "0x2102d8");
+    assert_eq!(ret["class"], "return");
+    assert_eq!(ret["indirect"], Value::Null);
+}
+
+#[test]
+fn listing_at_data_is_an_error_like_explain() {
+    for (fixture, place, section) in [
+        ("arm64-symbolized", "0x100000500", "__TEXT:__cstring"),
+        ("elf-x86_64-sample", "0x200190", ".eh_frame_hdr"),
+    ] {
+        let project = Project::fixture(fixture);
+        let error = project
+            .json("disasm", &["--at", place, "--count", "2"])
+            .error();
+        assert_eq!(error["code"], "decode_error", "{fixture}: {error}");
+        let message = error["message"].as_str().expect("message");
+        let explained = project.json("explain", &[place]).error();
+        assert_eq!(message, explained["message"].as_str().unwrap(), "{fixture}");
+        assert!(message.contains(section), "{fixture}: {message}");
+    }
+}
+
+#[test]
+fn file_flag_messages_use_is_and_are() {
+    let project = Project::fixture("arm64-symbolized");
+    let message = |flags: &[&str]| {
+        let mut args = vec!["--function", "0x1000004b8"];
+        args.extend_from_slice(flags);
+        let error = project.json("disasm", &args).error();
+        assert_eq!(error["code"], "invalid_args", "{flags:?}: {error}");
+        error["message"].as_str().expect("message").to_string()
+    };
+    let one = message(&["--bytes", "8"]);
+    assert!(one.starts_with("--bytes is for"), "{one}");
+    let two = message(&["--bytes", "8", "--from", "0x10"]);
+    assert!(two.starts_with("--bytes, --from are for"), "{two}");
+    let values = message(&["--show-values"]);
+    assert!(values.starts_with("--show-values is for"), "{values}");
+    // Each of the range flags is refused on a project.
+    for flags in [&["--from", "0x10"][..], &["--to", "0x20"], &["--analysis"]] {
+        message(flags);
+    }
+}
+
+#[test]
+fn a_hostile_name_with_del_c1_and_cr_does_not_reach_the_terminal_raw() {
+    let name = "d\u{7f}e\u{9b}f\rg";
+    let project = Project::of_bytes("hostile-del", &explain_sample(name));
+    let listing = project.text("disasm", &["--function", "0x100001020"]);
+    listing.ok();
+    assert_safe_for_a_terminal("disasm", &listing.stdout);
+    assert!(
+        listing
+            .stdout
+            .lines()
+            .any(|line| line == "d\\u{7f}e\\u{9b}f\\rg:"),
+        "{}",
+        listing.stdout
+    );
+}
+
+#[test]
+fn two_comments_on_one_address_are_two_lines_and_one_joined_json_value() {
+    let project = Project::fixture("arm64-symbolized");
+    project.comment("0x1000004b8", "alpha");
+    project.comment("0x1000004b8", "beta");
+    let text = project.text("disasm", &["--function", "0x1000004b8"]);
+    text.ok();
+    let lines: Vec<&str> = text.stdout.lines().collect();
+    let at = lines
+        .iter()
+        .position(|line| *line == "; alpha")
+        .expect("alpha");
+    assert_eq!(lines[at + 1], "; beta");
+    let json = project
+        .json("disasm", &["--function", "0x1000004b8"])
+        .json();
+    assert_eq!(json["data"]["instructions"][0]["comment"], "alpha\nbeta");
+}
+
+#[test]
+fn a_function_without_a_name_is_labelled_sub_and_hex() {
+    let project = Project::fixture("arm64-stripped");
+    let listing = project.text("disasm", &["--function", "0x1000004a0"]);
+    listing.ok();
+    assert!(
+        listing.stdout.lines().any(|line| line == "sub_1000004a0:"),
+        "{}",
+        listing.stdout
+    );
+}
