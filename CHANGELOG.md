@@ -10,6 +10,30 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- `damsel disasm <project>` lists a function (`--function <place>`) or
+  instructions from an address (`--at <place> --count N`) of a project,
+  on Mach-O and on ELF (x86_64, arm64). A renamed function shows its new
+  name as the label and as the target of calls and branches; a comment
+  on an address is printed before its instruction and is `comment` in
+  the JSON rows, with `label`. `--no-annotations` gives the plain
+  listing. `disasm <file>` is unchanged. `--at` without `--count` lists
+  to the end of the function that holds the place, else 256
+  instructions, and says why it stopped (a last `; stopped ...` line;
+  `stopped` in JSON); `--count` takes 1 to 1000000. On x86_64 the
+  encoding column and the JSON `bytes` give the instruction's bytes.
+  `explain` shows renamed names, and refuses an address that is not the
+  start of an instruction.
+- `damsel hexdump <project> <place> [--len N]`: rows of 16 bytes (address,
+  hex, text) read through the target's sections or segments; `--len`
+  defaults to 256 and is at most 65,536; a run past the end of its
+  section is cut and marked as truncated; an address that is not mapped
+  is `address_not_mapped`.
+- `damsel explain <project> <place>`: one instruction in parts: bytes,
+  operands with their parts, the class where the decoder gives one
+  (call, branch, conditional branch, return), the target of a call, a
+  branch or a PC-relative reference with the name there, the function
+  and offset, and the references from and to the address that the
+  project records.
 - Call graph views. `query --callers-of F --depth N` lists the callers
   of the callers to N levels (1 to 32), and the new
   `query --callees-of F [--depth N]` goes downwards, as an indented tree
@@ -430,6 +454,23 @@ GitHub prerelease conventions:
   still rejected, and a string of whitespace only is no longer listed.
   The minimum length counts characters in ELF files too, as in Mach-O,
   and the length of a UTF-16 string is in 16-bit units.
+- Loading a Mach-O file whose dyld info (`LC_DYLD_INFO`,
+  `LC_DYLD_INFO_ONLY`) is malformed no longer panics or runs for a very
+  long time or with a lot of memory. The loader checks the bind, lazy
+  bind and export ranges against the file (a range of size 0 is not
+  read, whatever its offset) and returns an error that names the range.
+  It reads the bind and lazy bind streams itself and returns an error
+  for a bind that names a library or segment the file does not have, for
+  a slot outside its segment, for an operand past the end of the
+  stream, for more binds than the file has pointer-sized slots for
+  (never more than 1,048,576), and for more names than 32 MiB or four
+  times the size of the file, whichever is larger. A
+  library ordinal keeps its full value, and the special ordinals (self, main
+  executable, flat lookup, weak lookup) name what they stand for, as in
+  chained fixups. Threaded binds (`BIND_OPCODE_THREADED`, older arm64e
+  files) list their symbol names as imports without a slot address; the
+  chains that give them slots are not walked. Imports of well-formed
+  files are unchanged (#436).
 
 ## Beta and Nightly Notes Policy
 
