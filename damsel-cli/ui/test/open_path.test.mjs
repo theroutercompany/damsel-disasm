@@ -303,3 +303,105 @@ test("the_session_remembers_the_path_of_a_file_opened_by_path", async () => {
   saveSession(storage, token, { image: opened, location: null });
   assert.equal(loadSession(storage, token).image.path, "/work/bin/tool");
 });
+
+// --- Review of #450: answers the page cannot use, refusals with no words.
+
+const goodImage = {
+  imageId: "3",
+  fileName: "tool",
+  architecture: "arm64",
+  entryPoint: "0x100000460",
+  sections: [{ name: "__TEXT:__text", executable: true }],
+  defaultSection: "__TEXT:__text",
+  path: "/work/bin/tool",
+};
+
+test("an_answer_the_page_cannot_use_is_told_in_words", async () => {
+  const { unusableAnswer } = await loadApp();
+
+  assert.equal(unusableAnswer(goodImage), null);
+  // An upload's answer has no path.
+  const { path, ...upload } = goodImage;
+  assert.equal(unusableAnswer(upload), null);
+
+  for (const answer of [
+    {},
+    [],
+    null,
+    undefined,
+    "image",
+    7,
+    { ...goodImage, imageId: "" },
+    { ...goodImage, imageId: 3 },
+    { ...goodImage, sections: "none" },
+    { ...goodImage, sections: [null] },
+    { ...goodImage, sections: [{ executable: true }] },
+    { ...goodImage, architecture: null },
+    { ...goodImage, fileName: undefined },
+    { ...goodImage, path: 5 },
+  ]) {
+    const failure = unusableAnswer(answer);
+    assert.ok(failure !== null, JSON.stringify(answer));
+    assert.match(failure.message, /answer/);
+    assert.match(failure.message, /could not be used/);
+    assert.ok(typeof failure.fix === "string" && failure.fix.length > 0);
+  }
+});
+
+test("a_refusal_without_a_message_still_has_words", async () => {
+  const { describeRequestFailure, openFailureText } = await loadApp();
+  const path = "/work/bin/tool";
+  const words = (failure) => openFailureText(failure);
+
+  for (const message of [undefined, null, 5, "", {}, ["x"]]) {
+    for (const code of [
+      "invalid_args",
+      "file_unreadable",
+      "file_too_large",
+      "unsupported_input",
+      "malformed_input",
+      "unsupported_architecture",
+      "load_error",
+      "something_new",
+    ]) {
+      const failure = describeRequestFailure({
+        action: "open",
+        status: 400,
+        payload: message === undefined ? { code } : { code, message },
+        path,
+        fileName: "tool",
+      });
+      const text = words(failure);
+      assert.ok(text.trim().length > 0, `${code} ${String(message)}`);
+      assert.doesNotMatch(text, /undefined|null|\[object|: \.|:\s*$/, `${code} ${String(message)}`);
+    }
+  }
+
+  // The upload's words the same.
+  const upload = describeRequestFailure({
+    action: "upload",
+    status: 400,
+    payload: { code: "unsupported_input" },
+    fileName: "tool",
+  });
+  assert.doesNotMatch(upload.message, /undefined/);
+  const generic = describeRequestFailure({
+    action: "disasm",
+    status: 500,
+    payload: { code: "store_error" },
+    fileName: "tool",
+  });
+  assert.doesNotMatch(generic.message, /undefined/);
+});
+
+test("after_forgetting_a_recent_file_the_focus_goes_to_a_neighbour_or_the_field", async () => {
+  const { focusAfterForget } = await loadApp();
+
+  // The entry that takes the place of the one forgotten, else the one before.
+  assert.equal(focusAfterForget(3, 0), 0);
+  assert.equal(focusAfterForget(3, 1), 1);
+  assert.equal(focusAfterForget(3, 2), 1);
+  // The last one went: the field.
+  assert.equal(focusAfterForget(1, 0), null);
+  assert.equal(focusAfterForget(0, 0), null);
+});
