@@ -595,6 +595,30 @@ mod tests {
         ));
     }
 
+    /// A file of a kind the loader names but does not serve (a dyld shared
+    /// cache, an archive) is refused with the words an upload of it gets,
+    /// from its first bytes.
+    #[test]
+    fn a_named_kind_is_refused_as_an_upload_of_it_is() {
+        let mut cache = b"dyld_v1  arm64e\0".to_vec();
+        cache.resize(1 << 20, 0);
+        let mut archive = b"!<arch>\n".to_vec();
+        archive.resize(1 << 20, b' ');
+        for bytes in [cache, archive] {
+            let upload = ServedImage::from_bytes("x".to_string(), bytes.clone())
+                .err()
+                .expect("an upload of it is refused");
+            let len = bytes.len() as u64;
+            match read_whole(bytes.as_slice(), len, |prefix| known_format(prefix, "x")) {
+                Err(OpenFailure::Format(error)) => {
+                    assert_eq!(error.code, upload.code);
+                    assert_eq!(error.message, upload.message);
+                }
+                other => panic!("expected the loader's refusal, got {other:?}"),
+            }
+        }
+    }
+
     /// A reader that ends before its size says is a changed file, which
     /// `read_file` tells from a file of a virtual file system by its stamp.
     #[test]
