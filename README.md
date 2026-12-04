@@ -27,12 +27,14 @@ damsel functions <project>        # List discovered functions
 damsel xrefs <project> --to 0x…   # Cross-references (both directions)
 damsel strings <project>          # Harvested strings
 damsel search <project> <query>   # Unified search (functions/symbols/imports/strings)
+damsel query <project> --callers-of _f --depth 3   # Callers of callers, as a tree (--callees-of: downwards; depth 1 has no default bound, deeper answers stop at 10000 nodes)
+damsel callgraph <project> --root _main --depth 2 --dot | dot -Tsvg > g.svg  # A neighbourhood as a Graphviz graph
 DAMSEL_NAV_INDEX=off damsel functions <project>  # Listings read nav.db; off: facts only, require: index or error
 ```
 
 ### Decompiler
 ```sh
-damsel summary <project> --function _main          # D0 function summary
+damsel summary <project> --function _main          # D0 function summary (calls, callers)
 damsel summary <project> --function _main --markdown # Markdown report
 damsel decompile <project> --function _main        # Pseudocode with provenance
 ```
@@ -78,6 +80,10 @@ damsel observe check              # Tracing tools installed, kernel settings,
 ```sh
 damsel info|sections|symbols|imports|relocs|dyld|slices|objc <binary>
 damsel disasm <binary> --symbol _main [--analysis] [--show-values]
+damsel disasm <project> --function main_entry   # A project's function, with its renames and comments
+damsel disasm <project> --at 0x1f00 --count 8   # Instructions from a place of a project (Mach-O and ELF); without --count: to the end of its function, else 256
+damsel hexdump <project> main_entry+0x10 --len 64   # Bytes at a place: hex and text
+damsel explain <project> 0x1f58   # One instruction: operands, class, target, function, references
 damsel cache <subcommand> <cache> # 17 shared-cache subcommands
 damsel doctor                     # Host/tool readiness
 ```

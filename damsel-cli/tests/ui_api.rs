@@ -496,6 +496,44 @@ fn encode_segment(raw: &str) -> String {
     out
 }
 
+/// Each line of the pseudocode route has an id, unique in the answer, and
+/// the start of its block; its addresses are the instructions it stands for.
+#[test]
+fn ui_pseudocode_lines_carry_id_and_block() {
+    let server = UiServer::spawn();
+    let client = server.client();
+    let dir = std::env::temp_dir().join(format!("damsel-ui-pseudo-id-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let project = analyze_fixture(&dir, "arm64-symbolized");
+    let project_id = encode_segment(&project.display().to_string());
+    let response = client
+        .get(format!(
+            "{}/api/projects/{}/pseudocode/_main",
+            server.base_url, project_id
+        ))
+        .send()
+        .expect("pseudocode request");
+    assert!(response.status().is_success(), "{response:?}");
+    let payload = parse_json(response);
+    let lines = payload["lines"].as_array().expect("lines");
+    let ids: std::collections::BTreeSet<&str> = lines
+        .iter()
+        .map(|line| line["id"].as_str().expect("every line has an id"))
+        .collect();
+    assert_eq!(ids.len(), lines.len(), "ids are unique: {lines:#?}");
+    // The signature and the closing brace belong to no block.
+    assert!(lines[0]["block"].is_null(), "{:#?}", lines[0]);
+    assert!(lines[lines.len() - 1]["block"].is_null());
+    let puts = lines
+        .iter()
+        .find(|line| line["text"] == "  puts();")
+        .or_else(|| lines.iter().find(|line| line["text"] == "puts();"))
+        .expect("a puts line");
+    assert_eq!(puts["addresses"], serde_json::json!(["0x1000004d0"]));
+    assert_eq!(puts["block"], "0x1000004b8");
+    assert_eq!(puts["id"], "1000004b8.1000004d0.stmt.0");
+}
+
 /// Workbench completion (plan feature 20b/c): the pseudocode route
 /// returns decompiled lines with source addresses.
 #[test]

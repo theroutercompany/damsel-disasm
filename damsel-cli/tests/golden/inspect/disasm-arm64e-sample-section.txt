@@ -1,0 +1,40 @@
+target: __TEXT:__text start=0x100000460 end=0x1000004fc bytes=0x9c decoded=0x9c instructions=39 stop=TargetRangeEnd
+       0x100000460  d503237f  pacibsp ; range start | symbol _exported_sum
+       0x100000464  d10083ff  sub sp, sp, #0x20
+       0x100000468  a9017bfd  stp fp, lr, [sp, #0x10]
+       0x10000046c  910043fd  add fp, sp, #0x10
+       0x100000470  b81fc3a0  stur w0, [fp, #0xfffffffffffffffc]
+       0x100000474  b9000be1  str w1, [sp, #0x8]
+       0x100000478  b85fc3a8  ldur w8, [fp, #0xfffffffffffffffc]
+       0x10000047c  b9400be9  ldr w9, [sp, #0x8]
+       0x100000480  0b090108  add w8, w8, w9
+       0x100000484  b90007e8  str w8, [sp, #0x4]
+       0x100000488  52800020  mov w0, #0x1
+       0x10000048c  94000006  bl 0x1000004a4 ; target _helper (0x1000004a4)
+       0x100000490  b94007e8  ldr w8, [sp, #0x4]
+       0x100000494  0b000100  add w0, w8, w0
+       0x100000498  a9417bfd  ldp fp, lr, [sp, #0x10]
+       0x10000049c  910083ff  add sp, sp, #0x20
+       0x1000004a0  d65f0fff  retab
+       0x1000004a4  d10043ff  sub sp, sp, #0x10 ; symbol _helper
+       0x1000004a8  b9000fe0  str w0, [sp, #0xc]
+       0x1000004ac  b9400fe8  ldr w8, [sp, #0xc]
+       0x1000004b0  11001500  add w0, w8, #0x5
+       0x1000004b4  910043ff  add sp, sp, #0x10
+       0x1000004b8  d65f03c0  ret
+       0x1000004bc  d503237f  pacibsp ; symbol _main
+       0x1000004c0  d10083ff  sub sp, sp, #0x20
+       0x1000004c4  a9017bfd  stp fp, lr, [sp, #0x10]
+       0x1000004c8  910043fd  add fp, sp, #0x10
+       0x1000004cc  b81fc3bf  stur wzr, [fp, #0xfffffffffffffffc]
+       0x1000004d0  90000000  adrp x0, 0x100000000 ; target __mh_execute_header (0x100000000)
+       0x1000004d4  91143000  add x0, x0, #0x50c
+       0x1000004d8  94000009  bl 0x1000004fc ; binding-evidence /usr/lib/libSystem.B.dylib:_puts addr=0x100004000 off=- addend=0 kind=NonLazy source=Stub
+       0x1000004dc  52800040  mov w0, #0x2
+       0x1000004e0  52800061  mov w1, #0x3
+       0x1000004e4  97ffffdf  bl 0x100000460 ; target _exported_sum (0x100000460)
+       0x1000004e8  71002c08  subs w8, w0, #0xb
+       0x1000004ec  1a9f07e0  cset w0, ne
+       0x1000004f0  a9417bfd  ldp fp, lr, [sp, #0x10]
+       0x1000004f4  910083ff  add sp, sp, #0x20
+       0x1000004f8  d65f0fff  retab

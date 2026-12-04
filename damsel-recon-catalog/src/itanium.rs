@@ -27,27 +27,27 @@
 //! as `std::basic_string<char, std::char_traits<char>,
 //! std::allocator<char>>` included.
 //!
+//! What the [`Limits`] fields mean here:
+//!
+//! - `steps`: work units for parse and print together. One per parser
+//!   call, per loop iteration, per printed node, and per 32 bytes
+//!   written.
+//! - `depth`: nesting depth of the parser and of the printer. This is
+//!   what bounds the stack, and the stack a call needs grows in
+//!   proportion to it: at worst about 1.7 KiB for each level in an
+//!   unoptimised build and about 0.2 KiB in an optimised one. Nothing
+//!   here looks at the stack that is left, so a caller that raises the
+//!   depth has to run the call on a stack that is large enough for it.
+//! - `output_bytes`: bytes of readable text.
+//!
+//! [`demangle_with_usage`] reports the work of a call as a [`Usage`].
+//!
 //! The caller applies its own cap on the length of the name. A longer
 //! name is safe here too: the step bound holds for every input.
 
 #![forbid(unsafe_code)]
 
-/// Bounds for one name. Every field is a count, never a time.
-#[derive(Clone, Copy, Debug)]
-pub struct Limits {
-    /// Work units for parse and print together. One per parser call, per
-    /// loop iteration, per printed node, and per 32 bytes written.
-    pub steps: u32,
-    /// Nesting depth of the parser and of the printer. This is what
-    /// bounds the stack, and the stack a call needs grows in proportion
-    /// to it: at worst about 1.7 KiB for each level in an unoptimised
-    /// build and about 0.2 KiB in an optimised one. Nothing here looks at
-    /// the stack that is left, so a caller that raises the depth has to
-    /// run the call on a stack that is large enough for it.
-    pub depth: u32,
-    /// Bytes of readable text.
-    pub output_bytes: usize,
-}
+pub use crate::bounds::{Limits, Stop, Usage};
 
 /// The bounds [`demangle`] works within. The largest need measured on
 /// names of real libraries is about a tenth of the step bound; a name
@@ -65,21 +65,6 @@ pub const DEFAULT_LIMITS: Limits = Limits {
 /// Changes whenever the text for any name can change (a fix, a new
 /// construct). A stored readable name is keyed by it.
 pub const VERSION: u32 = 1;
-
-/// Why a name has no readable text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stop {
-    /// Not a name this scheme produces.
-    Malformed,
-    /// A construct outside the part of the grammar that is read.
-    Unsupported,
-    /// Over the step bound.
-    Steps,
-    /// Over the depth bound.
-    Depth,
-    /// Over the output bound.
-    Output,
-}
 
 /// Counts of one call. For tests of the bound. Not for callers.
 #[doc(hidden)]
@@ -105,9 +90,36 @@ pub fn demangle(mangled: &str) -> Option<String> {
 ///
 /// The steps and the output bound the time and the memory for any input.
 /// The stack is bounded by `limits.depth` alone and grows with it; see
-/// [`Limits::depth`] before raising it above the default.
+/// `Limits::depth` (see the module documentation) before raising it above
+/// the default.
 pub fn demangle_with(mangled: &str, limits: &Limits) -> Result<String, Stop> {
     demangle_with_stats(mangled, limits).0
+}
+
+/// [`demangle_with`], and the [`Usage`] of the call, with the text on
+/// success and with the stop on a failure.
+///
+/// `steps` is the steps charged, never more than `limits.steps`.
+/// `output_bytes` is every byte the printer wrote, bytes it later erased
+/// included, so it is at least the length of the text and may be more
+/// (the output bound is checked against the text as it stands, which is
+/// never longer). It saturates at `usize::MAX`. On a stop it is what was
+/// written before the stop.
+///
+/// After a call that returned text, a call given `Limits { steps:
+/// usage.steps, output_bytes: usage.output_bytes, ..}` and the same depth
+/// reads the same name to the same text with the same usage: it charges
+/// the same steps and its text never outgrows the bytes written. This
+/// does not hold after `Stop::Output`: the bytes written there can exceed
+/// the bound that was given, so they are a larger budget than the one
+/// that stopped the call.
+pub fn demangle_with_usage(mangled: &str, limits: &Limits) -> (Result<String, Stop>, Usage) {
+    let (result, stats) = demangle_with_stats(mangled, limits);
+    let usage = Usage {
+        steps: stats.steps,
+        output_bytes: usize::try_from(stats.bytes_written).unwrap_or(usize::MAX),
+    };
+    (result, usage)
 }
 
 /// [`demangle_with`], and what the call cost. For tests of the bound.

@@ -1,0 +1,13 @@
+target: 0x1000005b8 start=0x1000005b8 end=0x1000005e8 bytes=0x30 decoded=0x30 instructions=12 stop=InstructionLimitReached
+       0x1000005b8  d10303ff  sub sp, sp, #0xc0 ; range start | symbol _main
+       0x1000005bc  a90b7bfd  stp fp, lr, [sp, #0xb0]
+       0x1000005c0  9102c3fd  add fp, sp, #0xb0
+       0x1000005c4  90000028  adrp x8, 0x100004000 ; import /usr/lib/libSystem.B.dylib:___stack_chk_guard | binding-evidence /usr/lib/libSystem.B.dylib:___stack_chk_guard addr=0x100004000 off=0x4000 addend=0 kind=NonLazy source=IndirectSymbol
+       0x1000005c8  f9400108  ldr x8, [x8]
+       0x1000005cc  f9400108  ldr x8, [x8]
+       0x1000005d0  f81f83a8  stur x8, [fp, #0xfffffffffffffff8]
+       0x1000005d4  b90027ff  str wzr, [sp, #0x24]
+       0x1000005d8  90000000  adrp x0, 0x100000000 ; target __mh_execute_header (0x100000000)
+       0x1000005dc  911e2000  add x0, x0, #0x788
+       0x1000005e0  9100a3e1  add x1, sp, #0x28
+       0x1000005e4  d2801002  mov x2, #0x80
