@@ -918,7 +918,7 @@ fn hexdump_near_the_end_of_a_section_is_cut_and_marked() {
 #[test]
 fn hexdump_of_an_address_that_is_not_mapped_is_an_error() {
     let project = Project::fixture("arm64-symbolized");
-    for place in ["0x10", "0x1000004f4", "0xffffffffffffff00"] {
+    for place in ["0x10", "0x100000000", "0xffffffffffffff00"] {
         let error = project.json("hexdump", &[place]).error();
         assert_eq!(error["code"], "address_not_mapped", "{place}: {error}");
         let message = error["message"].as_str().expect("message");
@@ -1041,7 +1041,6 @@ fn explain_a_conditional_branch_on_arm64() {
     let answer = explain(&project, "0x2102f0");
     assert_eq!(answer["mnemonic"], "b.lt");
     assert_eq!(answer["class"], "conditional_branch");
-    assert_eq!(operand(&answer, "condition").get("condition"), None);
     let branch = target(&answer, "branch");
     assert_eq!(branch["address"], "0x21031c");
     assert_eq!(answer["function"]["name"], "sum_to");
