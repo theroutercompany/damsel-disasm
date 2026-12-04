@@ -653,6 +653,52 @@ fn more_than_a_page_of_functions_with_one_name() {
     assert!(lookup.named_addresses("_other").unwrap().len() > 10);
 }
 
+/// `entries_named` returns the same entries, at most `limit`, from a fresh
+/// index and from the facts, for limits around the page size of the index
+/// read.
+#[test]
+fn entries_named_stops_at_the_limit_on_both_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, one, _two) = empty_project(dir.path());
+    store.begin_batch().unwrap();
+    const COUNT: u64 = 130;
+    for i in 0..COUNT {
+        symbol(&mut store, one, 0x1_0000 + i * 0x10, "_many");
+    }
+    for i in 0..10 {
+        symbol(&mut store, one, 0x8_0000 + i * 0x10, "_few");
+        symbol(&mut store, one, 0x9_0000 + i * 0x10, "_aaa");
+    }
+    store.commit_batch().unwrap();
+    let limits = [0usize, 1, 2, 63, 64, 65, 127, 128, 129, 130, 200];
+    let ask = |store: &StoreHandle, indexed: bool| {
+        let lookup = FunctionLookup::open(store).unwrap();
+        assert_eq!(lookup.is_indexed(), indexed);
+        let mut answers = Vec::new();
+        for name in ["_many", "_few", "_aaa", "_nothing"] {
+            for limit in limits {
+                let entries = lookup.entries_named(name, limit).unwrap();
+                assert!(entries.len() <= limit, "{name} limit {limit}");
+                answers.push((name, limit, entries));
+            }
+        }
+        answers
+    };
+    let facts = ask(&store, false);
+    drop(nav::rebuild(&store).unwrap());
+    assert!(nav::open_fresh(&store).unwrap().is_ok());
+    let indexed = ask(&store, true);
+    assert_eq!(indexed, facts);
+    for limit in limits {
+        let expected = limit.min(COUNT as usize);
+        let got = indexed
+            .iter()
+            .find(|(name, l, _)| *name == "_many" && *l == limit)
+            .unwrap();
+        assert_eq!(got.2.len(), expected, "limit {limit}");
+    }
+}
+
 #[test]
 fn functions_at_the_ends_of_the_address_space() {
     let dir = tempfile::tempdir().unwrap();
