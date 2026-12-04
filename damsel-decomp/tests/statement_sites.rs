@@ -993,7 +993,7 @@ fn without_register_destination(mut function: Function, index: usize, operands: 
 }
 
 #[test]
-fn arm64_instructions_with_no_register_destination_are_elided_not_dropped() {
+fn arm64_instructions_with_no_register_destination_are_not_dropped() {
     // madd w0, w1, w2, w3 ; stp x0, x1, [sp] ; ldp x0, x1, [sp] ; ret
     let base = bytes_function(
         "no-destination",
@@ -1007,9 +1007,8 @@ fn arm64_instructions_with_no_register_destination_are_elided_not_dropped() {
         .concat(),
         0x1000,
     );
-    // `madd` and `ldp` with no register to write, `stp` with nothing to store.
-    for (index, operands) in [(0, 1), (1, 2), (2, 2)] {
-        let function = without_register_destination(
+    let with = |index: usize, operands: usize| {
+        without_register_destination(
             Function {
                 label: base.label.clone(),
                 arch: base.arch,
@@ -1017,19 +1016,92 @@ fn arm64_instructions_with_no_register_destination_are_elided_not_dropped() {
             },
             index,
             operands,
-        );
+        )
+    };
+    // A `madd` with no register to write has no effect at all: elided.
+    let pseudocode = render(&with(0, 1));
+    assert!(
+        pseudocode
+            .elided
+            .iter()
+            .any(|entry| entry.address == 0x1000 && entry.reason == "no modelled effect"),
+        "{:#?} {:#?}",
+        pseudocode.elided,
+        listing(&pseudocode)
+    );
+    // A pair store or load with no register operands still writes memory
+    // or registers: it shows as an unknown, and counts as one.
+    for (index, operands, text) in [(1, 2, "/* unknown: stp */"), (2, 2, "/* unknown: ldp */")] {
+        let function = with(index, operands);
         let address = function.instructions[index].address;
         let pseudocode = render(&function);
+        assert_eq!(
+            only_line(&pseudocode, text),
+            [address],
+            "{:#?}",
+            listing(&pseudocode)
+        );
         assert!(
             pseudocode
                 .elided
                 .iter()
-                .any(|entry| entry.address == address && entry.reason == "no modelled effect"),
-            "{:#x} is elided: {:#?} {:#?}",
-            address,
-            pseudocode.elided,
-            listing(&pseudocode)
+                .all(|entry| entry.address != address)
         );
+        assert_eq!(lift(&function).unknown_count, 1);
+    }
+}
+
+#[test]
+fn the_lines_that_close_the_arms_belong_to_the_arms() {
+    for (function, then_jump, else_jump, then_arm, else_arm, condition) in [
+        (x86_diamond(), 0x1011, 0x100a, 0x100c, 0x1005, 0x1000),
+        (arm64_diamond(), 0x1014, 0x100c, 0x1010, 0x1008, 0x1000),
+    ] {
+        let pseudocode = render(&function);
+        let text = listing(&pseudocode);
+        let line_at = |address: u64| {
+            let found: Vec<_> = pseudocode
+                .lines
+                .iter()
+                .filter(|line| line.source_addresses == [address])
+                .collect();
+            assert_eq!(found.len(), 1, "{address:#x} in {text:#?}");
+            found[0].clone()
+        };
+        // The jump that ends the then arm: `} else {`, in the then arm's
+        // block, which its statement shares.
+        let else_line = line_at(then_jump);
+        assert_eq!(else_line.kind, "else", "{text:#?}");
+        assert_eq!(else_line.block_address, Some(then_arm), "{text:#?}");
+        assert_eq!(line_at(then_arm).block_address, Some(then_arm));
+        let close = line_at(else_jump);
+        assert_eq!(close.kind, "close", "{text:#?}");
+        assert_eq!(close.block_address, Some(else_arm), "{text:#?}");
+        assert_eq!(line_at(else_arm).block_address, Some(else_arm));
+        // The `if` stays in the condition block; ids do not read blocks.
+        let branch = pseudocode
+            .lines
+            .iter()
+            .find(|line| line.kind == "if")
+            .unwrap();
+        assert_eq!(branch.block_address, Some(condition));
+        assert_eq!(else_line.id, format!("1000.{then_jump:x}.else.0"));
+        assert_eq!(close.id, format!("1000.{else_jump:x}.close.0"));
+
+        // Without sites (IR from before they were recorded) the lines name
+        // the condition branch and its block.
+        let mut ir = lift(&function);
+        for block in &mut ir.blocks {
+            block.terminator_site = None;
+        }
+        let old = render_pseudocode(&ir, Some("f"));
+        for line in old
+            .lines
+            .iter()
+            .filter(|l| l.kind == "else" || l.kind == "close")
+        {
+            assert_eq!(line.block_address, Some(condition), "{:?}", listing(&old));
+        }
     }
 }
 
@@ -1119,9 +1191,9 @@ fn lines_have_a_kind_and_a_block() {
             ("stmt", Some(0x1000)),
             ("if", Some(0x1000)),
             ("stmt", Some(0x100c)),
-            ("else", Some(0x1000)),
+            ("else", Some(0x100c)),
             ("stmt", Some(0x1005)),
-            ("close", Some(0x1000)),
+            ("close", Some(0x1005)),
             ("return", Some(0x1013)),
             ("end", None),
         ],

@@ -482,6 +482,27 @@ test("pseudocode_follows_selection", async () => {
   assert.equal(pseudocodeRow(currentLines[2], currentListing), 1);
   assert.equal(pseudocodeRow(currentLines[13], currentListing), -1);
 
+  // An if/else: `} else {` and `}` stand for the jumps that end the arms
+  // and belong to the arms' blocks (an x86_64 diamond at 0x1000).
+  const diamond = {
+    function: "f",
+    lines: [
+      { id: "1000.1000.signature.0", block: null, addresses: ["0x1000"], text: "fn f() {" },
+      { id: "1000.1000.stmt.0", block: "0x1000", addresses: ["0x1000"], text: "flags = (edi - 0x1);" },
+      { id: "1000.1003.if.0", block: "0x1000", addresses: ["0x1003"], text: "if (edi == 0x1) {" },
+      { id: "1000.100c.stmt.0", block: "0x100c", addresses: ["0x100c"], text: "eax = 0x3;" },
+      { id: "1000.1011.else.0", block: "0x100c", addresses: ["0x1011"], text: "} else {" },
+      { id: "1000.1005.stmt.0", block: "0x1005", addresses: ["0x1005"], text: "eax = 0x2;" },
+      { id: "1000.100a.close.0", block: "0x1005", addresses: ["0x100a"], text: "}" },
+      { id: "1000.1013.return.0", block: "0x1013", addresses: ["0x1013"], text: "return;" },
+      { id: "1000.end", block: null, addresses: [], text: "}" },
+    ],
+  };
+  const diamondMarks = (address) => pseudocodeView(diamond, address).map((line) => line.mark);
+  assert.deepEqual(diamondMarks("0x1011"), ["", "", "", "block", "exact", "", "", "", ""]);
+  assert.deepEqual(diamondMarks("0x100a"), ["", "", "", "", "", "block", "exact", "", ""]);
+  assert.deepEqual(diamondMarks("0x1003"), ["", "block", "exact", "", "", "", "", "", ""]);
+
   // An older answer has no `block`: a line's first address is the start of
   // its basic block, and a call line also has the address of the call.
   const payload = {
