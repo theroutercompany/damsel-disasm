@@ -1,0 +1,19 @@
+target: __TEXT:__text start=0x1000004f8 end=0x100000540 bytes=0x48 decoded=0x48 instructions=18 stop=TargetRangeEnd
+       0x1000004f8  11000400  add w0, w0, #0x1 ; range start | symbol _exported_regular
+       0x1000004fc  d65f03c0  ret
+       0x100000500  11000800  add w0, w0, #0x2 ; symbol _exported_weak
+       0x100000504  d65f03c0  ret
+       0x100000508  a9bf7bfd  stp fp, lr, [sp, #0xfffffffffffffff0]! ; symbol _main
+       0x10000050c  910003fd  mov fp, sp
+       0x100000510  52800060  mov w0, #0x3
+       0x100000514  9400000b  bl 0x100000540
+       0x100000518  aa0003e8  mov x8, x0
+       0x10000051c  90000040  adrp x0, 0x100008000 ; target _exported_tls (0x100008000) | import /usr/lib/libSystem.B.dylib:__tlv_bootstrap | binding-evidence /usr/lib/libSystem.B.dylib:__tlv_bootstrap addr=0x100008000 off=0x8000 addend=0 kind=ChainedFixup source=ChainedFixup | binding-evidence /usr/lib/libSystem.B.dylib:_exported_tls addr=0x100008000 off=- addend=0 kind=NonLazy source=ChainedFixup
+       0x100000520  91000000  add x0, x0, #0x0
+       0x100000524  f9400009  ldr x9, [x0]
+       0x100000528  d63f0120  blr x9 ; indirect call via x9 | indirect call via x9
+       0x10000052c  b9400009  ldr w9, [x0]
+       0x100000530  0b090108  add w8, w8, w9
+       0x100000534  11001100  add w0, w8, #0x4
+       0x100000538  a8c17bfd  ldp fp, lr, [sp]!, #0x10
+       0x10000053c  d65f03c0  ret

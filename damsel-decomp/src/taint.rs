@@ -190,6 +190,7 @@ fn walk(function: &IrFunction, seed_slots: u8) -> TaintState {
                     IrStatement::Assign {
                         destination,
                         expression,
+                        ..
                     } => {
                         state.assign(destination, expression);
                     }
@@ -262,6 +263,7 @@ pub fn summarize(function: &IrFunction) -> IntraSummary {
                     IrStatement::Assign {
                         destination,
                         expression,
+                        ..
                     } => {
                         mentioned |= expression_mentions(expression);
                         if let Some(slot) = arg_slot(destination) {
@@ -443,6 +445,7 @@ mod tests {
                 start_address: 0x1000,
                 statements,
                 terminator: IrTerminator::Return,
+                terminator_site: None,
             }],
             instruction_count,
             unknown_count: 0,
@@ -468,6 +471,7 @@ mod tests {
                 },
                 value: IrExpr::Value(IrValue::Register("w0".into())),
                 access: Default::default(),
+                site: 0,
             },
             IrStatement::Load {
                 destination: "w8".into(),
@@ -476,10 +480,12 @@ mod tests {
                     displacement: 8,
                 },
                 access: Default::default(),
+                site: 0,
             },
             IrStatement::Assign {
                 destination: "w0".into(),
                 expression: IrExpr::Value(IrValue::Register("w8".into())),
+                site: 0,
             },
         ]);
         let summary = summarize(&function);
@@ -493,6 +499,7 @@ mod tests {
         let function = function(vec![IrStatement::Assign {
             destination: "w0".into(),
             expression: IrExpr::Value(IrValue::Const(1)),
+            site: 0,
         }]);
         let summary = summarize(&function);
         assert_eq!(summary.returns_taint, 0, "constant kills the seed");
@@ -505,6 +512,7 @@ mod tests {
             IrStatement::Assign {
                 destination: "x0".into(),
                 expression: IrExpr::Value(IrValue::Register("x1".into())),
+                site: 0,
             },
             IrStatement::Call {
                 target: IrCallTarget::Function(0x2000),
@@ -538,6 +546,7 @@ mod tests {
                 IrStatement::Assign {
                     destination: "x0".into(),
                     expression: IrExpr::Value(IrValue::Register("x0".into())),
+                    site: 0,
                 },
                 IrStatement::Call {
                     target: IrCallTarget::Function(0x2000),
@@ -562,6 +571,7 @@ mod tests {
                 IrStatement::Assign {
                     destination: "x0".into(),
                     expression: IrExpr::Value(IrValue::Register("x0".into())),
+                    site: 0,
                 },
                 IrStatement::Call {
                     target: IrCallTarget::Function(0x3000),

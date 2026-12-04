@@ -76,6 +76,7 @@ Commands:
   type           Declare and list user struct types (applied in pseudocode)
   refine         Model-refine function names from context (provenance-tagged, undoable)
   query          Query the call graph: paths, reachability, callers/callees
+  callgraph      Export the neighbourhood of a function in the call graph (edges, JSON, DOT)
   match          Match functions across two analyzed projects and transfer annotations
   timeline       Version timeline: chain diffs across N analyzed builds
   diff           Diff two analyzed projects (function-level, Wave 7)
@@ -92,6 +93,8 @@ Commands:
   resolve        Resolve an expression to an address and its function, section and segment
   at             Show what is at an address: segment, section, function and offset, string
   inspect        Report on one function: name, bound, seeds, callers, callees, strings
+  hexdump        Show the bytes at a place of a project as hex and text
+  explain        Explain one instruction: operands, class, target, function, references
   help           Print this message or the help of the given subcommand(s)
 
 Options:
@@ -126,7 +129,7 @@ For more information, try '--help'.
 $ damsel-cli --pretty
 MissingSubcommand, exit code 2
 error: 'damsel-cli' requires a subcommand but one was not provided
-  [subcommands: doctor, info, sections, symbols, imports, relocs, dyld, slices, kernelcache, codesign, headers, swift, objc, disasm, ui, analyze, project, index, functions, recon, identify, corpus-export, trace, frida, debug, emulate, type, refine, query, match, timeline, diff, serve, batch, decompile, summary, search, annotate, strings, xrefs, cache, observe, resolve, at, inspect, help]
+  [subcommands: doctor, info, sections, symbols, imports, relocs, dyld, slices, kernelcache, codesign, headers, swift, objc, disasm, ui, analyze, project, index, functions, recon, identify, corpus-export, trace, frida, debug, emulate, type, refine, query, callgraph, match, timeline, diff, serve, batch, decompile, summary, search, annotate, strings, xrefs, cache, observe, resolve, at, inspect, hexdump, explain, help]
 
 Usage: damsel-cli [OPTIONS] <COMMAND>
 
@@ -1674,6 +1677,8 @@ Cli {
         objc_owner: None,
         objc_selector: None,
         objc_method_kind: None,
+        function: None,
+        at: None,
         count: None,
         limit: None,
         bytes: None,
@@ -1701,6 +1706,8 @@ Cli {
         objc_owner: None,
         objc_selector: None,
         objc_method_kind: None,
+        function: None,
+        at: None,
         count: Some(
             7,
         ),
@@ -1738,6 +1745,8 @@ Cli {
         objc_owner: None,
         objc_selector: None,
         objc_method_kind: None,
+        function: None,
+        at: None,
         count: None,
         limit: None,
         bytes: None,
@@ -1765,6 +1774,8 @@ Cli {
         objc_owner: None,
         objc_selector: None,
         objc_method_kind: None,
+        function: None,
+        at: None,
         count: None,
         limit: None,
         bytes: None,
@@ -1792,6 +1803,8 @@ Cli {
         objc_owner: None,
         objc_selector: None,
         objc_method_kind: None,
+        function: None,
+        at: None,
         count: None,
         limit: None,
         bytes: None,
@@ -1819,6 +1832,8 @@ Cli {
         objc_owner: None,
         objc_selector: None,
         objc_method_kind: None,
+        function: None,
+        at: None,
         count: None,
         limit: None,
         bytes: None,
@@ -1848,6 +1863,8 @@ Cli {
             "selector",
         ),
         objc_method_kind: None,
+        function: None,
+        at: None,
         count: None,
         limit: None,
         bytes: None,
@@ -1879,6 +1896,8 @@ Cli {
         objc_method_kind: Some(
             Instance,
         ),
+        function: None,
+        at: None,
         count: None,
         limit: None,
         bytes: None,
@@ -1910,6 +1929,8 @@ Cli {
         objc_method_kind: Some(
             Class,
         ),
+        function: None,
+        at: None,
         count: None,
         limit: None,
         bytes: None,
@@ -1937,6 +1958,8 @@ Cli {
         objc_owner: None,
         objc_selector: None,
         objc_method_kind: None,
+        function: None,
+        at: None,
         count: None,
         limit: None,
         bytes: None,
@@ -1946,6 +1969,124 @@ Cli {
         show_references: false,
         show_values: false,
         analysis: true,
+    },
+}
+
+$ damsel-cli disasm path --function main_entry
+Cli {
+    format: Text,
+    pretty: false,
+    command: Disasm {
+        path: "path",
+        symbol: None,
+        swift_symbol: None,
+        addr: None,
+        section: None,
+        objc_owner: None,
+        objc_selector: None,
+        objc_method_kind: None,
+        function: Some(
+            "main_entry",
+        ),
+        at: None,
+        count: None,
+        limit: None,
+        bytes: None,
+        from: None,
+        to: None,
+        no_annotations: false,
+        show_references: false,
+        show_values: false,
+        analysis: false,
+    },
+}
+
+$ damsel-cli disasm path --function -[Speaker-init] --no-annotations --show-references
+Cli {
+    format: Text,
+    pretty: false,
+    command: Disasm {
+        path: "path",
+        symbol: None,
+        swift_symbol: None,
+        addr: None,
+        section: None,
+        objc_owner: None,
+        objc_selector: None,
+        objc_method_kind: None,
+        function: Some(
+            "-[Speaker-init]",
+        ),
+        at: None,
+        count: None,
+        limit: None,
+        bytes: None,
+        from: None,
+        to: None,
+        no_annotations: true,
+        show_references: true,
+        show_values: false,
+        analysis: false,
+    },
+}
+
+$ damsel-cli disasm path --at 0x1f00
+Cli {
+    format: Text,
+    pretty: false,
+    command: Disasm {
+        path: "path",
+        symbol: None,
+        swift_symbol: None,
+        addr: None,
+        section: None,
+        objc_owner: None,
+        objc_selector: None,
+        objc_method_kind: None,
+        function: None,
+        at: Some(
+            "0x1f00",
+        ),
+        count: None,
+        limit: None,
+        bytes: None,
+        from: None,
+        to: None,
+        no_annotations: false,
+        show_references: false,
+        show_values: false,
+        analysis: false,
+    },
+}
+
+$ damsel-cli disasm path --at main_entry+0x10 --count 8
+Cli {
+    format: Text,
+    pretty: false,
+    command: Disasm {
+        path: "path",
+        symbol: None,
+        swift_symbol: None,
+        addr: None,
+        section: None,
+        objc_owner: None,
+        objc_selector: None,
+        objc_method_kind: None,
+        function: None,
+        at: Some(
+            "main_entry+0x10",
+        ),
+        count: Some(
+            8,
+        ),
+        limit: None,
+        bytes: None,
+        from: None,
+        to: None,
+        no_annotations: false,
+        show_references: false,
+        show_values: false,
+        analysis: false,
     },
 }
 
@@ -1966,6 +2107,8 @@ Cli {
         ),
         objc_selector: None,
         objc_method_kind: None,
+        function: None,
+        at: None,
         count: None,
         limit: None,
         bytes: None,
@@ -1981,10 +2124,10 @@ Cli {
 $ damsel-cli disasm
 MissingRequiredArgument, exit code 2
 error: the following required arguments were not provided:
-  <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>>
+  <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>>
   <PATH>
 
-Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
 
 For more information, try '--help'.
 
@@ -1993,16 +2136,16 @@ MissingRequiredArgument, exit code 2
 error: the following required arguments were not provided:
   <PATH>
 
-Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
 
 For more information, try '--help'.
 
 $ damsel-cli disasm path
 MissingRequiredArgument, exit code 2
 error: the following required arguments were not provided:
-  <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>>
+  <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>>
 
-Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
 
 For more information, try '--help'.
 
@@ -2010,7 +2153,7 @@ $ damsel-cli disasm path --symbol symbol --swift-symbol swift_symbol
 ArgumentConflict, exit code 2
 error: the argument '--symbol <SYMBOL>' cannot be used with '--swift-symbol <SWIFT_SYMBOL>'
 
-Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
 
 For more information, try '--help'.
 
@@ -2018,7 +2161,7 @@ $ damsel-cli disasm path --symbol symbol --addr 4096
 ArgumentConflict, exit code 2
 error: the argument '--symbol <SYMBOL>' cannot be used with '--addr <ADDR>'
 
-Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
 
 For more information, try '--help'.
 
@@ -2026,7 +2169,7 @@ $ damsel-cli disasm path --symbol symbol --section section
 ArgumentConflict, exit code 2
 error: the argument '--symbol <SYMBOL>' cannot be used with '--section <SECTION>'
 
-Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
 
 For more information, try '--help'.
 
@@ -2034,7 +2177,7 @@ $ damsel-cli disasm path --symbol symbol --objc-selector selector --objc-owner O
 ArgumentConflict, exit code 2
 error: the argument '--symbol <SYMBOL>' cannot be used with '--objc-selector <OBJC_SELECTOR>'
 
-Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
 
 For more information, try '--help'.
 
@@ -2042,7 +2185,7 @@ $ damsel-cli disasm path --swift-symbol swift_symbol --addr 4096
 ArgumentConflict, exit code 2
 error: the argument '--swift-symbol <SWIFT_SYMBOL>' cannot be used with '--addr <ADDR>'
 
-Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
 
 For more information, try '--help'.
 
@@ -2050,7 +2193,7 @@ $ damsel-cli disasm path --swift-symbol swift_symbol --section section
 ArgumentConflict, exit code 2
 error: the argument '--swift-symbol <SWIFT_SYMBOL>' cannot be used with '--section <SECTION>'
 
-Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
 
 For more information, try '--help'.
 
@@ -2058,7 +2201,7 @@ $ damsel-cli disasm path --swift-symbol swift_symbol --objc-selector selector --
 ArgumentConflict, exit code 2
 error: the argument '--swift-symbol <SWIFT_SYMBOL>' cannot be used with '--objc-selector <OBJC_SELECTOR>'
 
-Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
 
 For more information, try '--help'.
 
@@ -2066,7 +2209,7 @@ $ damsel-cli disasm path --addr 4096 --section section
 ArgumentConflict, exit code 2
 error: the argument '--addr <ADDR>' cannot be used with '--section <SECTION>'
 
-Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
 
 For more information, try '--help'.
 
@@ -2074,7 +2217,7 @@ $ damsel-cli disasm path --addr 4096 --objc-selector selector --objc-owner Owner
 ArgumentConflict, exit code 2
 error: the argument '--addr <ADDR>' cannot be used with '--objc-selector <OBJC_SELECTOR>'
 
-Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
 
 For more information, try '--help'.
 
@@ -2082,7 +2225,7 @@ $ damsel-cli disasm path --section section --objc-selector selector --objc-owner
 ArgumentConflict, exit code 2
 error: the argument '--section <SECTION>' cannot be used with '--objc-selector <OBJC_SELECTOR>'
 
-Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
 
 For more information, try '--help'.
 
@@ -2091,16 +2234,16 @@ MissingRequiredArgument, exit code 2
 error: the following required arguments were not provided:
   --objc-owner <OBJC_OWNER>
 
-Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
 
 For more information, try '--help'.
 
 $ damsel-cli disasm path --objc-owner Owner
 MissingRequiredArgument, exit code 2
 error: the following required arguments were not provided:
-  <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>>
+  <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>>
 
-Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
 
 For more information, try '--help'.
 
@@ -2108,9 +2251,9 @@ $ damsel-cli disasm path --objc-method-kind class
 MissingRequiredArgument, exit code 2
 error: the following required arguments were not provided:
   --objc-owner <OBJC_OWNER>
-  <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>>
+  <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>>
 
-Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> --objc-method-kind <OBJC_METHOD_KIND> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> --objc-method-kind <OBJC_METHOD_KIND> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
 
 For more information, try '--help'.
 
@@ -2120,7 +2263,7 @@ error: the following required arguments were not provided:
   --objc-owner <OBJC_OWNER>
   --objc-selector <OBJC_SELECTOR>
 
-Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> --objc-method-kind <OBJC_METHOD_KIND> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> --objc-method-kind <OBJC_METHOD_KIND> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
 
 For more information, try '--help'.
 
@@ -2179,7 +2322,7 @@ error: unexpected argument '--no-such-flag' found
 
   tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
 
-Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
 
 For more information, try '--help'.
 
@@ -2187,7 +2330,107 @@ $ damsel-cli disasm path --symbol symbol extra
 UnknownArgument, exit code 2
 error: unexpected argument 'extra' found
 
-Usage: damsel-cli disasm [OPTIONS] <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+Usage: damsel-cli disasm [OPTIONS] <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --function main_entry --at 0x1f00
+ArgumentConflict, exit code 2
+error: the argument '--function <PLACE>' cannot be used with '--at <PLACE>'
+
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --function main_entry --symbol symbol
+ArgumentConflict, exit code 2
+error: the argument '--function <PLACE>' cannot be used with '--symbol <SYMBOL>'
+
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --at 0x1f00 --addr 4096
+ArgumentConflict, exit code 2
+error: the argument '--at <PLACE>' cannot be used with '--addr <ADDR>'
+
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --symbol symbol --at 0x1f00
+ArgumentConflict, exit code 2
+error: the argument '--symbol <SYMBOL>' cannot be used with '--at <PLACE>'
+
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --swift-symbol swift_symbol --function main_entry
+ArgumentConflict, exit code 2
+error: the argument '--swift-symbol <SWIFT_SYMBOL>' cannot be used with '--function <PLACE>'
+
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --swift-symbol swift_symbol --at 0x1f00
+ArgumentConflict, exit code 2
+error: the argument '--swift-symbol <SWIFT_SYMBOL>' cannot be used with '--at <PLACE>'
+
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --addr 4096 --function main_entry
+ArgumentConflict, exit code 2
+error: the argument '--addr <ADDR>' cannot be used with '--function <PLACE>'
+
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --section section --function main_entry
+ArgumentConflict, exit code 2
+error: the argument '--section <SECTION>' cannot be used with '--function <PLACE>'
+
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --section section --at 0x1f00
+ArgumentConflict, exit code 2
+error: the argument '--section <SECTION>' cannot be used with '--at <PLACE>'
+
+Usage: damsel-cli disasm <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --objc-selector selector --objc-owner Owner --function main_entry
+ArgumentConflict, exit code 2
+error: the argument '--objc-selector <OBJC_SELECTOR>' cannot be used with '--function <PLACE>'
+
+Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --objc-selector selector --objc-owner Owner --at 0x1f00
+ArgumentConflict, exit code 2
+error: the argument '--objc-selector <OBJC_SELECTOR>' cannot be used with '--at <PLACE>'
+
+Usage: damsel-cli disasm --objc-owner <OBJC_OWNER> <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --function
+InvalidValue, exit code 2
+error: a value is required for '--function <PLACE>' but none was supplied
+
+For more information, try '--help'.
+
+$ damsel-cli disasm path --at
+InvalidValue, exit code 2
+error: a value is required for '--at <PLACE>' but none was supplied
 
 For more information, try '--help'.
 
@@ -3263,6 +3506,9 @@ Cli {
         from: None,
         to: None,
         callers_of: None,
+        callees_of: None,
+        depth: None,
+        max_nodes: None,
         taint_from: None,
         taint_to: None,
     },
@@ -3283,12 +3529,38 @@ Cli {
         callers_of: Some(
             "callee",
         ),
+        callees_of: None,
+        depth: None,
+        max_nodes: None,
         taint_from: Some(
             "tainted",
         ),
         taint_to: Some(
             "reached",
         ),
+    },
+}
+
+$ damsel-cli query project --callees-of caller --depth 3 --max-nodes 50
+Cli {
+    format: Text,
+    pretty: false,
+    command: Query {
+        project: "project",
+        from: None,
+        to: None,
+        callers_of: None,
+        callees_of: Some(
+            "caller",
+        ),
+        depth: Some(
+            3,
+        ),
+        max_nodes: Some(
+            50,
+        ),
+        taint_from: None,
+        taint_to: None,
     },
 }
 
@@ -3316,6 +3588,145 @@ UnknownArgument, exit code 2
 error: unexpected argument 'extra' found
 
 Usage: damsel-cli query [OPTIONS] <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli query project --depth
+InvalidValue, exit code 2
+error: a value is required for '--depth <N>' but none was supplied
+
+For more information, try '--help'.
+
+$ damsel-cli query project --depth nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--depth <N>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli query project --max-nodes
+InvalidValue, exit code 2
+error: a value is required for '--max-nodes <N>' but none was supplied
+
+For more information, try '--help'.
+
+$ damsel-cli query project --max-nodes -1
+UnknownArgument, exit code 2
+error: unexpected argument '-1' found
+
+  tip: to pass '-1' as a value, use '-- -1'
+
+Usage: damsel-cli query [OPTIONS] <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli callgraph project --root main
+Cli {
+    format: Text,
+    pretty: false,
+    command: Callgraph {
+        project: "project",
+        root: "main",
+        depth: None,
+        direction: Callees,
+        max_nodes: None,
+        dot: false,
+    },
+}
+
+$ damsel-cli callgraph project --root main --depth 3 --direction callers --max-nodes 50 --dot
+Cli {
+    format: Text,
+    pretty: false,
+    command: Callgraph {
+        project: "project",
+        root: "main",
+        depth: Some(
+            3,
+        ),
+        direction: Callers,
+        max_nodes: Some(
+            50,
+        ),
+        dot: true,
+    },
+}
+
+$ damsel-cli callgraph project --root main --direction callees
+Cli {
+    format: Text,
+    pretty: false,
+    command: Callgraph {
+        project: "project",
+        root: "main",
+        depth: None,
+        direction: Callees,
+        max_nodes: None,
+        dot: false,
+    },
+}
+
+$ damsel-cli callgraph
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --root <TARGET>
+  <PROJECT>
+
+Usage: damsel-cli callgraph --root <TARGET> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli callgraph project
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --root <TARGET>
+
+Usage: damsel-cli callgraph --root <TARGET> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli callgraph --root main
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+
+Usage: damsel-cli callgraph --root <TARGET> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli callgraph project --root main --direction sideways
+InvalidValue, exit code 2
+error: invalid value 'sideways' for '--direction <DIRECTION>'
+  [possible values: callees, callers]
+
+For more information, try '--help'.
+
+$ damsel-cli callgraph project --root main --depth nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--depth <N>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli callgraph project --root main --max-nodes nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--max-nodes <N>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli callgraph project --root main --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli callgraph --root <TARGET> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli callgraph project --root main extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli callgraph [OPTIONS] --root <TARGET> <PROJECT>
 
 For more information, try '--help'.
 
@@ -7408,5 +7819,173 @@ error: unexpected argument '--no-such-flag' found
   tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
 
 Usage: damsel-cli inspect <PROJECT> <TARGET>
+
+For more information, try '--help'.
+
+$ damsel-cli hexdump project place
+Cli {
+    format: Text,
+    pretty: false,
+    command: Hexdump {
+        project: "project",
+        place: "place",
+        len: 256,
+    },
+}
+
+$ damsel-cli hexdump project place --len 64
+Cli {
+    format: Text,
+    pretty: false,
+    command: Hexdump {
+        project: "project",
+        place: "place",
+        len: 64,
+    },
+}
+
+$ damsel-cli hexdump project -4
+Cli {
+    format: Text,
+    pretty: false,
+    command: Hexdump {
+        project: "project",
+        place: "-4",
+        len: 256,
+    },
+}
+
+$ damsel-cli hexdump project --len 64 place
+Cli {
+    format: Text,
+    pretty: false,
+    command: Hexdump {
+        project: "project",
+        place: "place",
+        len: 64,
+    },
+}
+
+$ damsel-cli hexdump
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+  <PLACE>
+
+Usage: damsel-cli hexdump <PROJECT> <PLACE>
+
+For more information, try '--help'.
+
+$ damsel-cli hexdump project
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PLACE>
+
+Usage: damsel-cli hexdump <PROJECT> <PLACE>
+
+For more information, try '--help'.
+
+$ damsel-cli hexdump project place --len
+InvalidValue, exit code 2
+error: a value is required for '--len <LEN>' but none was supplied
+
+For more information, try '--help'.
+
+$ damsel-cli hexdump project place --len nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--len <LEN>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli hexdump project place --len -1
+UnknownArgument, exit code 2
+error: unexpected argument '-1' found
+
+  tip: to pass '-1' as a value, use '-- -1'
+
+Usage: damsel-cli hexdump [OPTIONS] <PROJECT> <PLACE>
+
+For more information, try '--help'.
+
+$ damsel-cli hexdump project place --len 1 --len 2
+ArgumentConflict, exit code 2
+error: the argument '--len <LEN>' cannot be used multiple times
+
+Usage: damsel-cli hexdump [OPTIONS] <PROJECT> <PLACE>
+
+For more information, try '--help'.
+
+$ damsel-cli hexdump project place extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli hexdump [OPTIONS] <PROJECT> <PLACE>
+
+For more information, try '--help'.
+
+$ damsel-cli hexdump project place --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli hexdump <PROJECT> <PLACE>
+
+For more information, try '--help'.
+
+$ damsel-cli explain project place
+Cli {
+    format: Text,
+    pretty: false,
+    command: Explain {
+        project: "project",
+        place: "place",
+    },
+}
+
+$ damsel-cli explain project -[Speaker-init]
+Cli {
+    format: Text,
+    pretty: false,
+    command: Explain {
+        project: "project",
+        place: "-[Speaker-init]",
+    },
+}
+
+$ damsel-cli explain
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+  <PLACE>
+
+Usage: damsel-cli explain <PROJECT> <PLACE>
+
+For more information, try '--help'.
+
+$ damsel-cli explain project
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PLACE>
+
+Usage: damsel-cli explain <PROJECT> <PLACE>
+
+For more information, try '--help'.
+
+$ damsel-cli explain project place extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli explain [OPTIONS] <PROJECT> <PLACE>
+
+For more information, try '--help'.
+
+$ damsel-cli explain project place --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli explain <PROJECT> <PLACE>
 
 For more information, try '--help'.

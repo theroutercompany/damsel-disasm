@@ -1,9 +1,8 @@
 use super::common::{
-    AnalysisProjectMetaShim, CliRunError, ProjectImageSource, TargetLoader, analyzer_version,
-    load_image, load_macho_image_for_values, load_project_image, map_store_error, parse_address,
-    project_image_source, project_json, resolve_project_dir, target_loader,
+    AnalysisProjectMetaShim, CliRunError, StringValues, analyzer_version, map_store_error,
+    parse_address, project_image_source, project_json, resolve_project_dir,
 };
-use super::demangle::display_names;
+use super::demangle::{display_name, display_names};
 use super::listing_source::{
     FunctionQuery, IndexMode, ListingSource, SearchKinds, SearchQuery, StringQuery, StringRow,
     XrefQuery, target_looks_loadable,
@@ -50,7 +49,7 @@ pub(crate) const REGEX_HELP: &str = "Treat the name filter as a regular expressi
 pub(crate) const IGNORE_CASE_HELP: &str = "Match the name filter without regard to case";
 pub(crate) const SMART_CASE_HELP: &str = "Match without regard to case unless the filter has an upper-case letter (escapes such as \\S do not count)";
 /// `--raw-names` on `functions` and `search`.
-pub(crate) const RAW_NAMES_HELP: &str = "Show and match raw names only, with no display_name in JSON. By default Swift names are demangled in process; a name over 4096 bytes stays raw";
+pub(crate) const RAW_NAMES_HELP: &str = "Show and match raw names only, with no display_name in JSON. By default Swift and C++ names are demangled in process; a name over 4096 bytes stays raw";
 
 /// Kinds `search --kind` knows.
 const SEARCH_KINDS: [&str; 7] = [
@@ -134,9 +133,6 @@ pub(crate) fn handle_search(
         display_name: Option<String>,
     }
     let mut rows: Vec<Row> = Vec::new();
-    // Rows of kinds whose names can demangle wait here until all their names
-    // are known, then get their readable names together.
-    let mut pending: Vec<Row> = Vec::new();
     let mut push = |kind_priority: u8,
                     kind: &'static str,
                     name: &str,
@@ -155,7 +151,26 @@ pub(crate) fn handle_search(
             display_name: None,
         };
         if !raw_names && matches!(kind, "function" | "symbol" | "import") {
-            pending.push(row);
+            // The readable form of one row at a time: it is dropped as soon
+            // as the row is ranked, and kept only when the row matches.
+            let display = display_name(&row.name);
+            let display_rank = if display == row.name {
+                None
+            } else {
+                matcher.rank(&display)
+            };
+            let Some(rank) = [matcher.rank(&row.name), display_rank]
+                .into_iter()
+                .flatten()
+                .min()
+            else {
+                return;
+            };
+            rows.push(Row {
+                rank,
+                display_name: Some(display),
+                ..row
+            });
             return;
         }
         let Some(rank) = matcher.rank(name) else {
@@ -180,22 +195,23 @@ pub(crate) fn handle_search(
         comment: wants_annotation("comment"),
         tag: wants_annotation("tag"),
     };
-    let image = if search_kinds.string {
-        load_macho_image_for_values(&project_dir)
-    } else {
-        None
-    };
-    let strings_searchable = if search_kinds.string {
-        image.is_some()
-    } else {
-        target_looks_loadable(&project_dir)
-    };
+    let values = search_kinds.string.then(|| {
+        // ELF values are not searched, and a target that cannot be resolved
+        // has none.
+        StringValues::new(project_image_source(&project_dir).ok().flatten(), false)
+    });
     let candidates = source.search(&SearchQuery {
         literal: (!regex && !ignore_case && !smart_case && !query.is_empty()).then_some(query),
         raw_names,
         kinds: search_kinds,
-        image: image.as_ref(),
+        strings: values.as_ref(),
     })?;
+    // The target is open only if a string row was considered; the header
+    // says whether it could have been.
+    let strings_searchable = values
+        .as_ref()
+        .and_then(StringValues::image_opened)
+        .unwrap_or_else(|| target_looks_loadable(&project_dir));
     for candidate in candidates {
         push(
             candidate.kind_priority,
@@ -204,30 +220,6 @@ pub(crate) fn handle_search(
             candidate.object,
             candidate.address,
         );
-    }
-
-    // Match the raw and the readable name; the better rank wins.
-    let names: Vec<Option<&str>> = pending.iter().map(|row| Some(row.name.as_str())).collect();
-    let displays = display_names(&names);
-    for (row, display) in pending.into_iter().zip(displays) {
-        let display = display.unwrap_or_else(|| row.name.clone());
-        let display_rank = if display == row.name {
-            None
-        } else {
-            matcher.rank(&display)
-        };
-        let Some(rank) = [matcher.rank(&row.name), display_rank]
-            .into_iter()
-            .flatten()
-            .min()
-        else {
-            continue;
-        };
-        rows.push(Row {
-            rank,
-            display_name: Some(display),
-            ..row
-        });
     }
 
     rows.sort();
@@ -353,39 +345,20 @@ pub(crate) fn handle_strings(
         all: value_filters,
     })?;
 
-    // Value display requires the target image (bytes stay out of the
-    // project by privacy design). Resolve it best-effort, from the first
-    // bytes of the target: an ELF object is read through its string reader,
-    // which takes the bytes of the rows it prints; a Mach-O file is loaded
-    // once; cache projections share the project image loader.
-    let source = project_image_source(&project_dir)?;
-    let mut elf_reader = None;
-    let image = match &source {
-        Some(ProjectImageSource::File(path)) => match target_loader(path) {
-            TargetLoader::Elf => {
-                elf_reader = damsel_elf::ElfStringReader::open(path).ok();
-                None
-            }
-            TargetLoader::MachO => load_image(path.clone()).ok(),
-            TargetLoader::Other => None,
-        },
-        Some(ProjectImageSource::SharedCache { .. }) => load_project_image(&project_dir).ok(),
-        None => None,
-    };
+    // Value display requires the target (bytes stay out of the project by
+    // privacy design). It is resolved best-effort and opened by the first
+    // value printed or filtered on: an ELF object through its string reader,
+    // a Mach-O file through its own, and cache projections through the
+    // project image loader. The two readers read only the bytes of the rows
+    // they print.
+    let values = StringValues::new(project_image_source(&project_dir)?, true);
 
     let mut display: Vec<(StringRow, Option<String>)> = page
         .rows
         .into_iter()
         .filter_map(|row| {
             let (address, len) = (row.address, row.len);
-            let value = image
-                .as_ref()
-                .and_then(|img| img.read_c_string_at_address(address, len.saturating_add(1)))
-                .or_else(|| {
-                    elf_reader
-                        .as_ref()
-                        .and_then(|reader| reader.read_c_string(address, len + 1))
-                });
+            let value = values.value(address, len);
             if let Some(min) = min_len {
                 let chars = value.as_deref().map(|v| v.chars().count()).unwrap_or(len);
                 if chars < min {
@@ -416,7 +389,7 @@ pub(crate) fn handle_strings(
             "command": "strings",
             "count": total,
             "truncated": truncated,
-            "values_available": image.is_some(),
+            "values_available": values.image_available(),
             "strings": display.iter().map(|(row, value)| {
                 serde_json::json!({
                     "address": format!("{:#x}", row.address),
@@ -601,13 +574,15 @@ pub(crate) fn handle_functions(
     let truncated = limit.is_some_and(|l| total > l);
     let summaries = page.rows;
 
-    // Readable (Swift) names for the listed rows only.
-    let displays: Option<Vec<Option<String>>> = (!raw_names).then(|| {
+    // Readable names for the listed rows only. The JSON document needs them
+    // together; the text listing makes each one as its row is printed.
+    let json = output_settings.format == output::OutputFormat::Json;
+    let displays: Option<Vec<Option<String>>> = (!raw_names && json).then(|| {
         let names: Vec<Option<&str>> = summaries.iter().map(|f| f.name.as_deref()).collect();
         display_names(&names)
     });
 
-    if output_settings.format == output::OutputFormat::Json {
+    if json {
         let value = serde_json::json!({
             "command": "functions",
             "count": total,
@@ -628,18 +603,17 @@ pub(crate) fn handle_functions(
         println!("{}", project_json(value));
     } else {
         println!("functions: {total}");
-        for (index, f) in summaries.iter().enumerate() {
-            // Swift names show the readable form unless --raw-names.
-            let display_name = displays
-                .as_ref()
-                .and_then(|displays| displays[index].as_deref())
-                .or(f.name.as_deref())
-                .unwrap_or("");
+        for f in &summaries {
+            // Swift and C++ names show the readable form unless --raw-names.
+            let shown = match f.name.as_deref() {
+                Some(name) if !raw_names => display_name(name),
+                name => name.unwrap_or("").to_string(),
+            };
             let bound = f.bound.as_deref().unwrap_or("-");
             println!(
                 "  {:#010x}  {:<40} [{:<28}] {}",
                 f.address,
-                display_name,
+                shown,
                 f.seeds.join(","),
                 bound
             );

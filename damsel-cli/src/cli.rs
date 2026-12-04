@@ -19,7 +19,10 @@ use crate::commands::dynamic::{
     DebugArgs, EmulateArgs, FridaArgs, TraceArgs, handle_debug, handle_emulate, handle_frida,
     handle_trace,
 };
+use crate::commands::callgraph::{CallgraphArgs, handle_callgraph};
+use crate::commands::explain::{ExplainArgs, handle_explain};
 use crate::commands::graph::{QueryArgs, handle_query};
+use crate::commands::hexdump::{HexdumpArgs, handle_hexdump};
 use crate::commands::identify::{
     CorpusExportArgs, IdentifyArgs, ReconArgs, handle_corpus_export, handle_identify, handle_recon,
 };
@@ -101,6 +104,7 @@ enum Command {
     Type(TypeArgs),
     Refine(RefineArgs),
     Query(QueryArgs),
+    Callgraph(CallgraphArgs),
     Match(MatchArgs),
     Timeline(TimelineArgs),
     Diff(DiffArgs),
@@ -117,6 +121,8 @@ enum Command {
     Resolve(ResolveArgs),
     At(AtArgs),
     Inspect(InspectArgs),
+    Hexdump(HexdumpArgs),
+    Explain(ExplainArgs),
 }
 
 pub fn main() {
@@ -360,23 +366,11 @@ fn run(cli: Cli, output_settings: output::OutputSettings) -> Result<CliRunOutcom
         }) => {
             handle_refine(project, apply, llm, &output_settings)?;
         }
-        Command::Query(QueryArgs {
-            project,
-            from,
-            to,
-            callers_of,
-            taint_from,
-            taint_to,
-        }) => {
-            handle_query(
-                project,
-                from.as_deref(),
-                to.as_deref(),
-                callers_of.as_deref(),
-                taint_from.as_deref(),
-                taint_to.as_deref(),
-                &output_settings,
-            )?;
+        Command::Query(args) => {
+            handle_query(args, &output_settings)?;
+        }
+        Command::Callgraph(args) => {
+            handle_callgraph(args, &output_settings)?;
         }
         Command::Match(MatchArgs {
             left,
@@ -423,6 +417,8 @@ fn run(cli: Cli, output_settings: output::OutputSettings) -> Result<CliRunOutcom
         Command::Resolve(args) => handle_resolve(args, &output_settings)?,
         Command::At(args) => handle_at(args, &output_settings)?,
         Command::Inspect(args) => handle_inspect(args, &output_settings)?,
+        Command::Hexdump(args) => handle_hexdump(args, &output_settings)?,
+        Command::Explain(args) => handle_explain(args, &output_settings)?,
     }
 
     Ok(CliRunOutcome::Success)

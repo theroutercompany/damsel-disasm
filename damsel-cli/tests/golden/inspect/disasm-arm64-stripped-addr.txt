@@ -1,0 +1,13 @@
+target: 0x100000460 start=0x100000460 end=0x100000490 bytes=0x30 decoded=0x30 instructions=12 stop=InstructionLimitReached
+       0x100000460  d10083ff  sub sp, sp, #0x20 ; range start | symbol _exported_sum
+       0x100000464  a9017bfd  stp fp, lr, [sp, #0x10]
+       0x100000468  910043fd  add fp, sp, #0x10
+       0x10000046c  b81fc3a0  stur w0, [fp, #0xfffffffffffffffc]
+       0x100000470  b9000be1  str w1, [sp, #0x8]
+       0x100000474  b85fc3a8  ldur w8, [fp, #0xfffffffffffffffc]
+       0x100000478  b9400be9  ldr w9, [sp, #0x8]
+       0x10000047c  0b090108  add w8, w8, w9
+       0x100000480  b90007e8  str w8, [sp, #0x4]
+       0x100000484  52800020  mov w0, #0x1
+       0x100000488  94000006  bl 0x1000004a0
+       0x10000048c  b94007e8  ldr w8, [sp, #0x4]

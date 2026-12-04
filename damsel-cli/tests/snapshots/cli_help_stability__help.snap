@@ -37,6 +37,7 @@ Commands:
   type           Declare and list user struct types (applied in pseudocode)
   refine         Model-refine function names from context (provenance-tagged, undoable)
   query          Query the call graph: paths, reachability, callers/callees
+  callgraph      Export the neighbourhood of a function in the call graph (edges, JSON, DOT)
   match          Match functions across two analyzed projects and transfer annotations
   timeline       Version timeline: chain diffs across N analyzed builds
   diff           Diff two analyzed projects (function-level, Wave 7)
@@ -53,6 +54,8 @@ Commands:
   resolve        Resolve an expression to an address and its function, section and segment
   at             Show what is at an address: segment, section, function and offset, string
   inspect        Report on one function: name, bound, seeds, callers, callees, strings
+  hexdump        Show the bytes at a place of a project as hex and text
+  explain        Explain one instruction: operands, class, target, function, references
   help           Print this message or the help of the given subcommand(s)
 
 Options:
@@ -141,7 +144,7 @@ Options:
       --regex              Treat --name as a regular expression (unanchored; ignores case unless -S is given)
   -i, --ignore-case        Ignore case in --name with Unicode case folding (the default folds only ASCII)
   -S, --smart-case         Ignore case in --name unless it has an upper-case letter; then match case exactly (stricter than the default)
-      --raw-names          Leave display_name out of JSON. Text and --name always use raw names; JSON demangles Swift names in process
+      --raw-names          Leave display_name out of JSON. Text and --name always use raw names; JSON demangles Swift and C++ names in process
   -h, --help               Print help
 ===== damsel-cli imports --help
 Usage: damsel-cli imports [OPTIONS] <PATH>
@@ -321,31 +324,63 @@ Options:
   -h, --help
           Print help
 ===== damsel-cli disasm --help
-Usage: damsel-cli disasm [OPTIONS] <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+Usage: damsel-cli disasm [OPTIONS] <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
 
 Arguments:
   <PATH>  
 
 Options:
-      --format <FORMAT>                      [default: text] [possible values: text, json]
-      --symbol <SYMBOL>                      
-      --pretty                               
-      --swift-symbol <SWIFT_SYMBOL>          
-      --addr <ADDR>                          
-      --section <SECTION>                    
-      --objc-owner <OBJC_OWNER>              
-      --objc-selector <OBJC_SELECTOR>        
-      --objc-method-kind <OBJC_METHOD_KIND>  [possible values: instance, class]
-      --count <COUNT>                        
-      --limit <LIMIT>                        
-      --bytes <BYTES>                        
-      --from <FROM>                          
-      --to <TO>                              
-      --no-annotations                       
-      --show-references                      
-      --show-values                          
-      --analysis                             
-  -h, --help                                 Print help
+      --format <FORMAT>
+          [default: text] [possible values: text, json]
+      --symbol <SYMBOL>
+          
+      --pretty
+          
+      --swift-symbol <SWIFT_SYMBOL>
+          
+      --addr <ADDR>
+          
+      --section <SECTION>
+          
+      --objc-owner <OBJC_OWNER>
+          
+      --objc-selector <OBJC_SELECTOR>
+          
+      --objc-method-kind <OBJC_METHOD_KIND>
+          [possible values: instance, class]
+      --function <PLACE>
+          Project: the whole function that holds PLACE (e.g. --function main_entry)
+      --at <PLACE>
+          Project: --count N instructions (1 to 1000000) from PLACE; without it to the end of its function, else 256 (e.g. --at 0x1f00 --count 8)
+      --count <COUNT>
+          
+      --limit <LIMIT>
+          
+      --bytes <BYTES>
+          
+      --from <FROM>
+          
+      --to <TO>
+          
+      --no-annotations
+          
+      --show-references
+          
+      --show-values
+          
+      --analysis
+          
+  -h, --help
+          Print help
+
+On a binary file the target is --symbol, --swift-symbol, --addr, --section or --objc-selector.
+
+On a project (a project directory, or a binary that has been analyzed, with --function or --at) the target is --function <place> or --at <place>, where <place> is anything `damsel resolve` takes. The bytes are those of the analyzed binary as it is on disk now, decoded at the function's recorded start and length. A renamed function shows its new name as the label and as the target of calls and branches, and a comment on an address is printed before its instruction; --no-annotations gives the plain listing. ELF projects are decoded with the decoder of the file's machine. `--at` without `--count` lists to the end of the function that holds the place (its recorded bound); where no function holds it, 256 instructions; the listing then ends with a line saying why it stopped, and JSON has `stopped` (`function_end` or `default_count`). With `--count N`, N is 1 to 1000000. An address that is not in an executable section is a `decode_error`. On x86_64 the encoding column shows the bytes of each instruction.
+
+Examples:
+  damsel disasm app --symbol _main --count 20
+  damsel disasm app.damsel --function main_entry
+  damsel disasm app.damsel --at main_entry+0x10 --count 8
 ===== damsel-cli ui --help
 Usage: damsel-cli ui [OPTIONS]
 
@@ -466,7 +501,7 @@ Options:
       --regex            Treat the name filter as a regular expression (unanchored)
   -i, --ignore-case      Match the name filter without regard to case
   -S, --smart-case       Match without regard to case unless the filter has an upper-case letter (escapes such as \S do not count)
-      --raw-names        Show and match raw names only, with no display_name in JSON. By default Swift names are demangled in process; a name over 4096 bytes stays raw
+      --raw-names        Show and match raw names only, with no display_name in JSON. By default Swift and C++ names are demangled in process; a name over 4096 bytes stays raw
   -h, --help             Print help
 ===== damsel-cli recon --help
 First-touch triage: stripped-ness, entropy, packers, anti-analysis (Wave 7)
@@ -706,7 +741,9 @@ Options:
 ===== damsel-cli query --help
 Query the call graph derived from stored xref facts.
 
---from/--to resolve names (renames included) or 0xADDR and report the shortest call path; --from alone lists reachable functions; --callers lists direct callers. Every edge is a stored fact — paths carry provenance by construction.
+--from/--to resolve names (renames included) or 0xADDR and report the shortest call path; --from alone lists reachable functions; --callers-of and --callees-of list the direct callers or callees, and with --depth N the callers of the callers (or the callees of the callees) as a tree, to N levels. A function that was already listed is shown again as a leaf marked repeated and is not expanded twice; a tree holds at most --max-nodes functions (default 10000, but no bound at depth 1 unless you pass it) and says when it was cut. Every edge is a stored fact — paths carry provenance by construction. --callers-of and --callees-of read the navigation index when they can and the stored facts otherwise, with the same output (DAMSEL_NAV_INDEX=auto|off|require).
+
+Example: damsel query app.damsel --callers-of _helper --depth 3
 
 Usage: damsel-cli query [OPTIONS] <PROJECT>
 
@@ -729,13 +766,66 @@ Options:
           Sink function (0xADDR or name)
 
       --callers-of <TARGET>
-          List direct callers of a function
+          List the callers of a function (with --depth, a tree of callers)
+
+      --callees-of <TARGET>
+          List the callees of a function (with --depth, a tree of callees)
+
+      --depth <N>
+          Levels of --callers-of/--callees-of to follow, 1 to 32 [default: 1]
+
+      --max-nodes <N>
+          Most functions in a --callers-of/--callees-of answer, 1 to 1000000; without it, depth 1 lists every function and deeper answers stop at 10000
 
       --taint-from <TARGET>
           Taint source: the function whose parameters are the taint source
 
       --taint-to <TARGET>
           Taint sink: does the source reach this function's parameters?
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli callgraph --help
+Export the callees or the callers of a function, to a depth, as a graph.
+
+Text prints one `caller -> callee` edge per line with addresses and names; --format json prints `nodes` and `edges`; --dot prints a Graphviz digraph (one node per function: the address is the id and the name the label) for `dot -Tsvg`. The walk goes level by level, a function is expanded once, and an answer holds at most --max-nodes functions; a graph that was cut says so. Reads the navigation index when it can and the stored facts otherwise, with the same output (DAMSEL_NAV_INDEX=auto|off|require).
+
+Example: damsel callgraph app.damsel --root _main --depth 3 --dot | dot -Tsvg > main.svg
+
+Usage: damsel-cli callgraph [OPTIONS] --root <TARGET> <PROJECT>
+
+Arguments:
+  <PROJECT>
+          Project directory or analyzed binary
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --root <TARGET>
+          Function to start from (0xADDR or name)
+
+      --depth <N>
+          Levels to follow, 1 to 32 [default: 2]
+
+      --pretty
+          
+
+      --direction <DIRECTION>
+          Follow the callees or the callers of the root
+
+          Possible values:
+          - callees: The functions a function calls
+          - callers: The functions that call a function
+          
+          [default: callees]
+
+      --max-nodes <N>
+          Most functions in the answer, 1 to 1000000 [default: 10000]
+
+      --dot
+          Print a Graphviz digraph (text format only)
 
   -h, --help
           Print help (see a summary with '-h')
@@ -850,7 +940,7 @@ Options:
       --pretty               
       --out <OUT>            Output directory for --all (one .pseudo file per function)
       --assert <REG=VALUE>   Value assertion (steering): pin a register at a site, e.g. x8=0x1000 or x8@0x1004=0x1000; persisted as user_asserted facts
-      --addresses            Prefix each pseudocode line with its block address, or the statement address where the decompiler records one (text output)
+      --addresses            Prefix each pseudocode line with the address of the instruction it stands for (text output)
   -h, --help                 Print help
 ===== damsel-cli summary --help
 D0 function summary: calls, imports, strings, problems (Wave 6)
@@ -883,7 +973,7 @@ Options:
       --regex            Treat the query as a regular expression (unanchored)
   -i, --ignore-case      Match the query without regard to case
   -S, --smart-case       Match without regard to case unless the query has an upper-case letter (escapes such as \S do not count)
-      --raw-names        Show and match raw names only, with no display_name in JSON. By default Swift names are demangled in process; a name over 4096 bytes stays raw
+      --raw-names        Show and match raw names only, with no display_name in JSON. By default Swift and C++ names are demangled in process; a name over 4096 bytes stays raw
   -h, --help             Print help
 ===== damsel-cli annotate --help
 Add, list, or undo user annotations.
@@ -1442,6 +1532,69 @@ Options:
           Maximum items to print per list
           
           [default: 20]
+
+      --pretty
+          
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli hexdump --help
+Show the bytes at a place of a project: rows of 16 bytes, each with its address, the bytes in hex and the printable ASCII (a dot for every other byte).
+
+The place is anything `damsel resolve` takes. The bytes are read from the analyzed binary as it is on disk now, through its sections (Mach-O) or segments (ELF). An address that is not in the mapped bytes is an `address_not_mapped` error; a range that runs past the end of its section or segment is cut there and marked as truncated.
+
+JSON gives the start address, the length read, whether it was cut, and the bytes as one hex string.
+
+Examples:
+  damsel hexdump app.damsel 0x100003f40
+  damsel hexdump app.damsel main_entry+0x10 --len 64
+
+Usage: damsel-cli hexdump [OPTIONS] <PROJECT> <PLACE>
+
+Arguments:
+  <PROJECT>
+          Project directory or analyzed binary
+
+  <PLACE>
+          Address or expression: 0x1f00, a function or symbol name, name+0x10, SECTION:offset
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --len <LEN>
+          Bytes to read, 1 to 65536 (e.g. --len 64)
+          
+          [default: 256]
+
+      --pretty
+          
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli explain --help
+Explain one instruction of a project: its address and bytes, mnemonic and operands; its class (call, branch, conditional branch, return) as far as the decoder knows it; each operand with its parts (register; immediate in hex and decimal; memory operand with base, index, scale and displacement); for a call, a branch or a PC-relative reference, the computed target and the name there; the function that holds the instruction and the offset in it; and the cross references from and to this address that the project records.
+
+The place is anything `damsel resolve` takes. The instruction is decoded from the analyzed binary as it is on disk now. An address in data is a `decode_error`; an address that is not mapped is an `address_not_mapped` error. Where the decoder does not give a class, none is printed.
+
+Examples:
+  damsel explain app.damsel 0x100003f58
+  damsel explain app.damsel main_entry+0x14 --format json
+
+Usage: damsel-cli explain [OPTIONS] <PROJECT> <PLACE>
+
+Arguments:
+  <PROJECT>
+          Project directory or analyzed binary
+
+  <PLACE>
+          Address or expression: 0x1f00, a function or symbol name, name+0x10, SECTION:offset
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
 
       --pretty
           

@@ -50,6 +50,8 @@ struct FlagWriter {
     logical: bool,
     /// Statement index just after the writer's own statements.
     end: usize,
+    /// Address of the instruction that wrote the flags.
+    site: u64,
 }
 
 pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
@@ -59,6 +61,7 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
         start_address: instructions.first().map(|i| i.address).unwrap_or(0),
         statements: Vec::new(),
         terminator: IrTerminator::WindowEnd,
+        terminator_site: None,
     };
     let mut unknown_count = 0usize;
     let mut writer: Option<FlagWriter> = None;
@@ -124,6 +127,7 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
                 }
             };
             current.terminator = terminator;
+            current.terminator_site = Some(site);
             blocks.push(std::mem::replace(
                 &mut current,
                 IrBlock {
@@ -133,6 +137,7 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
                     start_address: next.unwrap_or(original.address),
                     statements: Vec::new(),
                     terminator: IrTerminator::WindowEnd,
+                    terminator_site: None,
                 },
             ));
             writer = None;
@@ -152,11 +157,15 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
             .and_then(|instruction| lift_instruction(instruction, op, &lower));
         match lifted {
             Some((statements, flags)) => {
-                current.statements.extend(statements);
+                current
+                    .statements
+                    .extend(statements.into_iter().map(|s| s.with_site(site)));
                 match flags {
                     Flags::Unchanged => {}
                     Flags::Exact(expression) => {
-                        current.statements.push(assign("flags", expression));
+                        current
+                            .statements
+                            .push(assign("flags", expression).with_site(site));
                         writer = None;
                     }
                     Flags::Written { zero, logical } => {
@@ -165,6 +174,7 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
                             zero,
                             logical,
                             end: current.statements.len(),
+                            site,
                         });
                     }
                 }
@@ -177,16 +187,17 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
                     site,
                 });
                 for register in written_registers(source, strip_lock(op), &lower, &read_names) {
-                    current.statements.push(assign(
-                        &register,
-                        IrExpr::Value(IrValue::Unknown(op.to_string())),
-                    ));
+                    current.statements.push(
+                        assign(&register, IrExpr::Value(IrValue::Unknown(op.to_string())))
+                            .with_site(site),
+                    );
                 }
                 writer = Some(FlagWriter {
                     mnemonic: op.to_string(),
                     zero: None,
                     logical: false,
                     end: current.statements.len(),
+                    site,
                 });
             }
         }
@@ -256,11 +267,13 @@ fn lift_instruction(
                             destination: temp.to_string(),
                             address: address.clone(),
                             access,
+                            site: 0,
                         },
                         IrStatement::Store {
                             address,
                             value: bin(bin_op, reg(temp), value),
                             access,
+                            site: 0,
                         },
                     ],
                     Flags::Written {
@@ -374,6 +387,7 @@ fn lift_instruction(
                         access: register_access(&dst),
                         destination: dst,
                         address: memory_address(instruction, second)?,
+                        site: 0,
                     }
                 } else {
                     assign(&dst, operand_expr(Some(second)))
@@ -385,6 +399,7 @@ fn lift_instruction(
                     value: operand_expr(Some(second)),
                     access: register_of(second)
                         .map_or(MemAccess::UNKNOWN, |src| register_access(&src)),
+                    site: 0,
                 }
             };
             (vec![statement], Flags::Unchanged)
@@ -445,6 +460,7 @@ fn lift_instruction(
                     destination: "rbp".to_string(),
                     address: stack_slot(0),
                     access: MemAccess::unsigned(8),
+                    site: 0,
                 },
                 adjust_stack(IrBinOp::Add, 8),
             ],
@@ -470,6 +486,7 @@ fn lift_instruction(
                         address: stack_slot(-i64::from(size)),
                         value,
                         access: MemAccess::unsigned(size as u8),
+                        site: 0,
                     },
                     adjust_stack(IrBinOp::Sub, u64::from(size)),
                 ],
@@ -483,6 +500,7 @@ fn lift_instruction(
                 destination: dst.clone(),
                 address: stack_slot(0),
                 access: MemAccess::unsigned(size as u8),
+                site: 0,
             }];
             // pop rsp leaves the loaded value in rsp.
             if dst != STACK_POINTER {
@@ -510,11 +528,13 @@ fn lift_instruction(
                     access: vector_access(&dst),
                     destination: dst,
                     address: memory_address(instruction, second)?,
+                    site: 0,
                 },
                 (None, Some(src)) => IrStatement::Store {
                     address: memory_address(instruction, first)?,
                     access: vector_access(&src),
                     value: reg(&src),
+                    site: 0,
                 },
                 (None, None) => return None,
             };
@@ -598,10 +618,15 @@ fn branch_condition(
         // (e2/e1/e0 rel8) counts rcx; an address-size prefix counts ecx.
         "loop" | "loope" | "loopz" | "loopne" | "loopnz" => {
             if instruction.size != 2 {
-                statements.push(assign("rcx", IrExpr::Value(IrValue::Unknown(op.to_string()))));
+                statements.push(
+                    assign("rcx", IrExpr::Value(IrValue::Unknown(op.to_string())))
+                        .with_site(instruction.address),
+                );
                 return IrCondition::Raw(op.to_string());
             }
-            statements.push(assign("rcx", bin(IrBinOp::Sub, reg("rcx"), konst(1))));
+            statements.push(
+                assign("rcx", bin(IrBinOp::Sub, reg("rcx"), konst(1))).with_site(instruction.address),
+            );
             return if op == "loop" {
                 count_test("rcx", true)
             } else {
@@ -620,20 +645,19 @@ fn branch_condition(
         .filter(|register| !statements[writer.end..].iter().any(|s| defines(s, register)));
     match zero {
         Some(register) if writer.logical => {
-            statements.push(assign(
-                "flags",
-                bin(IrBinOp::Sub, reg(&register), konst(0)),
-            ));
+            statements.push(
+                assign("flags", bin(IrBinOp::Sub, reg(&register), konst(0))).with_site(writer.site),
+            );
             IrCondition::Raw(op.to_string())
         }
         Some(register) if matches!(op, "je" | "jz" | "jne" | "jnz") => {
             count_test(&register, op.starts_with("jn"))
         }
         _ => {
-            statements.push(assign(
-                "flags",
-                IrExpr::Value(IrValue::Unknown(writer.mnemonic)),
-            ));
+            statements.push(
+                assign("flags", IrExpr::Value(IrValue::Unknown(writer.mnemonic)))
+                    .with_site(writer.site),
+            );
             IrCondition::Raw(op.to_string())
         }
     }
@@ -955,6 +979,7 @@ fn assign(destination: &str, expression: IrExpr) -> IrStatement {
     IrStatement::Assign {
         destination: destination.to_string(),
         expression,
+        site: 0,
     }
 }
 

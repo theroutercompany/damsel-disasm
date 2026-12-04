@@ -437,8 +437,7 @@ fn f19_search_finds_comments_and_tags_only_when_asked() {
 }
 
 // ---------------------------------------------------------------------------
-// Readable names. Swift names are demangled in process; C++ names keep their
-// raw name. The tests run with an empty `PATH`, so no tool of the host can
+// Readable names. Swift and C++ names are demangled in process. The tests run with an empty `PATH`, so no tool of the host can
 // take part.
 // ---------------------------------------------------------------------------
 
@@ -734,7 +733,7 @@ fn f09_json_rows_carry_display_name_unless_raw_names() {
 }
 
 #[test]
-fn f09_symbols_json_keeps_cxx_names_raw() {
+fn f09_symbols_json_shows_cxx_names_readable() {
     let binary = patched_symbols_binary("f09-symbols-cxx");
     let binary = binary.to_str().unwrap();
     let no_tool = scratch_dir("f09-symbols-empty-path");
@@ -746,12 +745,16 @@ fn f09_symbols_json_keeps_cxx_names_raw() {
     assert!(text.contains("__Z8exportedv"), "{text}");
     assert!(!text.contains("exported()"), "{text}");
 
-    // JSON: every display_name is the raw name, the C++ one included.
+    // JSON: the C++ name has its readable form, every other row keeps its raw name.
     let body = json_with_path(&no_tool, &["--format", "json", "symbols", binary]);
     let mut seen = false;
     for row in body["data"].as_array().unwrap() {
-        seen |= row["name"] == "__Z8exportedv";
-        assert_eq!(row["display_name"], row["name"], "{row}");
+        if row["name"] == "__Z8exportedv" {
+            seen = true;
+            assert_eq!(row["display_name"], "exported()", "{row}");
+        } else {
+            assert_eq!(row["display_name"], row["name"], "{row}");
+        }
     }
     assert!(seen);
     let body = json_with_path(
@@ -764,11 +767,11 @@ fn f09_symbols_json_keeps_cxx_names_raw() {
 }
 
 // ---------------------------------------------------------------------------
-// C++ names keep their raw name (C++ demangling is issue #289)
+// C++ names show their readable form (issue #289)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn cxx_names_keep_their_raw_name() {
+fn cxx_names_show_their_readable_form() {
     let target = analyzed_fixture("cxx-raw");
     let project = target.to_str().unwrap();
     let helper = function_address(project, "_helper");
@@ -782,22 +785,22 @@ fn cxx_names_keep_their_raw_name() {
     assert!(out.status.success());
     assert!(out.stderr.is_empty());
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("__ZN3foo3barEv"), "{text}");
-    assert!(text.contains("_ZN3baz3barEi"), "{text}");
-    assert!(!text.contains("foo::bar"), "{text}");
-    assert!(!text.contains("baz::bar"), "{text}");
+    assert!(text.contains("foo::bar()"), "{text}");
+    assert!(text.contains("baz::bar(int)"), "{text}");
+    assert!(!text.contains("_ZN3foo3barEv"), "{text}");
+    assert!(!text.contains("_ZN3baz3barEi"), "{text}");
     let raw = run_with_path(&no_tool, &["functions", project, "--raw-names"]);
-    assert_eq!(out.stdout, raw.stdout);
+    let raw = String::from_utf8_lossy(&raw.stdout);
+    assert!(raw.contains("__ZN3foo3barEv"), "{raw}");
+    assert!(raw.contains("_ZN3baz3barEi"), "{raw}");
 
     let body = json_with_path(&no_tool, &["--format", "json", "functions", project]);
     let rows = &body["functions"];
-    for address in [&helper, &exported] {
-        let row = row_at(rows, address);
-        assert_eq!(row["display_name"], row["name"], "{row}");
-    }
     assert_eq!(row_at(rows, &helper)["name"], "__ZN3foo3barEv");
+    assert_eq!(row_at(rows, &helper)["display_name"], "foo::bar()");
+    assert_eq!(row_at(rows, &exported)["display_name"], "baz::bar(int)");
 
-    // search matches the raw names only.
+    // search matches the raw and the readable names.
     let search = |query: &str| {
         json_with_path(
             &no_tool,
@@ -814,11 +817,11 @@ fn cxx_names_keep_their_raw_name() {
         ["_ZN3baz3barEi", "__ZN3foo3barEv"],
         "{rows}"
     );
-    for row in rows.as_array().unwrap() {
-        assert_eq!(row["display_name"], row["name"], "{row}");
-    }
-    assert_eq!(search("foo::bar"), Value::Array(vec![]));
-    assert_eq!(search("bar()"), Value::Array(vec![]));
+    let found = search("foo::bar");
+    assert_eq!(names(&found, "name"), ["__ZN3foo3barEv"], "{found}");
+    assert_eq!(found[0]["display_name"], "foo::bar()");
+    let found = search("bar(int)");
+    assert_eq!(names(&found, "name"), ["_ZN3baz3barEi"], "{found}");
 }
 
 #[test]

@@ -9,8 +9,10 @@
 //! assertion, dereference of a null node and `fatal` call is an `Err`; the old
 //! (`_T`) mangling and symbolic references (bytes `\x01`..`\x1f`) are not read.
 
+#[cfg(test)]
+use super::Limits;
 use super::node::{Id, Kind, Payload, Tree};
-use super::{Limits, MAX_TEXT_BYTES, Meter, Stop};
+use super::{MAX_TEXT_BYTES, Meter, Stop};
 
 type N = Option<Id>;
 type R = Result<N, Stop>;
@@ -160,21 +162,12 @@ fn node_consumes_generic_args(kind: Kind) -> bool {
     )
 }
 
-/// Parses a `$s` or `_$s` mangled name (`Demangler::demangleSymbol`).
+/// Parses a `$s` or `_$s` mangled name (`Demangler::demangleSymbol`) with a
+/// fresh meter (tests).
+#[cfg(test)]
 pub(super) fn demangle_symbol(text: &[u8], limits: Limits) -> Result<(Tree, Id), Stop> {
-    let mut demangler = Demangler {
-        text,
-        pos: 0,
-        tree: Tree::default(),
-        node_stack: Vec::new(),
-        substitutions: Vec::new(),
-        words: Vec::new(),
-        meter: Meter::new(limits),
-    };
-    match demangler.demangle_symbol()? {
-        Some(root) => Ok((demangler.tree, root)),
-        None => Err(Stop::Malformed),
-    }
+    let (result, _) = demangle_symbol_metered(text, Meter::new(limits));
+    result?.ok_or(Stop::Malformed)
 }
 
 /// `Context::demangleSymbolAsNode` for a nested name: the caller's meter goes in
