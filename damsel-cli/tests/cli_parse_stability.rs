@@ -801,6 +801,41 @@ observe check
 # rejected
 observe check --no-such-flag
 observe check extra
+
+# resolve
+resolve project expr
+resolve project -[Speaker-init]
+resolve project -4
+resolve project --not-a-flag
+# rejected
+resolve
+resolve project
+resolve project expr extra
+resolve project expr --no-such-flag
+
+# at
+at project expr
+at project -[Speaker-init]
+# rejected
+at
+at project
+at project expr extra
+at project expr --no-such-flag
+
+# inspect
+inspect project target
+inspect project target --limit 7
+inspect project -[Speaker-init] --limit 7
+inspect project --limit 7 target
+# rejected
+inspect
+inspect project
+inspect project --limit 7
+inspect project target --limit
+inspect project target --limit nope
+inspect project target --limit 7 --limit 8
+inspect project target extra
+inspect project target --no-such-flag
 "#;
 
 struct Case {
