@@ -9,6 +9,8 @@ final class CallsPanelTests: XCTestCase {
     private static let helper: UInt64 = 0x100000460
     private static let middle: UInt64 = 0x100000464
     private static let other: UInt64 = 0x100000468
+    /// A caller of the helper.
+    private static let mainCaller: UInt64 = 0x100000900
 
     private static let needsProject =
         "Open an analysed project first. Calls are read from a project."
@@ -430,6 +432,166 @@ final class CallsPanelTests: XCTestCase {
         XCTAssertEqual(store.callers, ProjectCalls())
     }
 
+    // MARK: - Rename, name filter and quick selections
+
+    /// A rename of a function, its undo and its redo ask the shown list
+    /// again, and the rows show the names after each. The other list
+    /// starts again and is asked for when it is shown.
+    @MainActor
+    func testRenameUndoAndRedoAskTheListsAgain() async throws {
+        let servers = CallsServers()
+        let (store, client) = try await openedStore(servers)
+        await store.showCalls(.callees)
+        await store.showCalls(.callers)
+        XCTAssertEqual(store.callers.edges.map(\.name), ["main", nil, "run"])
+        XCTAssertEqual(store.callees.load, .loaded)
+        var requests = await client.callRequests
+        XCTAssertEqual(requests.count, 2)
+
+        let renamed = await store.renameFunction(Self.mainCaller, to: "start")
+        XCTAssertTrue(renamed)
+        XCTAssertEqual(store.callers.load, .loaded)
+        XCTAssertEqual(store.callers.edges.map(\.name), ["start", nil, "run"])
+        XCTAssertEqual(store.callees, ProjectCalls(), "the other list starts again")
+        requests = await client.callRequests
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertEqual(requests.last, ProjectCallsQuery(function: Self.helper, direction: .callers, limit: 200))
+
+        let undone = await store.undoAnnotation()
+        XCTAssertTrue(undone)
+        XCTAssertEqual(store.callers.edges.map(\.name), ["main", nil, "run"])
+        requests = await client.callRequests
+        XCTAssertEqual(requests.count, 4)
+
+        let redone = await store.redoAnnotation()
+        XCTAssertTrue(redone)
+        XCTAssertEqual(store.callers.load, .loaded)
+        XCTAssertEqual(store.callers.edges.map(\.name), ["start", nil, "run"])
+        requests = await client.callRequests
+        XCTAssertEqual(requests.count, 5)
+
+        // The list that was not shown is asked for when it is shown.
+        await store.showCalls(.callees)
+        XCTAssertEqual(store.callees.load, .loaded)
+        XCTAssertEqual(store.callees.edges.count, 200)
+        requests = await client.callRequests
+        XCTAssertEqual(requests.count, 6)
+
+        // The name of the function of the panel is renamed too.
+        await store.showCalls(.callers)
+        let renamedFunction = await store.renameFunction(Self.helper, to: "assist")
+        XCTAssertTrue(renamedFunction)
+        XCTAssertEqual(store.callers.function, ProjectCallFunction(address: Self.helper, name: "assist"))
+        XCTAssertEqual(store.callsFunctionStart, Self.helper)
+    }
+
+    /// A name filter hides the Functions list from the selection. The
+    /// lists stay while the same instruction is selected, and a direction
+    /// that was not listed is still asked for.
+    @MainActor
+    func testNameFilterKeepsTheListsForTheSameInstruction() async throws {
+        let servers = CallsServers()
+        let (store, client) = try await openedStore(servers)
+        await store.showCalls(.callers)
+        XCTAssertEqual(store.callers.edges.count, 3)
+
+        store.functionFilterText = "hel"
+        await store.loadProjectFunctions()
+        await store.callsSyncTask?.value
+
+        XCTAssertNil(store.selectionFunction, "the filter hides the function of the selection")
+        XCTAssertEqual(store.selectedInstruction?.address, Self.helper)
+        XCTAssertEqual(store.callsFunctionStart, Self.helper)
+        XCTAssertEqual(store.callers.load, .loaded)
+        XCTAssertEqual(store.callers.edges.count, 3)
+        var requests = await client.callRequests
+        XCTAssertEqual(requests.count, 1)
+
+        await store.showCalls(.callees)
+        XCTAssertEqual(store.callees.load, .loaded)
+        XCTAssertEqual(store.callers.edges.count, 3)
+        requests = await client.callRequests
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests.last, ProjectCallsQuery(function: Self.helper, direction: .callees, limit: 200))
+    }
+
+    /// Under a name filter another selected instruction empties the lists.
+    @MainActor
+    func testNameFilterEmptiesTheListsForAnotherInstruction() async throws {
+        let servers = CallsServers()
+        let (store, _) = try await openedStore(servers)
+        await store.showCalls(.callers)
+        store.functionFilterText = "hel"
+        await store.loadProjectFunctions()
+        await store.callsSyncTask?.value
+        XCTAssertNil(store.selectionFunction)
+        XCTAssertEqual(store.callers.edges.count, 3)
+
+        let inside = try XCTUnwrap(store.disassembly?.instructions.first { $0.address == Self.middle })
+        XCTAssertTrue(store.selectInstruction(inside))
+        await store.callsSyncTask?.value
+
+        XCTAssertNil(store.callsFunctionStart)
+        XCTAssertEqual(store.callers, ProjectCalls())
+        XCTAssertEqual(store.callees, ProjectCalls())
+    }
+
+    /// Under a name filter the lists are emptied when the selection
+    /// disappears: a filter of the rows that shows none.
+    @MainActor
+    func testNameFilterEmptiesTheListsWhenTheSelectionDisappears() async throws {
+        let servers = CallsServers()
+        let (store, _) = try await openedStore(servers)
+        await store.showCalls(.callers)
+        store.functionFilterText = "hel"
+        await store.loadProjectFunctions()
+        await store.callsSyncTask?.value
+        XCTAssertEqual(store.callers.edges.count, 3)
+
+        store.instructionFilterText = "no such row"
+        await store.callsSyncTask?.value
+
+        XCTAssertNil(store.selectedInstruction)
+        XCTAssertNil(store.callsFunctionStart)
+        XCTAssertEqual(store.callers, ProjectCalls())
+        XCTAssertEqual(store.callees, ProjectCalls())
+    }
+
+    /// Selections in a row, across functions, send one request: for the
+    /// function of the last selection. The lists keep the older function
+    /// while the check waits.
+    @MainActor
+    func testQuickSelectionsAskOnceForTheLastFunction() async throws {
+        let servers = CallsServers()
+        let (store, client) = try await openedStore(servers)
+        await store.showCalls(.callers)
+        let gate = CallsDelayGate()
+        store.callsSyncDelay = { await gate.wait() }
+
+        let outside = try XCTUnwrap(store.disassembly?.instructions.first { $0.address == Self.other })
+        let home = try XCTUnwrap(store.disassembly?.instructions.first { $0.address == Self.helper })
+        XCTAssertTrue(store.selectInstruction(outside))
+        XCTAssertTrue(store.selectInstruction(home))
+        XCTAssertTrue(store.selectInstruction(outside))
+        let last = try XCTUnwrap(store.callsSyncTask)
+
+        let waiting = await callsWaitUntil { gate.waitingCount == 1 }
+        XCTAssertTrue(waiting, "only the newest check waits, the others were ended")
+        XCTAssertEqual(store.callsFunctionStart, Self.helper)
+        var requests = await client.callRequests
+        XCTAssertEqual(requests.count, 1, "nothing is asked while the check waits")
+
+        gate.releaseAll()
+        await last.value
+
+        XCTAssertEqual(store.callsFunctionStart, Self.other)
+        XCTAssertEqual(store.callers.load, .loaded)
+        XCTAssertEqual(store.callers.edges.map(\.name), ["helper"])
+        requests = await client.callRequests
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests.last, ProjectCallsQuery(function: Self.other, direction: .callers, limit: 200))
+    }
+
     // MARK: - Stale answers
 
     @MainActor
@@ -843,7 +1005,42 @@ private func callsRefusal(_ status: Int, _ code: String, _ message: String) -> D
     .httpStatus(status, DamselAPIErrorResponse(code: code, message: message, details: nil))
 }
 
+/// The annotation that the stand-in server stores for a rename.
+private func callsRename(_ address: UInt64, _ value: String) -> ProjectAnnotation {
+    ProjectAnnotation(
+        object: "function:" + AddressValue(address).requestString,
+        address: address,
+        kind: "rename",
+        value: value,
+        actor: "ui"
+    )
+}
+
 // MARK: - Stand-ins
+
+/// A wait that a test ends itself.
+@MainActor
+private final class CallsDelayGate {
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    var waitingCount: Int {
+        waiters.count
+    }
+
+    func wait() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            waiters.append(continuation)
+        }
+    }
+
+    func releaseAll() {
+        let released = waiters
+        waiters = []
+        for continuation in released {
+            continuation.resume()
+        }
+    }
+}
 
 /// Waits until `condition` holds, for about two seconds at most.
 private func callsWaitUntil(_ condition: @MainActor () async -> Bool) async -> Bool {
@@ -929,6 +1126,10 @@ private actor CallsClient: WorkbenchAPIClient {
     private var waiting = 0
     private var refusal: DamselClientError?
     private var nameSuffix = ""
+    /// The names that renames gave, and the renames Undo can take back,
+    /// the newest last.
+    private var renames: [UInt64: String] = [:]
+    private var renameHistory: [(address: UInt64, value: String, previous: String?)] = []
     private(set) var callRequests: [ProjectCallsQuery] = []
 
     init(projectId: String?) {
@@ -1019,6 +1220,28 @@ private actor CallsClient: WorkbenchAPIClient {
         return sampleCallsFunctions()
     }
 
+    func addProjectAnnotation(
+        projectId: String,
+        request payload: ProjectAnnotationRequest
+    ) async throws -> ProjectAnnotation {
+        try checkProject(projectId)
+        guard payload.kind == "rename", let address = AddressValue(text: payload.function)?.rawValue else {
+            throw callsRefusal(400, "invalid_args", "only renames of an address are known")
+        }
+        renameHistory.append((address: address, value: payload.value, previous: renames[address]))
+        renames[address] = payload.value
+        return callsRename(address, payload.value)
+    }
+
+    func undoProjectAnnotation(projectId: String) async throws -> ProjectAnnotation? {
+        try checkProject(projectId)
+        guard let last = renameHistory.popLast() else {
+            return nil
+        }
+        renames[last.address] = last.previous
+        return callsRename(last.address, last.value)
+    }
+
     func projectCallgraph(projectId: String, query: ProjectCallsQuery) async throws -> ProjectCallsResponse {
         callRequests.append(query)
         try checkProject(projectId)
@@ -1026,6 +1249,14 @@ private actor CallsClient: WorkbenchAPIClient {
             throw refusal
         }
         let all = callsSample(project: self.projectId, of: query.function, query.direction, suffix: nameSuffix)
+            .map { edge in
+                ProjectCallEdge(
+                    address: edge.address,
+                    name: renames[edge.address] ?? edge.name,
+                    calls: edge.calls,
+                    sites: edge.sites
+                )
+            }
         let rest = all.filter { edge in
             guard let after = query.after else {
                 return true
@@ -1034,7 +1265,7 @@ private actor CallsClient: WorkbenchAPIClient {
         }
         let page = Array(rest.prefix(query.limit))
         let next = rest.count > query.limit ? page.last?.address : nil
-        let name = sampleCallsFunctions().first { $0.address == query.function }?.name
+        let name = renames[query.function] ?? sampleCallsFunctions().first { $0.address == query.function }?.name
         let unresolved = query.direction == .callees && query.function == callsHelper ? 2 : 0
         let answer = ProjectCallsResponse(
             function: ProjectCallFunction(address: query.function, name: name),

@@ -9,6 +9,10 @@ enum ProjectCallList {
     /// How many edges one request adds to a list.
     static let pageSize = 200
 
+    /// How long the selection rests before the panel follows it to
+    /// another function.
+    static let syncDelayNanoseconds: UInt64 = 120_000_000
+
     static let needsProjectReason =
         "Open an analysed project first. Calls are read from a project."
     static let noFunctionText = "Select an instruction inside a function to list its calls."
