@@ -43,7 +43,7 @@ struct ControlPane: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Text(store.loadedImage?.fileName ?? "Drop Mach-O or choose file")
+                Text(store.loadedImage?.fileName ?? "Drop Mach-O or ELF, or choose file")
                     .font(.system(.headline, design: .monospaced))
                     .lineLimit(2)
                     .truncationMode(.middle)
@@ -71,7 +71,7 @@ struct ControlPane: View {
     }
 
     private var fileHeaderHelp: String {
-        store.selectedFileURL?.path ?? store.project?.id ?? "Open or drop a Mach-O binary"
+        store.selectedFileURL?.path ?? store.project?.id ?? "Open or drop a Mach-O or ELF binary"
     }
 
     private var targetSection: some View {

@@ -395,7 +395,12 @@ pub fn fingerprint_from_instructions(
 
     for (mnemonic, immediates) in instructions {
         let lower = mnemonic.to_ascii_lowercase();
-        if lower == "call" || lower == "bl" {
+        // Direct and indirect calls of x86_64 and arm64 (`blr` and its
+        // pointer-authenticated forms).
+        if matches!(
+            lower.as_str(),
+            "call" | "bl" | "blr" | "blraa" | "blraaz" | "blrab" | "blrabz"
+        ) {
             call_count += 1;
         }
         for value in immediates {
@@ -421,6 +426,17 @@ pub fn fingerprint_from_instructions(
 #[cfg(test)]
 mod instruction_tests {
     use super::*;
+
+    /// An indirect arm64 call is a call, as an x86_64 `call rax` is.
+    #[test]
+    fn indirect_arm64_calls_count() {
+        let instructions: Vec<(String, Vec<u64>)> =
+            ["bl", "blr", "blraa", "blraaz", "blrab", "blrabz", "br", "b"]
+                .iter()
+                .map(|mnemonic| (mnemonic.to_string(), vec![]))
+                .collect();
+        assert_eq!(fingerprint_from_instructions(&instructions).call_count, 6);
+    }
 
     #[test]
     fn extracts_constants_and_calls() {

@@ -192,7 +192,7 @@ final class MacListingTests: XCTestCase {
         )
         XCTAssertEqual(
             LocalFileValidator.message(for: directory),
-            "Choose a Mach-O file, not a folder: \(directory.lastPathComponent)"
+            "Choose a Mach-O or ELF file, not a folder: \(directory.lastPathComponent)"
         )
 
         let emptyFile = directory.appendingPathComponent("empty-binary")
@@ -203,7 +203,7 @@ final class MacListingTests: XCTestCase {
         try Data("not a Mach-O".utf8).write(to: textFile)
         XCTAssertEqual(
             LocalFileValidator.message(for: textFile),
-            "Selected file is not a Mach-O or universal binary: notes.txt"
+            "Selected file is not a Mach-O, universal or ELF64 binary: notes.txt"
         )
 
         let binary = directory.appendingPathComponent("fixture-binary")

@@ -1339,3 +1339,214 @@ fn search_without_strings_probes_the_target() {
         assert!(!searchable(target, mode, Some("function")), "{mode:?}");
     }
 }
+
+// ---------------------------------------------------------------------
+// Listings and an index that another process holds (issue #377).
+// ---------------------------------------------------------------------
+
+/// The longest one listing may take while another connection holds the
+/// index. Reading the facts takes well under a second; the limit is
+/// generous for a loaded host. Waiting for the lock takes ten minutes.
+const LOCK_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The four listings, one command each.
+fn four_listings() -> Vec<Vec<String>> {
+    vec![
+        args(&["functions"]),
+        args(&["xrefs", "--to", "0x100003f60"]),
+        args(&["strings"]),
+        args(&["search", "main"]),
+    ]
+}
+
+/// Runs a listing with `DAMSEL_NAV_INDEX` set to `mode` (`None`: not set)
+/// and kills it when it takes longer than `limit`. The answer is the
+/// process output, or a message naming the command that did not finish.
+fn run_limited(
+    project: &Path,
+    mode: Option<&str>,
+    listing: &[String],
+    limit: std::time::Duration,
+) -> Result<Output, String> {
+    use std::process::{Command as Process, Stdio};
+    let scratch = scratch_dir("limited");
+    let (out_path, err_path) = (scratch.join("stdout"), scratch.join("stderr"));
+    let mut command = Process::new(damsel().get_program());
+    match mode {
+        Some(mode) => command.env(NAV_INDEX, mode),
+        None => command.env_remove(NAV_INDEX),
+    };
+    let mut child = command
+        .arg(&listing[0])
+        .arg(project)
+        .args(&listing[1..])
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&out_path).unwrap())
+        .stderr(std::fs::File::create(&err_path).unwrap())
+        .spawn()
+        .expect("spawn damsel");
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for damsel") {
+            break status;
+        }
+        if started.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "{listing:?} with {NAV_INDEX}={mode:?} did not finish in {limit:?}; killed"
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    Ok(Output {
+        status,
+        stdout: std::fs::read(&out_path).unwrap(),
+        stderr: std::fs::read(&err_path).unwrap(),
+    })
+}
+
+/// A connection that keeps the index away from every other connection: it
+/// takes the file for itself (exclusive locking mode, as a process that
+/// switches the file to its journal mode or is stopped in the middle of
+/// work holds it) and keeps a transaction open until it is dropped.
+fn hold_index(project_dir: &Path) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(project_dir.join("nav.db")).unwrap();
+    conn.execute_batch(
+        "PRAGMA locking_mode = EXCLUSIVE;
+         BEGIN EXCLUSIVE;
+         SELECT count(*) FROM sqlite_master;",
+    )
+    .unwrap();
+    conn
+}
+
+/// A project with a fresh index and the output of the four listings
+/// from the facts, read while nobody holds a lock.
+fn fresh_index_and_facts_output() -> (ScratchDir, PathBuf, PathBuf, Vec<Output>) {
+    let dir = scratch_dir("lock-wait");
+    let target = analyzed_fixture(&dir, "arm64-symbolized");
+    let project_dir = project_dir_of(&target);
+    let listings = four_listings();
+    // The first listing builds the index if `analyze` did not.
+    run(&target, Mode::Unset, false, &listings[0]);
+    assert!(project_dir.join("nav.db").is_file(), "a fresh index");
+    let expected: Vec<Output> = listings
+        .iter()
+        .map(|listing| run(&target, Mode::Off, false, listing))
+        .collect();
+    for (listing, out) in listings.iter().zip(&expected) {
+        assert_eq!(out.status.code(), Some(0), "{listing:?}");
+        assert!(!out.stdout.is_empty(), "{listing:?}");
+    }
+    (dir, target, project_dir, expected)
+}
+
+/// With the index held by another connection a listing in `auto` reads
+/// the facts at once: the same bytes and exit status as `off`.
+#[test]
+fn listings_do_not_wait_behind_a_locked_index() {
+    let (_dir, target, project_dir, expected) = fresh_index_and_facts_output();
+    let _held = hold_index(&project_dir);
+    for mode in [None, Some("auto")] {
+        for (listing, want) in four_listings().iter().zip(&expected) {
+            let out =
+                run_limited(&target, mode, listing, LOCK_LIMIT).unwrap_or_else(|m| panic!("{m}"));
+            assert_eq!(
+                out.status.code(),
+                want.status.code(),
+                "{mode:?} {listing:?}"
+            );
+            assert_eq!(
+                text(&out.stdout),
+                text(&want.stdout),
+                "{mode:?} {listing:?}"
+            );
+            assert_eq!(text(&out.stderr), "", "{mode:?} {listing:?}");
+        }
+    }
+}
+
+/// In `require` the same held index is an error, reported at once as
+/// `store_error`, with nothing on stdout.
+#[test]
+fn require_mode_fails_fast_behind_a_locked_index() {
+    let (_dir, target, project_dir, _expected) = fresh_index_and_facts_output();
+    let _held = hold_index(&project_dir);
+    for listing in &four_listings() {
+        let out = run_limited(&target, Some("require"), listing, LOCK_LIMIT)
+            .unwrap_or_else(|m| panic!("{m}"));
+        assert_eq!(out.status.code(), Some(1), "{listing:?}");
+        assert_eq!(text(&out.stdout), "", "{listing:?}");
+        assert!(
+            text(&out.stderr).contains("store_error"),
+            "{listing:?}: {}",
+            text(&out.stderr)
+        );
+    }
+}
+
+/// Name, size and modification time of every file in `dir`.
+fn directory_state(dir: &Path) -> Vec<(String, u64, SystemTime)> {
+    let mut state: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let meta = entry.metadata().unwrap();
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                meta.len(),
+                meta.modified().unwrap(),
+            )
+        })
+        .collect();
+    state.sort();
+    state
+}
+
+/// While another connection builds the index (it holds the write lock of
+/// a stale index, or the whole file of a new one), a listing in `auto`
+/// reads the facts within the limit and neither builds a second index nor
+/// touches the files of the first.
+#[test]
+fn no_second_build_while_another_process_builds() {
+    let (_dir, target, project_dir, expected) = fresh_index_and_facts_output();
+    let nav_file = project_dir.join("nav.db");
+
+    for state in ["stale", "missing"] {
+        let builder = match state {
+            "stale" => {
+                let conn = rusqlite::Connection::open(&nav_file).unwrap();
+                conn.execute(
+                    "UPDATE nav_meta SET value = 'another state' WHERE key = 'key'",
+                    [],
+                )
+                .unwrap();
+                conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+                conn
+            }
+            _ => {
+                remove_index(&project_dir);
+                let conn = rusqlite::Connection::open(&nav_file).unwrap();
+                conn.execute_batch("BEGIN EXCLUSIVE; CREATE TABLE building (a);")
+                    .unwrap();
+                conn
+            }
+        };
+        let before = directory_state(&project_dir);
+        for (listing, want) in four_listings().iter().zip(&expected) {
+            let out = run_limited(&target, None, listing, LOCK_LIMIT)
+                .unwrap_or_else(|m| panic!("{state}: {m}"));
+            assert_eq!(out.status.code(), Some(0), "{state} {listing:?}");
+            assert_eq!(text(&out.stdout), text(&want.stdout), "{state} {listing:?}");
+            assert_eq!(text(&out.stderr), "", "{state} {listing:?}");
+        }
+        assert_eq!(
+            directory_state(&project_dir),
+            before,
+            "{state}: the listings changed the index files"
+        );
+        builder.execute_batch("ROLLBACK").unwrap();
+        drop(builder);
+    }
+}

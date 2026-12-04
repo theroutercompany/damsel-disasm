@@ -79,7 +79,7 @@ public struct ContentView: View {
                 Button(action: openFile) {
                     Label("Open Binary", systemImage: "folder")
                 }
-                .help("Open a Mach-O or universal binary")
+                .help("Open a Mach-O, universal or ELF64 binary")
 
                 Button {
                     activateDisassemblyAction()
@@ -324,8 +324,8 @@ public struct ContentView: View {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.title = "Open Mach-O Binary"
-        panel.message = "Choose an Apple Silicon Mach-O or universal binary for Damsel to inspect."
+        panel.title = "Open Binary"
+        panel.message = "Choose a Mach-O, universal or ELF64 binary for Damsel to inspect."
 
         guard panel.runModal() == .OK, let url = panel.url else {
             return

@@ -23,7 +23,8 @@ struct CommandPaletteView: View {
             instructions: store.visibleInstructions,
             analysis: store.disassembly?.analysis,
             bookmarks: store.bookmarks.items,
-            symbols: store.paletteSymbols(for: query)
+            symbols: store.paletteSymbols(for: query),
+            commands: store.keymap.descriptors
         ) { commandID in
             store.commandAvailability(for: commandID)
         }

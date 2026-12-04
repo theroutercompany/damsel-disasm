@@ -4083,11 +4083,9 @@ impl BinaryImage {
         if length == 0 {
             return None;
         }
-        let value = String::from_utf8_lossy(&data[..length]).into_owned();
-        let printable = value
-            .chars()
-            .all(|ch| ch.is_ascii_graphic() || ch == ' ' || ch == ':');
-        printable.then_some(value)
+        // A string cut off by `max_len` can end inside a character:
+        // the whole characters before the cut are its text.
+        crate::reader_string_cut(&data[..length], length == data.len()).map(str::to_string)
     }
 
     pub fn objc_selector_ref_at_address(&self, address: u64) -> Option<&ObjcPointerRef> {

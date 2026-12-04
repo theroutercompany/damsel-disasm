@@ -693,3 +693,39 @@ impl Nav {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 }
+
+impl Nav {
+    /// The function that starts last at or before `address`; of the
+    /// lowest source when several sources have one there.
+    pub fn function_at_or_before(&self, address: u64) -> Result<Option<NavFunction>, StoreError> {
+        // One seek on the primary key; the row comes from `function_at`.
+        let start: Option<i64> = self
+            .conn
+            .prepare_cached("SELECT max(addr) FROM nav_function WHERE addr <= ?1")?
+            .query_row([key_of(address)], |r| r.get(0))?;
+        match start {
+            Some(start) => self.function_at(address_of(start)),
+            None => Ok(None),
+        }
+    }
+
+    /// The string that starts last at or before `address`. The caller
+    /// decides whether its length reaches `address`.
+    pub fn string_at_or_before(&self, address: u64) -> Result<Option<NavString>, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT addr, encoding, len, class FROM nav_string
+                 WHERE addr <= ?1 ORDER BY addr DESC LIMIT 1",
+            )?
+            .query_row([key_of(address)], |r| {
+                Ok(NavString {
+                    address: address_of(r.get(0)?),
+                    encoding: r.get(1)?,
+                    len: r.get::<_, i64>(2)? as u64,
+                    class: r.get(3)?,
+                })
+            })
+            .optional()?)
+    }
+}

@@ -99,6 +99,15 @@ public struct DamselCommandShortcut: Equatable, Sendable {
             return "Escape"
         case "\u{8}", "\u{7f}":
             return "Delete"
+        // The arrow keys, which a keymap can give a command (MAC-F22).
+        case "\u{F700}":
+            return "Up Arrow"
+        case "\u{F701}":
+            return "Down Arrow"
+        case "\u{F702}":
+            return "Left Arrow"
+        case "\u{F703}":
+            return "Right Arrow"
         default:
             return keyEquivalent.uppercased()
         }
