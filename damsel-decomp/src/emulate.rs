@@ -70,14 +70,31 @@ impl Memory {
         self.written.insert(address, value);
     }
 
+    /// A multi-byte access does not wrap at 2^64: one that would run
+    /// past the top of the address space is refused, not continued at
+    /// address 0. A load returns `None` (an unreadable load); a store
+    /// writes no byte and returns an error, and the run ends as
+    /// unsupported.
     pub fn read_bytes(&self, address: u64, len: usize) -> Option<Vec<u8>> {
+        if let Some(last) = (len as u64).checked_sub(1) {
+            address.checked_add(last)?;
+        }
         (0..len).map(|i| self.read_u8(address + i as u64)).collect()
     }
 
-    pub fn write_bytes(&mut self, address: u64, bytes: &[u8]) {
+    pub fn write_bytes(&mut self, address: u64, bytes: &[u8]) -> Result<(), String> {
+        let crosses_the_top = (bytes.len() as u64)
+            .checked_sub(1)
+            .is_some_and(|last| address.checked_add(last).is_none());
+        if crosses_the_top {
+            return Err(format!(
+                "store past the top of the address space at {address:#x}"
+            ));
+        }
         for (i, byte) in bytes.iter().enumerate() {
             self.write_u8(address + i as u64, *byte);
         }
+        Ok(())
     }
 
     /// Written bytes (sorted) — the observable side effects.
@@ -266,8 +283,7 @@ impl Emulator {
                 self.memory.write_bytes(
                     address_value,
                     &value.to_le_bytes()[..access.emulated_bytes()],
-                );
-                Ok(())
+                )
             }
             IrStatement::Call { target, .. } => Err(format!("call not modeled: {target:?}")),
             IrStatement::Unknown { mnemonic, .. } => {
@@ -431,5 +447,124 @@ mod tests {
             emulator.run(&unknown),
             EmulationOutcome::Unsupported { .. }
         ));
+    }
+
+    #[test]
+    fn memory_access_ending_at_the_top_of_the_address_space_works() {
+        let top = 0xffff_ffff_ffff_fff8_u64;
+        let function = function_with(
+            vec![
+                IrStatement::Assign {
+                    destination: "x0".into(),
+                    expression: IrExpr::Value(IrValue::Const(0x0807_0605_0403_0201)),
+                },
+                IrStatement::Store {
+                    address: IrExpr::Value(IrValue::Const(top)),
+                    value: IrExpr::Value(IrValue::Register("x0".into())),
+                    access: Default::default(),
+                },
+                IrStatement::Load {
+                    destination: "x1".into(),
+                    address: IrExpr::Value(IrValue::Const(top)),
+                    access: Default::default(),
+                },
+            ],
+            IrTerminator::Return,
+        );
+        let mut emulator = Emulator::new(100);
+        let outcome = emulator.run(&function);
+        let EmulationOutcome::Returned { registers, .. } = outcome else {
+            panic!("expected return, got {outcome:?}");
+        };
+        assert_eq!(registers.get("x1"), Some(&0x0807_0605_0403_0201));
+        // The access ends exactly at the last address: it does not cross.
+        assert_eq!(emulator.memory.read_u8(u64::MAX), Some(8));
+        assert_eq!(emulator.memory.read_u8(0), None);
+        assert_eq!(emulator.memory.writes().len(), 8);
+    }
+
+    #[test]
+    fn store_crossing_the_top_of_the_address_space_is_refused() {
+        let top = 0xffff_ffff_ffff_fffc_u64;
+        let function = function_with(
+            vec![
+                IrStatement::Assign {
+                    destination: "x0".into(),
+                    expression: IrExpr::Value(IrValue::Const(0x0807_0605_0403_0201)),
+                },
+                IrStatement::Store {
+                    address: IrExpr::Value(IrValue::Const(top)),
+                    value: IrExpr::Value(IrValue::Register("x0".into())),
+                    access: Default::default(),
+                },
+            ],
+            IrTerminator::Return,
+        );
+        let mut emulator = Emulator::new(100);
+        // A byte mapped at 0 must stay as it was.
+        emulator.memory.write_u8(0, 0xaa);
+        let outcome = emulator.run(&function);
+        let EmulationOutcome::Unsupported { at_step, what } = outcome else {
+            panic!("expected unsupported, got {outcome:?}");
+        };
+        assert_eq!(at_step, 2);
+        assert!(what.contains("past the top of the address space"), "{what}");
+        for address in [0, 1, 2, 3, top, top + 3] {
+            let expected = (address == 0).then_some(0xaa);
+            assert_eq!(emulator.memory.read_u8(address), expected, "{address:#x}");
+        }
+        assert_eq!(emulator.memory.writes().len(), 1, "no byte was written");
+    }
+
+    #[test]
+    fn load_crossing_the_top_of_the_address_space_is_refused() {
+        let top = 0xffff_ffff_ffff_fffc_u64;
+        let function = function_with(
+            vec![
+                IrStatement::Assign {
+                    destination: "x0".into(),
+                    expression: IrExpr::Value(IrValue::Const(0x0403_0201)),
+                },
+                IrStatement::Store {
+                    address: IrExpr::Value(IrValue::Const(top)),
+                    value: IrExpr::Value(IrValue::Register("x0".into())),
+                    access: crate::ir::MemAccess::unsigned(4),
+                },
+                IrStatement::Load {
+                    destination: "x1".into(),
+                    address: IrExpr::Value(IrValue::Const(top)),
+                    access: Default::default(),
+                },
+            ],
+            IrTerminator::Return,
+        );
+        let mut emulator = Emulator::new(100);
+        // Bytes mapped at 0 must not show up in a load that starts at the top.
+        for address in 0..4 {
+            emulator.memory.write_u8(address, 0xaa);
+        }
+        let outcome = emulator.run(&function);
+        let EmulationOutcome::Unsupported { at_step, what } = outcome else {
+            panic!("expected unsupported, got {outcome:?}");
+        };
+        assert_eq!(at_step, 3);
+        assert!(what.contains("unmapped load"), "{what}");
+        assert_eq!(emulator.registers.get("x1"), None);
+        // The four-byte store that ends exactly at the top still worked.
+        assert_eq!(emulator.memory.read_bytes(top, 4), Some(vec![1, 2, 3, 4]));
+        assert_eq!(emulator.memory.read_bytes(top, 8), None);
+    }
+
+    #[test]
+    fn unmapped_read_at_the_top_of_the_address_space_is_none() {
+        let memory = Memory::empty();
+        assert_eq!(memory.read_bytes(0xffff_ffff_ffff_fffc, 8), None);
+        assert_eq!(memory.read_bytes(u64::MAX, 0), Some(vec![]));
+        let mut memory = Memory::empty();
+        assert_eq!(memory.write_bytes(u64::MAX, &[]), Ok(()));
+        assert_eq!(memory.write_bytes(u64::MAX, &[7]), Ok(()));
+        assert_eq!(memory.read_bytes(u64::MAX, 1), Some(vec![7]));
+        assert!(memory.write_bytes(u64::MAX, &[1, 2]).is_err());
+        assert_eq!(memory.writes().len(), 1);
     }
 }

@@ -20,6 +20,7 @@ pub(crate) mod name_filter;
 pub(crate) mod observe;
 pub(crate) mod observe_trace;
 pub(crate) mod refine;
+pub(crate) mod resolve;
 pub(crate) mod serve;
 pub(crate) mod summary;
 pub(crate) mod types;

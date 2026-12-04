@@ -122,7 +122,7 @@ fn emulator_reads_and_writes_the_access_width() {
     emulator.set_register("x0", 0x2000);
     emulator.set_register("w8", 0x1ff);
     // Bytes next to the target must survive a one-byte store.
-    emulator.memory.write_bytes(0x2000, &[0x11; 8]);
+    emulator.memory.write_bytes(0x2000, &[0x11; 8]).unwrap();
     let outcome = emulator.run(&function);
     let EmulationOutcome::Returned { registers, .. } = outcome else {
         panic!("{outcome:?}");
