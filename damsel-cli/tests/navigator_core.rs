@@ -6,8 +6,8 @@ use std::path::Path;
 
 use damsel_cli::navigator::command::{
     ColorMode, Command, FilterArg, FocusArg, MAX_LINE_BYTES, MarkArg, MarkSlot, PageDirection,
-    PaneName, SearchArg, Setting, SortKey, ViewTarget, XrefDirection, XrefKind, parse,
-    parse_palette,
+    PaneName, ParseErrorKind, SearchArg, Setting, SortKey, ViewTarget, XrefDirection, XrefKind,
+    parse, parse_palette,
 };
 use damsel_cli::navigator::keymap::{
     BindingTarget, EditAction, Key, KeyInput, KeyOutcome, KeySeq, Mode, Mods, default_bindings,
@@ -147,7 +147,6 @@ fn plain_commands() -> Vec<Command> {
         Command::Back,
         Command::Forward,
         Command::Follow(None),
-        Command::Follow(Some(0)),
         Command::Follow(Some(3)),
         Command::Follow(Some(u32::MAX)),
         Command::Filter(FilterArg::Clear),
@@ -179,7 +178,7 @@ fn plain_commands() -> Vec<Command> {
         Command::Quit,
         Command::Focus(FocusArg::Next),
         Command::Focus(FocusArg::Prev),
-        Command::Focus(FocusArg::Pane(PaneName::new("detail-2").expect("a pane"))),
+        Command::Focus(FocusArg::Pane(PaneName::new("side").expect("a pane"))),
         Command::View(ViewTarget::Toggle),
     ];
     out.extend(ViewKind::ALL.map(|v| Command::View(ViewTarget::Kind(v))));
@@ -229,8 +228,13 @@ fn plain_commands() -> Vec<Command> {
 /// Every command that takes free text, with `text` as the text.
 fn text_commands(text: &str) -> Vec<Command> {
     let t = || text.to_string();
+    // Empty text means nothing to a command, except a comment, which is how
+    // a comment is removed.
+    if text.is_empty() {
+        return vec![Command::Comment(Some(t()))];
+    }
     let mut out = vec![
-        Command::Goto(t()),
+        Command::Goto(Some(t())),
         Command::Filter(FilterArg::Text(t())),
         Command::Filter(FilterArg::Regex(t())),
         Command::Search(SearchArg::Forward(t())),
@@ -249,7 +253,7 @@ fn text_commands(text: &str) -> Vec<Command> {
         out.push(Command::Xrefs {
             direction,
             target: Some(t()),
-            kind: Some(kind("data-ref_2")),
+            kind: Some(kind("string_ref")),
         });
     }
     out
@@ -424,10 +428,11 @@ fn canonical_lines_for_plain_commands() {
         (Command::Filter(FilterArg::Clear), "filter clear"),
         (Command::Search(SearchArg::Prompt), "search"),
         (Command::Search(SearchArg::Next), "search next"),
-        (Command::Goto("main".into()), "goto main"),
-        (Command::Goto("0x1000 + 4".into()), "goto 0x1000 + 4"),
-        (Command::Goto(String::new()), "goto \"\""),
-        (Command::Goto("  pad ".into()), "goto \"  pad \""),
+        (Command::Goto(Some("main".into())), "goto main"),
+        (Command::Goto(Some("0x1000 + 4".into())), "goto 0x1000 + 4"),
+        (Command::Comment(Some(String::new())), "comment \"\""),
+        (Command::Goto(None), "goto"),
+        (Command::Goto(Some("  pad ".into())), "goto \"  pad \""),
         (Command::Comment(Some("fix #12".into())), "comment fix #12"),
         (Command::Rename(Some("a\"b".into())), "rename a\"b"),
         (Command::Rename(Some("\"b".into())), "rename \"\\\"b\""),
@@ -475,7 +480,7 @@ fn a_hash_after_the_command_word_is_text() {
     );
     assert_eq!(
         parse("goto #start"),
-        Ok(Some(Command::Goto("#start".into())))
+        Ok(Some(Command::Goto(Some("#start".into()))))
     );
 }
 
@@ -485,7 +490,7 @@ fn surrounding_blanks_and_a_line_end_are_not_part_of_the_command() {
     assert_eq!(parse("back\r\n"), Ok(Some(Command::Back)));
     assert_eq!(
         parse("goto   spaced   out  "),
-        Ok(Some(Command::Goto("spaced   out".into())))
+        Ok(Some(Command::Goto(Some("spaced   out".into()))))
     );
     assert_eq!(parse("down   10"), Ok(Some(Command::Down(Some(10)))));
 }
@@ -494,7 +499,7 @@ fn surrounding_blanks_and_a_line_end_are_not_part_of_the_command() {
 fn quoted_text_reads_its_escapes() {
     assert_eq!(
         parse(r#"goto "a\tb""#),
-        Ok(Some(Command::Goto("a\tb".into())))
+        Ok(Some(Command::Goto(Some("a\tb".into()))))
     );
     assert_eq!(
         parse(r#"goto "a \"b\" \\ c""#),
@@ -502,9 +507,12 @@ fn quoted_text_reads_its_escapes() {
     );
     assert_eq!(
         parse(r#"goto "\u{41}\u{1b}""#),
-        Ok(Some(Command::Goto("A\u{1b}".into())))
+        Ok(Some(Command::Goto(Some("A\u{1b}".into()))))
     );
-    assert_eq!(parse("goto \"x\"   "), Ok(Some(Command::Goto("x".into()))));
+    assert_eq!(
+        parse("goto \"x\"   "),
+        Ok(Some(Command::Goto(Some("x".into()))))
+    );
 }
 
 #[test]
@@ -513,15 +521,15 @@ fn a_bare_expression_is_a_command_only_in_the_palette() {
     assert!(parse("0x1000").is_err());
     assert_eq!(
         parse_palette("main"),
-        Ok(Some(Command::Goto("main".into())))
+        Ok(Some(Command::Goto(Some("main".into()))))
     );
     assert_eq!(
         parse_palette("  0x1000 + 4 "),
-        Ok(Some(Command::Goto("0x1000 + 4".into())))
+        Ok(Some(Command::Goto(Some("0x1000 + 4".into()))))
     );
     assert_eq!(
         parse_palette("_ZN3foo3barEv"),
-        Ok(Some(Command::Goto("_ZN3foo3barEv".into())))
+        Ok(Some(Command::Goto(Some("_ZN3foo3barEv".into()))))
     );
     assert_eq!(parse_palette("back"), Ok(Some(Command::Back)));
     assert_eq!(parse_palette("down 3"), Ok(Some(Command::Down(Some(3)))));
@@ -639,8 +647,8 @@ fn arbitrary_lines_never_panic() {
 #[test]
 fn ids_follow_the_command_spec() {
     let cases = [
-        (Command::Goto("main".into()), Some("navigate.goto")),
-        (Command::Goto("0x1000".into()), Some("navigate.goto")),
+        (Command::Goto(Some("main".into())), Some("navigate.goto")),
+        (Command::Goto(Some("0x1000".into())), Some("navigate.goto")),
         (Command::Back, Some("navigate.back")),
         (Command::Forward, Some("navigate.forward")),
         (
@@ -745,7 +753,7 @@ fn a_sign_is_not_part_of_a_number_or_a_character_code() {
     assert_eq!(parse("down 5"), Ok(Some(Command::Down(Some(5)))));
     assert_eq!(
         parse("goto \"\\u{41}\""),
-        Ok(Some(Command::Goto("A".into())))
+        Ok(Some(Command::Goto(Some("A".into()))))
     );
 }
 
@@ -753,7 +761,7 @@ fn a_sign_is_not_part_of_a_number_or_a_character_code() {
 fn a_character_code_has_at_most_six_digits() {
     assert_eq!(
         parse("goto \"\\u{000041}\""),
-        Ok(Some(Command::Goto("A".into())))
+        Ok(Some(Command::Goto(Some("A".into()))))
     );
     assert!(parse("goto \"\\u{0000041}\"").is_err());
     assert!(parse("goto \"\\u{00000041}\"").is_err());
@@ -779,15 +787,15 @@ fn a_text_after_a_quoted_xrefs_target_must_be_a_kind() {
 #[test]
 fn line_and_paragraph_separators_are_written_as_escapes() {
     assert_eq!(
-        Command::Goto("x\u{2028}y".into()).to_string(),
+        Command::Goto(Some("x\u{2028}y".into())).to_string(),
         "goto \"x\\u{2028}y\""
     );
     assert_eq!(
-        Command::Goto("x\u{2029}y".into()).to_string(),
+        Command::Goto(Some("x\u{2029}y".into())).to_string(),
         "goto \"x\\u{2029}y\""
     );
     assert_eq!(
-        Command::Goto("x\u{85}y".into()).to_string(),
+        Command::Goto(Some("x\u{85}y".into())).to_string(),
         "goto \"x\\u{85}y\""
     );
 }
@@ -889,7 +897,7 @@ fn every_command_has_its_expected_id() {
     ] {
         assert_eq!(command.id(), None, "{command}");
     }
-    let goto = Command::Goto("main".into());
+    let goto = Command::Goto(Some("main".into()));
     assert_eq!(goto.id(), Some("navigate.goto"));
 }
 
@@ -900,12 +908,42 @@ fn argument_words_are_checked() {
         assert!(MarkSlot::new(bad).is_none(), "{bad:?}");
     }
     assert_eq!(MarkSlot::new('k').map(MarkSlot::letter), Some('k'));
-    assert!(XrefKind::new("call").is_some());
-    for bad in ["", "a b", "a=b", "é", "\"x\""] {
+    for good in [
+        "call",
+        "tail_call",
+        "branch",
+        "indirect_call",
+        "indirect_branch",
+        "data",
+        "stub",
+        "import",
+        "import_binding",
+        "string_ref",
+    ] {
+        assert_eq!(
+            XrefKind::new(good).map(|k| k.as_str().to_string()),
+            Some(good.to_string())
+        );
+    }
+    for bad in [
+        "",
+        "a b",
+        "a=b",
+        "é",
+        "\"x\"",
+        "Call",
+        "calls",
+        "data-ref_2",
+    ] {
         assert!(XrefKind::new(bad).is_none(), "{bad:?}");
     }
-    assert!(PaneName::new("list").is_some());
-    for bad in ["", "next", "prev", "a b", "é"] {
+    for good in ["navigator", "main", "side"] {
+        assert_eq!(
+            PaneName::new(good).map(|p| p.as_str().to_string()),
+            Some(good.to_string())
+        );
+    }
+    for bad in ["", "next", "prev", "a b", "é", "list", "Main", "detail-2"] {
         assert!(PaneName::new(bad).is_none(), "{bad:?}");
     }
     assert_eq!(ViewKind::from_name("disasm"), Some(ViewKind::Disasm));
@@ -2232,9 +2270,12 @@ fn the_navigator_module_does_no_io() {
     checked.sort();
     for expected in [
         "command.rs",
+        "effect.rs",
         "keymap.rs",
         "location.rs",
         "mod.rs",
+        "reducer.rs",
+        "state.rs",
         "text.rs",
     ] {
         assert!(
@@ -2242,4 +2283,220 @@ fn the_navigator_module_does_no_io() {
             "{expected} is missing: {checked:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------
+// Review points of the first change: what the parser refuses
+
+#[test]
+fn a_parse_error_says_which_kind_of_error_it_is() {
+    let kind_of = |line: &str| parse(line).expect_err(line).kind();
+    assert_eq!(kind_of("frobnicate"), ParseErrorKind::UnknownCommand);
+    assert_eq!(kind_of("frobnicate main"), ParseErrorKind::UnknownCommand);
+    assert_eq!(kind_of("down x"), ParseErrorKind::BadArgument);
+    assert_eq!(kind_of("view nowhere"), ParseErrorKind::BadArgument);
+    assert_eq!(kind_of("back now"), ParseErrorKind::BadArgument);
+    assert_eq!(kind_of("goto \"open"), ParseErrorKind::BadArgument);
+    assert_eq!(kind_of("goto a\nb"), ParseErrorKind::BadArgument);
+    assert_eq!(
+        kind_of(&format!("goto {}", "a".repeat(MAX_LINE_BYTES))),
+        ParseErrorKind::LineTooLong
+    );
+    // A bare word is an unknown command to `parse` and a `goto` to the
+    // palette, which has no error of that kind.
+    assert!(parse_palette("frobnicate").is_ok());
+    assert_eq!(
+        parse_palette("set nothing").expect_err("bad").kind(),
+        ParseErrorKind::BadArgument
+    );
+}
+
+#[test]
+fn a_count_of_zero_is_refused_where_it_means_nothing() {
+    for line in ["down 0", "up 0", "follow 0", "print lines 0"] {
+        let error = parse(line).expect_err(line);
+        assert_eq!(error.kind(), ParseErrorKind::BadArgument, "{line}");
+        assert_eq!(
+            error.expected(),
+            "a whole number from 1 to 4294967295",
+            "{line}"
+        );
+    }
+    assert_eq!(parse("down 1"), Ok(Some(Command::Down(Some(1)))));
+    assert_eq!(parse("follow 1"), Ok(Some(Command::Follow(Some(1)))));
+    assert_eq!(
+        parse("print lines 4294967295"),
+        Ok(Some(Command::Print {
+            lines: Some(u32::MAX)
+        }))
+    );
+    assert!(parse("down 4294967296").is_err());
+}
+
+#[test]
+fn empty_quoted_text_is_refused_where_it_means_nothing() {
+    for line in [
+        "goto \"\"",
+        "filter \"\"",
+        "filter regex \"\"",
+        "search forward \"\"",
+        "search backward \"\"",
+        "rename \"\"",
+        "tag \"\"",
+        "inspect \"\"",
+        "xrefs to \"\"",
+        "xrefs from \"\" kind=call",
+    ] {
+        let error = parse(line).expect_err(line);
+        assert_eq!(error.kind(), ParseErrorKind::BadArgument, "{line}");
+    }
+    // An empty comment removes the comment.
+    assert_eq!(
+        parse("comment \"\""),
+        Ok(Some(Command::Comment(Some(String::new()))))
+    );
+    // Quoted text with only blanks is text.
+    assert_eq!(
+        parse("goto \" \""),
+        Ok(Some(Command::Goto(Some(" ".to_string()))))
+    );
+}
+
+#[test]
+fn goto_without_an_address_asks_for_one() {
+    assert_eq!(parse("goto"), Ok(Some(Command::Goto(None))));
+    assert_eq!(Command::Goto(None).to_string(), "goto");
+    assert_eq!(Command::Goto(None).id(), Some("navigate.goto"));
+    assert_eq!(parse_palette("goto"), Ok(Some(Command::Goto(None))));
+}
+
+#[test]
+fn a_pane_or_a_kind_that_is_not_in_the_set_is_refused_at_parse_time() {
+    for line in ["focus detail", "focus list", "focus Main"] {
+        let error = parse(line).expect_err(line);
+        assert_eq!(error.kind(), ParseErrorKind::BadArgument, "{line}");
+        assert_eq!(
+            error.expected(),
+            "next, prev, navigator, main or side",
+            "{line}"
+        );
+    }
+    assert!(parse("focus side").is_ok());
+    for line in ["xrefs to main kind=nonsense", "xrefs to kind=Call"] {
+        let error = parse(line).expect_err(line);
+        assert_eq!(error.kind(), ParseErrorKind::BadArgument, "{line}");
+    }
+    assert!(parse("xrefs to main kind=tail_call").is_ok());
+}
+
+// ---------------------------------------------------------------------
+// Review points of the first change: the history
+
+#[test]
+fn the_cursor_can_leave_its_function_without_a_push() {
+    let mut history = History::new(loc(0x1000, 0x1004));
+    history.jump(loc(0x2000, 0x2000));
+    history.replace_current(Some(0x3000), 0x3010);
+    assert_eq!(*history.current(), loc(0x3000, 0x3010));
+    assert_eq!(history.back_len(), 1);
+    history.replace_current(None, 0x40);
+    assert_eq!(history.current().function, None);
+    assert_eq!(history.current().address, 0x40);
+    assert_eq!(history.current().view, loc(0, 0).view);
+    // The stacks are as they were: back returns to the place before.
+    assert_eq!(history.back().copied(), Ok(loc(0x1000, 0x1004)));
+    assert_eq!(history.forward().map(|l| l.address), Ok(0x40));
+}
+
+#[test]
+fn replacing_the_current_place_keeps_the_forward_stack() {
+    let mut history = History::new(loc(1, 1));
+    history.jump(loc(2, 2));
+    assert!(history.back().is_ok());
+    history.replace_current(Some(9), 9);
+    assert_eq!(history.forward_len(), 1);
+}
+
+// ---------------------------------------------------------------------
+// Review points of the first change: one outcome per key
+
+#[test]
+fn a_key_in_a_text_mode_has_one_outcome_including_the_editing_steps() {
+    let expected = [
+        (KeyInput::plain(Key::Enter), EditAction::Submit),
+        (KeyInput::ctrl('u'), EditAction::Clear),
+        (KeyInput::plain(Key::Left), EditAction::CursorLeft),
+        (KeyInput::plain(Key::Right), EditAction::CursorRight),
+        (KeyInput::plain(Key::Home), EditAction::CursorHome),
+        (KeyInput::plain(Key::End), EditAction::CursorEnd),
+        (KeyInput::plain(Key::Backspace), EditAction::DeleteBefore),
+        (KeyInput::plain(Key::Delete), EditAction::DeleteAt),
+    ];
+    for mode in [Mode::Prompt, Mode::Search, Mode::Palette] {
+        for (key, action) in expected {
+            let mut seq = KeySeq::default();
+            assert_eq!(
+                translate(&mut seq, mode, key),
+                KeyOutcome::Edit(action),
+                "{mode:?} {key:?}"
+            );
+            assert_eq!(edit_action(mode, key), Some(action));
+        }
+    }
+    let mut seq = KeySeq::default();
+    assert_eq!(
+        translate(&mut seq, Mode::Palette, KeyInput::plain(Key::Down)),
+        KeyOutcome::Edit(EditAction::SelectNext)
+    );
+    assert_eq!(
+        translate(&mut seq, Mode::Palette, KeyInput::plain(Key::Tab)),
+        KeyOutcome::Edit(EditAction::NextCategory)
+    );
+    // Esc stays a command and plain characters are text, not outcomes.
+    assert_eq!(
+        translate(&mut seq, Mode::Prompt, KeyInput::plain(Key::Esc)),
+        KeyOutcome::Command(Command::Cancel)
+    );
+    assert_eq!(
+        translate(&mut seq, Mode::Prompt, KeyInput::ch('x')),
+        KeyOutcome::Unbound
+    );
+}
+
+#[test]
+fn the_delete_key_is_not_bound_in_the_normal_mode() {
+    let mut seq = KeySeq::default();
+    assert_eq!(
+        translate(&mut seq, Mode::Normal, KeyInput::plain(Key::Delete)),
+        KeyOutcome::Unbound
+    );
+    // Backspace keeps meaning `back` there.
+    assert_eq!(
+        translate(&mut seq, Mode::Normal, KeyInput::plain(Key::Backspace)),
+        KeyOutcome::Command(Command::Back)
+    );
+}
+
+#[test]
+fn the_editing_steps_are_in_the_table_and_the_help_text() {
+    let bindings = default_bindings();
+    for action in [EditAction::DeleteBefore, EditAction::DeleteAt] {
+        for mode in [Mode::Prompt, Mode::Search, Mode::Palette] {
+            assert!(
+                bindings
+                    .iter()
+                    .any(|b| b.mode == mode && b.target == BindingTarget::Edit(action)),
+                "{mode:?} {action:?}"
+            );
+        }
+    }
+    let help = help_lines().join("\n");
+    assert!(
+        help.contains("delete the character before the text cursor"),
+        "{help}"
+    );
+    assert!(
+        help.contains("delete the character at the text cursor"),
+        "{help}"
+    );
 }
