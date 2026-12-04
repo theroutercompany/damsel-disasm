@@ -47,9 +47,10 @@ impl FunctionSummary {
     }
 }
 
+/// The address in a `function:` object key, by the rule the navigation
+/// index reads keys with, so that both list the same functions.
 fn parse_function_address(object_key: &str) -> Option<u64> {
-    let hex = object_key.trim_start_matches("0x");
-    u64::from_str_radix(hex, 16).ok()
+    crate::nav::parse_address(object_key)
 }
 
 fn seed_tag(payload: &str) -> &str {
