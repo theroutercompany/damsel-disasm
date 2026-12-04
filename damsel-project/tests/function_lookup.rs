@@ -48,6 +48,32 @@ fn bound(store: &mut StoreHandle, source: i64, address: u64, end: u64) {
     );
 }
 
+/// A project with two sources and no facts.
+fn empty_project(dir: &Path) -> (StoreHandle, i64, i64) {
+    let db = dir.join("p.damsel").join("project.db");
+    let meta = AnalysisProjectMeta {
+        project_id: ProjectId::new("01a183ce-ed53-743d-bec2-6451f8ed4bc9"),
+        name: "function-lookup-fixture".to_string(),
+        analyzer_version: "0.1.0".to_string(),
+    };
+    let mut store = open_store(&db, Create::New, &meta).unwrap();
+    let source = |store: &mut StoreHandle, label: &str| {
+        store
+            .add_source(SourceRecord {
+                source_id: 0,
+                kind: AnalysisSourceKind::MachOImage,
+                label: Some(label.to_string()),
+                content_hash: Some(label.to_string()),
+                parent_source_id: None,
+                address_spaces: vec![AddressSpaceId::new(damsel_project::names::IMAGE_VMADDR)],
+            })
+            .unwrap()
+    };
+    let one = source(&mut store, "one");
+    let two = source(&mut store, "two");
+    (store, one, two)
+}
+
 /// Two sources.
 ///
 /// - `0x10` is the first function, named; `HIGH` and `u64::MAX` are the
@@ -70,27 +96,7 @@ fn bound(store: &mut StoreHandle, source: i64, address: u64, end: u64) {
 ///   is the old one. `0x1e00` has a different symbol in each source and a
 ///   rename on the first source's function.
 fn project(dir: &Path) -> StoreHandle {
-    let db = dir.join("p.damsel").join("project.db");
-    let meta = AnalysisProjectMeta {
-        project_id: ProjectId::new("01a183ce-ed53-743d-bec2-6451f8ed4bc9"),
-        name: "function-lookup-fixture".to_string(),
-        analyzer_version: "0.1.0".to_string(),
-    };
-    let mut store = open_store(&db, Create::New, &meta).unwrap();
-    let source = |store: &mut StoreHandle, label: &str| {
-        store
-            .add_source(SourceRecord {
-                source_id: 0,
-                kind: AnalysisSourceKind::MachOImage,
-                label: Some(label.to_string()),
-                content_hash: Some(label.to_string()),
-                parent_source_id: None,
-                address_spaces: vec![AddressSpaceId::new(damsel_project::names::IMAGE_VMADDR)],
-            })
-            .unwrap()
-    };
-    let one = source(&mut store, "one");
-    let two = source(&mut store, "two");
+    let (mut store, one, two) = empty_project(dir);
     store.begin_batch().unwrap();
 
     symbol(&mut store, one, 0x10, "_first");
@@ -496,4 +502,285 @@ fn a_name_nobody_has_does_not_read_the_summaries_from_a_fresh_index() {
     assert!(!lookup.is_indexed());
     lookup.symbol_named_addresses("_nothing").unwrap();
     assert!(lookup.loaded_summaries());
+}
+
+fn rename_key(store: &mut StoreHandle, key: &str, name: &str) {
+    put_annotation(
+        store,
+        &ObjectId::new("function", key),
+        AnnotationKind::Rename,
+        name,
+        "tester",
+    )
+    .unwrap();
+}
+
+/// `check` on the facts, on a built index, and on that index after
+/// `change` patched it; the index must be fresh each time it is read.
+fn check_in_every_state(
+    dir: &Path,
+    mut store: StoreHandle,
+    change: impl FnOnce(&mut StoreHandle),
+) -> StoreHandle {
+    assert!(check(&store, false) > 20);
+    drop(nav::rebuild(&store).unwrap());
+    assert!(nav::open_fresh(&store).unwrap().is_ok());
+    assert!(check(&store, true) > 20);
+    change(&mut store);
+    assert!(
+        nav::open_fresh(&store).unwrap().is_ok(),
+        "the change patches the index"
+    );
+    assert!(check(&store, true) > 20);
+    // And the facts of the changed state, with no index.
+    std::fs::remove_file(dir.join("p.damsel").join(nav::NAV_FILE)).unwrap();
+    assert!(check(&store, false) > 20);
+    store
+}
+
+#[test]
+fn addresses_under_another_spelling_answer_what_the_summaries_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, one, two) = empty_project(dir.path());
+    store.begin_batch().unwrap();
+    symbol(&mut store, one, 0x10, "_first");
+    // The same address as `0x1300` and `0x1e00`, spelled otherwise.
+    put(
+        &mut store,
+        one,
+        "function:0x00001300",
+        "seed",
+        "symbol_table|name=_padded|size=0",
+    );
+    put(
+        &mut store,
+        one,
+        "function:0x1E00",
+        "seed",
+        "symbol_table|name=_upper|size=0",
+    );
+    put(
+        &mut store,
+        two,
+        "function:0x1E00",
+        "seed",
+        "symbol_table|name=_upper_two|size=0",
+    );
+    symbol(&mut store, one, 0x1400, "_usual");
+    symbol(&mut store, one, 0x1500, "_usual");
+    store.commit_batch().unwrap();
+    rename(&mut store, 0x1400, "_usual_renamed");
+    rename_key(&mut store, "0x00001300", "_padded_renamed");
+
+    let summaries = function_summaries(&store).unwrap();
+    assert!(
+        summaries
+            .iter()
+            .any(|function| function.symbol_name.as_deref() == Some("_padded"))
+    );
+    drop(nav::rebuild(&store).unwrap());
+    assert!(
+        nav::open_fresh(&store)
+            .unwrap()
+            .unwrap()
+            .other_spellings()
+            .unwrap()
+    );
+    assert!(check(&store, true) > 50);
+    let lookup = FunctionLookup::open(&store).unwrap();
+    assert_eq!(
+        lookup.symbol_named_addresses("_usual").unwrap(),
+        vec![0x1400, 0x1500]
+    );
+    drop(lookup);
+
+    // A project with other spellings is not patched: a rename leaves the
+    // index stale and the facts answer, until it is built again.
+    rename(&mut store, 0x1500, "_usual_two");
+    assert_eq!(
+        nav::open_fresh(&store).unwrap().err(),
+        Some(NotReady::Stale)
+    );
+    assert!(check(&store, false) > 50);
+    drop(nav::rebuild(&store).unwrap());
+    assert!(
+        nav::open_fresh(&store)
+            .unwrap()
+            .unwrap()
+            .other_spellings()
+            .unwrap()
+    );
+    assert!(check(&store, true) > 50);
+}
+
+#[test]
+fn more_than_a_page_of_functions_with_one_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, one, two) = empty_project(dir.path());
+    store.begin_batch().unwrap();
+    const COUNT: u64 = 150;
+    for i in 0..COUNT {
+        let address = 0x1_0000 + i * 0x10;
+        if i % 10 == 0 {
+            // The lowest source has another name: the function of the
+            // second source with the name does not count.
+            symbol(&mut store, one, address, "_solo");
+            symbol(&mut store, two, address, "_many");
+        } else {
+            symbol(&mut store, one, address, "_many");
+            if i % 3 == 0 {
+                symbol(&mut store, two, address, "_many");
+            }
+        }
+    }
+    store.commit_batch().unwrap();
+    // Some are renamed away and some are renamed to the name.
+    for i in (0..COUNT).filter(|i| i % 7 == 0) {
+        rename(&mut store, 0x1_0000 + i * 0x10, "_other");
+    }
+    for i in (0..COUNT).filter(|i| i % 11 == 3) {
+        rename(&mut store, 0x1_0000 + i * 0x10, "_many");
+    }
+    let store = check_in_every_state(dir.path(), store, |store| {
+        rename(store, 0x1_0000 + 5 * 0x10, "_many");
+        rename(store, 0x1_0000 + 14 * 0x10, "_other");
+    });
+    // The fixture spans pages of the lookups.
+    let lookup = FunctionLookup::open(&store).unwrap();
+    assert!(lookup.named_addresses("_many").unwrap().len() > 64);
+    assert!(lookup.symbol_named_addresses("_many").unwrap().len() > 64);
+    assert!(lookup.named_addresses("_other").unwrap().len() > 10);
+}
+
+#[test]
+fn functions_at_the_ends_of_the_address_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, one, two) = empty_project(dir.path());
+    store.begin_batch().unwrap();
+    symbol(&mut store, one, 0, "_zero");
+    symbol(&mut store, two, 0, "_zero_two");
+    symbol(&mut store, two, 0x100, "_middle");
+    symbol(&mut store, one, u64::MAX, "_top");
+    symbol(&mut store, two, u64::MAX, "_top_two");
+    store.commit_batch().unwrap();
+    rename(&mut store, u64::MAX, "_top_renamed");
+    let store = check_in_every_state(dir.path(), store, |store| {
+        rename(store, 0, "_zero_renamed");
+        rename(store, 0x100, "_middle_renamed");
+    });
+    let lookup = FunctionLookup::open(&store).unwrap();
+    assert!(!lookup.is_indexed());
+    assert_eq!(lookup.at_or_before(0).unwrap().unwrap().address, 0);
+    assert_eq!(lookup.first_named("_zero_renamed").unwrap(), Some(0));
+    assert_eq!(lookup.symbol_named_addresses("_zero").unwrap(), vec![0]);
+    assert_eq!(
+        lookup.symbol_named_addresses("_top").unwrap(),
+        vec![u64::MAX]
+    );
+    assert_eq!(lookup.next_named_start_after(0).unwrap(), Some(0x100));
+    assert_eq!(lookup.next_named_start_after(u64::MAX).unwrap(), None);
+}
+
+#[test]
+fn undo_and_remove_of_a_rename_patch_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = project(dir.path());
+    drop(nav::rebuild(&store).unwrap());
+    assert!(check(&store, true) > 100);
+
+    // A rename, then its undo.
+    rename(&mut store, 0x1000, "Renamed_Later");
+    assert!(check(&store, true) > 100);
+    let lookup = FunctionLookup::open(&store).unwrap();
+    assert_eq!(lookup.first_named("Renamed_Later").unwrap(), Some(0x1000));
+    drop(lookup);
+    let undone = damsel_project::undo_last_annotation(&mut store, "tester")
+        .unwrap()
+        .unwrap();
+    assert_eq!(undone.value, "Renamed_Later");
+    assert!(nav::open_fresh(&store).unwrap().is_ok());
+    assert!(check(&store, true) > 100);
+    let lookup = FunctionLookup::open(&store).unwrap();
+    assert_eq!(lookup.first_named("Renamed_Later").unwrap(), None);
+    assert_eq!(lookup.first_named("_alpha").unwrap(), Some(0x1000));
+    drop(lookup);
+
+    // The removal of a rename of the fixture: the symbol name is the name
+    // again.
+    assert!(
+        damsel_project::remove_annotation(
+            &mut store,
+            &ObjectId::parse("function:0x1600").unwrap(),
+            AnnotationKind::Rename,
+            "Renamed_By_Hand",
+            "tester",
+        )
+        .unwrap()
+    );
+    assert!(nav::open_fresh(&store).unwrap().is_ok());
+    assert!(check(&store, true) > 100);
+    let lookup = FunctionLookup::open(&store).unwrap();
+    assert_eq!(lookup.named_addresses("_orig").unwrap(), vec![0x1600]);
+    assert_eq!(
+        lookup.named_addresses("Renamed_By_Hand").unwrap(),
+        Vec::<u64>::new()
+    );
+    drop(lookup);
+
+    // Every other rename undone, newest first, each step checked.
+    while damsel_project::undo_last_annotation(&mut store, "tester")
+        .unwrap()
+        .is_some()
+    {
+        assert!(nav::open_fresh(&store).unwrap().is_ok());
+        assert!(check(&store, true) > 100);
+    }
+    let lookup = FunctionLookup::open(&store).unwrap();
+    assert_eq!(
+        lookup.symbol_named_addresses("_clash").unwrap(),
+        vec![0x1b00, 0x1c00]
+    );
+    assert_eq!(
+        lookup.named_addresses("_clash").unwrap(),
+        vec![0x1b00, 0x1c00]
+    );
+}
+
+#[test]
+fn two_renames_at_one_address_one_per_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, one, two) = empty_project(dir.path());
+    store.begin_batch().unwrap();
+    symbol(&mut store, two, 0x2000, "_two_sym");
+    symbol(&mut store, one, 0x3000, "_plain");
+    store.commit_batch().unwrap();
+    // The rename lands on the source that has the object: the second.
+    rename(&mut store, 0x2000, "Renamed_Two");
+    // Then the first source gets a function there, and its own rename.
+    store.begin_batch().unwrap();
+    symbol(&mut store, one, 0x2000, "_one_sym");
+    store.commit_batch().unwrap();
+    rename(&mut store, 0x2000, "Renamed_One");
+
+    let summaries = function_summaries(&store).unwrap();
+    let name_at = |source: i64| {
+        summaries
+            .iter()
+            .find(|f| f.address == 0x2000 && f.source_id == source)
+            .map(|f| (f.name.clone(), f.symbol_name.clone()))
+    };
+    assert_eq!(
+        name_at(one),
+        Some((Some("Renamed_One".into()), Some("_one_sym".into())))
+    );
+    assert_eq!(
+        name_at(two),
+        Some((Some("Renamed_Two".into()), Some("_two_sym".into())))
+    );
+    let store = check_in_every_state(dir.path(), store, |store| {
+        rename(store, 0x3000, "_plain_renamed");
+        rename(store, 0x2000, "Renamed_Again");
+    });
+    let lookup = FunctionLookup::open(&store).unwrap();
+    assert_eq!(lookup.first_named("Renamed_Again").unwrap(), Some(0x2000));
 }
