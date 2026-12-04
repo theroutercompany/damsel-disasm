@@ -220,7 +220,7 @@ fn rename_statement(
         IrStatement::Assign {
             destination,
             expression,
-            ..
+            site,
         } => {
             let version = versions.entry(destination.clone()).or_insert(0);
             *version += 1;
@@ -228,14 +228,14 @@ fn rename_statement(
             IrStatement::Assign {
                 destination: renamed_dest,
                 expression: rename_expr(expression, versions, false),
-                site: 0,
+                site: *site,
             }
         }
         IrStatement::Load {
             destination,
             address,
             access,
-            ..
+            site,
         } => {
             let version = versions.entry(destination.clone()).or_insert(0);
             *version += 1;
@@ -244,19 +244,19 @@ fn rename_statement(
                 destination: renamed_dest,
                 address: rename_expr(address, versions, false),
                 access: *access,
-                site: 0,
+                site: *site,
             }
         }
         IrStatement::Store {
             address,
             value,
             access,
-            ..
+            site,
         } => IrStatement::Store {
             address: rename_expr(address, versions, false),
             value: rename_expr(value, versions, false),
             access: *access,
-            site: 0,
+            site: *site,
         },
         other => other.clone(),
     }
