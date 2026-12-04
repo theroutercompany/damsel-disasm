@@ -369,6 +369,52 @@ fn a_written_page_of_a_shared_file_made_executable_in_a_second_mapping_raises_it
 }
 
 #[test]
+fn a_page_written_through_one_mapping_and_run_through_the_other_raises_its_alarm_in_any_order() {
+    // The second mapping is made first, while no page was ever
+    // writable. Then a page is written through one of the two and made
+    // executable in the other: what is written through one is in both.
+    for (written_at, run_at) in [(A, B), (B, A)] {
+        let mut log = Log::new();
+        log.call(&format!(
+            "mmap(NULL, 8192, PROT_READ, MAP_SHARED, 3</tmp/f>, 0) = {A:#x}"
+        ));
+        second_mapping(&mut log, A, 8192, B);
+        log.protect(written_at + 0x1000, 4096, RW);
+        log.protect(written_at + 0x1000, 4096, R);
+        let flip = log.protect(run_at + 0x1000, 4096, RX);
+        let report = log.report();
+        assert_eq!(
+            kinds(&report),
+            [["writable_to_executable"]],
+            "written at {written_at:#x}, run at {run_at:#x}"
+        );
+        assert_eq!(report["alarms"][0]["event"], flip);
+    }
+}
+
+#[test]
+fn a_trace_with_a_second_mapping_says_that_its_pages_count_as_written() {
+    let mut log = Log::new();
+    log.call(&format!(
+        "mmap(NULL, 8192, PROT_READ, MAP_SHARED, 3</tmp/f>, 0) = {A:#x}"
+    ));
+    let second = second_mapping(&mut log, A, 8192, B);
+    let report = log.report();
+    assert!(
+        has_note(
+            &report,
+            &format!("1 calls made a second mapping of shared pages (the first is event {second})")
+        ),
+        "{:?}",
+        notes(&report)
+    );
+    // And a trace with none does not.
+    let mut log = Log::new();
+    log.map(1, RW, A);
+    assert!(!has_note(&log.report(), "second mapping"));
+}
+
+#[test]
 fn a_second_mapping_has_one_protection_and_the_history_of_each_page() {
     // The kernel makes the second mapping one area with the protection
     // of the area at the old address (checked on Linux 6.18: `r--s` for
