@@ -76,6 +76,7 @@ Commands:
   type           Declare and list user struct types (applied in pseudocode)
   refine         Model-refine function names from context (provenance-tagged, undoable)
   query          Query the call graph: paths, reachability, callers/callees
+  callgraph      Export the neighbourhood of a function in the call graph (edges, JSON, DOT)
   match          Match functions across two analyzed projects and transfer annotations
   timeline       Version timeline: chain diffs across N analyzed builds
   diff           Diff two analyzed projects (function-level, Wave 7)
@@ -126,7 +127,7 @@ For more information, try '--help'.
 $ damsel-cli --pretty
 MissingSubcommand, exit code 2
 error: 'damsel-cli' requires a subcommand but one was not provided
-  [subcommands: doctor, info, sections, symbols, imports, relocs, dyld, slices, kernelcache, codesign, headers, swift, objc, disasm, ui, analyze, project, index, functions, recon, identify, corpus-export, trace, frida, debug, emulate, type, refine, query, match, timeline, diff, serve, batch, decompile, summary, search, annotate, strings, xrefs, cache, observe, resolve, at, inspect, help]
+  [subcommands: doctor, info, sections, symbols, imports, relocs, dyld, slices, kernelcache, codesign, headers, swift, objc, disasm, ui, analyze, project, index, functions, recon, identify, corpus-export, trace, frida, debug, emulate, type, refine, query, callgraph, match, timeline, diff, serve, batch, decompile, summary, search, annotate, strings, xrefs, cache, observe, resolve, at, inspect, help]
 
 Usage: damsel-cli [OPTIONS] <COMMAND>
 
@@ -3263,6 +3264,9 @@ Cli {
         from: None,
         to: None,
         callers_of: None,
+        callees_of: None,
+        depth: None,
+        max_nodes: None,
         taint_from: None,
         taint_to: None,
     },
@@ -3283,12 +3287,38 @@ Cli {
         callers_of: Some(
             "callee",
         ),
+        callees_of: None,
+        depth: None,
+        max_nodes: None,
         taint_from: Some(
             "tainted",
         ),
         taint_to: Some(
             "reached",
         ),
+    },
+}
+
+$ damsel-cli query project --callees-of caller --depth 3 --max-nodes 50
+Cli {
+    format: Text,
+    pretty: false,
+    command: Query {
+        project: "project",
+        from: None,
+        to: None,
+        callers_of: None,
+        callees_of: Some(
+            "caller",
+        ),
+        depth: Some(
+            3,
+        ),
+        max_nodes: Some(
+            50,
+        ),
+        taint_from: None,
+        taint_to: None,
     },
 }
 
@@ -3316,6 +3346,145 @@ UnknownArgument, exit code 2
 error: unexpected argument 'extra' found
 
 Usage: damsel-cli query [OPTIONS] <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli query project --depth
+InvalidValue, exit code 2
+error: a value is required for '--depth <N>' but none was supplied
+
+For more information, try '--help'.
+
+$ damsel-cli query project --depth nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--depth <N>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli query project --max-nodes
+InvalidValue, exit code 2
+error: a value is required for '--max-nodes <N>' but none was supplied
+
+For more information, try '--help'.
+
+$ damsel-cli query project --max-nodes -1
+UnknownArgument, exit code 2
+error: unexpected argument '-1' found
+
+  tip: to pass '-1' as a value, use '-- -1'
+
+Usage: damsel-cli query [OPTIONS] <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli callgraph project --root main
+Cli {
+    format: Text,
+    pretty: false,
+    command: Callgraph {
+        project: "project",
+        root: "main",
+        depth: None,
+        direction: Callees,
+        max_nodes: None,
+        dot: false,
+    },
+}
+
+$ damsel-cli callgraph project --root main --depth 3 --direction callers --max-nodes 50 --dot
+Cli {
+    format: Text,
+    pretty: false,
+    command: Callgraph {
+        project: "project",
+        root: "main",
+        depth: Some(
+            3,
+        ),
+        direction: Callers,
+        max_nodes: Some(
+            50,
+        ),
+        dot: true,
+    },
+}
+
+$ damsel-cli callgraph project --root main --direction callees
+Cli {
+    format: Text,
+    pretty: false,
+    command: Callgraph {
+        project: "project",
+        root: "main",
+        depth: None,
+        direction: Callees,
+        max_nodes: None,
+        dot: false,
+    },
+}
+
+$ damsel-cli callgraph
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --root <TARGET>
+  <PROJECT>
+
+Usage: damsel-cli callgraph --root <TARGET> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli callgraph project
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --root <TARGET>
+
+Usage: damsel-cli callgraph --root <TARGET> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli callgraph --root main
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+
+Usage: damsel-cli callgraph --root <TARGET> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli callgraph project --root main --direction sideways
+InvalidValue, exit code 2
+error: invalid value 'sideways' for '--direction <DIRECTION>'
+  [possible values: callees, callers]
+
+For more information, try '--help'.
+
+$ damsel-cli callgraph project --root main --depth nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--depth <N>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli callgraph project --root main --max-nodes nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--max-nodes <N>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli callgraph project --root main --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli callgraph --root <TARGET> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli callgraph project --root main extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli callgraph [OPTIONS] --root <TARGET> <PROJECT>
 
 For more information, try '--help'.
 
