@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 /// The version of the Swift name reading. A change of the reader that can
 /// change a reading raises it, so a stored reading can be told from a newer one.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The longest mangled name `demangle` reads, in bytes. A longer name has no
 /// reading.

@@ -303,6 +303,18 @@ fn effects_next_to_a_sending_result_are_printed() {
             "Review.f(() -> sending Swift.Int) -> ()",
         ),
         (
+            "$s6Review1fyySiyYTScMYcXEF",
+            "Review.f(@Swift.MainActor () -> sending Swift.Int) -> ()",
+        ),
+        (
+            "$s6Review1fyySiyYaYTScMYcXEF",
+            "Review.f(@Swift.MainActor () async -> sending Swift.Int) -> ()",
+        ),
+        (
+            "$s6Review1fyySiyYaYTYAXEF",
+            "Review.f(@isolated(any) () async -> sending Swift.Int) -> ()",
+        ),
+        (
             "$s6Review1fyySiyYaKXEF",
             "Review.f(() async throws -> Swift.Int) -> ()",
         ),
@@ -323,21 +335,35 @@ fn effects_next_to_a_sending_result_are_printed() {
         );
         let (short, full) = read_both(name, DEFAULT_LIMITS).expect(name);
         assert_eq!(full, text, "{name}");
-        assert_eq!(short, "Review.f", "{name}");
+        assert_eq!(short, "f", "{name}");
         let named = damsel_recon_catalog::swift::demangle(name).expect(name);
-        assert_eq!(named.display, text, "{name}");
+        // A plain declaration shows its short form; the full text above is
+        // the reading of the whole name.
+        assert_eq!(named.display, "Review.f", "{name}");
+        assert_eq!(named.name, "f", "{name}");
+        assert_eq!(named.module, "Review", "{name}");
+        assert!(!named.is_thunk, "{name}");
     }
     let name = "$s6Review1fyySiyYaKYTXEF";
-    assert!(
-        damsel_recon_catalog::swift::demangle(name)
-            .expect("a name")
-            .display
-            .contains("async throws -> sending Swift.Int")
-    );
+    let (_, full) = read_both(name, DEFAULT_LIMITS).expect("a reading");
+    assert!(full.contains("async throws -> sending Swift.Int"));
     assert_eq!(
         read(name, Style::NameOnly, DEFAULT_LIMITS),
-        Ok("Review.f".to_owned())
+        Ok("f".to_owned())
     );
+}
+
+/// Two isolation attributes on one function type (a global actor and
+/// `isolated(any)`) are in no order the reader can account for: no reading.
+#[test]
+fn two_isolation_attributes_next_to_a_sending_result_give_no_reading() {
+    let name = "$s6Review1fyySiyYTYAScMYcXEF";
+    assert_eq!(
+        read(name, Style::Complete, DEFAULT_LIMITS),
+        Err(Stop::Unsupported)
+    );
+    assert_eq!(read_both(name, DEFAULT_LIMITS), Err(Stop::Unsupported));
+    assert_eq!(damsel_recon_catalog::swift::demangle(name), None);
 }
 
 /// An unmangled suffix after function attributes: the Swift demangler this
