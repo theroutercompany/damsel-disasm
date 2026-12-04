@@ -422,15 +422,19 @@ pub(crate) fn print_error(error: ErrorResponse, output: &OutputSettings) {
 /// which rounds a value above 2^53, so an address there would change on
 /// the way. Values widened from 8, 16 or 32 bits and counts stay numbers.
 /// Each instruction row also gets `labels`: the names from `labels` at the
-/// row's address, an empty list when there are none.
+/// row's address, an empty list when there are none. And it gets `bytes`,
+/// the instruction's bytes from `row_bytes` as lowercase hex digits, when
+/// `row_bytes` has them: an x86_64 row has no instruction word, its
+/// `opcode` is 0, so a client shows these instead.
 /// The command line's `--format json` output never goes through here.
 /// A new GUI route that renders through this module has to enter the same
 /// scope, or it sends plain numbers.
-pub(crate) fn render_disassembly_json_for_gui(
+pub(crate) fn render_disassembly_json_for_gui<'bytes>(
     view: DisassemblyView<'_>,
     render_options: DisassemblyRenderOptions,
     pretty: bool,
     labels: &RowLabels,
+    row_bytes: impl Fn(&DecodedInstruction) -> Option<&'bytes [u8]>,
 ) -> String {
     let _exact = ExactIntegers::enter();
     let rows = view.instructions;
@@ -451,6 +455,10 @@ pub(crate) fn render_disassembly_json_for_gui(
                     .map(|name| JsonValue::String(name.to_string()))
                     .collect();
                 row_fields.push(("labels".to_string(), JsonValue::Array(names)));
+                if let Some(bytes) = row_bytes(row) {
+                    let digits = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+                    row_fields.push(("bytes".to_string(), JsonValue::String(digits)));
+                }
             }
         }
     }

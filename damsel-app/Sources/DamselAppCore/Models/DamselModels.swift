@@ -118,7 +118,15 @@ public struct InstructionRow: Decodable, Equatable, Identifiable, Sendable {
     public var id: UInt64 { address }
 
     public let address: UInt64
+    /// The instruction word. An arm64 instruction is one 32-bit word; an
+    /// x86_64 instruction has none, and the server sends 0.
     public let opcode: UInt64?
+    /// The byte count of the instruction. Nil from a server that does not
+    /// send `size`.
+    public let size: UInt64?
+    /// The bytes of the instruction in memory order. The server sends them
+    /// as hex digits; nil when it sends none, or digits that are not pairs.
+    public let bytes: [UInt8]?
     public let mnemonic: String
     public let rendered: String
     public let operands: [String]?
@@ -134,6 +142,8 @@ public struct InstructionRow: Decodable, Equatable, Identifiable, Sendable {
     enum CodingKeys: String, CodingKey {
         case address
         case opcode
+        case size
+        case bytes
         case mnemonic
         case rendered
         case operands
@@ -148,6 +158,8 @@ public struct InstructionRow: Decodable, Equatable, Identifiable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         address = try container.decode(UInt64.self, forKey: .address)
         opcode = try container.decodeIfPresent(UInt64.self, forKey: .opcode)
+        size = try container.decodeIfPresent(UInt64.self, forKey: .size)
+        bytes = (try? container.decodeIfPresent(String.self, forKey: .bytes)).flatMap(InstructionRow.parseHexBytes)
         mnemonic = try container.decodeIfPresent(String.self, forKey: .mnemonic) ?? ""
         rendered = try container.decodeIfPresent(String.self, forKey: .rendered) ?? mnemonic
         operands = try container.decodeIfPresent([String].self, forKey: .operands)
@@ -156,6 +168,55 @@ public struct InstructionRow: Decodable, Equatable, Identifiable, Sendable {
         annotations = try container.decodeIfPresent([JSONValue].self, forKey: .annotations) ?? []
         recoveredValues = try container.decodeIfPresent([JSONValue].self, forKey: .recoveredValues) ?? []
         labels = try container.decodeIfPresent([String].self, forKey: .labels) ?? []
+    }
+
+    /// The text of the Opcode column, the Inspector, Copy Row and the
+    /// filter. An arm64 row shows its instruction word, `0x...`. An x86_64
+    /// row has no word, so it shows its bytes, spaced: `55 48 89 e5`. A
+    /// row shows the word when it has no bytes, or when its bytes are
+    /// exactly the word in memory order.
+    public var opcodeText: String {
+        guard let bytes, !(bytes.count == 4 && opcode == InstructionRow.littleEndianWord(bytes)) else {
+            return DamselFormat.address(opcode)
+        }
+        return bytes.map(CopyFormatter.hex).joined(separator: " ")
+    }
+
+    private static func littleEndianWord(_ bytes: [UInt8]) -> UInt64 {
+        bytes.enumerated().reduce(UInt64(0)) { word, byte in
+            word | UInt64(byte.element) << (8 * UInt64(byte.offset))
+        }
+    }
+
+    /// Pairs of hex digits as bytes. Nil for no digits, an odd count, or
+    /// anything that is not a hex digit.
+    static func parseHexBytes(_ text: String) -> [UInt8]? {
+        let digits = text.utf8.map(InstructionRow.hexValue)
+        guard !digits.isEmpty, digits.count % 2 == 0 else {
+            return nil
+        }
+        var result: [UInt8] = []
+        result.reserveCapacity(digits.count / 2)
+        for index in stride(from: 0, to: digits.count, by: 2) {
+            guard let high = digits[index], let low = digits[index + 1] else {
+                return nil
+            }
+            result.append(high << 4 | low)
+        }
+        return result
+    }
+
+    private static func hexValue(_ digit: UInt8) -> UInt8? {
+        switch digit {
+        case UInt8(ascii: "0")...UInt8(ascii: "9"):
+            return digit - UInt8(ascii: "0")
+        case UInt8(ascii: "a")...UInt8(ascii: "f"):
+            return digit - UInt8(ascii: "a") + 10
+        case UInt8(ascii: "A")...UInt8(ascii: "F"):
+            return digit - UInt8(ascii: "A") + 10
+        default:
+            return nil
+        }
     }
 }
 
