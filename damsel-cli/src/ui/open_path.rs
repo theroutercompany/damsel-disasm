@@ -1,0 +1,570 @@
+//! `POST /api/images/open`: open a local file by its path (#443).
+//!
+//! The server runs on the machine of its user, so it can read the binary
+//! itself where the page would upload it. The route takes
+//! `{"path": "/absolute/path"}` (`Content-Type: application/json`) and
+//! answers what the upload route answers, with the `path` added. Every
+//! other route that takes an image id works on the image as for an upload.
+//!
+//! # What the route accepts
+//!
+//! * An absolute path, as a JSON string. JSON text is Unicode, so a file
+//!   whose name is not valid UTF-8 (possible on Unix) cannot be named; it
+//!   can be opened from its own directory only by a name that is. No `~`
+//!   or `.` expansion, and no trimming: a name may begin or end with a
+//!   space. The page trims what the user typed.
+//! * A regular file after links are followed. The file is opened once and
+//!   every decision is made on the open handle (`fstat`), never on a
+//!   second look at the path, so a swap between a check and the read
+//!   cannot turn into a device or a directory. On Unix the open does not
+//!   wait (`O_NONBLOCK`), so a pipe with no writer is refused instead of
+//!   holding the server.
+//! * A file of 1 to [`MAX_OPEN_BYTES`] bytes that a loader knows. The
+//!   loader's refusal is the one an upload of the same bytes gets.
+//!
+//! # How the file is read
+//!
+//! The whole file is read into memory, once, and the image keeps those
+//! bytes. It is not mapped. The loaders take the bytes as a `Vec<u8>` (the
+//! image then owns an `Arc<[u8]>`), and a mapping would turn a file that
+//! is truncated under the server into `SIGBUS`, which ends the process;
+//! nothing in the workspace maps a file, so nothing protects one. A read
+//! copy cannot fail that way. The cost is memory in proportion to the
+//! file, bounded by [`MAX_OPEN_BYTES`]. While a file loads, the read
+//! buffer and the loader's `Arc` copy of it exist together (the same as
+//! for an upload and for a project's binary): a peak of about twice the
+//! file, then one copy.
+//!
+//! The image cache counts the file's length, as for an upload, against
+//! its byte bound; the newest image always stays, so a file over the
+//! bound is held alone. The parsed tables are not counted, as before.
+//!
+//! # A file that changes
+//!
+//! The image holds the bytes that were read, so what it serves is never
+//! the bytes of another file. But a page that shows an image of a file
+//! that has since changed on disk would mislead, so the file's identity
+//! (device, inode, length, modification time and inode change time) is
+//! taken from the open handle before and after the read, and checked
+//! again, through a fresh open of the path, on every request that names
+//! the image. Any difference, or a file that cannot be opened any more,
+//! answers `409 file_changed`. A write within one tick of the file
+//! system's clock that keeps the length is not seen: the identity cannot
+//! tell it from no write.
+//!
+//! The same path opened again, with the identity unchanged, answers the
+//! image already held: the file is not read a second time.
+
+use super::image::ServedImage;
+use super::{AppState, ImageStore, StoredImageHandle};
+use crate::output;
+use axum::Json;
+use axum::extract::{Request, State};
+use axum::http::{StatusCode, header};
+use serde::Deserialize;
+use serde_json::json;
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{self, Read as _};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+/// The largest file the server opens by path. A route that reads the file
+/// into memory needs a bound; this is eight times the upload bound, and
+/// the same as the bytes the project image cache keeps. A file over it is
+/// refused from its size, before a byte is read.
+pub(super) const MAX_OPEN_BYTES: u64 = 1 << 30;
+
+/// The largest request body: a path is far shorter than this.
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenRequest {
+    path: String,
+}
+
+/// What tells one state of a file from another without reading it. Two
+/// equal stamps are taken to be the same bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    /// The device and the inode: another file moved to the same name is
+    /// another file, whatever its length and times.
+    #[cfg(unix)]
+    node: (u64, u64),
+    /// The inode change time, which a program cannot set: a write that
+    /// restores the modification time still moves it.
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    fn of(metadata: &Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            node: (metadata.dev(), metadata.ino()),
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
+/// Where a stored image was read from, and what that file was then.
+pub(super) struct Origin {
+    path: PathBuf,
+    stamp: Stamp,
+}
+
+impl Origin {
+    /// Whether the file at the path is the file the image was read from.
+    pub(super) fn check(&self) -> Result<(), ApiFailure> {
+        let still = open_regular(&self.path)
+            .ok()
+            .and_then(|(_, metadata)| metadata)
+            .map(|metadata| Stamp::of(&metadata));
+        if still == Some(self.stamp) {
+            Ok(())
+        } else {
+            Err(OpenFailure::Changed.into())
+        }
+    }
+}
+
+pub(super) type ApiFailure = super::ApiError;
+
+/// Why a file was not opened. Each has a status and a code, and a message
+/// that says nothing of the file's contents or of its path.
+#[derive(Debug)]
+enum OpenFailure {
+    NotFound,
+    NotRegular,
+    Unreadable(String),
+    Empty,
+    TooLarge,
+    OutOfMemory,
+    /// The file differs from what it was a moment ago.
+    Changed,
+}
+
+impl From<OpenFailure> for ApiFailure {
+    fn from(failure: OpenFailure) -> Self {
+        let (status, code, message) = match failure {
+            OpenFailure::NotFound => (
+                StatusCode::NOT_FOUND,
+                "file_not_found",
+                "no file at this path".to_string(),
+            ),
+            OpenFailure::NotRegular => (
+                StatusCode::BAD_REQUEST,
+                "file_not_regular",
+                "this path is not a regular file (a directory, a device, a pipe or a socket)"
+                    .to_string(),
+            ),
+            OpenFailure::Unreadable(reason) => (
+                StatusCode::BAD_REQUEST,
+                "file_unreadable",
+                format!("the file cannot be read: {reason}"),
+            ),
+            OpenFailure::Empty => (
+                StatusCode::BAD_REQUEST,
+                "empty_file",
+                "the file is empty".to_string(),
+            ),
+            OpenFailure::TooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "file_too_large",
+                format!(
+                    "the file is larger than the {} GiB the server opens; use the command line \
+                     for a file this large",
+                    MAX_OPEN_BYTES >> 30
+                ),
+            ),
+            OpenFailure::OutOfMemory => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "file_too_large",
+                "the server has no memory left to read the file".to_string(),
+            ),
+            OpenFailure::Changed => (
+                StatusCode::CONFLICT,
+                "file_changed",
+                "the file changed on disk, or is gone, since it was opened; open it again"
+                    .to_string(),
+            ),
+        };
+        refusal(status, code, message)
+    }
+}
+
+fn refusal(status: StatusCode, code: &'static str, message: String) -> ApiFailure {
+    super::ApiError {
+        status,
+        error: output::ErrorResponse {
+            code,
+            message,
+            details: None,
+        },
+    }
+}
+
+fn invalid(message: &str) -> ApiFailure {
+    refusal(StatusCode::BAD_REQUEST, "invalid_args", message.to_string())
+}
+
+/// Open `path` for reading without waiting, and take its metadata from
+/// the open handle. The metadata is `None` when the handle is not a
+/// regular file.
+fn open_regular(path: &Path) -> Result<(File, Option<Metadata>), OpenFailure> {
+    let file = open_nonblocking(path).map_err(open_failure)?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| OpenFailure::Unreadable(error.to_string()))?;
+    Ok((file, metadata.is_file().then_some(metadata)))
+}
+
+fn open_nonblocking(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // A pipe with no writer would hold an open for ever, and a
+        // terminal device would become the server's terminal.
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    options.open(path)
+}
+
+fn open_failure(error: io::Error) -> OpenFailure {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    ) {
+        return OpenFailure::NotFound;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        // A socket, or a device with nothing behind it.
+        Some(libc::ENXIO | libc::ENODEV | libc::EISDIR)
+    ) {
+        return OpenFailure::NotRegular;
+    }
+    // The operating system's own text ("Permission denied (os error 13)"):
+    // it names no path.
+    OpenFailure::Unreadable(error.to_string())
+}
+
+/// The bytes of the regular file at `path`, and its stamp.
+fn read_file(path: &Path) -> Result<(Vec<u8>, Stamp), OpenFailure> {
+    let (file, metadata) = open_regular(path)?;
+    let metadata = metadata.ok_or(OpenFailure::NotRegular)?;
+    let stamp = Stamp::of(&metadata);
+    let bytes = read_whole(&file, stamp.len)?;
+    // Written to while it was read: the bytes may be of no state it had.
+    let after = file
+        .metadata()
+        .map_err(|error| OpenFailure::Unreadable(error.to_string()))?;
+    if Stamp::of(&after) != stamp {
+        return Err(OpenFailure::Changed);
+    }
+    Ok((bytes, stamp))
+}
+
+/// Exactly `len` bytes from the start of `file`: a file that turns out
+/// shorter or longer than it was said to be has changed.
+fn read_whole(file: &File, len: u64) -> Result<Vec<u8>, OpenFailure> {
+    if len == 0 {
+        return Err(OpenFailure::Empty);
+    }
+    if len > MAX_OPEN_BYTES {
+        return Err(OpenFailure::TooLarge);
+    }
+    let wanted = usize::try_from(len).map_err(|_| OpenFailure::TooLarge)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(wanted)
+        .map_err(|_| OpenFailure::OutOfMemory)?;
+    let mut reader = file;
+    (&mut reader)
+        .take(len)
+        .read_to_end(&mut bytes)
+        .map_err(|error| OpenFailure::Unreadable(error.to_string()))?;
+    if bytes.len() != wanted {
+        return Err(OpenFailure::Changed);
+    }
+    let mut more = [0_u8; 1];
+    match reader.read(&mut more) {
+        Ok(0) => Ok(bytes),
+        Ok(_) => Err(OpenFailure::Changed),
+        Err(error) => Err(OpenFailure::Unreadable(error.to_string())),
+    }
+}
+
+/// The name a file gets in the page: the last component of the path.
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || "opened-file".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+impl ImageStore {
+    /// The image already held for exactly this state of the file at `path`.
+    fn find_opened(&self, path: &Path, stamp: Stamp) -> Option<(String, StoredImageHandle)> {
+        let mut inner = self.inner.lock().expect("image store lock");
+        inner.clock += 1;
+        let now = inner.clock;
+        let (image_id, stored) = inner.images.iter_mut().find(|(_, stored)| {
+            stored
+                .origin
+                .as_ref()
+                .is_some_and(|origin| origin.path == path && origin.stamp == stamp)
+        })?;
+        stored.last_used = now;
+        Some((image_id.clone(), stored.handle()))
+    }
+}
+
+/// The path of a request, checked, and the file it names.
+fn requested_path(body: &[u8]) -> Result<PathBuf, ApiFailure> {
+    let request: OpenRequest = serde_json::from_slice(body)
+        .map_err(|_| invalid("expected a JSON object with one member, `path`, a string"))?;
+    if request.path.is_empty() {
+        return Err(invalid("the path is empty"));
+    }
+    if request.path.contains('\0') {
+        return Err(invalid("the path contains a NUL character"));
+    }
+    let path = PathBuf::from(request.path);
+    if !path.is_absolute() {
+        return Err(invalid(
+            "the path must be absolute; it starts with `/` (`~` and relative paths are not expanded)",
+        ));
+    }
+    Ok(path)
+}
+
+fn is_json(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+}
+
+/// POST /api/images/open — `{"path": "/abs/file"}`: the answer of an
+/// upload of that file, with `path`. See the module for what is refused.
+///
+/// | status | code | when |
+/// |---|---|---|
+/// | 415 | `unsupported_media_type` | the body is not `application/json` |
+/// | 413 | `request_too_large` | the body is over 64 KiB |
+/// | 400 | `invalid_args` | no `path` string, empty, NUL, relative |
+/// | 404 | `file_not_found` | nothing at the path |
+/// | 400 | `file_not_regular` | a directory, device, pipe or socket |
+/// | 400 | `file_unreadable` | the file cannot be opened or read |
+/// | 400 | `empty_file` | the file has no bytes |
+/// | 413 | `file_too_large` | over [`MAX_OPEN_BYTES`] |
+/// | 409 | `file_changed` | it changed while it was read |
+/// | 400 | the upload's | the loader refuses the bytes |
+pub(super) async fn open_image(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Json<serde_json::Value>, ApiFailure> {
+    let (parts, body) = request.into_parts();
+    if !is_json(&parts.headers) {
+        return Err(refusal(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "the body must be JSON (`Content-Type: application/json`)".to_string(),
+        ));
+    }
+    let body = axum::body::to_bytes(body, MAX_REQUEST_BYTES)
+        .await
+        .map_err(|_| {
+            refusal(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request_too_large",
+                "the request body is too large for a path".to_string(),
+            )
+        })?;
+    let path = requested_path(&body)?;
+    let name = file_name(&path);
+    let answer = |id: &str, stored: &StoredImageHandle| {
+        let mut payload = stored.image.payload(id, &name);
+        payload["path"] = json!(path.to_string_lossy());
+        Json(payload)
+    };
+
+    // The same state of the same file is the image already held.
+    let (file, metadata) = open_regular(&path)?;
+    drop(file);
+    let metadata = metadata.ok_or(OpenFailure::NotRegular)?;
+    if let Some((id, held)) = state.store.find_opened(&path, Stamp::of(&metadata)) {
+        return Ok(answer(&id, &held));
+    }
+
+    let (bytes, stamp) = read_file(&path)?;
+    let len = bytes.len();
+    let image = ServedImage::from_bytes(name.clone(), bytes)?;
+    let origin = Arc::new(Origin {
+        path: path.clone(),
+        stamp,
+    });
+    let (id, stored) = state.store.insert_with(image, 0, len, Some(origin));
+    Ok(answer(&id, &stored))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    /// A scratch directory, removed when the test ends.
+    struct Files(PathBuf);
+
+    impl Files {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("damsel-ui-open-path-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).expect("scratch directory");
+            Self(root)
+        }
+
+        fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::write(&path, bytes).expect("write");
+            path
+        }
+    }
+
+    impl Drop for Files {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_whole_file_is_read_with_its_stamp() {
+        let files = Files::new("whole");
+        let path = files.write("a", b"0123456789");
+        let (bytes, stamp) = read_file(&path).expect("read");
+        assert_eq!(bytes, b"0123456789");
+        assert_eq!(stamp.len, 10);
+    }
+
+    #[test]
+    fn an_empty_file_and_a_directory_are_refused() {
+        let files = Files::new("kinds");
+        let empty = files.write("empty", b"");
+        assert!(matches!(read_file(&empty), Err(OpenFailure::Empty)));
+        assert!(matches!(read_file(&files.0), Err(OpenFailure::NotRegular)));
+        assert!(matches!(
+            read_file(&files.0.join("missing")),
+            Err(OpenFailure::NotFound)
+        ));
+    }
+
+    /// A file that is shorter at the read than it was at the `fstat`, or
+    /// longer, is a file that changed, not a short read to be served.
+    #[test]
+    fn a_file_that_changes_length_during_the_read_is_changed() {
+        let files = Files::new("length");
+        let path = files.write("a", &[7_u8; 4096]);
+        let file = File::open(&path).expect("open");
+        // The length was taken, then the file shrank.
+        let said = file.metadata().expect("metadata").len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open for writing")
+            .set_len(100)
+            .expect("truncate");
+        assert!(matches!(read_whole(&file, said), Err(OpenFailure::Changed)));
+
+        // The file grew after the length was taken.
+        let path = files.write("b", &[7_u8; 100]);
+        let file = File::open(&path).expect("open");
+        let said = file.metadata().expect("metadata").len();
+        let mut more = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open for appending");
+        more.write_all(&[8_u8; 50]).expect("append");
+        assert!(matches!(read_whole(&file, said), Err(OpenFailure::Changed)));
+    }
+
+    #[test]
+    fn a_file_over_the_bound_is_refused_before_it_is_read() {
+        let files = Files::new("bound");
+        let path = files.0.join("sparse");
+        let file = File::create(&path).expect("create");
+        // A hole: no disk is used.
+        file.set_len(MAX_OPEN_BYTES + 1).expect("set length");
+        assert!(matches!(read_file(&path), Err(OpenFailure::TooLarge)));
+    }
+
+    #[test]
+    fn the_stamp_tells_a_rewritten_file_from_the_one_it_was() {
+        let files = Files::new("stamp");
+        let path = files.write("a", b"first");
+        let (_, before) = read_file(&path).expect("read");
+        let origin = Origin {
+            path: path.clone(),
+            stamp: before,
+        };
+        assert!(origin.check().is_ok());
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        std::fs::write(&path, b"other").expect("rewrite");
+        assert!(origin.check().is_err());
+        std::fs::remove_file(&path).expect("remove");
+        assert!(origin.check().is_err());
+    }
+
+    #[test]
+    fn a_request_names_an_absolute_path_and_nothing_else() {
+        let path = |body: &str| requested_path(body.as_bytes());
+        assert_eq!(
+            path(r#"{"path": "/tmp/a b"}"#).expect("path"),
+            PathBuf::from("/tmp/a b")
+        );
+        for body in [
+            "",
+            "{}",
+            "[]",
+            r#"{"path": ""}"#,
+            r#"{"path": "a"}"#,
+            r#"{"path": "/a\u0000"}"#,
+            r#"{"path": "/a", "more": 1}"#,
+        ] {
+            assert!(path(body).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn the_name_is_the_last_component() {
+        assert_eq!(file_name(Path::new("/usr/lib/libc.so.6")), "libc.so.6");
+        assert_eq!(file_name(Path::new("/")), "opened-file");
+    }
+
+    #[test]
+    fn only_application_json_is_json() {
+        let headers = |value: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, value.parse().expect("value"));
+            headers
+        };
+        assert!(is_json(&headers("application/json")));
+        assert!(is_json(&headers("Application/JSON ; charset=utf-8")));
+        assert!(!is_json(&headers("text/plain")));
+        assert!(!is_json(&headers("application/jsonp")));
+        assert!(!is_json(&axum::http::HeaderMap::new()));
+    }
+}

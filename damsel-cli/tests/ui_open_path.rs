@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -127,8 +128,13 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(label: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("damsel-ui-open-{label}-{}", std::process::id()));
+        // Tests run side by side: each directory is its own.
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "damsel-ui-open-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch directory");
         Self(dir)
@@ -227,9 +233,9 @@ fn assert_error(response: Response, status: StatusCode, code: &str) -> Value {
     let got = response.status();
     let body = json_body(response);
     assert_eq!(got, status, "status of {body}");
-    assert_eq!(body["error"]["code"], code, "code of {body}");
+    assert_eq!(body["code"], code, "code of {body}");
     assert!(
-        body["error"]["message"]
+        body["message"]
             .as_str()
             .is_some_and(|message| !message.is_empty()),
         "an error carries a message: {body}"
@@ -735,7 +741,7 @@ fn open_by_path_refuses_a_format_it_does_not_know() {
         "unsupported_input",
     );
     // The same refusal as an upload of the same bytes.
-    assert_eq!(answer["error"]["code"], uploaded["error"]["code"]);
+    assert_eq!(answer["code"], uploaded["code"]);
     assert!(!answer.to_string().contains(marker), "the file is echoed");
 
     // A damaged file of a known format: an ELF cut short.
@@ -745,7 +751,7 @@ fn open_by_path_refuses_a_format_it_does_not_know() {
     let response = open(&server, &cut);
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let answer = json_body(response);
-    assert!(answer["error"]["code"].is_string());
+    assert!(answer["code"].is_string());
 
     // A shared cache is not an image the page can open by itself.
     let cache = fixture("../shared-cache-corpus/local-symbols-present-arm64.cache");
@@ -958,7 +964,7 @@ fn open_by_path_refuses_a_file_over_the_bound() {
         "file_too_large",
     );
     assert!(
-        answer["error"]["message"]
+        answer["message"]
             .as_str()
             .is_some_and(|message| message.contains("GiB")),
         "the message gives the bound: {answer}"
