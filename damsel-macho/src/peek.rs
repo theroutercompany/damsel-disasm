@@ -14,7 +14,11 @@ use std::path::Path;
 
 use damsel_core::{BinaryImage, Section, Segment};
 use object::Endianness;
-use object::macho::{MachHeader64, Section64, SegmentCommand64};
+use object::macho::{
+    DyldInfoCommand, DysymtabCommand, LC_DYLD_CHAINED_FIXUPS, LC_DYLD_EXPORTS_TRIE, LC_DYLD_INFO,
+    LC_DYLD_INFO_ONLY, LC_DYSYMTAB, LC_MAIN, LC_SEGMENT, LC_SYMTAB, LinkeditDataCommand,
+    MachHeader64, Section64, SegmentCommand64, SymtabCommand,
+};
 use object::read::macho::{
     FatArch, MachHeader, MachOFatFile32, MachOFatFile64, Section as _, Segment as _,
 };
@@ -80,21 +84,43 @@ pub fn looks_like_shared_cache<P: AsRef<Path>>(path: P) -> std::io::Result<bool>
 ///
 /// A thin little-endian 64-bit arm64 or arm64e file, and a universal file
 /// whose arm64 entries all name one slice that is such a file, is served
-/// from its section table: opening reads at most [`MAX_HEADER_PREFIX`]
-/// bytes of the file (of the slice, for a universal file) and each read
-/// reads the bytes asked for. The slice is the one the loader selects. Any
+/// from its section table. The slice is the one the loader selects. Any
 /// other file (another byte order or architecture, several different arm64
 /// slices, whose choice depends on how each parses in full, a header that
-/// reaches past the prefix, or anything that does not parse the way the
-/// loader's own walk of the load commands does) is loaded in full with
-/// [`crate::load`], and its error is returned when that fails.
+/// reaches past the prefix, a 32-bit segment command, or anything that
+/// does not parse the way the loader's own walk of the load commands does)
+/// is loaded in full with [`crate::load`], and its error is returned when
+/// that fails.
 ///
-/// What a header-served file does not get is the full loader's checks of
-/// anything outside the load commands that hold segments: a file whose
-/// symbol table, dyld information or entry point is malformed opens here
-/// and fails in [`crate::load`]. Reads go to the file as it is when they
-/// are made; a file changed after `open` answers with its new bytes, and
-/// a file that became too short for a read answers `None`.
+/// Opening a file served from its headers reads at most
+/// [`MAX_HEADER_PREFIX`] bytes of the file (the whole of a thin file's
+/// headers, or the fat table of a universal file) and, for a universal
+/// file, at most [`MAX_HEADER_PREFIX`] bytes of the slice: twice the
+/// prefix. A file that goes to the loader is read in full.
+///
+/// The results equal the image's when [`crate::load`] accepts the file.
+/// For a file that served from its headers the reader declines, with the
+/// loader's error, every refusal that the load commands and the length of
+/// the file (of the slice) show: a segment whose bytes end past the
+/// slice, a symbol table or indirect symbol table that does, a string
+/// table that starts before the symbols, chained fixups that are shorter
+/// than their header or end past the slice, an export trie that does, a
+/// bind or lazy bind stream that starts past it, and `LC_MAIN` without a
+/// segment named `__TEXT`. Ranges the loader does not read (code
+/// signature, function starts, data in code, rebase opcodes, section
+/// offsets and sizes, which it clamps, relocations) are not judged.
+///
+/// What is not checked, because it needs bytes beyond the headers: the
+/// string table (its size and the names in it), the symbol indexes of the
+/// dynamic symbol table and of the sections that use the indirect symbols,
+/// the content of the chained fixups (the walk of their chains), of the
+/// export trie and of the bind opcodes, the names of the libraries and
+/// rpaths, and the Objective-C metadata. A file malformed in one of those
+/// ways opens here and fails in [`crate::load`].
+///
+/// Reads go to the file as it is when they are made; a file changed after
+/// `open` answers with its new bytes, and a file that became too short for
+/// a read answers `None`.
 pub struct MachoStringReader {
     source: Source,
     /// The file position is shared state: one thread at a time.
@@ -260,6 +286,7 @@ fn section_table(prefix: &[u8], slice_len: u64) -> Option<Vec<Section>> {
     let mut commands = header.load_commands(endian, prefix, 0).ok()?;
     let mut segment_commands: Vec<(&SegmentCommand64<Endianness>, &[Section64<Endianness>])> =
         Vec::new();
+    let mut refusal = Refusals::default();
     loop {
         let command = match commands.next() {
             Ok(Some(command)) => command,
@@ -270,6 +297,10 @@ fn section_table(prefix: &[u8], slice_len: u64) -> Option<Vec<Section>> {
             let sections = segment.sections(endian, section_data).ok()?;
             segment_commands.push((segment, sections));
         }
+        refusal.command(&command, endian, slice_len)?;
+    }
+    if refusal.refused(&segment_commands, endian, slice_len) {
+        return None;
     }
     // The same segment and section records as the loader's.
     let segments: Vec<Segment> = segment_commands
@@ -329,6 +360,127 @@ fn section_table(prefix: &[u8], slice_len: u64) -> Option<Vec<Section>> {
         }
     }
     Some(table)
+}
+
+/// True when `count` records of `size` bytes at `offset` do not all lie in
+/// `len` bytes (or the arithmetic does not fit).
+fn range_past(offset: u64, count: u64, size: u64, len: u64) -> bool {
+    count
+        .checked_mul(size)
+        .and_then(|bytes| offset.checked_add(bytes))
+        .is_none_or(|end| end > len)
+}
+
+/// Refusals of [`crate::load`] that the load commands and the length of
+/// the slice show, checked as the walk goes by. Each rule is the loader's
+/// (its own checks, goblin's, or the `object` crate's); a test holds each
+/// to the loader. A load command this does not know about is not judged.
+#[derive(Default)]
+struct Refusals {
+    refused: bool,
+    has_main: bool,
+    /// The last `LC_DYLD_CHAINED_FIXUPS`, which the loader parses.
+    chained_fixups: Option<(u64, u64)>,
+}
+
+impl Refusals {
+    /// Looks at one load command. `None` for a command the walk cannot
+    /// read the way the loader does, which sends the file to the loader.
+    fn command(
+        &mut self,
+        command: &object::read::macho::LoadCommandData<'_, Endianness>,
+        endian: Endianness,
+        slice_len: u64,
+    ) -> Option<()> {
+        let cmd = command.cmd();
+        match cmd {
+            // A 32-bit segment in a 64-bit file: goblin counts it, the
+            // `object` crate does not.
+            LC_SEGMENT => return None,
+            LC_MAIN => self.has_main = true,
+            LC_SYMTAB => {
+                let symtab: &SymtabCommand<Endianness> = command.data().ok()?;
+                let symoff = u64::from(symtab.symoff.get(endian));
+                let nsyms = u64::from(symtab.nsyms.get(endian));
+                // goblin: the string table does not start before the
+                // symbols; both it and `object` read all the symbols.
+                self.refused |= u64::from(symtab.stroff.get(endian)) < symoff
+                    || range_past(symoff, nsyms, 16, slice_len);
+            }
+            LC_DYSYMTAB => {
+                let dysymtab: &DysymtabCommand<Endianness> = command.data().ok()?;
+                self.refused |= range_past(
+                    u64::from(dysymtab.indirectsymoff.get(endian)),
+                    u64::from(dysymtab.nindirectsyms.get(endian)),
+                    4,
+                    slice_len,
+                );
+            }
+            LC_DYLD_CHAINED_FIXUPS => {
+                let data: &LinkeditDataCommand<Endianness> = command.data().ok()?;
+                self.chained_fixups = Some((
+                    u64::from(data.dataoff.get(endian)),
+                    u64::from(data.datasize.get(endian)),
+                ));
+            }
+            LC_DYLD_EXPORTS_TRIE => {
+                let data: &LinkeditDataCommand<Endianness> = command.data().ok()?;
+                let (offset, size) = (
+                    u64::from(data.dataoff.get(endian)),
+                    u64::from(data.datasize.get(endian)),
+                );
+                self.refused |= size > 0 && range_past(offset, size, 1, slice_len);
+            }
+            LC_DYLD_INFO | LC_DYLD_INFO_ONLY => {
+                let info: &DyldInfoCommand<Endianness> = command.data().ok()?;
+                let (export_off, export_size) = (
+                    u64::from(info.export_off.get(endian)),
+                    u64::from(info.export_size.get(endian)),
+                );
+                self.refused |=
+                    export_size > 0 && range_past(export_off, export_size, 1, slice_len);
+                // goblin reads the first opcode of a bind stream that is
+                // not empty, so a stream that starts past the slice fails.
+                for (off, size) in [
+                    (info.bind_off.get(endian), info.bind_size.get(endian)),
+                    (
+                        info.lazy_bind_off.get(endian),
+                        info.lazy_bind_size.get(endian),
+                    ),
+                ] {
+                    self.refused |= size > 0 && u64::from(off) >= slice_len;
+                }
+            }
+            _ => {}
+        }
+        Some(())
+    }
+
+    /// True when the loader refuses the file for a reason of the load
+    /// commands: those seen by `command`, and the rules that need all
+    /// segments.
+    fn refused(
+        &self,
+        segments: &[(&SegmentCommand64<Endianness>, &[Section64<Endianness>])],
+        endian: Endianness,
+        slice_len: u64,
+    ) -> bool {
+        // goblin: the entry point of `LC_MAIN` is relative to `__TEXT`.
+        let has_text = segments
+            .iter()
+            .any(|(segment, _)| segment.segname[..7] == *b"__TEXT\0");
+        // goblin reads the bytes of each segment that has any.
+        let segment_past = segments.iter().any(|(segment, _)| {
+            let (offset, size) = segment.file_range(endian);
+            size != 0 && range_past(offset, 1, size, slice_len)
+        });
+        // The loader parses the chained fixups header, 28 bytes, and reads
+        // the whole range.
+        let fixups_past = self
+            .chained_fixups
+            .is_some_and(|(offset, size)| size < 28 || range_past(offset, size, 1, slice_len));
+        self.refused || (self.has_main && !has_text) || segment_past || fixups_past
+    }
 }
 
 /// The section that holds `address`, the first in table order as in
