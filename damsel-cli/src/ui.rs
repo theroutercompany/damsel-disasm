@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 const SHUTDOWN_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 mod coverage;
+mod functions;
 mod image;
 #[cfg(test)]
 mod project_image_tests;
@@ -118,72 +119,6 @@ impl StoredImageHandle {
 struct ApiError {
     status: StatusCode,
     error: output::ErrorResponse,
-}
-
-async fn project_functions(
-    State(_state): State<AppState>,
-    Path(project_id): Path<String>,
-    Query(query): Query<std::collections::HashMap<String, String>>,
-) -> Response {
-    let db = match project_db(&project_id) {
-        Ok(db) => db,
-        Err(error) => return error.into_response(),
-    };
-    let meta = damsel_project::AnalysisProjectMeta {
-        project_id: damsel_project::ProjectId::new("ui"),
-        name: String::new(),
-        analyzer_version: env!("CARGO_PKG_VERSION").to_string(),
-    };
-    let Ok(store) = damsel_project::open_store(&db, damsel_project::Create::Existing, &meta) else {
-        return unknown_project().into_response();
-    };
-    let limit = query
-        .get("limit")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(100);
-    // `from` and `to` ask for the functions of an address window: those
-    // that start in it, and the one that starts at or before `from`, which
-    // is the function `from` itself is in.
-    let window = match (query.get("from"), query.get("to")) {
-        (None, None) => None,
-        (from, to) => {
-            let parsed = |value: Option<&String>, default: u64| match value {
-                Some(text) => parse_address(text).ok(),
-                None => Some(default),
-            };
-            let (Some(from), Some(to)) = (parsed(from, 0), parsed(to, u64::MAX)) else {
-                return bad_request("invalid_args", "invalid `from` or `to` address");
-            };
-            Some(from..=to)
-        }
-    };
-    let pattern = query.get("name");
-    // From the navigation index when the project has a fresh one, else
-    // from the facts, with the same rows.
-    let Ok(functions) = damsel_project::list_functions(&store, window, limit, |name| {
-        pattern.is_none_or(|pattern| name.is_some_and(|name| name.contains(pattern.as_str())))
-    }) else {
-        return ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            error: crate::output::ErrorResponse {
-                code: "store_error",
-                message: "failed to list functions".into(),
-                details: None,
-            },
-        }
-        .into_response();
-    };
-    let filtered: Vec<_> = functions
-        .into_iter()
-        .map(|f| {
-            json!({
-                "address": format!("{:#x}", f.address),
-                "name": f.name,
-                "seeds": f.seeds,
-            })
-        })
-        .collect();
-    Json(json!({ "functions": filtered, "count": filtered.len() })).into_response()
 }
 
 async fn project_xrefs(
@@ -742,7 +677,7 @@ async fn run_async(
         .route("/api/images/{image_id}/cfg", post(cfg_image))
         .route(
             "/api/projects/{project_id}/functions",
-            get(project_functions),
+            get(functions::project_functions),
         )
         .route("/api/projects/{project_id}/xrefs", get(project_xrefs))
         .route(
