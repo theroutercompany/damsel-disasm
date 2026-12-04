@@ -45,28 +45,74 @@ mod tests {
 
     #[test]
     fn other_names_stay_as_they_are() {
-        for name in ["_main", "_Z3fooi", "__ZN3foo3barEv", "_Zinvalid", "_$", ""] {
+        // A plain C name and a name no demangler reads stay as they are.
+        for name in ["_main", "_Zinvalid", "_$", ""] {
             assert_eq!(display_name(name), name, "{name:?}");
         }
+        // A C++ name, in the ELF and the Mach-O spelling, becomes readable.
+        assert_eq!(display_name("_Z3fooi"), "foo(int)");
+        assert_eq!(display_name("__ZN3foo3barEv"), "foo::bar()");
+    }
+
+    #[test]
+    fn a_cpp_name_over_the_cap_is_not_parsed() {
+        let name = |len: usize| format!("_Z{len}{}v", "a".repeat(len));
+        let fits = name(4000);
+        assert!(fits.len() <= damsel_project::nav::MAX_RENDER_NAME_BYTES);
+        assert_eq!(display_name(&fits), format!("{}()", "a".repeat(4000)));
+        let over = name(4100);
+        assert!(over.len() > damsel_project::nav::MAX_RENDER_NAME_BYTES);
+        assert_eq!(display_name(&over), over);
+    }
+
+    /// 300,000 names through `display_names`: every row comes back, the
+    /// C++ ones readable, within a stated time in an unoptimised build.
+    #[test]
+    fn three_hundred_thousand_names_stay_within_the_time() {
+        const COUNT: usize = 300_000;
+        let names: Vec<String> = (0..COUNT)
+            .map(|n| {
+                // A number inside a valid, length-prefixed component.
+                let id = format!("m{n}");
+                let len = id.len();
+                match n % 8 {
+                    0 => format!("_Z{len}{id}PKci"),
+                    1 => format!("_ZN4llvm{len}{id}C1Ev"),
+                    2 => format!("_ZN{len}{id}4nextEv"),
+                    3 => format!("_ZNK2ns{len}{id}3getEv"),
+                    4 => format!("_ZTV{len}{id}"),
+                    5 => format!("__Z{len}{id}ILi4EEvv"),
+                    6 => format!("_ZN2ns{len}{id}D2Ev"),
+                    _ => format!("_Z4swapI{len}{id}EvRT_S1_"),
+                }
+            })
+            .collect();
+        let refs: Vec<Option<&str>> = names.iter().map(|name| Some(name.as_str())).collect();
+        let started = std::time::Instant::now();
+        let shown = display_names(&refs);
+        let elapsed = started.elapsed();
+        eprintln!("display_names of {COUNT} names: {elapsed:?}");
+        assert_eq!(shown.len(), COUNT);
+        for (name, shown) in names.iter().zip(&shown) {
+            let shown = shown.as_deref().expect("every row has a name");
+            assert_ne!(shown, name, "{name} stays raw");
+        }
+        assert!(elapsed < std::time::Duration::from_secs(60), "{elapsed:?}");
     }
 
     #[test]
     fn a_name_over_the_cap_is_not_parsed() {
         // The same shape demangles under the cap and stays raw over it.
-        let name = |length: usize| {
-            format!(
-                "_$s17DamselSwiftSample{length}{}yS2iF",
-                "a".repeat(length)
-            )
-        };
+        let name =
+            |length: usize| format!("_$s17DamselSwiftSample{length}{}yS2iF", "a".repeat(length));
         let fits = name(4000);
-        assert!(fits.len() <= MAX_NAME_BYTES);
+        assert!(fits.len() <= damsel_project::nav::MAX_RENDER_NAME_BYTES);
         assert_eq!(
             display_name(&fits),
             format!("DamselSwiftSample.{}", "a".repeat(4000))
         );
         let over = name(4100);
-        assert!(over.len() > MAX_NAME_BYTES);
+        assert!(over.len() > damsel_project::nav::MAX_RENDER_NAME_BYTES);
         assert_eq!(display_name(&over), over);
     }
 
@@ -77,6 +123,6 @@ mod tests {
         assert_eq!(shown[0].as_deref(), Some("_main"));
         assert_eq!(shown[1], None);
         assert_eq!(shown[2].as_deref(), Some("DamselSwiftSample.publicAdd"));
-        assert_eq!(shown[3].as_deref(), Some("__Z3fooi"));
+        assert_eq!(shown[3].as_deref(), Some("foo(int)"));
     }
 }
