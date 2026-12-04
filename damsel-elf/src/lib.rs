@@ -15,6 +15,7 @@ mod image;
 mod ingest;
 mod loader;
 mod object_file;
+mod peek;
 mod strings;
 mod walker;
 
@@ -26,6 +27,7 @@ pub use ingest::{ElfIngestError, ElfIngestOutcome, elf_content_identity, ingest_
 pub use strings::{ElfStringsError, ElfStringsOutcome, harvest_elf_strings, read_elf_c_string};
 pub use eh_frame::{FdeEntry, parse_eh_frame};
 pub use loader::{ElfError, Result, load, load_bytes};
+pub use peek::{ElfStringReader, MAX_HEADER_PREFIX, looks_like_elf};
 
 /// Synthetic ELF fixture builders (deterministic in-process bytes).
 ///

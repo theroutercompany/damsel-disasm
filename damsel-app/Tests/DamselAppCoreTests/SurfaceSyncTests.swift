@@ -588,6 +588,10 @@ final class SurfaceSyncTests: XCTestCase {
 
         let last = try XCTUnwrap(store.followSelectionTask)
         await last.value
+        // The wait that Back started can have begun its reload before
+        // the selection moved. That reload then asks for `_a`, and the
+        // wait above ends before the answer is stored.
+        try await waitUntil { store.pseudocode?.function == "_a" }
         XCTAssertEqual(store.pseudocode?.function, "_a")
         var cancelled: [String] = []
         for _ in 0..<2_000 {
