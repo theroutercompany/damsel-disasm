@@ -149,6 +149,44 @@ struct Range {
     were_writable: bool,
     /// Event that mapped the range, when it was traced.
     mapped_by: Option<u32>,
+    /// The shared memory the pages are of, for a shared mapping: an
+    /// index in the shared memories of the replay.
+    shared: Option<u32>,
+}
+
+/// Memory that more than one mapping can show: the pages of a file
+/// mapped shared, or of one anonymous shared mapping. A second `mmap`
+/// of the file, a `mremap` that makes a second mapping or grows one,
+/// and a forked process all reach the same pages, and which pages each
+/// of them reaches is not followed. So the memory has one history: it
+/// was writable once any mapping of it was, and executable once any
+/// was.
+///
+/// While the memory has had one mapping only, each range of that
+/// mapping is all there is to know about its pages, and this history
+/// is kept but not used.
+#[derive(Debug, Clone, Copy, Default)]
+struct SharedMemory {
+    written: bool,
+    executable: bool,
+    /// More than one mapping of the memory was made: by `mmap`, by
+    /// `mremap`, or by a `fork` of a process that has one.
+    several: bool,
+}
+
+impl SharedMemory {
+    /// Pages of the memory are mapped, or set, to `protection`. What
+    /// that makes true: (writable while a mapping of the memory is or
+    /// was executable, executable after a mapping of it was writable).
+    fn takes(&mut self, protection: Protection) -> (bool, bool) {
+        let found = (
+            protection.write && self.executable,
+            protection.execute && self.written,
+        );
+        self.written |= protection.write;
+        self.executable |= protection.execute;
+        found
+    }
 }
 
 impl Range {
@@ -163,6 +201,7 @@ impl Range {
         self.protection == other.protection
             && self.backing == other.backing
             && self.were_writable == other.were_writable
+            && self.shared == other.shared
     }
 }
 
@@ -359,6 +398,18 @@ pub struct Alarm {
     /// alarm is for the pages the call may have changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call_failed: Option<&'static str>,
+    /// The pages are shared memory (a file mapped shared, or an
+    /// anonymous shared mapping), and what makes this an alarm was done
+    /// to that memory, through this mapping or another one: it was
+    /// writable at some time and pages of it are made executable, or it
+    /// was executable at some time and pages of it are made writable.
+    /// Which mapping of the memory was used for it is not followed.
+    #[serde(skip_serializing_if = "is_false")]
+    pub shared_history: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// What a call did to memory.
@@ -667,6 +718,11 @@ pub struct TraceReport {
     /// once, executable with no file mapped), and frames are not tied
     /// to mappings.
     pub replay_stopped_at: Option<usize>,
+    /// Alarms may be missing: the replay stopped, ranges of memory or
+    /// the memory of a forked process were left out at the limit of
+    /// ranges, or a call that changes memory was not followed. The
+    /// notes say which.
+    pub alarms_incomplete: bool,
     /// What stands behind the memory that events, alarms and frames
     /// refer to by index. Each is held once, however many refer to it.
     pub backings: Vec<MemoryBacking>,
@@ -900,6 +956,7 @@ fn changes_memory(name: &str) -> bool {
             | "mremap"
             | "brk"
             | "shmat"
+            | "remap_file_pages"
             | "execve"
             | "execveat"
             | "clone"
@@ -920,6 +977,18 @@ fn anonymous(flags: &str) -> bool {
     })
 }
 
+/// The mapping is shared (`MAP_SHARED`, `MAP_SHARED_VALIDATE`): what is
+/// written through it is in the file, and in every other mapping of it.
+fn shared(flags: &str) -> bool {
+    flags.split('|').any(|flag| {
+        let flag = flag.trim();
+        flag == "MAP_SHARED"
+            || flag == "MAP_SHARED_VALIDATE"
+            || (flag.starts_with(|character: char| character.is_ascii_digit())
+                && number(flag).is_some_and(|bits| bits & 0x1 != 0))
+    })
+}
+
 /// The replay of the memory changes over all threads.
 struct Replay {
     spaces: Vec<Space>,
@@ -937,9 +1006,12 @@ struct Replay {
     /// Calls that change memory and were not understood, and the first.
     not_followed: u64,
     first_not_followed: Option<usize>,
-    /// Calls that made a second mapping of shared pages, and the first.
-    second_mappings: u64,
-    first_second_mapping: Option<usize>,
+    /// The shared memories that ranges name, all address spaces
+    /// together: a forked process has the memory of its parent.
+    shared: Vec<SharedMemory>,
+    /// The shared memory of a file, by a hash of its path. Two paths
+    /// with one hash are taken for one file: that errs toward an alarm.
+    shared_of_file: HashMap<u64, u32>,
 }
 
 impl Replay {
@@ -963,8 +1035,8 @@ impl Replay {
             copies_left_out: 0,
             not_followed: 0,
             first_not_followed: None,
-            second_mappings: 0,
-            first_second_mapping: None,
+            shared: Vec::new(),
+            shared_of_file: HashMap::new(),
         }
     }
 
@@ -977,6 +1049,40 @@ impl Replay {
         self.backings.push(backing.clone());
         self.backing_index.insert(backing, index);
         index
+    }
+
+    /// The shared memory behind a new shared mapping: that of the file,
+    /// by its path, whether or not it is deleted by now; a new one for
+    /// anonymous memory, and for a descriptor with no path.
+    fn shared_memory(&mut self, backing: &MemoryBacking) -> u32 {
+        use std::hash::{Hash, Hasher};
+        let path = match backing {
+            MemoryBacking::File(path) | MemoryBacking::DeletedFile(path) => Some((0u8, path)),
+            MemoryBacking::Memfd(name) => Some((1u8, name)),
+            MemoryBacking::Anonymous | MemoryBacking::Heap | MemoryBacking::Unknown => None,
+        };
+        let key = path.map(|path| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            path.hash(&mut hasher);
+            hasher.finish()
+        });
+        if let Some(memory) = key.and_then(|key| self.shared_of_file.get(&key)).copied() {
+            // Another mapping of the file.
+            if let Some(history) = self.shared.get_mut(memory as usize) {
+                history.several = true;
+            }
+            return memory;
+        }
+        let memory = self.new_shared_memory(SharedMemory::default());
+        if let Some(key) = key {
+            self.shared_of_file.insert(key, memory);
+        }
+        memory
+    }
+
+    fn new_shared_memory(&mut self, memory: SharedMemory) -> u32 {
+        self.shared.push(memory);
+        u32::try_from(self.shared.len() - 1).unwrap_or(u32::MAX)
     }
 
     fn without_file(&self, backing: u32) -> bool {
@@ -1067,6 +1173,16 @@ impl Replay {
             let ranges = self.spaces[parent_space].ranges.len();
             if !self.budget.work(ranges as u64 + 1) {
                 return Some(());
+            }
+            // The new process has a mapping of its own of each shared
+            // memory its parent has.
+            for range in self.spaces[parent_space].ranges.values() {
+                if let Some(history) = range
+                    .shared
+                    .and_then(|memory| self.shared.get_mut(memory as usize))
+                {
+                    history.several = true;
+                }
             }
             let copy = if self.budget.live.saturating_add(ranges) > self.budget.max_live {
                 self.copies_left_out += 1;
@@ -1196,6 +1312,7 @@ impl Replay {
             backing,
             mapped_by,
             call_failed: failed,
+            shared_history: false,
         });
     }
 
@@ -1223,11 +1340,31 @@ impl Replay {
             "mmap" | "mmap2" => {
                 let (first, end, protection, backing) = mapping(call, &arguments)?;
                 let without_file = backing.without_file();
+                let shared = arguments
+                    .get(3)
+                    .is_some_and(|flags| shared(flags))
+                    .then(|| self.shared_memory(&backing));
                 let backing = self.backing(backing);
                 let space = self.space(tid);
                 let mut kinds = Vec::new();
                 if protection.execute && protection.write {
                     kinds.push(AlarmKind::WritableAndExecutable);
+                }
+                // Shared memory that another mapping made writable, or
+                // executable, before this one.
+                let mut shared_history = false;
+                if let Some(memory) = shared.and_then(|memory| self.shared.get_mut(memory as usize))
+                {
+                    let (writable_and_executable, writable_to_executable) =
+                        memory.takes(protection);
+                    if writable_and_executable && kinds.is_empty() {
+                        kinds.push(AlarmKind::WritableAndExecutable);
+                        shared_history = true;
+                    }
+                    if writable_to_executable {
+                        kinds.push(AlarmKind::WritableToExecutable);
+                        shared_history = true;
+                    }
                 }
                 if protection.execute && without_file {
                     kinds.push(AlarmKind::ExecutableWithoutFile);
@@ -1245,6 +1382,7 @@ impl Replay {
                         backing: backing as usize,
                         mapped_by: Some(index),
                         call_failed: None,
+                        shared_history,
                     });
                 }
                 self.spaces[space].map(
@@ -1256,6 +1394,7 @@ impl Replay {
                         backing,
                         were_writable: protection.write,
                         mapped_by: by,
+                        shared,
                     },
                     &mut self.budget,
                 );
@@ -1286,6 +1425,11 @@ impl Replay {
                 let mut before: Vec<Protection> = Vec::new();
                 let mut first_range: Option<Range> = None;
                 let mut were_writable = false;
+                // For ranges of shared memory: what the memory was
+                // through any mapping of it, and which memories.
+                let mut shared_written = false;
+                let mut shared_executable = false;
+                let mut memories: Vec<u32> = Vec::new();
                 let mut no_file = false;
                 let mut gaps = Vec::new();
                 let mut cursor = first;
@@ -1297,6 +1441,18 @@ impl Replay {
                         before.push(range.protection);
                     }
                     were_writable |= !range.protection.execute && range.were_writable;
+                    if let Some(memory) = range.shared {
+                        if let Some(history) = self.shared.get(memory as usize) {
+                            shared_written |= history.several
+                                && !range.protection.execute
+                                && !range.were_writable
+                                && history.written;
+                            shared_executable |= history.several && history.executable;
+                        }
+                        if memories.last() != Some(&memory) {
+                            memories.push(memory);
+                        }
+                    }
                     first_range.get_or_insert(*range);
                     if *key > cursor {
                         gaps.push((cursor, *key));
@@ -1327,8 +1483,22 @@ impl Replay {
                 if cursor < end {
                     gaps.push((cursor, end));
                 }
-                if protection.execute && were_writable {
+                // Shared memory: writable while a mapping of it is or
+                // was executable, or executable after a mapping of it
+                // was writable.
+                let mut shared_history = false;
+                if protection.write && !protection.execute && shared_executable {
+                    kinds.push(AlarmKind::WritableAndExecutable);
+                    shared_history = true;
+                }
+                if protection.execute && (were_writable || shared_written) {
                     kinds.push(AlarmKind::WritableToExecutable);
+                    shared_history |= shared_written;
+                }
+                for memory in memories {
+                    if let Some(history) = self.shared.get_mut(memory as usize) {
+                        history.takes(protection);
+                    }
                 }
                 // Pages no traced call mapped: known from now on, with
                 // what they held before unknown. A call that failed
@@ -1354,6 +1524,7 @@ impl Replay {
                                 backing,
                                 were_writable: protection.write,
                                 mapped_by: None,
+                                shared: None,
                             },
                             &mut self.budget,
                         );
@@ -1389,6 +1560,7 @@ impl Replay {
                             .and_then(|range| range.mapped_by)
                             .map(|event| event as usize),
                         call_failed: failed,
+                        shared_history,
                     });
                 }
                 if failed.is_some() {
@@ -1430,117 +1602,183 @@ impl Replay {
                 let space_index = self.space(tid);
                 let space = &mut self.spaces[space_index];
                 let budget = &mut self.budget;
-                let effect = Some(Some(MemoryEffect {
+                let mut effect = MemoryEffect {
                     operation: "move",
                     start: new,
                     length: new_length,
                     protection: None,
                     backing: None,
-                }));
-                // Pages that come to be from pages of a range are of
-                // its kind; where that range is not known, neither are
-                // they.
-                let mut like = |space: &mut Space, from: u64, start: u64, end: u64| match space
-                    .find(from)
-                    .map(|(_, range)| *range)
-                {
-                    Some(range) => space.map(start, end, Range { end, ..range }, budget),
-                    None => space.unmap(start, end, budget),
                 };
+                // The pages the call maps that were not mapped by it
+                // before: a second mapping, or what a mapping grew by.
+                let mut more: Option<(u64, Range)> = None;
                 if old_length == 0 {
                     // A second mapping of the same shared pages. The
                     // old one stays. The kernel makes it one area with
                     // the protection of the area at `old`, as long as
-                    // the call asks, and each of its pages is the page
-                    // at the same place after `old`.
-                    //
-                    // What is written through one of the two is in the
-                    // other, before this call or after it, and which
-                    // pages are written through the other is not
-                    // followed: the pages of both count as written from
-                    // here on, so that making one of them executable is
-                    // the flip it may be.
-                    self.second_mappings += 1;
-                    self.first_second_mapping.get_or_insert(index);
-                    let first = space.find(old).map(|(_, range)| *range);
-                    let source_end = old.saturating_add(new_length);
-                    let Some(keys) = space.cut(old, source_end, budget) else {
-                        return Some(None);
+                    // the call asks. Where the old pages are not known,
+                    // the new ones are not either.
+                    effect.operation = "map";
+                    let Some((first_start, first)) =
+                        space.find(old).map(|(start, range)| (start, *range))
+                    else {
+                        space.unmap(new, new_end, budget);
+                        return Some(Some(effect));
                     };
-                    for key in keys {
-                        if let Some(range) = space.ranges.get_mut(&key) {
-                            range.were_writable = true;
+                    let memory = match first.shared {
+                        Some(memory) => memory,
+                        None => {
+                            // The kernel does this for shared memory
+                            // only, and the replay did not know these
+                            // pages as shared (mapped before the trace,
+                            // or by a call whose flags were not read).
+                            // They are shared memory from here on, with
+                            // a history that is not known: it counts as
+                            // written.
+                            let source_end = old.saturating_add(new_length);
+                            let keys: Vec<u64> = space
+                                .ranges
+                                .range(first_start..source_end)
+                                .map(|(start, _)| *start)
+                                .collect();
+                            if !budget.work(keys.len() as u64 + 1) {
+                                return Some(None);
+                            }
+                            let mut history = SharedMemory {
+                                written: true,
+                                ..SharedMemory::default()
+                            };
+                            let memory = u32::try_from(self.shared.len()).unwrap_or(u32::MAX);
+                            for key in keys {
+                                if let Some(range) = space.ranges.get_mut(&key)
+                                    && range.shared.is_none()
+                                {
+                                    range.shared = Some(memory);
+                                    history.executable |= range.protection.execute;
+                                }
+                            }
+                            self.shared.push(history);
+                            memory
                         }
-                    }
-                    space.join(old, source_end, None, budget);
-                    match first {
-                        Some(first) => space.map(
-                            new,
-                            new_end,
-                            Range {
-                                end: new_end,
-                                were_writable: true,
-                                ..first
-                            },
-                            budget,
-                        ),
-                        // Where the old pages are not known, the new
-                        // ones are not either.
-                        None => space.unmap(new, new_end, budget),
-                    }
-                    return effect;
-                }
-                if new == old {
-                    // In place: the end moves.
+                    };
+                    let second = Range {
+                        end: new_end,
+                        mapped_by: by,
+                        shared: Some(memory),
+                        ..first
+                    };
+                    space.map(new, new_end, second, budget);
+                    effect.protection = Some(second.protection);
+                    effect.backing = Some(second.backing as usize);
+                    more = Some((new, second));
+                } else if new == old {
+                    // In place: the end moves. What the mapping grows
+                    // by is of the kind of its end.
                     if new_length < old_length {
                         space.unmap(new_end, old_end, budget);
                     } else if new_length > old_length {
-                        like(space, old_end - 1, old_end, new_end);
+                        match space.find(old_end - 1).map(|(_, range)| *range) {
+                            Some(range) => {
+                                let grown = Range {
+                                    end: new_end,
+                                    ..range
+                                };
+                                space.map(old_end, new_end, grown, budget);
+                                more = Some((old_end, grown));
+                            }
+                            None => space.unmap(old_end, new_end, budget),
+                        }
                     }
-                    return effect;
-                }
-                // To another place: each range goes with its own
-                // history. The old pages stay mapped, and empty, with
-                // `MREMAP_DONTUNMAP`.
-                let moved_end = old + old_length.min(new_length);
-                let Some(keys) = space.cut(old, moved_end, budget) else {
-                    return Some(None);
-                };
-                let moved: Vec<(u64, Range)> = keys
-                    .iter()
-                    .filter_map(|key| space.ranges.get(key).map(|range| (*key, *range)))
-                    .collect();
-                if flags & MREMAP_DONTUNMAP == 0 {
-                    space.unmap(old, old_end, budget);
-                }
-                space.unmap(new, new_end, budget);
-                let mut last = None;
-                for (start, range) in moved {
-                    let (to, to_end) = (start - old + new, range.end - old + new);
-                    space.map(
-                        to,
-                        to_end,
-                        Range {
-                            end: to_end,
-                            ..range
-                        },
-                        budget,
-                    );
-                    last = (range.end == moved_end).then_some(range);
-                }
-                // What the mapping grew by is of the kind of its end.
-                if let (true, Some(range)) = (new_length > old_length, last) {
-                    space.map(
-                        new + old_length,
-                        new_end,
-                        Range {
+                } else {
+                    // To another place: each range goes with its own
+                    // history. The old pages stay mapped, and empty,
+                    // with `MREMAP_DONTUNMAP`.
+                    let moved_end = old + old_length.min(new_length);
+                    let Some(keys) = space.cut(old, moved_end, budget) else {
+                        return Some(None);
+                    };
+                    let moved: Vec<(u64, Range)> = keys
+                        .iter()
+                        .filter_map(|key| space.ranges.get(key).map(|range| (*key, *range)))
+                        .collect();
+                    if flags & MREMAP_DONTUNMAP == 0 {
+                        space.unmap(old, old_end, budget);
+                    } else {
+                        // The old pages stay mapped: for shared memory
+                        // they are a second mapping of it.
+                        for (_, range) in &moved {
+                            if let Some(history) = range
+                                .shared
+                                .and_then(|memory| self.shared.get_mut(memory as usize))
+                            {
+                                history.several = true;
+                            }
+                        }
+                    }
+                    space.unmap(new, new_end, budget);
+                    let mut last = None;
+                    for (start, range) in moved {
+                        let (to, to_end) = (start - old + new, range.end - old + new);
+                        space.map(
+                            to,
+                            to_end,
+                            Range {
+                                end: to_end,
+                                ..range
+                            },
+                            budget,
+                        );
+                        last = (range.end == moved_end).then_some(range);
+                    }
+                    // What the mapping grew by is of the kind of its
+                    // end.
+                    if let (true, Some(range)) = (new_length > old_length, last) {
+                        let grown = Range {
                             end: new_end,
                             ..range
-                        },
-                        budget,
-                    );
+                        };
+                        space.map(new + old_length, new_end, grown, budget);
+                        more = Some((new + old_length, grown));
+                    }
                 }
-                effect
+                // More pages of shared memory are mapped: the next
+                // pages of the file, or the same pages a second time.
+                // They can be mapped elsewhere too, so they are what
+                // the memory is: writable while a mapping of it is or
+                // was executable, or executable after one was writable.
+                if let Some((start, range)) = more
+                    && let Some(history) = range
+                        .shared
+                        .and_then(|memory| self.shared.get_mut(memory as usize))
+                {
+                    history.several = true;
+                    let (writable_and_executable, writable_to_executable) =
+                        history.takes(range.protection);
+                    let mut kinds = Vec::new();
+                    if writable_and_executable {
+                        kinds.push(AlarmKind::WritableAndExecutable);
+                    }
+                    if writable_to_executable {
+                        kinds.push(AlarmKind::WritableToExecutable);
+                    }
+                    if !kinds.is_empty() {
+                        alarms.push(Alarm {
+                            kinds,
+                            event: index,
+                            tid,
+                            time_us,
+                            start,
+                            length: range.end - start,
+                            protection: range.protection,
+                            before: None,
+                            backing: range.backing as usize,
+                            mapped_by: range.mapped_by.map(|event| event as usize),
+                            call_failed: None,
+                            shared_history: true,
+                        });
+                    }
+                }
+                Some(Some(effect))
             }
             "brk" => {
                 let now = returned(call)?;
@@ -1570,6 +1808,7 @@ impl Replay {
                             backing: heap,
                             were_writable: true,
                             mapped_by,
+                            shared: None,
                         },
                         &mut self.budget,
                     );
@@ -1604,20 +1843,45 @@ impl Replay {
             start,
             protection: range.protection,
             backing: range.backing as usize,
-            were_writable: range.were_writable,
+            // Shared memory was writable once any mapping of it was.
+            were_writable: range.were_writable
+                || range
+                    .shared
+                    .and_then(|memory| self.shared.get(memory as usize))
+                    .is_some_and(|history| history.several && history.written),
             mapped_by: range.mapped_by.map(|event| event as usize),
         })
     }
 }
 
 /// A file offset to the static address of the byte there, through the
-/// `PT_LOAD` table. `None` when no segment, or more than one, holds the
-/// offset in the file.
+/// `PT_LOAD` table. An error when no segment, or more than one, holds
+/// the offset in the file.
+///
+/// The offset just after the last byte of an executable segment counts
+/// as in it when no segment holds it: it is where a call made by the
+/// last instruction of the segment returns to, and a frame can be
+/// there (a program whose last instruction is `syscall`).
 pub fn static_address_of_offset(image: &ModuleImage, offset: u64) -> Result<u64, &'static str> {
-    let mut holders = image.layout.segments.iter().filter(|segment| {
+    let segments = &image.layout.segments;
+    let mut holders = segments.iter().filter(|segment| {
         offset >= segment.file_offset && offset - segment.file_offset < segment.file_size
     });
-    let first = holders.next().ok_or("outside_segments")?;
+    let first = match holders.next() {
+        Some(first) => first,
+        None => {
+            let mut ends = segments.iter().filter(|segment| {
+                segment.executable
+                    && segment.file_size > 0
+                    && segment.file_offset.checked_add(segment.file_size) == Some(offset)
+            });
+            let end = ends.next().ok_or("outside_segments")?;
+            if ends.next().is_some() {
+                return Err("ambiguous_offset");
+            }
+            end
+        }
+    };
     if holders.next().is_some() {
         return Err("ambiguous_offset");
     }
@@ -2164,16 +2428,9 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
     }
     if replay.not_followed > 0 {
         notes.push(format!(
-            "{} calls that change memory were not followed (the first is event {}): `shmat`, or arguments that were not understood; the alarms may be incomplete",
+            "{} calls that change memory were not followed (the first is event {}): `shmat`, `remap_file_pages`, or arguments that were not understood; the alarms may be incomplete",
             replay.not_followed,
             replay.first_not_followed.unwrap_or(0)
-        ));
-    }
-    if replay.second_mappings > 0 {
-        notes.push(format!(
-            "{} calls made a second mapping of shared pages (the first is event {}): `mremap` with an old size of 0; what is written through one mapping is in the other, so the pages of both count as written from that call on, and making one of them executable raises `writable_to_executable`",
-            replay.second_mappings,
-            replay.first_second_mapping.unwrap_or(0)
         ));
     }
     if tool_symbols_absent > 0 {
@@ -2189,6 +2446,11 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         events: reports,
         alarms,
         replay_stopped_at: replay.stopped_at,
+        alarms_incomplete: replay.stopped_at.is_some()
+            || replay.budget.dropped > 0
+            || replay.copies_left_out > 0
+            || replay.not_followed > 0
+            || unknown_memory_lines > 0,
         backings: replay.backings,
         functions,
         files,
@@ -2423,6 +2685,37 @@ mod replay_pins {
         replay.apply(1, 100, None, &second, &mut alarms);
         assert_eq!(held(&replay), 2);
         assert_eq!(replay.budget.live, 2);
+    }
+
+    #[test]
+    fn a_second_mapping_of_pages_not_known_as_shared_costs_the_ranges_it_goes_over() {
+        // Four private ranges that stay apart; a second mapping over
+        // all of them makes them shared memory, one unit a range and
+        // one for the call, and one more to map the new range.
+        let mut replay = Replay::new(0);
+        let mut alarms = Vec::new();
+        for (index, protection) in ["PROT_READ", "PROT_NONE", "PROT_READ", "PROT_NONE"]
+            .iter()
+            .enumerate()
+        {
+            let map = map_pages(1, protection, A + index as u64 * PAGE_BYTES);
+            replay.apply(index, 100, None, &map, &mut alarms);
+        }
+        let left = replay.budget.work_left;
+        let second = call(
+            "mremap",
+            &format!("{A:#x}, 0, {}, MREMAP_MAYMOVE", 4 * PAGE_BYTES),
+            A + 64 * PAGE_BYTES,
+        );
+        replay.apply(4, 100, None, &second, &mut alarms);
+        assert_eq!(left - replay.budget.work_left, 6);
+        assert_eq!(held(&replay), 5);
+        let shared: Vec<bool> = replay.spaces[0]
+            .ranges
+            .values()
+            .map(|range| range.shared.is_some())
+            .collect();
+        assert_eq!(shared, [true; 5]);
     }
 
     #[test]

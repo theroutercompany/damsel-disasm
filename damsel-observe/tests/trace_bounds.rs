@@ -216,6 +216,14 @@ fn processes_forked_past_the_ranges_held_start_with_no_memory_and_the_report_say
             .any(|note| note.contains("followed up to event")),
         "{notes:?}"
     );
+    // Every mapping was tracked, and still the alarms may not be all:
+    // what those processes do to the memory they started with is not
+    // seen.
+    assert!(
+        !notes.iter().any(|note| note.contains("not tracked")),
+        "{notes:?}"
+    );
+    assert_eq!(report["alarms_incomplete"], true);
 }
 
 #[test]

@@ -393,44 +393,25 @@ fn a_page_written_through_one_mapping_and_run_through_the_other_raises_its_alarm
 }
 
 #[test]
-fn a_trace_with_a_second_mapping_says_that_its_pages_count_as_written() {
-    let mut log = Log::new();
-    log.call(&format!(
-        "mmap(NULL, 8192, PROT_READ, MAP_SHARED, 3</tmp/f>, 0) = {A:#x}"
-    ));
-    let second = second_mapping(&mut log, A, 8192, B);
-    let report = log.report();
-    assert!(
-        has_note(
-            &report,
-            &format!("1 calls made a second mapping of shared pages (the first is event {second})")
-        ),
-        "{:?}",
-        notes(&report)
-    );
-    // And a trace with none does not.
-    let mut log = Log::new();
-    log.map(1, RW, A);
-    assert!(!has_note(&log.report(), "second mapping"));
-}
-
-#[test]
-fn a_second_mapping_has_one_protection_and_counts_as_written_with_the_pages_it_is_of() {
+fn a_second_mapping_has_the_protection_of_the_area_at_the_old_address() {
     // The kernel makes the second mapping one area with the protection
     // of the area at the old address (checked on Linux 6.18: `r--s` for
     // both pages here, though the second page of the first mapping is
-    // `rw-s`). Its pages and the pages it is of count as written from
-    // the call on; the third page of the first mapping is not one of
-    // them.
+    // `rw-s`). The memory was writable through the first mapping, and
+    // every page of it says so from the call on, the third page of the
+    // first mapping too: which pages the second mapping reaches is not
+    // followed.
     let mut log = Log::new();
     log.call(&format!(
         "mmap(NULL, 12288, PROT_READ, MAP_SHARED|MAP_ANONYMOUS, -1, 0) = {A:#x}"
     ));
     log.protect(A + 0x1000, 4096, RW);
-    second_mapping(&mut log, A, 8192, B);
+    let before = log.probe(A + 0x2010);
+    let second = second_mapping(&mut log, A, 8192, B);
     let probes =
         [B + 0x10, B + 0x1010, A + 0x10, A + 0x1010, A + 0x2010].map(|address| log.probe(address));
     let report = log.report();
+    assert_eq!(frame_memory(&report, before)["were_writable"], false);
     let seen = probes.map(|probe| {
         let memory = frame_memory(&report, probe);
         (
@@ -445,9 +426,14 @@ fn a_second_mapping_has_one_protection_and_counts_as_written_with_the_pages_it_i
             ("r--", true),
             ("r--", true),
             ("rw-", true),
-            ("r--", false)
+            ("r--", true)
         ]
     );
+    // The second mapping is a mapping the call made.
+    assert_eq!(report["events"][second]["memory"]["operation"], "map");
+    assert_eq!(report["events"][second]["memory"]["protection"], "r--");
+    assert_eq!(frame_memory(&report, probes[0])["mapped_by"], second);
+    assert_eq!(kinds(&report), Vec::<Vec<&str>>::new());
 }
 
 #[test]
@@ -506,9 +492,12 @@ fn executable_shared_pages_set_writable_through_a_second_mapping_raise_an_alarm(
     let mut log = Log::new();
     shared_file(&mut log, 2, RX, A);
     second_mapping(&mut log, A, 8192, B);
+    let second = log.probe(B + 0x10);
     let writable = log.protect(B, 8192, RW);
+    let report = log.report();
+    assert_eq!(frame_memory(&report, second)["protection"], "r-x");
     assert_eq!(
-        the_alarm(&log.report()),
+        the_alarm(&report),
         (writable as u64, vec!["writable_and_executable"], true)
     );
 
@@ -676,22 +665,213 @@ fn shared_memory_a_forked_process_wrote_is_written_in_its_parent() {
 }
 
 #[test]
-fn a_single_shared_mapping_set_writable_after_it_was_executable_raises_an_alarm_then_too() {
-    // Whether another mapping of the memory is executable at that time
-    // is not followed: that one was, at some time, is.
+fn a_shared_mapping_is_known_by_its_flag_as_a_name_or_a_number() {
+    for flags in [
+        "MAP_SHARED_VALIDATE",
+        "0x1",
+        "0x3",
+        "MAP_SHARED|MAP_POPULATE",
+    ] {
+        let mut log = Log::new();
+        log.call(&format!(
+            "mmap(NULL, 4096, {RW}, {flags}, 3</tmp/f>, 0) = {A:#x}"
+        ));
+        let executable = log.call(&format!(
+            "mmap(NULL, 4096, {RX}, {flags}, 3</tmp/f>, 0) = {B:#x}"
+        ));
+        assert_eq!(
+            the_alarm(&log.report()),
+            (executable as u64, vec!["writable_to_executable"], true),
+            "{flags}"
+        );
+    }
+    // A private mapping by number.
     let mut log = Log::new();
-    shared_file(&mut log, 2, RX, A);
-    let writable = log.protect(A, 8192, RW);
-    let flip = log.protect(A, 8192, RX);
+    log.call(&format!(
+        "mmap(NULL, 4096, {RW}, 0x2, 3</tmp/f>, 0) = {A:#x}"
+    ));
+    log.call(&format!(
+        "mmap(NULL, 4096, {RX}, 0x2, 3</tmp/f>, 0) = {B:#x}"
+    ));
+    assert_eq!(kinds(&log.report()), Vec::<Vec<&str>>::new());
+}
+
+#[test]
+fn a_file_is_the_same_shared_memory_after_it_was_deleted() {
+    let mut log = Log::new();
+    shared_file(&mut log, 1, RW, A);
+    let executable = log.call(&format!(
+        "mmap(NULL, 4096, {RX}, MAP_SHARED, 3</tmp/f>(deleted), 0) = {B:#x}"
+    ));
+    assert_eq!(
+        the_alarm(&log.report()),
+        (executable as u64, vec!["writable_to_executable"], true)
+    );
+}
+
+#[test]
+fn shared_pages_left_behind_by_a_move_are_a_second_mapping() {
+    // `MREMAP_DONTUNMAP` keeps the old pages mapped: for shared memory
+    // they show the pages that moved.
+    let mut log = Log::new();
+    shared_file(&mut log, 1, R, A);
+    log.call(&format!(
+        "mremap({A:#x}, 4096, 4096, MREMAP_MAYMOVE|MREMAP_DONTUNMAP) = {B:#x}"
+    ));
+    log.protect(A, 4096, RW);
+    let flip = log.protect(B, 4096, RX);
+    assert_eq!(
+        the_alarm(&log.report()),
+        (flip as u64, vec!["writable_to_executable"], true)
+    );
+}
+
+#[test]
+fn a_second_mapping_of_pages_not_known_as_shared_has_a_history_that_is_not_known() {
+    // Pages from before the trace, known only by a `mprotect` that made
+    // them executable. A second mapping of them is executable too, and
+    // what was written to them is not known: the call raises the alarm.
+    // Setting either mapping writable raises one as well.
+    let mut log = Log::new();
+    log.protect(A, 8192, RX);
+    let second = second_mapping(&mut log, A, 8192, B);
+    let writable = log.protect(A, 4096, RW);
     let report = log.report();
+    let found = report["alarms"].as_array().expect("alarms");
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found[0]["event"], second);
+    assert_eq!(found[0]["start"], "0x7f0000800000");
+    assert_eq!(found[0]["shared_history"], true);
+    assert_eq!(found[1]["event"], writable);
+    assert_eq!(found[1]["shared_history"], true);
     assert_eq!(
         kinds(&report),
-        [["writable_and_executable"], ["writable_to_executable"]]
+        [["writable_to_executable"], ["writable_and_executable"]]
     );
-    assert_eq!(report["alarms"][0]["event"], writable);
-    assert_eq!(report["alarms"][0]["shared_history"], true);
-    assert_eq!(report["alarms"][1]["event"], flip);
-    assert_eq!(report["alarms"][1].get("shared_history"), None);
+}
+
+#[test]
+fn a_second_mapping_of_pages_not_known_as_shared_knows_which_of_them_are_executable() {
+    // Two pages from before the trace: the first read-only, the second
+    // executable. A second mapping of both has the protection of the
+    // first. Set writable, it writes pages the first mapping runs.
+    let mut log = Log::new();
+    log.protect(A, 4096, R);
+    log.protect(A + 0x1000, 4096, RX);
+    second_mapping(&mut log, A, 8192, B);
+    let writable = log.protect(B, 8192, RW);
+    assert_eq!(
+        the_alarm(&log.report()),
+        (writable as u64, vec!["writable_and_executable"], true)
+    );
+}
+
+#[test]
+fn an_alarm_is_marked_as_shared_history_only_where_the_pages_have_no_such_history_themselves() {
+    // The pages made executable were writable themselves: the alarm is
+    // the plain one, whatever other mappings the file has.
+    let mut log = Log::new();
+    shared_file(&mut log, 1, RW, A);
+    shared_file(&mut log, 1, R, B);
+    let flip = log.protect(A, 4096, RX);
+    assert_eq!(
+        the_alarm(&log.report()),
+        (flip as u64, vec!["writable_to_executable"], false)
+    );
+}
+
+#[test]
+fn shared_pages_that_are_executable_already_raise_no_second_alarm_when_set_executable_again() {
+    let mut log = Log::new();
+    shared_file(&mut log, 1, RW, A);
+    let executable = shared_file(&mut log, 1, RX, B);
+    log.protect(B, 4096, RX);
+    assert_eq!(
+        the_alarm(&log.report()),
+        (executable as u64, vec!["writable_to_executable"], true)
+    );
+}
+
+#[test]
+fn mappings_side_by_side_of_different_shared_memory_keep_their_own_history() {
+    // Two anonymous shared mappings, one after the other in memory,
+    // set read-only by one call over both; only the first was
+    // executable once. A second mapping of the other one, set writable,
+    // writes nothing that was executable.
+    let mut log = Log::new();
+    let anonymous = "MAP_SHARED|MAP_ANONYMOUS, -1, 0";
+    let first = log.call(&format!("mmap(NULL, 4096, {RX}, {anonymous}) = {A:#x}"));
+    log.call(&format!(
+        "mmap(NULL, 4096, {R}, {anonymous}) = {:#x}",
+        A + 0x1000
+    ));
+    log.protect(A, 8192, R);
+    second_mapping(&mut log, A + 0x1000, 4096, B);
+    log.protect(B, 4096, RW);
+    assert_eq!(
+        the_alarm(&log.report()),
+        (first as u64, vec!["executable_without_file"], false)
+    );
+}
+
+#[test]
+fn a_memory_call_on_a_line_that_is_not_understood_leaves_the_count_of_alarms_incomplete() {
+    let mut log = Log::new();
+    log.map(1, RW, A);
+    log.text.push_str("1796134000.500000 mprotect(???\n");
+    let report = log.report();
+    assert!(
+        has_note(
+            &report,
+            "1 of the lines not understood name a call that changes memory"
+        ),
+        "{:?}",
+        notes(&report)
+    );
+    assert_eq!(report["alarms_incomplete"], true);
+}
+
+#[test]
+fn a_call_that_remaps_the_pages_of_a_file_is_counted_as_not_followed() {
+    let mut log = Log::new();
+    shared_file(&mut log, 2, R, A);
+    log.call(&format!("remap_file_pages({A:#x}, 4096, 0, 1, 0) = 0"));
+    let report = log.report();
+    assert!(
+        has_note(
+            &report,
+            "1 calls that change memory were not followed (the first is event 1)"
+        ),
+        "{:?}",
+        notes(&report)
+    );
+    assert_eq!(report["alarms_incomplete"], true);
+}
+
+#[test]
+fn shared_memory_with_one_mapping_is_followed_range_by_range() {
+    // No other mapping can reach the pages: setting an executable
+    // mapping writable raises nothing, and the flip back is the alarm,
+    // by what the range itself was.
+    let mut log = Log::new();
+    shared_file(&mut log, 2, RX, A);
+    log.protect(A, 8192, RW);
+    let flip = log.protect(A, 8192, RX);
+    let report = log.report();
+    assert_eq!(kinds(&report), [["writable_to_executable"]]);
+    assert_eq!(report["alarms"][0]["event"], flip);
+    assert_eq!(report["alarms"][0].get("shared_history"), None);
+
+    // And a page of it that was never writable is not one because
+    // another page was.
+    let mut log = Log::new();
+    shared_file(&mut log, 2, R, A);
+    log.protect(A, 4096, RW);
+    log.protect(A + 0x1000, 4096, RX);
+    let probe = log.probe(A + 0x1010);
+    let report = log.report();
+    assert_eq!(kinds(&report), Vec::<Vec<&str>>::new());
+    assert_eq!(frame_memory(&report, probe)["were_writable"], false);
 }
 
 // `mremap` that moves pages with different histories (`e6.c`).
@@ -860,6 +1040,18 @@ fn a_frame_at_the_end_of_an_executable_segment_is_placed_and_the_file_is_not_dou
 }
 
 #[test]
+fn the_end_of_a_segment_that_is_not_executable_is_in_no_segment() {
+    // No call returns to the byte after data.
+    let mut data = image(&[(0x1000, 0x100, "main")]);
+    data.layout.segments[0].executable = false;
+    let mut files = Files::default();
+    files.images.insert("/opt/app".to_string(), (data, None));
+    let text = "1700000000.000000 getpid() = 100\n > /opt/app() [0x2000]\n";
+    let report = report(read(&[(100, text)]), &mut files);
+    assert_eq!(report["modules"][0]["state"], "mismatch");
+}
+
+#[test]
 fn a_frame_with_a_relative_path_is_not_placed_and_no_file_is_asked_for() {
     // The same path means another file in another directory.
     let mut files = Files::default();
@@ -977,6 +1169,7 @@ fn a_replay_that_stopped_says_at_which_event_in_the_report() {
         stopped < after as u64,
         "stopped at {stopped}, last event {after}"
     );
+    assert_eq!(report["alarms_incomplete"], true);
 }
 
 #[test]
@@ -986,6 +1179,7 @@ fn a_trace_that_was_followed_to_its_end_says_so_with_a_null_replay_stopped_at() 
     log.protect(A, 4096, RX);
     let report = log.report();
     assert_eq!(report.get("replay_stopped_at"), Some(&Value::Null));
+    assert_eq!(report["alarms_incomplete"], false);
     assert!(!has_note(&report, "followed up to event"));
 }
 

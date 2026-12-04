@@ -300,6 +300,37 @@ fn the_count_of_alarms_says_when_a_call_that_changes_memory_was_not_followed() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn an_alarm_for_what_another_mapping_of_shared_memory_did_says_so() {
+    // A file mapped shared and executable, a second mapping of it made
+    // writable: the pages are written through one while they run
+    // through the other.
+    let dir = work_dir("shared");
+    std::fs::write(
+        dir.join("trace.300"),
+        "1796134001.000000 mmap(NULL, 8192, PROT_READ|PROT_EXEC, MAP_SHARED, 3</tmp/f>, 0) = 0x7f0000000000 <0.000001>\n\
+         1796134001.000001 mremap(0x7f0000000000, 0, 8192, MREMAP_MAYMOVE) = 0x7f0000800000 <0.000001>\n\
+         1796134001.000002 mprotect(0x7f0000800000, 8192, PROT_READ|PROT_WRITE) = 0 <0.000001>\n\
+         1796134001.000003 +++ exited with 0 +++\n",
+    )
+    .expect("write log");
+    let output = damsel()
+        .args(["observe", "trace", "--import"])
+        .arg(dir.join("trace"))
+        .output()
+        .expect("run damsel-cli");
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).expect("utf-8 text");
+    assert!(text.contains("\nalarms: 1\n"), "{text}");
+    assert!(
+        text.contains(
+            "  writable_and_executable  event 2  +0.000002  thread 300\n    0x7f0000800000-0x7f0000802000  rw- (was r-x)  /tmp/f\n    shared memory: it was writable, or executable, through a mapping of it at some time, this one or another\n    mapped by event 1\n"
+        ),
+        "{text}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn an_alarm_for_a_call_that_failed_part_way_says_that_it_failed() {
     // Two pages read-write, the second unmapped, one `mprotect` over
     // both: the kernel makes the first page executable and fails at the

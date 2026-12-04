@@ -685,6 +685,7 @@ const MEMORY_CALLS: &[&str] = &[
     "fork(",
     "vfork(",
     "shmat(",
+    "remap_file_pages(",
 ];
 
 impl StraceReader {

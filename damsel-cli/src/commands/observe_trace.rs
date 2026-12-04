@@ -817,6 +817,12 @@ fn write_text(
             "alarms: {} (incomplete: memory was followed up to event {event} only; see the note)",
             report.alarms.len()
         ))?,
+        // Something else was left out or not followed: the notes say
+        // what.
+        None if report.alarms_incomplete => out.add(format_args!(
+            "alarms: {} (may be incomplete: see the notes)",
+            report.alarms.len()
+        ))?,
         None => out.add(format_args!("alarms: {}", report.alarms.len()))?,
     }
     for alarm in &report.alarms {
@@ -850,6 +856,11 @@ fn write_text(
         if let Some(error) = alarm.call_failed {
             out.add(format_args!(
                 "    the call failed ({error}): the kernel changes pages up to the place it fails at, and these are the pages it may have changed"
+            ))?;
+        }
+        if alarm.shared_history {
+            out.add(format_args!(
+                "    shared memory: it was writable, or executable, through a mapping of it at some time, this one or another"
             ))?;
         }
         if let Some(mapped_by) = alarm.mapped_by.filter(|mapped| *mapped != alarm.event) {
