@@ -29,7 +29,8 @@ use crate::errors::Result;
 /// headers: the fat table of a universal file (when there is one), and the
 /// Mach-O header with its load commands, must end within this prefix of
 /// the file or of the slice. A file whose headers reach further is loaded
-/// in full.
+/// in full. Opening a universal file reads this much of the file and this
+/// much of the slice; a thin file, this much once.
 pub const MAX_HEADER_PREFIX: u64 = 64 * 1024;
 
 const MACH_HEADER_64_LEN: usize = 32;
@@ -117,6 +118,11 @@ pub fn looks_like_shared_cache<P: AsRef<Path>>(path: P) -> std::io::Result<bool>
 /// export trie and of the bind opcodes, the names of the libraries and
 /// rpaths, and the Objective-C metadata. A file malformed in one of those
 /// ways opens here and fails in [`crate::load`].
+///
+/// A string read looks for the terminator in chunks of 1024 bytes, so it
+/// may read up to a chunk past the terminator (and no more than `max_len`
+/// bytes, nor than the section holds), and then reads the string itself
+/// once more. A read of bytes reads the bytes asked for.
 ///
 /// Reads go to the file as it is when they are made; a file changed after
 /// `open` answers with its new bytes, and a file that became too short for

@@ -1283,18 +1283,24 @@ fn two_fat_entries_for_one_slice_are_served_from_it() {
 #[cfg(target_os = "linux")]
 mod bytes_read {
     use super::*;
-    use std::sync::Mutex;
 
-    static IO_LOCK: Mutex<()> = Mutex::new(());
     const FILE_SIZE: u64 = 16 * 1024 * 1024;
-    const LIMIT: u64 = 256 * 1024;
+    /// Reads of one check: of `read_c_string(address, 64)` and
+    /// `read_bytes(address, 8)`, at ten addresses.
+    const READS: u64 = 10;
+    /// What these reads may take by the documentation: a string read scans
+    /// at most its window (64 bytes here, less than a scan chunk) and then
+    /// reads the string itself; a span read takes its length.
+    const PER_READ: u64 = 64 + 64 + 8;
+    /// For what the documentation does not count (a read that is rounded
+    /// up, the file system's own).
+    const SLACK: u64 = 4 * 1024;
 
-    /// `rchar` of `/proc/self/io` counts every `read` of the process, so
-    /// the checks of this module share one lock; a read by another test
-    /// thread in the window would count too.
+    /// `rchar` of this thread counts every `read` the thread makes, so
+    /// reads of other test threads do not count.
     fn rchar() -> u64 {
-        std::fs::read_to_string("/proc/self/io")
-            .expect("read /proc/self/io")
+        std::fs::read_to_string("/proc/thread-self/io")
+            .expect("read /proc/thread-self/io")
             .lines()
             .find_map(|line| line.strip_prefix("rchar: "))
             .expect("rchar field")
@@ -1314,8 +1320,10 @@ mod bytes_read {
         file
     }
 
-    fn check(name: &str, bytes: &[u8]) {
-        let _guard = IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    /// Open reads `prefixes` times [`MAX_HEADER_PREFIX`] at most: one for
+    /// a thin file, two (the fat table, the slice's headers) for a
+    /// universal file.
+    fn check(name: &str, bytes: &[u8], prefixes: u64) {
         let file = padded(bytes);
         // Addresses to read come from the loaded image, before the count.
         let image = load(&file.path).expect("padded file loads");
@@ -1329,7 +1337,7 @@ mod bytes_read {
         let before = rchar();
         let reader = MachoStringReader::open(&file.path).expect("opens");
         let mut found = 0;
-        for index in 0..10u64 {
+        for index in 0..READS {
             let address = addresses[0] + index;
             found += usize::from(reader.read_c_string(address, 64).is_some());
             found += usize::from(reader.read_bytes(address, 8).is_some());
@@ -1337,19 +1345,46 @@ mod bytes_read {
         let read = rchar().saturating_sub(before);
         assert!(reader.reads_on_demand(), "{name}");
         assert!(found > 0, "{name}");
+        let limit = prefixes * MAX_HEADER_PREFIX + READS * PER_READ + SLACK;
         assert!(
-            read < LIMIT,
-            "{name}: open and 10 reads took {read} bytes of a {FILE_SIZE} byte file"
+            read <= limit,
+            "{name}: open and {READS} reads took {read} bytes of a {FILE_SIZE} byte file, \
+             more than the {limit} the documentation allows"
         );
     }
 
     #[test]
     fn open_and_a_few_reads_of_a_large_thin_file_read_a_prefix() {
-        check("thin", &fixture_bytes("arm64e-sample"));
+        check("thin", &fixture_bytes("arm64e-sample"), 1);
     }
 
     #[test]
-    fn open_and_a_few_reads_of_a_large_universal_file_read_a_prefix() {
-        check("universal", &fixture_bytes("universal-hello"));
+    fn open_and_a_few_reads_of_a_large_universal_file_read_two_prefixes() {
+        check("universal", &fixture_bytes("universal-hello"), 2);
+    }
+
+    /// A read with a huge `max_len` reads the string and the chunk that
+    /// holds its terminator, not the file.
+    #[test]
+    fn a_string_read_with_a_huge_max_len_reads_a_chunk_past_the_string() {
+        let file = padded(&fixture_bytes("arm64e-sample"));
+        let image = load(&file.path).expect("padded file loads");
+        let section = image
+            .sections()
+            .iter()
+            .find(|section| section.name == "__cstring")
+            .expect("a cstring section");
+        let reader = MachoStringReader::open(&file.path).expect("opens");
+        let before = rchar();
+        let text = reader.read_c_string(section.address, usize::MAX);
+        let read = rchar().saturating_sub(before);
+        let text = text.expect("a string");
+        // The scan takes one chunk of 1024 bytes (the string is in the
+        // first), and then the string again.
+        assert!(
+            read <= 1024 + text.len() as u64 + SLACK,
+            "{read} bytes for a string of {}",
+            text.len()
+        );
     }
 }
