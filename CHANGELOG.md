@@ -10,6 +10,24 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- `damsel disasm <project>` lists a function (`--function <place>`) or
+  instructions from an address (`--at <place> --count N`) of a project,
+  on Mach-O and on ELF (x86_64, arm64). A renamed function shows its new
+  name as the label and as the target of calls and branches; a comment
+  on an address is printed before its instruction and is `comment` in
+  the JSON rows, with `label`. `--no-annotations` gives the plain
+  listing. `disasm <file>` is unchanged.
+- `damsel hexdump <project> <place> [--len N]`: rows of 16 bytes (address,
+  hex, text) read through the target's sections or segments; `--len`
+  defaults to 256 and is at most 65,536; a run past the end of its
+  section is cut and marked as truncated; an address that is not mapped
+  is `address_not_mapped`.
+- `damsel explain <project> <place>`: one instruction in parts: bytes,
+  operands with their parts, the class where the decoder gives one
+  (call, branch, conditional branch, return), the target of a call, a
+  branch or a PC-relative reference with the name there, the function
+  and offset, and the references from and to the address that the
+  project records.
 - Pseudocode prints an Objective-C message send in bracket form:
   `[x0 title];`, `[x0 setName:x2 age:x3]; /* arguments as integer
   registers */`. It used to print the stub name with two fixed
