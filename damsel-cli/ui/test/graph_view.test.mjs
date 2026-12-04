@@ -782,8 +782,8 @@ test("graph_request_goes_to_the_project_or_to_the_image", async () => {
 
   // A project answers by the address of the function.
   assert.deepEqual(
-    graphRequest({ project: "/tmp/p.damsel", imageId: "7", name: "_main", address: "0x1000" }),
-    { url: "/api/projects/%2Ftmp%2Fp.damsel/cfg/0x1000", init: {} },
+    graphRequest({ project: "projects/one.damsel", imageId: "7", name: "_main", address: "0x1000" }),
+    { url: "/api/projects/projects%2Fone.damsel/cfg/0x1000", init: {} },
   );
   // Without one, the image route, like the pseudocode: the symbol, and the
   // address the symbol starts at.
@@ -988,4 +988,174 @@ test("graph_tag_takes_room_in_the_title_line_and_labels_name_the_block", async (
     graphBlockLabel(second, { lines: [], more: 0, rows: null }, layout, false),
     "Block 0x1010, 4 statements, 1 successor, 1 predecessor",
   );
+});
+
+// --- Review fixes: a hard cap, linear work, layers, keys and edge styles.
+
+// A model of `count` blocks in the shape `graphModel` returns, built by hand
+// so that it does not pass through the cap: each block has `fan` edges to the
+// blocks after it.
+const bigModel = (count, fan) => {
+  const nodes = Array.from({ length: count }, (_, n) => ({
+    id: at(n),
+    address: at(n),
+    statements: 1,
+    terminator: "branch",
+  }));
+  const edges = [];
+  for (let n = 0; n < count; n += 1) {
+    for (let step = 1; step <= fan; step += 1) {
+      if (n + step < count) {
+        edges.push({ from: at(n), to: at(n + step), kind: "branch", at: at(n + step) });
+      }
+    }
+  }
+  return { name: "_big", nodes, edges, outside: [], entry: at(0) };
+};
+
+const timed = (work) => {
+  const start = performance.now();
+  const result = work();
+  return { result, ms: performance.now() - start };
+};
+
+test("graph_a_hostile_answer_is_capped_before_any_work_is_done", async () => {
+  const { graphModel, graphPlan, graphListRows, GRAPH_HARD_BLOCKS, GRAPH_HARD_EDGES } = await loadApp();
+  assert.equal(GRAPH_HARD_BLOCKS, 4096);
+  assert.equal(GRAPH_HARD_EDGES, 16384);
+
+  // 10,000 blocks and 100,000 edges, as one answer.
+  const count = 10000;
+  const payload = answer(
+    Array.from({ length: count }, (_, n) => block(n, "branch", [])),
+    Array.from({ length: 100000 }, (_, n) => edge(n % count, (n * 7 + 1) % count)),
+  );
+  const made = timed(() => {
+    const model = graphModel(payload);
+    return { model, plan: graphPlan(model), rows: graphListRows(model) };
+  });
+  assert.ok(made.ms < 500, `the capped answer is dealt with at once (${made.ms.toFixed(0)} ms)`);
+  assert.deepEqual(made.result.model.tooLarge, { blocks: count, edges: 100000 });
+  assert.equal(made.result.model.nodes.length, 0);
+  assert.equal(made.result.plan.mode, "list");
+  assert.equal(made.result.plan.reason, "too_large");
+  assert.deepEqual(made.result.plan.rows, []);
+  assert.match(made.result.plan.message, /10000 blocks/);
+  assert.match(made.result.plan.message, /100000 edges/);
+  assert.deepEqual(made.result.rows, []);
+
+  // Either count alone is enough, and the cap itself is still let through.
+  const fewBlocks = answer([block(0)], Array.from({ length: GRAPH_HARD_EDGES + 1 }, () => edge(0, 0)));
+  assert.ok(graphModel(fewBlocks).tooLarge);
+  const atCap = graphModel(line(GRAPH_HARD_BLOCKS));
+  assert.equal(atCap.tooLarge, undefined);
+  assert.equal(atCap.nodes.length, GRAPH_HARD_BLOCKS);
+  assert.equal(graphPlan(atCap).reason, "too_many_blocks");
+});
+
+test("graph_list_rows_and_layers_do_work_in_proportion_to_the_size", async () => {
+  const { graphListRows, graphLayers, graphBackEdges } = await loadApp();
+  const model = bigModel(10000, 10);
+  assert.equal(model.edges.length > 99000, true);
+  const rows = timed(() => graphListRows(model));
+  assert.ok(rows.ms < 1000, `list rows of 10000 blocks and ~100000 edges (${rows.ms.toFixed(0)} ms)`);
+  assert.equal(rows.result.length, 10000);
+  assert.equal(rows.result[0].successors.length, 10);
+  assert.equal(rows.result[9999].successors.length, 0);
+  const layers = timed(() => graphLayers(model));
+  assert.ok(layers.ms < 1500, `layers of the same (${layers.ms.toFixed(0)} ms)`);
+  assert.equal(layers.result.layer.get(at(9999)), 9999);
+  assert.equal(graphBackEdges(model).length, 0);
+});
+
+test("graph_a_command_from_the_palette_closes_the_graph_unless_it_belongs_to_it", async () => {
+  const { SHORTCUTS, commandKeepsGraph, paletteRowKeepsGraph } = await loadApp();
+  // One rule: the graph itself, the help list and Escape keep the view.
+  assert.deepEqual(
+    SHORTCUTS.filter((entry) => commandKeepsGraph(entry.action)).map((entry) => entry.action).sort(),
+    ["cancel", "graph", "help"],
+  );
+  for (const action of ["bookmark", "references", "calls", "strings", "hex", "next-function", "goto", "rename"]) {
+    assert.equal(commandKeepsGraph(action), false, action);
+  }
+  assert.equal(commandKeepsGraph("no-such-command"), false);
+  // Names and addresses of the palette go elsewhere, so they close it too.
+  assert.equal(paletteRowKeepsGraph({ kind: "command", action: "graph" }), true);
+  assert.equal(paletteRowKeepsGraph({ kind: "command", action: "bookmark" }), false);
+  assert.equal(paletteRowKeepsGraph({ kind: "name", name: "_main" }), false);
+  assert.equal(paletteRowKeepsGraph({ kind: "address", address: "0x1000" }), false);
+  assert.equal(paletteRowKeepsGraph(null), false);
+});
+
+test("graph_escape_closes_the_layer_on_top", async () => {
+  const { graphEscapeLayer } = await loadApp();
+  assert.equal(graphEscapeLayer({}), "graph");
+  assert.equal(graphEscapeLayer({ help: false, goto: false, note: false }), "graph");
+  assert.equal(graphEscapeLayer({ help: true }), "help");
+  assert.equal(graphEscapeLayer({ goto: true }), "goto");
+  assert.equal(graphEscapeLayer({ note: true }), "note");
+  // Help, the go-to box and the note box sit above the view; the go-to
+  // box and the note box above the help list is not asked for, help first.
+  assert.equal(graphEscapeLayer({ help: true, goto: true, note: true }), "help");
+  assert.equal(graphEscapeLayer({ goto: true, note: true }), "goto");
+});
+
+test("graph_keys_that_would_scroll_the_page_are_the_views", async () => {
+  const { graphKeyAction, graphNeighbor, graphLayout, graphModel } = await loadApp();
+  assert.deepEqual(graphKeyAction("Home"), { action: "move", key: "Home" });
+  assert.deepEqual(graphKeyAction("End"), { action: "move", key: "End" });
+  assert.deepEqual(graphKeyAction(" "), { action: "none" });
+  assert.equal(graphKeyAction("Home", { ctrl: true }), null);
+  assert.equal(graphKeyAction(" ", { alt: true }), null);
+
+  const model = graphModel(diamond());
+  const layout = graphLayout(model, {});
+  // Home is the entry block, End the last block in address order.
+  assert.equal(graphNeighbor(model, layout, at(3), "Home"), at(0));
+  assert.equal(graphNeighbor(model, layout, at(1), "End"), at(3));
+});
+
+test("graph_edge_kinds_differ_in_their_line_and_the_legend_says_the_same", async () => {
+  const { GRAPH_EDGE_STYLES, graphEdgeStyle, graphLegend } = await loadApp();
+  const kinds = ["taken", "fallthrough", "branch"];
+  // Each kind has a line of its own, apart from its colour.
+  const lines = kinds.map((kind) => GRAPH_EDGE_STYLES[kind].dash);
+  assert.equal(new Set(lines).size, 3, "the three dash patterns differ");
+  for (const kind of kinds) {
+    assert.deepEqual(graphEdgeStyle(kind, false), { kind, dash: GRAPH_EDGE_STYLES[kind].dash, start: false });
+    // A back edge keeps the line of its kind and adds a mark at its start.
+    assert.deepEqual(graphEdgeStyle(kind, true), { kind, dash: GRAPH_EDGE_STYLES[kind].dash, start: true });
+  }
+  // An unknown kind is drawn as an unconditional edge.
+  assert.equal(graphEdgeStyle("odd", false).kind, "branch");
+  // The legend is made from the same table: one item for each kind, and
+  // one for back edges that shows the mark and names where they run.
+  const legend = graphLegend();
+  assert.deepEqual(legend.map((item) => item.kind + (item.back ? "+back" : "")), [
+    "taken",
+    "fallthrough",
+    "branch",
+    "branch+back",
+  ]);
+  for (const item of legend) {
+    assert.equal(item.dash, GRAPH_EDGE_STYLES[item.kind].dash);
+    assert.equal(item.start, item.back);
+  }
+  assert.match(legend[3].label, /back edge/);
+  assert.match(legend[3].label, /right/);
+  assert.ok(legend.every((item) => typeof item.label === "string" && item.label !== ""));
+});
+
+test("graph_page_locks_the_scroll_behind_it_and_closes_on_navigation_it_did_not_start", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const script = await readFile(new URL("../app.js", import.meta.url), "utf8");
+  const css = await readFile(new URL("../styles.css", import.meta.url), "utf8");
+  // The root does not scroll while the view is open, and the lock is lifted
+  // when it closes.
+  assert.match(css, /html\.graph-open\s*\{[^}]*overflow:\s*hidden/s);
+  assert.match(script, /classList\.add\("graph-open"\)/);
+  assert.match(script, /classList\.remove\("graph-open"\)/);
+  // A new place from the browser's Back or a hash change is not the view's.
+  assert.match(script, /addEventListener\("popstate",\s*closeGraph\)/);
+  assert.match(script, /addEventListener\("hashchange",\s*closeGraph\)/);
 });
