@@ -422,7 +422,7 @@ impl Emulator {
                 let base_value = self
                     .register(base)
                     .ok_or_else(|| format!("uninitialized base register: {base}"))?;
-                Ok(base_value.wrapping_add_signed(*displacement))
+                Ok(crate::ir::address_value(base_value, *displacement))
             }
             IrExpr::IndexedAddr {
                 base,
@@ -436,9 +436,12 @@ impl Emulator {
                 let index_value = self
                     .register(index)
                     .ok_or_else(|| format!("uninitialized index register: {index}"))?;
-                Ok(base_value
-                    .wrapping_add(index_value.wrapping_mul(*scale))
-                    .wrapping_add_signed(*displacement))
+                Ok(crate::ir::indexed_address_value(
+                    base_value,
+                    index_value,
+                    *scale,
+                    *displacement,
+                ))
             }
             IrExpr::SegmentAddr { segment, .. } => {
                 Err(format!("segment addressing not modeled: {segment}"))

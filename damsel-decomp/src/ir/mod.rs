@@ -94,6 +94,18 @@ impl IrBinOp {
     }
 }
 
+/// The address `base + displacement`, as the emulator computes it.
+pub(crate) fn address_value(base: u64, displacement: i64) -> u64 {
+    base.wrapping_add_signed(displacement)
+}
+
+/// The address `base + index * scale + displacement`, as the emulator
+/// computes it.
+pub(crate) fn indexed_address_value(base: u64, index: u64, scale: u64, displacement: i64) -> u64 {
+    base.wrapping_add(index.wrapping_mul(scale))
+        .wrapping_add_signed(displacement)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IrExpr {
     Value(IrValue),
