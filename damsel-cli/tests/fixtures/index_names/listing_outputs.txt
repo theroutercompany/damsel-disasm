@@ -1,0 +1,485 @@
+### ["search", "GetpApp"] json=false
+search `GetpApp`: 1
+  0x100001000  function _Z7GetpAppv
+### ["search", "GetpApp"] json=true
+{"command":"search","count":1,"query":"GetpApp","results":[{"address":"0x100001000","display_name":"GetpApp()","id":"function:0x100001000","kind":"function","name":"_Z7GetpAppv"}],"strings_searchable":true,"truncated":false}
+### ["search", "GetpApp", "--raw-names"] json=false
+search `GetpApp`: 1
+  0x100001000  function _Z7GetpAppv
+### ["search", "GetpApp", "--raw-names"] json=true
+{"command":"search","count":1,"query":"GetpApp","results":[{"address":"0x100001000","id":"function:0x100001000","kind":"function","name":"_Z7GetpAppv"}],"strings_searchable":true,"truncated":false}
+### ["search", "GetpApp", "--kind", "function"] json=false
+search `GetpApp`: 1
+  0x100001000  function _Z7GetpAppv
+### ["search", "GetpApp", "--kind", "function"] json=true
+{"command":"search","count":1,"query":"GetpApp","results":[{"address":"0x100001000","display_name":"GetpApp()","id":"function:0x100001000","kind":"function","name":"_Z7GetpAppv"}],"strings_searchable":true,"truncated":false}
+### ["search", "GetpApp", "--limit", "3"] json=false
+search `GetpApp`: 1
+  0x100001000  function _Z7GetpAppv
+### ["search", "GetpApp", "--limit", "3"] json=true
+{"command":"search","count":1,"query":"GetpApp","results":[{"address":"0x100001000","display_name":"GetpApp()","id":"function:0x100001000","kind":"function","name":"_Z7GetpAppv"}],"strings_searchable":true,"truncated":false}
+### ["search", "_Z"] json=false
+search `_Z`: 13
+  0x100001008  function _Z11utf16ToUtf8PKtPi
+  0x100001078  function _Z3fooIXadL_Z3barvEEEvv
+  0x100001000  function _Z7GetpAppv
+  0x100001010  function _ZN10SkiaHelper16isVCLSkiaEnabledEv
+  0x100001020  function _ZN3vcl4FontC1EOS0_
+  0x100001018  function _ZN4DictC1EPKS_
+  0x100001030  function _ZN4llvm5APIntmmEv
+  0x100001028  function _ZN6JSInfoD1Ev
+  0x100001048  function _ZNSt3__13cinE
+  0x100001050  function _ZSt4findIPKccET_S2_S2_RKT0_
+  0x100001040  function _ZTI4Menu
+  0x100001038  function _ZTVN5clang4ento18SimpleFunctionCallE
+  0x100001058  function __Z8openFilePKcS0_
+### ["search", "_Z"] json=true
+{"command":"search","count":13,"query":"_Z","results":[{"address":"0x100001008","display_name":"utf16ToUtf8(unsigned short const*, int*)","id":"function:0x100001008","kind":"function","name":"_Z11utf16ToUtf8PKtPi"},{"address":"0x100001078","display_name":"_Z3fooIXadL_Z3barvEEEvv","id":"function:0x100001078","kind":"function","name":"_Z3fooIXadL_Z3barvEEEvv"},{"address":"0x100001000","display_name":"GetpApp()","id":"function:0x100001000","kind":"function","name":"_Z7GetpAppv"},{"address":"0x100001010","display_name":"SkiaHelper::isVCLSkiaEnabled()","id":"function:0x100001010","kind":"function","name":"_ZN10SkiaHelper16isVCLSkiaEnabledEv"},{"address":"0x100001020","display_name":"vcl::Font::Font(vcl::Font&&)","id":"function:0x100001020","kind":"function","name":"_ZN3vcl4FontC1EOS0_"},{"address":"0x100001018","display_name":"Dict::Dict(Dict const*)","id":"function:0x100001018","kind":"function","name":"_ZN4DictC1EPKS_"},{"address":"0x100001030","display_name":"llvm::APInt::operator--()","id":"function:0x100001030","kind":"function","name":"_ZN4llvm5APIntmmEv"},{"address":"0x100001028","display_name":"JSInfo::~JSInfo()","id":"function:0x100001028","kind":"function","name":"_ZN6JSInfoD1Ev"},{"address":"0x100001048","display_name":"std::__1::cin","id":"function:0x100001048","kind":"function","name":"_ZNSt3__13cinE"},{"address":"0x100001050","display_name":"char const* std::find<char const*, char>(char const*, char const*, char const&)","id":"function:0x100001050","kind":"function","name":"_ZSt4findIPKccET_S2_S2_RKT0_"},{"address":"0x100001040","display_name":"typeinfo for Menu","id":"function:0x100001040","kind":"function","name":"_ZTI4Menu"},{"address":"0x100001038","display_name":"vtable for clang::ento::SimpleFunctionCall","id":"function:0x100001038","kind":"function","name":"_ZTVN5clang4ento18SimpleFunctionCallE"},{"address":"0x100001058","display_name":"openFile(char const*, char const*)","id":"function:0x100001058","kind":"function","name":"__Z8openFilePKcS0_"}],"strings_searchable":true,"truncated":false}
+### ["search", "_Z", "--raw-names"] json=false
+search `_Z`: 13
+  0x100001008  function _Z11utf16ToUtf8PKtPi
+  0x100001078  function _Z3fooIXadL_Z3barvEEEvv
+  0x100001000  function _Z7GetpAppv
+  0x100001010  function _ZN10SkiaHelper16isVCLSkiaEnabledEv
+  0x100001020  function _ZN3vcl4FontC1EOS0_
+  0x100001018  function _ZN4DictC1EPKS_
+  0x100001030  function _ZN4llvm5APIntmmEv
+  0x100001028  function _ZN6JSInfoD1Ev
+  0x100001048  function _ZNSt3__13cinE
+  0x100001050  function _ZSt4findIPKccET_S2_S2_RKT0_
+  0x100001040  function _ZTI4Menu
+  0x100001038  function _ZTVN5clang4ento18SimpleFunctionCallE
+  0x100001058  function __Z8openFilePKcS0_
+### ["search", "_Z", "--raw-names"] json=true
+{"command":"search","count":13,"query":"_Z","results":[{"address":"0x100001008","id":"function:0x100001008","kind":"function","name":"_Z11utf16ToUtf8PKtPi"},{"address":"0x100001078","id":"function:0x100001078","kind":"function","name":"_Z3fooIXadL_Z3barvEEEvv"},{"address":"0x100001000","id":"function:0x100001000","kind":"function","name":"_Z7GetpAppv"},{"address":"0x100001010","id":"function:0x100001010","kind":"function","name":"_ZN10SkiaHelper16isVCLSkiaEnabledEv"},{"address":"0x100001020","id":"function:0x100001020","kind":"function","name":"_ZN3vcl4FontC1EOS0_"},{"address":"0x100001018","id":"function:0x100001018","kind":"function","name":"_ZN4DictC1EPKS_"},{"address":"0x100001030","id":"function:0x100001030","kind":"function","name":"_ZN4llvm5APIntmmEv"},{"address":"0x100001028","id":"function:0x100001028","kind":"function","name":"_ZN6JSInfoD1Ev"},{"address":"0x100001048","id":"function:0x100001048","kind":"function","name":"_ZNSt3__13cinE"},{"address":"0x100001050","id":"function:0x100001050","kind":"function","name":"_ZSt4findIPKccET_S2_S2_RKT0_"},{"address":"0x100001040","id":"function:0x100001040","kind":"function","name":"_ZTI4Menu"},{"address":"0x100001038","id":"function:0x100001038","kind":"function","name":"_ZTVN5clang4ento18SimpleFunctionCallE"},{"address":"0x100001058","id":"function:0x100001058","kind":"function","name":"__Z8openFilePKcS0_"}],"strings_searchable":true,"truncated":false}
+### ["search", "_Z", "--kind", "function"] json=false
+search `_Z`: 13
+  0x100001008  function _Z11utf16ToUtf8PKtPi
+  0x100001078  function _Z3fooIXadL_Z3barvEEEvv
+  0x100001000  function _Z7GetpAppv
+  0x100001010  function _ZN10SkiaHelper16isVCLSkiaEnabledEv
+  0x100001020  function _ZN3vcl4FontC1EOS0_
+  0x100001018  function _ZN4DictC1EPKS_
+  0x100001030  function _ZN4llvm5APIntmmEv
+  0x100001028  function _ZN6JSInfoD1Ev
+  0x100001048  function _ZNSt3__13cinE
+  0x100001050  function _ZSt4findIPKccET_S2_S2_RKT0_
+  0x100001040  function _ZTI4Menu
+  0x100001038  function _ZTVN5clang4ento18SimpleFunctionCallE
+  0x100001058  function __Z8openFilePKcS0_
+### ["search", "_Z", "--kind", "function"] json=true
+{"command":"search","count":13,"query":"_Z","results":[{"address":"0x100001008","display_name":"utf16ToUtf8(unsigned short const*, int*)","id":"function:0x100001008","kind":"function","name":"_Z11utf16ToUtf8PKtPi"},{"address":"0x100001078","display_name":"_Z3fooIXadL_Z3barvEEEvv","id":"function:0x100001078","kind":"function","name":"_Z3fooIXadL_Z3barvEEEvv"},{"address":"0x100001000","display_name":"GetpApp()","id":"function:0x100001000","kind":"function","name":"_Z7GetpAppv"},{"address":"0x100001010","display_name":"SkiaHelper::isVCLSkiaEnabled()","id":"function:0x100001010","kind":"function","name":"_ZN10SkiaHelper16isVCLSkiaEnabledEv"},{"address":"0x100001020","display_name":"vcl::Font::Font(vcl::Font&&)","id":"function:0x100001020","kind":"function","name":"_ZN3vcl4FontC1EOS0_"},{"address":"0x100001018","display_name":"Dict::Dict(Dict const*)","id":"function:0x100001018","kind":"function","name":"_ZN4DictC1EPKS_"},{"address":"0x100001030","display_name":"llvm::APInt::operator--()","id":"function:0x100001030","kind":"function","name":"_ZN4llvm5APIntmmEv"},{"address":"0x100001028","display_name":"JSInfo::~JSInfo()","id":"function:0x100001028","kind":"function","name":"_ZN6JSInfoD1Ev"},{"address":"0x100001048","display_name":"std::__1::cin","id":"function:0x100001048","kind":"function","name":"_ZNSt3__13cinE"},{"address":"0x100001050","display_name":"char const* std::find<char const*, char>(char const*, char const*, char const&)","id":"function:0x100001050","kind":"function","name":"_ZSt4findIPKccET_S2_S2_RKT0_"},{"address":"0x100001040","display_name":"typeinfo for Menu","id":"function:0x100001040","kind":"function","name":"_ZTI4Menu"},{"address":"0x100001038","display_name":"vtable for clang::ento::SimpleFunctionCall","id":"function:0x100001038","kind":"function","name":"_ZTVN5clang4ento18SimpleFunctionCallE"},{"address":"0x100001058","display_name":"openFile(char const*, char const*)","id":"function:0x100001058","kind":"function","name":"__Z8openFilePKcS0_"}],"strings_searchable":true,"truncated":false}
+### ["search", "_Z", "--limit", "3"] json=false
+search `_Z`: 13
+  0x100001008  function _Z11utf16ToUtf8PKtPi
+  0x100001078  function _Z3fooIXadL_Z3barvEEEvv
+  0x100001000  function _Z7GetpAppv
+### ["search", "_Z", "--limit", "3"] json=true
+{"command":"search","count":13,"query":"_Z","results":[{"address":"0x100001008","display_name":"utf16ToUtf8(unsigned short const*, int*)","id":"function:0x100001008","kind":"function","name":"_Z11utf16ToUtf8PKtPi"},{"address":"0x100001078","display_name":"_Z3fooIXadL_Z3barvEEEvv","id":"function:0x100001078","kind":"function","name":"_Z3fooIXadL_Z3barvEEEvv"},{"address":"0x100001000","display_name":"GetpApp()","id":"function:0x100001000","kind":"function","name":"_Z7GetpAppv"}],"strings_searchable":true,"truncated":true}
+### ["search", "Skia"] json=false
+search `Skia`: 1
+  0x100001010  function _ZN10SkiaHelper16isVCLSkiaEnabledEv
+### ["search", "Skia"] json=true
+{"command":"search","count":1,"query":"Skia","results":[{"address":"0x100001010","display_name":"SkiaHelper::isVCLSkiaEnabled()","id":"function:0x100001010","kind":"function","name":"_ZN10SkiaHelper16isVCLSkiaEnabledEv"}],"strings_searchable":true,"truncated":false}
+### ["search", "Skia", "--raw-names"] json=false
+search `Skia`: 1
+  0x100001010  function _ZN10SkiaHelper16isVCLSkiaEnabledEv
+### ["search", "Skia", "--raw-names"] json=true
+{"command":"search","count":1,"query":"Skia","results":[{"address":"0x100001010","id":"function:0x100001010","kind":"function","name":"_ZN10SkiaHelper16isVCLSkiaEnabledEv"}],"strings_searchable":true,"truncated":false}
+### ["search", "Skia", "--kind", "function"] json=false
+search `Skia`: 1
+  0x100001010  function _ZN10SkiaHelper16isVCLSkiaEnabledEv
+### ["search", "Skia", "--kind", "function"] json=true
+{"command":"search","count":1,"query":"Skia","results":[{"address":"0x100001010","display_name":"SkiaHelper::isVCLSkiaEnabled()","id":"function:0x100001010","kind":"function","name":"_ZN10SkiaHelper16isVCLSkiaEnabledEv"}],"strings_searchable":true,"truncated":false}
+### ["search", "Skia", "--limit", "3"] json=false
+search `Skia`: 1
+  0x100001010  function _ZN10SkiaHelper16isVCLSkiaEnabledEv
+### ["search", "Skia", "--limit", "3"] json=true
+{"command":"search","count":1,"query":"Skia","results":[{"address":"0x100001010","display_name":"SkiaHelper::isVCLSkiaEnabled()","id":"function:0x100001010","kind":"function","name":"_ZN10SkiaHelper16isVCLSkiaEnabledEv"}],"strings_searchable":true,"truncated":false}
+### ["search", "::"] json=false
+search `::`: 8
+  0x100001010  function _ZN10SkiaHelper16isVCLSkiaEnabledEv
+  0x100001020  function _ZN3vcl4FontC1EOS0_
+  0x100001018  function _ZN4DictC1EPKS_
+  0x100001030  function _ZN4llvm5APIntmmEv
+  0x100001028  function _ZN6JSInfoD1Ev
+  0x100001048  function _ZNSt3__13cinE
+  0x100001050  function _ZSt4findIPKccET_S2_S2_RKT0_
+  0x100001038  function _ZTVN5clang4ento18SimpleFunctionCallE
+### ["search", "::"] json=true
+{"command":"search","count":8,"query":"::","results":[{"address":"0x100001010","display_name":"SkiaHelper::isVCLSkiaEnabled()","id":"function:0x100001010","kind":"function","name":"_ZN10SkiaHelper16isVCLSkiaEnabledEv"},{"address":"0x100001020","display_name":"vcl::Font::Font(vcl::Font&&)","id":"function:0x100001020","kind":"function","name":"_ZN3vcl4FontC1EOS0_"},{"address":"0x100001018","display_name":"Dict::Dict(Dict const*)","id":"function:0x100001018","kind":"function","name":"_ZN4DictC1EPKS_"},{"address":"0x100001030","display_name":"llvm::APInt::operator--()","id":"function:0x100001030","kind":"function","name":"_ZN4llvm5APIntmmEv"},{"address":"0x100001028","display_name":"JSInfo::~JSInfo()","id":"function:0x100001028","kind":"function","name":"_ZN6JSInfoD1Ev"},{"address":"0x100001048","display_name":"std::__1::cin","id":"function:0x100001048","kind":"function","name":"_ZNSt3__13cinE"},{"address":"0x100001050","display_name":"char const* std::find<char const*, char>(char const*, char const*, char const&)","id":"function:0x100001050","kind":"function","name":"_ZSt4findIPKccET_S2_S2_RKT0_"},{"address":"0x100001038","display_name":"vtable for clang::ento::SimpleFunctionCall","id":"function:0x100001038","kind":"function","name":"_ZTVN5clang4ento18SimpleFunctionCallE"}],"strings_searchable":true,"truncated":false}
+### ["search", "::", "--raw-names"] json=false
+search `::`: 0
+### ["search", "::", "--raw-names"] json=true
+{"command":"search","count":0,"query":"::","results":[],"strings_searchable":true,"truncated":false}
+### ["search", "::", "--kind", "function"] json=false
+search `::`: 8
+  0x100001010  function _ZN10SkiaHelper16isVCLSkiaEnabledEv
+  0x100001020  function _ZN3vcl4FontC1EOS0_
+  0x100001018  function _ZN4DictC1EPKS_
+  0x100001030  function _ZN4llvm5APIntmmEv
+  0x100001028  function _ZN6JSInfoD1Ev
+  0x100001048  function _ZNSt3__13cinE
+  0x100001050  function _ZSt4findIPKccET_S2_S2_RKT0_
+  0x100001038  function _ZTVN5clang4ento18SimpleFunctionCallE
+### ["search", "::", "--kind", "function"] json=true
+{"command":"search","count":8,"query":"::","results":[{"address":"0x100001010","display_name":"SkiaHelper::isVCLSkiaEnabled()","id":"function:0x100001010","kind":"function","name":"_ZN10SkiaHelper16isVCLSkiaEnabledEv"},{"address":"0x100001020","display_name":"vcl::Font::Font(vcl::Font&&)","id":"function:0x100001020","kind":"function","name":"_ZN3vcl4FontC1EOS0_"},{"address":"0x100001018","display_name":"Dict::Dict(Dict const*)","id":"function:0x100001018","kind":"function","name":"_ZN4DictC1EPKS_"},{"address":"0x100001030","display_name":"llvm::APInt::operator--()","id":"function:0x100001030","kind":"function","name":"_ZN4llvm5APIntmmEv"},{"address":"0x100001028","display_name":"JSInfo::~JSInfo()","id":"function:0x100001028","kind":"function","name":"_ZN6JSInfoD1Ev"},{"address":"0x100001048","display_name":"std::__1::cin","id":"function:0x100001048","kind":"function","name":"_ZNSt3__13cinE"},{"address":"0x100001050","display_name":"char const* std::find<char const*, char>(char const*, char const*, char const&)","id":"function:0x100001050","kind":"function","name":"_ZSt4findIPKccET_S2_S2_RKT0_"},{"address":"0x100001038","display_name":"vtable for clang::ento::SimpleFunctionCall","id":"function:0x100001038","kind":"function","name":"_ZTVN5clang4ento18SimpleFunctionCallE"}],"strings_searchable":true,"truncated":false}
+### ["search", "::", "--limit", "3"] json=false
+search `::`: 8
+  0x100001010  function _ZN10SkiaHelper16isVCLSkiaEnabledEv
+  0x100001020  function _ZN3vcl4FontC1EOS0_
+  0x100001018  function _ZN4DictC1EPKS_
+### ["search", "::", "--limit", "3"] json=true
+{"command":"search","count":8,"query":"::","results":[{"address":"0x100001010","display_name":"SkiaHelper::isVCLSkiaEnabled()","id":"function:0x100001010","kind":"function","name":"_ZN10SkiaHelper16isVCLSkiaEnabledEv"},{"address":"0x100001020","display_name":"vcl::Font::Font(vcl::Font&&)","id":"function:0x100001020","kind":"function","name":"_ZN3vcl4FontC1EOS0_"},{"address":"0x100001018","display_name":"Dict::Dict(Dict const*)","id":"function:0x100001018","kind":"function","name":"_ZN4DictC1EPKS_"}],"strings_searchable":true,"truncated":true}
+### ["search", "(int"] json=false
+search `(int`: 0
+### ["search", "(int"] json=true
+{"command":"search","count":0,"query":"(int","results":[],"strings_searchable":true,"truncated":false}
+### ["search", "(int", "--raw-names"] json=false
+search `(int`: 0
+### ["search", "(int", "--raw-names"] json=true
+{"command":"search","count":0,"query":"(int","results":[],"strings_searchable":true,"truncated":false}
+### ["search", "(int", "--kind", "function"] json=false
+search `(int`: 0
+### ["search", "(int", "--kind", "function"] json=true
+{"command":"search","count":0,"query":"(int","results":[],"strings_searchable":true,"truncated":false}
+### ["search", "(int", "--limit", "3"] json=false
+search `(int`: 0
+### ["search", "(int", "--limit", "3"] json=true
+{"command":"search","count":0,"query":"(int","results":[],"strings_searchable":true,"truncated":false}
+### ["search", "std::"] json=false
+search `std::`: 2
+  0x100001048  function _ZNSt3__13cinE
+  0x100001050  function _ZSt4findIPKccET_S2_S2_RKT0_
+### ["search", "std::"] json=true
+{"command":"search","count":2,"query":"std::","results":[{"address":"0x100001048","display_name":"std::__1::cin","id":"function:0x100001048","kind":"function","name":"_ZNSt3__13cinE"},{"address":"0x100001050","display_name":"char const* std::find<char const*, char>(char const*, char const*, char const&)","id":"function:0x100001050","kind":"function","name":"_ZSt4findIPKccET_S2_S2_RKT0_"}],"strings_searchable":true,"truncated":false}
+### ["search", "std::", "--raw-names"] json=false
+search `std::`: 0
+### ["search", "std::", "--raw-names"] json=true
+{"command":"search","count":0,"query":"std::","results":[],"strings_searchable":true,"truncated":false}
+### ["search", "std::", "--kind", "function"] json=false
+search `std::`: 2
+  0x100001048  function _ZNSt3__13cinE
+  0x100001050  function _ZSt4findIPKccET_S2_S2_RKT0_
+### ["search", "std::", "--kind", "function"] json=true
+{"command":"search","count":2,"query":"std::","results":[{"address":"0x100001048","display_name":"std::__1::cin","id":"function:0x100001048","kind":"function","name":"_ZNSt3__13cinE"},{"address":"0x100001050","display_name":"char const* std::find<char const*, char>(char const*, char const*, char const&)","id":"function:0x100001050","kind":"function","name":"_ZSt4findIPKccET_S2_S2_RKT0_"}],"strings_searchable":true,"truncated":false}
+### ["search", "std::", "--limit", "3"] json=false
+search `std::`: 2
+  0x100001048  function _ZNSt3__13cinE
+  0x100001050  function _ZSt4findIPKccET_S2_S2_RKT0_
+### ["search", "std::", "--limit", "3"] json=true
+{"command":"search","count":2,"query":"std::","results":[{"address":"0x100001048","display_name":"std::__1::cin","id":"function:0x100001048","kind":"function","name":"_ZNSt3__13cinE"},{"address":"0x100001050","display_name":"char const* std::find<char const*, char>(char const*, char const*, char const&)","id":"function:0x100001050","kind":"function","name":"_ZSt4findIPKccET_S2_S2_RKT0_"}],"strings_searchable":true,"truncated":false}
+### ["search", "zzzz"] json=false
+search `zzzz`: 0
+### ["search", "zzzz"] json=true
+{"command":"search","count":0,"query":"zzzz","results":[],"strings_searchable":true,"truncated":false}
+### ["search", "zzzz", "--raw-names"] json=false
+search `zzzz`: 0
+### ["search", "zzzz", "--raw-names"] json=true
+{"command":"search","count":0,"query":"zzzz","results":[],"strings_searchable":true,"truncated":false}
+### ["search", "zzzz", "--kind", "function"] json=false
+search `zzzz`: 0
+### ["search", "zzzz", "--kind", "function"] json=true
+{"command":"search","count":0,"query":"zzzz","results":[],"strings_searchable":true,"truncated":false}
+### ["search", "zzzz", "--limit", "3"] json=false
+search `zzzz`: 0
+### ["search", "zzzz", "--limit", "3"] json=true
+{"command":"search","count":0,"query":"zzzz","results":[],"strings_searchable":true,"truncated":false}
+### ["search", "llvm::APInt::operator"] json=false
+search `llvm::APInt::operator`: 1
+  0x100001030  function _ZN4llvm5APIntmmEv
+### ["search", "llvm::APInt::operator"] json=true
+{"command":"search","count":1,"query":"llvm::APInt::operator","results":[{"address":"0x100001030","display_name":"llvm::APInt::operator--()","id":"function:0x100001030","kind":"function","name":"_ZN4llvm5APIntmmEv"}],"strings_searchable":true,"truncated":false}
+### ["search", "llvm::APInt::operator", "--raw-names"] json=false
+search `llvm::APInt::operator`: 0
+### ["search", "llvm::APInt::operator", "--raw-names"] json=true
+{"command":"search","count":0,"query":"llvm::APInt::operator","results":[],"strings_searchable":true,"truncated":false}
+### ["search", "llvm::APInt::operator", "--kind", "function"] json=false
+search `llvm::APInt::operator`: 1
+  0x100001030  function _ZN4llvm5APIntmmEv
+### ["search", "llvm::APInt::operator", "--kind", "function"] json=true
+{"command":"search","count":1,"query":"llvm::APInt::operator","results":[{"address":"0x100001030","display_name":"llvm::APInt::operator--()","id":"function:0x100001030","kind":"function","name":"_ZN4llvm5APIntmmEv"}],"strings_searchable":true,"truncated":false}
+### ["search", "llvm::APInt::operator", "--limit", "3"] json=false
+search `llvm::APInt::operator`: 1
+  0x100001030  function _ZN4llvm5APIntmmEv
+### ["search", "llvm::APInt::operator", "--limit", "3"] json=true
+{"command":"search","count":1,"query":"llvm::APInt::operator","results":[{"address":"0x100001030","display_name":"llvm::APInt::operator--()","id":"function:0x100001030","kind":"function","name":"_ZN4llvm5APIntmmEv"}],"strings_searchable":true,"truncated":false}
+### ["search", "main"] json=false
+search `main`: 1
+  0x100001068  function _main
+### ["search", "main"] json=true
+{"command":"search","count":1,"query":"main","results":[{"address":"0x100001068","display_name":"_main","id":"function:0x100001068","kind":"function","name":"_main"}],"strings_searchable":true,"truncated":false}
+### ["search", "main", "--raw-names"] json=false
+search `main`: 1
+  0x100001068  function _main
+### ["search", "main", "--raw-names"] json=true
+{"command":"search","count":1,"query":"main","results":[{"address":"0x100001068","id":"function:0x100001068","kind":"function","name":"_main"}],"strings_searchable":true,"truncated":false}
+### ["search", "main", "--kind", "function"] json=false
+search `main`: 1
+  0x100001068  function _main
+### ["search", "main", "--kind", "function"] json=true
+{"command":"search","count":1,"query":"main","results":[{"address":"0x100001068","display_name":"_main","id":"function:0x100001068","kind":"function","name":"_main"}],"strings_searchable":true,"truncated":false}
+### ["search", "main", "--limit", "3"] json=false
+search `main`: 1
+  0x100001068  function _main
+### ["search", "main", "--limit", "3"] json=true
+{"command":"search","count":1,"query":"main","results":[{"address":"0x100001068","display_name":"_main","id":"function:0x100001068","kind":"function","name":"_main"}],"strings_searchable":true,"truncated":false}
+### ["search", "publicAdd"] json=false
+search `publicAdd`: 1
+  0x100001060  function _$s17DamselSwiftSample9publicAddyS2iF
+### ["search", "publicAdd"] json=true
+{"command":"search","count":1,"query":"publicAdd","results":[{"address":"0x100001060","display_name":"DamselSwiftSample.publicAdd","id":"function:0x100001060","kind":"function","name":"_$s17DamselSwiftSample9publicAddyS2iF"}],"strings_searchable":true,"truncated":false}
+### ["search", "publicAdd", "--raw-names"] json=false
+search `publicAdd`: 1
+  0x100001060  function _$s17DamselSwiftSample9publicAddyS2iF
+### ["search", "publicAdd", "--raw-names"] json=true
+{"command":"search","count":1,"query":"publicAdd","results":[{"address":"0x100001060","id":"function:0x100001060","kind":"function","name":"_$s17DamselSwiftSample9publicAddyS2iF"}],"strings_searchable":true,"truncated":false}
+### ["search", "publicAdd", "--kind", "function"] json=false
+search `publicAdd`: 1
+  0x100001060  function _$s17DamselSwiftSample9publicAddyS2iF
+### ["search", "publicAdd", "--kind", "function"] json=true
+{"command":"search","count":1,"query":"publicAdd","results":[{"address":"0x100001060","display_name":"DamselSwiftSample.publicAdd","id":"function:0x100001060","kind":"function","name":"_$s17DamselSwiftSample9publicAddyS2iF"}],"strings_searchable":true,"truncated":false}
+### ["search", "publicAdd", "--limit", "3"] json=false
+search `publicAdd`: 1
+  0x100001060  function _$s17DamselSwiftSample9publicAddyS2iF
+### ["search", "publicAdd", "--limit", "3"] json=true
+{"command":"search","count":1,"query":"publicAdd","results":[{"address":"0x100001060","display_name":"DamselSwiftSample.publicAdd","id":"function:0x100001060","kind":"function","name":"_$s17DamselSwiftSample9publicAddyS2iF"}],"strings_searchable":true,"truncated":false}
+### ["search", "DamselSwift"] json=false
+search `DamselSwift`: 1
+  0x100001060  function _$s17DamselSwiftSample9publicAddyS2iF
+### ["search", "DamselSwift"] json=true
+{"command":"search","count":1,"query":"DamselSwift","results":[{"address":"0x100001060","display_name":"DamselSwiftSample.publicAdd","id":"function:0x100001060","kind":"function","name":"_$s17DamselSwiftSample9publicAddyS2iF"}],"strings_searchable":true,"truncated":false}
+### ["search", "DamselSwift", "--raw-names"] json=false
+search `DamselSwift`: 1
+  0x100001060  function _$s17DamselSwiftSample9publicAddyS2iF
+### ["search", "DamselSwift", "--raw-names"] json=true
+{"command":"search","count":1,"query":"DamselSwift","results":[{"address":"0x100001060","id":"function:0x100001060","kind":"function","name":"_$s17DamselSwiftSample9publicAddyS2iF"}],"strings_searchable":true,"truncated":false}
+### ["search", "DamselSwift", "--kind", "function"] json=false
+search `DamselSwift`: 1
+  0x100001060  function _$s17DamselSwiftSample9publicAddyS2iF
+### ["search", "DamselSwift", "--kind", "function"] json=true
+{"command":"search","count":1,"query":"DamselSwift","results":[{"address":"0x100001060","display_name":"DamselSwiftSample.publicAdd","id":"function:0x100001060","kind":"function","name":"_$s17DamselSwiftSample9publicAddyS2iF"}],"strings_searchable":true,"truncated":false}
+### ["search", "DamselSwift", "--limit", "3"] json=false
+search `DamselSwift`: 1
+  0x100001060  function _$s17DamselSwiftSample9publicAddyS2iF
+### ["search", "DamselSwift", "--limit", "3"] json=true
+{"command":"search","count":1,"query":"DamselSwift","results":[{"address":"0x100001060","display_name":"DamselSwiftSample.publicAdd","id":"function:0x100001060","kind":"function","name":"_$s17DamselSwiftSample9publicAddyS2iF"}],"strings_searchable":true,"truncated":false}
+### ["search", "vtable for"] json=false
+search `vtable for`: 1
+  0x100001038  function _ZTVN5clang4ento18SimpleFunctionCallE
+### ["search", "vtable for"] json=true
+{"command":"search","count":1,"query":"vtable for","results":[{"address":"0x100001038","display_name":"vtable for clang::ento::SimpleFunctionCall","id":"function:0x100001038","kind":"function","name":"_ZTVN5clang4ento18SimpleFunctionCallE"}],"strings_searchable":true,"truncated":false}
+### ["search", "vtable for", "--raw-names"] json=false
+search `vtable for`: 0
+### ["search", "vtable for", "--raw-names"] json=true
+{"command":"search","count":0,"query":"vtable for","results":[],"strings_searchable":true,"truncated":false}
+### ["search", "vtable for", "--kind", "function"] json=false
+search `vtable for`: 1
+  0x100001038  function _ZTVN5clang4ento18SimpleFunctionCallE
+### ["search", "vtable for", "--kind", "function"] json=true
+{"command":"search","count":1,"query":"vtable for","results":[{"address":"0x100001038","display_name":"vtable for clang::ento::SimpleFunctionCall","id":"function:0x100001038","kind":"function","name":"_ZTVN5clang4ento18SimpleFunctionCallE"}],"strings_searchable":true,"truncated":false}
+### ["search", "vtable for", "--limit", "3"] json=false
+search `vtable for`: 1
+  0x100001038  function _ZTVN5clang4ento18SimpleFunctionCallE
+### ["search", "vtable for", "--limit", "3"] json=true
+{"command":"search","count":1,"query":"vtable for","results":[{"address":"0x100001038","display_name":"vtable for clang::ento::SimpleFunctionCall","id":"function:0x100001038","kind":"function","name":"_ZTVN5clang4ento18SimpleFunctionCallE"}],"strings_searchable":true,"truncated":false}
+### ["search", "Font"] json=false
+search `Font`: 1
+  0x100001020  function _ZN3vcl4FontC1EOS0_
+### ["search", "Font"] json=true
+{"command":"search","count":1,"query":"Font","results":[{"address":"0x100001020","display_name":"vcl::Font::Font(vcl::Font&&)","id":"function:0x100001020","kind":"function","name":"_ZN3vcl4FontC1EOS0_"}],"strings_searchable":true,"truncated":false}
+### ["search", "Font", "--raw-names"] json=false
+search `Font`: 1
+  0x100001020  function _ZN3vcl4FontC1EOS0_
+### ["search", "Font", "--raw-names"] json=true
+{"command":"search","count":1,"query":"Font","results":[{"address":"0x100001020","id":"function:0x100001020","kind":"function","name":"_ZN3vcl4FontC1EOS0_"}],"strings_searchable":true,"truncated":false}
+### ["search", "Font", "--kind", "function"] json=false
+search `Font`: 1
+  0x100001020  function _ZN3vcl4FontC1EOS0_
+### ["search", "Font", "--kind", "function"] json=true
+{"command":"search","count":1,"query":"Font","results":[{"address":"0x100001020","display_name":"vcl::Font::Font(vcl::Font&&)","id":"function:0x100001020","kind":"function","name":"_ZN3vcl4FontC1EOS0_"}],"strings_searchable":true,"truncated":false}
+### ["search", "Font", "--limit", "3"] json=false
+search `Font`: 1
+  0x100001020  function _ZN3vcl4FontC1EOS0_
+### ["search", "Font", "--limit", "3"] json=true
+{"command":"search","count":1,"query":"Font","results":[{"address":"0x100001020","display_name":"vcl::Font::Font(vcl::Font&&)","id":"function:0x100001020","kind":"function","name":"_ZN3vcl4FontC1EOS0_"}],"strings_searchable":true,"truncated":false}
+### ["search", "__Z"] json=false
+search `__Z`: 1
+  0x100001058  function __Z8openFilePKcS0_
+### ["search", "__Z"] json=true
+{"command":"search","count":1,"query":"__Z","results":[{"address":"0x100001058","display_name":"openFile(char const*, char const*)","id":"function:0x100001058","kind":"function","name":"__Z8openFilePKcS0_"}],"strings_searchable":true,"truncated":false}
+### ["search", "__Z", "--raw-names"] json=false
+search `__Z`: 1
+  0x100001058  function __Z8openFilePKcS0_
+### ["search", "__Z", "--raw-names"] json=true
+{"command":"search","count":1,"query":"__Z","results":[{"address":"0x100001058","id":"function:0x100001058","kind":"function","name":"__Z8openFilePKcS0_"}],"strings_searchable":true,"truncated":false}
+### ["search", "__Z", "--kind", "function"] json=false
+search `__Z`: 1
+  0x100001058  function __Z8openFilePKcS0_
+### ["search", "__Z", "--kind", "function"] json=true
+{"command":"search","count":1,"query":"__Z","results":[{"address":"0x100001058","display_name":"openFile(char const*, char const*)","id":"function:0x100001058","kind":"function","name":"__Z8openFilePKcS0_"}],"strings_searchable":true,"truncated":false}
+### ["search", "__Z", "--limit", "3"] json=false
+search `__Z`: 1
+  0x100001058  function __Z8openFilePKcS0_
+### ["search", "__Z", "--limit", "3"] json=true
+{"command":"search","count":1,"query":"__Z","results":[{"address":"0x100001058","display_name":"openFile(char const*, char const*)","id":"function:0x100001058","kind":"function","name":"__Z8openFilePKcS0_"}],"strings_searchable":true,"truncated":false}
+### ["search", "foo"] json=false
+search `foo`: 1
+  0x100001078  function _Z3fooIXadL_Z3barvEEEvv
+### ["search", "foo"] json=true
+{"command":"search","count":1,"query":"foo","results":[{"address":"0x100001078","display_name":"_Z3fooIXadL_Z3barvEEEvv","id":"function:0x100001078","kind":"function","name":"_Z3fooIXadL_Z3barvEEEvv"}],"strings_searchable":true,"truncated":false}
+### ["search", "foo", "--raw-names"] json=false
+search `foo`: 1
+  0x100001078  function _Z3fooIXadL_Z3barvEEEvv
+### ["search", "foo", "--raw-names"] json=true
+{"command":"search","count":1,"query":"foo","results":[{"address":"0x100001078","id":"function:0x100001078","kind":"function","name":"_Z3fooIXadL_Z3barvEEEvv"}],"strings_searchable":true,"truncated":false}
+### ["search", "foo", "--kind", "function"] json=false
+search `foo`: 1
+  0x100001078  function _Z3fooIXadL_Z3barvEEEvv
+### ["search", "foo", "--kind", "function"] json=true
+{"command":"search","count":1,"query":"foo","results":[{"address":"0x100001078","display_name":"_Z3fooIXadL_Z3barvEEEvv","id":"function:0x100001078","kind":"function","name":"_Z3fooIXadL_Z3barvEEEvv"}],"strings_searchable":true,"truncated":false}
+### ["search", "foo", "--limit", "3"] json=false
+search `foo`: 1
+  0x100001078  function _Z3fooIXadL_Z3barvEEEvv
+### ["search", "foo", "--limit", "3"] json=true
+{"command":"search","count":1,"query":"foo","results":[{"address":"0x100001078","display_name":"_Z3fooIXadL_Z3barvEEEvv","id":"function:0x100001078","kind":"function","name":"_Z3fooIXadL_Z3barvEEEvv"}],"strings_searchable":true,"truncated":false}
+### ["search", "e"] json=false
+search `e`: 10
+  0x100001060  function _$s17DamselSwiftSample9publicAddyS2iF
+  0x100001008  function _Z11utf16ToUtf8PKtPi
+  0x100001000  function _Z7GetpAppv
+  0x100001010  function _ZN10SkiaHelper16isVCLSkiaEnabledEv
+  0x100001030  function _ZN4llvm5APIntmmEv
+  0x100001040  function _ZTI4Menu
+  0x100001038  function _ZTVN5clang4ento18SimpleFunctionCallE
+  0x100001058  function __Z8openFilePKcS0_
+  0x100001070  function _helper
+              section  __TEXT,__text
+### ["search", "e"] json=true
+{"command":"search","count":10,"query":"e","results":[{"address":"0x100001060","display_name":"DamselSwiftSample.publicAdd","id":"function:0x100001060","kind":"function","name":"_$s17DamselSwiftSample9publicAddyS2iF"},{"address":"0x100001008","display_name":"utf16ToUtf8(unsigned short const*, int*)","id":"function:0x100001008","kind":"function","name":"_Z11utf16ToUtf8PKtPi"},{"address":"0x100001000","display_name":"GetpApp()","id":"function:0x100001000","kind":"function","name":"_Z7GetpAppv"},{"address":"0x100001010","display_name":"SkiaHelper::isVCLSkiaEnabled()","id":"function:0x100001010","kind":"function","name":"_ZN10SkiaHelper16isVCLSkiaEnabledEv"},{"address":"0x100001030","display_name":"llvm::APInt::operator--()","id":"function:0x100001030","kind":"function","name":"_ZN4llvm5APIntmmEv"},{"address":"0x100001040","display_name":"typeinfo for Menu","id":"function:0x100001040","kind":"function","name":"_ZTI4Menu"},{"address":"0x100001038","display_name":"vtable for clang::ento::SimpleFunctionCall","id":"function:0x100001038","kind":"function","name":"_ZTVN5clang4ento18SimpleFunctionCallE"},{"address":"0x100001058","display_name":"openFile(char const*, char const*)","id":"function:0x100001058","kind":"function","name":"__Z8openFilePKcS0_"},{"address":"0x100001070","display_name":"_helper","id":"function:0x100001070","kind":"function","name":"_helper"},{"address":null,"display_name":"__TEXT,__text","id":"section:__TEXT,__text","kind":"section","name":"__TEXT,__text"}],"strings_searchable":true,"truncated":false}
+### ["search", "e", "--raw-names"] json=false
+search `e`: 8
+  0x100001060  function _$s17DamselSwiftSample9publicAddyS2iF
+  0x100001000  function _Z7GetpAppv
+  0x100001010  function _ZN10SkiaHelper16isVCLSkiaEnabledEv
+  0x100001040  function _ZTI4Menu
+  0x100001038  function _ZTVN5clang4ento18SimpleFunctionCallE
+  0x100001058  function __Z8openFilePKcS0_
+  0x100001070  function _helper
+              section  __TEXT,__text
+### ["search", "e", "--raw-names"] json=true
+{"command":"search","count":8,"query":"e","results":[{"address":"0x100001060","id":"function:0x100001060","kind":"function","name":"_$s17DamselSwiftSample9publicAddyS2iF"},{"address":"0x100001000","id":"function:0x100001000","kind":"function","name":"_Z7GetpAppv"},{"address":"0x100001010","id":"function:0x100001010","kind":"function","name":"_ZN10SkiaHelper16isVCLSkiaEnabledEv"},{"address":"0x100001040","id":"function:0x100001040","kind":"function","name":"_ZTI4Menu"},{"address":"0x100001038","id":"function:0x100001038","kind":"function","name":"_ZTVN5clang4ento18SimpleFunctionCallE"},{"address":"0x100001058","id":"function:0x100001058","kind":"function","name":"__Z8openFilePKcS0_"},{"address":"0x100001070","id":"function:0x100001070","kind":"function","name":"_helper"},{"address":null,"id":"section:__TEXT,__text","kind":"section","name":"__TEXT,__text"}],"strings_searchable":true,"truncated":false}
+### ["search", "e", "--kind", "function"] json=false
+search `e`: 9
+  0x100001060  function _$s17DamselSwiftSample9publicAddyS2iF
+  0x100001008  function _Z11utf16ToUtf8PKtPi
+  0x100001000  function _Z7GetpAppv
+  0x100001010  function _ZN10SkiaHelper16isVCLSkiaEnabledEv
+  0x100001030  function _ZN4llvm5APIntmmEv
+  0x100001040  function _ZTI4Menu
+  0x100001038  function _ZTVN5clang4ento18SimpleFunctionCallE
+  0x100001058  function __Z8openFilePKcS0_
+  0x100001070  function _helper
+### ["search", "e", "--kind", "function"] json=true
+{"command":"search","count":9,"query":"e","results":[{"address":"0x100001060","display_name":"DamselSwiftSample.publicAdd","id":"function:0x100001060","kind":"function","name":"_$s17DamselSwiftSample9publicAddyS2iF"},{"address":"0x100001008","display_name":"utf16ToUtf8(unsigned short const*, int*)","id":"function:0x100001008","kind":"function","name":"_Z11utf16ToUtf8PKtPi"},{"address":"0x100001000","display_name":"GetpApp()","id":"function:0x100001000","kind":"function","name":"_Z7GetpAppv"},{"address":"0x100001010","display_name":"SkiaHelper::isVCLSkiaEnabled()","id":"function:0x100001010","kind":"function","name":"_ZN10SkiaHelper16isVCLSkiaEnabledEv"},{"address":"0x100001030","display_name":"llvm::APInt::operator--()","id":"function:0x100001030","kind":"function","name":"_ZN4llvm5APIntmmEv"},{"address":"0x100001040","display_name":"typeinfo for Menu","id":"function:0x100001040","kind":"function","name":"_ZTI4Menu"},{"address":"0x100001038","display_name":"vtable for clang::ento::SimpleFunctionCall","id":"function:0x100001038","kind":"function","name":"_ZTVN5clang4ento18SimpleFunctionCallE"},{"address":"0x100001058","display_name":"openFile(char const*, char const*)","id":"function:0x100001058","kind":"function","name":"__Z8openFilePKcS0_"},{"address":"0x100001070","display_name":"_helper","id":"function:0x100001070","kind":"function","name":"_helper"}],"strings_searchable":true,"truncated":false}
+### ["search", "e", "--limit", "3"] json=false
+search `e`: 10
+  0x100001060  function _$s17DamselSwiftSample9publicAddyS2iF
+  0x100001008  function _Z11utf16ToUtf8PKtPi
+  0x100001000  function _Z7GetpAppv
+### ["search", "e", "--limit", "3"] json=true
+{"command":"search","count":10,"query":"e","results":[{"address":"0x100001060","display_name":"DamselSwiftSample.publicAdd","id":"function:0x100001060","kind":"function","name":"_$s17DamselSwiftSample9publicAddyS2iF"},{"address":"0x100001008","display_name":"utf16ToUtf8(unsigned short const*, int*)","id":"function:0x100001008","kind":"function","name":"_Z11utf16ToUtf8PKtPi"},{"address":"0x100001000","display_name":"GetpApp()","id":"function:0x100001000","kind":"function","name":"_Z7GetpAppv"}],"strings_searchable":true,"truncated":true}
+### ["search", "--regex", "^Skia"] json=false
+search `^Skia`: 1
+  0x100001010  function _ZN10SkiaHelper16isVCLSkiaEnabledEv
+### ["search", "--regex", "^Skia"] json=true
+{"command":"search","count":1,"query":"^Skia","results":[{"address":"0x100001010","display_name":"SkiaHelper::isVCLSkiaEnabled()","id":"function:0x100001010","kind":"function","name":"_ZN10SkiaHelper16isVCLSkiaEnabledEv"}],"strings_searchable":true,"truncated":false}
+### ["search", "--regex", "Enabled.*v$"] json=false
+search `Enabled.*v$`: 1
+  0x100001010  function _ZN10SkiaHelper16isVCLSkiaEnabledEv
+### ["search", "--regex", "Enabled.*v$"] json=true
+{"command":"search","count":1,"query":"Enabled.*v$","results":[{"address":"0x100001010","display_name":"SkiaHelper::isVCLSkiaEnabled()","id":"function:0x100001010","kind":"function","name":"_ZN10SkiaHelper16isVCLSkiaEnabledEv"}],"strings_searchable":true,"truncated":false}
+### ["search", "-i", "apint"] json=false
+search `apint`: 1
+  0x100001030  function _ZN4llvm5APIntmmEv
+### ["search", "-i", "apint"] json=true
+{"command":"search","count":1,"query":"apint","results":[{"address":"0x100001030","display_name":"llvm::APInt::operator--()","id":"function:0x100001030","kind":"function","name":"_ZN4llvm5APIntmmEv"}],"strings_searchable":true,"truncated":false}
+### ["search", "-S", "dict"] json=false
+search `dict`: 1
+  0x100001018  function _ZN4DictC1EPKS_
+### ["search", "-S", "dict"] json=true
+{"command":"search","count":1,"query":"dict","results":[{"address":"0x100001018","display_name":"Dict::Dict(Dict const*)","id":"function:0x100001018","kind":"function","name":"_ZN4DictC1EPKS_"}],"strings_searchable":true,"truncated":false}
+### ["search", "-S", "Dict"] json=false
+search `Dict`: 1
+  0x100001018  function _ZN4DictC1EPKS_
+### ["search", "-S", "Dict"] json=true
+{"command":"search","count":1,"query":"Dict","results":[{"address":"0x100001018","display_name":"Dict::Dict(Dict const*)","id":"function:0x100001018","kind":"function","name":"_ZN4DictC1EPKS_"}],"strings_searchable":true,"truncated":false}
+### ["search", "-i", "PUBLICADD", "--raw-names"] json=false
+search `PUBLICADD`: 1
+  0x100001060  function _$s17DamselSwiftSample9publicAddyS2iF
+### ["search", "-i", "PUBLICADD", "--raw-names"] json=true
+{"command":"search","count":1,"query":"PUBLICADD","results":[{"address":"0x100001060","id":"function:0x100001060","kind":"function","name":"_$s17DamselSwiftSample9publicAddyS2iF"}],"strings_searchable":true,"truncated":false}
+### ["functions"] json=false
+functions: 16
+  0x100001000  GetpApp()                                [symbol_table                ] 0x100001000-0x100001008|stop=return
+  0x100001008  utf16ToUtf8(unsigned short const*, int*) [symbol_table                ] 0x100001008-0x100001010|stop=return
+  0x100001010  SkiaHelper::isVCLSkiaEnabled()           [symbol_table                ] 0x100001010-0x100001018|stop=return
+  0x100001018  Dict::Dict(Dict const*)                  [symbol_table                ] 0x100001018-0x100001020|stop=return
+  0x100001020  vcl::Font::Font(vcl::Font&&)             [symbol_table                ] 0x100001020-0x100001028|stop=return
+  0x100001028  JSInfo::~JSInfo()                        [symbol_table                ] 0x100001028-0x100001030|stop=return
+  0x100001030  llvm::APInt::operator--()                [symbol_table                ] 0x100001030-0x100001038|stop=return
+  0x100001038  vtable for clang::ento::SimpleFunctionCall [symbol_table                ] 0x100001038-0x100001040|stop=return
+  0x100001040  typeinfo for Menu                        [symbol_table                ] 0x100001040-0x100001048|stop=return
+  0x100001048  std::__1::cin                            [symbol_table                ] 0x100001048-0x100001050|stop=return
+  0x100001050  char const* std::find<char const*, char>(char const*, char const*, char const&) [symbol_table                ] 0x100001050-0x100001058|stop=return
+  0x100001058  openFile(char const*, char const*)       [symbol_table                ] 0x100001058-0x100001060|stop=return
+  0x100001060  DamselSwiftSample.publicAdd              [symbol_table                ] 0x100001060-0x100001068|stop=return
+  0x100001068  _main                                    [symbol_table                ] 0x100001068-0x100001070|stop=return
+  0x100001070  _helper                                  [symbol_table                ] 0x100001070-0x100001078|stop=return
+  0x100001078  _Z3fooIXadL_Z3barvEEEvv                  [symbol_table                ] 0x100001078-0x100001080|stop=return
+### ["functions"] json=true
+{"command":"functions","count":16,"functions":[{"address":"0x100001000","bound":"0x100001000-0x100001008|stop=return","display_name":"GetpApp()","name":"_Z7GetpAppv","seeds":["symbol_table"]},{"address":"0x100001008","bound":"0x100001008-0x100001010|stop=return","display_name":"utf16ToUtf8(unsigned short const*, int*)","name":"_Z11utf16ToUtf8PKtPi","seeds":["symbol_table"]},{"address":"0x100001010","bound":"0x100001010-0x100001018|stop=return","display_name":"SkiaHelper::isVCLSkiaEnabled()","name":"_ZN10SkiaHelper16isVCLSkiaEnabledEv","seeds":["symbol_table"]},{"address":"0x100001018","bound":"0x100001018-0x100001020|stop=return","display_name":"Dict::Dict(Dict const*)","name":"_ZN4DictC1EPKS_","seeds":["symbol_table"]},{"address":"0x100001020","bound":"0x100001020-0x100001028|stop=return","display_name":"vcl::Font::Font(vcl::Font&&)","name":"_ZN3vcl4FontC1EOS0_","seeds":["symbol_table"]},{"address":"0x100001028","bound":"0x100001028-0x100001030|stop=return","display_name":"JSInfo::~JSInfo()","name":"_ZN6JSInfoD1Ev","seeds":["symbol_table"]},{"address":"0x100001030","bound":"0x100001030-0x100001038|stop=return","display_name":"llvm::APInt::operator--()","name":"_ZN4llvm5APIntmmEv","seeds":["symbol_table"]},{"address":"0x100001038","bound":"0x100001038-0x100001040|stop=return","display_name":"vtable for clang::ento::SimpleFunctionCall","name":"_ZTVN5clang4ento18SimpleFunctionCallE","seeds":["symbol_table"]},{"address":"0x100001040","bound":"0x100001040-0x100001048|stop=return","display_name":"typeinfo for Menu","name":"_ZTI4Menu","seeds":["symbol_table"]},{"address":"0x100001048","bound":"0x100001048-0x100001050|stop=return","display_name":"std::__1::cin","name":"_ZNSt3__13cinE","seeds":["symbol_table"]},{"address":"0x100001050","bound":"0x100001050-0x100001058|stop=return","display_name":"char const* std::find<char const*, char>(char const*, char const*, char const&)","name":"_ZSt4findIPKccET_S2_S2_RKT0_","seeds":["symbol_table"]},{"address":"0x100001058","bound":"0x100001058-0x100001060|stop=return","display_name":"openFile(char const*, char const*)","name":"__Z8openFilePKcS0_","seeds":["symbol_table"]},{"address":"0x100001060","bound":"0x100001060-0x100001068|stop=return","display_name":"DamselSwiftSample.publicAdd","name":"_$s17DamselSwiftSample9publicAddyS2iF","seeds":["symbol_table"]},{"address":"0x100001068","bound":"0x100001068-0x100001070|stop=return","display_name":"_main","name":"_main","seeds":["symbol_table"]},{"address":"0x100001070","bound":"0x100001070-0x100001078|stop=return","display_name":"_helper","name":"_helper","seeds":["symbol_table"]},{"address":"0x100001078","bound":"0x100001078-0x100001080|stop=return","display_name":"_Z3fooIXadL_Z3barvEEEvv","name":"_Z3fooIXadL_Z3barvEEEvv","seeds":["symbol_table"]}],"truncated":false}
+### ["functions", "--raw-names"] json=false
+functions: 16
+  0x100001000  _Z7GetpAppv                              [symbol_table                ] 0x100001000-0x100001008|stop=return
+  0x100001008  _Z11utf16ToUtf8PKtPi                     [symbol_table                ] 0x100001008-0x100001010|stop=return
+  0x100001010  _ZN10SkiaHelper16isVCLSkiaEnabledEv      [symbol_table                ] 0x100001010-0x100001018|stop=return
+  0x100001018  _ZN4DictC1EPKS_                          [symbol_table                ] 0x100001018-0x100001020|stop=return
+  0x100001020  _ZN3vcl4FontC1EOS0_                      [symbol_table                ] 0x100001020-0x100001028|stop=return
+  0x100001028  _ZN6JSInfoD1Ev                           [symbol_table                ] 0x100001028-0x100001030|stop=return
+  0x100001030  _ZN4llvm5APIntmmEv                       [symbol_table                ] 0x100001030-0x100001038|stop=return
+  0x100001038  _ZTVN5clang4ento18SimpleFunctionCallE    [symbol_table                ] 0x100001038-0x100001040|stop=return
+  0x100001040  _ZTI4Menu                                [symbol_table                ] 0x100001040-0x100001048|stop=return
+  0x100001048  _ZNSt3__13cinE                           [symbol_table                ] 0x100001048-0x100001050|stop=return
+  0x100001050  _ZSt4findIPKccET_S2_S2_RKT0_             [symbol_table                ] 0x100001050-0x100001058|stop=return
+  0x100001058  __Z8openFilePKcS0_                       [symbol_table                ] 0x100001058-0x100001060|stop=return
+  0x100001060  _$s17DamselSwiftSample9publicAddyS2iF    [symbol_table                ] 0x100001060-0x100001068|stop=return
+  0x100001068  _main                                    [symbol_table                ] 0x100001068-0x100001070|stop=return
+  0x100001070  _helper                                  [symbol_table                ] 0x100001070-0x100001078|stop=return
+  0x100001078  _Z3fooIXadL_Z3barvEEEvv                  [symbol_table                ] 0x100001078-0x100001080|stop=return
+### ["functions", "--raw-names"] json=true
+{"command":"functions","count":16,"functions":[{"address":"0x100001000","bound":"0x100001000-0x100001008|stop=return","name":"_Z7GetpAppv","seeds":["symbol_table"]},{"address":"0x100001008","bound":"0x100001008-0x100001010|stop=return","name":"_Z11utf16ToUtf8PKtPi","seeds":["symbol_table"]},{"address":"0x100001010","bound":"0x100001010-0x100001018|stop=return","name":"_ZN10SkiaHelper16isVCLSkiaEnabledEv","seeds":["symbol_table"]},{"address":"0x100001018","bound":"0x100001018-0x100001020|stop=return","name":"_ZN4DictC1EPKS_","seeds":["symbol_table"]},{"address":"0x100001020","bound":"0x100001020-0x100001028|stop=return","name":"_ZN3vcl4FontC1EOS0_","seeds":["symbol_table"]},{"address":"0x100001028","bound":"0x100001028-0x100001030|stop=return","name":"_ZN6JSInfoD1Ev","seeds":["symbol_table"]},{"address":"0x100001030","bound":"0x100001030-0x100001038|stop=return","name":"_ZN4llvm5APIntmmEv","seeds":["symbol_table"]},{"address":"0x100001038","bound":"0x100001038-0x100001040|stop=return","name":"_ZTVN5clang4ento18SimpleFunctionCallE","seeds":["symbol_table"]},{"address":"0x100001040","bound":"0x100001040-0x100001048|stop=return","name":"_ZTI4Menu","seeds":["symbol_table"]},{"address":"0x100001048","bound":"0x100001048-0x100001050|stop=return","name":"_ZNSt3__13cinE","seeds":["symbol_table"]},{"address":"0x100001050","bound":"0x100001050-0x100001058|stop=return","name":"_ZSt4findIPKccET_S2_S2_RKT0_","seeds":["symbol_table"]},{"address":"0x100001058","bound":"0x100001058-0x100001060|stop=return","name":"__Z8openFilePKcS0_","seeds":["symbol_table"]},{"address":"0x100001060","bound":"0x100001060-0x100001068|stop=return","name":"_$s17DamselSwiftSample9publicAddyS2iF","seeds":["symbol_table"]},{"address":"0x100001068","bound":"0x100001068-0x100001070|stop=return","name":"_main","seeds":["symbol_table"]},{"address":"0x100001070","bound":"0x100001070-0x100001078|stop=return","name":"_helper","seeds":["symbol_table"]},{"address":"0x100001078","bound":"0x100001078-0x100001080|stop=return","name":"_Z3fooIXadL_Z3barvEEEvv","seeds":["symbol_table"]}],"truncated":false}
+### ["functions", "--name", "Dict"] json=false
+functions: 1
+  0x100001018  Dict::Dict(Dict const*)                  [symbol_table                ] 0x100001018-0x100001020|stop=return
+### ["functions", "--name", "Dict"] json=true
+{"command":"functions","count":1,"functions":[{"address":"0x100001018","bound":"0x100001018-0x100001020|stop=return","display_name":"Dict::Dict(Dict const*)","name":"_ZN4DictC1EPKS_","seeds":["symbol_table"]}],"truncated":false}
+### ["symbols"] json=false
+       0x100001000      0x0 text def    glob  _Z7GetpAppv [__text]
+       0x100001008      0x0 text def    glob  _Z11utf16ToUtf8PKtPi [__text]
+       0x100001010      0x0 text def    glob  _ZN10SkiaHelper16isVCLSkiaEnabledEv [__text]
+       0x100001018      0x0 text def    glob  _ZN4DictC1EPKS_ [__text]
+       0x100001020      0x0 text def    glob  _ZN3vcl4FontC1EOS0_ [__text]
+       0x100001028      0x0 text def    glob  _ZN6JSInfoD1Ev [__text]
+       0x100001030      0x0 text def    glob  _ZN4llvm5APIntmmEv [__text]
+       0x100001038      0x0 text def    glob  _ZTVN5clang4ento18SimpleFunctionCallE [__text]
+       0x100001040      0x0 text def    glob  _ZTI4Menu [__text]
+       0x100001048      0x0 text def    glob  _ZNSt3__13cinE [__text]
+       0x100001050      0x0 text def    glob  _ZSt4findIPKccET_S2_S2_RKT0_ [__text]
+       0x100001058      0x0 text def    glob  __Z8openFilePKcS0_ [__text]
+       0x100001060      0x0 text def    glob  _$s17DamselSwiftSample9publicAddyS2iF [__text]
+       0x100001068      0x0 text def    glob  _main [__text]
+       0x100001070      0x0 text def    glob  _helper [__text]
+       0x100001078      0x0 text def    glob  _Z3fooIXadL_Z3barvEEEvv [__text]
+### ["symbols"] json=true
+{"schema_version":1,"command":"symbols","data":[{"name":"_Z7GetpAppv","display_name":"GetpApp()","address":4294971392,"size":0,"kind":"text","defined":true,"global":true,"weak":false,"section":"__text"},{"name":"_Z11utf16ToUtf8PKtPi","display_name":"utf16ToUtf8(unsigned short const*, int*)","address":4294971400,"size":0,"kind":"text","defined":true,"global":true,"weak":false,"section":"__text"},{"name":"_ZN10SkiaHelper16isVCLSkiaEnabledEv","display_name":"SkiaHelper::isVCLSkiaEnabled()","address":4294971408,"size":0,"kind":"text","defined":true,"global":true,"weak":false,"section":"__text"},{"name":"_ZN4DictC1EPKS_","display_name":"Dict::Dict(Dict const*)","address":4294971416,"size":0,"kind":"text","defined":true,"global":true,"weak":false,"section":"__text"},{"name":"_ZN3vcl4FontC1EOS0_","display_name":"vcl::Font::Font(vcl::Font&&)","address":4294971424,"size":0,"kind":"text","defined":true,"global":true,"weak":false,"section":"__text"},{"name":"_ZN6JSInfoD1Ev","display_name":"JSInfo::~JSInfo()","address":4294971432,"size":0,"kind":"text","defined":true,"global":true,"weak":false,"section":"__text"},{"name":"_ZN4llvm5APIntmmEv","display_name":"llvm::APInt::operator--()","address":4294971440,"size":0,"kind":"text","defined":true,"global":true,"weak":false,"section":"__text"},{"name":"_ZTVN5clang4ento18SimpleFunctionCallE","display_name":"vtable for clang::ento::SimpleFunctionCall","address":4294971448,"size":0,"kind":"text","defined":true,"global":true,"weak":false,"section":"__text"},{"name":"_ZTI4Menu","display_name":"typeinfo for Menu","address":4294971456,"size":0,"kind":"text","defined":true,"global":true,"weak":false,"section":"__text"},{"name":"_ZNSt3__13cinE","display_name":"std::__1::cin","address":4294971464,"size":0,"kind":"text","defined":true,"global":true,"weak":false,"section":"__text"},{"name":"_ZSt4findIPKccET_S2_S2_RKT0_","display_name":"char const* std::find<char const*, char>(char const*, char const*, char const&)","address":4294971472,"size":0,"kind":"text","defined":true,"global":true,"weak":false,"section":"__text"},{"name":"__Z8openFilePKcS0_","display_name":"openFile(char const*, char const*)","address":4294971480,"size":0,"kind":"text","defined":true,"global":true,"weak":false,"section":"__text"},{"name":"_$s17DamselSwiftSample9publicAddyS2iF","display_name":"DamselSwiftSample.publicAdd","address":4294971488,"size":0,"kind":"text","defined":true,"global":true,"weak":false,"section":"__text"},{"name":"_main","display_name":"_main","address":4294971496,"size":0,"kind":"text","defined":true,"global":true,"weak":false,"section":"__text"},{"name":"_helper","display_name":"_helper","address":4294971504,"size":0,"kind":"text","defined":true,"global":true,"weak":false,"section":"__text"},{"name":"_Z3fooIXadL_Z3barvEEEvv","display_name":"_Z3fooIXadL_Z3barvEEEvv","address":4294971512,"size":0,"kind":"text","defined":true,"global":true,"weak":false,"section":"__text"}]}
