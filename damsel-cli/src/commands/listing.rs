@@ -1,7 +1,6 @@
 use super::common::{
-    AnalysisProjectMetaShim, CliRunError, ProjectImageSource, TargetLoader, analyzer_version,
-    load_image, load_macho_image_for_values, load_project_image, map_store_error, parse_address,
-    project_image_source, project_json, resolve_project_dir, target_loader,
+    AnalysisProjectMetaShim, CliRunError, StringValues, analyzer_version, map_store_error,
+    parse_address, project_image_source, project_json, resolve_project_dir,
 };
 use super::demangle::{display_name, display_names};
 use super::listing_source::{
@@ -196,22 +195,23 @@ pub(crate) fn handle_search(
         comment: wants_annotation("comment"),
         tag: wants_annotation("tag"),
     };
-    let image = if search_kinds.string {
-        load_macho_image_for_values(&project_dir)
-    } else {
-        None
-    };
-    let strings_searchable = if search_kinds.string {
-        image.is_some()
-    } else {
-        target_looks_loadable(&project_dir)
-    };
+    let values = search_kinds.string.then(|| {
+        // ELF values are not searched, and a target that cannot be resolved
+        // has none.
+        StringValues::new(project_image_source(&project_dir).ok().flatten(), false)
+    });
     let candidates = source.search(&SearchQuery {
         literal: (!regex && !ignore_case && !smart_case && !query.is_empty()).then_some(query),
         raw_names,
         kinds: search_kinds,
-        image: image.as_ref(),
+        strings: values.as_ref(),
     })?;
+    // The target is open only if a string row was considered; the header
+    // says whether it could have been.
+    let strings_searchable = values
+        .as_ref()
+        .and_then(StringValues::image_opened)
+        .unwrap_or_else(|| target_looks_loadable(&project_dir));
     for candidate in candidates {
         push(
             candidate.kind_priority,
@@ -345,39 +345,19 @@ pub(crate) fn handle_strings(
         all: value_filters,
     })?;
 
-    // Value display requires the target image (bytes stay out of the
-    // project by privacy design). Resolve it best-effort, from the first
-    // bytes of the target: an ELF object is read through its string reader,
-    // which takes the bytes of the rows it prints; a Mach-O file is loaded
-    // once; cache projections share the project image loader.
-    let source = project_image_source(&project_dir)?;
-    let mut elf_reader = None;
-    let image = match &source {
-        Some(ProjectImageSource::File(path)) => match target_loader(path) {
-            TargetLoader::Elf => {
-                elf_reader = damsel_elf::ElfStringReader::open(path).ok();
-                None
-            }
-            TargetLoader::MachO => load_image(path.clone()).ok(),
-            TargetLoader::Other => None,
-        },
-        Some(ProjectImageSource::SharedCache { .. }) => load_project_image(&project_dir).ok(),
-        None => None,
-    };
+    // Value display requires the target (bytes stay out of the project by
+    // privacy design). It is resolved best-effort and opened by the first
+    // value printed or filtered on: an ELF object through its string reader,
+    // a Mach-O file through its own, and cache projections through the
+    // project image loader. Both read only the bytes of the rows they print.
+    let values = StringValues::new(project_image_source(&project_dir)?, true);
 
     let mut display: Vec<(StringRow, Option<String>)> = page
         .rows
         .into_iter()
         .filter_map(|row| {
             let (address, len) = (row.address, row.len);
-            let value = image
-                .as_ref()
-                .and_then(|img| img.read_c_string_at_address(address, len.saturating_add(1)))
-                .or_else(|| {
-                    elf_reader
-                        .as_ref()
-                        .and_then(|reader| reader.read_c_string(address, len + 1))
-                });
+            let value = values.value(address, len);
             if let Some(min) = min_len {
                 let chars = value.as_deref().map(|v| v.chars().count()).unwrap_or(len);
                 if chars < min {
@@ -408,7 +388,7 @@ pub(crate) fn handle_strings(
             "command": "strings",
             "count": total,
             "truncated": truncated,
-            "values_available": image.is_some(),
+            "values_available": values.image_available(),
             "strings": display.iter().map(|(row, value)| {
                 serde_json::json!({
                     "address": format!("{:#x}", row.address),
