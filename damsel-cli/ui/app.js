@@ -232,6 +232,7 @@ const elements = !inPage ? {} : {
   graphList: document.getElementById("graph-list"),
   graphRetry: document.getElementById("graph-retry"),
   graphClose: document.getElementById("graph-close"),
+  graphLegend: document.getElementById("graph-legend"),
   graphZoomIn: document.getElementById("graph-zoom-in"),
   graphZoomOut: document.getElementById("graph-zoom-out"),
   graphReset: document.getElementById("graph-reset"),
@@ -2722,6 +2723,11 @@ const GRAPH_MAX_BLOCKS = 300;
 // of lines, not of blocks.
 const GRAPH_MAX_EDGES = 900;
 const GRAPH_MAX_DUMMIES = 2000;
+// What the page reads of an answer at all. The server never sends more than
+// 2048 blocks; an answer past either of these is not one of its own, and it
+// is neither drawn nor listed: no row is made from it.
+const GRAPH_HARD_BLOCKS = 4096;
+const GRAPH_HARD_EDGES = 16384;
 // The instructions a box shows; the rest of a long block is counted.
 const GRAPH_BLOCK_LINES = 12;
 // The characters of one instruction shown in a box.
@@ -2770,6 +2776,17 @@ class GraphLimit extends Error {}
 function graphModel(payload, instructions = null) {
   if (!Array.isArray(payload?.blocks)) {
     return null;
+  }
+  const edgeCount = Array.isArray(payload.edges) ? payload.edges.length : 0;
+  if (payload.blocks.length > GRAPH_HARD_BLOCKS || edgeCount > GRAPH_HARD_EDGES) {
+    return {
+      name: typeof payload.function === "string" ? payload.function : "",
+      nodes: [],
+      edges: [],
+      outside: [],
+      entry: null,
+      tooLarge: { blocks: payload.blocks.length, edges: edgeCount },
+    };
   }
   const found = new Map();
   let entry = null;
@@ -3002,16 +3019,21 @@ function graphAnalyse(model) {
   const place = (ids, base) => {
     const among = new Set(ids);
     const waiting = new Map(ids.map((id) => [id, 0]));
-    const forward = edges.filter((edge) => !back.has(edge) && among.has(edge.from) && among.has(edge.to));
-    for (const edge of forward) {
-      waiting.set(edge.to, waiting.get(edge.to) + 1);
+    // The forward edges between these blocks, by their source, found in
+    // one pass.
+    const forward = new Map(ids.map((id) => [id, []]));
+    for (const edge of edges) {
+      if (!back.has(edge) && among.has(edge.from) && among.has(edge.to)) {
+        forward.get(edge.from).push(edge);
+        waiting.set(edge.to, waiting.get(edge.to) + 1);
+      }
     }
     const ready = ids.filter((id) => waiting.get(id) === 0);
     for (const id of ready) {
       layer.set(id, base);
     }
     for (let at = 0; at < ready.length; at += 1) {
-      for (const edge of forward.filter((entry) => entry.from === ready[at])) {
+      for (const edge of forward.get(ready[at])) {
         layer.set(edge.to, Math.max(layer.get(edge.to) ?? base, layer.get(ready[at]) + 1));
         waiting.set(edge.to, waiting.get(edge.to) - 1);
         if (waiting.get(edge.to) === 0) {
@@ -3546,27 +3568,57 @@ function graphLayout(model, { content = new Map(), metrics = {} } = {}) {
 // successors, outside }`. `successors` are `{ to, kind, back }` in the
 // order of the edges; `outside` are the jumps out of the function.
 function graphListRows(model) {
+  if (model?.tooLarge) {
+    return [];
+  }
   const { back } = graphAnalyse(model);
+  // The edges by their source, once: the work is in proportion to the size.
+  const bySource = (edges) => {
+    const found = new Map();
+    for (const edge of edges ?? []) {
+      if (edge) {
+        const list = found.get(edge.from);
+        if (list) {
+          list.push(edge);
+        } else {
+          found.set(edge.from, [edge]);
+        }
+      }
+    }
+    return found;
+  };
+  const inside = bySource(model.edges);
+  const leaving = bySource(model.outside);
   return model.nodes.map((node) => ({
     id: node.id,
     address: node.address,
     size: graphStatementsText(node.statements),
     terminator: node.terminator,
-    successors: model.edges
-      .filter((edge) => edge && edge.from === node.id)
-      .map((edge) => ({ to: edge.to, kind: edge.kind, back: back.has(edge) })),
-    outside: (model.outside ?? [])
-      .filter((edge) => edge.from === node.id)
-      .map((edge) => ({ to: edge.to, kind: edge.kind })),
+    successors: (inside.get(node.id) ?? []).map((edge) => ({
+      to: edge.to,
+      kind: edge.kind,
+      back: back.has(edge),
+    })),
+    outside: (leaving.get(node.id) ?? []).map((edge) => ({ to: edge.to, kind: edge.kind })),
   }));
 }
 
 // What the view shows for a model: `{ mode: "graph", layout }`, or `{ mode:
-// "list", reason, message, rows }` when the drawing is not made: no block
+// "list", reason, message, rows }` when the drawing is not made: an answer
+// past the hard cap (`too_large`, with no rows), no block
 // (`no_blocks`), more blocks (`too_many_blocks`) or edges (`too_many_edges`)
 // than the bound, a layout that would be too big (`layout_too_large`) or
 // one that failed (`layout_failed`). The list is what the reader gets then.
 function graphPlan(model, options = {}) {
+  if (model?.tooLarge) {
+    const { blocks, edges } = model.tooLarge;
+    return {
+      mode: "list",
+      reason: "too_large",
+      message: `This function has ${blocks} blocks and ${edges} edges, more than the page reads (${GRAPH_HARD_BLOCKS} blocks and ${GRAPH_HARD_EDGES} edges). It is neither drawn nor listed.`,
+      rows: [],
+    };
+  }
   if (!Array.isArray(model?.nodes) || model.nodes.length === 0) {
     return {
       mode: "list",
@@ -3616,6 +3668,7 @@ function graphPlan(model, options = {}) {
 //   Up:   the same with the predecessors.
 //   Left, Right: the block beside it in its layer.
 //   Page Down, Page Up: the next, the previous block in address order.
+//   Home, End: the entry block, the last block in address order.
 function graphNeighbor(model, layout, id, key) {
   const boxes = new Map((layout?.boxes ?? []).map((box) => [box.id, box]));
   const box = boxes.get(id);
@@ -3633,6 +3686,12 @@ function graphNeighbor(model, layout, id, key) {
   const row = layout.layers[box.layer] ?? [];
   if (key === "ArrowLeft" || key === "ArrowRight") {
     return row[row.indexOf(id) + (key === "ArrowLeft" ? -1 : 1)] ?? null;
+  }
+  if (key === "Home") {
+    return model?.entry ?? null;
+  }
+  if (key === "End") {
+    return model?.nodes?.[model.nodes.length - 1]?.id ?? null;
   }
   if (key === "PageDown" || key === "PageUp") {
     const at = (model?.nodes ?? []).findIndex((node) => node.id === id);
@@ -3728,7 +3787,13 @@ function graphKeyAction(key, { shift = false, ctrl = false, alt = false, meta = 
       return { action: "go" };
     case "PageDown":
     case "PageUp":
+    case "Home":
+    case "End":
       return { action: "move", key };
+    // Space would scroll the page behind the view: the view takes it and
+    // does nothing.
+    case " ":
+      return { action: "none" };
     case "ArrowLeft":
       return shift ? { action: "pan", dx: GRAPH_PAN_STEP, dy: 0 } : { action: "move", key };
     case "ArrowRight":
@@ -3740,6 +3805,67 @@ function graphKeyAction(key, { shift = false, ctrl = false, alt = false, meta = 
     default:
       return null;
   }
+}
+
+// The line each kind of edge is drawn with, apart from its colour: the
+// drawing and the legend are both made from this table. A back edge keeps the
+// line of its kind and has a mark at its start.
+const GRAPH_EDGE_STYLES = {
+  taken: { label: "taken", dash: "none" },
+  fallthrough: { label: "falls through", dash: "1 4" },
+  branch: { label: "unconditional", dash: "9 4" },
+};
+
+// `{ kind, dash, start }` for an edge: the kind (an unknown one is drawn as
+// unconditional), the `stroke-dasharray` of its line, and whether the mark of
+// a back edge is at its start.
+function graphEdgeStyle(kind, back) {
+  const known = Object.hasOwn(GRAPH_EDGE_STYLES, kind) ? kind : "branch";
+  return { kind: known, dash: GRAPH_EDGE_STYLES[known].dash, start: back === true };
+}
+
+// The items of the legend: each kind of edge, and back edges.
+function graphLegend() {
+  return [
+    ...["taken", "fallthrough", "branch"].map((kind) => ({
+      ...graphEdgeStyle(kind, false),
+      back: false,
+      label: GRAPH_EDGE_STYLES[kind].label,
+    })),
+    {
+      ...graphEdgeStyle("branch", true),
+      back: true,
+      label: "back edge: the line of its kind, a diamond at its start, runs at the right",
+    },
+  ];
+}
+
+// Which commands of the table keep the graph view open when the palette runs
+// them: those of the view itself, the help list and Escape. Any other acts on
+// the listing, which is behind the view, so the view closes first.
+function commandKeepsGraph(action) {
+  return action === "graph" || action === "help" || action === "cancel";
+}
+
+// The same for a row of the palette: names and addresses go to the listing.
+function paletteRowKeepsGraph(row) {
+  return row?.kind === "command" && commandKeepsGraph(row.action);
+}
+
+// Escape closes the layer that is on top of the others: the help list, the
+// go-to box and the note box are above the view, and the view is under all.
+// `open` has `help`, `goto` and `note`; the answer is one of those, or "graph".
+function graphEscapeLayer(open = {}) {
+  if (open.help) {
+    return "help";
+  }
+  if (open.goto) {
+    return "goto";
+  }
+  if (open.note) {
+    return "note";
+  }
+  return "graph";
 }
 
 // The request for the graph of a function: `{ url, init }` for `fetch`, or
@@ -4780,7 +4906,7 @@ function installEventHandlers() {
     // dialog: only `?` and Escape act. A key that a field of the page has
     // taken already (Enter in the palette, which then opens this view) is
     // not the view's.
-    if (graphOpen() && !event.defaultPrevented && handleGraphKey(event)) {
+    if (graphOpen() && graphOnTop() && !event.defaultPrevented && handleGraphKey(event)) {
       return;
     }
     const { action, prefix } = shortcutAction(event.key, {
@@ -8149,12 +8275,19 @@ function runPaletteRow(row) {
       return;
     }
     closePalette();
+    // Only the commands of the view keep it; the rest act on the listing
+    // behind it, so the view closes first and the focus is back there.
+    if (!paletteRowKeepsGraph(row)) {
+      closeGraph();
+    }
     command.run();
   } else if (row.kind === "name") {
     closePalette();
+    closeGraph();
     goToSymbol(row.name);
   } else {
     closePalette();
+    closeGraph();
     goWithHistory(row.address);
   }
 }
@@ -8496,6 +8629,18 @@ function graphOpen() {
   return inPage && !elements.graphOverlay.hidden;
 }
 
+// True while no layer above the view is open: the help list, the go-to box,
+// the note box and the palette are above it, and the topmost layer owns the
+// keys.
+function graphOnTop() {
+  return (
+    elements.shortcutOverlay.hidden &&
+    elements.gotoOverlay.hidden &&
+    elements.noteOverlay.hidden &&
+    elements.paletteOverlay.hidden
+  );
+}
+
 // An SVG element with attributes, and text if given. Names and instruction
 // text only ever come in as `text`, which is a text node.
 function svgNode(name, attributes = {}, text = null) {
@@ -8554,6 +8699,9 @@ function openGraph() {
   graphBox.target = graphTarget();
   elements.graphOverlay.hidden = false;
   elements.shell.inert = true;
+  // The page behind does not scroll while the view is open; closing it
+  // lifts the lock, and the page is where it was.
+  document.documentElement.classList.add("graph-open");
   elements.graphButton.setAttribute("aria-expanded", "true");
   elements.graphClose.focus({ preventScroll: true });
   loadGraph();
@@ -8570,6 +8718,7 @@ function closeGraph() {
   graphBox.request = null;
   elements.graphOverlay.hidden = true;
   elements.shell.inert = false;
+  document.documentElement.classList.remove("graph-open");
   elements.graphButton.setAttribute("aria-expanded", "false");
   forgetGraphDrawing();
   const opener = graphBox.opener;
@@ -8638,7 +8787,8 @@ async function loadGraph() {
   if (target === null) {
     showGraphState(
       "not-function",
-      "The selected row is not in a function the page knows: no symbol starts at or above it. Select a row in a function and try again.",
+      "The selected row is not in a function the page knows: no symbol starts at or above it. If the list of functions is still coming, try again.",
+      true,
     );
     return;
   }
@@ -8713,6 +8863,11 @@ function drawGraph(payload) {
   forgetGraphDrawing();
   const instructions = state.disasm?.instructions;
   const model = graphModel(payload, instructions);
+  if (model?.tooLarge) {
+    const plan = graphPlan(model);
+    showGraphState("too-large", plan.message);
+    return;
+  }
   if (model !== null && graphBox.target !== null) {
     const lastNode = model.nodes[model.nodes.length - 1].id;
     graphBox.last = {
@@ -8761,6 +8916,18 @@ function drawGraph(payload) {
     });
     marker.append(svgNode("path", { d: "M0 1 L10 5 L0 9 z", class: `graph-arrow is-${kind}` }));
     defs.append(marker);
+    // The mark at the start of a back edge: a diamond.
+    const start = svgNode("marker", {
+      id: `graph-back-${kind}`,
+      viewBox: "0 0 10 10",
+      refX: 5,
+      refY: 5,
+      markerWidth: 9,
+      markerHeight: 9,
+      markerUnits: "userSpaceOnUse",
+    });
+    start.append(svgNode("path", { d: "M5 0 L10 5 L5 10 L0 5 z", class: `graph-arrow is-${kind}` }));
+    defs.append(start);
   }
   const world = svgNode("g", { class: "graph-world" });
   const edgeLayer = svgNode("g", { class: "graph-edges" });
@@ -8812,20 +8979,58 @@ function applyGraphView() {
   graphBox.world?.setAttribute("transform", `translate(${x} ${y}) scale(${k})`);
 }
 
+// The legend, from the same table as the lines: a short sample of each line
+// beside its words. Built once, from DOM calls.
+function drawGraphLegend() {
+  const list = elements.graphLegend;
+  list.replaceChildren();
+  for (const item of graphLegend()) {
+    const sample = svgNode("svg", {
+      class: "graph-key",
+      width: 38,
+      height: 12,
+      viewBox: "0 0 38 12",
+      "aria-hidden": "true",
+      focusable: "false",
+    });
+    sample.append(
+      svgNode("line", {
+        class: `graph-edge is-${item.kind}`,
+        x1: item.start ? 8 : 1,
+        y1: 6,
+        x2: 37,
+        y2: 6,
+        "stroke-dasharray": item.dash,
+      }),
+    );
+    if (item.start) {
+      sample.append(svgNode("path", { class: `graph-arrow is-${item.kind}`, d: "M5 1 L10 6 L5 11 L0 6 z" }));
+    }
+    const row = document.createElement("li");
+    row.append(sample, document.createTextNode(item.label));
+    list.append(row);
+  }
+}
+
 // One edge as a path: kind and direction are in its class, and in the
 // title, which a pointer or a screen reader finds.
 function drawGraphEdge(edge) {
-  const arrow = ["taken", "fallthrough", "branch"].includes(edge.kind) ? edge.kind : "branch";
+  const style = graphEdgeStyle(edge.kind, edge.back);
+  const arrow = style.kind;
   const d = edge.points
     .map((point, at) => `${at === 0 ? "M" : "L"}${Math.round(point.x * 100) / 100} ${Math.round(point.y * 100) / 100}`)
     .join(" ");
   const path = svgNode("path", {
     d,
     class: `graph-edge is-${arrow}${edge.back ? " is-back" : ""}`,
+    "stroke-dasharray": style.dash,
     "marker-end": `url(#graph-arrow-${arrow})`,
     "data-from": edge.from,
     "data-to": edge.to,
   });
+  if (style.start) {
+    path.setAttribute("marker-start", `url(#graph-back-${arrow})`);
+  }
   const inside = edge.at !== edge.to ? `, into the block at ${edge.at}` : "";
   const label = { taken: "taken", fallthrough: "falls through", branch: "unconditional" }[arrow];
   path.append(
@@ -8993,8 +9198,8 @@ function handleGraphKey(event) {
   if (typed === null) {
     return false;
   }
-  // Enter on a button presses it.
-  if (typed.action === "go" && event.target instanceof Element && event.target.closest("button, a[href]")) {
+  // Enter and Space on a button press it.
+  if ((typed.action === "go" || typed.action === "none") && event.target instanceof Element && event.target.closest("button, a[href]")) {
     return false;
   }
   event.preventDefault();
@@ -9026,6 +9231,7 @@ function handleGraphKey(event) {
       goToGraphBlock(graphBox.active);
       break;
     default:
+      // "none": Space is the view's, and does nothing.
       break;
   }
   return true;
@@ -9055,7 +9261,19 @@ function installGraphHandlers() {
   const stage = elements.graphStage;
   elements.graphButton.addEventListener("click", openGraph);
   elements.graphClose.addEventListener("click", closeGraph);
-  elements.graphRetry.addEventListener("click", loadGraph);
+  // Asking again finds the function afresh: the list of functions may have
+  // come since the view was opened.
+  elements.graphRetry.addEventListener("click", () => {
+    if (graphBox.target === null) {
+      graphBox.target = graphTarget();
+    }
+    loadGraph();
+  });
+  // A new place that the view did not make (the browser's Back, a changed
+  // fragment) is a place the drawing is not of.
+  window.addEventListener("popstate", closeGraph);
+  window.addEventListener("hashchange", closeGraph);
+  drawGraphLegend();
   elements.graphZoomIn.addEventListener("click", () => zoomGraphBy(1.25));
   elements.graphZoomOut.addEventListener("click", () => zoomGraphBy(0.8));
   elements.graphReset.addEventListener("click", () => {
@@ -9544,8 +9762,17 @@ function cancelLayers() {
   // The graph view is a layer of its own: Escape closes it and nothing
   // under it. The help list, which opens over it, closes first.
   if (graphOpen()) {
-    if (!elements.shortcutOverlay.hidden) {
+    const layer = graphEscapeLayer({
+      help: !elements.shortcutOverlay.hidden,
+      goto: !elements.gotoOverlay.hidden,
+      note: !elements.noteOverlay.hidden,
+    });
+    if (layer === "help") {
       elements.shortcutOverlay.hidden = true;
+    } else if (layer === "goto") {
+      closeGoto();
+    } else if (layer === "note") {
+      closeNote();
     } else {
       closeGraph();
     }
@@ -9866,6 +10093,14 @@ export {
   graphPlan,
   graphRequest,
   graphZoomAt,
+  GRAPH_EDGE_STYLES,
+  GRAPH_HARD_BLOCKS,
+  GRAPH_HARD_EDGES,
+  commandKeepsGraph,
+  graphEdgeStyle,
+  graphEscapeLayer,
+  graphLegend,
+  paletteRowKeepsGraph,
   paletteCleared,
   PALETTE_KINDS,
   PALETTE_LIMITS,

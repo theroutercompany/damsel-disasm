@@ -418,12 +418,7 @@
       <section class="graph-panel" id="graph-panel" role="dialog" aria-modal="true" aria-labelledby="graph-title" data-state="loading">
         <header class="graph-head">
           <h2 id="graph-title">Graph</h2>
-          <ul class="graph-legend" aria-label="Edges">
-            <li><span class="graph-key is-taken" aria-hidden="true"></span>taken</li>
-            <li><span class="graph-key is-fallthrough" aria-hidden="true"></span>falls through</li>
-            <li><span class="graph-key is-branch" aria-hidden="true"></span>unconditional</li>
-            <li><span class="graph-key is-back" aria-hidden="true"></span>back edge, at the right</li>
-          </ul>
+          <ul class="graph-legend" id="graph-legend" aria-label="Kinds of edge"></ul>
           <div class="graph-tools">
             <button class="tool-button" id="graph-zoom-out" type="button" aria-label="Zoom out" title="Zoom out (-)">−</button>
             <button class="tool-button" id="graph-zoom-in" type="button" aria-label="Zoom in" title="Zoom in (+)">+</button>
