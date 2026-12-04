@@ -13,7 +13,7 @@ public enum OpcodeColumnWidth {
     public static let baseWidth: Double = 124
 
     /// The characters of an arm64 opcode text, `0x` and eight digits.
-    /// The base width has room for them at any font size.
+    /// The base width has room for them at the usual font sizes.
     public static let arm64Characters = 10
 
     /// The most characters that the column makes room for: 10 bytes, each
@@ -22,6 +22,10 @@ public enum OpcodeColumnWidth {
     /// reasonable share of the listing. The Instruction column needs the
     /// rest of the window.
     public static let maxCharacters = 29
+
+    /// The points of a cell that its text cannot use: the padding at
+    /// the two sides.
+    public static let cellPadding: Double = 20
 
     /// The width of the column for these opcode texts, in points.
     /// `characterWidth` is the width of one character of the column's
@@ -33,6 +37,11 @@ public enum OpcodeColumnWidth {
         let longest = texts.reduce(0) { max($0, $1.count) }
         let shown = min(longest, maxCharacters)
         let extra = max(shown - arm64Characters, 0)
-        return baseWidth + Double(extra) * characterWidth
+        let grown = baseWidth + Double(extra) * characterWidth
+        // With a large font the base width has no room for an arm64
+        // word, so the width is never less than the shown text and the
+        // padding of the cell.
+        let needed = Double(shown) * characterWidth + cellPadding
+        return max(grown, needed)
     }
 }
