@@ -157,6 +157,14 @@ impl History {
         self.current.address = address;
     }
 
+    /// The cursor leaves its function (or enters one): the function and
+    /// the address of the current place are replaced and nothing is kept
+    /// for `back`.
+    pub fn replace_current(&mut self, function: Option<u64>, address: u64) {
+        self.current.function = function;
+        self.current.address = address;
+    }
+
     /// Show the current address in another view; nothing is kept for
     /// `back`.
     pub fn switch_view(&mut self, view: ViewKind) {
