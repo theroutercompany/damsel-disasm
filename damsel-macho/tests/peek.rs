@@ -471,6 +471,82 @@ fn header_refusals() -> Vec<(String, Vec<u8>)> {
     add("dyld-info-export-size-max", info_file.clone(), &|b| {
         put_u32(b, info + 44, u32::MAX)
     });
+    cases.extend(indirect_symbol_refusals());
+    cases
+}
+
+/// What the loader says when a symbol stubs section has a stub size that is
+/// not a positive multiple of 4, and when a section's `reserved1` and size
+/// name indirect symbols past the dysymtab's table.
+const STUB_SIZE_MESSAGE: &str = "invalid symbol stub size";
+const INDIRECT_RANGE_MESSAGE: &str = "Invalid Mach-O indirect symbol index or count";
+
+/// Variants of a file with `__stubs` (36 bytes, stubs of 12), `__got` (2
+/// pointers from indirect symbol 3) and `__la_symbol_ptr` (3 pointers from
+/// indirect symbol 5) over a table of 8 indirect symbols, by (name,
+/// bytes). A name starts with the message the loader gives.
+fn indirect_symbol_refusals() -> Vec<(String, Vec<u8>)> {
+    let base = fixture_bytes("lazy-got-sample");
+    let stubs = section_header(&base, "__stubs");
+    let got = section_header(&base, "__got");
+    let la = section_header(&base, "__la_symbol_ptr");
+    let dysymtab = commands_of(&base, LC_DYSYMTAB)[0];
+    assert_eq!(u32_in(&base, dysymtab + 60), 8);
+    let mut cases = Vec::new();
+    let mut add = |name: &str, edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut bytes = base.clone();
+        edit(&mut bytes);
+        cases.push((name.to_string(), bytes));
+    };
+    for size in [1u32, 2, 3, 6, 10, 0xffff_fffe] {
+        add(&format!("{STUB_SIZE_MESSAGE}: stub-size-{size}"), &|b| {
+            put_u32(b, stubs + 72, size)
+        });
+    }
+    // The stub size is judged before the range.
+    add(
+        &format!("{STUB_SIZE_MESSAGE}: stub-size-2-and-range-past"),
+        &|b| {
+            put_u32(b, stubs + 72, 2);
+            put_u32(b, stubs + 68, 100);
+        },
+    );
+    for (what, at, reserved1) in [
+        ("stubs", stubs, 6u32),
+        ("stubs", stubs, 9),
+        ("stubs", stubs, u32::MAX),
+        ("got", got, 7),
+        ("got", got, 9),
+        ("la", la, 6),
+        ("la", la, u32::MAX),
+    ] {
+        add(
+            &format!("{INDIRECT_RANGE_MESSAGE}: {what}-reserved1-{reserved1}"),
+            &|b| put_u32(b, at + 68, reserved1),
+        );
+    }
+    for (what, at, size) in [
+        ("stubs", stubs, 108u64),
+        ("stubs", stubs, u64::MAX),
+        ("got", got, 48),
+        ("got", got, u64::MAX),
+        ("la", la, 32),
+        ("la", la, u64::MAX),
+    ] {
+        add(
+            &format!("{INDIRECT_RANGE_MESSAGE}: {what}-size-{size}"),
+            &|b| put_u64(b, at + 40, size),
+        );
+    }
+    // Stubs of 4 bytes: 36 / 4 = 9 entries from 0.
+    add(&format!("{INDIRECT_RANGE_MESSAGE}: stub-size-4"), &|b| {
+        put_u32(b, stubs + 72, 4)
+    });
+    // Fewer indirect symbols than the sections use.
+    add(
+        &format!("{INDIRECT_RANGE_MESSAGE}: nindirectsyms-7"),
+        &|b| put_u32(b, dysymtab + 60, 7),
+    );
     cases
 }
 
@@ -575,6 +651,74 @@ fn header_oddities() -> Vec<(String, Vec<u8>)> {
         put_u32(b, info + 16, info_len);
         put_u32(b, info + 20, 0);
     });
+    // Indirect symbols: sections of `lazy-got-sample` (see
+    // `indirect_symbol_refusals`) that fit the table of 8 to the last
+    // entry, a stub size of 0 (no stubs), one that is no entry, and
+    // sections the indirect symbol rules do not look at.
+    let stubs = section_header(&info_file, "__stubs");
+    let got = section_header(&info_file, "__got");
+    let la = section_header(&info_file, "__la_symbol_ptr");
+    let cstring = section_header(&info_file, "__cstring");
+    let dysymtab = commands_of(&info_file, LC_DYSYMTAB)[0];
+    for (name, at, field, value) in [
+        ("stubs-reserved1-5", stubs, 68usize, 5u32),
+        ("stubs-reserved1-0-stub-size-4-size-32", stubs, 72, 4),
+        ("stubs-stub-size-0", stubs, 72, 0),
+        ("stubs-stub-size-40", stubs, 72, 40),
+        ("stubs-stub-size-0x7ffffffc", stubs, 72, 0x7fff_fffc),
+        ("got-reserved1-6", got, 68, 6),
+        ("la-reserved1-5-again", la, 68, 5),
+        ("cstring-reserved1-max", cstring, 68, u32::MAX),
+        ("cstring-reserved2-3", cstring, 72, 3),
+    ] {
+        add(&format!("indirect-{name}"), info_file.clone(), &|b| {
+            put_u32(b, at + field, value);
+            if name.contains("size-32") {
+                put_u64(b, stubs + 40, 32);
+            }
+        });
+    }
+    add("indirect-stubs-size-0", info_file.clone(), &|b| {
+        put_u64(b, stubs + 40, 0)
+    });
+    add("indirect-stubs-size-96", info_file.clone(), &|b| {
+        put_u64(b, stubs + 40, 96)
+    });
+    add("indirect-got-size-7", info_file.clone(), &|b| {
+        put_u64(b, got + 40, 7)
+    });
+    add(
+        "indirect-got-size-reserved1-5-size-24",
+        info_file.clone(),
+        &|b| {
+            put_u32(b, got + 68, 5);
+            put_u64(b, got + 40, 24)
+        },
+    );
+    add(
+        "indirect-la-size-0-reserved1-max",
+        info_file.clone(),
+        &|b| {
+            put_u32(b, la + 68, 8);
+            put_u64(b, la + 40, 0)
+        },
+    );
+    add(
+        "indirect-dysymtab-8-of-8-no-stub-sections",
+        info_file.clone(),
+        &|b| {
+            put_u32(b, stubs + 64, 0);
+        },
+    );
+    add(
+        "indirect-no-dysymtab-bad-stub-size",
+        info_file.clone(),
+        &|b| {
+            // Without a dysymtab the loader looks at no indirect symbols.
+            put_u32(b, dysymtab, 0x4000_0000);
+            put_u32(b, stubs + 72, 2);
+        },
+    );
     cases
 }
 
@@ -593,6 +737,12 @@ fn files_refused_for_a_reason_the_headers_show_are_refused_with_the_loaders_erro
         if by_loader.is_none() {
             wrong.push(format!("{name}: the loader took it"));
             continue;
+        }
+        // A case named for a message is refused with that message.
+        for message in [STUB_SIZE_MESSAGE, INDIRECT_RANGE_MESSAGE] {
+            if name.starts_with(message) && !by_loader.as_deref().unwrap().contains(message) {
+                wrong.push(format!("{name}: the loader said {by_loader:?}"));
+            }
         }
         match MachoStringReader::open(&file.path) {
             Ok(reader) => wrong.push(format!(
@@ -683,6 +833,15 @@ fn what_the_headers_do_not_show_opens_and_fails_in_the_loader() {
     let mut no_data = main.clone();
     put_u64(&mut no_data, data_const + 48, 0);
     cases.push(("chained-fixups-walk-leaves-the-segment", no_data));
+    // Symbol indexes of the dynamic symbol table and of the stubs, and
+    // the stub helper, are in the payload.
+    for name in [
+        "malformed-dysymtab-indirect",
+        "malformed-stub-helper-size",
+        "malformed-stub-reserved2",
+    ] {
+        cases.push((name, fixture_bytes(name)));
+    }
     for (name, bytes) in &cases {
         let file = temp_file(bytes);
         assert!(load(&file.path).is_err(), "{name}: the loader took it");
