@@ -2030,3 +2030,97 @@ body[data-density="compact"] #instruction-rows .label-row td {
     max-width: 10rem;
   }
 }
+
+/* The minimap: a strip at the right edge of the listing that maps the
+   section of the selected row (app.js, "The minimap"). app.js places it
+   from the listing's rectangle, so that it stays in view as the page
+   scrolls; two canvases draw it. The colours are read by the script from
+   the custom properties, which follow the theme. */
+.minimap {
+  --minimap-known: var(--interactive);
+  --minimap-estimated: var(--interactive);
+  --minimap-string: var(--success);
+  --minimap-target: var(--warning);
+  --minimap-track: var(--background-weaker);
+  --minimap-window: var(--text-strong);
+  --minimap-cursor: var(--highlight-edge);
+  --minimap-bookmark: var(--danger);
+  --minimap-edge: var(--background);
+  position: fixed;
+  z-index: 6;
+  width: 2.25rem;
+}
+
+.minimap[hidden],
+.minimap-tip[hidden] {
+  display: none;
+}
+
+.minimap-strip {
+  position: relative;
+  height: calc(100vh - 16rem);
+  min-height: 9rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--background-weak);
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+}
+
+.minimap-strip:focus-visible {
+  outline: none;
+  box-shadow: var(--focus), 0 0 0 3px var(--interactive-soft);
+}
+
+.minimap-layer {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* The words for a bucket, to the left of the strip, over the listing. */
+.minimap-tip {
+  position: absolute;
+  right: calc(100% + 10px);
+  width: min(22rem, 70vw);
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface-float);
+  box-shadow: 0 6px 20px var(--shadow);
+  color: var(--text-strong);
+  font-size: 0.8rem;
+  pointer-events: none;
+}
+
+.minimap-tip p {
+  margin: 0;
+}
+
+.minimap-tip-legend {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-weak);
+  color: var(--text-muted);
+  font-size: 0.72rem;
+}
+
+/* The legend is read to a screen reader through aria-describedby and shown
+   in the tooltip; it takes no room on the page. */
+.minimap-legend {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Room at the right of the rows for the strip. */
+body[data-minimap="on"] .table-shell {
+  padding-right: calc(2.25rem + 14px);
+}
