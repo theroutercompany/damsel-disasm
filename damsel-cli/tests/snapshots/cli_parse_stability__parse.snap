@@ -47,53 +47,54 @@ Static Mach-O arm64 disassembler
 Usage: damsel-cli [OPTIONS] <COMMAND>
 
 Commands:
-  doctor         Report host compatibility and optionally enforce capability thresholds
-  info           
-  sections       
-  symbols        
-  imports        
-  relocs         
-  dyld           
-  slices         
-  kernelcache    Kernelcache (MH_FILESET) inventory and entry projection
-  codesign       Inspect the code signature: entitlements, TeamID, hardened runtime
-  headers        Reconstruct interface headers from runtime metadata
-  swift          Swift semantic surface: symbols, protocols, types, conformances, fields
-  objc           
-  disasm         
-  ui             
-  analyze        Analyze a binary into a persistent project database (RE Power Wave 4)
-  project        Inspect or export an analysis project database
-  index          Bring a project's navigation index up to date
-  functions      List functions discovered in an analyzed project
-  recon          First-touch triage: stripped-ness, entropy, packers, anti-analysis (Wave 7)
-  identify       
-  corpus-export  
-  trace          Time-travel debugging: deterministic trace with write queries
-  frida          Frida bridge: spawn under Frida with ObjC method tracing
-  debug          Debug under lldb: breakpoint from bounds, registers as facts
-  emulate        Emulate a function's IR in a bounded sandbox
-  type           Declare and list user struct types (applied in pseudocode)
-  refine         Model-refine function names from context (provenance-tagged, undoable)
-  query          Query the call graph: paths, reachability, callers/callees
-  callgraph      Export the neighbourhood of a function in the call graph (edges, JSON, DOT)
-  match          Match functions across two analyzed projects and transfer annotations
-  timeline       Version timeline: chain diffs across N analyzed builds
-  diff           Diff two analyzed projects (function-level, Wave 7)
-  serve          Run as an MCP server exposing typed analysis tools (Wave 7)
-  batch          Batch-analyze a list of binaries, writing JSONL results (Wave 7)
-  decompile      Decompile a function to provenance-carrying pseudocode (Wave 6 D5)
-  summary        D0 function summary: calls, imports, strings, problems (Wave 6)
-  search         Search functions, symbols, imports, sections, and strings
-  annotate       Add, list, or undo user annotations (renames, comments, tags)
-  strings        List strings harvested from an analyzed project
-  xrefs          Query stored cross-references by direction
-  cache          
-  observe        Observe a running process (Linux)
-  resolve        Resolve an expression to an address and its function, section and segment
-  at             Show what is at an address: segment, section, function and offset, string
-  inspect        Report on one function: name, bound, seeds, callers, callees, strings
-  help           Print this message or the help of the given subcommand(s)
+  doctor          Report host compatibility and optionally enforce capability thresholds
+  info            
+  sections        
+  symbols         
+  imports         
+  relocs          
+  dyld            
+  slices          
+  kernelcache     Kernelcache (MH_FILESET) inventory and entry projection
+  codesign        Inspect the code signature: entitlements, TeamID, hardened runtime
+  headers         Reconstruct interface headers from runtime metadata
+  swift           Swift semantic surface: symbols, protocols, types, conformances, fields
+  objc            
+  disasm          
+  ui              
+  analyze         Analyze a binary into a persistent project database (RE Power Wave 4)
+  project         Inspect or export an analysis project database
+  index           Bring a project's navigation index up to date
+  functions       List functions discovered in an analyzed project
+  recon           First-touch triage: stripped-ness, entropy, packers, anti-analysis (Wave 7)
+  identify        
+  corpus-export   
+  trace           Time-travel debugging: deterministic trace with write queries
+  frida           Frida bridge: spawn under Frida with ObjC method tracing
+  debug           Debug under lldb: breakpoint from bounds, registers as facts
+  emulate         Emulate a function's IR in a bounded sandbox
+  type            Declare and list user struct types (applied in pseudocode)
+  refine          Model-refine function names from context (provenance-tagged, undoable)
+  query           Query the call graph: paths, reachability, callers/callees
+  callgraph       Export the neighbourhood of a function in the call graph (edges, JSON, DOT)
+  match           Match functions across two analyzed projects and transfer annotations
+  timeline        Version timeline: chain diffs across N analyzed builds
+  diff            Diff two analyzed projects (function-level, Wave 7)
+  serve           Run as an MCP server exposing typed analysis tools (Wave 7)
+  batch           Batch-analyze a list of binaries, writing JSONL results (Wave 7)
+  decompile       Decompile a function to provenance-carrying pseudocode (Wave 6 D5)
+  summary         D0 function summary: calls, imports, strings, problems (Wave 6)
+  search          Search functions, symbols, imports, sections, and strings
+  annotate        Add, list, or undo user annotations (renames, comments, tags); bulk rename, export, import
+  import-symbols  Rename functions from a symbol list of another tool (CSV or IDC)
+  strings         List strings harvested from an analyzed project
+  xrefs           Query stored cross-references by direction
+  cache           
+  observe         Observe a running process (Linux)
+  resolve         Resolve an expression to an address and its function, section and segment
+  at              Show what is at an address: segment, section, function and offset, string
+  inspect         Report on one function: name, bound, seeds, callers, callees, strings
+  help            Print this message or the help of the given subcommand(s)
 
 Options:
       --format <FORMAT>  [default: text] [possible values: text, json]
@@ -127,7 +128,7 @@ For more information, try '--help'.
 $ damsel-cli --pretty
 MissingSubcommand, exit code 2
 error: 'damsel-cli' requires a subcommand but one was not provided
-  [subcommands: doctor, info, sections, symbols, imports, relocs, dyld, slices, kernelcache, codesign, headers, swift, objc, disasm, ui, analyze, project, index, functions, recon, identify, corpus-export, trace, frida, debug, emulate, type, refine, query, callgraph, match, timeline, diff, serve, batch, decompile, summary, search, annotate, strings, xrefs, cache, observe, resolve, at, inspect, help]
+  [subcommands: doctor, info, sections, symbols, imports, relocs, dyld, slices, kernelcache, codesign, headers, swift, objc, disasm, ui, analyze, project, index, functions, recon, identify, corpus-export, trace, frida, debug, emulate, type, refine, query, callgraph, match, timeline, diff, serve, batch, decompile, summary, search, annotate, import-symbols, strings, xrefs, cache, observe, resolve, at, inspect, help]
 
 Usage: damsel-cli [OPTIONS] <COMMAND>
 
@@ -4100,11 +4101,21 @@ Cli {
     command: Annotate {
         project: "project",
         function: None,
+        at: None,
         rename: None,
         comment: None,
         tag: None,
         list: false,
         undo: false,
+        kind: [],
+        value: None,
+        actor: None,
+        rename_regex: None,
+        to: None,
+        export: None,
+        import: None,
+        apply: false,
+        max_changes: 10000,
     },
 }
 
@@ -4117,6 +4128,7 @@ Cli {
         function: Some(
             "target",
         ),
+        at: None,
         rename: Some(
             "rename",
         ),
@@ -4128,6 +4140,222 @@ Cli {
         ),
         list: true,
         undo: true,
+        kind: [],
+        value: None,
+        actor: None,
+        rename_regex: None,
+        to: None,
+        export: None,
+        import: None,
+        apply: false,
+        max_changes: 10000,
+    },
+}
+
+$ damsel-cli annotate project --at place --rename rename --comment comment --tag tag
+Cli {
+    format: Text,
+    pretty: false,
+    command: Annotate {
+        project: "project",
+        function: None,
+        at: Some(
+            "place",
+        ),
+        rename: Some(
+            "rename",
+        ),
+        comment: Some(
+            "comment",
+        ),
+        tag: Some(
+            "tag",
+        ),
+        list: false,
+        undo: false,
+        kind: [],
+        value: None,
+        actor: None,
+        rename_regex: None,
+        to: None,
+        export: None,
+        import: None,
+        apply: false,
+        max_changes: 10000,
+    },
+}
+
+$ damsel-cli annotate project --list --kind rename --kind comment --kind tag --value text --actor actor --function target
+Cli {
+    format: Text,
+    pretty: false,
+    command: Annotate {
+        project: "project",
+        function: Some(
+            "target",
+        ),
+        at: None,
+        rename: None,
+        comment: None,
+        tag: None,
+        list: true,
+        undo: false,
+        kind: [
+            Rename,
+            Comment,
+            Tag,
+        ],
+        value: Some(
+            "text",
+        ),
+        actor: Some(
+            "actor",
+        ),
+        rename_regex: None,
+        to: None,
+        export: None,
+        import: None,
+        apply: false,
+        max_changes: 10000,
+    },
+}
+
+$ damsel-cli annotate project --rename-regex pattern --to template --apply --max-changes 7
+Cli {
+    format: Text,
+    pretty: false,
+    command: Annotate {
+        project: "project",
+        function: None,
+        at: None,
+        rename: None,
+        comment: None,
+        tag: None,
+        list: false,
+        undo: false,
+        kind: [],
+        value: None,
+        actor: None,
+        rename_regex: Some(
+            "pattern",
+        ),
+        to: Some(
+            "template",
+        ),
+        export: None,
+        import: None,
+        apply: true,
+        max_changes: 7,
+    },
+}
+
+$ damsel-cli annotate project --rename-regex pattern --to -
+Cli {
+    format: Text,
+    pretty: false,
+    command: Annotate {
+        project: "project",
+        function: None,
+        at: None,
+        rename: None,
+        comment: None,
+        tag: None,
+        list: false,
+        undo: false,
+        kind: [],
+        value: None,
+        actor: None,
+        rename_regex: Some(
+            "pattern",
+        ),
+        to: Some(
+            "-",
+        ),
+        export: None,
+        import: None,
+        apply: false,
+        max_changes: 10000,
+    },
+}
+
+$ damsel-cli annotate project --export file
+Cli {
+    format: Text,
+    pretty: false,
+    command: Annotate {
+        project: "project",
+        function: None,
+        at: None,
+        rename: None,
+        comment: None,
+        tag: None,
+        list: false,
+        undo: false,
+        kind: [],
+        value: None,
+        actor: None,
+        rename_regex: None,
+        to: None,
+        export: Some(
+            "file",
+        ),
+        import: None,
+        apply: false,
+        max_changes: 10000,
+    },
+}
+
+$ damsel-cli annotate project --export -
+Cli {
+    format: Text,
+    pretty: false,
+    command: Annotate {
+        project: "project",
+        function: None,
+        at: None,
+        rename: None,
+        comment: None,
+        tag: None,
+        list: false,
+        undo: false,
+        kind: [],
+        value: None,
+        actor: None,
+        rename_regex: None,
+        to: None,
+        export: Some(
+            "-",
+        ),
+        import: None,
+        apply: false,
+        max_changes: 10000,
+    },
+}
+
+$ damsel-cli annotate project --import file --apply --max-changes 1000000
+Cli {
+    format: Text,
+    pretty: false,
+    command: Annotate {
+        project: "project",
+        function: None,
+        at: None,
+        rename: None,
+        comment: None,
+        tag: None,
+        list: false,
+        undo: false,
+        kind: [],
+        value: None,
+        actor: None,
+        rename_regex: None,
+        to: None,
+        export: None,
+        import: Some(
+            "file",
+        ),
+        apply: true,
+        max_changes: 1000000,
     },
 }
 
@@ -4155,6 +4383,246 @@ UnknownArgument, exit code 2
 error: unexpected argument 'extra' found
 
 Usage: damsel-cli annotate [OPTIONS] <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --at place --function target
+ArgumentConflict, exit code 2
+error: the argument '--at <PLACE>' cannot be used with '--function <TARGET>'
+
+Usage: damsel-cli annotate --at <PLACE> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --list --kind nope
+InvalidValue, exit code 2
+error: invalid value 'nope' for '--kind <KIND>'
+  [possible values: rename, comment, tag]
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --kind rename
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --list
+
+Usage: damsel-cli annotate --list --kind <KIND> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --value text
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --list
+
+Usage: damsel-cli annotate --list --value <TEXT> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --actor name
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --list
+
+Usage: damsel-cli annotate --list --actor <NAME> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --rename-regex pattern
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --to <TEMPLATE>
+
+Usage: damsel-cli annotate --rename-regex <PATTERN> --to <TEMPLATE> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --to template
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --rename-regex <PATTERN>
+
+Usage: damsel-cli annotate --to <TEMPLATE> --rename-regex <PATTERN> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --rename-regex pattern --to template --list
+ArgumentConflict, exit code 2
+error: the argument '--rename-regex <PATTERN>' cannot be used with '--list'
+
+Usage: damsel-cli annotate --rename-regex <PATTERN> --to <TEMPLATE> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --rename-regex pattern --to template --function target
+ArgumentConflict, exit code 2
+error: the argument '--rename-regex <PATTERN>' cannot be used with '--function <TARGET>'
+
+Usage: damsel-cli annotate --rename-regex <PATTERN> --to <TEMPLATE> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --export file --import file
+ArgumentConflict, exit code 2
+error: the argument '--export <FILE>' cannot be used with '--import <FILE>'
+
+Usage: damsel-cli annotate --export <FILE> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --rename-regex pattern --import file
+ArgumentConflict, exit code 2
+error: the argument '--rename-regex <PATTERN>' cannot be used with '--import <FILE>'
+
+Usage: damsel-cli annotate --to <TEMPLATE> --rename-regex <PATTERN> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --export file --list
+ArgumentConflict, exit code 2
+error: the argument '--export <FILE>' cannot be used with '--list'
+
+Usage: damsel-cli annotate --export <FILE> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --import file --rename rename
+ArgumentConflict, exit code 2
+error: the argument '--import <FILE>' cannot be used with '--rename <RENAME>'
+
+Usage: damsel-cli annotate --import <FILE> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --apply
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <--rename-regex <PATTERN>|--import <FILE>>
+
+Usage: damsel-cli annotate --apply <--rename-regex <PATTERN>|--import <FILE>> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --max-changes 5
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <--rename-regex <PATTERN>|--import <FILE>>
+
+Usage: damsel-cli annotate --max-changes <N> <--rename-regex <PATTERN>|--import <FILE>> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --function target --rename rename --apply
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <--rename-regex <PATTERN>|--import <FILE>>
+
+Usage: damsel-cli annotate --function <TARGET> --rename <RENAME> --apply <--rename-regex <PATTERN>|--import <FILE>> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --import file --max-changes 0
+ValueValidation, exit code 2
+error: invalid value '0' for '--max-changes <N>': must be from 1 to 1000000
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --import file --max-changes 1000001
+ValueValidation, exit code 2
+error: invalid value '1000001' for '--max-changes <N>': must be from 1 to 1000000
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --import file --max-changes many
+ValueValidation, exit code 2
+error: invalid value 'many' for '--max-changes <N>': `many` is not a number
+
+For more information, try '--help'.
+
+$ damsel-cli import-symbols project file --from csv
+Cli {
+    format: Text,
+    pretty: false,
+    command: ImportSymbols {
+        project: "project",
+        file: "file",
+        from: Csv,
+        apply: false,
+        max_changes: 10000,
+    },
+}
+
+$ damsel-cli import-symbols project file --from idc --apply --max-changes 7
+Cli {
+    format: Text,
+    pretty: false,
+    command: ImportSymbols {
+        project: "project",
+        file: "file",
+        from: Idc,
+        apply: true,
+        max_changes: 7,
+    },
+}
+
+$ damsel-cli import-symbols
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --from <FROM>
+  <PROJECT>
+  <FILE>
+
+Usage: damsel-cli import-symbols --from <FROM> <PROJECT> <FILE>
+
+For more information, try '--help'.
+
+$ damsel-cli import-symbols project
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --from <FROM>
+  <FILE>
+
+Usage: damsel-cli import-symbols --from <FROM> <PROJECT> <FILE>
+
+For more information, try '--help'.
+
+$ damsel-cli import-symbols project file
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --from <FROM>
+
+Usage: damsel-cli import-symbols --from <FROM> <PROJECT> <FILE>
+
+For more information, try '--help'.
+
+$ damsel-cli import-symbols project file --from xml
+InvalidValue, exit code 2
+error: invalid value 'xml' for '--from <FROM>'
+  [possible values: csv, idc]
+
+For more information, try '--help'.
+
+$ damsel-cli import-symbols project file --from csv --max-changes 0
+ValueValidation, exit code 2
+error: invalid value '0' for '--max-changes <N>': must be from 1 to 1000000
+
+For more information, try '--help'.
+
+$ damsel-cli import-symbols project file --from csv --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli import-symbols --from <FROM> <PROJECT> <FILE>
+
+For more information, try '--help'.
+
+$ damsel-cli import-symbols project file extra --from csv
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli import-symbols [OPTIONS] --from <FROM> <PROJECT> <FILE>
 
 For more information, try '--help'.
 
