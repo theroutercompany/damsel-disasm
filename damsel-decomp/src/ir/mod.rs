@@ -45,6 +45,27 @@ pub enum IrBinOp {
 }
 
 impl IrBinOp {
+    /// Value of the operator on two 64-bit operands. `lhs` is the left
+    /// operand as written: the signed operators read its width from it.
+    /// The emulator and the block simplifier both evaluate through this.
+    pub(crate) fn eval(self, lhs: &IrExpr, left: u64, right: u64) -> u64 {
+        match self {
+            Self::Add => left.wrapping_add(right),
+            Self::Sub => left.wrapping_sub(right),
+            Self::Mul => left.wrapping_mul(right),
+            Self::And => left & right,
+            Self::Or => left | right,
+            Self::Xor => left ^ right,
+            Self::Shl => left.wrapping_shl(right as u32),
+            Self::Shr => left.wrapping_shr(right as u32),
+            Self::Asr | Self::Sdiv => self.eval_signed(lhs, left, right),
+            // arm64 `udiv` by zero gives zero.
+            Self::Div => left.checked_div(right).unwrap_or(0),
+            Self::CmpEq => u64::from(left == right),
+            Self::CmpGt => u64::from(left > right),
+        }
+    }
+
     /// Value of a signed operator (`Asr`, `Sdiv`) at the width of its
     /// left operand: 32 bits for a 32-bit register, else 64.
     pub(crate) fn eval_signed(self, lhs: &IrExpr, left: u64, right: u64) -> u64 {

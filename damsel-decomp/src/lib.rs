@@ -12,6 +12,7 @@ mod emulate;
 mod ir;
 mod pseudodiff;
 mod recon;
+mod registers;
 mod render;
 mod ssa;
 mod stack_frame;
