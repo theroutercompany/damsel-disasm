@@ -937,6 +937,9 @@ struct Replay {
     /// Calls that change memory and were not understood, and the first.
     not_followed: u64,
     first_not_followed: Option<usize>,
+    /// Calls that made a second mapping of shared pages, and the first.
+    second_mappings: u64,
+    first_second_mapping: Option<usize>,
 }
 
 impl Replay {
@@ -960,6 +963,8 @@ impl Replay {
             copies_left_out: 0,
             not_followed: 0,
             first_not_followed: None,
+            second_mappings: 0,
+            first_second_mapping: None,
         }
     }
 
@@ -1447,47 +1452,41 @@ impl Replay {
                     // old one stays. The kernel makes it one area with
                     // the protection of the area at `old`, as long as
                     // the call asks, and each of its pages is the page
-                    // at the same place after `old`: a page that was
-                    // writable there was writable here. Pages after
-                    // `old` that this replay does not know are new to
-                    // it, as after a `mmap`.
-                    let Some(first) = space.find(old).map(|(_, range)| *range) else {
-                        space.unmap(new, new_end, budget);
-                        return effect;
-                    };
+                    // at the same place after `old`.
+                    //
+                    // What is written through one of the two is in the
+                    // other, before this call or after it, and which
+                    // pages are written through the other is not
+                    // followed: the pages of both count as written from
+                    // here on, so that making one of them executable is
+                    // the flip it may be.
+                    self.second_mappings += 1;
+                    self.first_second_mapping.get_or_insert(index);
+                    let first = space.find(old).map(|(_, range)| *range);
                     let source_end = old.saturating_add(new_length);
                     let Some(keys) = space.cut(old, source_end, budget) else {
                         return Some(None);
                     };
-                    let written: Vec<(u64, u64)> = keys
-                        .iter()
-                        .filter_map(|key| space.ranges.get(key).map(|range| (*key, *range)))
-                        .filter(|(_, range)| range.were_writable)
-                        .map(|(start, range)| (start, range.end))
-                        .collect();
-                    // The cut left the old ranges as they were, in
-                    // more pieces.
-                    space.join(old, source_end, None, budget);
-                    let second = Range {
-                        end: new_end,
-                        were_writable: first.protection.write,
-                        ..first
-                    };
-                    space.map(new, new_end, second, budget);
-                    if !second.were_writable {
-                        for (start, end) in written {
-                            let (to, to_end) = (start - old + new, end - old + new);
-                            space.map(
-                                to,
-                                to_end,
-                                Range {
-                                    end: to_end,
-                                    were_writable: true,
-                                    ..second
-                                },
-                                budget,
-                            );
+                    for key in keys {
+                        if let Some(range) = space.ranges.get_mut(&key) {
+                            range.were_writable = true;
                         }
+                    }
+                    space.join(old, source_end, None, budget);
+                    match first {
+                        Some(first) => space.map(
+                            new,
+                            new_end,
+                            Range {
+                                end: new_end,
+                                were_writable: true,
+                                ..first
+                            },
+                            budget,
+                        ),
+                        // Where the old pages are not known, the new
+                        // ones are not either.
+                        None => space.unmap(new, new_end, budget),
                     }
                     return effect;
                 }
@@ -2170,6 +2169,13 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
             replay.first_not_followed.unwrap_or(0)
         ));
     }
+    if replay.second_mappings > 0 {
+        notes.push(format!(
+            "{} calls made a second mapping of shared pages (the first is event {}): `mremap` with an old size of 0; what is written through one mapping is in the other, so the pages of both count as written from that call on, and making one of them executable raises `writable_to_executable`",
+            replay.second_mappings,
+            replay.first_second_mapping.unwrap_or(0)
+        ));
+    }
     if tool_symbols_absent > 0 {
         notes.push(format!(
             "strace named {tool_symbols_absent} frames with symbols their files do not have: {}; those files may not be the ones that ran",
@@ -2399,13 +2405,13 @@ mod replay_pins {
 
     #[test]
     fn a_second_mapping_leaves_the_ranges_of_the_first_as_they_were() {
-        // The second mapping is of the middle page of three: the range
-        // they are is cut for it and set back.
+        // The second mapping is of the middle page of three writable
+        // pages: the range they are is cut for it and set back.
         let mut replay = Replay::new(0);
         let mut alarms = Vec::new();
         let map = call(
             "mmap",
-            "NULL, 12288, PROT_READ, MAP_SHARED|MAP_ANONYMOUS, -1, 0",
+            "NULL, 12288, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS, -1, 0",
             A,
         );
         replay.apply(0, 100, None, &map, &mut alarms);

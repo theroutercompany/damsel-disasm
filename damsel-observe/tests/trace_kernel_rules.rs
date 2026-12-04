@@ -415,50 +415,39 @@ fn a_trace_with_a_second_mapping_says_that_its_pages_count_as_written() {
 }
 
 #[test]
-fn a_second_mapping_has_one_protection_and_the_history_of_each_page() {
+fn a_second_mapping_has_one_protection_and_counts_as_written_with_the_pages_it_is_of() {
     // The kernel makes the second mapping one area with the protection
     // of the area at the old address (checked on Linux 6.18: `r--s` for
     // both pages here, though the second page of the first mapping is
-    // `rw-s`). What each page was is the page's own.
+    // `rw-s`). Its pages and the pages it is of count as written from
+    // the call on; the third page of the first mapping is not one of
+    // them.
     let mut log = Log::new();
     log.call(&format!(
-        "mmap(NULL, 8192, PROT_READ, MAP_SHARED|MAP_ANONYMOUS, -1, 0) = {A:#x}"
+        "mmap(NULL, 12288, PROT_READ, MAP_SHARED|MAP_ANONYMOUS, -1, 0) = {A:#x}"
     ));
     log.protect(A + 0x1000, 4096, RW);
     second_mapping(&mut log, A, 8192, B);
-    let first = log.probe(B + 0x10);
-    let second = log.probe(B + 0x1010);
+    let probes =
+        [B + 0x10, B + 0x1010, A + 0x10, A + 0x1010, A + 0x2010].map(|address| log.probe(address));
     let report = log.report();
-    assert_eq!(frame_memory(&report, first)["protection"], "r--");
-    assert_eq!(frame_memory(&report, first)["were_writable"], false);
-    assert_eq!(frame_memory(&report, second)["protection"], "r--");
-    assert_eq!(frame_memory(&report, second)["were_writable"], true);
-}
-
-#[test]
-fn a_page_that_was_never_writable_is_not_one_in_a_second_mapping() {
-    // The first page of the two: no page of the second mapping takes
-    // what another page was.
-    let mut log = second_mapping_of_a_written_page("MAP_SHARED|MAP_ANONYMOUS, -1");
-    log.protect(B, 4096, RX);
-    let report = log.report();
-    assert_eq!(kinds(&report), [["executable_without_file"]]);
-}
-
-#[test]
-fn a_first_page_that_was_writable_does_not_make_the_pages_after_it_so_in_a_second_mapping() {
-    let mut log = Log::new();
-    log.call(&format!(
-        "mmap(NULL, 8192, PROT_READ, MAP_SHARED|MAP_ANONYMOUS, -1, 0) = {A:#x}"
-    ));
-    log.protect(A, 4096, RW);
-    log.protect(A, 4096, R);
-    second_mapping(&mut log, A, 8192, B);
-    let first = log.probe(B + 0x10);
-    let second = log.probe(B + 0x1010);
-    let report = log.report();
-    assert_eq!(frame_memory(&report, first)["were_writable"], true);
-    assert_eq!(frame_memory(&report, second)["were_writable"], false);
+    let seen = probes.map(|probe| {
+        let memory = frame_memory(&report, probe);
+        (
+            memory["protection"].as_str().expect("protection"),
+            memory["were_writable"].as_bool().expect("were_writable"),
+        )
+    });
+    assert_eq!(
+        seen,
+        [
+            ("r--", true),
+            ("r--", true),
+            ("r--", true),
+            ("rw-", true),
+            ("r--", false)
+        ]
+    );
 }
 
 #[test]
