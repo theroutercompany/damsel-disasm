@@ -1901,3 +1901,51 @@ fn a_function_without_a_name_is_labelled_sub_and_hex() {
         listing.stdout
     );
 }
+
+/// Every file named `name` under `dir`.
+fn files_named(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("read dir").flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(files_named(&path, name));
+        } else if path.file_name().is_some_and(|file| file == name) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+#[test]
+fn explain_lists_a_self_reference_in_both_directions_from_either_source() {
+    // `b .` refers to its own address.
+    let words = [0x1400_0000_u32, RET];
+    let project = Project::of_bytes(
+        "selfref",
+        &macho_with_text(&words, &[("_start", MACHO_TEXT)]),
+    );
+    let place = format!("{MACHO_TEXT:#x}");
+    let answers = |project: &Project| {
+        let json = explain(project, &place);
+        let text = project.text("explain", &[place.as_str()]);
+        text.ok();
+        (json, text.stdout)
+    };
+    // With the navigation index, then on the stored facts alone.
+    let mut seen = vec![answers(&project)];
+    let dir = project.target.parent().expect("project directory");
+    let indexes = files_named(dir, "nav.db");
+    assert!(!indexes.is_empty(), "no navigation index was built");
+    for index in indexes {
+        std::fs::remove_file(index).expect("remove the index");
+    }
+    seen.push(answers(&project));
+    for (source, (json, text)) in ["index", "facts"].iter().zip(&seen) {
+        assert_eq!(json["references_from"]["total"], 1, "{source}: {json}");
+        assert_eq!(json["references_to"]["total"], 1, "{source}: {json}");
+        assert!(text.contains("references from: 1"), "{source}: {text}");
+        assert!(text.contains("references to: 1"), "{source}: {text}");
+    }
+    assert_eq!(seen[0].0["references_to"], seen[1].0["references_to"]);
+    assert_eq!(seen[0].0["references_from"], seen[1].0["references_from"]);
+}
