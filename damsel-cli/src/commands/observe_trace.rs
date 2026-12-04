@@ -581,10 +581,7 @@ pub(crate) fn handle_trace(
     let written = if json {
         write_json(&report, &info, std::io::stdout().lock())
     } else {
-        use std::io::Write;
-        std::io::stdout()
-            .lock()
-            .write_all(trace_text(&report, &info, request.timeline).as_bytes())
+        write_text(&report, &info, request.timeline, std::io::stdout().lock())
     };
     match written {
         // The reader went away: nothing more to say to it.
@@ -662,13 +659,16 @@ fn frame_text(report: &TraceReport, frame: &FramePlace) -> String {
             },
         );
     }
+    // The name of the file, cut at the length a file name can have: a
+    // log names a file as it likes, and this is on the line of every
+    // frame shown. The whole path is in the list of files.
     let module = frame
         .module
         .as_deref()
         .and_then(|module| Path::new(module).file_name())
         .map_or_else(
             || "?".to_string(),
-            |name| name.to_string_lossy().into_owned(),
+            |name| shorten(&name.to_string_lossy(), FILE_NAME_SHOWN),
         );
     // Where strace named a symbol the file does not have, both names
     // are shown: the file may not be the one that ran.
@@ -717,6 +717,9 @@ fn result_text(result: &CallResult) -> String {
     }
 }
 
+/// Characters of a file name shown for a frame: `NAME_MAX`.
+const FILE_NAME_SHOWN: usize = 255;
+
 /// At most `limit` characters of `text`, with `...` when cut.
 fn shorten(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
@@ -748,24 +751,33 @@ fn event_line(index: usize, event: &EventReport, started: Option<u64>) -> String
     }
 }
 
-/// The lines of the text report. Each line is made safe for a terminal
-/// as a whole when it is added (`shown`): names, paths, arguments and
-/// signal texts come from the traced program and its logs, and a
-/// newline inside one of them must not start a line of the report.
-#[derive(Default)]
-struct Lines(String);
+/// The lines of the text report, written as they are made. Each line
+/// is made safe for a terminal as a whole when it is added (`shown`):
+/// names, paths, arguments and signal texts come from the traced
+/// program and its logs, and a newline inside one of them must not
+/// start a line of the report.
+struct Lines<W: std::io::Write>(std::io::BufWriter<W>);
 
-impl Lines {
-    fn add(&mut self, line: std::fmt::Arguments<'_>) {
-        self.0.push_str(&shown(&line.to_string()));
-        self.0.push('\n');
+impl<W: std::io::Write> Lines<W> {
+    fn add(&mut self, line: std::fmt::Arguments<'_>) -> std::io::Result<()> {
+        use std::io::Write;
+        self.0.write_all(shown(&line.to_string()).as_bytes())?;
+        self.0.write_all(b"\n")
     }
 }
 
-/// The text report.
-fn trace_text(report: &TraceReport, info: &RunInfo, timeline: usize) -> String {
+/// The text report, written as it is made, as the JSON is: the text of
+/// a trace at its limits is larger than the trace in memory, and no
+/// copy of the whole is ever held. It stops at the first line that
+/// cannot be written.
+fn write_text(
+    report: &TraceReport,
+    info: &RunInfo,
+    timeline: usize,
+    out: impl std::io::Write,
+) -> std::io::Result<()> {
     let started = report.started_us;
-    let mut out = Lines::default();
+    let mut out = Lines(std::io::BufWriter::new(out));
     match info.mode {
         "run" => out.add(format_args!(
             "trace of {} (strace {}; {})",
@@ -775,20 +787,20 @@ fn trace_text(report: &TraceReport, info: &RunInfo, timeline: usize) -> String {
                 || "ended by a signal".to_string(),
                 |code| format!("exit status {code}")
             )
-        )),
+        ))?,
         _ => out.add(format_args!(
             "trace from {}",
             info.logs.as_deref().unwrap_or("?")
-        )),
+        ))?,
     }
     if let Some(logs) = info.logs.as_deref().filter(|_| info.mode == "run") {
-        out.add(format_args!("  logs kept in {logs}"));
+        out.add(format_args!("  logs kept in {logs}"))?;
     }
     out.add(format_args!(
         "  {} events in {} threads",
         report.events.len(),
         report.threads.len()
-    ));
+    ))?;
     if report
         .modules
         .iter()
@@ -796,7 +808,7 @@ fn trace_text(report: &TraceReport, info: &RunInfo, timeline: usize) -> String {
     {
         out.add(format_args!(
             "  frames are placed by path, in the files as they are now: nothing in a trace proves they are the files that ran"
-        ));
+        ))?;
     }
 
     match report.replay_stopped_at {
@@ -804,8 +816,8 @@ fn trace_text(report: &TraceReport, info: &RunInfo, timeline: usize) -> String {
         Some(event) => out.add(format_args!(
             "alarms: {} (incomplete: memory was followed up to event {event} only; see the note)",
             report.alarms.len()
-        )),
-        None => out.add(format_args!("alarms: {}", report.alarms.len())),
+        ))?,
+        None => out.add(format_args!("alarms: {}", report.alarms.len()))?,
     }
     for alarm in &report.alarms {
         let kinds: Vec<&str> = alarm
@@ -823,7 +835,7 @@ fn trace_text(report: &TraceReport, info: &RunInfo, timeline: usize) -> String {
             alarm.event,
             time_text(alarm.time_us, started),
             alarm.tid
-        ));
+        ))?;
         out.add(format_args!(
             "    {:#x}-{:#x}  {}{}  {}",
             alarm.start,
@@ -834,26 +846,26 @@ fn trace_text(report: &TraceReport, info: &RunInfo, timeline: usize) -> String {
                 .as_deref()
                 .map_or_else(String::new, |before| format!(" (was {before})")),
             backing_text(report, alarm.backing)
-        ));
+        ))?;
         if let Some(error) = alarm.call_failed {
             out.add(format_args!(
                 "    the call failed ({error}): the kernel changes pages up to the place it fails at, and these are the pages it may have changed"
-            ));
+            ))?;
         }
         if let Some(mapped_by) = alarm.mapped_by.filter(|mapped| *mapped != alarm.event) {
-            out.add(format_args!("    mapped by event {mapped_by}"));
+            out.add(format_args!("    mapped by event {mapped_by}"))?;
         }
         if let Some(caller) = report
             .events
             .get(alarm.event)
             .and_then(|event| caller_text(report, event))
         {
-            out.add(format_args!("    by {caller}"));
+            out.add(format_args!("    by {caller}"))?;
         }
     }
 
     if !report.files.is_empty() {
-        out.add(format_args!("files opened: {}", report.files.len()));
+        out.add(format_args!("files opened: {}", report.files.len()))?;
         for file in &report.files {
             let failed = if file.failed > 0 {
                 format!(", {} failed", file.failed)
@@ -863,11 +875,11 @@ fn trace_text(report: &TraceReport, info: &RunInfo, timeline: usize) -> String {
             out.add(format_args!(
                 "  {}  ({} opened{failed}; first at event {})",
                 file.path, file.opened, file.first_event
-            ));
+            ))?;
         }
     }
     if !report.endpoints.is_empty() {
-        out.add(format_args!("network: {}", report.endpoints.len()));
+        out.add(format_args!("network: {}", report.endpoints.len()))?;
         for endpoint in &report.endpoints {
             let failed = if endpoint.failed > 0 {
                 format!(", {} failed", endpoint.failed)
@@ -877,7 +889,7 @@ fn trace_text(report: &TraceReport, info: &RunInfo, timeline: usize) -> String {
             out.add(format_args!(
                 "  {} {}  ({} times{failed}; first at event {})",
                 endpoint.call, endpoint.endpoint, endpoint.count, endpoint.first_event
-            ));
+            ))?;
         }
     }
 
@@ -886,18 +898,18 @@ fn trace_text(report: &TraceReport, info: &RunInfo, timeline: usize) -> String {
     } else {
         timeline.min(report.events.len())
     };
-    out.add(format_args!("timeline: {} events", report.events.len()));
+    out.add(format_args!("timeline: {} events", report.events.len()))?;
     for (index, event) in report.events.iter().enumerate().take(listed) {
-        out.add(format_args!("{}", event_line(index, event, started)));
+        out.add(format_args!("{}", event_line(index, event, started)))?;
         if let Some(caller) = caller_text(report, event) {
-            out.add(format_args!("           from {caller}"));
+            out.add(format_args!("           from {caller}"))?;
         }
     }
     if listed < report.events.len() {
         out.add(format_args!(
             "  ... {} more events; `--timeline 0` shows all, `--format json` gives every event and frame",
             report.events.len() - listed
-        ));
+        ))?;
     }
 
     let unplaced: Vec<&TraceModule> = report
@@ -911,7 +923,7 @@ fn trace_text(report: &TraceReport, info: &RunInfo, timeline: usize) -> String {
         .filter(|module| module.project.is_some())
         .collect();
     if !unplaced.is_empty() || !with_project.is_empty() {
-        out.add(format_args!("modules:"));
+        out.add(format_args!("modules:"))?;
         for module in &with_project {
             let Some(project) = module.project.as_ref() else {
                 continue;
@@ -925,7 +937,7 @@ fn trace_text(report: &TraceReport, info: &RunInfo, timeline: usize) -> String {
                 } else {
                     project.detail.as_deref().unwrap_or("not used")
                 }
-            ));
+            ))?;
         }
         for module in unplaced {
             out.add(format_args!(
@@ -933,18 +945,18 @@ fn trace_text(report: &TraceReport, info: &RunInfo, timeline: usize) -> String {
                 module.path,
                 module.state,
                 module.detail.as_deref().unwrap_or("")
-            ));
+            ))?;
         }
     }
     for note in &report.notes {
-        out.add(format_args!("note: {note}"));
+        out.add(format_args!("note: {note}"))?;
     }
-    out.0
+    std::io::Write::flush(&mut out.0)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::name_frames;
+    use super::{RunInfo, name_frames, write_text};
     use crate::commands::observe::{FunctionSource, OpenedProject};
     use damsel_observe::strace::{ParseLimits, StraceReader};
     use damsel_observe::{
@@ -1084,6 +1096,71 @@ mod tests {
             .iter()
             .filter(|function| function.name_left_out)
             .count()
+    }
+
+    /// A writer with room for `room` bytes. It keeps the size of the
+    /// largest piece handed to it and how often it had to refuse.
+    struct Narrow {
+        room: usize,
+        taken: usize,
+        largest: usize,
+        refused: usize,
+    }
+
+    impl Narrow {
+        fn with_room(room: usize) -> Self {
+            Self {
+                room,
+                taken: 0,
+                largest: 0,
+                refused: 0,
+            }
+        }
+    }
+
+    impl std::io::Write for Narrow {
+        fn write(&mut self, piece: &[u8]) -> std::io::Result<usize> {
+            self.largest = self.largest.max(piece.len());
+            if self.taken + piece.len() > self.room {
+                self.refused += 1;
+                return Err(std::io::Error::other("no room"));
+            }
+            self.taken += piece.len();
+            Ok(piece.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_text_of_a_trace_is_written_as_it_is_made_and_stops_when_it_cannot_be() {
+        let report = report(1_000, "f");
+        let info = RunInfo {
+            mode: "import",
+            tool: "strace",
+            tool_version: None,
+            program: Vec::new(),
+            syscalls: None,
+            stacks: true,
+            unwinder: None,
+            exit_status: None,
+            logs: Some("/tmp/t".to_string()),
+        };
+        let mut whole = Narrow::with_room(usize::MAX);
+        write_text(&report, &info, 0, &mut whole).expect("text");
+        assert!(whole.taken > 200_000, "{} bytes", whole.taken);
+        // The lines go out in pieces: the whole is never one piece.
+        assert!(whole.largest <= 16 * 1024, "{} bytes", whole.largest);
+
+        // With room for a part: the error comes back, and no line is
+        // made after it (the one more try is the buffer's own, when it
+        // is dropped).
+        let mut part = Narrow::with_room(50_000);
+        let error = write_text(&report, &info, 0, &mut part).expect_err("no room");
+        assert_eq!(error.to_string(), "no room");
+        assert!(part.refused <= 2, "{} writes refused", part.refused);
     }
 
     #[test]
