@@ -311,6 +311,9 @@ public final class WorkbenchStore: ObservableObject {
     /// preference is announced as a change of this store, so a view that
     /// observes the store follows it.
     public let preferences: PreferenceStore
+    /// The shortcuts of the commands (MAC-F22). A change is announced as
+    /// a change of this store.
+    public let keymap: KeymapStore
     private var preferenceObservations: Set<AnyCancellable> = []
     /// True while the limit field shows the default limit. An edit of
     /// the field ends it. A new binary starts it again.
@@ -358,6 +361,7 @@ public final class WorkbenchStore: ObservableObject {
         self.recordRecentDocument = recordRecentDocument
         self.defaults = defaults
         preferences = PreferenceStore(defaults: defaults)
+        keymap = KeymapStore(defaults: defaults)
         self.bookmarkStore = bookmarkStore
         annotationActor = ProjectNotes.serverActor(in: ProcessInfo.processInfo.environment)
         instructionSearchMode = Self.storedSearchMode(in: defaults)
@@ -389,6 +393,7 @@ public final class WorkbenchStore: ObservableObject {
         self.recordRecentDocument = recordRecentDocument
         self.defaults = defaults
         preferences = PreferenceStore(defaults: defaults)
+        keymap = KeymapStore(defaults: defaults)
         self.bookmarkStore = bookmarkStore
         self.annotationActor = annotationActor
         selectedSection = loadedImage?.defaultSection ?? loadedImage?.sections.first?.name ?? ""
@@ -408,6 +413,11 @@ public final class WorkbenchStore: ObservableObject {
     /// changes.
     private func observePreferences() {
         preferences.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &preferenceObservations)
+        keymap.objectWillChange
             .sink { [weak self] _ in
                 self?.objectWillChange.send()
             }
