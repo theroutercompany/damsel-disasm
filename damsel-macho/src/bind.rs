@@ -439,3 +439,22 @@ pub(crate) fn read_binds<'a>(
     }
     Ok(records)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_name_budget_follows_the_size_of_the_file() {
+        // Small files keep the floor.
+        assert_eq!(name_limit(0), MAX_NAME_BYTES);
+        assert_eq!(name_limit(50 << 10), MAX_NAME_BYTES);
+        assert_eq!(name_limit(8 << 20), MAX_NAME_BYTES);
+        // 300,000 binds of 126 bytes of names in a 66 MB file fit.
+        assert!(name_limit(66_000_000) >= 300_000 * 126);
+        // 500,000 binds of one 43-byte name and a 26-byte library in a
+        // 100 MB file fit.
+        assert!(name_limit(100_000_000) >= 500_000 * (43 + 26));
+        assert_eq!(name_limit(usize::MAX), usize::MAX);
+    }
+}
