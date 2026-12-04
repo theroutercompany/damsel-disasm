@@ -49,7 +49,7 @@ pub(crate) const REGEX_HELP: &str = "Treat the name filter as a regular expressi
 pub(crate) const IGNORE_CASE_HELP: &str = "Match the name filter without regard to case";
 pub(crate) const SMART_CASE_HELP: &str = "Match without regard to case unless the filter has an upper-case letter (escapes such as \\S do not count)";
 /// `--raw-names` on `functions` and `search`.
-pub(crate) const RAW_NAMES_HELP: &str = "Show and match raw names only, with no display_name in JSON. By default Swift names are demangled in process; a name over 4096 bytes stays raw";
+pub(crate) const RAW_NAMES_HELP: &str = "Show and match raw names only, with no display_name in JSON. By default Swift and C++ names are demangled in process; a name over 4096 bytes stays raw";
 
 /// Kinds `search --kind` knows.
 const SEARCH_KINDS: [&str; 7] = [
@@ -612,7 +612,7 @@ pub(crate) fn handle_functions(
     } else {
         println!("functions: {total}");
         for (index, f) in summaries.iter().enumerate() {
-            // Swift names show the readable form unless --raw-names.
+            // Swift and C++ names show the readable form unless --raw-names.
             let display_name = displays
                 .as_ref()
                 .and_then(|displays| displays[index].as_deref())

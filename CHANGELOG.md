@@ -10,6 +10,13 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- Itanium C++ names (`_Z…`, and `__Z…` on Mach-O) are shown in their
+  readable form in the `functions` table and as `display_name` in the
+  JSON of `functions`, `search` and `symbols`, as Swift names are. A
+  search matches the readable or the raw form. `--raw-names` keeps the
+  raw output byte for byte. A name the demangler does not read, or one
+  over 4096 bytes, keeps its raw name. Readable names in the navigation
+  index are tracked in #371.
 - Pseudocode prints an Objective-C message send in bracket form:
   `[x0 title];`, `[x0 setName:x2 age:x3]; /* arguments as integer
   registers */`. It used to print the stub name with two fixed

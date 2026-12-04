@@ -128,6 +128,15 @@ damsel functions fixtures/bin/swift-sample
   0x1000008b0  Swift.print
 ```
 
+**C++ demangling** — Itanium C++ names (`_Z…`, and `__Z…` on Mach-O) display as readable names in the same places, and a search matches the readable or the raw form. `--raw-names` keeps the raw names:
+
+```sh
+damsel functions fixtures/bin/cpp-sample
+  0x100001020  SkiaHelper::isVCLSkiaEnabled()
+damsel functions fixtures/bin/cpp-sample --raw-names
+  0x100001020  _ZN10SkiaHelper16isVCLSkiaEnabledEv
+```
+
 **Defense diffing** — newly added anti-analysis checks between versions:
 
 ```sh

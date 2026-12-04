@@ -138,7 +138,7 @@ Options:
       --regex              Treat --name as a regular expression (unanchored; ignores case unless -S is given)
   -i, --ignore-case        Ignore case in --name with Unicode case folding (the default folds only ASCII)
   -S, --smart-case         Ignore case in --name unless it has an upper-case letter; then match case exactly (stricter than the default)
-      --raw-names          Leave display_name out of JSON. Text and --name always use raw names; JSON demangles Swift names in process
+      --raw-names          Leave display_name out of JSON. Text and --name always use raw names; JSON demangles Swift and C++ names in process
   -h, --help               Print help
 ===== damsel-cli imports --help
 Usage: damsel-cli imports [OPTIONS] <PATH>
@@ -463,7 +463,7 @@ Options:
       --regex            Treat the name filter as a regular expression (unanchored)
   -i, --ignore-case      Match the name filter without regard to case
   -S, --smart-case       Match without regard to case unless the filter has an upper-case letter (escapes such as \S do not count)
-      --raw-names        Show and match raw names only, with no display_name in JSON. By default Swift names are demangled in process; a name over 4096 bytes stays raw
+      --raw-names        Show and match raw names only, with no display_name in JSON. By default Swift and C++ names are demangled in process; a name over 4096 bytes stays raw
   -h, --help             Print help
 ===== damsel-cli recon --help
 First-touch triage: stripped-ness, entropy, packers, anti-analysis (Wave 7)
@@ -880,7 +880,7 @@ Options:
       --regex            Treat the query as a regular expression (unanchored)
   -i, --ignore-case      Match the query without regard to case
   -S, --smart-case       Match without regard to case unless the query has an upper-case letter (escapes such as \S do not count)
-      --raw-names        Show and match raw names only, with no display_name in JSON. By default Swift names are demangled in process; a name over 4096 bytes stays raw
+      --raw-names        Show and match raw names only, with no display_name in JSON. By default Swift and C++ names are demangled in process; a name over 4096 bytes stays raw
   -h, --help             Print help
 ===== damsel-cli annotate --help
 Add, list, or undo user annotations.
