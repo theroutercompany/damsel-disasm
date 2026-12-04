@@ -56,6 +56,12 @@ pub trait ProjectStore {
     fn sources(&self) -> Result<Vec<SourceRecord>, StoreError>;
     fn facts(&self) -> Result<Vec<AnalysisFact>, StoreError>;
 
+    /// The number of facts [`ProjectStore::facts`] returns, without
+    /// reading them where the backend can count.
+    fn fact_count(&self) -> Result<u64, StoreError> {
+        Ok(self.facts()?.len() as u64)
+    }
+
     /// The facts whose kind is one of `kinds`, in the order of
     /// [`ProjectStore::facts`]. A caller that needs two kinds out of a
     /// project's millions of facts reads only those.

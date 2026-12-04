@@ -713,6 +713,15 @@ impl ProjectStore for SqliteStore {
         self.read_facts("", [])
     }
 
+    fn fact_count(&self) -> Result<u64, StoreError> {
+        // `facts` joins each fact to at most one object, so it returns
+        // one fact per row.
+        let count: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM facts", [], |row| row.get(0))?;
+        Ok(count as u64)
+    }
+
     fn facts_of_kinds(&self, kinds: &[&str]) -> Result<Vec<AnalysisFact>, StoreError> {
         if kinds.is_empty() {
             return Ok(Vec::new());
