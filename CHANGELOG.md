@@ -179,6 +179,15 @@ GitHub prerelease conventions:
   cannot be read any more (changed or cut after analysis), `strings`
   now prints the values it finds through the program headers, where it
   printed rows without values before.
+- The Swift name reader (`swift_reader`) spends one step budget per call:
+  the parse and every print of `read` or `read_both` share
+  `Limits::steps`, which used to be given to each of the three phases
+  anew, so one `read_both` could spend three times the limit. The new
+  `read_with_usage` and `read_both_with_usage` return the steps and the
+  output bytes a call used, on success and on a stop, so a caller that
+  reads many names can keep a running total. No reading changes: the
+  corpus needs at most 628 steps for both styles, against a limit of
+  400,000.
 - `damsel decompile --all` follows `--format`: the default text format
   prints pseudocode, and JSON lines need `--format json` (before, stdout
   was always JSON lines). It covers functions without a name and ELF
