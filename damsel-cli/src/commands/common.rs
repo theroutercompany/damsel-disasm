@@ -532,15 +532,47 @@ pub(crate) fn load_project_image(project_dir: &Path) -> Result<BinaryImage, CliR
 }
 
 pub(crate) fn is_elf_file(path: &Path) -> bool {
-    std::fs::read(path)
-        .map(|bytes| bytes.len() >= 4 && bytes[0..4] == *b"\x7fELF")
-        .unwrap_or(false)
+    damsel_elf::looks_like_elf(path).unwrap_or(false)
 }
 
 pub(crate) fn looks_like_shared_cache(path: &Path) -> bool {
-    std::fs::read(path)
-        .map(|bytes| bytes.starts_with(b"dyld_v1"))
-        .unwrap_or(false)
+    damsel_macho::looks_like_shared_cache(path).unwrap_or(false)
+}
+
+/// The loader a target file needs, from its first bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetLoader {
+    Elf,
+    MachO,
+    /// Neither format, or a file that cannot be read.
+    Other,
+}
+
+/// Chooses the loader for a target file by reading its first bytes, so that
+/// no caller reads a whole file only to have a loader refuse it.
+pub(crate) fn target_loader(path: &Path) -> TargetLoader {
+    if damsel_elf::looks_like_elf(path).unwrap_or(false) {
+        TargetLoader::Elf
+    } else if damsel_macho::looks_like_macho(path).unwrap_or(false) {
+        TargetLoader::MachO
+    } else {
+        TargetLoader::Other
+    }
+}
+
+/// The Mach-O image of a project, for the listings that print string
+/// values, or `None` when there is none to load. A file target is read only
+/// when its first bytes are a Mach-O magic; an ELF or unknown target is not
+/// read at all.
+pub(crate) fn load_macho_image_for_values(project_dir: &Path) -> Option<BinaryImage> {
+    match project_image_source(project_dir) {
+        Ok(Some(ProjectImageSource::File(path))) => match target_loader(&path) {
+            TargetLoader::MachO => load_image(path).ok(),
+            TargetLoader::Elf | TargetLoader::Other => None,
+        },
+        Ok(Some(ProjectImageSource::SharedCache { .. })) => load_project_image(project_dir).ok(),
+        _ => None,
+    }
 }
 
 pub(crate) fn map_store_error(error: damsel_project::StoreError) -> CliRunError {
@@ -958,5 +990,122 @@ mod tests {
         );
         assert!(std::fs::symlink_metadata(dir.join("nav.db-wal")).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Byte counts of the target checks on a large file. `rchar` of
+/// `/proc/self/io` counts every `read` of the whole process, so the checks
+/// share one lock and take the difference around the single call; a read
+/// by another test thread in that window would count too.
+#[cfg(all(test, target_os = "linux"))]
+mod target_read_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static IO_LOCK: Mutex<()> = Mutex::new(());
+    const FILE_SIZE: u64 = 16 * 1024 * 1024;
+    const LIMIT: u64 = 1024 * 1024;
+
+    fn rchar() -> u64 {
+        std::fs::read_to_string("/proc/self/io")
+            .expect("read /proc/self/io")
+            .lines()
+            .find_map(|line| line.strip_prefix("rchar: "))
+            .expect("rchar field")
+            .trim()
+            .parse()
+            .expect("rchar number")
+    }
+
+    /// `rchar` the call adds.
+    fn bytes_read<T>(call: impl FnOnce() -> T) -> (T, u64) {
+        let before = rchar();
+        let value = call();
+        (value, rchar().saturating_sub(before))
+    }
+
+    /// A 16 MiB file that starts with `prefix` and is zeros after it.
+    fn large_file(name: &str, prefix: &[u8]) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("damsel-target-read-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("target");
+        std::fs::write(&path, prefix).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(FILE_SIZE)
+            .unwrap();
+        path
+    }
+
+    fn fixture_prefix(name: &str) -> Vec<u8> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("fixtures/bin")
+            .join(name);
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes.truncate(4096);
+        bytes
+    }
+
+    fn remove(path: &Path) {
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn is_elf_file_reads_only_the_bytes_it_compares() {
+        let _guard = IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = large_file("is-elf", &fixture_prefix("elf-x86_64-sample"));
+        let (found, read) = bytes_read(|| is_elf_file(&path));
+        remove(&path);
+        assert!(found);
+        assert!(
+            read < LIMIT,
+            "is_elf_file read {read} bytes of a {FILE_SIZE} byte file"
+        );
+    }
+
+    #[test]
+    fn looks_like_shared_cache_reads_only_the_bytes_it_compares() {
+        let _guard = IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = large_file("is-cache", b"dyld_v1   arm64e\0");
+        let (found, read) = bytes_read(|| looks_like_shared_cache(&path));
+        remove(&path);
+        assert!(found);
+        assert!(
+            read < LIMIT,
+            "looks_like_shared_cache read {read} bytes of a {FILE_SIZE} byte file"
+        );
+    }
+
+    #[test]
+    fn target_loader_reads_only_the_first_bytes() {
+        let _guard = IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cases = [
+            (
+                "elf",
+                fixture_prefix("elf-x86_64-sample"),
+                TargetLoader::Elf,
+            ),
+            (
+                "macho",
+                fixture_prefix("arm64-symbolized"),
+                TargetLoader::MachO,
+            ),
+            ("other", vec![0u8; 64], TargetLoader::Other),
+        ];
+        for (name, prefix, expected) in cases {
+            let path = large_file(name, &prefix);
+            let (loader, read) = bytes_read(|| target_loader(&path));
+            remove(&path);
+            assert_eq!(loader, expected, "{name}");
+            assert!(
+                read < LIMIT,
+                "target_loader read {read} bytes of a {FILE_SIZE} byte {name} file"
+            );
+        }
     }
 }
