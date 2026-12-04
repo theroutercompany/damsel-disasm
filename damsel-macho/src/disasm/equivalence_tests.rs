@@ -1192,7 +1192,7 @@ fn annotation_index_of_another_image_is_not_used() {
                 .expect("disassemble with the index of another image");
             assert_eq!(actual, expected, "{name} with the index of {other_name}");
 
-            let unguarded = disassemble_impl_with_index(image, &other_index, &request)
+            let unguarded = disassemble_impl_with_tables(image, &other_index.tables, &request)
                 .expect("disassemble without the image check")
                 .into_v2();
             would_differ += usize::from(unguarded != expected);
@@ -1202,4 +1202,333 @@ fn annotation_index_of_another_image_is_not_used() {
         would_differ > 0,
         "no fixture pair shows a difference without the image check"
     );
+}
+
+// ---------------------------------------------------------------------
+// Annotation tables.
+// ---------------------------------------------------------------------
+
+/// An image with a text section and a stub section, with these symbols
+/// (name, address, size, defined): names that repeat, symbols without
+/// a size, undefined ones, and symbols at an address of no section.
+fn image_with_symbols(symbols: &[(&str, u64, u64, bool)]) -> BinaryImage {
+    let section = |name: &str, address: u64, file_offset: u64| Section {
+        segment_name: "__TEXT".to_string(),
+        name: name.to_string(),
+        address,
+        size: 0x40,
+        file_offset: Some(file_offset),
+        file_size: 0x40,
+        kind: "Text".to_string(),
+        executable: true,
+    };
+    let symbols = symbols
+        .iter()
+        .map(|(name, address, size, defined)| Symbol {
+            name: name.to_string(),
+            address: *address,
+            size: *size,
+            kind: SymbolKind::Text,
+            defined: *defined,
+            global: true,
+            weak: false,
+            section: None,
+        })
+        .collect();
+    let data: Arc<[u8]> = (0..0x80u32)
+        .flat_map(|word| (0xd503_201f_u32 ^ word).to_le_bytes())
+        .collect::<Vec<u8>>()
+        .into();
+    BinaryImage::from_memory_bytes(
+        Some("symbols".to_string()),
+        BinaryFormat::MachO,
+        Architecture::Arm64,
+        Endianness::Little,
+        None,
+        Some(Platform::unknown("macos")),
+        SliceInfo {
+            offset: 0,
+            size: data.len() as u64,
+            is_universal: false,
+            cpu_subtype: 0,
+        },
+        Vec::new(),
+        vec![
+            section("__text", 0x1000, 0),
+            section("__stubs", 0x1040, 0x40),
+        ],
+        symbols,
+        Vec::new(),
+        Vec::new(),
+        ObjcMetadata::default(),
+        DyldMetadata::default(),
+        data,
+    )
+}
+
+/// Images that exercise the symbol tables: the fixtures, the generated
+/// images, and images whose symbols repeat names and addresses.
+fn images_with_symbols() -> Vec<(String, BinaryImage)> {
+    let mut images = fixture_images();
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    for round in 0..300 {
+        images.push((
+            format!("generated image {round}"),
+            generated_image(&mut rng),
+        ));
+    }
+    images.push((
+        "repeated".to_string(),
+        image_with_symbols(&[
+            ("_a", 0x1000, 0, true),
+            ("_b", 0x1008, 0, true),
+            ("_a", 0x1010, 0, true),
+            ("_c", 0x1008, 0x10, true),
+            ("_c", 0x1008, 0, false),
+            ("", 0x1010, 0, true),
+            ("_gone", 0x1018, 0, false),
+            ("_e", 0x1020, 0, true),
+            ("_stub", 0x1040, 0, true),
+            ("_stub2", 0x1048, 0, true),
+            ("_zero", 0, 0, true),
+            ("_outside", 0x9000, 0, true),
+            ("_d", 0x1008, 4, true),
+        ]),
+    ));
+    images.push(("no symbols".to_string(), image_with_symbols(&[])));
+    images
+}
+
+fn names_of(image: &BinaryImage) -> Vec<String> {
+    image
+        .symbols()
+        .iter()
+        .map(|symbol| symbol.name.clone())
+        .chain(["_missing".to_string(), "_symbol0".to_string()])
+        .collect()
+}
+
+fn same_symbols<'a>(left: impl Iterator<Item = &'a Symbol>, right: Vec<&Symbol>) -> bool {
+    let left = left.collect::<Vec<_>>();
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(&right)
+            .all(|(left, right)| std::ptr::eq(*left, *right))
+}
+
+/// What the tables say about symbols is what a scan of the symbol table
+/// says: the first symbol of a name, the symbols at an address, and the
+/// next symbol of a section.
+#[test]
+fn symbol_tables_match_linear_scans() {
+    let mut boundaries = 0usize;
+    let mut repeated_names = 0usize;
+    for (name, image) in images_with_symbols() {
+        let tables = AnnotationTables::build(&image);
+        assert!(tables.is_for(&image), "{name}");
+        for symbol_name in names_of(&image) {
+            let found = tables.symbol_by_name(&image, &symbol_name);
+            let linear = image.symbol_by_name(&symbol_name);
+            assert_eq!(
+                found.map(|symbol| symbol as *const Symbol),
+                linear.map(|symbol| symbol as *const Symbol),
+                "{name}: symbol `{symbol_name}`"
+            );
+            repeated_names += usize::from(
+                image
+                    .symbols()
+                    .iter()
+                    .filter(|symbol| symbol.name == symbol_name)
+                    .count()
+                    > 1,
+            );
+        }
+        let addresses = image
+            .symbols()
+            .iter()
+            .map(|symbol| symbol.address)
+            .chain(POOL)
+            .chain([0x1004, 0x103c, 0x1044])
+            .collect::<BTreeSet<_>>();
+        for address in addresses {
+            assert!(
+                same_symbols(
+                    tables.defined_symbols_at(&image, address),
+                    image
+                        .symbols()
+                        .iter()
+                        .filter(|symbol| symbol.defined && symbol.address == address)
+                        .collect()
+                ),
+                "{name}: defined symbols at {address:#x}"
+            );
+            assert!(
+                same_symbols(
+                    tables.annotation_symbols(&image, address),
+                    image
+                        .symbols()
+                        .iter()
+                        .filter(|symbol| symbol.defined && symbol.address != 0)
+                        .filter(|symbol| symbol.address == address)
+                        .collect()
+                ),
+                "{name}: annotation symbols at {address:#x}"
+            );
+        }
+        for symbol in image.symbols() {
+            let Some(section) = image.containing_section(symbol.address) else {
+                continue;
+            };
+            assert_eq!(
+                tables.next_symbol_boundary(&image, symbol, section),
+                next_symbol_boundary(&image, symbol, section),
+                "{name}: after `{}` at {:#x}",
+                symbol.name,
+                symbol.address
+            );
+            boundaries += 1;
+        }
+    }
+    assert!(boundaries > 100, "only {boundaries} boundaries");
+    assert!(repeated_names > 0, "no repeated name was looked up");
+}
+
+/// A request for a symbol is answered the same with the tables and without:
+/// the window, the instructions and the error of a symbol that is not there.
+#[test]
+fn disassembly_by_symbol_with_tables_matches_disassemble_v2() {
+    let mut answered = 0usize;
+    let mut refused = 0usize;
+    for (name, image) in images_with_symbols() {
+        // A section that runs to the end of the address space overflows
+        // the window arithmetic of `disassemble_v2` itself, with or
+        // without tables.
+        let wraps = image
+            .sections()
+            .iter()
+            .any(|section| section.size > 0x10000 || section.address > 0x1_0000_0000_0000);
+        if name.starts_with("generated") && wraps {
+            continue;
+        }
+        let tables = AnnotationTables::build(&image);
+        for symbol_name in names_of(&image) {
+            for limit in [
+                DisassemblyLimit::Unlimited,
+                DisassemblyLimit::Instructions(3),
+                DisassemblyLimit::Bytes(10),
+            ] {
+                for (include_annotations, include_value_flow) in [(true, false), (false, true)] {
+                    let request = DisassemblyRequestV2 {
+                        target: DisassemblyTarget::Symbol(symbol_name.clone()),
+                        range: None,
+                        limit,
+                        options: damsel_core::DisassemblyOptions {
+                            include_annotations,
+                            include_value_flow,
+                        },
+                    };
+                    let plain = disassemble_v2(&image, &request);
+                    let with_tables = disassemble_v2_with_tables(&image, &tables, &request);
+                    match (&plain, &with_tables) {
+                        (Ok(plain), Ok(with_tables)) => {
+                            assert_eq!(plain, with_tables, "{name}: `{symbol_name}`");
+                            answered += 1;
+                        }
+                        _ => {
+                            assert_eq!(
+                                format!("{plain:?}"),
+                                format!("{with_tables:?}"),
+                                "{name}: `{symbol_name}`"
+                            );
+                            refused += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(answered > 200, "only {answered} answers");
+    assert!(refused > 50, "only {refused} refusals");
+}
+
+/// Tables of an image with other lists are not used: the request is
+/// answered as `disassemble_v2` answers it.
+#[test]
+fn tables_of_a_differently_shaped_image_are_not_used() {
+    let small = image_with_symbols(&[("_a", 0x1000, 0, true)]);
+    let large = image_with_symbols(&[
+        ("_a", 0x1000, 0, true),
+        ("_b", 0x1008, 0, true),
+        ("_c", 0x1010, 0, true),
+    ]);
+    let tables = AnnotationTables::build(&small);
+    assert!(tables.is_for(&small));
+    assert!(!tables.is_for(&large));
+    let request = DisassemblyRequestV2 {
+        target: DisassemblyTarget::Symbol("_b".to_string()),
+        range: None,
+        limit: DisassemblyLimit::Unlimited,
+        options: damsel_core::DisassemblyOptions {
+            include_annotations: true,
+            include_value_flow: false,
+        },
+    };
+    assert_eq!(
+        disassemble_v2_with_tables(&large, &tables, &request).expect("answer"),
+        disassemble_v2(&large, &request).expect("answer")
+    );
+}
+
+/// The tables count the builds of a thread, one for each table built.
+#[test]
+fn building_tables_is_counted() {
+    let image = image_with_symbols(&[("_a", 0x1000, 0, true)]);
+    let before = crate::annotation_index_builds();
+    let tables = AnnotationTables::build(&image);
+    let _ = AnnotationIndex::build(&image);
+    let request = DisassemblyRequestV2 {
+        target: DisassemblyTarget::Symbol("_a".to_string()),
+        range: None,
+        limit: DisassemblyLimit::Instructions(2),
+        options: damsel_core::DisassemblyOptions::default(),
+    };
+    let _ = disassemble_v2(&image, &request);
+    assert_eq!(crate::annotation_index_builds() - before, 3);
+    let _ = disassemble_v2_with_tables(&image, &tables, &request);
+    assert_eq!(crate::annotation_index_builds() - before, 3);
+}
+
+/// The size the tables report follows what they hold.
+#[test]
+fn table_size_follows_the_records() {
+    let few = image_with_symbols(&[("_a", 0x1000, 0, true)]);
+    let many_names: Vec<String> = (0..2000).map(|index| format!("_symbol{index}")).collect();
+    let many = image_with_symbols(
+        &many_names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (name.as_str(), 0x1000 + index as u64 * 4, 0, true))
+            .collect::<Vec<_>>(),
+    );
+    let few = AnnotationTables::build(&few).heap_bytes();
+    let mut many_tables = AnnotationTables::build(&many);
+    let many_bytes = many_tables.heap_bytes();
+    // Two tables of 16 bytes for every symbol.
+    assert!(many_bytes >= 2000 * 32, "{many_bytes}");
+    assert!(many_bytes > few * 100, "{many_bytes} against {few}");
+    // The value-flow table counts once a window has asked for it.
+    let request = DisassemblyRequestV2 {
+        target: DisassemblyTarget::Section("__text".to_string()),
+        range: None,
+        limit: DisassemblyLimit::Instructions(4),
+        options: damsel_core::DisassemblyOptions {
+            include_annotations: false,
+            include_value_flow: true,
+        },
+    };
+    disassemble_v2_with_tables(&many, &many_tables, &request).expect("answer");
+    assert!(many_tables.heap_bytes() > many_bytes);
+    many_tables.value_classes = OnceLock::new();
+    assert_eq!(many_tables.heap_bytes(), many_bytes);
 }
