@@ -62,6 +62,13 @@ fn bound(store: &mut StoreHandle, source: i64, address: u64, end: u64) {
 ///   source that the first source only knows by its bound, so its rename
 ///   lands on the first source and names the function of the second.
 /// - `0x1900` has several symbols, the smaller name wins.
+/// - `0x1a00` is renamed to `_clash` and `0x1b00` has the symbol `_clash`
+///   and is renamed away from it: `_clash` is the current name of one
+///   function and the old symbol name of another. `0x1c00` has the symbol
+///   `_clash` and no rename.
+/// - `0x1d00` has several symbols and is renamed: its smaller symbol name
+///   is the old one. `0x1e00` has a different symbol in each source and a
+///   rename on the first source's function.
 fn project(dir: &Path) -> StoreHandle {
     let db = dir.join("p.damsel").join("project.db");
     let meta = AnalysisProjectMeta {
@@ -116,12 +123,23 @@ fn project(dir: &Path) -> StoreHandle {
     symbol(&mut store, one, 0x1900, "_zeta");
     symbol(&mut store, one, 0x1900, "_eta");
     bound(&mut store, one, 0x1900, 0x1980);
+    symbol(&mut store, one, 0x1a00, "_old_clash");
+    symbol(&mut store, one, 0x1b00, "_clash");
+    symbol(&mut store, one, 0x1c00, "_clash");
+    symbol(&mut store, one, 0x1d00, "_multi_b");
+    symbol(&mut store, one, 0x1d00, "_multi_a");
+    symbol(&mut store, one, 0x1e00, "_shared_one");
+    symbol(&mut store, two, 0x1e00, "_shared_two");
     symbol(&mut store, one, HIGH, "_high");
     symbol(&mut store, two, u64::MAX, "_last");
     store.commit_batch().unwrap();
 
     rename(&mut store, 0x1600, "Renamed_By_Hand");
     rename(&mut store, 0x1800, "Named_Elsewhere");
+    rename(&mut store, 0x1a00, "_clash");
+    rename(&mut store, 0x1b00, "_moved_away");
+    rename(&mut store, 0x1d00, "_multi_new");
+    rename(&mut store, 0x1e00, "_shared_renamed");
     store
 }
 
@@ -214,9 +232,23 @@ fn check(store: &StoreHandle, indexed: bool) -> usize {
         asked += 3;
     }
 
-    let mut names: Vec<String> = ["", "_dup", "_nothing", "Renamed_By_Hand", "_orig", "_gamma"]
-        .map(String::from)
-        .to_vec();
+    let mut names: Vec<String> = [
+        "",
+        "_dup",
+        "_nothing",
+        "Renamed_By_Hand",
+        "_orig",
+        "_gamma",
+        "_clash",
+        "_old_clash",
+        "_multi_a",
+        "_multi_b",
+        "_shared_one",
+        "_shared_two",
+        "_shared_renamed",
+    ]
+    .map(String::from)
+    .to_vec();
     for function in &summaries {
         names.extend(function.name.clone());
         names.extend(function.symbol_name.clone());
@@ -401,4 +433,67 @@ fn the_rules_hold_on_the_fixture() {
         assert!(lookup.exists_at(0x1700).unwrap());
         assert!(!lookup.exists_at(0x1701).unwrap());
     }
+}
+
+#[test]
+fn symbol_names_answer_the_same_from_the_facts_and_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = project(dir.path());
+    for indexed in [false, true] {
+        if indexed {
+            drop(nav::rebuild(&store).unwrap());
+        }
+        let lookup = FunctionLookup::open(&store).unwrap();
+        assert_eq!(lookup.is_indexed(), indexed);
+        let symbol = |name: &str| lookup.symbol_named_addresses(name).unwrap();
+        let current = |name: &str| lookup.named_addresses(name).unwrap();
+
+        // A renamed function is found by its old symbol name.
+        assert_eq!(symbol("_orig"), vec![0x1600]);
+        // A rename stored on a source that has no function there names
+        // the function of another source; its symbol name stays.
+        assert_eq!(symbol("_elsewhere"), vec![0x1800]);
+        assert_eq!(current("Named_Elsewhere"), vec![0x1800]);
+        // A name that is the current name of two functions and the symbol
+        // name of two, one renamed away and one not.
+        assert_eq!(current("_clash"), vec![0x1a00, 0x1c00]);
+        assert_eq!(symbol("_clash"), vec![0x1b00, 0x1c00]);
+        assert_eq!(symbol("_old_clash"), vec![0x1a00]);
+        // Of several symbol names the smaller one is the symbol name.
+        assert_eq!(symbol("_multi_a"), vec![0x1d00]);
+        assert_eq!(symbol("_multi_b"), Vec::<u64>::new());
+        assert_eq!(current("_multi_new"), vec![0x1d00]);
+        // Two sources with a function at one address: the lowest source's.
+        assert_eq!(symbol("_shared_one"), vec![0x1e00]);
+        assert_eq!(symbol("_shared_two"), Vec::<u64>::new());
+        assert_eq!(symbol("_gamma"), Vec::<u64>::new());
+        // A name nobody has.
+        assert_eq!(symbol("_nothing"), Vec::<u64>::new());
+        assert_eq!(symbol(""), Vec::<u64>::new());
+    }
+}
+
+#[test]
+fn a_name_nobody_has_does_not_read_the_summaries_from_a_fresh_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = project(dir.path());
+    drop(nav::rebuild(&store).unwrap());
+    let lookup = FunctionLookup::open(&store).unwrap();
+    assert!(lookup.is_indexed());
+    assert!(!lookup.loaded_summaries());
+    for name in ["_nothing", "_orig", "_clash", "_multi_a", "_dup"] {
+        lookup.named_addresses(name).unwrap();
+        lookup.symbol_named_addresses(name).unwrap();
+        lookup.first_named(name).unwrap();
+    }
+    lookup.at_or_before(0x1900).unwrap();
+    assert!(!lookup.loaded_summaries());
+
+    // Without an index a miss reads them, once.
+    let dir = tempfile::tempdir().unwrap();
+    let store = project(dir.path());
+    let lookup = FunctionLookup::open(&store).unwrap();
+    assert!(!lookup.is_indexed());
+    lookup.symbol_named_addresses("_nothing").unwrap();
+    assert!(lookup.loaded_summaries());
 }

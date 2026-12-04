@@ -253,6 +253,13 @@ impl<'a> FunctionLookup<'a> {
         self.nav.is_some()
     }
 
+    /// True once a lookup has read the summaries from the facts. A lookup
+    /// that the index answers never does; tests observe that.
+    #[doc(hidden)]
+    pub fn loaded_summaries(&self) -> bool {
+        self.facts.get().is_some()
+    }
+
     /// The summaries in the order of [`function_summaries`], read on first
     /// use.
     fn summaries(&self) -> Result<&[FunctionSummary], StoreError> {
