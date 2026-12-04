@@ -1019,6 +1019,7 @@ private func callsRename(_ address: UInt64, _ value: String) -> ProjectAnnotatio
 // MARK: - Stand-ins
 
 /// A wait that a test ends itself.
+@MainActor
 private final class CallsDelayGate {
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
