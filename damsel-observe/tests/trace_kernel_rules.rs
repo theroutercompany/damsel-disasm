@@ -1169,6 +1169,74 @@ fn every_call_that_changes_memory_changes_whole_pages_of_the_traced_kernel() {
 }
 
 #[test]
+fn a_heap_that_grows_within_its_last_page_leaves_that_page_as_it_is() {
+    // The kernel maps the pages from the end of the old last page on:
+    // a break moved within a page maps nothing, and the page keeps the
+    // protection it was given.
+    let heap = 0x5555_0000_0000u64;
+    let mut log = Log::new();
+    log.call(&format!("brk(NULL) = {heap:#x}"));
+    log.call(&format!("brk({:#x}) = {:#x}", heap + 1, heap + 1));
+    let flip = log.protect(heap, 4096, RX);
+    log.call(&format!("brk({:#x}) = {:#x}", heap + 2, heap + 2));
+    let page = log.probe(heap + 0x10);
+    log.protect(heap, 4096, RX);
+    let report = log.report();
+    assert_eq!(frame_memory(&report, page)["protection"], "r-x");
+    // The second call finds the page executable already: it is still
+    // executable memory with no file, and was not written in between.
+    assert_eq!(report["alarms"][0]["event"], flip);
+    assert_eq!(
+        kinds(&report),
+        [W_TO_X.to_vec(), vec!["executable_without_file"]]
+    );
+
+    // A break that starts within a page: that page was mapped before
+    // the trace (the end of the program's data), and the heap's own
+    // pages start after it.
+    let mut log = Log::new();
+    log.call(&format!("brk(NULL) = {:#x}", heap + 0x800));
+    log.call(&format!("brk({:#x}) = {:#x}", heap + 0x1800, heap + 0x1800));
+    let (before, grown) = (log.probe(heap + 0x900), log.probe(heap + 0x1100));
+    let report = log.report();
+    assert!(frame_memory(&report, before).is_null());
+    assert_eq!(frame_memory(&report, grown)["protection"], "rw-");
+}
+
+#[test]
+fn a_mprotect_that_reaches_to_the_end_of_a_mapping_that_grows_is_counted_as_not_followed() {
+    // With `PROT_GROWSDOWN` the kernel changes the pages from the ones
+    // named down to the start of a mapping that grows down, a stack.
+    // Which pages those are is not followed: the pages named change,
+    // and the count of alarms says that it may not be whole.
+    for grows in ["PROT_GROWSDOWN", "PROT_GROWSUP", "0x1000000", "0x2000000"] {
+        let mut log = Log::new();
+        log.call(&format!(
+            "mmap(NULL, 12288, {RX}, MAP_PRIVATE|MAP_ANONYMOUS|MAP_GROWSDOWN, -1, 0) = {A:#x}"
+        ));
+        log.call(&format!(
+            "mprotect({:#x}, 4096, {RW}|{grows}) = 0",
+            A + 0x1000
+        ));
+        let named = log.probe(A + 0x1010);
+        let report = log.report();
+        assert_eq!(frame_memory(&report, named)["protection"], "rw-", "{grows}");
+        assert!(
+            has_note(&report, "1 calls that change memory were not followed"),
+            "{grows}: {:?}",
+            notes(&report)
+        );
+        assert_eq!(report["alarms_incomplete"], true, "{grows}");
+    }
+    // Without it the call is followed as any other.
+    let mut log = Log::new();
+    log.map(3, R, A);
+    log.protect(A + 0x1000, 4096, &format!("{RW}|PROT_SEM|0x10"));
+    let report = log.report();
+    assert_eq!(report["alarms_incomplete"], false);
+}
+
+#[test]
 fn a_frame_at_the_end_of_an_executable_segment_is_placed_and_the_file_is_not_doubted() {
     // The address after the last instruction of a segment is the place
     // a call made by that instruction returns to: a program written in

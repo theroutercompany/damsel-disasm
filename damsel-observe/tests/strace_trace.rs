@@ -533,6 +533,35 @@ fn what_is_past_a_limit_is_counted() {
     assert_eq!(log.orphan_frames, 0);
 }
 
+#[test]
+fn a_thread_that_went_on_as_the_first_thread_by_execve_has_an_end() {
+    // A thread that is not the first runs `execve`: it goes on under
+    // the id of the first thread, and its own log ends with no line for
+    // an exit. That is the end of the thread, not a log that was cut.
+    let directory = tempfile::tempdir().expect("temporary directory");
+    for (name, before) in [
+        ("t.32684", ""),
+        ("t.32685", "1796155309.038000 getpid() = 32684 <0.000001>\n"),
+    ] {
+        let recorded = std::fs::read_to_string(fixture("exec-thread").join(name)).expect("fixture");
+        std::fs::write(directory.path().join(name), format!("{before}{recorded}")).expect("write");
+    }
+    let log = read_logs(&directory.path().join("t"), ParseLimits::default()).expect("log");
+    let report = build_trace_report(log, &mut Files::default());
+    let end_of = |tid: u32| {
+        report
+            .threads
+            .iter()
+            .find(|thread| thread.tid == tid)
+            .and_then(|thread| thread.end.clone())
+    };
+    assert_eq!(
+        end_of(32685).as_deref(),
+        Some("went on as thread 32684 by execve")
+    );
+    assert_eq!(end_of(32684).as_deref(), Some("exited with 0"));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn the_page_size_of_this_kernel_is_read() {
