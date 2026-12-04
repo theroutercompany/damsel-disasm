@@ -555,8 +555,8 @@ test("function_list_fetcher_asks_nothing_while_the_scroll_bar_is_dragged", async
 });
 
 test("function_list_fetcher_waits_until_the_view_has_rested_as_long_as_it_says", async () => {
-  const { fetcher } = await listWith();
-  fetcher.look({ first: 0, last: 20, now: 0 });
+  const { fetcher, answer } = await listWith();
+  answer(fetcher.look({ first: 0, last: 20, now: 0 }).send[0]);
   // The view moves at 1000 ms and rests there.
   assert.deepEqual(fetcher.look({ first: 50_000, last: 50_020, now: 1_000 }).send, []);
   const early = fetcher.look({ first: 50_000, last: 50_020, now: 1_060 });
@@ -565,8 +565,8 @@ test("function_list_fetcher_waits_until_the_view_has_rested_as_long_as_it_says",
   const due = fetcher.look({ first: 50_000, last: 50_020, now: 1_100 });
   assert.deepEqual(due.send.map((ticket) => ticket.page), [5000, 5001]);
   // The view moving within the pages it rests on is not a move.
-  const { fetcher: other } = await listWith();
-  other.look({ first: 0, last: 20, now: 0 });
+  const { fetcher: other, answer: answerOther } = await listWith();
+  answerOther(other.look({ first: 0, last: 20, now: 0 }).send[0]);
   other.look({ first: 50_000, last: 50_020, now: 1_000 });
   other.look({ first: 50_001, last: 50_021, now: 1_060 });
   assert.equal(other.look({ first: 50_002, last: 50_022, now: 1_100 }).send.length, 2);
@@ -591,7 +591,7 @@ test("function_list_fetcher_gives_up_the_pages_the_view_has_left", async () => {
   // A page near the view stays on its way when the view moves a little.
   const back = fetcher.look({ first: 20_000, last: 20_020, now: 1_300 }).send;
   assert.equal(back.length, 2);
-  const little = fetcher.look({ first: 20_030, last: 20_050, now: 1_316 });
+  const little = fetcher.look({ first: 20_005, last: 20_025, now: 1_316 });
   assert.deepEqual(little.abort.map((ticket) => ticket.page), []);
 });
 
@@ -611,8 +611,10 @@ test("function_list_fetcher_has_a_few_requests_on_their_way_at_most", async () =
   assert.deepEqual(more.send.map((ticket) => ticket.page), [9998]);
   answer(end.send[1]);
   answer(more.send[0]);
+  // The last page goes by the key of the one before it, and the page
+  // read ahead of the view takes the other place.
   const rest = fetcher.look({ first: 99_960, last: 100_000, now: 530 });
-  assert.deepEqual(rest.send.map((ticket) => ticket.page), [9999]);
+  assert.deepEqual(rest.send.map((ticket) => ticket.page), [9999, 9995]);
   assert.equal(rest.send[0].after, "k99990");
 });
 
