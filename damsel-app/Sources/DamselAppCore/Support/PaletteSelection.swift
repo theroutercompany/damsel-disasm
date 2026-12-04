@@ -91,6 +91,8 @@ public extension DamselCommandPalette {
     ///
     /// A query that starts with `:bm` lists bookmarks only. `symbols`
     /// are the names the server answered for the query (MAC-F02).
+    /// `commands` are the commands with the shortcuts of the keymap
+    /// (MAC-F22).
     static func entries(
         matching query: String,
         recentRoutes: [WorkbenchRoute],
@@ -100,6 +102,7 @@ public extension DamselCommandPalette {
         basicBlocks: [BasicBlockSummary]? = nil,
         bookmarks: [Bookmark] = [],
         symbols: [String] = [],
+        commands: [DamselCommandDescriptor] = DamselCommandRegistry.all,
         availability: (DamselCommandID) -> DamselCommandAvailability
     ) -> [DamselPaletteEntry] {
         if bookmarkOnlyQuery(query) != nil {
@@ -120,7 +123,9 @@ public extension DamselCommandPalette {
         entries += analysisFactResults(matching: query, analysis: analysis).map(DamselPaletteEntry.analysisFact)
         entries += instructionResults(matching: query, instructions: instructions).map(DamselPaletteEntry.instruction)
         entries += sectionResults(matching: query, sections: sections).map(DamselPaletteEntry.section)
-        entries += results(matching: query, availability: availability).map(DamselPaletteEntry.command)
+        // The commands carry the shortcuts of the keymap (MAC-F22).
+        entries += results(matching: query, descriptors: commands, availability: availability)
+            .map(DamselPaletteEntry.command)
         return entries
     }
 
