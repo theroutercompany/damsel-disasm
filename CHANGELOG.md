@@ -144,17 +144,6 @@ GitHub prerelease conventions:
   unique cache UUID instead of only the first image.
 
 ### Fixed
-- Strings with a newline, a tab or non-ASCII UTF-8 text (format
-  strings, messages such as `usage: %s\n` or `café ouvert`) are now
-  listed for Mach-O and ELF files; they were dropped as not printable.
-  Text output of `strings` and `search` escapes `\n`, `\t`, `\r` and
-  backslash, so each string stays on one line, and line and paragraph
-  separators, bidirectional controls and zero-width characters are
-  written as `\u{202e}`-style escapes so a row shows what the bytes
-  are; JSON keeps the raw value. Control bytes and invalid UTF-8 are
-  still rejected, and a string of whitespace only is no longer listed.
-  The minimum length counts characters in ELF files too, as in Mach-O,
-  and the length of a UTF-16 string is in 16-bit units.
 - Lifting arm64 or x86_64 code that ends at the top of the address space
   (the last instruction ends at 2^64) no longer panics in a debug build
   or wraps to address 0 in a release build. The last block ends there
@@ -262,6 +251,17 @@ GitHub prerelease conventions:
 - Mach-O indirect-symbol attribution now treats library ordinals as one-based,
   handles self-prefixed library lists, and tolerates duplicate same-dylib import
   rows in projected dyld-cache images.
+- Strings with a newline, a tab or non-ASCII UTF-8 text (format
+  strings, messages such as `usage: %s\n` or `café ouvert`) are now
+  listed for Mach-O and ELF files; they were dropped as not printable.
+  Text output of `strings` and `search` escapes `\n`, `\t`, `\r` and
+  backslash, so each string stays on one line, and line and paragraph
+  separators, bidirectional controls and zero-width characters are
+  written as `\u{202e}`-style escapes so a row shows what the bytes
+  are; JSON keeps the raw value. Control bytes and invalid UTF-8 are
+  still rejected, and a string of whitespace only is no longer listed.
+  The minimum length counts characters in ELF files too, as in Mach-O,
+  and the length of a UTF-16 string is in 16-bit units.
 
 ## Beta and Nightly Notes Policy
 
