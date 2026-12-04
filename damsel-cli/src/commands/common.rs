@@ -1245,13 +1245,23 @@ mod string_values_tests {
 
     #[test]
     fn elf_values_are_read_only_when_asked_for() {
-        let (dir, source) = file_source("elf", &damsel_elf::synth::shared_object());
+        const TEXT: &[u8] = b"hello from damsel elf";
+        let object = damsel_elf::synth::shared_object();
+        // The object's virtual addresses are its file offsets.
+        let address = object
+            .windows(TEXT.len())
+            .position(|window| window == TEXT)
+            .expect("the string in the object") as u64;
+        let (dir, source) = file_source("elf", &object);
         let without = StringValues::new(Some(source.clone()), false);
-        without.value(0, 4);
+        assert_eq!(without.value(address, TEXT.len()), None);
         assert_eq!(without.image_opened(), Some(false));
         // The ELF arm opens its reader, which is not an image.
         let with = StringValues::new(Some(source), true);
-        with.value(0, 4);
+        assert_eq!(
+            with.value(address, TEXT.len()).as_deref(),
+            Some("hello from damsel elf")
+        );
         assert_eq!(with.image_opened(), Some(false));
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -432,26 +432,6 @@ mod bytes_read {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    #[test]
-    fn strings_of_a_macho_project_read_the_target_once() {
-        let _serial = serial();
-        let dir = scratch_dir("rchar-macho");
-        let mut bytes = fixture_bytes("arm64-symbolized");
-        bytes.resize(FILE_SIZE, 0);
-        let target = analyzed_bytes(&dir, "big-macho", &bytes);
-        let size = std::fs::metadata(&target).unwrap().len();
-        let mut failures = Vec::new();
-        for args in [&["strings", "--limit", "5"][..], &["strings"]] {
-            let (read, ok) = rchar_of(&target, &dir, args);
-            if !ok || read >= size + LIMIT {
-                failures.push(format!(
-                    "{args:?}: success {ok}, read {read} bytes of a {size} byte target"
-                ));
-            }
-        }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-    }
-
     /// Bytes a command may read beyond what the same command reads when the
     /// target is gone: a look at the first block of the target.
     const NO_TARGET_SLACK: u64 = 16 * 1024;
@@ -473,6 +453,30 @@ mod bytes_read {
         let mut bytes = fixture_bytes("arm64-symbolized");
         bytes.resize(FILE_SIZE, 0);
         bytes
+    }
+
+    /// Bytes `strings` may read of a padded Mach-O target. Measured:
+    /// 64 KiB and 42 bytes over the bytes the command reads when the target
+    /// is gone (the header prefix and a few chunks), for either shape of the
+    /// command; the bound is twice that, 0.8% of the 16 MiB target.
+    const MACHO_STRINGS_BOUND: u64 = 128 * 1024;
+
+    #[test]
+    fn strings_of_a_macho_project_read_a_small_part_of_a_padded_target() {
+        let _serial = serial();
+        let dir = scratch_dir("rchar-macho");
+        let target = analyzed_bytes(&dir, "big-macho", &padded_macho());
+        let size = std::fs::metadata(&target).unwrap().len();
+        let mut failures = Vec::new();
+        for args in [&["strings", "--limit", "5"][..], &["strings"]] {
+            let (read, ok) = rchar_over_missing_target(&target, &dir, args);
+            if !ok || read >= MACHO_STRINGS_BOUND {
+                failures.push(format!(
+                    "{args:?}: success {ok}, read {read} bytes of a {size} byte target"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]

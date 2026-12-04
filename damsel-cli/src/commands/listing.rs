@@ -349,7 +349,8 @@ pub(crate) fn handle_strings(
     // privacy design). It is resolved best-effort and opened by the first
     // value printed or filtered on: an ELF object through its string reader,
     // a Mach-O file through its own, and cache projections through the
-    // project image loader. Both read only the bytes of the rows they print.
+    // project image loader. The two readers read only the bytes of the rows
+    // they print.
     let values = StringValues::new(project_image_source(&project_dir)?, true);
 
     let mut display: Vec<(StringRow, Option<String>)> = page
