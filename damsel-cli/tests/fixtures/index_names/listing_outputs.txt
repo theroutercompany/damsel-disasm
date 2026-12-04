@@ -264,6 +264,25 @@ search `DamselSwift`: 1
   0x100001060  function _$s17DamselSwiftSample9publicAddyS2iF
 ### ["search", "DamselSwift", "--limit", "3"] json=true
 {"command":"search","count":1,"query":"DamselSwift","results":[{"address":"0x100001060","display_name":"DamselSwiftSample.publicAdd","id":"function:0x100001060","kind":"function","name":"_$s17DamselSwiftSample9publicAddyS2iF"}],"strings_searchable":true,"truncated":false}
+### ["search", "Sample.public"] json=false
+search `Sample.public`: 1
+  0x100001060  function _$s17DamselSwiftSample9publicAddyS2iF
+### ["search", "Sample.public"] json=true
+{"command":"search","count":1,"query":"Sample.public","results":[{"address":"0x100001060","display_name":"DamselSwiftSample.publicAdd","id":"function:0x100001060","kind":"function","name":"_$s17DamselSwiftSample9publicAddyS2iF"}],"strings_searchable":true,"truncated":false}
+### ["search", "Sample.public", "--raw-names"] json=false
+search `Sample.public`: 0
+### ["search", "Sample.public", "--raw-names"] json=true
+{"command":"search","count":0,"query":"Sample.public","results":[],"strings_searchable":true,"truncated":false}
+### ["search", "Sample.public", "--kind", "function"] json=false
+search `Sample.public`: 1
+  0x100001060  function _$s17DamselSwiftSample9publicAddyS2iF
+### ["search", "Sample.public", "--kind", "function"] json=true
+{"command":"search","count":1,"query":"Sample.public","results":[{"address":"0x100001060","display_name":"DamselSwiftSample.publicAdd","id":"function:0x100001060","kind":"function","name":"_$s17DamselSwiftSample9publicAddyS2iF"}],"strings_searchable":true,"truncated":false}
+### ["search", "Sample.public", "--limit", "3"] json=false
+search `Sample.public`: 1
+  0x100001060  function _$s17DamselSwiftSample9publicAddyS2iF
+### ["search", "Sample.public", "--limit", "3"] json=true
+{"command":"search","count":1,"query":"Sample.public","results":[{"address":"0x100001060","display_name":"DamselSwiftSample.publicAdd","id":"function:0x100001060","kind":"function","name":"_$s17DamselSwiftSample9publicAddyS2iF"}],"strings_searchable":true,"truncated":false}
 ### ["search", "vtable for"] json=false
 search `vtable for`: 1
   0x100001038  function _ZTVN5clang4ento18SimpleFunctionCallE

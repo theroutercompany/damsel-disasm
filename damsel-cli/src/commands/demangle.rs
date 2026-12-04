@@ -450,7 +450,8 @@ mod tests {
         }
         assert_eq!(budget.cpp("_Z3fooi").as_deref(), Some("foo(int)"));
         assert!(!budget.reached());
-        // The steps count the same way.
+        // The steps count the same way: over by one is reached, exactly at
+        // the allowance is not.
         let budget = NameBudget::new();
         {
             let mut spent = budget.lock();
@@ -458,6 +459,13 @@ mod tests {
             spent.steps = BUDGET_BASE_STEPS + BUDGET_STEPS_PER_NAME * 10 + 1;
         }
         assert_eq!(budget.cpp("_Z3fooi"), None);
+        let budget = NameBudget::new();
+        {
+            let mut spent = budget.lock();
+            spent.names = 9;
+            spent.steps = BUDGET_BASE_STEPS + BUDGET_STEPS_PER_NAME * 10;
+        }
+        assert_eq!(budget.cpp("_Z3fooi").as_deref(), Some("foo(int)"));
     }
 
     #[test]
@@ -467,6 +475,15 @@ mod tests {
         assert_eq!(budget.lock().bytes, text.len() as u64);
         assert_eq!(budget.lock().names, 1);
         assert!(budget.lock().steps > 0);
+        // The reader counts every byte it writes, erased ones too, so for
+        // this name `Usage::output_bytes` is more than the length of the text.
+        let name = "_ZN4llvm10IPSCCPPass3runERNS_6ModuleERNS_15AnalysisManagerIS1_JEEE";
+        let (result, usage) = itanium::demangle_with_usage(name, &DEFAULT_LIMITS);
+        let text = result.expect("readable");
+        assert!(usage.output_bytes > text.len());
+        let budget = NameBudget::new();
+        assert_eq!(budget.cpp(name).as_deref(), Some(text.as_str()));
+        assert_eq!(budget.lock().bytes, text.len() as u64);
     }
 
     #[test]

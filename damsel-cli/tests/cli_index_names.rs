@@ -575,6 +575,12 @@ fn many_long_names_stay_within_the_build_budget() {
         .unwrap();
     assert!(out.status.success());
     assert_eq!(stderr_lines(&out, BUDGET_LINE), 1);
+    // A command that builds the index and then lists says it once, not
+    // once for the build and once for the listing.
+    give_another_id(&project);
+    let out = damsel().args(["functions", &project]).output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(stderr_lines(&out, BUDGET_LINE), 1);
     // Exit codes and the listing are the ones of any project.
     let out = damsel()
         .args(["functions", &project, "--limit", "3"])
@@ -723,6 +729,7 @@ fn golden_runs() -> Vec<Vec<&'static str>> {
         "main",
         "publicAdd",
         "DamselSwift",
+        "Sample.public",
         "vtable for",
         "Font",
         "__Z",
@@ -799,4 +806,69 @@ fn listing_output_is_the_output_from_before_with_and_without_the_index() {
         );
     }
     assert_eq!(golden.matches("### ").count(), golden_runs().len() * 2);
+}
+
+// ---------------------------------------------------------------------------
+// `observe` builds the index with the renderer too
+// ---------------------------------------------------------------------------
+
+/// Kills the child when dropped.
+#[cfg(target_os = "linux")]
+struct KillOnDrop(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A snapshot that finds a project without an index builds it, and builds
+/// it with the readable names of the CLI.
+#[cfg(target_os = "linux")]
+#[test]
+fn observe_builds_a_missing_index_with_the_renderer() {
+    let sleep = Path::new("/bin/sleep");
+    if !sleep.exists() {
+        return;
+    }
+    let dir = scratch_dir("observe");
+    let target = dir.join("sleeper");
+    std::fs::copy(sleep, &target).expect("copy an executable");
+    let out = damsel().arg("analyze").arg(&target).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let project = target.display().to_string();
+    let id = meta(&project, "display");
+    assert!(id.contains("version="), "{id}");
+    let child = KillOnDrop(
+        std::process::Command::new(&target)
+            .arg("60")
+            .spawn()
+            .expect("start the copy"),
+    );
+    // Wait until the process has its executable mapped as a module.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}.damsel/nav.db{suffix}", project));
+    }
+    let out = damsel()
+        .args(["observe", "snapshot", &child.0.id().to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text_of(&out).contains("(used"),
+        "the snapshot did not use the project: {}",
+        text_of(&out)
+    );
+    assert_eq!(meta(&project, "display"), id);
 }
