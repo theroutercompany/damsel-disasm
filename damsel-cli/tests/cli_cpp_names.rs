@@ -659,6 +659,9 @@ struct Measured {
 
 /// Runs `damsel` with `args`, reading its output as it comes without
 /// keeping it, so the test itself stays small.
+// `wait4` below waits for the child, which `Child::wait` cannot do with the
+// resource usage.
+#[allow(clippy::zombie_processes)]
 #[cfg(target_os = "linux")]
 fn run_measured(args: &[&str]) -> Measured {
     use std::io::Read;
