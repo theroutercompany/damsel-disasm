@@ -400,11 +400,12 @@ fn an_index_without_its_annotation_table_runs_as_without_an_index() {
 /// The bytes the process `args` and its children read, as the kernel
 /// counts them (`rchar`), without the output of the command. A shell runs
 /// the command and reports its own counter, which includes the children
-/// it waited for, whatever its exit code. None
+/// it waited for, whatever its exit code; the exit code of the command is
+/// given with the count. None
 /// where the kernel gives no such counter (no `/proc`,
 /// or a kernel without task I/O accounting, or a sandbox that hides it).
 #[cfg(target_os = "linux")]
-fn bytes_read(args: &[&std::ffi::OsStr]) -> Option<u64> {
+fn bytes_read(args: &[&std::ffi::OsStr]) -> Option<(u64, i32)> {
     if std::fs::read_to_string("/proc/self/io").is_err() {
         return None;
     }
@@ -413,9 +414,8 @@ fn bytes_read(args: &[&std::ffi::OsStr]) -> Option<u64> {
 "$program" "$@" >/dev/null 2>&1
 status=$?
 while read -r key value; do
-  if [ "$key" = "rchar:" ]; then echo "$value"; fi
-done < /proc/$$/io
-exit $status"#;
+  if [ "$key" = "rchar:" ]; then echo "$value $status"; fi
+done < /proc/$$/io"#;
     let out = std::process::Command::new("sh")
         .arg("-c")
         .arg(script)
@@ -426,11 +426,13 @@ exit $status"#;
         .unwrap();
     // The command may fail (an error is an answer); the shell must not.
     assert!(
-        out.status.code().is_some(),
+        out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8(out.stdout).ok()?.trim().parse().ok()
+    let text = String::from_utf8(out.stdout).ok()?;
+    let (bytes, status) = text.trim().split_once(' ')?;
+    Some((bytes.parse().ok()?, status.parse().ok()?))
 }
 
 /// Seeds and bounds for `count` functions far above the image, enough for
@@ -498,19 +500,42 @@ fn a_fresh_index_spares_the_read_of_every_fact() {
         .len();
     assert!(store_size > 8_000_000, "the project is large: {store_size}");
     // The last function of the project, and an address above all of them:
-    // nothing above to find.
-    for selector in [
-        "_main",
-        "0x1000004a0",
-        "_exported_sum",
-        "_synthetic_function_59999",
-        "0x7ffffffffff00000",
-        "0x10",
+    // nothing above to find. Each selector has the outcome it has today: a
+    // command that fails early reads little, so the bound on the bytes
+    // read means something only for the outcome that is expected.
+    // (`_synthetic_function_59999` is found by no name lookup today.)
+    let not_found = "[symbol_not_found]";
+    let not_mapped = "[address_not_mapped]";
+    for (selector, failure) in [
+        ("_main", None),
+        ("0x1000004a0", None),
+        ("_exported_sum", None),
+        ("_synthetic_function_59999", Some(not_found)),
+        ("0x7ffffffffff00000", Some(not_mapped)),
+        ("0x10", Some(not_mapped)),
     ] {
+        // The exit code of the measured run and the message of a plain one.
+        let expect = |state: &str, measured: Option<(u64, i32)>| {
+            let run = decompile(&project.target, "text", selector);
+            let code = if failure.is_some() { 1 } else { 0 };
+            assert_eq!(run.code, Some(code), "{selector}, {state}: {}", run.stderr);
+            if let Some((_, measured_code)) = measured {
+                assert_eq!(measured_code, code, "{selector}, {state}");
+            }
+            if let Some(marker) = failure {
+                assert!(
+                    run.stderr.contains(marker),
+                    "{selector}, {state}: {}",
+                    run.stderr
+                );
+            }
+        };
         let fresh = bytes_read(&args(selector));
+        expect("fresh index", fresh);
         project.remove_nav();
         let missing = bytes_read(&args(selector));
-        let (Some(fresh), Some(missing)) = (fresh, missing) else {
+        expect("missing index", missing);
+        let (Some((fresh, _)), Some((missing, _))) = (fresh, missing) else {
             eprintln!("skipped: /proc/<pid>/io gives no read counter here");
             return;
         };
