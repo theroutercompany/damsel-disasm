@@ -10,6 +10,15 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- `damsel_project::put_annotations` writes many annotations of one actor in
+  one transaction (all or none), with the same facts, audit events,
+  retirements and navigation index as the same annotations written one by
+  one; the index is patched once per batch. Replacing a rename no longer
+  reads every annotation event of the project: the audit log gains a
+  `subject` column and an index on `(kind, subject)` (project schema
+  version 3; existing projects are migrated on open, and older builds
+  refuse a migrated project). `list_annotations` (and so `annotate
+  --list`) reads only the annotation facts.
 - `damsel disasm <project>` lists a function (`--function <place>`) or
   instructions from an address (`--at <place> --count N`) of a project,
   on Mach-O and on ELF (x86_64, arm64). A renamed function shows its new
