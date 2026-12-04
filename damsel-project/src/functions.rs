@@ -398,10 +398,10 @@ impl<'a> FunctionLookup<'a> {
                     if seed_tag(&fact.payload) != SEED_SYMBOL_TABLE {
                         continue;
                     }
-                    if let Some(name) = symbol_name(&fact.payload) {
-                        if best.is_none_or(|current| name < current) {
-                            best = Some(name);
-                        }
+                    if let Some(name) = symbol_name(&fact.payload)
+                        && best.is_none_or(|current| name < current)
+                    {
+                        best = Some(name);
                     }
                 }
                 best.map(str::to_string)
