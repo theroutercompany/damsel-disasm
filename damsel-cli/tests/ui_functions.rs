@@ -316,8 +316,8 @@ fn total_counts_the_functions_that_match_the_filter() {
             assert_eq!(rows(&pages), expected(&want, sort), "{filter:?} {sort}");
             assert_eq!(pages[0]["total"], want.len(), "{filter:?} {sort}");
         }
-        // An answer that is not paged says the same.
-        let all_at_once = project.get(&format!("{query}&limit=1000"));
+        // An answer that is not paged says the same when it is asked to.
+        let all_at_once = project.get(&format!("{query}&limit=1000&total=1"));
         assert_eq!(all_at_once["total"], want.len(), "{filter:?}");
         assert_eq!(all_at_once["count"], want.len(), "{filter:?}");
     }
@@ -545,7 +545,10 @@ fn a_request_without_the_new_parameters_answers_as_before() {
 #[test]
 fn bad_values_are_refused() {
     let project = Project::new("bad", "arm64-symbolized");
-    let key = project.get("limit=1")["next"].as_str().unwrap().to_string();
+    let key = project.get("limit=1&sort=address")["next"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let name_key = project.get("limit=1&sort=name")["next"]
         .as_str()
         .unwrap()

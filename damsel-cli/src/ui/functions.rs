@@ -11,10 +11,12 @@
 //!
 //! `count` is the number of rows in the answer. `total` is the number of
 //! rows the listing has end to end for this `name` and `sort`; with
-//! `from` and `to` it is the number of rows of the window. `next` is the
-//! key to pass as `after` for the page after this one; it is absent on
-//! the last page and always for a window. `name` is null for a function
-//! the analysis could not name.
+//! `from` and `to` it is the number of rows of the window. It is in the
+//! answer of a paged request unless `total=0`, and in the answer of any
+//! other request only with `total=1`. `next` is the key to pass as `after`
+//! for the page after this one; it is absent on the last page and always
+//! for a window and for a request of the old style. `name` is null for a
+//! function the analysis could not name.
 //!
 //! Request parameters (all optional):
 //!
@@ -29,7 +31,8 @@
 //! - `limit`: rows in the page (default 100). Once `after`, `sort` or
 //!   `offset` is given, a page is 1 to [`MAX_PAGE`] rows and any other
 //!   value is a 400. A request with none of them keeps the limit of the
-//!   old route, which has no upper bound.
+//!   old route, which has no upper bound and reads a value that is no
+//!   number as the default.
 //! - `after`: the `next` of the page before, for the same `sort`. The key
 //!   is opaque to a client. A key of the other order, or one the route did
 //!   not give, is a 400.
@@ -43,8 +46,13 @@
 //!   what a page costs (tens of milliseconds for half a million functions);
 //!   `1` or `true`, the default, answers it.
 //! - `from` and `to`: the address window of the old route (the functions
-//!   that start in it and the one that starts at or before `from`), read
-//!   whole; not with `after`, `sort` or `offset`.
+//!   that start in it and the one that starts at or before `from`), cut at
+//!   `limit`; not with `after`, `sort` or `offset`.
+//!
+//! A request with none of `sort`, `after`, `offset` and `total` is of the
+//! old style, which a reader of the old route (the Mac app asks for a
+//! function by `from` and `limit=1`) depends on for its cost: the rows it
+//! answers are all it reads and nothing is counted.
 //!
 //! The navigation index answers when it matches the project (the route
 //! never builds or rebuilds it); the facts give the same rows, keys and
@@ -171,6 +179,9 @@ struct Request {
     window: Option<RangeInclusive<u64>>,
     /// Whether the answer counts the rows of the listing.
     count: bool,
+    /// A request of the old route's style: none of `sort`, `after`,
+    /// `offset` and `total`. It costs what it cost then.
+    legacy: bool,
 }
 
 impl Request {
@@ -186,10 +197,13 @@ impl Request {
         let paged = ["sort", "after", "offset"]
             .iter()
             .any(|name| query.contains_key(*name));
-        let limit = match query.get("limit") {
-            None => DEFAULT_LIMIT,
-            Some(text) => match text.parse::<usize>() {
-                Ok(limit) if !paged || (1..=MAX_PAGE).contains(&limit) => limit,
+        // The old route took a limit it could not read as the default;
+        // a paged request is strict about it.
+        let limit = match (query.get("limit"), paged) {
+            (None, _) => DEFAULT_LIMIT,
+            (Some(text), false) => text.parse::<usize>().unwrap_or(DEFAULT_LIMIT),
+            (Some(text), true) => match text.parse::<usize>() {
+                Ok(limit) if (1..=MAX_PAGE).contains(&limit) => limit,
                 Ok(_) => {
                     return Err(format!("invalid `limit`: a page is 1 to {MAX_PAGE} rows"));
                 }
@@ -217,7 +231,9 @@ impl Request {
             (None, None) => Start::First,
         };
         let count = match query.get("total").map(String::as_str) {
-            None | Some("1" | "true") => true,
+            // Only a request of the paged listing counts unasked.
+            None => paged,
+            Some("1" | "true") => true,
             Some("0" | "false") => false,
             Some(_) => {
                 return Err("invalid `total`: expected `0` or `1`".to_string());
@@ -252,16 +268,19 @@ impl Request {
             start,
             window,
             count,
+            legacy: !paged && !query.contains_key("total"),
         })
     }
 }
 
 impl Request {
-    /// How many rows are asked of the listing: all of a window, and one
-    /// more than the page, so that the caller sees whether a page follows.
+    /// How many rows are asked of the listing: the rows of the answer for
+    /// the old route's requests and for a window, and one more than the
+    /// page for the paged listing, so that the caller sees whether a page
+    /// follows.
     fn reads(&self) -> usize {
-        if self.window.is_some() {
-            usize::MAX
+        if self.legacy || self.window.is_some() {
+            self.limit
         } else {
             self.limit.saturating_add(1)
         }
@@ -290,19 +309,19 @@ pub(super) async fn project_functions(
         Ok(request) => request,
         Err(message) => return bad_request("invalid_args", &message),
     };
-    let found = match &request.window {
-        Some(window) => windowed(&store, &request, window.clone()),
-        None => {
-            // From the navigation index when the project has a fresh one,
-            // else from the facts, with the same rows.
-            let indexed = match damsel_project::nav::open_fresh(&store) {
-                Ok(Ok(nav)) => indexed_page(&nav, &request).ok(),
-                Ok(Err(_)) | Err(_) => None,
-            };
-            match indexed {
-                Some(found) => Ok(found),
-                None => scanned_page(&store, &request),
-            }
+    let found = if request.window.is_some() || request.legacy {
+        // The old route's requests are read as the old route read them.
+        windowed(&store, &request)
+    } else {
+        // From the navigation index when the project has a fresh one,
+        // else from the facts, with the same rows.
+        let indexed = match damsel_project::nav::open_fresh(&store) {
+            Ok(Ok(nav)) => indexed_page(&nav, &request).ok(),
+            Ok(Err(_)) | Err(_) => None,
+        };
+        match indexed {
+            Some(found) => Ok(found),
+            None => scanned_page(&store, &request),
         }
     };
     let (mut rows, total) = match found {
@@ -342,17 +361,26 @@ pub(super) async fn project_functions(
     axum::Json(answer).into_response()
 }
 
-/// The rows of an address window, all of them, and their number: the
-/// route's old answer. Read from the index when there is one.
+/// The rows of an address window, at most `limit` of them, and their number
+/// when the request asks for it: the route's old answer. Read from the
+/// index when there is one. With no window it is the project's first rows.
 fn windowed(
     store: &damsel_project::StoreHandle,
     request: &Request,
-    window: RangeInclusive<u64>,
 ) -> Result<Found, damsel_project::StoreError> {
     let pattern = request.filter.as_deref();
-    let rows = damsel_project::list_functions(store, Some(window), request.reads(), |name| {
+    let keep = |name: Option<&str>| {
         pattern.is_none_or(|pattern| name.is_some_and(|name| name.contains(pattern)))
-    })?;
+    };
+    let window = request.window.clone();
+    let rows = damsel_project::list_functions(store, window.clone(), request.reads(), keep)?;
+    let total = if request.count {
+        // Asked for: every row of the window is read, to count it.
+        let all = damsel_project::list_functions(store, window, usize::MAX, keep)?;
+        Some(all.len() as u64)
+    } else {
+        None
+    };
     let rows: Vec<Row> = rows
         .into_iter()
         .map(|row| Row {
@@ -362,7 +390,6 @@ fn windowed(
             seeds: row.seeds,
         })
         .collect();
-    let total = request.count.then_some(rows.len() as u64);
     Ok((rows, total))
 }
 
