@@ -501,10 +501,15 @@ mod run {
         file
     }
 
+    /// Write the test program, and wait before it is run: a frame is
+    /// not placed in a file that changed less than a tick of the clock
+    /// (10 ms) before the call, and a test that runs the program at once
+    /// would now and then be inside that tick.
     fn write_program(path: &Path) {
         std::fs::write(path, program()).expect("write the test program");
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
             .expect("make the test program executable");
+        std::thread::sleep(std::time::Duration::from_millis(30));
     }
 
     /// The real `strace` on PATH, and whether it prints stacks. In CI a
