@@ -451,6 +451,23 @@ mod tests {
         }
     }
 
+    /// What `open(2)` says of a path that is not a regular file: a socket
+    /// is `ENXIO` on Linux and `EOPNOTSUPP` on macOS.
+    #[cfg(unix)]
+    #[test]
+    fn the_errors_of_opening_a_special_file_say_it_is_not_regular() {
+        let failure = |errno| open_failure(io::Error::from_raw_os_error(errno));
+        for errno in [libc::ENXIO, libc::ENODEV, libc::EISDIR, libc::EOPNOTSUPP] {
+            assert!(
+                matches!(failure(errno), OpenFailure::NotRegular),
+                "errno {errno}"
+            );
+        }
+        assert!(matches!(failure(libc::ENOENT), OpenFailure::NotFound));
+        assert!(matches!(failure(libc::ENOTDIR), OpenFailure::NotFound));
+        assert!(matches!(failure(libc::EACCES), OpenFailure::Unreadable(_)));
+    }
+
     #[test]
     fn a_whole_file_is_read_with_its_stamp() {
         let files = Files::new("whole");

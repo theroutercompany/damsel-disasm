@@ -971,3 +971,179 @@ fn open_by_path_refuses_a_file_over_the_bound() {
     );
     assert_nothing_stored(&server);
 }
+
+// --- Non-regular files are not opened at all (review of #450).
+
+/// A writer that is blocked opening `fifo` for writing. It waits for a
+/// reader: if the server opened the pipe for reading, the writer's open
+/// would complete and its pipe would break when the server closed it.
+#[cfg(unix)]
+struct WaitingWriter {
+    done: std::sync::mpsc::Receiver<std::io::Result<()>>,
+    fifo: PathBuf,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl WaitingWriter {
+    fn start(fifo: &Path) -> Self {
+        let (done_tx, done) = std::sync::mpsc::channel();
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let path = fifo.to_path_buf();
+        let thread = thread::spawn(move || {
+            started_tx.send(()).expect("started");
+            let opened = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .map(drop);
+            let _ = done_tx.send(opened);
+        });
+        started.recv().expect("writer started");
+        // Time for the writer to reach the blocking open.
+        thread::sleep(Duration::from_millis(150));
+        Self {
+            done,
+            fifo: fifo.to_path_buf(),
+            thread: Some(thread),
+        }
+    }
+
+    /// The writer is still waiting for a reader.
+    fn still_blocked(&self) -> bool {
+        matches!(
+            self.done.recv_timeout(Duration::from_millis(400)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        )
+    }
+}
+
+#[cfg(unix)]
+impl Drop for WaitingWriter {
+    fn drop(&mut self) {
+        // Let a writer that still waits go: open the pipe for reading.
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let _reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0o4000)
+            .open(&self.fifo);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn make_fifo(path: &Path) {
+    let made = Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo");
+}
+
+#[cfg(unix)]
+#[test]
+fn open_by_path_does_not_open_a_pipe_that_a_writer_waits_on() {
+    let server = UiServer::spawn();
+    let scratch = Scratch::new("fifo-writer");
+    let fifo = scratch.path("pipe");
+    make_fifo(&fifo);
+    let writer = WaitingWriter::start(&fifo);
+
+    assert_error(
+        open(&server, &fifo),
+        StatusCode::BAD_REQUEST,
+        "file_not_regular",
+    );
+    assert!(writer.still_blocked(), "the server opened the pipe");
+    assert_nothing_stored(&server);
+}
+
+/// The identity check of an opened image looks at the path with `stat`: a
+/// pipe put in place of the file is not opened by it.
+#[cfg(unix)]
+#[test]
+fn the_identity_check_does_not_open_a_pipe_put_in_place_of_the_file() {
+    let server = UiServer::spawn();
+    let scratch = Scratch::new("fifo-swap");
+    let path = scratch.copy_fixture("semantic-switch");
+    let id = image_id(&open_ok(&server, &path));
+
+    std::fs::remove_file(&path).expect("remove");
+    make_fifo(&path);
+    let writer = WaitingWriter::start(&path);
+
+    assert_file_changed(&server, &id);
+    assert!(writer.still_blocked(), "the identity check opened the pipe");
+}
+
+/// A file that no loader knows is refused from its first bytes: the
+/// server does not read, or hold, the rest of it.
+#[cfg(target_os = "linux")]
+#[test]
+fn open_by_path_refuses_an_unknown_format_without_reading_the_file() {
+    let server = UiServer::spawn();
+    let scratch = Scratch::new("sparse-unknown");
+    let path = scratch.path("zeros");
+    let file = std::fs::File::create(&path).expect("create");
+    // A hole of the largest size the server opens: reading it would
+    // allocate a gigabyte.
+    file.set_len(MAX_OPEN_BYTES).expect("set length");
+    drop(file);
+
+    let started = Instant::now();
+    assert_error(
+        open(&server, &path),
+        StatusCode::BAD_REQUEST,
+        "unsupported_input",
+    );
+    let took = started.elapsed();
+
+    let status = std::fs::read_to_string(format!("/proc/{}/status", server.child.id()))
+        .expect("server status");
+    let peak_kib: u64 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|number| number.parse().ok())
+        .expect("peak resident size");
+    assert!(
+        peak_kib < 200 * 1024,
+        "the server's peak memory was {} MiB after refusing the file in {took:?}",
+        peak_kib / 1024
+    );
+    assert_nothing_stored(&server);
+}
+
+/// A file of a virtual file system says it has 4096 bytes and reads
+/// shorter. It did not change: it is no file the server can take.
+#[cfg(target_os = "linux")]
+#[test]
+fn open_by_path_does_not_call_a_virtual_file_changed() {
+    let server = UiServer::spawn();
+    let candidates = [
+        "/sys/kernel/uevent_seqnum",
+        "/sys/devices/system/cpu/online",
+        "/sys/class/net/lo/address",
+    ];
+    let Some(path) = candidates.iter().find(|path| {
+        let path = Path::new(path);
+        std::fs::metadata(path).is_ok_and(|meta| {
+            meta.len() > 0
+                && std::fs::read(path).is_ok_and(|bytes| (bytes.len() as u64) < meta.len())
+        })
+    }) else {
+        return;
+    };
+    let answer = assert_error(
+        open(&server, Path::new(path)),
+        StatusCode::BAD_REQUEST,
+        "file_not_regular",
+    );
+    assert!(
+        !answer["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("changed")),
+        "{answer}"
+    );
+}
