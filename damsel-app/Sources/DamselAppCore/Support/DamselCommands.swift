@@ -45,6 +45,9 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case renameFunction = "edit.rename_function"
     case editFunctionComment = "edit.edit_comment"
     case copyDiagnostics = "help.copy_diagnostics"
+    // MARK: - Strings navigator (MAC-F27)
+    case showStrings = "view.show_strings"
+    case stringXrefs = "navigation.string_xrefs"
 }
 
 public struct DamselCommandShortcut: Equatable, Sendable {
@@ -455,6 +458,22 @@ public enum DamselCommandRegistry {
             menuPath: ["Help"],
             // Option-Command-D shows and hides the Dock (MAC-D20).
             shortcut: DamselCommandShortcut("d", modifiers: [.command, .option, .control])
+        ),
+        // MARK: - Strings navigator (MAC-F27)
+        // Shows the strings of the open project beside its functions.
+        DamselCommandDescriptor(
+            id: .showStrings,
+            title: "Show Strings",
+            menuPath: ["View"],
+            shortcut: DamselCommandShortcut("s", modifiers: [.command, .option])
+        ),
+        // Lists the references to the string that was selected in the
+        // Strings list, in the References panel. The title says Xrefs:
+        // the References commands act on the selected instruction.
+        DamselCommandDescriptor(
+            id: .stringXrefs,
+            title: "Xrefs to Selected String",
+            menuPath: ["Navigate"]
         ),
     ]
 

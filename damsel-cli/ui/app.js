@@ -160,6 +160,7 @@ const elements = !inPage ? {} : {
   bookmarkList: document.getElementById("bookmark-list"),
   shortcutOverlay: document.getElementById("shortcut-overlay"),
   paletteOverlay: document.getElementById("palette-overlay"),
+  palettePanel: document.getElementById("palette-panel"),
   paletteInput: document.getElementById("palette-input"),
   paletteList: document.getElementById("palette-list"),
   paletteStatus: document.getElementById("palette-status"),
@@ -659,6 +660,7 @@ function forgetImage() {
   // The names held are those of the file that goes.
   suggest.symbol?.clear();
   suggest.goto?.clear();
+  resetPalette();
   closeXrefs();
   forgetCalls();
   forgetGraph();
@@ -690,8 +692,10 @@ function adoptImage(image) {
   // The names held are those of the file that goes.
   suggest.symbol?.clear();
   suggest.goto?.clear();
+  resetPalette();
   closeXrefs();
   forgetCalls();
+  forgetGraph();
   previews.clear();
   populateSections();
   updateFileSummary();
@@ -7960,7 +7964,35 @@ const paletteBox = {
   message: "",
   opener: null,
   search: null,
+  swallowUntil: 0,
 };
+
+// `box` as it is after the file or the project of the page changed: the
+// names and their count line belong to the file that went, and so do the
+// message and the chosen row. What the reader typed stays.
+function paletteCleared(box) {
+  return { ...box, names: [], status: "", message: "", active: null };
+}
+
+// The file or the project changed: the palette drops the names of the old
+// file, gives up the search for them (a late answer is dropped), and, if
+// open, looks the typed text up again in the new file and is drawn again.
+function resetPalette() {
+  if (paletteBox.search === null) {
+    return;
+  }
+  paletteBox.search.cancel();
+  Object.assign(paletteBox, paletteCleared(paletteBox));
+  if (!paletteOpen()) {
+    return;
+  }
+  const text = paletteBox.query.trim();
+  if (text !== "" && state.imageId) {
+    paletteBox.status = "Looking up names.";
+    paletteBox.search.type(text);
+  }
+  renderPalette();
+}
 
 function paletteOpen() {
   return !elements.paletteOverlay.hidden;
@@ -8184,15 +8216,33 @@ function installPaletteHandlers() {
       setPaletteActive(next);
     }
   });
-  // A press in the list must not take the focus from the field.
-  elements.paletteList.addEventListener("mousedown", (event) => event.preventDefault());
+  // A press anywhere in the panel but the field must not take the focus
+  // from the field.
+  elements.palettePanel.addEventListener("mousedown", (event) => {
+    if (event.target !== elements.paletteInput) {
+      event.preventDefault();
+    }
+  });
   elements.paletteList.addEventListener("click", (event) => {
     const item = event.target instanceof Element ? event.target.closest(".palette-row") : null;
     const index = item === null ? -1 : Array.prototype.indexOf.call(elements.paletteList.children, item);
     if (index >= 0) {
+      // The second click of a double click would land on the page under
+      // the palette that this click closes.
+      paletteBox.swallowUntil = Date.now() + 500;
       runPaletteRow(paletteBox.rows[index]);
     }
   });
+  document.addEventListener(
+    "click",
+    (event) => {
+      if (event.detail > 1 && Date.now() < paletteBox.swallowUntil) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    },
+    true,
+  );
   elements.paletteOverlay.addEventListener("mousedown", (event) => {
     if (event.target === elements.paletteOverlay) {
       closePalette();
@@ -9665,10 +9715,12 @@ async function restorePlace() {
       state.project = project;
       updateFileSummary();
       refreshNotes();
+      resetPalette();
     }
     return;
   }
   state.project = project;
+  resetPalette();
   state.notes = new Map();
   // The notes arrive on their own; the listing is drawn again with them.
   refreshNotes();
@@ -9814,6 +9866,7 @@ export {
   graphPlan,
   graphRequest,
   graphZoomAt,
+  paletteCleared,
   PALETTE_KINDS,
   PALETTE_LIMITS,
   PALETTE_NAME_LIMIT,

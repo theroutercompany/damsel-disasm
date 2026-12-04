@@ -280,6 +280,8 @@ public struct ContentView: View {
             }
         case .goToGraphBlock:
             Task { _ = await store.openSelectedGraphBlock() }
+        case .showStrings, .stringXrefs:
+            performStringsCommand(commandID)
         }
     }
 
@@ -470,6 +472,22 @@ private struct WindowMetadataBridge: NSViewRepresentable {
 
             window.representedURL = fileURL
             window.title = DamselFormat.workbenchWindowTitle(fileName: fileName)
+        }
+    }
+}
+
+// MARK: - Strings navigator (MAC-F27)
+
+extension ContentView {
+    /// Runs Show Strings or Xrefs to Selected String from the palette.
+    fileprivate func performStringsCommand(_ commandID: DamselCommandID) {
+        switch commandID {
+        case .showStrings:
+            Task { await store.showStrings() }
+        case .stringXrefs:
+            Task { await store.showReferencesToSelectedString() }
+        default:
+            break
         }
     }
 }

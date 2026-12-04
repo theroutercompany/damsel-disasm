@@ -539,3 +539,39 @@ test("palette_is_built_from_text_nodes_and_labelled", async () => {
   assert.match(page, /aria-controls="palette-list"/);
   assert.match(page, /aria-expanded="false"/);
 });
+
+test("palette_reset_drops_what_belongs_to_the_file_that_goes", async () => {
+  const { paletteCleared } = await loadApp();
+  const box = {
+    rows: [{ kind: "name", key: "name:old" }],
+    active: "name:old",
+    query: "zz",
+    names: [{ name: "old", ranges: [] }],
+    status: "1 name matches.",
+    message: "Load a binary first.",
+    opener: null,
+    search: { cancel() {} },
+  };
+  const copy = structuredClone({ ...box, search: null });
+  const next = paletteCleared({ ...box });
+  // The names, their count line, the message and the chosen row go.
+  assert.deepEqual(next.names, []);
+  assert.equal(next.status, "");
+  assert.equal(next.message, "");
+  assert.equal(next.active, null);
+  // What the reader typed stays, and the box given is not changed.
+  assert.equal(next.query, "zz");
+  assert.equal(next.search, box.search);
+  assert.deepEqual({ ...box, search: null }, copy);
+});
+
+test("palette_is_reset_wherever_the_other_suggestions_are", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const script = await readFile(new URL("../app.js", import.meta.url), "utf8");
+  for (const name of ["forgetImage", "adoptImage"]) {
+    const start = script.indexOf(`function ${name}(`);
+    const body = script.slice(start, script.indexOf("\n}\n", start));
+    assert.match(body, /suggest\.symbol\?\.clear\(\)/, name);
+    assert.match(body, /resetPalette\(\)/, name);
+  }
+});
