@@ -518,17 +518,21 @@ pub(crate) fn load_project_image(project_dir: &Path) -> Result<BinaryImage, CliR
     match project_image_source(project_dir)? {
         Some(ProjectImageSource::File(path)) => load_image(path),
         Some(ProjectImageSource::SharedCache { cache, selector }) => {
-            let session = inspect_shared_cache(&cache).map_err(map_cache_error)?;
-            session
-                .project_image(&selector)
-                .map(|projected| projected.image)
-                .map_err(map_cache_error)
+            load_shared_cache_image(&cache, &selector)
         }
         None => Err(CliRunError::command(
             "project_not_found",
             "project has no resolvable target; re-run `damsel analyze`",
         )),
     }
+}
+
+fn load_shared_cache_image(cache: &Path, selector: &str) -> Result<BinaryImage, CliRunError> {
+    let session = inspect_shared_cache(cache).map_err(map_cache_error)?;
+    session
+        .project_image(selector)
+        .map(|projected| projected.image)
+        .map_err(map_cache_error)
 }
 
 pub(crate) fn is_elf_file(path: &Path) -> bool {
@@ -560,18 +564,94 @@ pub(crate) fn target_loader(path: &Path) -> TargetLoader {
     }
 }
 
-/// The Mach-O image of a project, for the listings that print string
-/// values, or `None` when there is none to load. A file target is read only
-/// when its first bytes are a Mach-O magic; an ELF or unknown target is not
-/// read at all.
-pub(crate) fn load_macho_image_for_values(project_dir: &Path) -> Option<BinaryImage> {
-    match project_image_source(project_dir) {
-        Ok(Some(ProjectImageSource::File(path))) => match target_loader(&path) {
-            TargetLoader::MachO => load_image(path).ok(),
+/// What a project's string values are read through, once the target is
+/// open.
+enum OpenedValues {
+    /// An ELF object, read through its string reader.
+    Elf(damsel_elf::ElfStringReader),
+    /// A Mach-O file, read through the bytes of the strings asked for.
+    MachO(damsel_macho::MachoStringReader),
+    /// An image projected from a shared cache.
+    Image(BinaryImage),
+}
+
+/// Opens the target for string values, or `None` when there is none to
+/// open. The loader is chosen from the first bytes of a file target, so a
+/// file of another format is not read further. ELF values are read only
+/// when `elf` is set.
+fn open_values(source: &ProjectImageSource, elf: bool) -> Option<OpenedValues> {
+    match source {
+        ProjectImageSource::File(path) => match target_loader(path) {
+            TargetLoader::Elf if elf => damsel_elf::ElfStringReader::open(path)
+                .ok()
+                .map(OpenedValues::Elf),
+            TargetLoader::MachO => damsel_macho::MachoStringReader::open(path)
+                .ok()
+                .map(OpenedValues::MachO),
             TargetLoader::Elf | TargetLoader::Other => None,
         },
-        Ok(Some(ProjectImageSource::SharedCache { .. })) => load_project_image(project_dir).ok(),
-        _ => None,
+        ProjectImageSource::SharedCache { cache, selector } => {
+            load_shared_cache_image(cache, selector)
+                .ok()
+                .map(OpenedValues::Image)
+        }
+    }
+}
+
+fn is_image(opened: &Option<OpenedValues>) -> bool {
+    matches!(
+        opened,
+        Some(OpenedValues::MachO(_) | OpenedValues::Image(_))
+    )
+}
+
+/// The string values of a project's target, for the listings that print or
+/// search them. The target is opened when the first value is asked for and
+/// not before, so a listing that needs no value never reads it.
+pub(crate) struct StringValues {
+    source: Option<ProjectImageSource>,
+    elf: bool,
+    opened: std::cell::OnceCell<Option<OpenedValues>>,
+}
+
+impl StringValues {
+    /// Values of the target `source` names. ELF targets give values only
+    /// when `elf` is set.
+    pub(crate) fn new(source: Option<ProjectImageSource>, elf: bool) -> Self {
+        Self {
+            source,
+            elf,
+            opened: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The string of `len` bytes at `address`, with its terminator, or
+    /// `None` when the target has no such string or cannot be opened.
+    pub(crate) fn value(&self, address: u64, len: usize) -> Option<String> {
+        let len = len.saturating_add(1);
+        match self.opened().as_ref()? {
+            OpenedValues::Elf(reader) => reader.read_c_string(address, len),
+            OpenedValues::MachO(reader) => reader.read_c_string(address, len),
+            OpenedValues::Image(image) => image.read_c_string_at_address(address, len),
+        }
+    }
+
+    /// Whether the target gave a Mach-O or shared-cache image, or `None`
+    /// when no value has been asked for and the target is not open.
+    pub(crate) fn image_opened(&self) -> Option<bool> {
+        self.opened.get().map(is_image)
+    }
+
+    /// Whether the target gives a Mach-O or shared-cache image, opening it
+    /// if no value has been asked for. A Mach-O file whose headers the
+    /// reader serves is not read past them.
+    pub(crate) fn image_available(&self) -> bool {
+        is_image(self.opened())
+    }
+
+    fn opened(&self) -> &Option<OpenedValues> {
+        self.opened
+            .get_or_init(|| open_values(self.source.as_ref()?, self.elf))
     }
 }
 
@@ -1107,5 +1187,105 @@ mod target_read_tests {
                 "target_loader read {read} bytes of a {FILE_SIZE} byte {name} file"
             );
         }
+    }
+}
+
+/// Which reader `StringValues` opens for each kind of target, and when.
+#[cfg(test)]
+mod string_values_tests {
+    use super::*;
+
+    fn fixture(path: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("fixtures")
+            .join(path)
+    }
+
+    fn file_source(name: &str, bytes: &[u8]) -> (PathBuf, ProjectImageSource) {
+        let dir = std::env::temp_dir().join(format!(
+            "damsel-string-values-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("target");
+        std::fs::write(&path, bytes).unwrap();
+        (dir, ProjectImageSource::File(path))
+    }
+
+    #[test]
+    fn the_target_is_not_opened_before_the_first_value() {
+        let (dir, source) = file_source(
+            "lazy",
+            &std::fs::read(fixture("bin/arm64-symbolized")).unwrap(),
+        );
+        let values = StringValues::new(Some(source), true);
+        assert_eq!(values.image_opened(), None);
+        values.value(0, 4);
+        assert_eq!(values.image_opened(), Some(true));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_target_of_unknown_format_gives_no_values() {
+        let (dir, source) = file_source("unknown", &[0u8; 256]);
+        let values = StringValues::new(Some(source), true);
+        assert_eq!(values.value(0, 4), None);
+        assert_eq!(values.image_opened(), Some(false));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn no_target_gives_no_values() {
+        let values = StringValues::new(None, true);
+        assert_eq!(values.value(0, 4), None);
+        assert_eq!(values.image_opened(), Some(false));
+    }
+
+    #[test]
+    fn elf_values_are_read_only_when_asked_for() {
+        const TEXT: &[u8] = b"hello from damsel elf";
+        let object = damsel_elf::synth::shared_object();
+        // The object's virtual addresses are its file offsets.
+        let address = object
+            .windows(TEXT.len())
+            .position(|window| window == TEXT)
+            .expect("the string in the object") as u64;
+        let (dir, source) = file_source("elf", &object);
+        let without = StringValues::new(Some(source.clone()), false);
+        assert_eq!(without.value(address, TEXT.len()), None);
+        assert_eq!(without.image_opened(), Some(false));
+        // The ELF arm opens its reader, which is not an image.
+        let with = StringValues::new(Some(source), true);
+        assert_eq!(
+            with.value(address, TEXT.len()).as_deref(),
+            Some("hello from damsel elf")
+        );
+        assert_eq!(with.image_opened(), Some(false));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_shared_cache_projection_is_an_image() {
+        let source = ProjectImageSource::SharedCache {
+            cache: fixture("shared-cache-corpus/valid-single-arm64.cache"),
+            selector: "Foundation".to_string(),
+        };
+        let values = StringValues::new(Some(source), true);
+        assert_eq!(values.image_opened(), None);
+        values.value(0, 4);
+        assert_eq!(values.image_opened(), Some(true));
+    }
+
+    #[test]
+    fn a_missing_shared_cache_gives_no_values() {
+        let source = ProjectImageSource::SharedCache {
+            cache: fixture("shared-cache-corpus/no-such.cache"),
+            selector: "Foundation".to_string(),
+        };
+        let values = StringValues::new(Some(source), true);
+        assert_eq!(values.value(0, 4), None);
+        assert_eq!(values.image_opened(), Some(false));
     }
 }
