@@ -27,19 +27,20 @@ fn rename_steps(history: u64) -> u64 {
         conn.execute_batch("BEGIN").unwrap();
         let mut insert = conn
             .prepare(
-                "INSERT INTO events (actor, origin, kind, payload)
-                 VALUES ('alice', 'annotation', 'annotation_added', ?1)",
+                "INSERT INTO events (actor, origin, kind, payload, subject)
+                 VALUES ('alice', 'annotation', 'annotation_added', ?1, ?2)",
             )
             .unwrap();
         for i in 0..history {
+            let object = format!("function:{:#x}", 0x9000 + i);
             let payload = serde_json::json!({
                 "source_id": 1,
-                "object": format!("function:{:#x}", 0x9000 + i),
+                "object": object,
                 "kind": "comment",
                 "value": format!("note {i}"),
             })
             .to_string();
-            insert.execute([payload]).unwrap();
+            insert.execute([payload, object]).unwrap();
         }
         drop(insert);
         conn.execute_batch("COMMIT").unwrap();

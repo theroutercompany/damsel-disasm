@@ -15,6 +15,43 @@ use crate::project::AnalysisProjectMeta;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
 
+/// The statements that find the events a rename retires. Public for the
+/// tests that check their plans.
+#[doc(hidden)]
+pub const RETIRE_ADDED_SQL: &str = "SELECT seq, payload FROM events
+     WHERE kind = 'annotation_added' AND subject = ?1 AND seq <> ?2
+     ORDER BY seq";
+#[doc(hidden)]
+pub const RETIRE_ADDED_NULL_SQL: &str = "SELECT seq, payload FROM events
+     WHERE kind = 'annotation_added' AND subject IS NULL AND seq <> ?1
+     ORDER BY seq";
+#[doc(hidden)]
+pub const RETIRE_UNDONE_SQL: &str = "SELECT EXISTS (SELECT 1 FROM events
+     WHERE kind = 'annotation_undone' AND subject = ?1)";
+#[doc(hidden)]
+pub const RETIRE_UNDONE_NULL_SQL: &str = "SELECT payload FROM events
+     WHERE kind = 'annotation_undone' AND subject IS NULL";
+
+/// The filter of the read of the annotation facts. A literal, not a bound
+/// value, so that the partial index `facts_annotation` applies.
+const ANNOTATION_FACTS_FILTER: &str = "WHERE f.kind = 'annotation'";
+
+fn facts_sql(filter: &str) -> String {
+    format!(
+        "SELECT f.source_id, o.kind, o.key, f.kind, f.payload, f.confidence,
+                f.provenance_pass, f.analyzer_version
+         FROM facts f LEFT JOIN objects o ON o.object_id = f.object_id
+         {filter}
+         ORDER BY f.source_id, o.kind, o.key, f.kind, f.payload, f.analyzer_version"
+    )
+}
+
+/// The statement that reads the annotation facts (for the plan test).
+#[doc(hidden)]
+pub fn annotation_facts_sql() -> String {
+    facts_sql(ANNOTATION_FACTS_FILTER)
+}
+
 pub struct SqliteStore {
     conn: Connection,
 }
@@ -505,26 +542,34 @@ impl SqliteStore {
     /// `annotation_added` events of that object through the
     /// `events(kind, subject)` index and checks each for an
     /// `annotation_undone` event the same way, so the cost follows the
-    /// object's own history, not the project's.
+    /// object's own history, not the project's. Rows without a subject
+    /// (written by a build that did not know the column, or whose payload
+    /// is not the expected JSON) are read too, through the same index:
+    /// there are few of them.
     pub(crate) fn retire_rename_events_for(
         &self,
         object_id: &ObjectId,
         except_seq: i64,
     ) -> Result<(), StoreError> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT seq, payload FROM events
-             WHERE kind = 'annotation_added' AND subject = ?1 AND seq <> ?2
-             ORDER BY seq",
+        let read = |stmt: &mut rusqlite::CachedStatement<'_>,
+                    params: &[&dyn rusqlite::ToSql]|
+         -> Result<Vec<(i64, String)>, StoreError> {
+            Ok(stmt
+                .query_map(params, |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?)
+        };
+        let mut candidates = read(
+            &mut self.conn.prepare_cached(RETIRE_ADDED_SQL)?,
+            &[&object_id.as_str(), &except_seq],
         )?;
-        let candidates = stmt
-            .query_map(rusqlite::params![object_id.as_str(), except_seq], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut undone = self.conn.prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM events
-                            WHERE kind = 'annotation_undone' AND subject = ?1)",
-        )?;
+        candidates.extend(read(
+            &mut self.conn.prepare_cached(RETIRE_ADDED_NULL_SQL)?,
+            &[&except_seq],
+        )?);
+        candidates.sort_by_key(|(seq, _)| *seq);
+        let mut undone = self.conn.prepare_cached(RETIRE_UNDONE_SQL)?;
+        // Undone events without a subject, read when first needed.
+        let mut undone_unkeyed: Option<std::collections::BTreeSet<i64>> = None;
         for (seq, payload) in candidates {
             let is_rename = serde_json::from_str::<serde_json::Value>(&payload)
                 .ok()
@@ -536,6 +581,21 @@ impl SqliteStore {
                 continue;
             }
             if undone.query_row([seq.to_string()], |r| r.get::<_, bool>(0))? {
+                continue;
+            }
+            if undone_unkeyed.is_none() {
+                let mut stmt = self.conn.prepare_cached(RETIRE_UNDONE_NULL_SQL)?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                undone_unkeyed = Some(
+                    rows.iter()
+                        .filter_map(|payload| serde_json::from_str::<serde_json::Value>(payload).ok())
+                        .filter_map(|value| value.get("added_seq").and_then(|v| v.as_i64()))
+                        .collect(),
+                );
+            }
+            if undone_unkeyed.as_ref().is_some_and(|set| set.contains(&seq)) {
                 continue;
             }
             let retired = serde_json::json!({ "added_seq": seq }).to_string();
@@ -737,6 +797,9 @@ impl ProjectStore for SqliteStore {
         if kinds.is_empty() {
             return Ok(Vec::new());
         }
+        if kinds == [crate::annotations::ANNOTATION_FACT_KIND] {
+            return self.read_facts(ANNOTATION_FACTS_FILTER, rusqlite::params![]);
+        }
         let marks = vec!["?"; kinds.len()].join(", ");
         self.read_facts(
             &format!("WHERE f.kind IN ({marks})"),
@@ -899,13 +962,7 @@ impl SqliteStore {
         filter: &str,
         params: impl rusqlite::Params,
     ) -> Result<Vec<AnalysisFact>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT f.source_id, o.kind, o.key, f.kind, f.payload, f.confidence,
-                    f.provenance_pass, f.analyzer_version
-             FROM facts f LEFT JOIN objects o ON o.object_id = f.object_id
-             {filter}
-             ORDER BY f.source_id, o.kind, o.key, f.kind, f.payload, f.analyzer_version"
-        ))?;
+        let mut stmt = self.conn.prepare_cached(&facts_sql(filter))?;
         let mut rows = stmt.query(params)?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {

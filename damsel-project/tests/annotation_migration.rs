@@ -16,7 +16,7 @@ use support::{function, meta, project};
 /// lookup index, the previous schema version.
 fn downgrade(db: &std::path::Path) {
     let conn = Connection::open(db).unwrap();
-    conn.execute_batch("DROP INDEX IF EXISTS events_kind_subject").unwrap();
+    conn.execute_batch("DROP INDEX IF EXISTS events_kind_subject; DROP INDEX IF EXISTS facts_annotation").unwrap();
     let has_column: bool = conn
         .query_row(
             "SELECT EXISTS (SELECT 1 FROM pragma_table_info('events') WHERE name = 'subject')",

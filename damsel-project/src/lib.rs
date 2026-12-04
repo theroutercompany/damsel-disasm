@@ -41,6 +41,11 @@ pub use object::ObjectId;
 pub use project::{AnalysisProjectMeta, ProjectId, SCHEMA_VERSION};
 pub use snapshot::canonical_export;
 pub use source::AnalysisSourceKind;
+#[doc(hidden)]
+pub use store::sqlite::{
+    RETIRE_ADDED_NULL_SQL, RETIRE_ADDED_SQL, RETIRE_UNDONE_NULL_SQL, RETIRE_UNDONE_SQL,
+    annotation_facts_sql,
+};
 pub use store::{
     Create, ProjectStore, SourceRecord, StoreError, StoreHandle, TypedStore, is_project_store,
     open_store,

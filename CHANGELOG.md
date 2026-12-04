@@ -17,8 +17,12 @@ GitHub prerelease conventions:
   reads every annotation event of the project: the audit log gains a
   `subject` column and an index on `(kind, subject)` (project schema
   version 3; existing projects are migrated on open, and older builds
-  refuse a migrated project). `list_annotations` (and so `annotate
-  --list`) reads only the annotation facts.
+  refuse a migrated project). The same upgrade adds a partial index on
+  the annotation facts, so `list_annotations` (and so `annotate --list`)
+  finds them by that index and its cost no longer grows with the number of
+  other facts. After the upgrade the navigation index of each project is
+  rebuilt once, on its next use. A project whose file is read-only has to
+  be opened once with write access to be upgraded; the error says so.
 - `damsel disasm <project>` lists a function (`--function <place>`) or
   instructions from an address (`--at <place> --count N`) of a project,
   on Mach-O and on ELF (x86_64, arm64). A renamed function shows its new
