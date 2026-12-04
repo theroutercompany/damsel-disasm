@@ -454,15 +454,11 @@ pub(crate) fn load_project_image(project_dir: &Path) -> Result<BinaryImage, CliR
 }
 
 pub(crate) fn is_elf_file(path: &Path) -> bool {
-    std::fs::read(path)
-        .map(|bytes| bytes.len() >= 4 && bytes[0..4] == *b"\x7fELF")
-        .unwrap_or(false)
+    damsel_elf::looks_like_elf(path).unwrap_or(false)
 }
 
 pub(crate) fn looks_like_shared_cache(path: &Path) -> bool {
-    std::fs::read(path)
-        .map(|bytes| bytes.starts_with(b"dyld_v1"))
-        .unwrap_or(false)
+    damsel_macho::looks_like_shared_cache(path).unwrap_or(false)
 }
 
 /// The loader a target file needs, from its first bytes.
@@ -474,28 +470,30 @@ pub(crate) enum TargetLoader {
     Other,
 }
 
-/// Chooses the loader for a target file.
-#[allow(dead_code)]
+/// Chooses the loader for a target file by reading its first bytes, so that
+/// no caller reads a whole file only to have a loader refuse it.
 pub(crate) fn target_loader(path: &Path) -> TargetLoader {
-    const MACHO_MAGICS: [[u8; 4]; 8] = [
-        [0xfe, 0xed, 0xfa, 0xce],
-        [0xce, 0xfa, 0xed, 0xfe],
-        [0xfe, 0xed, 0xfa, 0xcf],
-        [0xcf, 0xfa, 0xed, 0xfe],
-        [0xca, 0xfe, 0xba, 0xbe],
-        [0xbe, 0xba, 0xfe, 0xca],
-        [0xca, 0xfe, 0xba, 0xbf],
-        [0xbf, 0xba, 0xfe, 0xca],
-    ];
-    match std::fs::read(path) {
-        Ok(bytes) if bytes.starts_with(b"\x7fELF") => TargetLoader::Elf,
-        Ok(bytes)
-            if bytes.len() >= 4
-                && MACHO_MAGICS.contains(&[bytes[0], bytes[1], bytes[2], bytes[3]]) =>
-        {
-            TargetLoader::MachO
-        }
-        _ => TargetLoader::Other,
+    if damsel_elf::looks_like_elf(path).unwrap_or(false) {
+        TargetLoader::Elf
+    } else if damsel_macho::looks_like_macho(path).unwrap_or(false) {
+        TargetLoader::MachO
+    } else {
+        TargetLoader::Other
+    }
+}
+
+/// The Mach-O image of a project, for the listings that print string
+/// values, or `None` when there is none to load. A file target is read only
+/// when its first bytes are a Mach-O magic; an ELF or unknown target is not
+/// read at all.
+pub(crate) fn load_macho_image_for_values(project_dir: &Path) -> Option<BinaryImage> {
+    match project_image_source(project_dir) {
+        Ok(Some(ProjectImageSource::File(path))) => match target_loader(&path) {
+            TargetLoader::MachO => load_image(path).ok(),
+            TargetLoader::Elf | TargetLoader::Other => None,
+        },
+        Ok(Some(ProjectImageSource::SharedCache { .. })) => load_project_image(project_dir).ok(),
+        _ => None,
     }
 }
 
