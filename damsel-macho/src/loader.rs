@@ -255,6 +255,28 @@ fn has_fat_magic(bytes: &[u8]) -> bool {
     )
 }
 
+/// The arm64 entries of a fat table in preference order: higher subtype
+/// rank first, then table order, as `(rank, index, subtype, (offset,
+/// size))`.
+pub(crate) fn arm64_candidates<Fat: FatArch>(arches: &[Fat]) -> Vec<(u8, usize, u32, (u64, u64))> {
+    let mut candidates = arches
+        .iter()
+        .enumerate()
+        .filter(|(_, arch)| arch.architecture() == object::Architecture::Aarch64)
+        .map(|(index, arch)| {
+            let subtype = arch.cpusubtype() & !CPU_SUBTYPE_MASK;
+            (
+                arm64_subtype_rank(subtype),
+                index,
+                subtype,
+                arch.file_range(),
+            )
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|(rank, index, _, _)| (std::cmp::Reverse(*rank), *index));
+    candidates
+}
+
 fn choose_fat_arch<Fat: FatArch>(arches: &[Fat], bytes: &[u8]) -> Result<SliceInfo> {
     let file_len = bytes.len() as u64;
     if arches.is_empty() {
@@ -263,23 +285,14 @@ fn choose_fat_arch<Fat: FatArch>(arches: &[Fat], bytes: &[u8]) -> Result<SliceIn
         ));
     }
 
-    // Candidates in preference order: higher subtype rank first, then
-    // table order. The first candidate that validates is the selection,
-    // and a (offset, size) range that failed is not parsed again, so the
-    // full check runs at most once for each distinct slice.
-    let mut candidates = arches
-        .iter()
-        .enumerate()
-        .filter(|(_, arch)| arch.architecture() == object::Architecture::Aarch64)
-        .map(|(index, arch)| {
-            let subtype = arch.cpusubtype() & !CPU_SUBTYPE_MASK;
-            (arm64_subtype_rank(subtype), index, subtype, arch.file_range())
-        })
-        .collect::<Vec<_>>();
+    let candidates = arm64_candidates(arches);
     if candidates.is_empty() {
         return Err(MachoError::MissingArm64SliceInUniversal);
     }
-    candidates.sort_by_key(|(rank, index, _, _)| (std::cmp::Reverse(*rank), *index));
+
+    // The first candidate that validates is the selection, and a (offset,
+    // size) range that failed is not parsed again, so the full check runs
+    // at most once for each distinct slice.
 
     let mut first_error: Option<MachoError> = None;
     let mut rejected_ranges = BTreeSet::<(u64, u64)>::new();
@@ -353,7 +366,7 @@ fn parse_mach(bytes: &[u8]) -> std::result::Result<Mach<'_>, String> {
 /// Walks the load commands the way goblin does (first `__TEXT` segment,
 /// first `LC_MAIN`). Anything goblin itself rejects before the entry
 /// computation is left for goblin to report.
-fn check_entry_point_arithmetic(bytes: &[u8]) -> std::result::Result<(), String> {
+pub(crate) fn check_entry_point_arithmetic(bytes: &[u8]) -> std::result::Result<(), String> {
     const LC_SEGMENT: u32 = 0x1;
     const LC_SEGMENT_64: u32 = 0x19;
     const LC_MAIN: u32 = 0x8000_0028;
@@ -423,7 +436,7 @@ fn check_entry_point_arithmetic(bytes: &[u8]) -> std::result::Result<(), String>
         })
 }
 
-fn validate_fat_slice_range(offset: u64, size: u64, file_len: u64) -> Result<()> {
+pub(crate) fn validate_fat_slice_range(offset: u64, size: u64, file_len: u64) -> Result<()> {
     if size == 0 {
         return Err(MachoError::MalformedFatBinary(
             "selected arm64 slice has zero size".to_string(),
@@ -483,7 +496,7 @@ fn arm64_subtype_rank(subtype: u32) -> u8 {
     }
 }
 
-fn map_selected_architecture(cputype: u32, cpusubtype: u32) -> Result<Architecture> {
+pub(crate) fn map_selected_architecture(cputype: u32, cpusubtype: u32) -> Result<Architecture> {
     let subtype = cpusubtype & !CPU_SUBTYPE_MASK;
     match (cputype, subtype) {
         (object::macho::CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E) => Ok(Architecture::Arm64e),
@@ -651,7 +664,11 @@ fn collect_sections<'a>(
 /// True when the segment named `segment_name` that holds `address` has
 /// no file bytes. A section whose segment is not found (an object file's
 /// one unnamed segment) is not judged here.
-fn segment_without_file_bytes(segment_name: &str, address: u64, segments: &[Segment]) -> bool {
+pub(crate) fn segment_without_file_bytes(
+    segment_name: &str,
+    address: u64,
+    segments: &[Segment],
+) -> bool {
     segments.iter().any(|segment| {
         segment.name == segment_name
             && segment.file_size == 0
@@ -664,7 +681,7 @@ fn segment_without_file_bytes(segment_name: &str, address: u64, segments: &[Segm
 /// VM size of a zerofill section at `address`: its declared size, cut at
 /// the end of the segment that holds `address`, and 0 outside every
 /// segment.
-fn zerofill_size(address: u64, size: u64, segments: &[Segment]) -> u64 {
+pub(crate) fn zerofill_size(address: u64, size: u64, segments: &[Segment]) -> u64 {
     segments
         .iter()
         .filter_map(|segment| {
@@ -677,7 +694,7 @@ fn zerofill_size(address: u64, size: u64, segments: &[Segment]) -> u64 {
         .unwrap_or(0)
 }
 
-fn clamped_file_size(file_offset: u64, file_size: u64, file_len: u64) -> u64 {
+pub(crate) fn clamped_file_size(file_offset: u64, file_size: u64, file_len: u64) -> u64 {
     if file_offset >= file_len {
         return 0;
     }
