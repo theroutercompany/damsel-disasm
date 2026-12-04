@@ -5,11 +5,11 @@
 //! `Punycode.cpp`. Its readings are compared with the snapshot of the Swift
 //! demangler it was ported from (the one in `symbolic-demangle` 12.18.3), not
 //! with newer Swift versions. Where that snapshot is known to print a wrong
-//! reading (effects next to a sending result, an unmangled suffix after
-//! function attributes) the reader gives no reading, and it gives no reading
-//! for every part of the grammar it does not carry. Time, stack, memory and
-//! output are bounded per name: every step, every level of nesting, every
-//! byte of node text and every byte of output is counted or capped, so a
+//! reading (an unmangled suffix after function attributes) the reader gives
+//! no reading, and it gives no reading for every part of the grammar it does
+//! not carry. Time, stack, memory and output are bounded per name: every
+//! step, every level of nesting, every byte of node text and every byte of
+//! output is counted or capped, so a
 //! hostile name ends in a [`Stop`] and never in a crash or a long wait.
 //!
 //! Stack. The reader recurses only where the Swift demangler does, and every

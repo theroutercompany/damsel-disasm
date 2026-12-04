@@ -718,47 +718,58 @@ impl<'t> Printer<'t> {
         if kind_at(self, start_index)? == Kind::ClangType {
             start_index = inc_usize(start_index);
         }
-        if kind_at(self, start_index)? == Kind::IsolatedAnyFunctionType {
-            self.pc(node, start_index, depth)?;
-            start_index = inc_usize(start_index);
-        }
-        if kind_at(self, start_index)? == Kind::GlobalActorFunctionType {
-            self.pc(node, start_index, depth)?;
-            start_index = inc_usize(start_index);
-        }
-        if kind_at(self, start_index)? == Kind::DifferentiableFunctionType {
-            let child = self.child_req(node, start_index)?;
-            diff_kind = u8::try_from(self.index(child)? & 0xFF).unwrap_or(0);
-            start_index = inc_usize(start_index);
-        }
-        if kind_at(self, start_index)? == Kind::SelfLifetimeDependence {
-            self.pc(node, start_index, depth)?;
-            start_index = inc_usize(start_index);
-        }
+        // The parser adds the annotations in one fixed order (lifetime
+        // dependence, global actor, isolated(any), sending result,
+        // differentiability, throws, concurrent, async) and the printer takes
+        // them in that order, each at most once. Isolation and lifetime
+        // attributes are printed as they are met; at most one of the three is
+        // printed, since the order of two is not known. Any other layout
+        // stops the walk short of the argument list and has no reading.
+        let mut rank = 0u8;
+        let mut attributes = 0u8;
         let mut thrown_error_node: N = None;
-        let k = kind_at(self, start_index)?;
-        if k == Kind::ThrowsAnnotation || k == Kind::TypedThrowsAnnotation {
-            thrown_error_node = self.child(node, start_index)?;
+        while start_index < arg_index {
+            self.meter.tick()?;
+            let this_kind = kind_at(self, start_index)?;
+            let this_rank = match this_kind {
+                Kind::SelfLifetimeDependence => 1,
+                Kind::GlobalActorFunctionType => 2,
+                Kind::IsolatedAnyFunctionType => 3,
+                Kind::SendingResultFunctionType => 4,
+                Kind::DifferentiableFunctionType => 5,
+                Kind::ThrowsAnnotation | Kind::TypedThrowsAnnotation => 6,
+                Kind::ConcurrentFunctionType => 7,
+                Kind::AsyncAnnotation => 8,
+                _ => break,
+            };
+            if this_rank <= rank {
+                break;
+            }
+            rank = this_rank;
+            match this_kind {
+                Kind::SelfLifetimeDependence
+                | Kind::GlobalActorFunctionType
+                | Kind::IsolatedAnyFunctionType => {
+                    attributes = attributes.saturating_add(1);
+                    if attributes > 1 {
+                        break;
+                    }
+                    self.pc(node, start_index, depth)?;
+                }
+                Kind::SendingResultFunctionType => has_sending_result = true,
+                Kind::DifferentiableFunctionType => {
+                    let child = self.child_req(node, start_index)?;
+                    diff_kind = u8::try_from(self.index(child)? & 0xFF).unwrap_or(0);
+                }
+                Kind::ThrowsAnnotation | Kind::TypedThrowsAnnotation => {
+                    thrown_error_node = self.child(node, start_index)?;
+                }
+                Kind::ConcurrentFunctionType => is_sendable = true,
+                _ => is_async = true,
+            }
             start_index = inc_usize(start_index);
         }
-        if kind_at(self, start_index)? == Kind::ConcurrentFunctionType {
-            start_index = inc_usize(start_index);
-            is_sendable = true;
-        }
-        if kind_at(self, start_index)? == Kind::AsyncAnnotation {
-            start_index = inc_usize(start_index);
-            is_async = true;
-        }
-        if kind_at(self, start_index)? == Kind::SendingResultFunctionType {
-            has_sending_result = true;
-            start_index = inc_usize(start_index);
-        }
-        // The parser adds the annotations in one order and the C++ printer checks
-        // them in another (a sending result is checked last, and the printer
-        // does not step over it), so effects next to a sending result are dropped
-        // from the text, and so are other annotations that come after it. Later
-        // Swift versions changed both sides. The reader prints a type only when
-        // every annotation was consumed, and gives no reading otherwise.
+        // Whatever is left is a combination that no rule here accounts for.
         if start_index != arg_index {
             return Err(Stop::Unsupported);
         }
