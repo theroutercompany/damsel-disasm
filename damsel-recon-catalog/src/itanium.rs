@@ -106,10 +106,13 @@ pub fn demangle_with(mangled: &str, limits: &Limits) -> Result<String, Stop> {
 /// never longer). It saturates at `usize::MAX`. On a stop it is what was
 /// written before the stop.
 ///
-/// A call given `Limits { steps: usage.steps, output_bytes:
-/// usage.output_bytes, ..}` and the same depth reads the same name to the
-/// same result with the same usage: the call charges the same steps and
-/// its text never outgrows the bytes written.
+/// After a call that returned text, a call given `Limits { steps:
+/// usage.steps, output_bytes: usage.output_bytes, ..}` and the same depth
+/// reads the same name to the same text with the same usage: it charges
+/// the same steps and its text never outgrows the bytes written. This
+/// does not hold after `Stop::Output`: the bytes written there can exceed
+/// the bound that was given, so they are a larger budget than the one
+/// that stopped the call.
 pub fn demangle_with_usage(mangled: &str, limits: &Limits) -> (Result<String, Stop>, Usage) {
     let (result, stats) = demangle_with_stats(mangled, limits);
     let usage = Usage {

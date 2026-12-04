@@ -13,7 +13,8 @@ pub struct Limits {
     pub steps: u32,
     /// Nesting depth of the reader.
     pub depth: u32,
-    /// Bytes of readable text.
+    /// Bytes of readable text. Whether a text of exactly this length is
+    /// still read is defined by each reader.
     pub output_bytes: usize,
 }
 
