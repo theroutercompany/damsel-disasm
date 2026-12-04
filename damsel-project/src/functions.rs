@@ -249,6 +249,20 @@ pub struct FunctionAt {
 /// opened once. Without an index each lookup reads the summaries from the
 /// facts, once, on first use. Both ways give the same answer; the doc of
 /// each lookup states the rule.
+///
+/// What the answers hold for:
+///
+/// - The lookups of one request are several reads, not one snapshot. A
+///   rename or a rebuild committed between two of them can mix project
+///   states in the answers of that request. The answers equal the facts
+///   for a project that does not change during the request.
+/// - A read error of the index is returned as an error, like
+///   [`list_functions`] does; it does not fall back to the facts. Only an
+///   index that is missing or does not match the project at
+///   [`FunctionLookup::open`] makes the lookups read the facts.
+/// - Facts written without an event leave the index fresh: the freshness
+///   key of the index is the project's event state, so such facts are not
+///   seen by an indexed lookup until the index is built again.
 pub struct FunctionLookup<'a> {
     store: &'a crate::StoreHandle,
     nav: Option<crate::nav::Nav>,
