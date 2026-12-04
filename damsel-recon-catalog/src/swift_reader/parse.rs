@@ -3983,4 +3983,25 @@ mod tests {
         let node = made.ok();
         assert_eq!(d.change_kind(node, Kind::Module), Err(Stop::Steps));
     }
+
+    /// A count that does not fit in an `int` is no number. The C++ wraps, and
+    /// reads the eleven digits below as 1,410,065,408.
+    #[test]
+    fn a_count_that_overflows_an_int_is_no_number() {
+        let mut d = demangler(DEFAULT_LIMITS);
+        d.text = b"10000000000";
+        assert_eq!(d.demangle_natural(), -1000);
+        let mut d = demangler(DEFAULT_LIMITS);
+        d.text = b"2147483647x";
+        assert_eq!(d.demangle_natural(), 2_147_483_647);
+    }
+
+    /// Byte 0xFF cannot occur in a `&str`; a raw byte reader refuses it
+    /// without recursing.
+    #[test]
+    fn the_skipped_byte_is_refused() {
+        let mut d = demangler(DEFAULT_LIMITS);
+        d.text = &[0xFF; 3];
+        assert_eq!(d.demangle_operator(), Err(Stop::Unsupported));
+    }
 }

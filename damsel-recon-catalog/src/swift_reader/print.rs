@@ -5119,4 +5119,27 @@ mod tests {
         assert_eq!(printer.print_root(Some(thunk)), Err(Stop::Malformed));
         Ok(())
     }
+
+    /// Kinds that the `$s` parser never makes are not printed.
+    #[test]
+    fn kinds_the_parser_never_makes_are_unsupported() -> Result<(), Stop> {
+        for kind in [
+            Kind::DeclContext,
+            Kind::VTableAttribute,
+            Kind::AssociatedType,
+        ] {
+            let mut tree = Tree::default();
+            let node = tree.push(kind, Payload::None)?;
+            let child = tree.push(Kind::Identifier, Payload::Text("a".to_owned()))?;
+            tree.add_child(node, child)?;
+            let mut printer =
+                Printer::new(&tree, Options::complete(), Meter::new(DEFAULT_LIMITS), 4096);
+            assert_eq!(
+                printer.print_root(Some(node)),
+                Err(Stop::Unsupported),
+                "{kind:?}"
+            );
+        }
+        Ok(())
+    }
 }
