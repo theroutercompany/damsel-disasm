@@ -1143,8 +1143,8 @@ async fn project_pseudocode(
 /// adds the annotations the lift names calls by, and the check's lift of
 /// the plain instructions can differ from the lift of the annotated ones
 /// (an object file's unapplied relocation changes what is a branch), so
-/// the check's decode does not stand in for it. Neither builds the tables
-/// of the image.
+/// the check's decode does not stand in for it. Both read the tables of the
+/// image, which the first request on it builds.
 fn project_macho_pseudocode(
     image: &image::MachoImage,
     project_id: &str,
@@ -1531,12 +1531,14 @@ fn decode_macho_function(
 /// A Mach-O function that decodes and is inside the limits: the decode of
 /// the size check and what the check lifted from it.
 ///
-/// The check decodes at most one instruction past the limit. A decode that
-/// is inside the limits therefore stopped where the function's window ends,
-/// not at the cap: it is the decode of the whole window, the same
-/// instructions the routes decode without a cap. So a route that lifts a
-/// function without annotations reads them here and does not decode and lift
-/// the function a second time.
+/// The check decodes at most one instruction past the limit. The decoder
+/// does not stop at a word it cannot decode (it records the word and goes
+/// on), so it returns fewer instructions than the cap only where the
+/// function's window ends. A decode inside the limits is therefore the
+/// decode of the whole window: the instructions the routes decode without a
+/// cap, from the same bytes. A route that lifts a function without
+/// annotations reads them here and does not decode and lift the function a
+/// second time.
 struct CheckedFunction {
     instructions: Vec<damsel_core::DecodedInstruction>,
     /// The lift of `instructions` for the architecture of the image, as

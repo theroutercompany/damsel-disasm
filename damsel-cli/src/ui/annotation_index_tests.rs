@@ -252,3 +252,38 @@ fn each_image_builds_its_own_index_once() {
         .sum();
     assert_eq!(builds, 2);
 }
+
+/// The server runs its routes on one thread today. If it ran them on several,
+/// requests that ask for the tables of one image at once build them once and
+/// all read the same tables.
+#[test]
+fn requests_that_overlap_build_the_index_once() {
+    fn send_and_sync<T: Send + Sync>() {}
+    send_and_sync::<ServedImage>();
+
+    let image = Arc::new(
+        ServedImage::from_bytes(MACHO.to_string(), fixture(MACHO)).expect("load the fixture"),
+    );
+    let threads = 8;
+    let start = Arc::new(std::sync::Barrier::new(threads));
+    let requests: Vec<_> = (0..threads)
+        .map(|_| {
+            let (image, start) = (Arc::clone(&image), Arc::clone(&start));
+            std::thread::spawn(move || {
+                let ServedImage::MachO(macho) = &*image else {
+                    panic!("a Mach-O image");
+                };
+                start.wait();
+                let before = annotation_index_builds();
+                let tables = macho.tables() as *const damsel_macho::AnnotationTables as usize;
+                (annotation_index_builds() - before, tables)
+            })
+        })
+        .collect();
+    let answers: Vec<(u64, usize)> = requests
+        .into_iter()
+        .map(|request| request.join().expect("request"))
+        .collect();
+    assert_eq!(answers.iter().map(|(builds, _)| builds).sum::<u64>(), 1);
+    assert!(answers.iter().all(|(_, tables)| *tables == answers[0].1));
+}

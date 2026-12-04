@@ -304,8 +304,8 @@ impl ProjectImages {
     }
 
     fn drop_over_bounds(&self, kept: &mut Vec<KeptImage>) {
-        // The new image is inside the byte bound by its file, so a new
-        // image is never dropped: the tables of an image are built later.
+        // A new image is inside the byte bound by its file and has no
+        // tables yet, so it is not the one that goes.
         while kept.len() > self.limits.images
             || kept.iter().map(KeptImage::counted_bytes).sum::<usize>() > self.limits.bytes
         {
