@@ -16,7 +16,13 @@ GitHub prerelease conventions:
   name as the label and as the target of calls and branches; a comment
   on an address is printed before its instruction and is `comment` in
   the JSON rows, with `label`. `--no-annotations` gives the plain
-  listing. `disasm <file>` is unchanged.
+  listing. `disasm <file>` is unchanged. `--at` without `--count` lists
+  to the end of the function that holds the place, else 256
+  instructions, and says why it stopped (a last `; stopped ...` line;
+  `stopped` in JSON); `--count` takes 1 to 1000000. On x86_64 the
+  encoding column and the JSON `bytes` give the instruction's bytes.
+  `explain` shows renamed names, and refuses an address that is not the
+  start of an instruction.
 - `damsel hexdump <project> <place> [--len N]`: rows of 16 bytes (address,
   hex, text) read through the target's sections or segments; `--len`
   defaults to 256 and is at most 65,536; a run past the end of its

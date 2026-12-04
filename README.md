@@ -79,7 +79,7 @@ damsel observe check              # Tracing tools installed, kernel settings,
 damsel info|sections|symbols|imports|relocs|dyld|slices|objc <binary>
 damsel disasm <binary> --symbol _main [--analysis] [--show-values]
 damsel disasm <project> --function main_entry   # A project's function, with its renames and comments
-damsel disasm <project> --at 0x1f00 --count 8   # Instructions from a place of a project (Mach-O and ELF)
+damsel disasm <project> --at 0x1f00 --count 8   # Instructions from a place of a project (Mach-O and ELF); without --count: to the end of its function, else 256
 damsel hexdump <project> main_entry+0x10 --len 64   # Bytes at a place: hex and text
 damsel explain <project> 0x1f58   # One instruction: operands, class, target, function, references
 damsel cache <subcommand> <cache> # 17 shared-cache subcommands
