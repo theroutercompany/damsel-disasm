@@ -31,13 +31,17 @@ public enum InstructionCopyFormat: String, CaseIterable, Sendable {
 
 public enum CopyFormatter {
     /// The bytes of each row as they lie in memory, or nil when they are
-    /// not known. A row carries its instruction word, which gives the
-    /// bytes only where every instruction is one little-endian 32-bit
-    /// word: on arm64 and arm64e. Other architectures need a byte field
-    /// from the server.
+    /// not known. On arm64 and arm64e every instruction is one
+    /// little-endian 32-bit word, and the row's word gives its bytes.
+    /// Elsewhere (x86_64) a row has no word, and each row needs the
+    /// `bytes` that the server sends with it.
     public static func bytesPerRow(for rows: [InstructionRow], architecture: String?) -> [[UInt8]]? {
-        guard let architecture, architecture.lowercased().hasPrefix("arm64"), !rows.isEmpty else {
+        guard !rows.isEmpty else {
             return nil
+        }
+        guard let architecture, architecture.lowercased().hasPrefix("arm64") else {
+            let bytes = rows.compactMap(\.bytes)
+            return bytes.count == rows.count ? bytes : nil
         }
         var result: [[UInt8]] = []
         for row in rows {
@@ -79,7 +83,7 @@ public enum CopyFormatter {
         }
     }
 
-    private static func hex(_ byte: UInt8) -> String {
+    static func hex(_ byte: UInt8) -> String {
         let text = String(byte, radix: 16)
         return byte < 0x10 ? "0" + text : text
     }

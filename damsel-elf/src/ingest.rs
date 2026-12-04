@@ -108,6 +108,18 @@ pub fn ingest_elf_image(
         }
     }
 
+    // The undefined symbols of an object file that its relocations name →
+    // import facts, with the slot that calls to them go to.
+    for external in &image.externals {
+        let object = ObjectId::new("import", &external.name);
+        let payload = format!(
+            "dylib=<external>|lazy=0|weak={}|address={:#x}",
+            u8::from(external.weak),
+            external.address
+        );
+        emit!(Some(object), "import", payload);
+    }
+
     // Dynamic relocations → binding facts (PLT/GOT; Wave 5B.6).
     for relocation in &image.relocations {
         let payload = match &relocation.symbol {
@@ -148,10 +160,20 @@ pub fn ingest_elf_image(
         .iter()
         .find(|s| s.name == ".eh_frame");
     let mut problems = image.problems.clone();
+    // In an object file, an FDE whose start relocation was not applied
+    // holds a placeholder start; one outside the code describes no
+    // function.
+    let code = image.executable_ranges();
+    let in_code = |address: u64| {
+        !image.is_relocatable
+            || code
+                .iter()
+                .any(|(start, end)| address >= *start && address < *end)
+    };
     if let Some(section) = eh_section {
         if let Some(bytes) = image.read_at_vaddr(section.address, section.size as usize) {
             let (fdes, skipped) = crate::eh_frame::parse_eh_frame_counted(bytes, section.address);
-            for fde in fdes {
+            for fde in fdes.into_iter().filter(|fde| in_code(fde.start)) {
                 let object = ObjectId::new("function", format!("{:#x}", fde.start));
                 let payload = format!("eh_frame|{:#x}-{:#x}", fde.start, fde.end);
                 emit!(Some(object), "seed", payload);

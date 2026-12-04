@@ -18,6 +18,7 @@ if (inPage) {
       state.notes = new Map();
       state.functions = [];
       forgetStrings();
+      forgetCalls();
       forgetImage();
       restorePlace().catch(() => forgetImage());
     }
@@ -94,7 +95,6 @@ const state = {
   lastFileName: null,
   disasm: null,
   selectedInstructionIndex: 0,
-  symbolLookupTimer: null,
   // The `detail` of the last click on the run button that was acted on.
   lastRunClickCount: null,
   // The File behind `imageId`, kept so that it can be loaded again.
@@ -124,7 +124,9 @@ const elements = !inPage ? {} : {
   banner: document.getElementById("banner"),
   sectionSelect: document.getElementById("section-select"),
   symbolInput: document.getElementById("symbol-input"),
+  symbolSuggest: document.getElementById("symbol-suggest"),
   symbolSuggestions: document.getElementById("symbol-suggestions"),
+  symbolCount: document.getElementById("symbol-count"),
   addressInput: document.getElementById("address-input"),
   fromInput: document.getElementById("from-input"),
   toInput: document.getElementById("to-input"),
@@ -157,6 +159,12 @@ const elements = !inPage ? {} : {
   bookmarkSection: document.getElementById("bookmark-section"),
   bookmarkList: document.getElementById("bookmark-list"),
   shortcutOverlay: document.getElementById("shortcut-overlay"),
+  paletteOverlay: document.getElementById("palette-overlay"),
+  palettePanel: document.getElementById("palette-panel"),
+  paletteInput: document.getElementById("palette-input"),
+  paletteList: document.getElementById("palette-list"),
+  paletteStatus: document.getElementById("palette-status"),
+  paletteButton: document.getElementById("palette-button"),
   copyMenu: document.getElementById("copy-menu"),
   filterInput: document.getElementById("filter-input"),
   filterCount: document.getElementById("filter-count"),
@@ -174,7 +182,9 @@ const elements = !inPage ? {} : {
   gotoOverlay: document.getElementById("goto-overlay"),
   gotoForm: document.getElementById("goto-form"),
   gotoInput: document.getElementById("goto-input"),
+  gotoSuggest: document.getElementById("goto-suggest"),
   gotoSuggestions: document.getElementById("goto-suggestions"),
+  gotoCount: document.getElementById("goto-count"),
   gotoMessage: document.getElementById("goto-message"),
   noteOverlay: document.getElementById("note-overlay"),
   noteForm: document.getElementById("note-form"),
@@ -202,6 +212,31 @@ const elements = !inPage ? {} : {
   stringsList: document.getElementById("strings-list"),
   stringsMore: document.getElementById("strings-more"),
   stringsFirst: document.getElementById("strings-first"),
+  callsButton: document.getElementById("calls-button"),
+  callsSection: document.getElementById("calls-section"),
+  callsClose: document.getElementById("calls-close"),
+  callsTarget: document.getElementById("calls-target"),
+  callsCallers: document.getElementById("calls-callers"),
+  callsCallees: document.getElementById("calls-callees"),
+  callsMessage: document.getElementById("calls-message"),
+  callsPanel: document.getElementById("calls-panel"),
+  callsTree: document.getElementById("calls-tree"),
+  shell: document.querySelector(".shell"),
+  graphButton: document.getElementById("graph-button"),
+  graphOverlay: document.getElementById("graph-overlay"),
+  graphPanel: document.getElementById("graph-panel"),
+  graphTitle: document.getElementById("graph-title"),
+  graphStatus: document.getElementById("graph-status"),
+  graphAnnounce: document.getElementById("graph-announce"),
+  graphStage: document.getElementById("graph-stage"),
+  graphList: document.getElementById("graph-list"),
+  graphRetry: document.getElementById("graph-retry"),
+  graphClose: document.getElementById("graph-close"),
+  graphLegend: document.getElementById("graph-legend"),
+  graphZoomIn: document.getElementById("graph-zoom-in"),
+  graphZoomOut: document.getElementById("graph-zoom-out"),
+  graphReset: document.getElementById("graph-reset"),
+  graphFit: document.getElementById("graph-fit"),
 };
 
 function currentTargetKind() {
@@ -225,6 +260,7 @@ function syncWorkbenchState() {
   const selectedInstruction = state.disasm?.instructions?.[state.selectedInstructionIndex];
   elements.body.dataset.hasImage = state.imageId ? "true" : "false";
   elements.body.dataset.hasSelection = selectedInstruction ? "true" : "false";
+  syncMinimap();
 }
 
 // What the run button shows and does in a workbench phase, and whether the
@@ -269,6 +305,7 @@ function setWorkbenchPhase(phase) {
 // phase of each request that starts, and "idle" when the current one ends.
 function createRequestSlot(onPhase) {
   let current = null;
+  let currentPhase = null;
   return {
     // Run `work(request)` as the current request; `request` is its
     // AbortController. A request still in flight is aborted first, so
@@ -278,12 +315,14 @@ function createRequestSlot(onPhase) {
       current?.abort();
       const request = new AbortController();
       current = request;
+      currentPhase = phase;
       try {
         onPhase(phase);
         return await work(request);
       } finally {
         if (current === request) {
           current = null;
+          currentPhase = null;
           onPhase("idle");
         }
       }
@@ -291,6 +330,22 @@ function createRequestSlot(onPhase) {
     // The browser drops the request. The server is not told and may finish it.
     cancel() {
       current?.abort();
+    },
+    // The request in flight is dropped without a word when it is of `phase`
+    // (a decode that a place in the listing has superseded): it stops
+    // counting as the request the page waits for, so that nothing says it
+    // was cancelled, and the phase is "idle" at once. True if one was
+    // dropped.
+    drop(phase) {
+      if (current === null || currentPhase !== phase) {
+        return false;
+      }
+      const request = current;
+      current = null;
+      currentPhase = null;
+      request.abort();
+      onPhase("idle");
+      return true;
     },
     // False once a newer request has replaced `request`, or it has ended.
     isCurrent(request) {
@@ -321,6 +376,8 @@ function pulseSurface(node) {
 
 function updateFileSummary() {
   elements.stringsButton.hidden = state.project === null;
+  elements.callsButton.hidden = state.project === null;
+  syncMinimap();
   const label = elements.fileSummary.querySelector(".summary-label");
   const value = elements.fileSummary.querySelector(".summary-value");
 
@@ -622,10 +679,17 @@ function forgetImage() {
   state.recent = [];
   state.bookmarks = [];
   state.highlight = null;
+  // The names held are those of the file that goes.
+  suggest.symbol?.clear();
+  suggest.goto?.clear();
+  resetPalette();
   closeXrefs();
+  forgetCalls();
+  forgetGraph();
   previews.clear();
   hidePreview();
   forgetSession(pageStorage("sessionStorage"));
+  forgetMinimap();
   populateSections();
   updateFileSummary();
   renderDisasm();
@@ -648,8 +712,15 @@ function adoptImage(image) {
   state.recent = loadRecent(pageStorage("localStorage"), state.fileName);
   state.bookmarks = loadBookmarks(pageStorage("localStorage"), state.fileName);
   state.highlight = null;
+  // The names held are those of the file that goes.
+  suggest.symbol?.clear();
+  suggest.goto?.clear();
+  resetPalette();
   closeXrefs();
+  forgetCalls();
+  forgetGraph();
   previews.clear();
+  forgetMinimap();
   populateSections();
   updateFileSummary();
   renderRecent();
@@ -667,32 +738,320 @@ function populateSections() {
   }
 }
 
-async function fetchSymbolSuggestions(
-  input = elements.symbolInput,
-  list = elements.symbolSuggestions,
-) {
-  if (!state.imageId || !input.value.trim()) {
-    list.innerHTML = "";
-    return;
-  }
+// --- The ranked symbol search.
 
-  const query = new URLSearchParams({
-    q: input.value.trim(),
-    limit: "20",
+// Rows of one answer, and the wait after a key before the server is asked.
+const SYMBOL_SEARCH_LIMIT = 50;
+const SYMBOL_SEARCH_DELAY = 180;
+
+// `name` cut into the parts a search matched and the parts between them:
+// `[{ text, marked }]`, in order, which join to `name`. `ranges` are the
+// server's `[start, end)` pairs, counted in characters (Unicode scalar
+// values), not in UTF-16 code units. A pair that is malformed, empty, past
+// the end of the name or that starts before the end of the pair before it
+// is ignored.
+function matchParts(name, ranges) {
+  if (typeof name !== "string" || name === "") {
+    return [];
+  }
+  const characters = Array.from(name);
+  const parts = [];
+  const add = (from, to, marked) => {
+    if (to <= from) {
+      return;
+    }
+    const text = characters.slice(from, to).join("");
+    const last = parts[parts.length - 1];
+    if (last !== undefined && last.marked === marked) {
+      last.text += text;
+    } else {
+      parts.push({ text, marked });
+    }
+  };
+  let done = 0;
+  for (const range of Array.isArray(ranges) ? ranges : []) {
+    if (!Array.isArray(range) || range.length !== 2) {
+      continue;
+    }
+    const [start, end] = range;
+    if (
+      !Number.isInteger(start) ||
+      !Number.isInteger(end) ||
+      start < done ||
+      end <= start ||
+      end > characters.length
+    ) {
+      continue;
+    }
+    add(done, start, false);
+    add(start, end, true);
+    done = end;
+  }
+  add(done, characters.length, false);
+  return parts;
+}
+
+// The request for the symbols of image `imageId` that `query` is a
+// subsequence of, best first.
+function symbolSearchRequest(imageId, query, limit = SYMBOL_SEARCH_LIMIT) {
+  const params = new URLSearchParams({
+    q: String(query).trim(),
+    mode: "fuzzy",
+    limit: String(limit),
   });
-  const response = await apiFetch(`/api/images/${state.imageId}/symbols?${query.toString()}`);
-  if (!response.ok) {
-    return;
-  }
+  return `/api/images/${encodeURIComponent(imageId)}/symbols?${params}`;
+}
 
-  const payload = await response.json();
-  list.innerHTML = "";
-  for (const symbol of payload.symbols || []) {
-    const option = document.createElement("option");
-    option.value = symbol;
-    list.append(option);
+// The answer to `symbolSearchRequest` as the page holds it: `{ rows: [{
+// name, ranges }], total, truncated }`, the rows in the server's order.
+// `total` is how many names match in all, `truncated` that the server did
+// not match every name of the file. Null for anything else.
+function symbolSearchAnswer(payload) {
+  if (payload === null || typeof payload !== "object" || !Array.isArray(payload.symbols)) {
+    return null;
+  }
+  const rows = [];
+  for (const symbol of payload.symbols) {
+    const name = symbol !== null && typeof symbol === "object" ? symbol.name : null;
+    if (typeof name === "string" && name !== "") {
+      rows.push({ name, ranges: Array.isArray(symbol.ranges) ? symbol.ranges : [] });
+    }
+  }
+  const total =
+    Number.isInteger(payload.total) && payload.total >= rows.length ? payload.total : rows.length;
+  return { rows, total, truncated: payload.truncated === true };
+}
+
+// The line under the list: how many names match, and what is left out.
+function symbolCountText(answer) {
+  if (answer === null || typeof answer !== "object" || !Array.isArray(answer.rows)) {
+    return "";
+  }
+  const shown = answer.rows.length;
+  const total = answer.total;
+  let text;
+  if (total === 0) {
+    text = "No name matches.";
+  } else if (shown < total) {
+    text = `The best ${shown} of ${total} names that match.`;
+  } else {
+    text = total === 1 ? "1 name matches." : `${total} names match.`;
+  }
+  return answer.truncated ? `${text} Not every name of the file was searched.` : text;
+}
+
+// The row a key moves to in a list of `count` suggestions from row `at`,
+// or null for a key that is the field's own (Home and End move the caret).
+function suggestStep(count, at, key) {
+  return ["ArrowDown", "ArrowUp", "PageDown", "PageUp"].includes(key)
+    ? stringsStep(count, at, key)
+    : null;
+}
+
+// The search behind one field. `type(text)` is called for each change of
+// the field: the server is asked through `ask(query, signal)` once no key
+// has come for `delay` ms, and `show(answer, query)` is told the answer
+// only if nothing was typed meanwhile; a request still in flight is given
+// up. An empty query, a failure and an `ask` with no answer show null.
+// `cancel()` gives up the wait and the request and shows nothing.
+function createSymbolSearch({
+  ask,
+  show,
+  delay = SYMBOL_SEARCH_DELAY,
+  timers = { set: (work, ms) => setTimeout(work, ms), clear: (id) => clearTimeout(id) },
+}) {
+  let sequence = 0;
+  let timer = null;
+  let request = null;
+  const drop = () => {
+    sequence += 1;
+    if (timer !== null) {
+      timers.clear(timer);
+      timer = null;
+    }
+    request?.abort();
+    request = null;
+  };
+  return {
+    type(text) {
+      drop();
+      const query = typeof text === "string" ? text.trim() : "";
+      if (query === "") {
+        show(null, "");
+        return;
+      }
+      const mine = sequence;
+      timer = timers.set(async () => {
+        timer = null;
+        const controller = new AbortController();
+        request = controller;
+        let answer = null;
+        try {
+          answer = (await ask(query, controller.signal)) ?? null;
+        } catch (error) {
+          answer = null;
+        }
+        if (mine !== sequence) {
+          return;
+        }
+        request = null;
+        show(answer, query);
+      }, delay);
+    },
+    cancel: drop,
+  };
+}
+
+// The ranked symbols of the loaded file for `query`, or null when the file
+// was replaced while the answer came or the server refused.
+async function askSymbols(query, signal, limit = SYMBOL_SEARCH_LIMIT) {
+  const imageId = state.imageId;
+  if (!imageId) {
+    return null;
+  }
+  const response = await apiFetch(symbolSearchRequest(imageId, query, limit), { signal });
+  if (!response.ok) {
+    return null;
+  }
+  const answer = symbolSearchAnswer(await response.json());
+  return imageId === state.imageId ? answer : null;
+}
+
+// `name` into `node`, the matched characters in <mark>. The name is the
+// file's own text: it goes in as text nodes, never as markup.
+function appendMatchParts(node, name, ranges) {
+  for (const part of matchParts(name, ranges)) {
+    const text = document.createTextNode(part.text);
+    if (part.marked) {
+      const mark = document.createElement("mark");
+      mark.className = "suggest-match";
+      mark.append(text);
+      node.append(mark);
+    } else {
+      node.append(text);
+    }
   }
 }
+
+// The list of suggestions under the text field `input`: `box` holds the
+// `list` of rows and the `count` line. The keys are those of a native
+// suggestion list: the arrows and page keys choose a row, Enter puts the
+// chosen name into the field, Escape closes the list. `wanted(text)` says
+// whether the text is a name to search for; `onPick` is told of a choice.
+function createSuggestBox({ input, box, list, count, wanted = () => true, onPick = () => {} }) {
+  let rows = [];
+  let active = null;
+  const rowId = (index) => `${list.id}-${index}`;
+  const setActive = (index) => {
+    if (active !== null) {
+      list.children[active]?.setAttribute("aria-selected", "false");
+    }
+    active = index;
+    const row = index === null ? null : list.children[index];
+    if (row) {
+      row.setAttribute("aria-selected", "true");
+      row.scrollIntoView({ block: "nearest" });
+      input.setAttribute("aria-activedescendant", row.id);
+    } else {
+      input.removeAttribute("aria-activedescendant");
+    }
+  };
+  const setOpen = (open) => {
+    box.hidden = !open;
+    input.setAttribute("aria-expanded", String(open && rows.length > 0));
+    if (!open) {
+      setActive(null);
+    }
+  };
+  const show = (answer) => {
+    setActive(null);
+    rows = answer === null ? [] : answer.rows;
+    list.replaceChildren(
+      ...rows.map((row, index) => {
+        const item = document.createElement("li");
+        item.id = rowId(index);
+        item.className = "suggest-row mono";
+        item.setAttribute("role", "option");
+        item.setAttribute("aria-selected", "false");
+        appendMatchParts(item, row.name, row.ranges);
+        return item;
+      }),
+    );
+    list.hidden = rows.length === 0;
+    list.scrollTop = 0;
+    count.textContent = symbolCountText(answer);
+    // An answer for a field the user has left is held but not opened.
+    setOpen(answer !== null && document.activeElement === input);
+  };
+  const search = createSymbolSearch({ ask: askSymbols, show });
+  const clear = () => {
+    search.cancel();
+    show(null);
+  };
+  const pick = (index) => {
+    const row = rows[index];
+    if (row === undefined) {
+      return;
+    }
+    input.value = row.name;
+    clear();
+    onPick(row.name);
+  };
+  input.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+    if (event.key === "Escape") {
+      if (!box.hidden) {
+        // One press closes one layer: the list, not what is under it.
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(false);
+      }
+      return;
+    }
+    if (event.key === "Enter") {
+      if (!box.hidden && active !== null) {
+        event.preventDefault();
+        pick(active);
+      }
+      return;
+    }
+    if (box.hidden) {
+      // The arrows bring back a list that Escape closed.
+      if (rows.length > 0 && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+        event.preventDefault();
+        setOpen(true);
+      }
+      return;
+    }
+    const next = suggestStep(rows.length, active, event.key);
+    if (next !== null) {
+      event.preventDefault();
+      setActive(next);
+    }
+  });
+  input.addEventListener("blur", () => setOpen(false));
+  // A press in the list must not take the focus from the field.
+  box.addEventListener("mousedown", (event) => event.preventDefault());
+  list.addEventListener("click", (event) => {
+    const item = event.target instanceof Element ? event.target.closest(".suggest-row") : null;
+    const index = item === null ? -1 : Array.prototype.indexOf.call(list.children, item);
+    if (index >= 0) {
+      pick(index);
+    }
+  });
+  return {
+    // The field changed.
+    type() {
+      search.type(wanted(input.value) ? input.value : "");
+    },
+    clear,
+  };
+}
+
+// The suggestion lists of the symbol field and of the go-to box.
+const suggest = { symbol: null, goto: null };
 
 async function runDisasm() {
   const validation = validateInputs();
@@ -701,8 +1060,10 @@ async function runDisasm() {
     return false;
   }
 
-  const payload = await requests.run("decoding", (request) =>
-    exchange(
+  let sent = null;
+  const payload = await requests.run("decoding", (request) => {
+    sent = request;
+    return exchange(
       request,
       `/api/images/${state.imageId}/disasm`,
       {
@@ -713,9 +1074,11 @@ async function runDisasm() {
         body: JSON.stringify(buildDisasmRequest()),
       },
       { action: "disasm", fileName: state.fileName },
-    ),
-  );
-  if (payload === null) {
+    );
+  });
+  // An answer that was dropped or replaced while it came (a row of the
+  // listing was chosen since) must not replace the listing.
+  if (payload === null || sent?.signal.aborted) {
     return false;
   }
 
@@ -957,6 +1320,7 @@ function renderDisasm() {
     }
 
     const row = document.createElement("tr");
+    row.dataset.index = String(index);
     row.classList.toggle("is-selected", index === state.selectedInstructionIndex);
     row.classList.toggle("is-bookmarked", bookmarked.has(rowAddress));
     row.addEventListener("click", (event) => {
@@ -1074,10 +1438,12 @@ function renderInspector() {
       '<p class="inspector-empty">Select an instruction to inspect references and recovered values.</p>';
     renderHex();
     renderPseudocode();
+    followCalls();
     return;
   }
   renderHex();
   renderPseudocode();
+  followCalls();
 
   elements.inspectorTitle.textContent = `${instruction.mnemonic} · ${shownAddress(
     instruction.address,
@@ -1922,19 +2288,28 @@ function createNavigator(win, onLocation) {
   });
   return {
     current,
-    visit(address) {
+    // With `replace`, the place takes the entry the page is on instead of
+    // a new one: the steps of one drag make one entry.
+    visit(address, replace = false) {
       const place = normalAddress(address);
       const now = current();
       if (place === null || place === now) {
         return;
       }
       const url = win.location.pathname + win.location.search + formatLocationHash(place);
-      if (now === null) {
+      if (now === null || replace) {
         // The entry the page was opened with has no place yet.
         win.history.replaceState({ address: place }, "", url);
       } else {
         win.history.pushState({ address: place }, "", url);
       }
+    },
+    // A jump inside the listing, from the row `from` to the row `to`,
+    // with no decode: both are places, so that back returns to the row
+    // that was left and not to the decode before it.
+    hop(from, to) {
+      this.visit(from);
+      this.visit(to);
     },
     back: () => win.history.back(),
     forward: () => win.history.forward(),
@@ -2087,6 +2462,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   density: "comfortable",
   hex: false,
   pseudocode: false,
+  minimap: true,
 });
 
 // The stored fields that take one value of a list.
@@ -2104,7 +2480,7 @@ function loadSettings(storage) {
   if (stored === null || typeof stored !== "object" || Array.isArray(stored)) {
     return settings;
   }
-  for (const key of ["annotations", "valueFlow", "analysis", "hex", "pseudocode"]) {
+  for (const key of ["annotations", "valueFlow", "analysis", "hex", "pseudocode", "minimap"]) {
     if (typeof stored[key] === "boolean") {
       settings[key] = stored[key];
     }
@@ -2132,6 +2508,7 @@ function saveSettings(storage, settings) {
     density,
     hex,
     pseudocode,
+    minimap,
   } = settings;
   writeStored(storage, "damsel-settings", {
     annotations,
@@ -2144,6 +2521,7 @@ function saveSettings(storage, settings) {
     density,
     hex,
     pseudocode,
+    minimap,
   });
 }
 
@@ -2364,6 +2742,1235 @@ function hexView(payload, selection) {
   }
   return rows;
 }
+
+// --- The graph view: the model, the layout and the keys, as pure functions.
+
+// The most blocks the page draws. A function with more is shown as the list
+// of its blocks. The server itself answers up to 2048 blocks; a layered
+// drawing of more than a few hundred boxes is not one a reader can follow,
+// and the layout below would be slow on it.
+const GRAPH_MAX_BLOCKS = 300;
+// The most edges drawn, and the most extra points the layout may add for
+// edges that cross more than one layer (one per layer crossed). Past
+// either the list is shown: the layout would be slow and its picture one
+// of lines, not of blocks.
+const GRAPH_MAX_EDGES = 900;
+const GRAPH_MAX_DUMMIES = 2000;
+// What the page reads of an answer at all. The server never sends more than
+// 2048 blocks; an answer past either of these is not one of its own, and it
+// is neither drawn nor listed: no row is made from it.
+const GRAPH_HARD_BLOCKS = 4096;
+const GRAPH_HARD_EDGES = 16384;
+// The instructions a box shows; the rest of a long block is counted.
+const GRAPH_BLOCK_LINES = 12;
+// The characters of one instruction shown in a box.
+const GRAPH_LINE_CHARS = 48;
+const GRAPH_ZOOM = { min: 0.1, max: 4 };
+const GRAPH_PAN_STEP = 80;
+const GRAPH_SWEEPS = 12;
+// What the layout measures in, in pixels of the drawing: the width of a
+// character and the height of a line of the monospace text of a box (the
+// page passes the measured width), the padding of a box, the room between
+// boxes of a layer, between layers, and between the lines of edges that
+// run in the gap between two layers.
+const GRAPH_METRICS = {
+  char: 7.2,
+  line: 16,
+  pad: 8,
+  rule: 4,
+  minWidth: 104,
+  gapX: 28,
+  gapDummy: 14,
+  dummyWidth: 12,
+  margin: 24,
+  gapMin: 36,
+  laneEdge: 14,
+  laneStep: 8,
+  lanePad: 6,
+  laneRight: 22,
+  laneSpread: 10,
+};
+
+// A layout that the page does not make because it is too big.
+class GraphLimit extends Error {}
+
+// The model of a function's graph from the answer of the cfg routes
+// (`{ function, blocks, edges }`): `{ name, nodes, edges, outside, entry }`
+// or null if the answer holds no block. `nodes` are in address order, each
+// `{ id, address, statements, terminator }` with the address as "0x..." in
+// lower case for `id`. `entry` is the first block of the answer. `edges` are
+// `{ from, to, kind, at }` between nodes: the server's blocks do not start
+// at every jump target, so a target inside a block belongs to that block
+// (`at` keeps the address jumped to). A target before the first block, or
+// past the last, is outside the function and goes to `outside` as
+// `{ from, to, kind }` -- unless `instructions` (the rows of the listing)
+// show that the last block runs to it. Entries the page cannot use, and an
+// edge that repeats another, are left out.
+function graphModel(payload, instructions = null) {
+  if (!Array.isArray(payload?.blocks)) {
+    return null;
+  }
+  const edgeCount = Array.isArray(payload.edges) ? payload.edges.length : 0;
+  if (payload.blocks.length > GRAPH_HARD_BLOCKS || edgeCount > GRAPH_HARD_EDGES) {
+    return {
+      name: typeof payload.function === "string" ? payload.function : "",
+      nodes: [],
+      edges: [],
+      outside: [],
+      entry: null,
+      tooLarge: { blocks: payload.blocks.length, edges: edgeCount },
+    };
+  }
+  const found = new Map();
+  let entry = null;
+  for (const raw of payload.blocks) {
+    const id = normalAddress(raw?.address);
+    if (id === null || found.has(id)) {
+      continue;
+    }
+    found.set(id, {
+      id,
+      address: id,
+      statements: Number.isInteger(raw.statements) && raw.statements >= 0 ? raw.statements : 0,
+      terminator: typeof raw.terminator === "string" ? raw.terminator : "",
+    });
+    entry ??= id;
+  }
+  if (found.size === 0) {
+    return null;
+  }
+  const nodes = [...found.values()].sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
+  const starts = nodes.map((node) => BigInt(node.id));
+  const at = new Map(nodes.map((node, place) => [node.id, place]));
+  const last = starts.length - 1;
+  const extent = graphLastBlockEnd(instructions, nodes[last].id);
+  // The block that holds `address`, as an index, or -1 if it is outside.
+  const holder = (address) => {
+    if (address < starts[0] || (address >= starts[last] && (extent === null || address >= extent))) {
+      return -1;
+    }
+    let low = 0;
+    let high = last;
+    while (low < high) {
+      const middle = (low + high + 1) >> 1;
+      if (starts[middle] <= address) {
+        low = middle;
+      } else {
+        high = middle - 1;
+      }
+    }
+    return low;
+  };
+  const edges = [];
+  const outside = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(payload.edges) ? payload.edges : []) {
+    const from = normalAddress(raw?.from);
+    const target = normalAddress(raw?.to);
+    if (from === null || target === null || !found.has(from)) {
+      continue;
+    }
+    const kind = typeof raw.kind === "string" && raw.kind !== "" ? raw.kind : "branch";
+    const index = at.has(target) ? at.get(target) : holder(BigInt(target));
+    const key = `${from}>${index < 0 ? target : nodes[index].id}`;
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    if (index < 0) {
+      outside.push({ from, to: target, kind });
+    } else {
+      edges.push({ from, to: nodes[index].id, kind, at: target });
+    }
+  }
+  return {
+    name: typeof payload.function === "string" ? payload.function : "",
+    nodes,
+    edges,
+    outside,
+    entry,
+  };
+}
+
+// True for the mnemonic of an instruction after which no other of the
+// same block follows: a return, an unconditional jump, a trap.
+function graphEndsBlock(mnemonic) {
+  return typeof mnemonic === "string" && /^(?:ret[a-z]*|eret[a-z]*|jmp|b|br[a-z]*|hlt|ud2|int3)$/i.test(mnemonic);
+}
+
+// The address after the last instruction of the last block of a function,
+// from the rows of the listing: the block starts at `start` and runs to its
+// first return or jump, to the next symbol, or to the end of the listing.
+// Null if the listing has no row at `start`.
+function graphLastBlockEnd(instructions, start) {
+  if (!Array.isArray(instructions)) {
+    return null;
+  }
+  const first = instructions.findIndex((row) => normalAddress(row?.address) === start);
+  if (first < 0) {
+    return null;
+  }
+  let end = null;
+  for (let at = first; at < instructions.length; at += 1) {
+    const row = instructions[at];
+    const labelled =
+      Array.isArray(row?.labels) && row.labels.some((label) => typeof label === "string" && label !== "");
+    const address = addressBigInt(row?.address);
+    if ((at > first && labelled) || address === null) {
+      break;
+    }
+    end = address + BigInt(Number.isInteger(row.size) && row.size > 0 ? row.size : 1);
+    if (graphEndsBlock(row.mnemonic)) {
+      break;
+    }
+  }
+  return end;
+}
+
+// The text of an instruction in a box: cut to what the box shows.
+function graphLineText(row) {
+  const text = typeof row?.rendered === "string" ? row.rendered : String(row?.mnemonic ?? "");
+  const chars = [...text];
+  return chars.length > GRAPH_LINE_CHARS ? `${chars.slice(0, GRAPH_LINE_CHARS - 1).join("")}…` : text;
+}
+
+// What each block of `model` shows, from the rows of the listing: a map by
+// block of `{ lines, more, rows }`. A block holds the rows from its address
+// to the next block's (the last one, to the end `graphLastBlockEnd` finds).
+// `lines` are the first `limit` of them as text, `more` counts the rest and
+// `rows` is how many the block has; null, with no lines, for a block that
+// the listing does not hold.
+function graphContent(model, instructions, limit = GRAPH_BLOCK_LINES) {
+  const held = new Map();
+  const index = new Map();
+  if (Array.isArray(instructions)) {
+    instructions.forEach((row, at) => {
+      const address = normalAddress(row?.address);
+      if (address !== null && !index.has(address)) {
+        index.set(address, at);
+      }
+    });
+  }
+  const nodes = model?.nodes ?? [];
+  const lastEnd = nodes.length > 0 ? graphLastBlockEnd(instructions, nodes[nodes.length - 1].id) : null;
+  nodes.forEach((node, n) => {
+    const first = index.get(node.id);
+    const end = n + 1 < nodes.length ? BigInt(nodes[n + 1].id) : lastEnd;
+    if (first === undefined || end === null) {
+      held.set(node.id, { lines: [], more: 0, rows: null });
+      return;
+    }
+    const lines = [];
+    let rows = 0;
+    for (let at = first; at < instructions.length; at += 1) {
+      const address = addressBigInt(instructions[at]?.address);
+      if (address === null || address >= end) {
+        break;
+      }
+      rows += 1;
+      if (lines.length < limit) {
+        lines.push(graphLineText(instructions[at]));
+      }
+    }
+    held.set(node.id, { lines, more: rows - lines.length, rows });
+  });
+  return held;
+}
+
+// The block of `model` that holds `address`: the last that starts at or
+// before it. Null before the first block, or without an address.
+function graphBlockAt(model, address) {
+  const at = normalAddress(address);
+  if (at === null || !Array.isArray(model?.nodes)) {
+    return null;
+  }
+  let found = null;
+  for (const node of model.nodes) {
+    if (BigInt(node.id) > BigInt(at)) {
+      break;
+    }
+    found = node.id;
+  }
+  return found;
+}
+
+// The layers and the back edges of a model, all in one walk. A depth-first
+// search from the entry (then from each block that it did not reach, in
+// address order) finds the edges that return to a block still open: the
+// back edges. An edge from a block that nothing reaches into one that is
+// reached is drawn upward too, so it is one. Without them the graph has no
+// cycle; each block goes one layer below the lowest of its predecessors
+// (the longest path from the entry). The blocks that nothing reaches are
+// layered among themselves, below all the others.
+function graphAnalyse(model) {
+  const known = new Set(model.nodes.map((node) => node.id));
+  const out = new Map(model.nodes.map((node) => [node.id, []]));
+  const edges = model.edges.filter((edge) => edge && known.has(edge.from) && known.has(edge.to));
+  for (const edge of edges) {
+    out.get(edge.from).push(edge);
+  }
+  const mark = new Map();
+  const back = new Set();
+  const reachable = new Set();
+  const visit = (root, reached) => {
+    mark.set(root, 1);
+    if (reached) {
+      reachable.add(root);
+    }
+    const stack = [[root, 0]];
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1];
+      const list = out.get(top[0]);
+      if (top[1] >= list.length) {
+        mark.set(top[0], 2);
+        stack.pop();
+        continue;
+      }
+      const edge = list[top[1]];
+      top[1] += 1;
+      const seen = mark.get(edge.to);
+      if (seen === undefined) {
+        mark.set(edge.to, 1);
+        if (reached) {
+          reachable.add(edge.to);
+        }
+        stack.push([edge.to, 0]);
+      } else if (seen === 1 || (!reached && reachable.has(edge.to))) {
+        back.add(edge);
+      }
+    }
+  };
+  if (known.has(model.entry)) {
+    visit(model.entry, true);
+  }
+  for (const node of model.nodes) {
+    if (!mark.has(node.id)) {
+      visit(node.id, false);
+    }
+  }
+  const layer = new Map();
+  const place = (ids, base) => {
+    const among = new Set(ids);
+    const waiting = new Map(ids.map((id) => [id, 0]));
+    // The forward edges between these blocks, by their source, found in
+    // one pass.
+    const forward = new Map(ids.map((id) => [id, []]));
+    for (const edge of edges) {
+      if (!back.has(edge) && among.has(edge.from) && among.has(edge.to)) {
+        forward.get(edge.from).push(edge);
+        waiting.set(edge.to, waiting.get(edge.to) + 1);
+      }
+    }
+    const ready = ids.filter((id) => waiting.get(id) === 0);
+    for (const id of ready) {
+      layer.set(id, base);
+    }
+    for (let at = 0; at < ready.length; at += 1) {
+      for (const edge of forward.get(ready[at])) {
+        layer.set(edge.to, Math.max(layer.get(edge.to) ?? base, layer.get(ready[at]) + 1));
+        waiting.set(edge.to, waiting.get(edge.to) - 1);
+        if (waiting.get(edge.to) === 0) {
+          ready.push(edge.to);
+        }
+      }
+    }
+    for (const id of ids) {
+      if (!layer.has(id)) {
+        layer.set(id, base);
+      }
+    }
+  };
+  const ids = model.nodes.map((node) => node.id);
+  place(
+    ids.filter((id) => reachable.has(id)),
+    0,
+  );
+  const below = Math.max(-1, ...[...layer.values()]) + 1;
+  place(
+    ids.filter((id) => !reachable.has(id)),
+    below,
+  );
+  return {
+    layer: new Map(ids.map((id) => [id, layer.get(id)])),
+    back,
+    reachable,
+  };
+}
+
+// The layer of each block (a map by block), and the blocks that the entry
+// reaches (a set); see `graphAnalyse`.
+function graphLayers(model) {
+  const { layer, reachable } = graphAnalyse(model);
+  return { layer, reachable };
+}
+
+// The back edges of a model, in the order of its edges: those that lead
+// back into a block that is still open, and those that go from a block
+// that nothing reaches into one that is reached.
+function graphBackEdges(model) {
+  const { back } = graphAnalyse(model);
+  return model.edges.filter((edge) => back.has(edge));
+}
+
+function graphStatementsText(count) {
+  return `${count} ${count === 1 ? "statement" : "statements"}`;
+}
+
+// The first line of a box.
+function graphTitle(node, held) {
+  return held && held.rows === null
+    ? `${node.address}  ${graphStatementsText(node.statements)}`
+    : node.address;
+}
+
+function graphMoreText(count) {
+  return `… ${count} more`;
+}
+
+// The crossings of the edges between consecutive layers of `order` (a list
+// of lists of item ids), by the number of inversions of the lower ends
+// when the edges are sorted by their upper ends.
+function graphCrossings(order, hops) {
+  let total = 0;
+  const position = new Map();
+  for (const items of order) {
+    items.forEach((id, at) => position.set(id, at));
+  }
+  const byLayer = new Map();
+  for (const hop of hops) {
+    const key = hop.layer;
+    if (!byLayer.has(key)) {
+      byLayer.set(key, []);
+    }
+    byLayer.get(key).push([position.get(hop.a), position.get(hop.b)]);
+  }
+  for (const [layer, pairs] of byLayer) {
+    pairs.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const size = order[layer + 1].length;
+    const tree = new Array(size + 1).fill(0);
+    let seen = 0;
+    for (const [, lower] of pairs) {
+      let below = 0;
+      for (let at = lower + 1; at > 0; at -= at & -at) {
+        below += tree[at];
+      }
+      total += seen - below;
+      for (let at = lower + 1; at <= size; at += at & -at) {
+        tree[at] += 1;
+      }
+      seen += 1;
+    }
+  }
+  return total;
+}
+
+// The centres that keep `widths` apart (`apart(i)` is the room needed
+// between item i and i + 1) closest to `desired`, in order: the least
+// squares fit, by pooling neighbours that would cross.
+function graphSpread(desired, widths, apart) {
+  const offsets = [0];
+  for (let at = 1; at < desired.length; at += 1) {
+    offsets.push(offsets[at - 1] + (widths[at - 1] + widths[at]) / 2 + apart(at - 1));
+  }
+  const pools = [];
+  desired.forEach((value, at) => {
+    pools.push({ sum: value - offsets[at], count: 1, from: at });
+    while (pools.length > 1) {
+      const last = pools[pools.length - 1];
+      const before = pools[pools.length - 2];
+      if (before.sum / before.count <= last.sum / last.count) {
+        break;
+      }
+      before.sum += last.sum;
+      before.count += last.count;
+      pools.pop();
+    }
+  });
+  const centres = [];
+  for (const pool of pools) {
+    for (let at = pool.from; at < pool.from + pool.count; at += 1) {
+      centres.push(pool.sum / pool.count + offsets[at]);
+    }
+  }
+  return centres;
+}
+
+// The layout of `model`: boxes in layers, edges as polylines.
+//
+//   { metrics, width, height, layers, boxes, edges }
+//   layers: the block ids of each layer, left to right
+//   boxes:  { id, layer, x, y, width, height } for each block
+//   edges:  { from, to, kind, at, back, points } for each edge of the model,
+//           points as { x, y }, every segment horizontal or vertical
+//
+// The steps: layers (`graphAnalyse`); a placeholder for each layer that an
+// edge crosses, so that a long edge has its own column; the order inside a
+// layer by a few sweeps of the mean position of the neighbours (the order
+// with the fewest crossings is kept; ties go by address); the positions
+// across by the least squares fit that keeps boxes apart (`graphSpread`);
+// the positions down once the edges between two layers are put in lanes of
+// their own. An edge leaves the bottom of its block and arrives at the top
+// of its target. A back edge goes down to the gap under its block, runs
+// along a lane at the right of the drawing and comes into the gap above its
+// target. Nothing in it depends on the order of a map or on a clock: the
+// same model and the same content give the same layout.
+//
+// `content` is what `graphContent` gives (a map by block); sizes follow
+// the lines, and `metrics` replaces any of GRAPH_METRICS (the page passes
+// the measured width of a character). Throws `GraphLimit` for a drawing
+// that would be too big, and any other error for a model it cannot use.
+function graphLayout(model, { content = new Map(), metrics = {} } = {}) {
+  const m = { ...GRAPH_METRICS, ...metrics };
+  const { layer, back } = graphAnalyse(model);
+  const nodes = model.nodes;
+  const rank = new Map(nodes.map((node, at) => [node.id, at]));
+  const edges = model.edges.map((edge, index) => ({
+    edge,
+    index,
+    from: edge.from,
+    to: edge.to,
+    back: back.has(edge),
+  }));
+
+  // The size of each box.
+  const size = new Map();
+  for (const node of nodes) {
+    const held = content.get(node.id);
+    const lines = Array.isArray(held?.lines) ? held.lines : [];
+    const more = Number.isInteger(held?.more) && held.more > 0 ? held.more : 0;
+    const title = graphTitle(node, held);
+    // `tag` is a word shown at the right of the title line (the page marks
+    // the block of the selected row); the line has room for both.
+    const tag = typeof held?.tag === "string" ? held.tag : "";
+    const chars = Math.max(
+      [...title].length + (tag === "" ? 0 : [...tag].length + 2),
+      ...lines.map((line) => [...line].length),
+      more > 0 ? [...graphMoreText(more)].length : 0,
+    );
+    const rows = 1 + lines.length + (more > 0 ? 1 : 0);
+    size.set(node.id, {
+      width: Math.max(m.minWidth, Math.ceil(chars * m.char + 2 * m.pad)),
+      height: Math.ceil(rows * m.line + 2 * m.pad + (rows > 1 ? m.rule : 0)),
+    });
+  }
+
+  // The items of each layer: the blocks, and a placeholder where an edge
+  // crosses a layer.
+  const top = Math.max(...layer.values());
+  const items = new Map();
+  for (const node of nodes) {
+    items.set(node.id, {
+      id: node.id,
+      layer: layer.get(node.id),
+      dummy: false,
+      width: size.get(node.id).width,
+      rank: rank.get(node.id),
+    });
+  }
+  const forward = edges
+    .filter((entry) => !entry.back)
+    .sort((a, b) => rank.get(a.from) - rank.get(b.from) || rank.get(a.to) - rank.get(b.to));
+  let dummies = 0;
+  for (const entry of forward) {
+    const span = layer.get(entry.to) - layer.get(entry.from);
+    if (span < 1) {
+      throw new Error(`the edge ${entry.from} to ${entry.to} does not go down`);
+    }
+    dummies += span - 1;
+  }
+  if (dummies > GRAPH_MAX_DUMMIES) {
+    throw new GraphLimit(`${dummies} placeholders`);
+  }
+  const hops = [];
+  const upper = new Map();
+  const lower = new Map();
+  let counter = nodes.length;
+  for (const entry of forward) {
+    const chain = [entry.from];
+    for (let at = layer.get(entry.from) + 1; at < layer.get(entry.to); at += 1) {
+      const id = `~${entry.index}.${at}`;
+      items.set(id, { id, layer: at, dummy: true, width: m.dummyWidth, rank: counter });
+      counter += 1;
+      chain.push(id);
+    }
+    chain.push(entry.to);
+    entry.chain = chain;
+    for (let at = 0; at + 1 < chain.length; at += 1) {
+      hops.push({ a: chain[at], b: chain[at + 1], layer: items.get(chain[at]).layer });
+      if (!upper.has(chain[at + 1])) {
+        upper.set(chain[at + 1], []);
+      }
+      if (!lower.has(chain[at])) {
+        lower.set(chain[at], []);
+      }
+      upper.get(chain[at + 1]).push(chain[at]);
+      lower.get(chain[at]).push(chain[at + 1]);
+    }
+  }
+
+  // The order inside the layers.
+  let order = Array.from({ length: top + 1 }, () => []);
+  for (const item of [...items.values()].sort((a, b) => a.rank - b.rank)) {
+    order[item.layer].push(item.id);
+  }
+  const position = new Map();
+  const index = () => order.forEach((ids) => ids.forEach((id, at) => position.set(id, at)));
+  index();
+  let best = order.map((ids) => [...ids]);
+  let fewest = graphCrossings(order, hops);
+  for (let sweep = 0; sweep < GRAPH_SWEEPS && fewest > 0; sweep += 1) {
+    const down = sweep % 2 === 0;
+    const layers = down
+      ? Array.from({ length: top }, (_, at) => at + 1)
+      : Array.from({ length: top }, (_, at) => top - 1 - at);
+    for (const at of layers) {
+      const neighbours = down ? upper : lower;
+      const mean = new Map(
+        order[at].map((id) => {
+          const near = neighbours.get(id) ?? [];
+          return [
+            id,
+            near.length === 0
+              ? position.get(id)
+              : near.reduce((sum, other) => sum + position.get(other), 0) / near.length,
+          ];
+        }),
+      );
+      order[at] = [...order[at]].sort((a, b) => {
+        const difference = mean.get(a) - mean.get(b);
+        return Math.abs(difference) > 1e-9 ? difference : items.get(a).rank - items.get(b).rank;
+      });
+      order[at].forEach((id, place) => position.set(id, place));
+    }
+    const crossings = graphCrossings(order, hops);
+    if (crossings < fewest) {
+      fewest = crossings;
+      best = order.map((ids) => [...ids]);
+    }
+  }
+  order = best;
+  index();
+
+  // The positions across: the centre of each item.
+  const centre = new Map();
+  const widthOf = (id) => items.get(id).width;
+  const apart = (ids) => (at) =>
+    items.get(ids[at]).dummy || items.get(ids[at + 1]).dummy ? m.gapDummy : m.gapX;
+  for (const ids of order) {
+    const centres = graphSpread(
+      ids.map(() => 0),
+      ids.map(widthOf),
+      apart(ids),
+    );
+    const middle = (centres[0] + centres[centres.length - 1]) / 2;
+    ids.forEach((id, at) => centre.set(id, centres[at] - middle));
+  }
+  const settle = (at, neighbours) => {
+    const ids = order[at];
+    const desired = ids.map((id) => {
+      const near = neighbours(id);
+      return near.length === 0
+        ? centre.get(id)
+        : near.reduce((sum, other) => sum + centre.get(other), 0) / near.length;
+    });
+    graphSpread(desired, ids.map(widthOf), apart(ids)).forEach((value, place) =>
+      centre.set(ids[place], value),
+    );
+  };
+  const above = (id) => upper.get(id) ?? [];
+  const below = (id) => lower.get(id) ?? [];
+  const both = (id) => [...above(id), ...below(id)];
+  for (let round = 0; round < 6; round += 1) {
+    for (let at = 1; at <= top; at += 1) {
+      settle(at, above);
+    }
+    for (let at = top - 1; at >= 0; at -= 1) {
+      settle(at, below);
+    }
+  }
+  for (let round = 0; round < 2; round += 1) {
+    for (let at = 0; at <= top; at += 1) {
+      settle(at, both);
+    }
+  }
+  let left = Infinity;
+  for (const item of items.values()) {
+    left = Math.min(left, centre.get(item.id) - item.width / 2);
+  }
+  for (const item of items.values()) {
+    centre.set(item.id, centre.get(item.id) - left + m.margin);
+  }
+  let right = 0;
+  for (const item of items.values()) {
+    right = Math.max(right, centre.get(item.id) + item.width / 2);
+  }
+
+  // The lanes at the right for the back edges, and the points on the boxes
+  // where the edges start and end: spread along the side, in the order of
+  // where the other end is.
+  const returning = edges
+    .filter((entry) => entry.back)
+    .sort((a, b) => rank.get(a.from) - rank.get(b.from) || rank.get(a.to) - rank.get(b.to));
+  returning.forEach((entry, at) => {
+    entry.lane = right + m.laneRight + at * m.laneSpread;
+  });
+  const leaving = new Map(nodes.map((node) => [node.id, []]));
+  const arriving = new Map(nodes.map((node) => [node.id, []]));
+  for (const entry of forward) {
+    leaving.get(entry.from).push({ index: entry.index, key: centre.get(entry.chain[1]) });
+    arriving
+      .get(entry.to)
+      .push({ index: entry.index, key: centre.get(entry.chain[entry.chain.length - 2]) });
+  }
+  for (const entry of returning) {
+    leaving.get(entry.from).push({ index: entry.index, key: entry.lane });
+    arriving.get(entry.to).push({ index: entry.index, key: entry.lane });
+  }
+  const startX = new Map();
+  const endX = new Map();
+  for (const node of nodes) {
+    const box = { left: centre.get(node.id) - size.get(node.id).width / 2, width: size.get(node.id).width };
+    for (const [list, target] of [
+      [leaving.get(node.id), startX],
+      [arriving.get(node.id), endX],
+    ]) {
+      list.sort((a, b) => a.key - b.key || a.index - b.index);
+      list.forEach((entry, at) => {
+        target.set(entry.index, box.left + (box.width * (at + 1)) / (list.length + 1));
+      });
+    }
+  }
+
+  // The runs of the edges in the gaps between layers, and the lanes they
+  // take: the gap above layer g is gap g, and there is one under the last.
+  const runs = [];
+  const run = (gap, from, to) => {
+    const entry = { gap, low: Math.min(from, to), high: Math.max(from, to), lane: -1 };
+    if (Math.abs(from - to) > 1e-6) {
+      runs.push(entry);
+    }
+    return entry;
+  };
+  for (const entry of forward) {
+    entry.runs = [];
+    for (let at = 0; at + 1 < entry.chain.length; at += 1) {
+      const first = at === 0 ? startX.get(entry.index) : centre.get(entry.chain[at]);
+      const last = at + 2 === entry.chain.length ? endX.get(entry.index) : centre.get(entry.chain[at + 1]);
+      entry.runs.push({
+        from: first,
+        to: last,
+        run: run(items.get(entry.chain[at + 1]).layer, first, last),
+      });
+    }
+  }
+  for (const entry of returning) {
+    entry.leave = { from: startX.get(entry.index), to: entry.lane };
+    entry.leave.run = run(layer.get(entry.from) + 1, entry.leave.from, entry.leave.to);
+    entry.arrive = { from: entry.lane, to: endX.get(entry.index) };
+    entry.arrive.run = run(layer.get(entry.to), entry.arrive.from, entry.arrive.to);
+  }
+  const lanes = new Array(top + 2).fill(0);
+  for (let gap = 0; gap <= top + 1; gap += 1) {
+    const ends = [];
+    for (const entry of runs
+      .filter((candidate) => candidate.gap === gap)
+      .sort((a, b) => a.low - b.low || a.high - b.high)) {
+      let lane = ends.findIndex((end) => end + m.lanePad < entry.low);
+      if (lane < 0) {
+        lane = ends.length;
+        ends.push(entry.high);
+      } else {
+        ends[lane] = entry.high;
+      }
+      entry.lane = lane;
+    }
+    lanes[gap] = ends.length;
+  }
+
+  // The positions down.
+  const gapTop = [];
+  const bandTop = [];
+  const bandBottom = [];
+  let y = m.margin;
+  for (let gap = 0; gap <= top + 1; gap += 1) {
+    gapTop.push(y);
+    const edgeGap = gap === 0 || gap === top + 1;
+    y +=
+      lanes[gap] === 0
+        ? edgeGap
+          ? 0
+          : m.gapMin
+        : Math.max(edgeGap ? 0 : m.gapMin, 2 * m.laneEdge + lanes[gap] * m.laneStep);
+    if (gap <= top) {
+      bandTop.push(y);
+      y += Math.max(...order[gap].map((id) => (items.get(id).dummy ? 0 : size.get(id).height)));
+      bandBottom.push(y);
+    }
+  }
+  const height = y + m.margin;
+  const laneY = (run) => gapTop[run.gap] + m.laneEdge + run.lane * m.laneStep;
+
+  const boxes = new Map(
+    nodes.map((node) => [
+      node.id,
+      {
+        id: node.id,
+        layer: layer.get(node.id),
+        x: centre.get(node.id) - size.get(node.id).width / 2,
+        y: bandTop[layer.get(node.id)],
+        width: size.get(node.id).width,
+        height: size.get(node.id).height,
+      },
+    ]),
+  );
+
+  // The polylines.
+  const route = (points) => {
+    const kept = [];
+    for (const placed of points) {
+      // The fit that sets the columns leaves differences of a millionth of
+      // a pixel between points that are meant to be one line.
+      const last = kept[kept.length - 1];
+      const point = {
+        x: last && Math.abs(placed.x - last.x) < 0.01 ? last.x : placed.x,
+        y: last && Math.abs(placed.y - last.y) < 0.01 ? last.y : placed.y,
+      };
+      if (last && Math.abs(last.x - point.x) < 1e-6 && Math.abs(last.y - point.y) < 1e-6) {
+        continue;
+      }
+      kept.push(point);
+    }
+    return kept.filter((point, at) => {
+      const before = kept[at - 1];
+      const after = kept[at + 1];
+      if (!before || !after) {
+        return true;
+      }
+      const straightX = Math.abs(before.x - point.x) < 1e-6 && Math.abs(after.x - point.x) < 1e-6;
+      const straightY = Math.abs(before.y - point.y) < 1e-6 && Math.abs(after.y - point.y) < 1e-6;
+      return !(straightX || straightY);
+    });
+  };
+  for (const entry of forward) {
+    const from = boxes.get(entry.from);
+    const to = boxes.get(entry.to);
+    const points = [];
+    entry.chain.slice(0, -1).forEach((id, at) => {
+      const hop = entry.runs[at];
+      const yFrom = at === 0 ? from.y + from.height : bandBottom[items.get(id).layer];
+      const yTo = at + 2 === entry.chain.length ? to.y : bandTop[items.get(entry.chain[at + 1]).layer];
+      points.push({ x: hop.from, y: yFrom });
+      if (hop.run.lane >= 0) {
+        points.push({ x: hop.from, y: laneY(hop.run) }, { x: hop.to, y: laneY(hop.run) });
+      }
+      points.push({ x: hop.to, y: yTo });
+    });
+    entry.points = route(points);
+  }
+  for (const entry of returning) {
+    const from = boxes.get(entry.from);
+    const to = boxes.get(entry.to);
+    entry.points = route([
+      { x: entry.leave.from, y: from.y + from.height },
+      { x: entry.leave.from, y: laneY(entry.leave.run) },
+      { x: entry.lane, y: laneY(entry.leave.run) },
+      { x: entry.lane, y: laneY(entry.arrive.run) },
+      { x: entry.arrive.to, y: laneY(entry.arrive.run) },
+      { x: entry.arrive.to, y: to.y },
+    ]);
+  }
+
+  return {
+    metrics: m,
+    width: Math.max(right, ...returning.map((entry) => entry.lane)) + m.margin,
+    height,
+    layers: order.map((ids) => ids.filter((id) => !items.get(id).dummy)),
+    boxes: nodes.map((node) => boxes.get(node.id)),
+    edges: edges.map((entry) => ({
+      from: entry.from,
+      to: entry.to,
+      kind: entry.edge.kind,
+      at: entry.edge.at,
+      back: entry.back,
+      points: entry.points,
+    })),
+  };
+}
+
+// One row of the list for each block: `{ id, address, size, terminator,
+// successors, outside }`. `successors` are `{ to, kind, back }` in the
+// order of the edges; `outside` are the jumps out of the function.
+function graphListRows(model) {
+  if (model?.tooLarge) {
+    return [];
+  }
+  const { back } = graphAnalyse(model);
+  // The edges by their source, once: the work is in proportion to the size.
+  const bySource = (edges) => {
+    const found = new Map();
+    for (const edge of edges ?? []) {
+      if (edge) {
+        const list = found.get(edge.from);
+        if (list) {
+          list.push(edge);
+        } else {
+          found.set(edge.from, [edge]);
+        }
+      }
+    }
+    return found;
+  };
+  const inside = bySource(model.edges);
+  const leaving = bySource(model.outside);
+  return model.nodes.map((node) => ({
+    id: node.id,
+    address: node.address,
+    size: graphStatementsText(node.statements),
+    terminator: node.terminator,
+    successors: (inside.get(node.id) ?? []).map((edge) => ({
+      to: edge.to,
+      kind: edge.kind,
+      back: back.has(edge),
+    })),
+    outside: (leaving.get(node.id) ?? []).map((edge) => ({ to: edge.to, kind: edge.kind })),
+  }));
+}
+
+// What the view shows for a model: `{ mode: "graph", layout }`, or `{ mode:
+// "list", reason, message, rows }` when the drawing is not made: an answer
+// past the hard cap (`too_large`, with no rows), no block
+// (`no_blocks`), more blocks (`too_many_blocks`) or edges (`too_many_edges`)
+// than the bound, a layout that would be too big (`layout_too_large`) or
+// one that failed (`layout_failed`). The list is what the reader gets then.
+function graphPlan(model, options = {}) {
+  if (model?.tooLarge) {
+    const { blocks, edges } = model.tooLarge;
+    return {
+      mode: "list",
+      reason: "too_large",
+      message: `This function has ${blocks} blocks and ${edges} edges, more than the page reads (${GRAPH_HARD_BLOCKS} blocks and ${GRAPH_HARD_EDGES} edges). It is neither drawn nor listed.`,
+      rows: [],
+    };
+  }
+  if (!Array.isArray(model?.nodes) || model.nodes.length === 0) {
+    return {
+      mode: "list",
+      reason: "no_blocks",
+      message: "The server sent no blocks for this function.",
+      rows: [],
+    };
+  }
+  const list = (reason, message) => {
+    let rows = [];
+    try {
+      rows = graphListRows(model);
+    } catch (error) {
+      rows = [];
+    }
+    return { mode: "list", reason, message, rows };
+  };
+  if (model.nodes.length > GRAPH_MAX_BLOCKS) {
+    return list(
+      "too_many_blocks",
+      `This function has ${model.nodes.length} blocks and the graph is drawn up to ${GRAPH_MAX_BLOCKS}. Its blocks are listed instead.`,
+    );
+  }
+  if (model.edges.length > GRAPH_MAX_EDGES) {
+    return list(
+      "too_many_edges",
+      `This function has ${model.edges.length} edges and the graph is drawn up to ${GRAPH_MAX_EDGES}. Its blocks are listed instead.`,
+    );
+  }
+  try {
+    return { mode: "graph", layout: graphLayout(model, options) };
+  } catch (error) {
+    return error instanceof GraphLimit
+      ? list(
+          "layout_too_large",
+          "The edges of this function run over too many layers to draw. Its blocks are listed instead.",
+        )
+      : list("layout_failed", "The graph could not be drawn. Its blocks are listed instead.");
+  }
+}
+
+// The block to go to from `id` with an arrow key or Page Down / Page Up,
+// or null.
+//   Down: a successor: the one in the nearest layer below, then the nearest
+//         across; else a block that the edge goes back to; else, for a
+//         block that leads nowhere, the nearest block in the next layer.
+//   Up:   the same with the predecessors.
+//   Left, Right: the block beside it in its layer.
+//   Page Down, Page Up: the next, the previous block in address order.
+//   Home, End: the entry block, the last block in address order.
+function graphNeighbor(model, layout, id, key) {
+  const boxes = new Map((layout?.boxes ?? []).map((box) => [box.id, box]));
+  const box = boxes.get(id);
+  if (!box) {
+    return null;
+  }
+  const centreOf = (other) => other.x + other.width / 2;
+  const nearest = (ids) =>
+    [...ids].sort((a, b) => {
+      const gap =
+        Math.abs(centreOf(boxes.get(a)) - centreOf(box)) -
+        Math.abs(centreOf(boxes.get(b)) - centreOf(box));
+      return gap || (BigInt(a) < BigInt(b) ? -1 : 1);
+    })[0] ?? null;
+  const row = layout.layers[box.layer] ?? [];
+  if (key === "ArrowLeft" || key === "ArrowRight") {
+    return row[row.indexOf(id) + (key === "ArrowLeft" ? -1 : 1)] ?? null;
+  }
+  if (key === "Home") {
+    return model?.entry ?? null;
+  }
+  if (key === "End") {
+    return model?.nodes?.[model.nodes.length - 1]?.id ?? null;
+  }
+  if (key === "PageDown" || key === "PageUp") {
+    const at = (model?.nodes ?? []).findIndex((node) => node.id === id);
+    return model?.nodes?.[at + (key === "PageDown" ? 1 : -1)]?.id ?? null;
+  }
+  if (key !== "ArrowDown" && key !== "ArrowUp") {
+    return null;
+  }
+  const down = key === "ArrowDown";
+  const near = layout.edges.filter((edge) =>
+    down ? edge.from === id && edge.to !== id : edge.to === id && edge.from !== id,
+  );
+  const other = (edge) => (down ? edge.to : edge.from);
+  const ahead = near.filter((edge) => !edge.back);
+  if (ahead.length > 0) {
+    const layers = ahead.map((edge) => boxes.get(other(edge)).layer);
+    const closest = down ? Math.min(...layers) : Math.max(...layers);
+    return nearest(ahead.filter((edge) => boxes.get(other(edge)).layer === closest).map(other));
+  }
+  const behind = near.filter((edge) => edge.back);
+  if (behind.length > 0) {
+    return nearest(behind.map(other));
+  }
+  return nearest(layout.layers[box.layer + (down ? 1 : -1)] ?? []);
+}
+
+// The view `{ x, y, k }` (a shift in pixels and a scale) after zooming by
+// `factor` around `point` of the area: the point of the drawing under it
+// stays under it. The scale stays between GRAPH_ZOOM.min and .max.
+function graphZoomAt(view, factor, point) {
+  if (!Number.isFinite(factor) || factor <= 0) {
+    return view;
+  }
+  const k = Math.min(GRAPH_ZOOM.max, Math.max(GRAPH_ZOOM.min, view.k * factor));
+  if (k === view.k) {
+    return view;
+  }
+  const ratio = k / view.k;
+  return { x: point.x - (point.x - view.x) * ratio, y: point.y - (point.y - view.y) * ratio, k };
+}
+
+function graphPan(view, dx, dy) {
+  return { x: view.x + dx, y: view.y + dy, k: view.k };
+}
+
+// The view that puts the middle of `box` in the middle of `area`
+// (`{ width, height }`) at scale `k`; null without a box.
+function graphCenterOn(box, area, k) {
+  if (!box) {
+    return null;
+  }
+  return {
+    x: area.width / 2 - (box.x + box.width / 2) * k,
+    y: area.height / 2 - (box.y + box.height / 2) * k,
+    k,
+  };
+}
+
+// The view that shows all of the drawing in `area`, as large as the zoom
+// allows up to scale 1.
+function graphFit(layout, area) {
+  const k = Math.min(
+    1,
+    Math.max(
+      GRAPH_ZOOM.min,
+      Math.min(area.width / Math.max(layout.width, 1), area.height / Math.max(layout.height, 1)),
+    ),
+  );
+  return {
+    x: (area.width - layout.width * k) / 2,
+    y: (area.height - layout.height * k) / 2,
+    k,
+  };
+}
+
+// What a key does in the view, as `{ action, ... }`, or null when the page
+// reads it as it does elsewhere (Escape closes the layer on top, and that
+// is the view). A key with Ctrl, Alt or Cmd held is none of these.
+function graphKeyAction(key, { shift = false, ctrl = false, alt = false, meta = false } = {}) {
+  if (ctrl || alt || meta) {
+    return null;
+  }
+  switch (key) {
+    case "+":
+    case "=":
+      return { action: "zoom", factor: 1.25 };
+    case "-":
+    case "_":
+      return { action: "zoom", factor: 0.8 };
+    case "0":
+      return { action: "reset" };
+    case "Enter":
+      return { action: "go" };
+    case "PageDown":
+    case "PageUp":
+    case "Home":
+    case "End":
+      return { action: "move", key };
+    // Space would scroll the page behind the view: the view takes it and
+    // does nothing.
+    case " ":
+      return { action: "none" };
+    case "ArrowLeft":
+      return shift ? { action: "pan", dx: GRAPH_PAN_STEP, dy: 0 } : { action: "move", key };
+    case "ArrowRight":
+      return shift ? { action: "pan", dx: -GRAPH_PAN_STEP, dy: 0 } : { action: "move", key };
+    case "ArrowUp":
+      return shift ? { action: "pan", dx: 0, dy: GRAPH_PAN_STEP } : { action: "move", key };
+    case "ArrowDown":
+      return shift ? { action: "pan", dx: 0, dy: -GRAPH_PAN_STEP } : { action: "move", key };
+    default:
+      return null;
+  }
+}
+
+// The line each kind of edge is drawn with, apart from its colour: the
+// drawing and the legend are both made from this table. A back edge keeps the
+// line of its kind and has a mark at its start.
+const GRAPH_EDGE_STYLES = {
+  taken: { label: "taken", dash: "none" },
+  fallthrough: { label: "falls through", dash: "1 4" },
+  branch: { label: "unconditional", dash: "9 4" },
+};
+
+// `{ kind, dash, start }` for an edge: the kind (an unknown one is drawn as
+// unconditional), the `stroke-dasharray` of its line, and whether the mark of
+// a back edge is at its start.
+function graphEdgeStyle(kind, back) {
+  const known = Object.hasOwn(GRAPH_EDGE_STYLES, kind) ? kind : "branch";
+  return { kind: known, dash: GRAPH_EDGE_STYLES[known].dash, start: back === true };
+}
+
+// The items of the legend: each kind of edge, and back edges.
+function graphLegend() {
+  return [
+    ...["taken", "fallthrough", "branch"].map((kind) => ({
+      ...graphEdgeStyle(kind, false),
+      back: false,
+      label: GRAPH_EDGE_STYLES[kind].label,
+    })),
+    {
+      ...graphEdgeStyle("branch", true),
+      back: true,
+      label: "back edge: the line of its kind, a diamond at its start, runs at the right",
+    },
+  ];
+}
+
+// Which commands of the table keep the graph view open when the palette runs
+// them: those of the view itself, the help list and Escape. Any other acts on
+// the listing, which is behind the view, so the view closes first.
+function commandKeepsGraph(action) {
+  return action === "graph" || action === "help" || action === "cancel";
+}
+
+// The same for a row of the palette: names and addresses go to the listing.
+function paletteRowKeepsGraph(row) {
+  return row?.kind === "command" && commandKeepsGraph(row.action);
+}
+
+// Escape closes the layer that is on top of the others: the help list, the
+// go-to box and the note box are above the view, and the view is under all.
+// `open` has `help`, `goto` and `note`; the answer is one of those, or "graph".
+function graphEscapeLayer(open = {}) {
+  if (open.help) {
+    return "help";
+  }
+  if (open.goto) {
+    return "goto";
+  }
+  if (open.note) {
+    return "note";
+  }
+  return "graph";
+}
+
+// The request for the graph of a function: `{ url, init }` for `fetch`, or
+// null. A project answers by the address of the function; without one the
+// image route is asked for the symbol, and the address it starts at tells
+// the server which one is meant (as for the pseudocode).
+function graphRequest({ project, imageId, name, address }) {
+  if (typeof project === "string" && project !== "" && typeof address === "string") {
+    return { url: `/api/projects/${encodeURIComponent(project)}/cfg/${address}`, init: {} };
+  }
+  if (!imageId || typeof name !== "string" || name === "") {
+    return null;
+  }
+  return {
+    url: `/api/images/${imageId}/cfg`,
+    init: {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        target: { kind: "symbol", value: name },
+        window: typeof address === "string" ? { from: address } : {},
+        options: {},
+      }),
+    },
+  };
+}
+
+// What a failed answer of the cfg routes means for the view: `{ state,
+// message, retry }`. The server's own reason is part of the message of a
+// function that is too large; asking again is offered only where it may help.
+function graphFailure(status, body) {
+  const reason = typeof body?.message === "string" && body.message !== "" ? body.message : "";
+  if (body?.code === "function_too_large") {
+    return {
+      state: "too-large",
+      retry: false,
+      message: `This function is too large to draw. The server says: ${reason || "it is over the limits"}.`,
+    };
+  }
+  if (body?.code === "function_not_found" || body?.code === "symbol_not_found") {
+    return {
+      state: "not-function",
+      retry: false,
+      message: `The server knows no function here${reason ? `: ${reason}` : ""}.`,
+    };
+  }
+  return {
+    state: "failed",
+    retry: true,
+    message: `The graph could not be read${reason ? `: ${reason}` : status ? ` (status ${status})` : ""}.`,
+  };
+}
+
+// The label of a block for a screen reader, from the layout's edges.
+function graphBlockLabel(node, held, layout, cursor) {
+  const to = layout.edges.filter((edge) => edge.from === node.id).length;
+  const from = layout.edges.filter((edge) => edge.to === node.id).length;
+  const rows = held?.rows ?? null;
+  const size =
+    rows === null ? graphStatementsText(node.statements) : `${rows} ${rows === 1 ? "instruction" : "instructions"}`;
+  return [
+    `Block ${node.address}`,
+    size,
+    `${to} ${to === 1 ? "successor" : "successors"}`,
+    `${from} ${from === 1 ? "predecessor" : "predecessors"}`,
+    cursor ? "holds the row selected in the listing" : null,
+  ]
+    .filter(Boolean)
+    .join(", ");
+}
+
+// --- end of the graph view's pure functions.
 
 // --- The pseudocode pane.
 
@@ -2778,133 +4385,266 @@ function pendingPlaceFor(pending, fileName) {
   return pending.address;
 }
 
-// One table for the key handler and for the list that `?` shows. `match`
-// is the key, or the two keys in a row, that start the action; the list
-// shows the same field. `always` marks a key that acts in every state:
-// while the user types, with a modifier held, after a first key.
+// What the page has when a command is asked for, as the availability checks
+// below read it (`commandContext()` builds it): `image` is a loaded file,
+// `rows` a selected row of the listing, `project` is "ready" when the
+// project's own file is loaded, "other" when another file is, "none" without
+// a project; `references` is the open list of references and `target` a
+// function of the project at the selected row. A check answers null when the
+// command can run, else the reason it cannot, in words for the reader.
+const needsImage = (ctx) => (ctx.image ? null : "Load a binary first.");
+const needsRow = (ctx) =>
+  needsImage(ctx) ?? (ctx.rows ? null : "Select a row of the listing first.");
+const needsProject = (ctx) => {
+  if (ctx.project === "ready") {
+    return null;
+  }
+  return ctx.project === "none"
+    ? "Needs a project: start the server with --project."
+    : "The loaded file is not the file of the project.";
+};
+const needsFunction = (ctx) =>
+  needsProject(ctx) ??
+  needsRow(ctx) ??
+  (ctx.target ? null : "The project knows no function at the selected row.");
+const needsReferences = (ctx) =>
+  ctx.references ? null : "Press x on a row to list its references first.";
+const anyTime = () => null;
+
+// One table for the key handler, for the list that `?` shows and for the
+// command palette. `match` is the key, or the two keys in a row, that start
+// the action; the list shows the same field. `always` marks a key that acts
+// in every state: while the user types, with a modifier held, after a first
+// key. `title` is the short name the palette lists and finds the command by;
+// `description` is the line of the help list. `available(ctx)` is null when
+// the command can run, else the reason it cannot; the key itself still runs
+// and tells the reader, the palette shows the reason and does nothing.
+// `run()` does the action, for the key and for the palette alike.
 const SHORTCUTS = [
   {
     action: "help",
     match: [{ key: "?" }],
+    title: "Keyboard shortcuts",
     description: "Show or hide this list",
+    available: anyTime,
+    run: () => toggleShortcutOverlay(),
   },
   {
     action: "back",
     match: [{ key: "ArrowLeft", alt: true }],
+    title: "Go back",
     description: "Go back to the previous location",
+    available: anyTime,
+    run: () => places.back(),
   },
   {
     action: "forward",
     match: [{ key: "ArrowRight", alt: true }],
+    title: "Go forward",
     description: "Go forward again",
+    available: anyTime,
+    run: () => places.forward(),
   },
   {
     action: "cancel",
     match: [{ key: "Escape" }],
     always: true,
+    title: "Cancel and close panels",
     description:
       "Cancel the running request, close this list, the references or a menu, clear the marked operand",
+    available: anyTime,
+    run: () => cancelLayers(),
   },
   {
     action: "goto",
     match: [{ key: "g" }],
+    title: "Go to an address or a name",
     description: "Go to an address, a symbol or section:offset",
+    available: needsImage,
+    run: () => openGoto(),
   },
   {
     action: "hex",
     match: [{ key: "h" }],
+    title: "Show or hide the hex bytes",
     description: "Show or hide the bytes around the selected row",
+    available: needsRow,
+    run: () => toggleHex(),
   },
   {
     action: "pseudocode",
     match: [{ key: "d" }],
+    title: "Show or hide the pseudocode",
     description: "Show or hide the pseudocode of the function of the selected row",
+    available: needsRow,
+    run: () => togglePseudocode(),
+  },
+  {
+    action: "minimap",
+    match: [{ key: "m" }],
+    title: "Show or hide the minimap",
+    description:
+      "Show or hide the strip beside the listing that maps the section of the selected row (project only)",
+    available: needsProject,
+    run: () => toggleMinimap(),
   },
   {
     action: "next-function",
     match: [{ key: "]" }],
+    title: "Next function start",
     description: "Select the next function start in the listing",
+    available: needsRow,
+    run: () => stepFunction(1),
   },
   {
     action: "previous-function",
     match: [{ key: "[" }],
+    title: "Previous function start",
     description: "Select the previous function start in the listing",
+    available: needsRow,
+    run: () => stepFunction(-1),
   },
   {
     action: "bookmark",
     match: [{ key: " " }],
+    title: "Bookmark the selected row",
     description: "Add or remove a bookmark on the selected row",
+    available: needsRow,
+    run: () => toggleSelectedBookmark(),
   },
   {
     action: "references",
     match: [{ key: "x" }],
+    title: "List the references to the row",
     description: "List the references to the selected row (project only)",
+    available: (ctx) => needsProject(ctx) ?? needsRow(ctx),
+    run: () => openXrefs(),
   },
   {
     action: "strings",
     match: [{ key: "s" }],
+    title: "Show or hide the strings",
     description:
       "Show or hide the strings of the project (project only); in the list, Enter goes to a string and x lists its uses",
+    available: needsProject,
+    run: () => toggleStrings(),
+  },
+  {
+    action: "calls",
+    match: [{ key: "k" }],
+    title: "Show or hide callers and callees",
+    description:
+      "Show or hide the callers and callees of the function of the selected row (project only); in the list, → opens a row, Enter goes to a function and Shift+Enter to its first call",
+    available: needsProject,
+    run: () => toggleCalls(),
   },
   {
     action: "next-reference",
     match: [{ key: "." }],
+    title: "Next reference",
     description: "Go to the next reference of the list",
+    available: needsReferences,
+    run: () => stepXref(1),
   },
   {
     action: "previous-reference",
     match: [{ key: "," }],
+    title: "Previous reference",
     description: "Go to the previous reference of the list",
+    available: needsReferences,
+    run: () => stepXref(-1),
   },
   {
     action: "rename",
     match: [{ key: "n" }],
+    title: "Rename the function",
     description: "Rename the function of the selected row (project only)",
+    available: needsFunction,
+    run: () => openNote("rename"),
   },
   {
     action: "comment",
     match: [{ key: ";" }],
+    title: "Comment on the function",
     description: "Comment on the function of the selected row (project only)",
+    available: needsFunction,
+    run: () => openNote("comment"),
   },
   {
     action: "undo-note",
     match: [{ key: "u" }],
+    title: "Undo the last rename or comment",
     description: "Undo the newest rename, comment or tag (also Ctrl+Z or Cmd+Z)",
+    available: needsProject,
+    run: () => undoNote(),
   },
   {
     action: "filter",
     match: [{ key: "/" }],
+    title: "Filter the listing",
     description: "Go to the filter of the listing",
+    available: anyTime,
+    run: () => {
+      elements.filterInput.focus();
+      elements.filterInput.select();
+    },
   },
   {
     action: "copy-address",
     match: [{ key: "c" }, { key: "a" }],
+    title: "Copy the address",
     description: "Copy the address of the selected row",
+    available: needsRow,
+    run: () => copySelected("address"),
   },
   {
     action: "copy-instruction",
     match: [{ key: "c" }, { key: "i" }],
+    title: "Copy the instruction",
     description: "Copy the instruction text",
+    available: needsRow,
+    run: () => copySelected("instruction"),
   },
   {
     action: "copy-row",
     match: [{ key: "c" }, { key: "r" }],
+    title: "Copy the row",
     description: "Copy the whole row",
+    available: needsRow,
+    run: () => copySelected("row"),
   },
   {
     action: "copy-bytes",
     match: [{ key: "c" }, { key: "b" }],
+    title: "Copy the bytes",
     description: "Copy the bytes of the instruction",
+    available: needsRow,
+    run: () => copySelected("bytes"),
   },
   {
     action: "copy-c-array",
     match: [{ key: "c" }, { key: "c" }],
+    title: "Copy the bytes as a C array",
     description: "Copy the bytes as a C array",
+    available: needsRow,
+    run: () => copySelected("c-array"),
   },
   {
     action: "copy-permalink",
     match: [{ key: "c" }, { key: "p" }],
+    title: "Copy a link to the row",
     description: "Copy a link to the selected row",
+    available: needsRow,
+    run: () => copySelected("permalink"),
+  },
+  {
+    action: "graph",
+    match: [{ key: "f" }],
+    title: "Show the graph of the function",
+    description:
+      "Show the control-flow graph of the function of the selected row; in the graph, the arrows follow the edges, Enter goes to the block in the listing, + - 0 zoom and Esc closes it",
+    available: needsRow,
+    run: () => openGraph(),
   },
 ];
 
@@ -2970,14 +4710,17 @@ function shortcutAction(
   return none;
 }
 
+// The help list: the rows of the table of commands, which the palette reads
+// too, then the chord of the palette itself, which is not in that table.
 function renderShortcutOverlay() {
-  const rows = SHORTCUTS.map(
-    (shortcut) => `
+  const row = (keys, description) => `
       <div class="shortcut-row">
-        <dt>${shortcutKeys(shortcut).map((key) => `<kbd>${escapeHtml(key)}</kbd>`).join(" ")}</dt>
-        <dd>${escapeHtml(shortcut.description)}</dd>
-      </div>`,
-  ).join("");
+        <dt>${keys.map((key) => `<kbd>${escapeHtml(key)}</kbd>`).join(" ")}</dt>
+        <dd>${escapeHtml(description)}</dd>
+      </div>`;
+  const rows =
+    SHORTCUTS.map((shortcut) => row(shortcutKeys(shortcut), shortcut.description)).join("") +
+    row(PALETTE_KEY_NAMES, PALETTE_KEY_TEXT);
   return `
     <div class="shortcut-panel">
       <h2>Keyboard shortcuts</h2>
@@ -3191,10 +4934,23 @@ function installEventHandlers() {
     }
   });
   document.addEventListener("keydown", (event) => {
+    // The palette takes every key while it is open; its handler in the
+    // capture phase has dealt with the chord and with Escape.
+    if (paletteOpen()) {
+      return;
+    }
     const modal =
       !elements.shortcutOverlay.hidden ||
       !elements.gotoOverlay.hidden ||
-      !elements.noteOverlay.hidden;
+      !elements.noteOverlay.hidden ||
+      graphOpen();
+    // The graph view takes its own keys; the others go on below as in any
+    // dialog: only `?` and Escape act. A key that a field of the page has
+    // taken already (Enter in the palette, which then opens this view) is
+    // not the view's.
+    if (graphOpen() && graphOnTop() && !event.defaultPrevented && handleGraphKey(event)) {
+      return;
+    }
     const { action, prefix } = shortcutAction(event.key, {
       alt: event.altKey,
       ctrl: event.ctrlKey,
@@ -3282,10 +5038,13 @@ function installEventHandlers() {
       elements.copyMenu.hidden = true;
     }
   });
-  elements.symbolInput.addEventListener("input", () => {
-    clearTimeout(state.symbolLookupTimer);
-    state.symbolLookupTimer = window.setTimeout(() => fetchSymbolSuggestions(), 180);
+  suggest.symbol = createSuggestBox({
+    input: elements.symbolInput,
+    box: elements.symbolSuggest,
+    list: elements.symbolSuggestions,
+    count: elements.symbolCount,
   });
+  elements.symbolInput.addEventListener("input", () => suggest.symbol.type());
   installSettingsHandlers();
   installFilterHandlers();
   installPreviewHandlers();
@@ -3293,13 +5052,18 @@ function installEventHandlers() {
   installNoteHandlers();
   installXrefHandlers();
   installStringsHandlers();
+  installCallsHandlers();
+  installPaletteHandlers();
   elements.hexButton.addEventListener("click", toggleHex);
   installPseudocodeHandlers();
+  installMinimapHandlers();
+  installGraphHandlers();
 }
 
 // The elements that take Space themselves: on them it presses, selects or
 // types, and never toggles the bookmark of the listing's row.
-const SPACE_KEEPERS = "button, a, input, select, summary, [role='button'], [role='listbox']";
+const SPACE_KEEPERS =
+  "button, a, input, select, summary, [role='button'], [role='listbox'], [role='tree'], [role='slider']";
 
 // `window.localStorage` and `window.sessionStorage` can throw on access.
 function pageStorage(name) {
@@ -3324,6 +5088,11 @@ function isTextEntry(target) {
 }
 
 function selectInstruction(index) {
+  // A row of the listing drawn now is the place asked for last: a decode
+  // still on its way (an earlier jump) must not replace the listing and
+  // the cursor afterwards. It ends without a banner; nothing was cancelled
+  // by the reader.
+  requests.drop("decoding");
   state.selectedInstructionIndex = index;
   renderDisasm();
   renderInspector();
@@ -3352,6 +5121,7 @@ function applySettings(settings) {
     density: settings.density,
     hex: settings.hex,
     pseudocode: settings.pseudocode,
+    minimap: settings.minimap,
   };
   elements.themeSelect.value = settings.theme;
   elements.fontSizeSelect.value = String(settings.fontSize);
@@ -3521,6 +5291,7 @@ function closeGoto() {
     return;
   }
   elements.gotoOverlay.hidden = true;
+  suggest.goto?.clear();
   // The focus goes back to where it was, not to a field that no longer shows.
   elements.gotoInput.blur();
   const opener = gotoBox.opener;
@@ -3595,13 +5366,17 @@ async function submitGoto() {
     await jumpToAddress(address);
     return;
   }
-  // The symbol itself: decode it by name, so that the listing is titled so.
+  await decodeSymbol(place.name);
+}
+
+// Decodes the symbol `name` itself, by name, so that the listing is titled so.
+function decodeSymbol(name) {
   document.querySelector('input[name="target-kind"][value="symbol"]').checked = true;
   updateTargetControls();
-  elements.symbolInput.value = place.name;
+  elements.symbolInput.value = name;
   elements.fromInput.value = "";
   elements.toInput.value = "";
-  await runDisasm();
+  return runDisasm();
 }
 
 // --- Where the selected row is.
@@ -4868,6 +6643,909 @@ function installStringsHandlers() {
   document.addEventListener("scroll", placeStrings, { capture: true, passive: true });
 }
 
+// --- The callers and callees of the function at the cursor (WEB-F26).
+
+// The edges asked of the server at a time; the route cuts a page at 1000.
+const CALLS_PAGE = 100;
+// The most characters of a name a row shows; the rest is cut with "…".
+const CALL_NAME_CHARS = 200;
+// How long the cursor rests in a function before its calls are read, so
+// that a cursor moving across functions asks the server nothing.
+const CALLS_SETTLE_MS = 250;
+const CALL_DIRS = ["callers", "callees"];
+
+// The URL of one page of the callgraph route: the callers or the callees
+// (`dir`) of the function that starts at `fn` ("0x..."), after the edge
+// `after` (the `next` of the page before, or null for the first page).
+// Null for a function that is no address or an unknown direction.
+function callgraphRequest(projectId, fn, dir, after = null, limit = CALLS_PAGE) {
+  const address = typeof fn === "string" && /^0x[0-9a-f]+$/i.test(fn) ? normalAddress(fn) : null;
+  if (address === null || !CALL_DIRS.includes(dir)) {
+    return null;
+  }
+  const query = new URLSearchParams({ fn: address, dir, limit: String(limit) });
+  const from = after === null ? null : normalAddress(after);
+  if (from !== null) {
+    query.set("after", from);
+  }
+  return `/api/projects/${encodeURIComponent(projectId)}/callgraph?${query}`;
+}
+
+// A page of the callgraph route as the panel keeps it: `{ function, dir,
+// edges, next, total, unresolved }`, each edge `{ address, name, calls,
+// sites }` with addresses as "0x..." in lower case and `name` null when the
+// server has none (a stub). Entries the page cannot use are left out; an
+// answer of another form is null.
+function callgraphPage(answer) {
+  if (answer === null || typeof answer !== "object" || !Array.isArray(answer.edges)) {
+    return null;
+  }
+  const count = (value) => (Number.isSafeInteger(value) && value >= 0 ? value : null);
+  const name = (value) => (typeof value === "string" && value !== "" ? value : null);
+  const edges = [];
+  for (const entry of answer.edges) {
+    const address = normalAddress(entry?.address);
+    if (address === null) {
+      continue;
+    }
+    const sites = (Array.isArray(entry.sites) ? entry.sites : [])
+      .map((site) => normalAddress(site))
+      .filter((site) => site !== null);
+    edges.push({ address, name: name(entry.name), calls: count(entry.calls) ?? sites.length, sites });
+  }
+  return {
+    function: { address: normalAddress(answer.function?.address), name: name(answer.function?.name) },
+    dir: CALL_DIRS.includes(answer.dir) ? answer.dir : null,
+    edges,
+    next: normalAddress(answer.next),
+    total: count(answer.total),
+    unresolved: count(answer.unresolved) ?? 0,
+  };
+}
+
+// The calls of the functions the panel has read, and the tree it shows.
+// `fetchPage(url, signal)` reads one page and resolves to `{ page }` (a
+// `callgraphPage`) or `{ failure }` (a message). Every answer is kept per
+// project, function and direction, so a function is read once. The tree
+// is the callers or callees of `root`; a row opens one level at a time,
+// and the rows that are open are kept per root and direction. Moving to
+// another root or direction, or closing, aborts the reads on their way and
+// drops their answers. `onChange` is called when the rows may differ.
+function createCallGraph(fetchPage, { onChange = () => {}, memory = 32, held = 512 } = {}) {
+  const cache = new Map();
+  const trees = new Map();
+  let project = null;
+  let root = null;
+  let dir = "callers";
+  let generation = 0;
+  let controller = null;
+  // The keys of the answers the tree showed when its rows were last made.
+  let shown = new Set();
+
+  const keyOf = (address) => `${project}\n${address}\n${dir}`;
+  const treeKey = () => `${project}\n${root?.address}`;
+  const openRows = () => trees.get(treeKey())?.[dir] ?? new Set();
+
+  function bump() {
+    generation += 1;
+    controller?.abort();
+    controller = typeof AbortController === "function" ? new AbortController() : null;
+    // What was on its way is read again when it is asked for again.
+    for (const [key, entry] of cache) {
+      if (entry.loading) {
+        entry.loading = false;
+        if (!entry.loaded) {
+          cache.delete(key);
+        }
+      }
+    }
+  }
+
+  function remember() {
+    const key = treeKey();
+    const tree = trees.get(key) ?? { callers: new Set(), callees: new Set() };
+    trees.delete(key);
+    trees.set(key, tree);
+    while (trees.size > memory) {
+      trees.delete(trees.keys().next().value);
+    }
+  }
+
+  // Reads the first page of `address`, or with `more` the page after the
+  // edges held. A failed read is read again only with `retry`.
+  async function ensure(address, { more = false, retry = false } = {}) {
+    if (project === null || root === null) {
+      return false;
+    }
+    const key = keyOf(address);
+    let entry = cache.get(key);
+    if (entry?.loading) {
+      return false;
+    }
+    if (more ? !(entry?.loaded && entry.next !== null) : entry && (entry.loaded || !retry)) {
+      return false;
+    }
+    const url = callgraphRequest(project, address, dir, more ? entry.next : null);
+    if (url === null) {
+      return false;
+    }
+    if (!entry) {
+      entry = { loaded: false, loading: false, edges: [], next: null, total: null, unresolved: 0, failure: null };
+      cache.set(key, entry);
+    }
+    entry.loading = true;
+    entry.failure = null;
+    const ticket = generation;
+    onChange();
+    let result = null;
+    try {
+      result = await fetchPage(url, controller?.signal);
+    } catch (error) {
+      // An abort or no server: the failure below, unless it is dropped.
+    }
+    if (ticket !== generation) {
+      // The cursor, the direction or the panel moved on.
+      return false;
+    }
+    entry.loading = false;
+    const page = result?.page ?? null;
+    if (page === null) {
+      entry.failure =
+        typeof result?.failure === "string" && result.failure !== ""
+          ? result.failure
+          : "The server could not be reached.";
+    } else {
+      let last = entry.edges.length > 0 ? BigInt(entry.edges.at(-1).address) : null;
+      for (const edge of page.edges) {
+        if (last === null || BigInt(edge.address) > last) {
+          entry.edges.push(edge);
+          last = BigInt(edge.address);
+        }
+      }
+      entry.next = page.next;
+      entry.total = page.total ?? entry.total;
+      entry.unresolved = page.unresolved;
+      entry.loaded = true;
+    }
+    if (cache.size > held) {
+      // What the tree shows is never dropped: its rows would stay on
+      // "Reading" with nobody to ask again.
+      rows();
+      for (const [old, kept] of cache) {
+        if (cache.size <= held) {
+          break;
+        }
+        if (!kept.loading && old !== key && !shown.has(old)) {
+          cache.delete(old);
+        }
+      }
+    }
+    onChange();
+    return true;
+  }
+
+  // The rows of the tree, top to bottom: `edge` rows (a function, `path`
+  // the addresses from the root's edge down to it, `cycle` when it is
+  // already above it), and under a function `loading`, `error`, `none`,
+  // `more` and `unresolved` rows. `parent` names the path of the function
+  // a row is under ("" for the root).
+  function rows() {
+    if (project === null || root === null) {
+      return [];
+    }
+    const open = openRows();
+    const out = [];
+    shown = new Set();
+    const walk = (address, path, depth, above) => {
+      const parent = path.join("/");
+      const key = keyOf(address);
+      shown.add(key);
+      const entry = cache.get(key);
+      if (entry) {
+        // Kept longest: what is in view.
+        cache.delete(key);
+        cache.set(key, entry);
+      }
+      if (!entry || (!entry.loaded && entry.loading)) {
+        out.push({ kind: "loading", id: `l:${parent}`, parent, depth, address, pending: !entry });
+        return;
+      }
+      if (!entry.loaded) {
+        out.push({ kind: "error", id: `x:${parent}`, parent, depth, address, failure: entry.failure ?? "" });
+        return;
+      }
+      if (entry.edges.length === 0) {
+        out.push({ kind: "none", id: `n:${parent}`, parent, depth });
+      }
+      for (const edge of entry.edges) {
+        const edgePath = [...path, edge.address];
+        const pathKey = edgePath.join("/");
+        const cycle = above.has(edge.address);
+        const expanded = !cycle && open.has(pathKey);
+        out.push({
+          kind: "edge",
+          id: `e:${pathKey}`,
+          path: edgePath,
+          parent,
+          depth,
+          address: edge.address,
+          name: edge.name,
+          calls: edge.calls,
+          sites: edge.sites,
+          cycle,
+          expanded,
+        });
+        if (expanded) {
+          walk(edge.address, edgePath, depth + 1, new Set([...above, edge.address]));
+        }
+      }
+      if (entry.failure !== null) {
+        out.push({ kind: "error", id: `x:${parent}`, parent, depth, address, failure: entry.failure });
+      } else if (entry.next !== null) {
+        out.push({ kind: "more", id: `m:${parent}`, parent, depth, address, loading: entry.loading });
+      }
+      if (entry.unresolved > 0) {
+        out.push({ kind: "unresolved", id: `u:${parent}`, parent, depth, count: entry.unresolved });
+      }
+    };
+    walk(root.address, [], 1, new Set([root.address]));
+    return out;
+  }
+
+  // Reads what the tree shows and nobody has asked for yet.
+  function fill() {
+    for (const row of rows()) {
+      if (row.kind === "loading" && row.pending) {
+        ensure(row.address);
+      }
+    }
+  }
+
+  return {
+    // The tree of `next` (`{ address, name }`, or null for no function) in
+    // `projectId`. Without `fetch` nothing is read until `fill`.
+    show(projectId, next, { fetch = true } = {}) {
+      const address = next === null || next === undefined ? null : normalAddress(next.address);
+      const same = projectId === project && address === (root?.address ?? null);
+      if (!same) {
+        bump();
+        project = projectId;
+        root = address === null ? null : { address, name: next.name ?? null };
+        if (root !== null) {
+          remember();
+        }
+      } else if (root !== null) {
+        root.name = next.name ?? root.name;
+      }
+      if (fetch) {
+        fill();
+      }
+      if (!same) {
+        onChange();
+      }
+    },
+    setDir(next) {
+      if (!CALL_DIRS.includes(next) || next === dir) {
+        return;
+      }
+      bump();
+      dir = next;
+      fill();
+      onChange();
+    },
+    // Opens the row at `path`, or closes it. A cycle row does not open.
+    toggle(path) {
+      if (root === null || !Array.isArray(path) || path.length === 0) {
+        return;
+      }
+      const address = path.at(-1);
+      if (new Set([root.address, ...path.slice(0, -1)]).has(address)) {
+        return;
+      }
+      const open = trees.get(treeKey())?.[dir];
+      if (!open) {
+        return;
+      }
+      const key = path.join("/");
+      if (open.has(key)) {
+        open.delete(key);
+        onChange();
+        return;
+      }
+      open.add(key);
+      onChange();
+      ensure(address, { retry: true });
+    },
+    more(address) {
+      return ensure(address, { more: true });
+    },
+    retry(address) {
+      const entry = cache.get(keyOf(address));
+      return ensure(address, { more: Boolean(entry?.loaded), retry: true });
+    },
+    fill,
+    rows,
+    entry(address) {
+      return cache.get(keyOf(address)) ?? null;
+    },
+    view() {
+      return { project, root, dir };
+    },
+    close() {
+      bump();
+      root = null;
+    },
+    forget() {
+      bump();
+      cache.clear();
+      trees.clear();
+      project = null;
+      root = null;
+    },
+  };
+}
+
+// What a key does in the tree from row `at` of `rows`: `{ move }` to
+// another row, or `{ act, index }` (expand, collapse, open, site, more,
+// retry). Only function, Load more and error rows are stopped at. Null for
+// a key that does nothing.
+function callTreeKey(rows, at, key, { shift = false } = {}) {
+  const usable = (index) => ["edge", "more", "error"].includes(rows[index]?.kind);
+  const stops = rows.map((_, index) => index).filter(usable);
+  if (stops.length === 0) {
+    return null;
+  }
+  const from = usable(at) ? at : -1;
+  const row = rows[from];
+  switch (key) {
+    case "ArrowDown":
+      // From a row that is no stop (one being read): the nearest stop on
+      // that side.
+      return {
+        move: at < 0 ? stops[0] : (stops.find((index) => index > at) ?? (from < 0 ? stops.at(-1) : from)),
+      };
+    case "ArrowUp":
+      return {
+        move: at < 0 ? stops[0] : (stops.findLast((index) => index < at) ?? (from < 0 ? stops[0] : from)),
+      };
+    case "Home":
+      return { move: stops[0] };
+    case "End":
+      return { move: stops.at(-1) };
+    case "ArrowRight": {
+      if (row?.kind !== "edge" || row.cycle) {
+        return null;
+      }
+      if (!row.expanded) {
+        return { act: "expand", index: from };
+      }
+      const pathKey = row.path.join("/");
+      const child = stops.find((index) => index > from && rows[index].parent === pathKey);
+      return child === undefined ? null : { move: child };
+    }
+    case "ArrowLeft": {
+      if (!row) {
+        return null;
+      }
+      if (row.kind === "edge" && row.expanded) {
+        return { act: "collapse", index: from };
+      }
+      const parent = rows.findIndex((entry) => entry.kind === "edge" && entry.id === `e:${row.parent}`);
+      return parent < 0 ? null : { move: parent };
+    }
+    case "Enter":
+      if (row?.kind === "edge") {
+        return { act: shift ? "site" : "open", index: from };
+      }
+      if (row?.kind === "more") {
+        return { act: "more", index: from };
+      }
+      if (row?.kind === "error") {
+        return { act: "retry", index: from };
+      }
+      return null;
+    default:
+      return null;
+  }
+}
+
+// What a key does on a direction tab: "switch" to the other tab for a
+// bare arrow, null for anything else. With Alt, Ctrl or Meta the press is
+// not the tab's, so Alt+← and Alt+→ stay Back and Forward.
+function callTabKey(key, { alt = false, ctrl = false, meta = false } = {}) {
+  if (alt || ctrl || meta) {
+    return null;
+  }
+  return key === "ArrowLeft" || key === "ArrowRight" ? "switch" : null;
+}
+
+// The id of the row the keys act on once the tree is drawn again: `active`
+// while `rows` still has it as a row to stop at. Else the row at the place
+// `active` had in `before`, or the nearest one to stop at above it, so that
+// after Load more or a read that worked the keys go on from the first new
+// row. With no such row, the first one to stop at; null for none. A
+// Reading row at the place is the one row that is kept without being a
+// stop.
+function callActiveRow(before, rows, active) {
+  const usable = (row) => ["edge", "more", "error"].includes(row?.kind);
+  if (rows.some((row) => usable(row) && row.id === active)) {
+    return active;
+  }
+  const place = active === null ? -1 : before.findIndex((row) => row.id === active);
+  if (place >= 0 && rows[place]?.kind === "loading") {
+    // The row is being read again: the Reading row holds the place until
+    // the rows that are read, or the error row, take it over.
+    return rows[place].id;
+  }
+  for (let index = Math.min(place, rows.length - 1); index >= 0; index -= 1) {
+    if (usable(rows[index])) {
+      return rows[index].id;
+    }
+  }
+  return rows.find(usable)?.id ?? null;
+}
+
+// The name of the section that holds `address`, or null.
+function sectionNameAt(address, sections) {
+  const at = addressBigInt(address);
+  if (at === null) {
+    return null;
+  }
+  const holder = (Array.isArray(sections) ? sections : []).find((section) => {
+    const start = addressBigInt(formatAddress(section?.address));
+    const size = addressBigInt(formatAddress(section?.size));
+    return start !== null && size !== null && at >= start && at < start + size;
+  });
+  return typeof holder?.name === "string" ? holder.name : null;
+}
+
+// What a row calls a function: `{ text, kind }`. The project's rename wins
+// (kind "rename"), else the server's name ("name"); both are the binary's
+// or the user's text, cut and shown with hidden characters escaped. With
+// no name, a function in a stub or PLT section is "stub 0x..." ("stub"),
+// any other "sub_..." ("sub").
+function callName(edge, notes, sections) {
+  const address = normalAddress(edge?.address);
+  const rename = address === null ? null : (notes?.get(address)?.rename ?? null);
+  const renamed = typeof rename === "string" && rename !== "";
+  const raw = renamed ? rename : edge?.name;
+  if (typeof raw === "string" && raw !== "") {
+    const characters = Array.from(raw);
+    return {
+      text: stringDisplay(
+        characters.slice(0, CALL_NAME_CHARS).join(""),
+        characters.length > CALL_NAME_CHARS,
+      ),
+      kind: renamed ? "rename" : "name",
+    };
+  }
+  if (address === null) {
+    return { text: "", kind: "sub" };
+  }
+  const section = sectionNameAt(address, sections);
+  if (section !== null && /plt|stub/i.test(section)) {
+    return { text: `stub ${address}`, kind: "stub" };
+  }
+  return { text: `sub_${address.slice(2)}`, kind: "sub" };
+}
+
+function callsText(count) {
+  return `${count} ${count === 1 ? "call" : "calls"}`;
+}
+
+// The line for the call sites with no function at the other end.
+function unresolvedText(count, dir) {
+  return dir === "callers"
+    ? `${callsText(count)} from code in no known function`
+    : `${callsText(count)} through a register or to no known function`;
+}
+
+// The status line of the panel for the root's answer `entry`.
+function callsSummary(entry, dir) {
+  if (entry === null || (!entry.loaded && entry.loading)) {
+    return "Reading the calls…";
+  }
+  if (!entry.loaded) {
+    return "";
+  }
+  const total = entry.total ?? entry.edges.length;
+  const noun = dir === "callers" ? "caller" : "callee";
+  let text = `${total} ${noun}${total === 1 ? "" : "s"}`;
+  if (entry.edges.length < total) {
+    text += ` · ${entry.edges.length} loaded`;
+  }
+  return text;
+}
+
+// The panel as the page has it: `rows` the rows drawn, `active` the id of
+// the row the keys act on, `seen` the function of the cursor the panel was
+// last set to (undefined while closed).
+// `pin` is a function the panel sent the listing to: `{ address, name,
+// until, landed }`, kept while the cursor is on it.
+const callBox = { rows: [], active: null, seen: undefined, timer: null, opener: null, pin: null };
+
+async function fetchCallPage(url, signal) {
+  const response = await apiFetch(url, { signal });
+  if (!response.ok) {
+    return { failure: await refusal(response) };
+  }
+  const page = callgraphPage(await response.json());
+  return page === null ? { failure: "The server did not answer with calls." } : { page };
+}
+
+const callGraph = inPage ? createCallGraph(fetchCallPage, { onChange: () => renderCalls() }) : null;
+
+function callsOpen() {
+  return !elements.callsSection.hidden;
+}
+
+// One row of the tree, every part written as text.
+function drawCallRow(row, index, dir, notes) {
+  const item = document.createElement("li");
+  item.id = `calls-row-${index}`;
+  item.className = `calls-row is-${row.kind}`;
+  item.dataset.index = String(index);
+  item.style.setProperty("--depth", String(Math.min(row.depth - 1, 12)));
+  item.setAttribute("role", "treeitem");
+  item.setAttribute("aria-level", String(row.depth));
+  const part = (className, text, name = null) => {
+    const span = document.createElement("span");
+    span.className = className;
+    span.textContent = text;
+    if (name !== null) {
+      span.dataset.part = name;
+    }
+    return span;
+  };
+  if (row.kind === "edge") {
+    const label = callName(row, notes, state.sections);
+    item.classList.toggle("is-cycle", row.cycle);
+    if (!row.cycle) {
+      item.setAttribute("aria-expanded", String(row.expanded));
+    }
+    const toggle = part("calls-toggle", row.cycle ? "↻" : row.expanded ? "▾" : "▸", "toggle");
+    toggle.title = row.cycle
+      ? "Already above in this tree: not opened again"
+      : row.expanded
+        ? "Close (←)"
+        : `Show its ${dir} (→)`;
+    const name = part(`calls-name mono is-${label.kind}`, label.text, "open");
+    const count = part("calls-count", `×${row.calls}`);
+    count.title = callsText(row.calls);
+    item.append(toggle, name, count);
+    const site = row.sites[0] ?? null;
+    if (site !== null) {
+      const button = part("calls-site mono", "site", "site");
+      button.title = `Go to the first call, at ${site} (Shift+Enter)`;
+      item.append(button);
+    }
+    item.title = [
+      label.text,
+      row.address,
+      callsText(row.calls),
+      site === null ? "" : `first call at ${site}`,
+      row.cycle ? "already above in this tree" : "",
+    ]
+      .filter((text) => text !== "")
+      .join(" · ");
+    return item;
+  }
+  if (row.kind === "loading") {
+    item.append(part("calls-note", "Reading…"));
+  } else if (row.kind === "none") {
+    item.append(
+      part("calls-note", row.depth === 1 ? `The project knows no ${dir} of this function.` : `No ${dir}.`),
+    );
+  } else if (row.kind === "error") {
+    item.append(part("calls-note", `The calls could not be read. ${row.failure} Enter tries again.`, "retry"));
+  } else if (row.kind === "more") {
+    item.append(part("calls-more", row.loading ? "Reading more…" : "Load more", "more"));
+  } else if (row.kind === "unresolved") {
+    item.append(part("calls-note", unresolvedText(row.count, dir)));
+  }
+  if (!["more", "error"].includes(row.kind)) {
+    item.setAttribute("aria-disabled", "true");
+  }
+  return item;
+}
+
+// Draws the panel again from the graph; the row the keys act on stays.
+function renderCalls() {
+  if (!callsOpen()) {
+    return;
+  }
+  const { root, dir } = callGraph.view();
+  for (const [tab, value] of [
+    [elements.callsCallers, "callers"],
+    [elements.callsCallees, "callees"],
+  ]) {
+    tab.setAttribute("aria-selected", String(value === dir));
+    if (value === dir) {
+      elements.callsPanel.setAttribute("aria-labelledby", tab.id);
+    }
+    tab.tabIndex = value === dir ? 0 : -1;
+  }
+  const notes = projectShown() ? state.notes : null;
+  if (root === null) {
+    elements.callsTarget.textContent = "";
+    elements.callsMessage.textContent = "The selected row is in no function the project knows.";
+  } else {
+    const name = callName(root, notes, state.sections).text;
+    elements.callsTarget.textContent = `${dir === "callers" ? "Callers" : "Callees"} of ${name} · ${root.address}`;
+    elements.callsMessage.textContent = callsSummary(callGraph.entry(root.address), dir);
+  }
+  const rows = callGraph.rows();
+  callBox.active = callActiveRow(callBox.rows, rows, callBox.active);
+  callBox.rows = rows;
+  elements.callsTree.replaceChildren(...rows.map((row, index) => drawCallRow(row, index, dir, notes)));
+  markActiveCall({ scroll: false });
+}
+
+function markActiveCall({ scroll = true } = {}) {
+  let current = null;
+  callBox.rows.forEach((row, index) => {
+    const item = document.getElementById(`calls-row-${index}`);
+    const active = row.id === callBox.active;
+    item?.classList.toggle("is-active", active);
+    item?.setAttribute("aria-selected", String(active));
+    if (active) {
+      current = item;
+    }
+  });
+  if (current) {
+    elements.callsTree.setAttribute("aria-activedescendant", current.id);
+    if (scroll) {
+      revealInList(elements.callsTree, current);
+    }
+  } else {
+    elements.callsTree.removeAttribute("aria-activedescendant");
+  }
+}
+
+// Does `act` on row `index`: open or close it, go to the function or to
+// its first call, read more, or read again.
+function callAct(act, index) {
+  const row = callBox.rows[index];
+  if (!row) {
+    return;
+  }
+  callBox.active = row.id;
+  if (act === "expand" || act === "collapse") {
+    if (row.kind === "edge" && !row.cycle && row.expanded === (act === "collapse")) {
+      callGraph.toggle(row.path);
+    }
+  } else if (act === "open") {
+    goToCall(row.address, { address: row.address, name: row.name });
+  } else if (act === "site") {
+    if (row.sites?.[0]) {
+      goToCall(row.sites[0]);
+    } else {
+      setBanner("No call site is known for this row.", "info");
+    }
+  } else if (act === "more") {
+    callGraph.more(row.address);
+  } else if (act === "retry") {
+    callGraph.retry(row.address);
+  }
+  markActiveCall();
+}
+
+// The listing goes to `address`; the panel then follows the cursor. With
+// `pin`, `address` is a function the tree named: the panel shows it even
+// where the project's function list puts the row in another (a stub).
+function goToCall(address, pin = null) {
+  if (!projectShown()) {
+    return;
+  }
+  callBox.pin = pin === null ? null : { ...pin, until: Date.now() + 5000, landed: false };
+  goWithHistory(address);
+}
+
+// The address of the selected row of the listing, or null.
+function selectedRowAddress() {
+  return normalAddress(
+    formatAddress(state.disasm?.instructions?.[state.selectedInstructionIndex]?.address),
+  );
+}
+
+// The listing goes to `address`, and the history keeps where the reader
+// was, so that Back returns there.
+function goWithHistory(address) {
+  const from = selectedRowAddress();
+  showAddress(address);
+  if (selectedRowAddress() === address) {
+    // The listing had the row: no decode records the place, so the row
+    // left and the row reached go into the history here.
+    places.hop(from, address);
+  } else {
+    // A decode is on its way and records where it lands.
+    places.visit(from);
+  }
+}
+
+// The function of the cursor for the panel, `{ address, name }`, or null.
+function cursorFunction() {
+  const where = selectedWhere();
+  const start = where?.start ?? null;
+  const pin = callBox.pin;
+  if (pin !== null) {
+    const instruction = state.disasm?.instructions?.[state.selectedInstructionIndex];
+    const row = normalAddress(formatAddress(instruction?.address));
+    if (row === pin.address || start === pin.address) {
+      pin.landed = true;
+      return { address: pin.address, name: pin.name };
+    }
+    // A jump on its way has not reached the row yet.
+    if (pin.landed || Date.now() > pin.until) {
+      callBox.pin = null;
+    }
+  }
+  return start === null ? null : { address: start, name: where.name };
+}
+
+// The panel shows the calls of the function the cursor is in. Drawing is
+// at once and from what is held; the read waits until the cursor rests.
+function followCalls() {
+  if (!inPage || !callsOpen() || !projectShown()) {
+    return;
+  }
+  const next = cursorFunction();
+  const start = next?.address ?? null;
+  if (start === callBox.seen) {
+    return;
+  }
+  callBox.seen = start;
+  callBox.active = null;
+  callGraph.show(state.project.id, next, { fetch: false });
+  renderCalls();
+  clearTimeout(callBox.timer);
+  callBox.timer = window.setTimeout(() => callGraph.fill(), CALLS_SETTLE_MS);
+}
+
+// `k` or the Calls button: shows the panel, or hides it.
+function toggleCalls() {
+  if (callsOpen()) {
+    closeCalls();
+    return;
+  }
+  if (!projectShown()) {
+    setBanner(
+      state.project === null
+        ? "Calls are read from a project. Start the server with --project to use them."
+        : `Calls belong to the project ${state.project.name}; another file is loaded.`,
+      "info",
+    );
+    return;
+  }
+  callBox.opener = document.activeElement;
+  elements.callsSection.hidden = false;
+  elements.callsButton.setAttribute("aria-pressed", "true");
+  callBox.seen = undefined;
+  followCalls();
+  // Opened on purpose: read at once.
+  clearTimeout(callBox.timer);
+  callGraph.fill();
+  elements.callsSection.scrollIntoView({ block: "nearest" });
+  elements.callsTree.focus({ preventScroll: true });
+}
+
+function closeCalls() {
+  clearTimeout(callBox.timer);
+  callBox.seen = undefined;
+  if (!callsOpen()) {
+    callGraph?.close();
+    return;
+  }
+  const inside = elements.callsSection.contains(document.activeElement);
+  elements.callsSection.hidden = true;
+  elements.callsButton.setAttribute("aria-pressed", "false");
+  // An answer still on its way is for a panel that is gone.
+  callGraph.close();
+  callBox.rows = [];
+  callBox.active = null;
+  elements.callsTree.replaceChildren();
+  const opener = callBox.opener;
+  callBox.opener = null;
+  if (!inside) {
+    return;
+  }
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus({ preventScroll: true });
+  } else {
+    document.activeElement.blur();
+  }
+}
+
+// What Escape does with the focus in the panel: closes it. Returns false
+// when the focus is elsewhere.
+function escapeInCalls() {
+  if (!callsOpen() || !elements.callsSection.contains(document.activeElement)) {
+    return false;
+  }
+  closeCalls();
+  return true;
+}
+
+// The image or the project the page shows changed: what the panel holds
+// is of another.
+function forgetCalls() {
+  closeCalls();
+  callGraph?.forget();
+}
+
+function installCallsHandlers() {
+  elements.callsButton.addEventListener("click", toggleCalls);
+  elements.callsClose.addEventListener("click", closeCalls);
+  const tabs = [elements.callsCallers, elements.callsCallees];
+  const choose = (tab) => {
+    callBox.active = null;
+    callGraph.setDir(tab === elements.callsCallers ? "callers" : "callees");
+    renderCalls();
+  };
+  for (const tab of tabs) {
+    tab.addEventListener("click", () => choose(tab));
+    tab.addEventListener("keydown", (event) => {
+      const step = callTabKey(event.key, {
+        alt: event.altKey,
+        ctrl: event.ctrlKey,
+        meta: event.metaKey,
+      });
+      if (step === "switch") {
+        event.preventDefault();
+        event.stopPropagation();
+        const other = tabs[1 - tabs.indexOf(tab)];
+        other.focus();
+        choose(other);
+      }
+    });
+  }
+  elements.callsTree.addEventListener("click", (event) => {
+    const item = event.target.closest(".calls-row");
+    const index = item ? Number(item.dataset.index) : -1;
+    const row = callBox.rows[index];
+    if (!row) {
+      return;
+    }
+    elements.callsTree.focus({ preventScroll: true });
+    const part = event.target.closest("[data-part]")?.dataset.part ?? null;
+    if (row.kind === "edge") {
+      if (part === "toggle") {
+        callAct(row.expanded ? "collapse" : "expand", index);
+      } else if (part === "site") {
+        callAct("site", index);
+      } else {
+        callAct("open", index);
+      }
+    } else if (row.kind === "more" || row.kind === "error") {
+      callAct(row.kind === "more" ? "more" : "retry", index);
+    }
+  });
+  elements.callsTree.addEventListener("keydown", (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+    if (event.key === " ") {
+      // Space is the tree's: it never toggles the listing's bookmark.
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    const at = callBox.rows.findIndex((row) => row.id === callBox.active);
+    const step = callTreeKey(callBox.rows, at, event.key, { shift: event.shiftKey });
+    if (step === null) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    if ("move" in step) {
+      callBox.active = callBox.rows[step.move].id;
+      markActiveCall();
+    } else {
+      callAct(step.act, step.index);
+    }
+  });
+}
+
 // --- Renames, comments and tags of the bound project.
 
 // True while the listing shows the image of the bound project: the only
@@ -5054,8 +7732,9 @@ async function refreshNotes() {
     renderDisasm();
     renderInspector();
   }
-  // A rename shows in the list of references too.
+  // A rename shows in the list of references and the calls too.
   renderXrefs();
+  renderCalls();
 }
 
 const noteBox = { kind: "rename", target: null, opener: null, busy: false };
@@ -5212,18 +7891,22 @@ function installGotoHandlers() {
     event.preventDefault();
     submitGoto();
   });
-  let timer = null;
-  elements.gotoInput.addEventListener("input", () => {
+  const typed = () => {
     gotoBox.ticket += 1;
     elements.gotoMessage.textContent = "";
-    clearTimeout(timer);
+  };
+  suggest.goto = createSuggestBox({
+    input: elements.gotoInput,
+    box: elements.gotoSuggest,
+    list: elements.gotoSuggestions,
+    count: elements.gotoCount,
     // Names are suggested; a number or an offset needs none.
-    if (!/^[0-9]/.test(elements.gotoInput.value.trim())) {
-      timer = window.setTimeout(
-        () => fetchSymbolSuggestions(elements.gotoInput, elements.gotoSuggestions),
-        180,
-      );
-    }
+    wanted: (text) => !/^[0-9]/.test(text.trim()),
+    onPick: typed,
+  });
+  elements.gotoInput.addEventListener("input", () => {
+    typed();
+    suggest.goto.type();
   });
   elements.gotoOverlay.addEventListener("mousedown", (event) => {
     if (event.target === elements.gotoOverlay) {
@@ -5231,6 +7914,545 @@ function installGotoHandlers() {
     }
   });
 }
+
+// --- The command palette.
+
+// The kinds of row, in the order the palette lists them. The order between
+// kinds is fixed and does not depend on the query or on any score: commands
+// first, since a command is the shortest thing to type and the one that the
+// reader meant most often; then the bookmarks, which the reader placed; then
+// the recent places, which the page recorded; last the names of the file,
+// which are the most and come from the server, so that they are never
+// above what the page itself knows. Inside a kind the rows are ranked: the
+// local kinds by the score of the match, the names by the server.
+const PALETTE_KINDS = ["command", "bookmark", "recent", "name"];
+const PALETTE_KIND_LABELS = {
+  command: "Command",
+  bookmark: "Bookmark",
+  recent: "Recent",
+  name: "Name",
+};
+
+// Rows of each local kind for a query. Commands are all listed for an empty
+// query; recent places are the newest ones.
+const PALETTE_LIMITS = { command: 12, bookmark: 6, recent: 8 };
+
+// Names asked of the server: a short list, the best first.
+const PALETTE_NAME_LIMIT = 20;
+
+// The keys of the palette are not in the table of commands: the chord works
+// in every state of the page, which no entry of that table does.
+const PALETTE_KEY_NAMES = ["Ctrl", "K"];
+const PALETTE_KEY_TEXT =
+  "Open the command palette (Cmd+K on a Mac); it opens in a text field and over a panel too";
+
+// True for Ctrl+K and Cmd+K, and for no other chord on K.
+function isPaletteKey(event) {
+  return (
+    typeof event?.key === "string" &&
+    event.key.toLowerCase() === "k" &&
+    (Boolean(event.ctrlKey) || Boolean(event.metaKey)) &&
+    !event.altKey &&
+    !event.shiftKey &&
+    !event.isComposing
+  );
+}
+
+// Whether `query` is a subsequence of `text`, and how well it fits:
+// `{ score, ranges }`, or null when it is not one. The letters of the query
+// (white space left out) are looked for in order, without regard to case; the
+// match is the tightest one that ends where the first match ends. `ranges`
+// are `[start, end)` pairs in characters, as the server gives them for names,
+// so that `matchParts` reads them. A higher score is a better match: letters
+// in a row, letters that start a word, the start of the text and a short text
+// score higher. An empty query matches everything with score 0.
+function subsequenceMatch(query, text) {
+  const wanted = Array.from(String(query ?? ""))
+    .filter((character) => !/\s/u.test(character))
+    .map((character) => character.toLowerCase());
+  if (wanted.length === 0) {
+    return { score: 0, ranges: [] };
+  }
+  const characters = Array.from(String(text ?? ""));
+  const lower = characters.map((character) => character.toLowerCase());
+  let found = 0;
+  let last = -1;
+  for (let index = 0; index < lower.length && found < wanted.length; index += 1) {
+    if (lower[index] === wanted[found]) {
+      found += 1;
+      last = index;
+    }
+  }
+  if (found < wanted.length) {
+    return null;
+  }
+  // From the end of that match back to its tightest start.
+  const at = new Array(wanted.length);
+  let want = wanted.length - 1;
+  for (let index = last; index >= 0 && want >= 0; index -= 1) {
+    if (lower[index] === wanted[want]) {
+      at[want] = index;
+      want -= 1;
+    }
+  }
+  let score = 0;
+  const ranges = [];
+  at.forEach((index, order) => {
+    score += 10;
+    if (order > 0 && at[order - 1] === index - 1) {
+      score += 8;
+      ranges[ranges.length - 1][1] = index + 1;
+    } else {
+      if (order > 0) {
+        score -= Math.min(index - at[order - 1] - 1, 5);
+      }
+      ranges.push([index, index + 1]);
+    }
+    if (index === 0 || !/[\p{L}\p{N}]/u.test(characters[index - 1])) {
+      score += 6;
+    }
+  });
+  if (at[0] === 0) {
+    score += 10;
+  }
+  return { score: score - characters.length * 0.1, ranges };
+}
+
+// Why `command` cannot run in the state `ctx`, as `{ available, reason }`.
+function commandAvailability(command, ctx) {
+  const reason = command.available(ctx);
+  return reason === null ? { available: true, reason: null } : { available: false, reason };
+}
+
+// The rows of the palette for `query`, in the order of PALETTE_KINDS, as the
+// page draws them. Rows hold data only: the page draws every name, note and
+// title from them as text. `ctx` is what `commandContext()` gives;
+// `bookmarks` and `recent` are the page's lists, `names` the rows of the
+// server's answer (`{ name, ranges }`). An empty query lists the commands
+// and the recent places and asks nothing of the names.
+//   command:  { kind, key, action, title, ranges, score, keys, available, reason }
+//   bookmark, recent: { kind, key, address, label, labelRanges, addressRanges, score }
+//   name:     { kind, key, name, ranges }
+function paletteRows({ query, ctx, bookmarks = [], recent = [], names = [] }) {
+  const text = String(query ?? "").trim();
+  const asked = text !== "";
+  const best = (rows, limit) =>
+    rows
+      .filter((row) => row !== null)
+      // The sort is stable: equal scores keep the order of the list.
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit);
+
+  const commands = SHORTCUTS.map((command) => {
+    const match = subsequenceMatch(text, command.title);
+    return match === null
+      ? null
+      : {
+          kind: "command",
+          key: `command:${command.action}`,
+          action: command.action,
+          title: command.title,
+          ranges: match.ranges,
+          score: match.score,
+          keys: shortcutKeys(command),
+          ...commandAvailability(command, ctx),
+        };
+  });
+
+  const place = (kind, entry) => {
+    const byLabel = subsequenceMatch(text, entry.label);
+    const byAddress = subsequenceMatch(text, entry.address);
+    // The marks go on the one field that matched better.
+    const useLabel = byLabel !== null && (byAddress === null || byLabel.score >= byAddress.score);
+    const match = useLabel ? byLabel : byAddress;
+    return match === null
+      ? null
+      : {
+          kind,
+          key: `${kind}:${entry.address}`,
+          address: entry.address,
+          label: entry.label,
+          labelRanges: useLabel ? match.ranges : [],
+          addressRanges: useLabel ? [] : match.ranges,
+          score: match.score,
+        };
+  };
+
+  const rows = best(commands, asked ? PALETTE_LIMITS.command : commands.length);
+  if (!asked) {
+    return [
+      ...rows,
+      ...best(
+        recent.map((entry) => place("recent", entry)),
+        PALETTE_LIMITS.recent,
+      ),
+    ];
+  }
+  const marked = best(
+    bookmarks.map((entry) => place("bookmark", entry)),
+    PALETTE_LIMITS.bookmark,
+  );
+  // A place that is listed as a bookmark is not listed again.
+  const listed = new Set(marked.map((row) => row.address));
+  const places = best(
+    recent.filter((entry) => !listed.has(entry.address)).map((entry) => place("recent", entry)),
+    PALETTE_LIMITS.recent,
+  );
+  const found = names.map((row) => ({
+    kind: "name",
+    key: `name:${row.name}`,
+    name: row.name,
+    ranges: Array.isArray(row.ranges) ? row.ranges : [],
+  }));
+  return [...rows, ...marked, ...places, ...found];
+}
+
+// What the palette knows of the page: see `needsImage` and the checks of the
+// table for the meaning of each field.
+function commandContext() {
+  const instructions = state.disasm?.instructions;
+  const rows = Boolean(instructions?.[state.selectedInstructionIndex]);
+  const shown = projectShown();
+  return {
+    image: Boolean(state.imageId),
+    rows,
+    project: shown ? "ready" : state.project === null ? "none" : "other",
+    references: xrefsOpen(),
+    target:
+      shown &&
+      rows &&
+      noteTarget(instructions, state.selectedInstructionIndex, state.notes, state.functions) !==
+        null,
+  };
+}
+
+// The rows on show, the row that Enter acts on (by its key), the text of
+// the field, the names the server last answered for it, the line under the
+// list, a message for a command that cannot run, and the element that had the
+// focus before the palette opened.
+const paletteBox = {
+  rows: [],
+  active: null,
+  query: "",
+  names: [],
+  status: "",
+  message: "",
+  opener: null,
+  search: null,
+  swallowUntil: 0,
+};
+
+// `box` as it is after the file or the project of the page changed: the
+// names and their count line belong to the file that went, and so do the
+// message and the chosen row. What the reader typed stays.
+function paletteCleared(box) {
+  return { ...box, names: [], status: "", message: "", active: null };
+}
+
+// The file or the project changed: the palette drops the names of the old
+// file, gives up the search for them (a late answer is dropped), and, if
+// open, looks the typed text up again in the new file and is drawn again.
+function resetPalette() {
+  if (paletteBox.search === null) {
+    return;
+  }
+  paletteBox.search.cancel();
+  Object.assign(paletteBox, paletteCleared(paletteBox));
+  if (!paletteOpen()) {
+    return;
+  }
+  const text = paletteBox.query.trim();
+  if (text !== "" && state.imageId) {
+    paletteBox.status = "Looking up names.";
+    paletteBox.search.type(text);
+  }
+  renderPalette();
+}
+
+function paletteOpen() {
+  return !elements.paletteOverlay.hidden;
+}
+
+// One option of the list. Every name, note and title goes in as text.
+function paletteRowNode(row, index) {
+  const item = document.createElement("li");
+  item.id = `palette-option-${index}`;
+  item.className = `palette-row is-${row.kind}`;
+  item.setAttribute("role", "option");
+  item.setAttribute("aria-selected", "false");
+  const kind = document.createElement("span");
+  kind.className = "palette-kind";
+  kind.textContent = PALETTE_KIND_LABELS[row.kind];
+  const main = document.createElement("span");
+  main.className = "palette-main";
+  const tail = document.createElement("span");
+  tail.className = "palette-tail";
+  if (row.kind === "command") {
+    appendMatchParts(main, row.title, row.ranges);
+    if (row.available) {
+      for (const key of row.keys) {
+        const cap = document.createElement("kbd");
+        cap.textContent = key;
+        tail.append(cap);
+      }
+    } else {
+      item.classList.add("is-unavailable");
+      item.setAttribute("aria-disabled", "true");
+      const reason = document.createElement("span");
+      reason.className = "palette-reason";
+      reason.textContent = row.reason;
+      tail.append(reason);
+    }
+  } else if (row.kind === "name") {
+    main.classList.add("mono");
+    appendMatchParts(main, row.name, row.ranges);
+  } else {
+    const address = document.createElement("span");
+    address.className = "mono";
+    appendMatchParts(address, row.address, row.addressRanges);
+    const label = document.createElement("span");
+    label.className = "palette-label";
+    const shown = row.label === row.address ? "" : row.label;
+    appendMatchParts(label, shown, row.labelRanges);
+    main.append(address, label);
+  }
+  item.append(kind, main, tail);
+  return item;
+}
+
+function paletteActiveIndex() {
+  return paletteBox.rows.findIndex((row) => row.key === paletteBox.active);
+}
+
+// Row `index` is the one Enter acts on: marked, in view and named to the
+// field for a screen reader.
+function setPaletteActive(index) {
+  const options = elements.paletteList.children;
+  for (const option of options) {
+    option.setAttribute("aria-selected", "false");
+  }
+  const row = paletteBox.rows[index];
+  const option = options[index];
+  if (!row || !option) {
+    paletteBox.active = null;
+    elements.paletteInput.removeAttribute("aria-activedescendant");
+    return;
+  }
+  paletteBox.active = row.key;
+  option.setAttribute("aria-selected", "true");
+  option.scrollIntoView({ block: "nearest" });
+  elements.paletteInput.setAttribute("aria-activedescendant", option.id);
+}
+
+function renderPalette() {
+  paletteBox.rows = paletteRows({
+    query: paletteBox.query,
+    ctx: commandContext(),
+    bookmarks: state.bookmarks,
+    recent: state.recent,
+    names: paletteBox.names,
+  });
+  elements.paletteList.replaceChildren(...paletteBox.rows.map(paletteRowNode));
+  const kept = paletteActiveIndex();
+  // The best match is the first row; a row the reader moved to stays.
+  setPaletteActive(paletteBox.rows.length === 0 ? -1 : Math.max(kept, 0));
+  elements.paletteInput.setAttribute("aria-expanded", String(paletteBox.rows.length > 0));
+  elements.paletteStatus.textContent =
+    paletteBox.message ||
+    paletteBox.status ||
+    (paletteBox.rows.length === 0 ? "Nothing matches." : "");
+}
+
+function openPalette() {
+  if (paletteOpen()) {
+    elements.paletteInput.focus();
+    return;
+  }
+  paletteBox.opener = document.activeElement;
+  hidePreview();
+  paletteBox.query = "";
+  paletteBox.names = [];
+  paletteBox.status = "";
+  paletteBox.message = "";
+  paletteBox.active = null;
+  elements.paletteInput.value = "";
+  elements.paletteOverlay.hidden = false;
+  elements.paletteButton.setAttribute("aria-expanded", "true");
+  renderPalette();
+  elements.paletteInput.focus();
+}
+
+// Closes the palette, and nothing else, and gives the focus back to the
+// element that had it. An answer that is still on its way is for a palette
+// that is gone.
+function closePalette() {
+  if (!paletteOpen()) {
+    return;
+  }
+  paletteBox.search.cancel();
+  elements.paletteOverlay.hidden = true;
+  elements.paletteButton.setAttribute("aria-expanded", "false");
+  elements.paletteInput.blur();
+  const opener = paletteBox.opener;
+  paletteBox.opener = null;
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus();
+  }
+}
+
+function togglePalette() {
+  if (paletteOpen()) {
+    closePalette();
+  } else {
+    openPalette();
+  }
+}
+
+// Enter on a row, or a click. A command that cannot run says why and the
+// palette stays; anything else closes the palette first, so that the focus is
+// back where it was before the command moves it, and then acts once.
+function runPaletteRow(row) {
+  if (!row) {
+    return;
+  }
+  if (row.kind === "command") {
+    const command = SHORTCUTS.find((entry) => entry.action === row.action);
+    const now = commandAvailability(command, commandContext());
+    if (!now.available) {
+      paletteBox.message = now.reason;
+      renderPalette();
+      return;
+    }
+    closePalette();
+    // Only the commands of the view keep it; the rest act on the listing
+    // behind it, so the view closes first and the focus is back there.
+    if (!paletteRowKeepsGraph(row)) {
+      closeGraph();
+    }
+    command.run();
+  } else if (row.kind === "name") {
+    closePalette();
+    closeGraph();
+    goToSymbol(row.name);
+  } else {
+    closePalette();
+    closeGraph();
+    goWithHistory(row.address);
+  }
+}
+
+// Decodes the symbol `name`; the history keeps the row the reader was on.
+function goToSymbol(name) {
+  if (!state.imageId) {
+    return;
+  }
+  places.visit(selectedRowAddress());
+  decodeSymbol(name);
+}
+
+function installPaletteHandlers() {
+  paletteBox.search = createSymbolSearch({
+    ask: (query, signal) => askSymbols(query, signal, PALETTE_NAME_LIMIT),
+    show: (answer) => {
+      paletteBox.names = answer === null ? [] : answer.rows;
+      paletteBox.status = answer === null ? "" : symbolCountText(answer);
+      renderPalette();
+    },
+  });
+  elements.paletteButton.addEventListener("click", openPalette);
+  elements.paletteInput.addEventListener("input", () => {
+    paletteBox.query = elements.paletteInput.value;
+    paletteBox.message = "";
+    paletteBox.names = [];
+    paletteBox.active = null;
+    const text = paletteBox.query.trim();
+    if (text !== "" && state.imageId) {
+      paletteBox.status = "Looking up names.";
+      paletteBox.search.type(text);
+    } else {
+      paletteBox.search.cancel();
+      paletteBox.status = "";
+    }
+    renderPalette();
+  });
+  elements.paletteInput.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+    if (event.key === "Enter") {
+      // Not a key press for a button that gets the focus as the palette closes.
+      event.preventDefault();
+      if (!event.repeat) {
+        runPaletteRow(paletteBox.rows[paletteActiveIndex()]);
+      }
+      return;
+    }
+    if (event.key === "Tab") {
+      // The field is all there is to reach in the palette.
+      event.preventDefault();
+      return;
+    }
+    const next = suggestStep(paletteBox.rows.length, paletteActiveIndex(), event.key);
+    if (next !== null) {
+      event.preventDefault();
+      setPaletteActive(next);
+    }
+  });
+  // A press anywhere in the panel but the field must not take the focus
+  // from the field.
+  elements.palettePanel.addEventListener("mousedown", (event) => {
+    if (event.target !== elements.paletteInput) {
+      event.preventDefault();
+    }
+  });
+  elements.paletteList.addEventListener("click", (event) => {
+    const item = event.target instanceof Element ? event.target.closest(".palette-row") : null;
+    const index = item === null ? -1 : Array.prototype.indexOf.call(elements.paletteList.children, item);
+    if (index >= 0) {
+      // The second click of a double click would land on the page under
+      // the palette that this click closes.
+      paletteBox.swallowUntil = Date.now() + 500;
+      runPaletteRow(paletteBox.rows[index]);
+    }
+  });
+  document.addEventListener(
+    "click",
+    (event) => {
+      if (event.detail > 1 && Date.now() < paletteBox.swallowUntil) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    },
+    true,
+  );
+  elements.paletteOverlay.addEventListener("mousedown", (event) => {
+    if (event.target === elements.paletteOverlay) {
+      closePalette();
+    }
+  });
+  // Before every other handler of the page, so that the chord opens the
+  // palette in each state, and Escape closes the palette and no layer under it.
+  document.addEventListener(
+    "keydown",
+    (event) => {
+      if (isPaletteKey(event)) {
+        // Browsers take Ctrl+K for their own search field.
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) {
+          togglePalette();
+        }
+      } else if (paletteOpen() && event.key === "Escape" && !event.isComposing) {
+        event.preventDefault();
+        event.stopPropagation();
+        closePalette();
+      }
+    },
+    true,
+  );
+}
+
+// --- end of the command palette.
 
 // --- The pseudocode pane.
 
@@ -5422,6 +8644,780 @@ function installPseudocodeHandlers() {
   window.addEventListener("resize", placePseudocode);
   document.addEventListener("scroll", placePseudocode, { capture: true, passive: true });
 }
+
+// --- The graph view.
+
+// What the view holds while it is open: the element that had the focus
+// before, the number of the request under way and its controller, the
+// answers read (by function; the oldest goes past `GRAPH_HELD`), the model
+// and the layout that are drawn, the view (shift and scale), the active
+// block and the block that holds the listing's row, the elements of the
+// blocks and of the edges by block, and a drag under way.
+const GRAPH_HELD = 16;
+const graphBox = {
+  opener: null,
+  sequence: 0,
+  request: null,
+  held: new Map(),
+  target: null,
+  last: null,
+  model: null,
+  content: null,
+  layout: null,
+  view: { x: 0, y: 0, k: 1 },
+  active: null,
+  cursor: null,
+  svg: null,
+  world: null,
+  blocks: new Map(),
+  edges: [],
+  drag: null,
+};
+
+function graphOpen() {
+  return inPage && !elements.graphOverlay.hidden;
+}
+
+// True while no layer above the view is open: the help list, the go-to box,
+// the note box and the palette are above it, and the topmost layer owns the
+// keys.
+function graphOnTop() {
+  return (
+    elements.shortcutOverlay.hidden &&
+    elements.gotoOverlay.hidden &&
+    elements.noteOverlay.hidden &&
+    elements.paletteOverlay.hidden
+  );
+}
+
+// An SVG element with attributes, and text if given. Names and instruction
+// text only ever come in as `text`, which is a text node.
+function svgNode(name, attributes = {}, text = null) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", name);
+  for (const [key, value] of Object.entries(attributes)) {
+    node.setAttribute(key, String(value));
+  }
+  if (text !== null) {
+    node.textContent = text;
+  }
+  return node;
+}
+
+// The function the view shows: the function of the selected row, as
+// `{ name, address, project }`, or null. A project's own function list names
+// it; without one (or where it knows none) the nearest symbol at or above
+// the row does, as for the pseudocode. A listing that starts inside the
+// function (after Enter in the view, which decodes from the block) has no
+// symbol row above the selected one; then the function drawn last holds the
+// row if its blocks reach that far.
+function graphTarget() {
+  const instructions = state.disasm?.instructions;
+  const where = selectedWhere();
+  if (where?.start && (where.name || projectShown())) {
+    return {
+      name: where.name ?? `sub_${where.start.slice(2)}`,
+      address: where.start,
+      project: projectShown() ? state.project.id : null,
+    };
+  }
+  const found = pseudocodeTarget(instructions, state.selectedInstructionIndex);
+  const address = normalAddress(found?.address);
+  if (found !== null && address !== null) {
+    return { name: found.name, address, project: null };
+  }
+  const last = graphBox.last;
+  const row = addressBigInt(selectedRowAddress());
+  if (last !== null && last.imageId === state.imageId && row !== null && row >= last.from && row < last.to) {
+    return last.target;
+  }
+  return null;
+}
+
+// `Graph` button and `f`: shows the view over the page and reads the graph
+// of the function of the selected row.
+function openGraph() {
+  if (graphOpen()) {
+    focusGraph();
+    return;
+  }
+  graphBox.opener = document.activeElement;
+  hidePreview();
+  elements.copyMenu.hidden = true;
+  closeSettings();
+  graphBox.cursor = selectedRowAddress();
+  graphBox.target = graphTarget();
+  elements.graphOverlay.hidden = false;
+  elements.shell.inert = true;
+  // The page behind does not scroll while the view is open; closing it
+  // lifts the lock, and the page is where it was.
+  document.documentElement.classList.add("graph-open");
+  elements.graphButton.setAttribute("aria-expanded", "true");
+  elements.graphClose.focus({ preventScroll: true });
+  loadGraph();
+}
+
+// Closes the view, and nothing else. An answer still on its way is for a
+// view that is gone; the focus goes back to where it was.
+function closeGraph() {
+  if (!graphOpen()) {
+    return;
+  }
+  graphBox.sequence += 1;
+  graphBox.request?.abort();
+  graphBox.request = null;
+  elements.graphOverlay.hidden = true;
+  elements.shell.inert = false;
+  document.documentElement.classList.remove("graph-open");
+  elements.graphButton.setAttribute("aria-expanded", "false");
+  forgetGraphDrawing();
+  const opener = graphBox.opener;
+  graphBox.opener = null;
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus({ preventScroll: true });
+  } else {
+    document.activeElement?.blur?.();
+  }
+}
+
+// What is drawn goes; the answers read stay.
+function forgetGraphDrawing() {
+  graphBox.model = null;
+  graphBox.content = null;
+  graphBox.layout = null;
+  graphBox.active = null;
+  graphBox.svg = null;
+  graphBox.world = null;
+  graphBox.blocks = new Map();
+  graphBox.edges = [];
+  graphBox.drag = null;
+  elements.graphStage.replaceChildren();
+  elements.graphList.replaceChildren();
+  elements.graphList.hidden = true;
+  elements.graphAnnounce.textContent = "";
+}
+
+// The image or the project changed: what the view shows is of another.
+function forgetGraph() {
+  graphBox.held.clear();
+  graphBox.last = null;
+  closeGraph();
+}
+
+// Puts the focus on what the reader works with in the view.
+function focusGraph() {
+  const target = graphBox.svg ?? (!elements.graphList.hidden ? elements.graphList.querySelector("a") : null);
+  (target ?? elements.graphClose).focus({ preventScroll: true });
+}
+
+// A state without a drawing: the text says what happened. `retry` offers to
+// ask again.
+function showGraphState(kind, message, retry = false) {
+  forgetGraphDrawing();
+  elements.graphPanel.dataset.state = kind;
+  elements.graphStage.setAttribute("aria-busy", String(kind === "loading"));
+  elements.graphStatus.textContent = message;
+  elements.graphRetry.hidden = !retry;
+}
+
+// Reads the graph of the function and draws it. One request is under way
+// at a time: a new one cancels the old, and an answer of an old one is
+// dropped.
+async function loadGraph() {
+  graphBox.sequence += 1;
+  const sequence = graphBox.sequence;
+  graphBox.request?.abort();
+  graphBox.request = null;
+  const target = graphBox.target;
+  elements.graphTitle.textContent = target === null ? "Graph" : `Graph · ${target.name}`;
+  if (!state.imageId) {
+    showGraphState("none", "Load a binary first: the graph is read from the file and the function at the selected row.");
+    return;
+  }
+  if (target === null) {
+    showGraphState(
+      "not-function",
+      "The selected row is not in a function the page knows: no symbol starts at or above it. If the list of functions is still coming, try again.",
+      true,
+    );
+    return;
+  }
+  const request = graphRequest({
+    project: target.project,
+    imageId: state.imageId,
+    name: target.name,
+    address: target.address,
+  });
+  if (request === null) {
+    showGraphState("not-function", "The selected row has no function to read a graph for.");
+    return;
+  }
+  const key = `${state.imageId}|${request.url}|${request.init.body ?? ""}`;
+  const held = graphBox.held.get(key);
+  if (held) {
+    drawGraph(held);
+    return;
+  }
+  showGraphState("loading", `Reading the graph of ${target.name}…`);
+  const controller = new AbortController();
+  graphBox.request = controller;
+  let payload = null;
+  let failure = null;
+  try {
+    const response = await apiFetch(request.url, { ...request.init, signal: controller.signal });
+    const body = await response.json().catch(() => null);
+    if (response.ok) {
+      payload = body;
+    } else {
+      failure = graphFailure(response.status, body);
+    }
+  } catch (error) {
+    failure = graphFailure(0, null);
+  }
+  if (sequence !== graphBox.sequence || !graphOpen()) {
+    return;
+  }
+  graphBox.request = null;
+  if (failure !== null || payload === null) {
+    const shown = failure ?? graphFailure(0, null);
+    showGraphState(shown.state, shown.message, shown.retry);
+    return;
+  }
+  graphBox.held.set(key, payload);
+  if (graphBox.held.size > GRAPH_HELD) {
+    graphBox.held.delete(graphBox.held.keys().next().value);
+  }
+  drawGraph(payload);
+}
+
+// The width of a character of the boxes' monospace text, measured in the
+// page; null if it cannot be measured.
+function measureGraphChar() {
+  const svg = svgNode("svg", { class: "graph-svg graph-measure", "aria-hidden": "true" });
+  const text = svgNode("text", { class: "graph-line", x: 0, y: 20 }, "M".repeat(40));
+  svg.append(text);
+  elements.graphStage.append(svg);
+  let width = null;
+  try {
+    width = text.getBBox().width / 40;
+  } catch (error) {
+    width = null;
+  }
+  svg.remove();
+  return Number.isFinite(width) && width > 2 ? width : null;
+}
+
+// The answer is a graph or a list. The model is made from the answer and
+// the rows of the listing; if the layout cannot be made the list shows.
+function drawGraph(payload) {
+  forgetGraphDrawing();
+  const instructions = state.disasm?.instructions;
+  const model = graphModel(payload, instructions);
+  if (model?.tooLarge) {
+    const plan = graphPlan(model);
+    showGraphState("too-large", plan.message);
+    return;
+  }
+  if (model !== null && graphBox.target !== null) {
+    const lastNode = model.nodes[model.nodes.length - 1].id;
+    graphBox.last = {
+      imageId: state.imageId,
+      target: graphBox.target,
+      from: BigInt(model.nodes[0].id),
+      to: graphLastBlockEnd(instructions, lastNode) ?? BigInt(lastNode) + 1n,
+    };
+  }
+  const measured = measureGraphChar();
+  const content = graphContent(model, instructions);
+  const cursor = graphBlockAt(model, graphBox.cursor);
+  if (cursor !== null) {
+    content.get(cursor).tag = "cursor";
+  }
+  const plan = graphPlan(model, { content, metrics: measured === null ? {} : { char: measured } });
+  elements.graphRetry.hidden = true;
+  elements.graphStage.setAttribute("aria-busy", "false");
+  graphBox.model = model;
+  graphBox.content = content;
+  if (plan.mode === "list") {
+    drawGraphList(plan);
+    return;
+  }
+  elements.graphPanel.dataset.state = "graph";
+  const layout = plan.layout;
+  graphBox.layout = layout;
+  const svg = svgNode("svg", {
+    class: "graph-svg",
+    role: "listbox",
+    tabindex: "0",
+    "aria-label": `Blocks of ${model.name || graphBox.target?.name || "the function"}, drawn as a graph`,
+    "aria-orientation": "vertical",
+  });
+  const defs = svgNode("defs");
+  for (const kind of ["taken", "fallthrough", "branch"]) {
+    const marker = svgNode("marker", {
+      id: `graph-arrow-${kind}`,
+      viewBox: "0 0 10 10",
+      refX: 9,
+      refY: 5,
+      markerWidth: 9,
+      markerHeight: 9,
+      markerUnits: "userSpaceOnUse",
+      orient: "auto",
+    });
+    marker.append(svgNode("path", { d: "M0 1 L10 5 L0 9 z", class: `graph-arrow is-${kind}` }));
+    defs.append(marker);
+    // The mark at the start of a back edge: a diamond.
+    const start = svgNode("marker", {
+      id: `graph-back-${kind}`,
+      viewBox: "0 0 10 10",
+      refX: 5,
+      refY: 5,
+      markerWidth: 9,
+      markerHeight: 9,
+      markerUnits: "userSpaceOnUse",
+    });
+    start.append(svgNode("path", { d: "M5 0 L10 5 L5 10 L0 5 z", class: `graph-arrow is-${kind}` }));
+    defs.append(start);
+  }
+  const world = svgNode("g", { class: "graph-world" });
+  const edgeLayer = svgNode("g", { class: "graph-edges" });
+  const blockLayer = svgNode("g", { class: "graph-blocks" });
+  graphBox.edges = layout.edges.map((edge) => {
+    const path = drawGraphEdge(edge);
+    edgeLayer.append(path);
+    return { edge, path };
+  });
+  const nodes = new Map(model.nodes.map((node) => [node.id, node]));
+  graphBox.blocks = new Map();
+  for (const box of layout.boxes) {
+    const group = drawGraphBlock(box, nodes.get(box.id), content.get(box.id), layout, box.id === cursor);
+    graphBox.blocks.set(box.id, group);
+    blockLayer.append(group);
+  }
+  world.append(edgeLayer, blockLayer);
+  svg.append(defs, world);
+  elements.graphStage.replaceChildren(svg);
+  graphBox.svg = svg;
+  graphBox.world = world;
+  const outside = model.outside.length;
+  elements.graphStatus.textContent =
+    `${model.nodes.length} ${model.nodes.length === 1 ? "block" : "blocks"}, ` +
+    `${model.edges.length} ${model.edges.length === 1 ? "edge" : "edges"}` +
+    (outside > 0 ? `, ${outside} ${outside === 1 ? "jump leaves" : "jumps leave"} the function` : "") +
+    (cursor === null ? "" : `. The block of the selected row is marked.`);
+  const start = cursor ?? model.entry;
+  setGraphActive(start, { reveal: false });
+  graphBox.view = graphHomeView();
+  applyGraphView();
+  svg.focus({ preventScroll: true });
+}
+
+// The view that opens the drawing and that `0` returns to: scale 1, with
+// the active block in the middle of the area.
+function graphHomeView() {
+  const box = graphBox.layout?.boxes.find((entry) => entry.id === graphBox.active);
+  return graphCenterOn(box, graphArea(), 1) ?? { x: 0, y: 0, k: 1 };
+}
+
+function graphArea() {
+  const rect = elements.graphStage.getBoundingClientRect();
+  return { width: rect.width, height: rect.height };
+}
+
+function applyGraphView() {
+  const { x, y, k } = graphBox.view;
+  graphBox.world?.setAttribute("transform", `translate(${x} ${y}) scale(${k})`);
+}
+
+// The legend, from the same table as the lines: a short sample of each line
+// beside its words. Built once, from DOM calls.
+function drawGraphLegend() {
+  const list = elements.graphLegend;
+  list.replaceChildren();
+  for (const item of graphLegend()) {
+    const sample = svgNode("svg", {
+      class: "graph-key",
+      width: 38,
+      height: 12,
+      viewBox: "0 0 38 12",
+      "aria-hidden": "true",
+      focusable: "false",
+    });
+    sample.append(
+      svgNode("line", {
+        class: `graph-edge is-${item.kind}`,
+        x1: item.start ? 8 : 1,
+        y1: 6,
+        x2: 37,
+        y2: 6,
+        "stroke-dasharray": item.dash,
+      }),
+    );
+    if (item.start) {
+      sample.append(svgNode("path", { class: `graph-arrow is-${item.kind}`, d: "M5 1 L10 6 L5 11 L0 6 z" }));
+    }
+    const row = document.createElement("li");
+    row.append(sample, document.createTextNode(item.label));
+    list.append(row);
+  }
+}
+
+// One edge as a path: kind and direction are in its class, and in the
+// title, which a pointer or a screen reader finds.
+function drawGraphEdge(edge) {
+  const style = graphEdgeStyle(edge.kind, edge.back);
+  const arrow = style.kind;
+  const d = edge.points
+    .map((point, at) => `${at === 0 ? "M" : "L"}${Math.round(point.x * 100) / 100} ${Math.round(point.y * 100) / 100}`)
+    .join(" ");
+  const path = svgNode("path", {
+    d,
+    class: `graph-edge is-${arrow}${edge.back ? " is-back" : ""}`,
+    "stroke-dasharray": style.dash,
+    "marker-end": `url(#graph-arrow-${arrow})`,
+    "data-from": edge.from,
+    "data-to": edge.to,
+  });
+  if (style.start) {
+    path.setAttribute("marker-start", `url(#graph-back-${arrow})`);
+  }
+  const inside = edge.at !== edge.to ? `, into the block at ${edge.at}` : "";
+  const label = { taken: "taken", fallthrough: "falls through", branch: "unconditional" }[arrow];
+  path.append(
+    svgNode("title", {}, `${label}${edge.back ? ", back edge" : ""}: ${edge.from} to ${edge.to}${inside}`),
+  );
+  return path;
+}
+
+// One block as a group: a box, its address, its instructions (the first
+// ones; the rest is counted) and a tag if it holds the selected row.
+function drawGraphBlock(box, node, held, layout, cursor) {
+  const m = layout.metrics;
+  const group = svgNode("g", {
+    id: `graph-b-${box.id}`,
+    class: `graph-block${cursor ? " is-cursor" : ""}`,
+    role: "option",
+    "aria-selected": "false",
+    "aria-label": graphBlockLabel(node, held, layout, cursor),
+    "data-id": box.id,
+  });
+  group.append(svgNode("rect", { x: box.x, y: box.y, width: box.width, height: box.height, rx: 4 }));
+  const row = (at) => box.y + m.pad + (at > 0 ? m.rule : 0) + (at + 0.78) * m.line;
+  const left = box.x + m.pad;
+  group.append(svgNode("text", { class: "graph-title", x: left, y: row(0) }, graphTitle(node, held)));
+  if (held?.tag) {
+    group.append(
+      svgNode("text", { class: "graph-tag", x: box.x + box.width - m.pad, y: row(0), "text-anchor": "end" }, held.tag),
+    );
+  }
+  const lines = held?.lines ?? [];
+  if (lines.length > 0 || (held?.more ?? 0) > 0) {
+    const ruleY = box.y + m.pad + m.line + m.rule / 2;
+    group.append(svgNode("line", { class: "graph-rule", x1: box.x, x2: box.x + box.width, y1: ruleY, y2: ruleY }));
+  }
+  lines.forEach((text, at) => {
+    group.append(svgNode("text", { class: "graph-line", x: left, y: row(at + 1) }, text));
+  });
+  if ((held?.more ?? 0) > 0) {
+    group.append(svgNode("text", { class: "graph-more", x: left, y: row(lines.length + 1) }, graphMoreText(held.more)));
+  }
+  return group;
+}
+
+// The blocks as a list, for a function that is not drawn: block, size, and
+// where it goes; the addresses are links to the listing. The reason is said
+// above the list.
+function drawGraphList(plan) {
+  elements.graphPanel.dataset.state = "list";
+  elements.graphStatus.textContent = plan.message;
+  const list = elements.graphList;
+  list.hidden = false;
+  list.replaceChildren(
+    ...plan.rows.map((row) => {
+      const item = document.createElement("li");
+      item.className = "graph-list-row";
+      const link = (address) => {
+        const anchor = document.createElement("a");
+        anchor.href = formatLocationHash(address);
+        anchor.dataset.address = address;
+        anchor.textContent = address;
+        return anchor;
+      };
+      const head = document.createElement("span");
+      head.className = "graph-list-head";
+      head.append(link(row.address), ` · ${row.size}`);
+      if (row.terminator) {
+        head.append(` · ${row.terminator.replaceAll("_", " ")}`);
+      }
+      item.append(head);
+      const exits = document.createElement("span");
+      exits.className = "graph-list-exits";
+      if (row.successors.length === 0 && row.outside.length === 0) {
+        exits.append("leaves the function or ends");
+      } else {
+        exits.append("goes to ");
+        row.successors.forEach((successor, at) => {
+          if (at > 0) {
+            exits.append(", ");
+          }
+          exits.append(link(successor.to), ` (${successor.kind}${successor.back ? ", back" : ""})`);
+        });
+        row.outside.forEach((out, at) => {
+          if (at > 0 || row.successors.length > 0) {
+            exits.append(", ");
+          }
+          exits.append(`${out.to} (${out.kind}, outside the function)`);
+        });
+      }
+      item.append(exits);
+      return item;
+    }),
+  );
+  (list.querySelector("a") ?? elements.graphClose).focus({ preventScroll: true });
+}
+
+// Makes `id` the active block: marks it, tells the screen reader, and with
+// `reveal` pans so that it is in view.
+function setGraphActive(id, { reveal = true } = {}) {
+  const layout = graphBox.layout;
+  if (!layout || !graphBox.blocks.has(id)) {
+    return;
+  }
+  graphBox.blocks.get(graphBox.active)?.classList.remove("is-active");
+  graphBox.blocks.get(graphBox.active)?.setAttribute("aria-selected", "false");
+  graphBox.active = id;
+  const group = graphBox.blocks.get(id);
+  group.classList.add("is-active");
+  group.setAttribute("aria-selected", "true");
+  graphBox.svg.setAttribute("aria-activedescendant", group.id);
+  elements.graphAnnounce.textContent = group.getAttribute("aria-label");
+  for (const { edge, path } of graphBox.edges) {
+    path.classList.toggle("is-linked", edge.from === id || edge.to === id);
+  }
+  if (reveal) {
+    revealGraphBlock(id);
+  }
+}
+
+// Pans, if the block is not whole in view, so that it is in the middle.
+function revealGraphBlock(id) {
+  const box = graphBox.layout.boxes.find((entry) => entry.id === id);
+  const area = graphArea();
+  const { x, y, k } = graphBox.view;
+  const margin = 12;
+  const out =
+    box.x * k + x < margin ||
+    box.y * k + y < margin ||
+    (box.x + box.width) * k + x > area.width - margin ||
+    (box.y + box.height) * k + y > area.height - margin;
+  if (out) {
+    graphBox.view = graphCenterOn(box, area, k);
+    applyGraphView();
+  }
+}
+
+// A key in the open view; true if the view took it. Keys it does not take
+// go on to the page, which treats the view as a dialog: only `?` and Escape
+// act. In the list the arrows and Enter are the browser's.
+function handleGraphKey(event) {
+  if (event.isComposing) {
+    return false;
+  }
+  if (event.key === "Tab") {
+    const reachable = [
+      ...elements.graphPanel.querySelectorAll("button, a[href], [tabindex='0']"),
+    ].filter((node) => !node.hidden && !node.closest("[hidden]") && !node.disabled);
+    if (reachable.length === 0) {
+      return false;
+    }
+    const at = reachable.indexOf(document.activeElement);
+    const next = event.shiftKey ? (at <= 0 ? reachable.length - 1 : at - 1) : at === reachable.length - 1 ? 0 : at + 1;
+    event.preventDefault();
+    reachable[next].focus({ preventScroll: true });
+    return true;
+  }
+  if (graphBox.layout === null) {
+    return false;
+  }
+  const typed = graphKeyAction(event.key, {
+    shift: event.shiftKey,
+    ctrl: event.ctrlKey,
+    alt: event.altKey,
+    meta: event.metaKey,
+  });
+  if (typed === null) {
+    return false;
+  }
+  // Enter and Space on a button press it.
+  if ((typed.action === "go" || typed.action === "none") && event.target instanceof Element && event.target.closest("button, a[href]")) {
+    return false;
+  }
+  event.preventDefault();
+  if (event.repeat && typed.action === "go") {
+    return true;
+  }
+  const area = graphArea();
+  switch (typed.action) {
+    case "zoom":
+      graphBox.view = graphZoomAt(graphBox.view, typed.factor, { x: area.width / 2, y: area.height / 2 });
+      applyGraphView();
+      break;
+    case "reset":
+      graphBox.view = graphHomeView();
+      applyGraphView();
+      break;
+    case "pan":
+      graphBox.view = graphPan(graphBox.view, typed.dx, typed.dy);
+      applyGraphView();
+      break;
+    case "move": {
+      const next = graphNeighbor(graphBox.model, graphBox.layout, graphBox.active, typed.key);
+      if (next !== null) {
+        setGraphActive(next);
+      }
+      break;
+    }
+    case "go":
+      goToGraphBlock(graphBox.active);
+      break;
+    default:
+      // "none": Space is the view's, and does nothing.
+      break;
+  }
+  return true;
+}
+
+// Closes the view and goes to the first row of the block in the listing;
+// the history keeps the row the reader was on, so that Back returns.
+function goToGraphBlock(address) {
+  const target = normalAddress(address);
+  if (target === null) {
+    return;
+  }
+  closeGraph();
+  goWithHistory(target);
+}
+
+function zoomGraphBy(factor) {
+  if (graphBox.layout === null) {
+    return;
+  }
+  const area = graphArea();
+  graphBox.view = graphZoomAt(graphBox.view, factor, { x: area.width / 2, y: area.height / 2 });
+  applyGraphView();
+}
+
+function installGraphHandlers() {
+  const stage = elements.graphStage;
+  elements.graphButton.addEventListener("click", openGraph);
+  elements.graphClose.addEventListener("click", closeGraph);
+  // Asking again finds the function afresh: the list of functions may have
+  // come since the view was opened.
+  elements.graphRetry.addEventListener("click", () => {
+    if (graphBox.target === null) {
+      graphBox.target = graphTarget();
+    }
+    loadGraph();
+  });
+  // A new place that the view did not make (the browser's Back, a changed
+  // fragment) is a place the drawing is not of.
+  window.addEventListener("popstate", closeGraph);
+  window.addEventListener("hashchange", closeGraph);
+  drawGraphLegend();
+  elements.graphZoomIn.addEventListener("click", () => zoomGraphBy(1.25));
+  elements.graphZoomOut.addEventListener("click", () => zoomGraphBy(0.8));
+  elements.graphReset.addEventListener("click", () => {
+    if (graphBox.layout !== null) {
+      graphBox.view = graphHomeView();
+      applyGraphView();
+    }
+  });
+  elements.graphFit.addEventListener("click", () => {
+    if (graphBox.layout !== null) {
+      graphBox.view = graphFit(graphBox.layout, graphArea());
+      applyGraphView();
+    }
+  });
+  elements.graphList.addEventListener("click", (event) => {
+    const link = event.target instanceof Element ? event.target.closest("a[data-address]") : null;
+    if (link) {
+      event.preventDefault();
+      goToGraphBlock(link.dataset.address);
+    }
+  });
+  // The wheel zooms around the pointer.
+  stage.addEventListener(
+    "wheel",
+    (event) => {
+      if (graphBox.layout === null) {
+        return;
+      }
+      event.preventDefault();
+      const rect = stage.getBoundingClientRect();
+      const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
+      graphBox.view = graphZoomAt(graphBox.view, Math.exp(-delta * (event.ctrlKey ? 0.01 : 0.0015)), {
+        x: event.clientX - rect.left,
+        y: event.clientY - rect.top,
+      });
+      applyGraphView();
+    },
+    { passive: false },
+  );
+  // A drag pans; a press that did not move picks the block under it.
+  stage.addEventListener("pointerdown", (event) => {
+    if (graphBox.layout === null || event.button !== 0) {
+      return;
+    }
+    graphBox.drag = { id: event.pointerId, x: event.clientX, y: event.clientY, moved: false };
+  });
+  stage.addEventListener("pointermove", (event) => {
+    const drag = graphBox.drag;
+    if (drag === null || drag.id !== event.pointerId) {
+      return;
+    }
+    const dx = event.clientX - drag.x;
+    const dy = event.clientY - drag.y;
+    if (!drag.moved && Math.hypot(dx, dy) < 4) {
+      return;
+    }
+    if (!drag.moved) {
+      // From here the drag is the stage's, wherever the pointer goes; a
+      // press that never moves keeps its own target, for the click.
+      stage.setPointerCapture?.(event.pointerId);
+    }
+    drag.moved = true;
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    graphBox.view = graphPan(graphBox.view, dx, dy);
+    applyGraphView();
+    stage.classList.add("is-dragging");
+  });
+  const endDrag = (event) => {
+    const drag = graphBox.drag;
+    if (drag === null || drag.id !== event.pointerId) {
+      return;
+    }
+    graphBox.drag = null;
+    stage.classList.remove("is-dragging");
+    stage.releasePointerCapture?.(event.pointerId);
+    if (!drag.moved && event.type === "pointerup") {
+      const block = event.target instanceof Element ? event.target.closest(".graph-block") : null;
+      if (block) {
+        setGraphActive(block.dataset.id);
+      }
+      graphBox.svg?.focus({ preventScroll: true });
+    }
+  };
+  stage.addEventListener("pointerup", endDrag);
+  stage.addEventListener("pointercancel", endDrag);
+  stage.addEventListener("dblclick", (event) => {
+    const block = event.target instanceof Element ? event.target.closest(".graph-block") : null;
+    if (block) {
+      goToGraphBlock(block.dataset.id);
+    }
+  });
+}
+
+// --- end of the graph view.
 
 // --- The hex pane.
 
@@ -5667,7 +9663,7 @@ function recordPlace() {
   if (address === null) {
     return;
   }
-  places.visit(address);
+  places.visit(address, minimapLanding(address));
   state.pendingLocation = null;
   state.recent = recordRecent(state.recent, {
     address,
@@ -5707,6 +9703,7 @@ function toggleSelectedBookmark() {
 }
 
 function renderBookmarks() {
+  syncMinimap();
   elements.bookmarkSection.hidden = state.bookmarks.length === 0;
   elements.bookmarkList.replaceChildren(
     ...state.bookmarks.map((mark) => {
@@ -5805,76 +9802,74 @@ function showCopyMenu(x, y) {
   elements.copyMenu.querySelector("button")?.focus();
 }
 
+// What the key `action` of the table does; the palette runs the same `run`.
 function runShortcut(action) {
-  if (action === "help") {
-    toggleShortcutOverlay();
-  } else if (action === "back") {
-    places.back();
-  } else if (action === "forward") {
-    places.forward();
-  } else if (action === "filter") {
-    elements.filterInput.focus();
-    elements.filterInput.select();
-  } else if (action === "goto") {
-    openGoto();
-  } else if (action === "hex") {
-    toggleHex();
-  } else if (action === "pseudocode") {
-    togglePseudocode();
-  } else if (action === "next-function") {
-    stepFunction(1);
-  } else if (action === "previous-function") {
-    stepFunction(-1);
-  } else if (action === "bookmark") {
-    toggleSelectedBookmark();
-  } else if (action === "rename" || action === "comment") {
-    openNote(action);
-  } else if (action === "undo-note") {
-    undoNote();
-  } else if (action === "references") {
-    openXrefs();
-  } else if (action === "strings") {
-    toggleStrings();
-  } else if (action === "next-reference") {
-    stepXref(1);
-  } else if (action === "previous-reference") {
-    stepXref(-1);
-  } else if (action === "cancel") {
-    // One press closes one layer: the references only when nothing else
-    // is open or running and the key is not for a text field.
-    const busy = {
+  SHORTCUTS.find((command) => command.action === action)?.run();
+}
+
+// Escape: one press closes one layer.
+function cancelLayers() {
+  // The graph view is a layer of its own: Escape closes it and nothing
+  // under it. The help list, which opens over it, closes first.
+  if (graphOpen()) {
+    const layer = graphEscapeLayer({
       help: !elements.shortcutOverlay.hidden,
       goto: !elements.gotoOverlay.hidden,
       note: !elements.noteOverlay.hidden,
-      copy: !elements.copyMenu.hidden,
-      settings: !elements.settingsPopover.hidden,
-      preview: preview.anchor !== null,
-      highlight: state.highlight !== null,
-      request: elements.body.dataset.phase !== "idle",
-    };
-    // With the focus in the strings panel the press is the panel's: it
-    // clears the panel's filter or closes the panel.
-    const strings = escapeClosesReferences(busy) && escapeInStrings();
-    const alone =
-      !strings && escapeClosesReferences({ ...busy, typing: isTextEntry(document.activeElement) });
-    elements.shortcutOverlay.hidden = true;
-    if (alone) {
-      closeXrefs();
+    });
+    if (layer === "help") {
+      elements.shortcutOverlay.hidden = true;
+    } else if (layer === "goto") {
+      closeGoto();
+    } else if (layer === "note") {
+      closeNote();
+    } else {
+      closeGraph();
     }
-    closeGoto();
-    closeNote();
-    elements.copyMenu.hidden = true;
-    closeSettings();
-    hidePreview();
-    if (state.highlight !== null) {
-      state.highlight = null;
-      renderDisasm();
-    }
-    // With nothing in flight this does nothing.
-    requests.cancel();
-  } else if (action.startsWith("copy-")) {
-    copySelected(action.slice("copy-".length));
+    return;
   }
+  // One press closes one layer: the references only when nothing else
+  // is open or running and the key is not for a text field.
+  const busy = {
+    help: !elements.shortcutOverlay.hidden,
+    goto: !elements.gotoOverlay.hidden,
+    note: !elements.noteOverlay.hidden,
+    copy: !elements.copyMenu.hidden,
+    settings: !elements.settingsPopover.hidden,
+    preview: preview.anchor !== null,
+    highlight: state.highlight !== null,
+    request: elements.body.dataset.phase !== "idle",
+  };
+  // With the focus in the strings panel the press is the panel's: it
+  // clears the panel's filter or closes the panel.
+  const strings = escapeClosesReferences(busy) && escapeInStrings();
+  // The same for the calls panel; else the references close first, then
+  // the calls.
+  const calls = !strings && escapeClosesReferences(busy) && escapeInCalls();
+  const alone =
+    !strings &&
+    !calls &&
+    escapeClosesReferences({ ...busy, typing: isTextEntry(document.activeElement) });
+  elements.shortcutOverlay.hidden = true;
+  if (alone) {
+    if (xrefsOpen()) {
+      closeXrefs();
+    } else {
+      closeCalls();
+    }
+  }
+  closeGoto();
+  closeNote();
+  elements.copyMenu.hidden = true;
+  closeSettings();
+  hidePreview();
+  minimapEndDrag();
+  if (state.highlight !== null) {
+    state.highlight = null;
+    renderDisasm();
+  }
+  // With nothing in flight this does nothing.
+  requests.cancel();
 }
 
 // The exact bytes of an instruction, from the hex route. The opcode field
@@ -5998,10 +9993,12 @@ async function restorePlace() {
       state.project = project;
       updateFileSummary();
       refreshNotes();
+      resetPalette();
     }
     return;
   }
   state.project = project;
+  resetPalette();
   state.notes = new Map();
   // The notes arrive on their own; the listing is drawn again with them.
   refreshNotes();
@@ -6037,6 +10034,1373 @@ async function restorePlace() {
   state.pendingLocation = { address: place, fileName: session.image.fileName };
   await jumpToAddress(place);
 }
+
+// --- The minimap.
+
+// A strip beside the listing that shows the section of the selected row
+// from the coverage route: how much of each stretch of the section the
+// functions cover, where the strings and the much-referenced addresses
+// are, and where the reader is (the rows in view, the cursor, the
+// bookmarks). A click or a drag on it goes to that address.
+//
+// The strip is two canvases and no element for each bucket: a section is
+// cut into as many buckets as the strip has pixels to spare, up to 4096,
+// and that many elements would cost more to lay out than the whole
+// listing. One canvas holds the numbers of the route and is drawn when an
+// answer, the size or the theme changes; the other holds the marks and is
+// drawn again when the page scrolls or the cursor moves. What a screen
+// reader or a keyboard sees is the one element around them (a slider
+// whose value is the bucket in focus and whose text is the words for it).
+//
+// The pure helpers come first, then the page's own part.
+
+const MINIMAP_PIXELS_PER_BUCKET = 4;
+const MINIMAP_MAX_BUCKETS = 4096;
+// Answers kept, by section and count: enough to go back and forth
+// between a few sections and a resize without asking again.
+const MINIMAP_HELD = 6;
+// The wait after the strip's size stops changing, before the server is
+// asked for the new count.
+const MINIMAP_SETTLE_MS = 250;
+// The wait before a section or a count that is not held is asked for.
+const MINIMAP_ASK_MS = 120;
+// A drag goes to a new address at most this often, and at the end.
+const MINIMAP_DRAG_GAP_MS = 250;
+// How long a drag's history entry stays open after the pointer is up, for
+// the answer still on its way.
+const MINIMAP_DRAG_GRACE_MS = 4000;
+
+// Buckets to ask for a strip `height` pixels high: one for each few
+// pixels, from 1 to the route's most. Null when the strip has no height.
+function minimapBucketCount(height) {
+  if (typeof height !== "number" || !Number.isFinite(height) || height <= 0) {
+    return null;
+  }
+  return Math.min(
+    MINIMAP_MAX_BUCKETS,
+    Math.max(1, Math.floor(height / MINIMAP_PIXELS_PER_BUCKET)),
+  );
+}
+
+// The route's address for a section cut into `buckets`, or, with no
+// section, for the list of the sections.
+function minimapUrl(project, section, buckets) {
+  const base = `/api/projects/${encodeURIComponent(project)}/coverage`;
+  return section === null
+    ? base
+    : `${base}?section=${encodeURIComponent(section)}&buckets=${buckets}`;
+}
+
+function minimapAddress(value) {
+  return typeof value === "string" && /^0x[0-9a-f]+$/i.test(value) ? addressBigInt(value) : null;
+}
+
+function minimapNumber(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+// The answer of the route for one section as the page uses it, with the
+// addresses as BigInt, or null if it is not an answer the page can draw.
+function minimapAnswer(payload) {
+  const section = payload?.section;
+  if (section === null || typeof section !== "object" || typeof section.name !== "string") {
+    return null;
+  }
+  const start = minimapAddress(section.start);
+  const end = minimapAddress(section.end);
+  const width = minimapNumber(payload.bucket_bytes);
+  if (
+    start === null ||
+    end === null ||
+    end < start ||
+    width === null ||
+    !Array.isArray(payload.buckets) ||
+    payload.buckets.length > MINIMAP_MAX_BUCKETS ||
+    (payload.buckets.length > 0 && width === 0)
+  ) {
+    return null;
+  }
+  const buckets = [];
+  for (const entry of payload.buckets) {
+    const from = minimapAddress(entry?.start);
+    const to = minimapAddress(entry?.end);
+    const counts = [
+      entry?.functions,
+      entry?.function_bytes,
+      entry?.estimated_bytes,
+      entry?.xref_targets,
+      entry?.strings,
+    ].map(minimapNumber);
+    if (from === null || to === null || to <= from || counts.includes(null)) {
+      return null;
+    }
+    buckets.push({
+      start: from,
+      end: to,
+      functions: counts[0],
+      functionBytes: counts[1],
+      estimatedBytes: counts[2],
+      xrefTargets: counts[3],
+      strings: counts[4],
+    });
+  }
+  return { name: section.name, start, end, bucketBytes: BigInt(width), buckets };
+}
+
+// The sections of the route's list: `{ name, start, end }`. An entry that
+// is not one is left out.
+function minimapSections(payload) {
+  const list = [];
+  for (const entry of Array.isArray(payload?.sections) ? payload.sections : []) {
+    const start = minimapAddress(entry?.start);
+    const end = minimapAddress(entry?.end);
+    if (typeof entry?.name === "string" && start !== null && end !== null && end >= start) {
+      list.push({ name: entry.name, start, end });
+    }
+  }
+  return list;
+}
+
+// The name of the first section of `list` that holds `address`, or null.
+function minimapSectionAt(list, address) {
+  const at = addressBigInt(address);
+  if (at === null || !Array.isArray(list)) {
+    return null;
+  }
+  return list.find((section) => at >= section.start && at < section.end)?.name ?? null;
+}
+
+// The geometry of an answer: the section's range, the width of a bucket
+// and how many there are. Null for a section with no bytes.
+function minimapLayout(answer) {
+  if (
+    !answer ||
+    answer.bucketBytes <= 0n ||
+    answer.end <= answer.start ||
+    answer.buckets.length === 0
+  ) {
+    return null;
+  }
+  return {
+    start: answer.start,
+    end: answer.end,
+    bucketBytes: answer.bucketBytes,
+    count: answer.buckets.length,
+  };
+}
+
+// The bucket that holds `address`, or null outside the section.
+function minimapBucketOf(layout, address) {
+  const at = addressBigInt(address);
+  if (!layout || at === null || at < layout.start || at >= layout.end) {
+    return null;
+  }
+  return Math.min(Number((at - layout.start) / layout.bucketBytes), layout.count - 1);
+}
+
+// The first address of bucket `index`, and the first one after it (the
+// end of the last bucket is the end of the section).
+function minimapBucketStart(layout, index) {
+  if (!layout || !Number.isInteger(index) || index < 0 || index >= layout.count) {
+    return null;
+  }
+  return layout.start + BigInt(index) * layout.bucketBytes;
+}
+
+function minimapBucketEnd(layout, index) {
+  const start = minimapBucketStart(layout, index);
+  if (start === null) {
+    return null;
+  }
+  const end = start + layout.bucketBytes;
+  return end < layout.end ? end : layout.end;
+}
+
+// A strip of `height` pixels shows the section from its first byte at the
+// top to its end at the bottom. Pixel row `row` is the address at its top
+// edge, and a bucket is drawn on the rows from `minimapPixelOf` of its
+// start to that of its end, so a row inside a bucket always gives an
+// address inside it.
+function minimapAddressAt(layout, row, height) {
+  if (!layout || !Number.isInteger(height) || height <= 0 || !Number.isFinite(row)) {
+    return null;
+  }
+  const pixel = Math.min(Math.max(Math.floor(row), 0), height - 1);
+  const size = layout.end - layout.start;
+  return `0x${(layout.start + (BigInt(pixel) * size) / BigInt(height)).toString(16)}`;
+}
+
+// Where a click or a key on the strip lands. A pixel gives any byte of its
+// bucket, and a listing that starts in the middle of an instruction decodes
+// as data. So: the place of `known` ("0x..." addresses of rows of the
+// listing and starts of functions, whatever the page holds) nearest to the
+// address inside its bucket (the lower one on a tie); else, on arm64 and
+// arm64e, the address aligned down to 4 from the start of the section (never
+// below it); else, on x86_64 where any byte can start an instruction, and
+// when the architecture or the address is not known, the address as it came.
+function minimapSnap({ address, layout, architecture, known = [] }) {
+  const at = addressBigInt(address);
+  const index = minimapBucketOf(layout, address);
+  if (at === null || index === null) {
+    return address;
+  }
+  const low = minimapBucketStart(layout, index);
+  const high = minimapBucketEnd(layout, index);
+  let best = null;
+  for (const entry of Array.isArray(known) ? known : []) {
+    const place = addressBigInt(entry);
+    if (place === null || place < low || place >= high) {
+      continue;
+    }
+    const gap = place > at ? place - at : at - place;
+    if (best === null || gap < best.gap || (gap === best.gap && place < best.place)) {
+      best = { place, gap };
+    }
+  }
+  if (best !== null) {
+    return `0x${best.place.toString(16)}`;
+  }
+  if (architecture === "arm64" || architecture === "arm64e") {
+    return `0x${(at - ((at - layout.start) % 4n)).toString(16)}`;
+  }
+  return address;
+}
+
+// The first pixel row of a strip of `height` rows that is at or past
+// `address`; the end of the section is row `height`. Null outside.
+function minimapPixelOf(layout, address, height) {
+  const at = addressBigInt(address);
+  if (
+    !layout ||
+    at === null ||
+    !Number.isInteger(height) ||
+    height <= 0 ||
+    at < layout.start ||
+    at > layout.end
+  ) {
+    return null;
+  }
+  const size = layout.end - layout.start;
+  return Number(((at - layout.start) * BigInt(height) + size - 1n) / size);
+}
+
+// The rows to mark on a strip of `height` rows: `window` is the stretch of
+// addresses in view (`from` up to, not including, `to`), `cursor` an
+// address, `bookmarks` addresses. Each is a pixel row, or for the window
+// `{ top, bottom }` (at least one row); what is outside the section has no
+// mark, and a window is cut at the ends. Bookmarks that share a row are one
+// mark, in order from the top.
+function minimapMarks({ layout, height, window = null, cursor = null, bookmarks = [] }) {
+  const none = { window: null, cursor: null, bookmarks: [] };
+  if (!layout || !Number.isInteger(height) || height <= 0) {
+    return none;
+  }
+  const size = layout.end - layout.start;
+  const rowOf = (value) => {
+    const at = addressBigInt(value);
+    if (at === null || at < layout.start || at >= layout.end) {
+      return null;
+    }
+    return Math.min(Number(((at - layout.start) * BigInt(height)) / size), height - 1);
+  };
+  let band = null;
+  const from = addressBigInt(window?.from);
+  const to = addressBigInt(window?.to);
+  if (from !== null && to !== null && from < layout.end && (to > layout.start || from >= layout.start)) {
+    const low = from > layout.start ? from : layout.start;
+    const stop = to > from ? to : from;
+    const high = stop < layout.end ? stop : layout.end;
+    const top = Math.min(Number(((low - layout.start) * BigInt(height)) / size), height - 1);
+    const bottom = Math.min(
+      Math.max(minimapPixelOf(layout, high, height), top + 1),
+      height,
+    );
+    band = { top, bottom };
+  }
+  const rows = new Set();
+  for (const mark of Array.isArray(bookmarks) ? bookmarks : []) {
+    const row = rowOf(mark);
+    if (row !== null) {
+      rows.add(row);
+    }
+  }
+  return {
+    window: band,
+    cursor: rowOf(cursor),
+    bookmarks: [...rows].sort((a, b) => a - b),
+  };
+}
+
+// How a bucket is shaded: `kind` is "empty" with no byte covered by a
+// function, "estimated" when half or more of the covered bytes rest on the
+// next function start alone, else "known"; `known` and `estimated` are the
+// parts of the bucket (0 to 1) covered by each sort, which together are the
+// share a function covers. `span` is the width of the bucket in bytes.
+function minimapShade(bucket, span) {
+  const width = Number(span);
+  const covered = bucket?.functionBytes ?? 0;
+  if (!(covered > 0) || !(width > 0)) {
+    return { kind: "empty", known: 0, estimated: 0 };
+  }
+  const guess = Math.min(Math.max(bucket.estimatedBytes ?? 0, 0), covered);
+  const known = Math.min((covered - guess) / width, 1);
+  const estimated = Math.min(guess / width, 1 - known);
+  return { kind: guess * 2 >= covered ? "estimated" : "known", known, estimated };
+}
+
+function minimapPlural(count, one, many) {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+// What a bucket holds, in words, for the tooltip and for a screen reader:
+// where it is, then the numbers of the route. `index` counts from 0.
+function minimapWords(name, layout, index, bucket) {
+  const start = minimapBucketStart(layout, index);
+  const end = minimapBucketEnd(layout, index);
+  if (start === null || !bucket) {
+    return "";
+  }
+  const span = Number(end - start);
+  const where =
+    `${name}, bucket ${index + 1} of ${layout.count}: 0x${start.toString(16)} up to ` +
+    `0x${end.toString(16)}, ${minimapPlural(span, "byte", "bytes")}.`;
+  const functions =
+    bucket.functions === 0
+      ? "No function starts here."
+      : `${minimapPlural(bucket.functions, "function starts", "functions start")} here.`;
+  let covered = "No byte is covered by a function.";
+  if (bucket.functionBytes > 0) {
+    const guess =
+      bucket.estimatedBytes > 0
+        ? `, ${bucket.estimatedBytes} of them estimated from the next function start`
+        : "";
+    covered = `Functions cover ${bucket.functionBytes} of ${minimapPlural(span, "byte", "bytes")}${guess}.`;
+  }
+  const targets =
+    bucket.xrefTargets === 0
+      ? "No reference target."
+      : `${minimapPlural(bucket.xrefTargets, "reference target", "reference targets")}.`;
+  const strings =
+    bucket.strings === 0 ? "No string." : `${minimapPlural(bucket.strings, "string", "strings")}.`;
+  return [where, functions, covered, targets, strings].join(" ");
+}
+
+// What a key does on the strip: `{ index, go }` for the bucket to be in
+// focus next and whether to go there, or null for a key the strip does not
+// take. `index` is the bucket now in focus, or null when none is yet.
+function minimapKeyStep(key, index, count) {
+  if (!Number.isInteger(count) || count <= 0) {
+    return null;
+  }
+  const page = Math.max(1, Math.round(count / 10));
+  const moves = {
+    ArrowDown: 1,
+    ArrowRight: 1,
+    ArrowUp: -1,
+    ArrowLeft: -1,
+    PageDown: page,
+    PageUp: -page,
+  };
+  const clamp = (value) => Math.min(Math.max(value, 0), count - 1);
+  if (key === "Home") {
+    return { index: 0, go: false };
+  }
+  if (key === "End") {
+    return { index: count - 1, go: false };
+  }
+  if (key === "Enter") {
+    return index === null ? null : { index: clamp(index), go: true };
+  }
+  if (!Object.hasOwn(moves, key)) {
+    return null;
+  }
+  if (index === null) {
+    return { index: moves[key] > 0 ? 0 : count - 1, go: false };
+  }
+  return { index: clamp(index + moves[key]), go: false };
+}
+
+// The rows of a list of `count` that show in `clip` (`{ top, bottom }`),
+// as `{ first, last }`, or null. `rectOf(index)` is the row's rectangle;
+// the rows run down the page, so two searches find the ends and only the
+// rows they look at are measured.
+function minimapVisibleRange(count, rectOf, clip) {
+  if (!(count > 0) || !(clip.bottom > clip.top)) {
+    return null;
+  }
+  let low = 0;
+  let high = count;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (rectOf(middle).bottom > clip.top) {
+      high = middle;
+    } else {
+      low = middle + 1;
+    }
+  }
+  const first = low;
+  if (first >= count || rectOf(first).top >= clip.bottom) {
+    return null;
+  }
+  high = count;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (rectOf(middle).top < clip.bottom) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  return { first, last: low - 1 };
+}
+
+function minimapCacheKey(project, section, count) {
+  return JSON.stringify([project, section, count]);
+}
+
+// The last `limit` answers used, by key; the one used longest ago goes.
+function createMinimapCache(limit) {
+  const bound = Math.max(1, Math.floor(limit) || 1);
+  const held = new Map();
+  return {
+    get size() {
+      return held.size;
+    },
+    get(key) {
+      if (!held.has(key)) {
+        return undefined;
+      }
+      const value = held.get(key);
+      held.delete(key);
+      held.set(key, value);
+      return value;
+    },
+    set(key, value) {
+      held.delete(key);
+      held.set(key, value);
+      while (held.size > bound) {
+        held.delete(held.keys().next().value);
+      }
+    },
+    clear() {
+      held.clear();
+    },
+  };
+}
+
+// The one request that counts: a new `begin()` aborts the one before, so
+// an answer that comes late can tell that it is no longer wanted.
+function createMinimapLatest() {
+  let current = null;
+  return {
+    begin() {
+      current?.controller.abort();
+      const controller = new AbortController();
+      current = { controller, signal: controller.signal };
+      return current;
+    },
+    isCurrent(token) {
+      return token !== null && token === current;
+    },
+    cancel() {
+      current?.controller.abort();
+      current = null;
+    },
+  };
+}
+
+// What one drag does to the history: the first place it lands on is a new
+// entry (so that Back returns to where the drag began) and every later
+// place takes that entry, so that the whole drag is one. `clock()` gives
+// milliseconds; after `release()` the drag lives for a short while, for
+// the answer still on its way, and then it is over.
+function createDragHistory(clock) {
+  let made = false;
+  let until = Infinity;
+  const expired = () => clock() > until;
+  return {
+    replacing: () => !expired() && made,
+    // A step found its place in the listing and made the entry itself.
+    made() {
+      made = true;
+    },
+    // A place was landed on: true if it takes the entry the drag made.
+    landed() {
+      if (expired()) {
+        return false;
+      }
+      const replace = made;
+      made = true;
+      return replace;
+    },
+    release() {
+      until = clock() + MINIMAP_DRAG_GRACE_MS;
+    },
+    expired,
+  };
+}
+
+// Passes the places of a drag on to `go`: the first at once, then at most
+// one in each `gap` milliseconds (the latest one), and the last when the
+// drag ends. The clock and the timers are given, for the tests.
+function createDragStepper({ gap, now, schedule, cancel, go }) {
+  let sentAt = null;
+  let sent = null;
+  let latest = null;
+  let timer = null;
+  const send = (address) => {
+    sentAt = now();
+    sent = address;
+    go(address);
+  };
+  return {
+    move(address) {
+      latest = address;
+      const wait = sentAt === null ? 0 : sentAt + gap - now();
+      if (wait <= 0) {
+        if (timer !== null) {
+          cancel(timer);
+          timer = null;
+        }
+        if (address !== sent) {
+          send(address);
+        }
+      } else if (timer === null) {
+        timer = schedule(() => {
+          timer = null;
+          if (latest !== sent) {
+            send(latest);
+          }
+        }, wait);
+      }
+    },
+    end() {
+      if (timer !== null) {
+        cancel(timer);
+        timer = null;
+      }
+      if (latest !== null && latest !== sent) {
+        send(latest);
+      }
+    },
+  };
+}
+
+// The page's part: what the strip holds, and how it is drawn, kept up to
+// date and driven by the pointer and the keys.
+
+const MINIMAP_BODY_X = 7;
+
+const minimap = {
+  // The section asked about (null if none holds the selected row), the
+  // bucket count last asked for, and the key of the last request, so
+  // that the same one is not made twice.
+  section: null,
+  asked: null,
+  // The strip's height when the count was last chosen. A resize changes
+  // it only after it has settled.
+  height: 0,
+  answer: null,
+  layout: null,
+  message: "",
+  held: createMinimapCache(MINIMAP_HELD),
+  latest: createMinimapLatest(),
+  // The sections of the project, for a row that the page's own list of
+  // sections does not place: `{ project, list }`, the list null until read.
+  ranges: null,
+  pageSections: null,
+  // The bucket in keyboard focus and the one under the pointer.
+  probe: null,
+  hover: null,
+  drag: null,
+  frame: 0,
+  settle: 0,
+  waiting: 0,
+  // What the number layer was last drawn from; see `minimapDrawData`.
+  drawn: null,
+  hatch: null,
+};
+
+if (inPage) {
+  Object.assign(elements, {
+    minimap: document.getElementById("minimap"),
+    minimapStrip: document.getElementById("minimap-strip"),
+    minimapData: document.getElementById("minimap-data"),
+    minimapMarks: document.getElementById("minimap-marks"),
+    minimapTip: document.getElementById("minimap-tip"),
+    minimapTipWords: document.getElementById("minimap-tip-words"),
+    minimapShell: document.querySelector(".table-shell"),
+  });
+}
+
+// True when the strip is to show: there is a project, its file is the one
+// loaded, a row is selected and the reader has not hidden the strip.
+function minimapWanted() {
+  return (
+    Boolean(state.view?.minimap) &&
+    projectShown() &&
+    Boolean(state.disasm?.instructions?.[state.selectedInstructionIndex])
+  );
+}
+
+// The strip is drawn again soon, once for any number of calls before then.
+function syncMinimap() {
+  if (!inPage || minimap.frame !== 0) {
+    return;
+  }
+  minimap.frame = window.requestAnimationFrame(minimapFrame);
+}
+
+// The file or the project of the page changed: nothing held is of the new
+// one, and a request or a drag still going must not act on it.
+function forgetMinimap() {
+  if (!inPage) {
+    return;
+  }
+  minimap.latest.cancel();
+  minimap.held.clear();
+  if (minimap.drag !== null) {
+    minimap.drag.dead = true;
+  }
+  Object.assign(minimap, {
+    section: null,
+    asked: null,
+    answer: null,
+    layout: null,
+    message: "",
+    ranges: null,
+    probe: null,
+    hover: null,
+    drag: null,
+    drawn: null,
+  });
+  hideMinimapTip();
+  syncMinimap();
+}
+
+// The key `m` or the command: shows or hides the strip, and remembers it.
+function toggleMinimap() {
+  if (!projectShown()) {
+    setBanner(needsProject(commandContext()) ?? "", "info");
+    return;
+  }
+  state.view = { ...state.view, minimap: !state.view.minimap };
+  saveSettings(pageStorage("localStorage"), currentSettings());
+  if (state.view.minimap && !minimapWanted()) {
+    setBanner("The minimap shows once a row of the listing is selected.", "info");
+  }
+  syncMinimap();
+}
+
+// The visible window of the listing as `{ from, to }` addresses (`to` is
+// past the last row in view), or null.
+function minimapWindow() {
+  const rows = elements.instructionRows.querySelectorAll("tr[data-index]");
+  const instructions = state.disasm?.instructions;
+  if (rows.length === 0 || !Array.isArray(instructions)) {
+    return null;
+  }
+  const clip = { top: 0, bottom: window.innerHeight };
+  const shell = elements.minimapShell.getBoundingClientRect();
+  clip.top = Math.max(clip.top, shell.top);
+  clip.bottom = Math.min(clip.bottom, shell.bottom);
+  // The header of the table stays at the top and covers the rows under it.
+  const head = elements.minimapShell.querySelector("thead");
+  if (head) {
+    clip.top = Math.max(clip.top, head.getBoundingClientRect().bottom);
+  }
+  const range = minimapVisibleRange(rows.length, (index) => rows[index].getBoundingClientRect(), clip);
+  if (range === null) {
+    return null;
+  }
+  const at = (row) => addressBigInt(formatAddress(instructions[Number(row.dataset.index)]?.address));
+  const from = at(rows[range.first]);
+  const last = at(rows[range.last]);
+  return from === null || last === null ? null : { from, to: last + 1n };
+}
+
+// The sections of the loaded file as the page holds them (`state.sections`),
+// as ranges for `minimapSectionAt`; made again only when the file changes.
+function minimapPageSections() {
+  if (minimap.pageSections?.source !== state.sections) {
+    minimap.pageSections = {
+      source: state.sections,
+      list: state.sections.flatMap((section) => {
+        const start = addressBigInt(formatAddress(section?.address));
+        const size = addressBigInt(formatAddress(section?.size));
+        return typeof section?.name === "string" && start !== null && size !== null
+          ? [{ name: section.name, start, end: start + size }]
+          : [];
+      }),
+    };
+  }
+  return minimap.pageSections.list;
+}
+
+// Reads the sections of the project once, for a row that the page's list
+// of sections does not place, and draws again with them.
+async function minimapLoadRanges(project) {
+  const ranges = { project, list: null };
+  minimap.ranges = ranges;
+  let list = [];
+  try {
+    const response = await apiFetch(minimapUrl(project, null, null));
+    if (response.ok) {
+      list = minimapSections(await response.json());
+    }
+  } catch (error) {
+    // The row then has no section.
+  }
+  if (minimap.ranges === ranges) {
+    ranges.list = list;
+    syncMinimap();
+  }
+}
+
+// Where the strip is: at the right edge of the listing, as high as the
+// window shows the listing, and as tall as the window allows. The page
+// scrolls and the strip stays in view, so it is placed from the listing's
+// rectangle each time (the listing's own frame cuts off a sticky strip).
+function minimapPlace() {
+  const strip = elements.minimapStrip;
+  const pane = elements.listingPane.getBoundingClientRect();
+  const shell = elements.minimapShell.getBoundingClientRect();
+  // The pane moves two pixels for a moment after each decode (a pulse);
+  // the strip stays where the pane rests.
+  const lift = new DOMMatrix(window.getComputedStyle(elements.listingPane).transform).f;
+  const height = strip.offsetHeight;
+  const gap = 12;
+  const rest = shell.top - lift;
+  const top = Math.max(Math.min(Math.max(rest + 8, gap), pane.bottom - lift - gap - height), gap);
+  const inView = pane.bottom > height / 2 && rest < window.innerHeight - 48;
+  elements.minimap.style.left = `${Math.round(pane.right - strip.offsetWidth - 6)}px`;
+  elements.minimap.style.top = `${Math.round(top)}px`;
+  elements.minimap.style.visibility = inView ? "" : "hidden";
+}
+
+// Brings the strip up to date with the page: shown or hidden, the section
+// of the selected row, the request for it, and the drawing.
+function minimapFrame() {
+  minimap.frame = 0;
+  const wanted = minimapWanted();
+  elements.minimap.hidden = !wanted;
+  elements.body.dataset.minimap = wanted ? "on" : "off";
+  if (!wanted) {
+    minimap.latest.cancel();
+    minimap.asked = null;
+    minimap.height = 0;
+    minimap.hover = null;
+    minimap.probe = null;
+    hideMinimapTip();
+    if (elements.minimap.contains(document.activeElement)) {
+      document.activeElement.blur();
+    }
+    return;
+  }
+  minimapPlace();
+  const height = elements.minimapStrip.clientHeight;
+  if (minimap.height === 0 && height > 0) {
+    minimap.height = height;
+  } else if (height !== minimap.height) {
+    minimapSettleSoon();
+  }
+
+  // The section of the selected row: the page's own list of sections
+  // names it, as it does for the inspector's header; where that has none
+  // the project's list is asked.
+  const project = state.project.id;
+  const cursor = selectedRowAddress();
+  let name = minimapSectionAt(minimapPageSections(), cursor);
+  if (name === null) {
+    if (minimap.ranges?.project !== project) {
+      minimapLoadRanges(project);
+    }
+    name = minimapSectionAt(minimap.ranges?.list, cursor);
+  }
+  if (name !== minimap.section) {
+    minimap.latest.cancel();
+    Object.assign(minimap, {
+      section: name,
+      asked: null,
+      answer: null,
+      layout: null,
+      probe: null,
+      hover: null,
+      message: name === null ? "No section holds the selected row." : "",
+    });
+    hideMinimapTip();
+  }
+  minimapAsk();
+  minimapDraw();
+}
+
+// The strip changed size: the count of buckets is chosen again once the
+// size has stopped changing for a moment.
+function minimapSettleSoon() {
+  window.clearTimeout(minimap.settle);
+  minimap.settle = window.setTimeout(() => {
+    minimap.settle = 0;
+    const height = elements.minimapStrip.clientHeight;
+    if (height > 0 && minimapWanted() && height !== minimap.height) {
+      minimap.height = height;
+      minimapAsk();
+    }
+    syncMinimap();
+  }, MINIMAP_SETTLE_MS);
+}
+
+// Asks the route for the section in as many buckets as the strip has room
+// for, unless that was asked already; an answer held is used at once.
+function minimapAsk() {
+  const name = minimap.section;
+  const count = minimapBucketCount(minimap.height);
+  if (name === null || count === null || !projectShown()) {
+    return;
+  }
+  const project = state.project.id;
+  const key = minimapCacheKey(project, name, count);
+  if (key === minimap.asked) {
+    return;
+  }
+  minimap.asked = key;
+  window.clearTimeout(minimap.waiting);
+  const held = minimap.held.get(key);
+  if (held !== undefined) {
+    minimapTake(held);
+    return;
+  }
+  // A moment's wait, so that a cursor that crosses sections quickly asks
+  // only for the one it stops in. A new key, a reset or a hidden strip
+  // makes the request stale before it is made.
+  minimap.waiting = window.setTimeout(() => {
+    if (minimap.asked === key) {
+      minimapRead(project, name, count, key);
+    }
+  }, MINIMAP_ASK_MS);
+}
+
+function minimapTake(answer) {
+  minimap.answer = answer;
+  minimap.layout = minimapLayout(answer);
+  minimap.message = minimap.layout === null ? "The section has no bytes." : "";
+  minimap.drawn = null;
+  syncMinimap();
+}
+
+// One request. An answer that comes after a newer request or after the
+// strip was reset is dropped.
+async function minimapRead(project, name, count, key) {
+  const token = minimap.latest.begin();
+  let answer = null;
+  let message = "The server could not be reached.";
+  try {
+    const response = await apiFetch(minimapUrl(project, name, count), { signal: token.signal });
+    if (response.ok) {
+      answer = minimapAnswer(await response.json());
+      message = "The server did not answer with a map of the section.";
+    } else {
+      message = await refusal(response);
+    }
+  } catch (error) {
+    // Aborted by a newer request, or the server did not answer.
+  }
+  if (!minimap.latest.isCurrent(token) || state.project?.id !== project) {
+    return;
+  }
+  if (answer === null) {
+    minimap.message = `The map could not be read. ${message}`;
+    minimap.drawn = null;
+    syncMinimap();
+    return;
+  }
+  minimap.held.set(key, answer);
+  minimapTake(answer);
+}
+
+// The theme's colours for the strip, from the custom properties that
+// styles.css gives it.
+function minimapColors() {
+  const style = window.getComputedStyle(elements.minimap);
+  const read = (name, fallback) => style.getPropertyValue(name).trim() || fallback;
+  return {
+    known: read("--minimap-known", "#82c3ff"),
+    estimated: read("--minimap-estimated", "#82c3ff"),
+    string: read("--minimap-string", "#8fdc8f"),
+    target: read("--minimap-target", "#ffc44d"),
+    track: read("--minimap-track", "#222222"),
+    window: read("--minimap-window", "#f2f2f2"),
+    cursor: read("--minimap-cursor", "#ffc44d"),
+    bookmark: read("--minimap-bookmark", "#ff6b5c"),
+    edge: read("--minimap-edge", "#181818"),
+  };
+}
+
+// A canvas at the pixel size of the screen, cleared, drawn in CSS pixels.
+function minimapFit(canvas) {
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  const ratio = window.devicePixelRatio || 1;
+  const ctx = canvas.getContext("2d");
+  if (!ctx || width === 0 || height === 0) {
+    return null;
+  }
+  if (canvas.width !== Math.round(width * ratio) || canvas.height !== Math.round(height * ratio)) {
+    canvas.width = Math.round(width * ratio);
+    canvas.height = Math.round(height * ratio);
+  }
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+  return { ctx, width, height };
+}
+
+// Diagonal lines on a lighter ground: the fill of the bytes that are only
+// estimated, which a shade of the same colour could not tell from the
+// known ones.
+function minimapHatch(ctx, color) {
+  if (minimap.hatch?.color !== color) {
+    const tile = document.createElement("canvas");
+    tile.width = 6;
+    tile.height = 6;
+    const pen = tile.getContext("2d");
+    pen.fillStyle = color;
+    pen.globalAlpha = 0.28;
+    pen.fillRect(0, 0, 6, 6);
+    pen.globalAlpha = 1;
+    pen.strokeStyle = color;
+    pen.lineWidth = 1.2;
+    pen.beginPath();
+    pen.moveTo(-1, 7);
+    pen.lineTo(7, -1);
+    pen.moveTo(-1, 1);
+    pen.lineTo(1, -1);
+    pen.moveTo(5, 7);
+    pen.lineTo(7, 5);
+    pen.stroke();
+    minimap.hatch = { color, pattern: ctx.createPattern(tile, "repeat") };
+  }
+  return minimap.hatch.pattern;
+}
+
+// The numbers of the route. The bar of a bucket is as wide as the share
+// of the bucket that functions cover: solid where the bounds are known,
+// hatched where they are estimated. Strings are ticks at the left edge and
+// the reference targets ticks at the right edge, longer for more.
+function minimapDrawData() {
+  const frame = minimapFit(elements.minimapData);
+  if (frame === null) {
+    return;
+  }
+  const { ctx, width, height } = frame;
+  const colors = minimapColors();
+  const bodyWidth = width - 2 * MINIMAP_BODY_X;
+  ctx.fillStyle = colors.track;
+  ctx.fillRect(MINIMAP_BODY_X, 0, bodyWidth, height);
+  const { layout, answer } = minimap;
+  if (layout === null || answer === null) {
+    return;
+  }
+  const most = (key) => Math.max(1, ...answer.buckets.map((bucket) => bucket[key]));
+  const mostStrings = most("strings");
+  const mostTargets = most("xrefTargets");
+  const hatch = minimapHatch(ctx, colors.estimated);
+  for (const bucket of answer.buckets) {
+    const top = minimapPixelOf(layout, bucket.start, height);
+    const bottom = minimapPixelOf(layout, bucket.end, height);
+    if (top === null || bottom === null || bottom <= top) {
+      continue;
+    }
+    // A thin line of the track's colour between buckets that are tall
+    // enough to spare it.
+    const high = bottom - top > 2 ? bottom - top - 1 : bottom - top;
+    const shade = minimapShade(bucket, bucket.end - bucket.start);
+    let x = MINIMAP_BODY_X;
+    if (shade.known > 0) {
+      const known = Math.max(1, Math.round(shade.known * bodyWidth));
+      ctx.fillStyle = colors.known;
+      ctx.fillRect(x, top, known, high);
+      x += known;
+    }
+    if (shade.estimated > 0) {
+      const guess = Math.min(
+        Math.max(2, Math.round(shade.estimated * bodyWidth)),
+        MINIMAP_BODY_X + bodyWidth - x,
+      );
+      if (guess > 0) {
+        ctx.fillStyle = hatch;
+        ctx.fillRect(x, top, guess, high);
+      }
+    }
+    if (bucket.strings > 0) {
+      ctx.fillStyle = colors.string;
+      ctx.fillRect(0, top, 2 + Math.round((3 * bucket.strings) / mostStrings), high);
+    }
+    if (bucket.xrefTargets > 0) {
+      const tick = 2 + Math.round((3 * bucket.xrefTargets) / mostTargets);
+      ctx.fillStyle = colors.target;
+      ctx.fillRect(width - tick, top, tick, high);
+    }
+  }
+}
+
+// The marks over the numbers; see `minimapMarks`. Each has a shape of its
+// own: the window is a bracket at both edges around a faint band, the
+// cursor a line with a triangle, a bookmark a dot, the bucket in focus or
+// under the pointer a dashed box.
+function minimapDrawMarks() {
+  const frame = minimapFit(elements.minimapMarks);
+  if (frame === null || minimap.layout === null) {
+    return;
+  }
+  const { ctx, width, height } = frame;
+  const colors = minimapColors();
+  const { layout, answer } = minimap;
+  const marks = minimapMarks({
+    layout,
+    height,
+    window: minimapWindow(),
+    cursor: selectedRowAddress(),
+    bookmarks: state.bookmarks.map((mark) => mark.address),
+  });
+  if (marks.window !== null) {
+    // A window of a few rows in a section of megabytes is a hair; the
+    // bracket is drawn at least a little taller, around the same place.
+    const middle = (marks.window.top + marks.window.bottom) / 2;
+    const top = Math.max(0, Math.min(marks.window.top, Math.round(middle - 5)));
+    const bottom = Math.min(height, Math.max(marks.window.bottom, Math.round(middle + 5)));
+    ctx.globalAlpha = 0.16;
+    ctx.fillStyle = colors.window;
+    ctx.fillRect(0, top, width, bottom - top);
+    ctx.globalAlpha = 1;
+    ctx.fillRect(0, top, width, 1);
+    ctx.fillRect(0, bottom - 1, width, 1);
+    // The serifs of the bracket: both ends turn in towards the window.
+    ctx.fillRect(0, top, 2, Math.min(5, bottom - top));
+    ctx.fillRect(width - 2, top, 2, Math.min(5, bottom - top));
+    ctx.fillRect(0, Math.max(top, bottom - 5), 2, Math.min(5, bottom - top));
+    ctx.fillRect(width - 2, Math.max(top, bottom - 5), 2, Math.min(5, bottom - top));
+  }
+  for (const row of marks.bookmarks) {
+    ctx.beginPath();
+    // Kept whole at the ends of the strip.
+    ctx.arc(width / 2, Math.min(Math.max(row + 0.5, 4), height - 4), 3.5, 0, Math.PI * 2);
+    ctx.fillStyle = colors.bookmark;
+    ctx.fill();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = colors.edge;
+    ctx.stroke();
+  }
+  if (marks.cursor !== null) {
+    const row = marks.cursor;
+    ctx.fillStyle = colors.cursor;
+    ctx.fillRect(0, row, width, 2);
+    ctx.beginPath();
+    ctx.moveTo(0, row - 4);
+    ctx.lineTo(7, row + 1);
+    ctx.lineTo(0, row + 6);
+    ctx.closePath();
+    ctx.fill();
+  }
+  const focused = minimap.hover ?? minimap.probe;
+  if (focused !== null && answer !== null) {
+    const top = minimapPixelOf(layout, minimapBucketStart(layout, focused), height);
+    const bottom = minimapPixelOf(layout, minimapBucketEnd(layout, focused), height);
+    if (top !== null && bottom !== null) {
+      ctx.setLineDash([3, 2]);
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = colors.window;
+      ctx.strokeRect(0.5, top + 0.5, width - 1, Math.max(bottom - top, 4) - 1);
+      ctx.setLineDash([]);
+    }
+  }
+}
+
+// The strip as the page and a reader that cannot see it know it: the
+// section, the bucket in focus and its words.
+function minimapDescribe() {
+  const strip = elements.minimapStrip;
+  const { layout, answer } = minimap;
+  strip.setAttribute(
+    "aria-label",
+    minimap.section === null ? "Map of the section" : `Map of the section ${minimap.section}`,
+  );
+  if (layout === null || answer === null) {
+    strip.setAttribute("aria-valuemax", "0");
+    strip.setAttribute("aria-valuenow", "0");
+    strip.setAttribute("aria-valuetext", minimap.message || "Reading the map of the section.");
+    return;
+  }
+  const index =
+    minimap.probe ?? minimapBucketOf(layout, selectedRowAddress()) ?? 0;
+  strip.setAttribute("aria-valuemax", String(layout.count - 1));
+  strip.setAttribute("aria-valuenow", String(index));
+  strip.setAttribute(
+    "aria-valuetext",
+    minimapWords(answer.name, layout, index, answer.buckets[index]),
+  );
+}
+
+function minimapDraw() {
+  const height = elements.minimapStrip.clientHeight;
+  const key = `${minimap.answer?.name}|${minimap.answer?.buckets.length}|${height}|${document.documentElement.dataset.theme}|${window.devicePixelRatio}|${elements.minimapData.clientWidth}`;
+  if (minimap.drawn !== key || minimap.layout === null) {
+    minimap.drawn = key;
+    minimapDrawData();
+  }
+  minimapDrawMarks();
+  minimapDescribe();
+  // The words under the pointer or at the focus follow the answer.
+  const shown = minimap.hover ?? minimap.probe;
+  if (shown === null && !elements.minimapTip.hidden && !minimap.drag?.active) {
+    hideMinimapTip();
+  } else if (shown !== null) {
+    showMinimapTip(shown);
+  }
+}
+
+function hideMinimapTip() {
+  if (elements.minimapTip) {
+    elements.minimapTip.hidden = true;
+  }
+}
+
+// The words for bucket `index` beside the strip, with the legend under
+// them. Set as text.
+function showMinimapTip(index) {
+  const { layout, answer } = minimap;
+  const tip = elements.minimapTip;
+  const words =
+    layout === null || answer === null
+      ? minimap.message
+      : minimapWords(answer.name, layout, index, answer.buckets[index]);
+  if (words === "") {
+    hideMinimapTip();
+    return;
+  }
+  elements.minimapTipWords.textContent = words;
+  tip.hidden = false;
+  const height = elements.minimapStrip.clientHeight;
+  const top =
+    layout === null
+      ? 0
+      : minimapPixelOf(layout, minimapBucketStart(layout, index), height) ?? 0;
+  // Beside the bucket, kept inside the window.
+  const stripTop = elements.minimapMarks.getBoundingClientRect().top;
+  const room = window.innerHeight - tip.offsetHeight - 8;
+  const at = Math.min(Math.max(stripTop + top - tip.offsetHeight / 2, 8), Math.max(room, 8));
+  tip.style.top = `${Math.round(at - elements.minimap.getBoundingClientRect().top)}px`;
+}
+
+// The bucket under a pointer event.
+function minimapBucketAt(event) {
+  // Rows count from the top of the canvases, inside the strip's border.
+  const row = event.clientY - elements.minimapMarks.getBoundingClientRect().top;
+  const address = minimapAddressAt(minimap.layout, row, elements.minimapMarks.clientHeight);
+  return { address, bucket: address === null ? null : minimapBucketOf(minimap.layout, address) };
+}
+
+// The place the page goes to for the address `pointed` on the strip: a row
+// of the listing or a function start inside its bucket, else an address the
+// architecture can start an instruction at; see `minimapSnap`.
+function minimapTarget(pointed) {
+  const known = (state.disasm?.instructions ?? []).map((instruction) =>
+    formatAddress(instruction?.address),
+  );
+  if (projectShown()) {
+    for (const entry of state.functions) {
+      known.push(entry.address);
+    }
+  }
+  return minimapSnap({
+    address: pointed,
+    layout: minimap.layout,
+    architecture: state.architecture,
+    known,
+  });
+}
+
+// A step of a drag, or a click: the first goes through the page's history
+// like any jump (Back returns to where the reader was); the rest of the
+// same drag take the entry that the first made.
+function minimapGo(pointed, drag) {
+  if (drag.dead || !projectShown()) {
+    return;
+  }
+  minimap.probe = minimapBucketOf(minimap.layout, pointed);
+  const address = minimapTarget(pointed);
+  if (!drag.history.replacing()) {
+    drag.awaiting = address;
+    goWithHistory(address);
+    if (selectedRowAddress() === address) {
+      drag.awaiting = null;
+      drag.history.made();
+    }
+    return;
+  }
+  const row = (state.disasm?.instructions ?? []).findIndex(
+    (instruction) => normalAddress(formatAddress(instruction?.address)) === address,
+  );
+  if (row >= 0) {
+    drag.awaiting = null;
+    showAddress(address);
+    places.visit(address, true);
+  } else {
+    drag.awaiting = address;
+    jumpToAddress(address);
+  }
+}
+
+// A decode landed on `address`: true if it is the place that a drag is
+// waiting for and the drag has made its entry already, so that the place
+// replaces the entry instead of adding one.
+function minimapLanding(address) {
+  const drag = minimap.drag;
+  if (!inPage || drag === null) {
+    return false;
+  }
+  if (drag.history.expired()) {
+    minimap.drag = null;
+    return false;
+  }
+  if (drag.awaiting !== address) {
+    return false;
+  }
+  drag.awaiting = null;
+  return drag.history.landed();
+}
+
+// The pointer is up (or Escape was pressed): the drag goes to where it is
+// and is over. Its entry in the history stays open a moment for the answer
+// still on its way.
+function minimapEndDrag() {
+  const drag = minimap?.drag;
+  if (!drag || !drag.active) {
+    return;
+  }
+  drag.active = false;
+  drag.stepper.end();
+  drag.history.release();
+  try {
+    elements.minimapStrip.releasePointerCapture(drag.pointer);
+  } catch (error) {
+    // The pointer is gone already.
+  }
+}
+
+function installMinimapHandlers() {
+  const strip = elements.minimapStrip;
+  const follow = (event, drag) => {
+    const { address, bucket } = minimapBucketAt(event);
+    if (address === null) {
+      return;
+    }
+    minimap.hover = bucket;
+    if (drag) {
+      drag.stepper.move(address);
+    }
+    syncMinimap();
+  };
+  strip.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || minimap.layout === null) {
+      return;
+    }
+    event.preventDefault();
+    strip.focus({ preventScroll: true });
+    try {
+      strip.setPointerCapture(event.pointerId);
+    } catch (error) {
+      // The drag still works while the pointer stays over the strip.
+    }
+    minimapEndDrag();
+    const drag = {
+      pointer: event.pointerId,
+      active: true,
+      dead: false,
+      awaiting: null,
+      history: createDragHistory(() => Date.now()),
+      stepper: null,
+    };
+    drag.stepper = createDragStepper({
+      gap: MINIMAP_DRAG_GAP_MS,
+      now: () => Date.now(),
+      schedule: (run, wait) => window.setTimeout(run, wait),
+      cancel: (timer) => window.clearTimeout(timer),
+      go: (address) => minimapGo(address, drag),
+    });
+    minimap.drag = drag;
+    follow(event, drag);
+  });
+  strip.addEventListener("pointermove", (event) => {
+    const drag = minimap.drag;
+    follow(event, drag?.active && drag.pointer === event.pointerId ? drag : null);
+  });
+  for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    strip.addEventListener(name, (event) => {
+      if (minimap.drag?.pointer === event.pointerId) {
+        minimapEndDrag();
+      }
+    });
+  }
+  strip.addEventListener("pointerleave", () => {
+    if (!minimap.drag?.active) {
+      minimap.hover = null;
+      syncMinimap();
+    }
+  });
+  strip.addEventListener("focus", () => {
+    // Focus from the keyboard starts at the bucket of the cursor and shows
+    // its words; focus from a click shows nothing until a key or the
+    // pointer asks.
+    if (minimap.layout !== null && minimap.probe === null && strip.matches(":focus-visible")) {
+      minimap.probe = minimapBucketOf(minimap.layout, selectedRowAddress()) ?? 0;
+    }
+    syncMinimap();
+  });
+  strip.addEventListener("blur", () => {
+    minimap.probe = null;
+    hideMinimapTip();
+    syncMinimap();
+  });
+  strip.addEventListener("keydown", (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+    if (event.key === " ") {
+      // Space is not a key of the strip, and never toggles the bookmark.
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    const layout = minimap.layout;
+    const from = minimap.probe ?? (layout === null ? null : minimapBucketOf(layout, selectedRowAddress()));
+    const step = layout === null ? null : minimapKeyStep(event.key, from, layout.count);
+    if (step === null) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    minimap.probe = step.index;
+    if (step.go && !event.repeat) {
+      const address = minimapBucketStart(layout, step.index);
+      goWithHistory(minimapTarget(`0x${address.toString(16)}`));
+    }
+    syncMinimap();
+  });
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(() => {
+      syncMinimap();
+      minimapSettleSoon();
+    }).observe(strip);
+  }
+  document.addEventListener("scroll", syncMinimap, { capture: true, passive: true });
+  window.addEventListener("resize", syncMinimap);
+  // A change of theme draws the strip again in the new colours.
+  new MutationObserver(syncMinimap).observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["data-theme"],
+  });
+}
+
+// --- end of the minimap.
 
 const places = inPage ? createNavigator(window, openLocation) : null;
 
@@ -6126,6 +11490,75 @@ if (inPage) {
 
 // Pure helpers, for the tests in ui/test/. The page imports nothing from here.
 export {
+  MINIMAP_MAX_BUCKETS,
+  MINIMAP_PIXELS_PER_BUCKET,
+  createDragHistory,
+  createDragStepper,
+  createMinimapCache,
+  createMinimapLatest,
+  minimapAddressAt,
+  minimapAnswer,
+  minimapBucketCount,
+  minimapBucketEnd,
+  minimapBucketOf,
+  minimapBucketStart,
+  minimapCacheKey,
+  minimapKeyStep,
+  minimapLayout,
+  minimapMarks,
+  minimapPixelOf,
+  minimapSectionAt,
+  minimapSections,
+  minimapShade,
+  minimapSnap,
+  minimapUrl,
+  minimapVisibleRange,
+  minimapWords,
+  GRAPH_BLOCK_LINES,
+  GRAPH_MAX_BLOCKS,
+  GRAPH_MAX_EDGES,
+  GRAPH_ZOOM,
+  graphBackEdges,
+  graphBlockAt,
+  graphBlockLabel,
+  graphCenterOn,
+  graphContent,
+  graphFailure,
+  graphFit,
+  graphKeyAction,
+  graphLayers,
+  graphLayout,
+  graphListRows,
+  graphModel,
+  graphNeighbor,
+  graphPan,
+  graphPlan,
+  graphRequest,
+  graphZoomAt,
+  GRAPH_EDGE_STYLES,
+  GRAPH_HARD_BLOCKS,
+  GRAPH_HARD_EDGES,
+  commandKeepsGraph,
+  graphEdgeStyle,
+  graphEscapeLayer,
+  graphLegend,
+  paletteRowKeepsGraph,
+  paletteCleared,
+  PALETTE_KINDS,
+  PALETTE_LIMITS,
+  PALETTE_NAME_LIMIT,
+  commandAvailability,
+  isPaletteKey,
+  paletteRows,
+  subsequenceMatch,
+  SYMBOL_SEARCH_DELAY,
+  SYMBOL_SEARCH_LIMIT,
+  createSymbolSearch,
+  matchParts,
+  suggestStep,
+  symbolCountText,
+  symbolSearchAnswer,
+  symbolSearchRequest,
   HEX_ROWS,
   gotoSymbolAddress,
   hexCovers,
@@ -6197,6 +11630,17 @@ export {
   xrefStep,
   escapeClosesReferences,
   SPACE_KEEPERS,
+  CALLS_PAGE,
+  callgraphPage,
+  callgraphRequest,
+  callName,
+  callTreeKey,
+  callTabKey,
+  callActiveRow,
+  callsSummary,
+  callsText,
+  createCallGraph,
+  unresolvedText,
   STRINGS_HELD,
   STRINGS_PAGE,
   stringRowParts,

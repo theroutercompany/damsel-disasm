@@ -75,8 +75,11 @@ fd33e4f22bf94f6f75b9bb33e2b99d5c3888a1a7fdc907dd13638f2aba816b66 malformed-trunc
 18ccbc63820072b0572926d566e99a375f2671685f2a7bfcaedf2457c8d42952 malformed-stub-reserved2
 39449cc22b5b090af7abd3b0b811e299827bc36bf4267ca8f32472616291d6a4 duplicate-symbol-ordinal
 30f9ba60c8f2cc7730d7ed6c2f919eca0496a06f052f305cb314a6effbfb5f46 swift-sample
+a738740a3f13cccc376c0136e45685868e9fa05a0d013a0cd706d55f739b7332 elf-object-x86_64.o
+7523917bb59792e7fb652684e9c3c3113f0468ce15ec8a99b20e135f7f051db0 elf-object-arm64.o
 9a1d33c320a81b62e23708a1ae7dc26f941493dec342fc5117e5d7e6ae7d31b1 elf-aarch64-sample
 ae7b29c6035ef0e71741c0bd651126f68a5e950467c6fc3960e3b1e84e29aa60 elf-x86_64-sample
+89bd4867bfc8c69ecc05a398ba4aba4b1768bdde496a0e402ed5599743c38a27 elf-x86_64-strings
 EOF
 }
 
@@ -255,8 +258,9 @@ check_fixtures() {
 }
 
 # ELF64 fixtures (elf-aarch64-sample, elf-x86_64-sample) from
-# src/elf-sample.c: freestanding, no C library, statically linked by lld,
-# no build id, no compiler ident, frame information (.eh_frame) kept.
+# src/elf-sample.c, and elf-x86_64-strings from src/elf-strings.c:
+# freestanding, no C library, statically linked by lld, no build id,
+# no compiler ident, frame information (.eh_frame) kept.
 # The source is compiled from inside src/ so the symbol table names the
 # file without a directory.
 #
@@ -282,9 +286,13 @@ build_elf_fixtures() {
     return 0
   fi
   elf_tmp="$(mktemp_dir elf-build)"
-  for elf_pair in aarch64-linux-gnu:elf-aarch64-sample x86_64-linux-gnu:elf-x86_64-sample; do
+  for elf_pair in aarch64-linux-gnu:elf-aarch64-sample:elf-sample.c \
+    x86_64-linux-gnu:elf-x86_64-sample:elf-sample.c \
+    x86_64-linux-gnu:elf-x86_64-strings:elf-strings.c; do
     elf_triple="${elf_pair%%:*}"
-    elf_name="${elf_pair#*:}"
+    elf_rest="${elf_pair#*:}"
+    elf_name="${elf_rest%%:*}"
+    elf_source="${elf_rest#*:}"
     if ! (cd "$SRC" && "$elf_clang" \
       --target="$elf_triple" \
       -O1 \
@@ -298,7 +306,7 @@ build_elf_fixtures() {
       -static \
       -fuse-ld=lld \
       -Wl,--build-id=none \
-      elf-sample.c \
+      "$elf_source" \
       -o "$elf_tmp/$elf_name")
     then
       echo "notice: ELF fixtures skipped ($elf_clang cannot link $elf_triple)" >&2
@@ -313,12 +321,12 @@ build_elf_fixtures() {
     rm -rf "$elf_tmp"
     return 0
   fi
-  for elf_name in elf-aarch64-sample elf-x86_64-sample; do
+  for elf_name in elf-aarch64-sample elf-x86_64-sample elf-x86_64-strings; do
     mv "$elf_tmp/$elf_name" "$BIN/$elf_name"
   done
   rm -rf "$elf_tmp"
   elf_status=0
-  for elf_name in elf-aarch64-sample elf-x86_64-sample; do
+  for elf_name in elf-aarch64-sample elf-x86_64-sample elf-x86_64-strings; do
     expected_hash="$(print_manifest | awk -v n="$elf_name" '$2 == n { print $1 }')"
     actual_hash="$(sha256_file "$BIN/$elf_name")"
     if [ "$actual_hash" != "$expected_hash" ]; then

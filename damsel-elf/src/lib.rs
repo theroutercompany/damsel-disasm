@@ -2,6 +2,7 @@
 //! (Wave 5B of `docs/roadmaps/re-power-roadmap.md`).
 //!
 //! Scope v1: userspace ELF64 (little-endian first), ET_EXEC and ET_DYN,
+//! and ET_REL object files laid out as a linker would (`object_file`),
 //! via the `object` crate as parse backend. Owns identity (build-id,
 //! SONAME), segments/sections/symbols/imports. The segment-only
 //! `PT_DYNAMIC` walker for section-header-stripped binaries (Research
@@ -13,15 +14,20 @@ mod eh_frame;
 mod image;
 mod ingest;
 mod loader;
+mod object_file;
+mod peek;
 mod strings;
 mod walker;
 
-pub use image::{ElfDynamicEntry, ElfImage, ElfSection, ElfSegment, ElfSymbol};
+pub use image::{
+    ElfDynamicEntry, ElfExternal, ElfImage, ElfSection, ElfSegment, ElfSymbol, ElfTargetNames,
+};
 pub use analysis::{ElfAnalysisError, ElfXrefOutcome, harvest_elf_xrefs};
 pub use ingest::{ElfIngestError, ElfIngestOutcome, elf_content_identity, ingest_elf_image};
 pub use strings::{ElfStringsError, ElfStringsOutcome, harvest_elf_strings, read_elf_c_string};
 pub use eh_frame::{FdeEntry, parse_eh_frame};
 pub use loader::{ElfError, Result, load, load_bytes};
+pub use peek::{ElfStringReader, MAX_HEADER_PREFIX, looks_like_elf};
 
 /// Synthetic ELF fixture builders (deterministic in-process bytes).
 ///

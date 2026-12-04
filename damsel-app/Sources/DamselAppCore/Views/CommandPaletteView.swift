@@ -6,6 +6,7 @@ struct CommandPaletteView: View {
     @Binding var isPresented: Bool
     let performCommand: (DamselCommandID) -> Void
     let jumpToAddress: (UInt64) -> Void
+    let jumpToSymbol: (String) -> Void
     let openSection: (String) -> Void
     let selectInstruction: (InstructionRow) -> Void
     @State private var query = ""
@@ -21,7 +22,9 @@ struct CommandPaletteView: View {
             sections: store.loadedImage?.sections ?? [],
             instructions: store.visibleInstructions,
             analysis: store.disassembly?.analysis,
-            bookmarks: store.bookmarks.items
+            bookmarks: store.bookmarks.items,
+            symbols: store.paletteSymbols(for: query),
+            commands: store.keymap.descriptors
         ) { commandID in
             store.commandAvailability(for: commandID)
         }
@@ -80,13 +83,18 @@ struct CommandPaletteView: View {
         .onAppear {
             searchFocused = true
             installKeyMonitor()
+            store.searchPaletteSymbols(query)
         }
         .onDisappear {
             removeKeyMonitor()
+            store.endPaletteSymbolSearch()
         }
-        .onChange(of: query) { _, _ in
+        .onChange(of: query) { _, newQuery in
             // A new query starts on its default row again.
             selection.reset()
+            // The symbols of the binary are asked for once the typing
+            // pauses (MAC-F02).
+            store.searchPaletteSymbols(newQuery)
         }
         .onSubmit {
             let entries = self.entries
@@ -110,6 +118,8 @@ struct CommandPaletteView: View {
             CommandPaletteBookmarkRow(result: result) { run(entry) }
         case .recentRoute(let result):
             CommandPaletteRecentRouteRow(result: result) { run(entry) }
+        case .symbol(let result):
+            CommandPaletteSymbolRow(result: result) { run(entry) }
         case .basicBlock(let result):
             CommandPaletteBasicBlockRow(result: result) { run(entry) }
         case .analysisFact(let result):
@@ -139,6 +149,8 @@ struct CommandPaletteView: View {
             jumpToAddress(result.bookmark.address)
         case .recentRoute(let result):
             jumpToAddress(result.address)
+        case .symbol(let result):
+            jumpToSymbol(result.name)
         case .basicBlock(let result):
             if let address = result.route?.address {
                 jumpToAddress(address)
@@ -340,6 +352,37 @@ private struct CommandPaletteBookmarkRow: View {
         }
         .buttonStyle(.plain)
         .help("Jump to \(DamselFormat.address(result.bookmark.address))")
+    }
+}
+
+private struct CommandPaletteSymbolRow: View {
+    let result: DamselSymbolPaletteResult
+    let perform: () -> Void
+
+    var body: some View {
+        Button(action: perform) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Image(systemName: "function")
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(result.title)
+                        .font(.system(.body, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(result.subtitle)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(Color.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 12)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(result.name)
     }
 }
 

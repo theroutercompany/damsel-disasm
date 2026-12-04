@@ -10,13 +10,6 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
-- Readable Swift names in pseudocode: a call to a Swift function,
-  method, getter, setter or initializer prints its demangled name
-  (`Swift.print();`, `Swift.Array.count.getter();`, `main.Foo.init();`),
-  and so does the `fn` header line. JSON keeps the mangled name in
-  `name`. Names that are not a plain declaration in Swift's own reading
-  (thunks, specializations, value operations, metadata, closures, local
-  functions, members of extensions in another module) stay mangled.
 - Pseudocode prints an Objective-C message send in bracket form:
   `[x0 title];`, `[x0 setName:x2 age:x3]; /* arguments as integer
   registers */`. It used to print the stub name with two fixed
@@ -24,6 +17,13 @@ GitHub prerelease conventions:
   and each colon of the selector takes the next integer register from
   `x2`; a floating-point or struct argument is passed elsewhere, so a
   send with arguments carries that comment. arm64 selector stubs only.
+- Readable Swift names in pseudocode: a call to a Swift function,
+  method, getter, setter or initializer prints its demangled name
+  (`Swift.print();`, `Swift.Array.count.getter();`, `main.Foo.init();`),
+  and so does the `fn` header line. JSON keeps the mangled name in
+  `name`. Names that are not a plain declaration in Swift's own reading
+  (thunks, specializations, value operations, metadata, closures, local
+  functions, members of extensions in another module) stay mangled.
 - ELF function recovery from the entry point: the entry point of an
   ELF file is a function seed (`entry_point`) when no symbol or
   `.eh_frame` entry names it, and the target of a direct call from a
@@ -44,6 +44,18 @@ GitHub prerelease conventions:
   `damsel_macho::macho_content_identity` compute the same string for a
   loaded image, so a reader can check a file against a project. Stores
   made earlier have no identity and count as unknown.
+- Live observation, first commands (Linux): `damsel observe snapshot <pid>`
+  lists the modules, threads and memory of a running process and places
+  every waiting thread in a module and a function, named by the project
+  beside the module (`<file>.damsel`, or `--project`) and otherwise by the
+  file's ELF symbols. A file that was deleted or replaced on disk is
+  reported and nothing is placed in it; a module file over 1 GiB (or past
+  4 GiB for one snapshot) is reported as over the limit and not read,
+  and the symbol tables kept for one snapshot stay within 1 GiB, the
+  function names shown within 64 MiB.
+  `damsel observe check` reports the tracing tools on `PATH`, the kernel
+  settings that limit an unprivileged user, and what they allow; inside a
+  user namespace it counts capabilities for that namespace only.
 - MCP server-side caches (stores, project images, shared-cache sessions)
   and in-process `damsel_decompile` that resolves project names — renames
   included — to addresses; repeated agent decompiles on a cache project
@@ -119,6 +131,11 @@ GitHub prerelease conventions:
 - Portable self-tests for the real-cache evidence packaging and audit gates.
 
 ### Changed
+- The summary of one function (`damsel summary`, the server's summary
+  routes and the MCP summary tool) is read from the navigation index
+  when the project has a fresh one and a single source, instead of from
+  every fact of the project. The report is the same; without a fresh
+  index it is read from the facts as before.
 - `damsel decompile --all` follows `--format`: the default text format
   prints pseudocode, and JSON lines need `--format json` (before, stdout
   was always JSON lines). It covers functions without a name and ELF
@@ -132,8 +149,83 @@ GitHub prerelease conventions:
 - Release/operator documentation was added at the repo root.
 - Real shared-cache smoke validation now samples multiple projected images per
   unique cache UUID instead of only the first image.
+- Readable Swift names are now read by a bounded reader written in safe
+  Rust (`damsel_recon_catalog::swift_reader`), a port of the Swift
+  project's own demangler. It replaces the C++ demangler of the
+  `symbolic-demangle` crate, which a crafted name could stop the whole
+  process with (an assertion or an `abort()` that no build flag
+  removes). Its readings, in the short form and the full form, are
+  compared with the Swift demangler snapshot it was ported from
+  (`symbolic-demangle` 12.18.3), not with newer Swift versions. Where
+  that snapshot is known to print a wrong reading (async and throws next
+  to a sending result, an unmangled suffix after function attributes)
+  the reader gives no reading, and it gives no reading for a name it
+  does not carry. Time, stack, memory and output are bounded per name: a
+  name over 4,096 bytes (a name inside another one too), the text of one
+  node over 4,096 bytes, nesting over 64 levels, more than 400,000 steps
+  or a reading of 4,096 bytes or more ends in a stop (`Malformed`,
+  `Unsupported`, `Steps`, `Depth`, `Output`) and not in a crash. It runs
+  on a 256 KB thread stack. `symbolic-common` and `symbolic-demangle` are
+  no longer dependencies. A name that used to stop the process is read
+  or has no reading. A mangling in the old `_T0` spelling inside a
+  specialization is `Unsupported`.
 
 ### Fixed
+- Lifting arm64 or x86_64 code that ends at the top of the address space
+  (the last instruction ends at 2^64) no longer panics in a debug build
+  or wraps to address 0 in a release build. The last block ends there
+  and a conditional branch with no address after it is shown as unknown.
+- The decompiler's emulator no longer panics (debug build) or wraps
+  without notice (release build) on a multi-byte load or store within a
+  few bytes of the top of the address space. An access whose bytes would
+  run past the top is refused, not continued at address 0: a store
+  writes nothing, and the run ends as unsupported.
+- `damsel identify` and `damsel corpus-export` on arm64: an indirect
+  call (`blr` and its authenticated forms) counts as a call, and a
+  constant built with `mov`/`movk` pieces counts as the one value it
+  builds (`0xdeadbeef`, where it gave `0xbeef` and `0xdead`). `mov w0,
+  #-1` gives `0xffffffff`; it gave 1. A corpus exported from an arm64
+  file before this change should be exported again.
+- `damsel identify` and `damsel corpus-export` fingerprint the functions
+  of an arm64 ELF from arm64 instructions. They decoded every ELF
+  function as x86_64, so the instruction count, call count and
+  constants of an arm64 function were noise.
+- ELF object files (ET_REL, the output of `cc -c`, not linked) give a
+  usable project: every defined function is a function, and its code
+  lists, decompiles and serves. The loader lays the allocated sections
+  out as a linker would: one after another in section header order,
+  each aligned to its `sh_addralign`, from 0x1000 (a `.bss` gets
+  addresses and no bytes; a section that is not allocated keeps address
+  0). A defined symbol is at its section's address plus its value. Each
+  undefined symbol that a relocation names gets an 8-byte slot after the
+  last section (from the next multiple of 16) and is an import
+  (`dylib=<external>|...|address=<slot>`); a common symbol gets a slot
+  of its size. The call, branch and PC-relative relocations
+  (`R_X86_64_PC32`, `R_X86_64_PLT32`, `R_AARCH64_PREL32`,
+  `R_AARCH64_CALL26`, `R_AARCH64_JUMP26`, `R_AARCH64_CONDBR19`,
+  `R_AARCH64_TSTBR14`) are applied to the bytes the analysis reads, so a
+  call goes to its callee or to its external slot and `.eh_frame`
+  describes the real functions; the file on disk and its content hash
+  are unchanged. Other relocations leave their placeholder field, and
+  an instruction that holds one has no call, branch or data reference
+  (a load problem `relocations_unapplied|count=<n>` says how many): a
+  call there names no callee, never the instruction its placeholder
+  points at, and the pseudocode (x86_64 and arm64) prints the
+  instruction as `/* unknown: <mnemonic> */` and no value read from the
+  placeholder (the instruction carries a `relocation` annotation of kind
+  `unapplied`). An absolute symbol has no place in the layout (address
+  0 in the symbol list): it is no function, no label and no call
+  target. A file with more relocation entries than its size holds
+  (`relocations_over_budget|budget_entries=<n>`) or with two
+  laid-out sections over the same file bytes
+  (`object_sections_share_bytes`) has no relocation applied, and every
+  instruction of it counts as holding a placeholder.
+  `analyze` prints `(ELF, object file)` for one.
+- ELF pseudocode (`decompile`, `decompile --all`, the server's
+  decompile route) names a callee that is a function symbol of the file
+  or an object file's external, as `f();`, where it printed
+  `sub_<address>();`. `decompile` of a function of an arm64 ELF lifts
+  arm64 code; it lifted the bytes as x86_64.
 - Readable Swift names (the `swift` command, the `functions` listing)
   are now read by the Swift project's own demangler (vendored by the
   `symbolic-demangle` crate) and no longer name a different entity. The
@@ -196,6 +288,17 @@ GitHub prerelease conventions:
 - Mach-O indirect-symbol attribution now treats library ordinals as one-based,
   handles self-prefixed library lists, and tolerates duplicate same-dylib import
   rows in projected dyld-cache images.
+- Strings with a newline, a tab or non-ASCII UTF-8 text (format
+  strings, messages such as `usage: %s\n` or `café ouvert`) are now
+  listed for Mach-O and ELF files; they were dropped as not printable.
+  Text output of `strings` and `search` escapes `\n`, `\t`, `\r` and
+  backslash, so each string stays on one line, and line and paragraph
+  separators, bidirectional controls and zero-width characters are
+  written as `\u{202e}`-style escapes so a row shows what the bytes
+  are; JSON keeps the raw value. Control bytes and invalid UTF-8 are
+  still rejected, and a string of whitespace only is no longer listed.
+  The minimum length counts characters in ELF files too, as in Mach-O,
+  and the length of a UTF-16 string is in 16-bit units.
 
 ## Beta and Nightly Notes Policy
 

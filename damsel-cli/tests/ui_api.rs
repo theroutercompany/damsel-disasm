@@ -943,6 +943,90 @@ fn ui_project_xrefs_and_strings_answers_are_pinned() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A UTF-16LE string with a non-ASCII character and one with a surrogate
+/// pair, back to back: the strings route reads each one exactly, because
+/// the recorded length counts 16-bit units.
+#[test]
+fn ui_project_strings_route_reads_utf16_strings_exactly() {
+    let server = UiServer::spawn();
+    let client = server.client();
+    let dir = std::env::temp_dir().join(format!("damsel-ui-utf16-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let target = dir.join("objc-sample");
+    std::fs::copy(fixture("objc-sample"), &target).expect("copy fixture");
+    let sections = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+        .args(["--format", "json", "sections"])
+        .arg(&target)
+        .output()
+        .expect("run sections");
+    let sections: Value = serde_json::from_slice(&sections.stdout).expect("sections JSON");
+    let section = sections["data"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["name"] == "__cstring"))
+        .expect("__cstring section");
+    let offset = section["file_offset"].as_u64().expect("file offset") as usize;
+    let size = section["size"].as_u64().expect("size") as usize;
+    // The section becomes `__ustring` (as long as `__cstring`) and holds two
+    // UTF-16LE strings back to back.
+    let mut bytes = std::fs::read(&target).expect("read copy");
+    let mut name = [0u8; 16];
+    name[..9].copy_from_slice(b"__cstring");
+    let at = bytes
+        .windows(16)
+        .position(|window| window == name)
+        .expect("section header");
+    bytes[at..at + 9].copy_from_slice(b"__ustring");
+    let mut units: Vec<u16> = "caf\u{e9}".encode_utf16().collect();
+    units.push(0);
+    units.extend("a\u{1f600}bc".encode_utf16());
+    units.push(0);
+    assert!(units.len() * 2 <= size, "the strings fit the section");
+    bytes[offset..offset + size].fill(0);
+    for (index, unit) in units.iter().enumerate() {
+        bytes[offset + index * 2..offset + index * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    std::fs::write(&target, bytes).expect("write patched copy");
+    let status = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+        .arg("analyze")
+        .arg(&target)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("run analyze");
+    assert!(status.success(), "analyze failed");
+
+    let project = PathBuf::from(format!("{}.damsel", target.display()));
+    let response = client
+        .get(format!(
+            "{}/api/projects/{}/strings",
+            server.base_url,
+            encode_segment(&project.display().to_string())
+        ))
+        .send()
+        .expect("strings request");
+    let body = parse_json(response);
+    let rows: Vec<(&str, u64, bool)> = body["strings"]
+        .as_array()
+        .expect("strings")
+        .iter()
+        .filter(|row| row["encoding"] == "utf16le")
+        .map(|row| {
+            (
+                row["text"].as_str().expect("text"),
+                row["length"].as_u64().expect("length"),
+                row["truncated"].as_bool().expect("truncated"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [("caf\u{e9}", 4, false), ("a\u{1f600}bc", 5, false)],
+        "{body}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Annotations written through the server: add, list, remove, undo. The
 /// CLI reads the same store and sees the same annotations.
 #[test]
@@ -2418,4 +2502,108 @@ fn ui_project_callgraph_same_in_every_index_state() {
             "{name}: some function has more than one edge"
         );
     }
+}
+
+/// The names of a fuzzy answer's `member` rows, with their ranges.
+fn fuzzy_names(answer: &Value, member: &str) -> Vec<(String, Value)> {
+    answer[member]
+        .as_array()
+        .unwrap_or_else(|| panic!("`{member}` is a list: {answer}"))
+        .iter()
+        .map(|row| {
+            assert!(row["score"].is_i64(), "{row}");
+            (
+                row["name"].as_str().expect("name").to_string(),
+                row["ranges"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// `mode=fuzzy` on a Mach-O: the image route ranks the image's symbols
+/// and the project search route ranks the project's functions and
+/// imports, with the same answer whether the navigation index is
+/// current, missing or rebuilt. A leading `_` does not keep a name from
+/// being an exact or prefix match.
+#[test]
+fn ui_symbols_fuzzy_mach_o() {
+    let server = UiServer::spawn();
+    let client = server.client();
+    let upload = upload_fixture(&client, &server, "arm64-symbolized");
+    let image_id = upload["imageId"].as_str().expect("image id");
+    let symbols = |query: &str| {
+        let response = client
+            .get(format!(
+                "{}/api/images/{image_id}/symbols?{query}",
+                server.base_url
+            ))
+            .send()
+            .expect("symbols request");
+        assert!(response.status().is_success(), "{query}: {response:?}");
+        parse_json(response)
+    };
+    let answer = symbols("q=hlp&mode=fuzzy");
+    assert_eq!(
+        fuzzy_names(&answer, "symbols"),
+        [("_helper".to_string(), serde_json::json!([[1, 2], [3, 5]]))],
+        "{answer}"
+    );
+    let answer = symbols("q=main&mode=fuzzy");
+    assert_eq!(
+        fuzzy_names(&answer, "symbols")[0],
+        ("_main".to_string(), serde_json::json!([[1, 5]])),
+        "{answer}"
+    );
+
+    let project = XrefProject::new(
+        "fuzzy-macho",
+        "arm64-symbolized",
+        &std::fs::read(fixture("arm64-symbolized")).expect("read fixture"),
+    );
+    let answers = || {
+        ["search?q=m&mode=fuzzy", "search?q=pts&mode=fuzzy"]
+            .map(|route| project.get(&server, route))
+    };
+    let indexed = answers();
+    let names: Vec<String> = fuzzy_names(&indexed[0], "results")
+        .into_iter()
+        .map(|row| row.0)
+        .collect();
+    assert_eq!(
+        names,
+        ["_main", "__mh_execute_header", "_exported_sum"],
+        "{}",
+        indexed[0]
+    );
+    assert_eq!(indexed[0]["results"][0]["kind"], "function");
+    assert_eq!(indexed[0]["results"][0]["address"], "0x1000004b8");
+    // `_puts` (a run after `_`) before the scattered `_exported_sum`.
+    assert_eq!(
+        indexed[1]["results"][0],
+        serde_json::json!({
+            "kind": "import", "name": "_puts", "address": null,
+            "score": indexed[1]["results"][0]["score"], "ranges": [[1, 2], [3, 5]],
+        })
+    );
+    assert_eq!(
+        fuzzy_names(&indexed[1], "results")[1],
+        (
+            "_exported_sum".to_string(),
+            serde_json::json!([[3, 4], [6, 7], [10, 11]])
+        ),
+        "{}",
+        indexed[1]
+    );
+    assert_eq!(indexed[1]["total"], 2, "{}", indexed[1]);
+    assert_eq!(indexed[1]["truncated"], false, "{}", indexed[1]);
+    assert_eq!(answer["truncated"], false, "{answer}");
+    project.remove_index();
+    assert_eq!(answers(), indexed, "no index");
+    assert!(
+        !project.index_file().exists(),
+        "the route does not create the index"
+    );
+    let report = project.cli(&["--format", "json", "index"]);
+    assert!(report.contains("\"rebuilt\""), "{report}");
+    assert_eq!(answers(), indexed, "rebuilt index");
 }

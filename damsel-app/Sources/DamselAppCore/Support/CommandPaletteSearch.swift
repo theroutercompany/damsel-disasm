@@ -84,8 +84,10 @@ public struct DamselSectionPaletteResult: Equatable, Identifiable, Sendable {
         "Open \(section.name)"
     }
 
+    /// An ELF section has no segment name (MAC-F24): it reads "Section".
     public var subtitle: String {
-        "\(section.segmentName) section · \(DamselFormat.address(section.address)) · \(section.size) bytes"
+        let kind = section.segmentName.isEmpty ? "Section" : "\(section.segmentName) section"
+        return "\(kind) · \(DamselFormat.address(section.address)) · \(section.size) bytes"
     }
 }
 

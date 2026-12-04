@@ -47,11 +47,8 @@ pub fn open(
                 Err(error) => return Err(error.into()),
             }
         }
-        Create::Existing => {
-            if !path.exists() {
-                return Err(StoreError::ProjectNotFound(path.display().to_string()));
-            }
-        }
+        // Whether the file exists is answered by the open below.
+        Create::Existing => {}
     }
     if create == Create::Existing
         && matches!(
@@ -67,11 +64,20 @@ pub fn open(
             path.display()
         )));
     }
-    let conn = match Connection::open(path) {
+    let flags = match create {
+        Create::New => OpenFlags::default(),
+        // Without the create flag. With it, a store that is deleted while
+        // it is opened (a refresh beside a reader) comes back as an empty
+        // file, which the next `analyze` takes for an existing project.
+        Create::Existing => OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE),
+    };
+    let conn = match Connection::open_with_flags(path, flags) {
         Ok(conn) => conn,
         Err(error) => {
             if create == Create::New {
                 let _ = std::fs::remove_file(path);
+            } else if !path.exists() {
+                return Err(StoreError::ProjectNotFound(path.display().to_string()));
             }
             return Err(error.into());
         }
@@ -777,6 +783,22 @@ impl TypedStore for SqliteStore {
 }
 
 impl SqliteStore {
+    /// The facts of `kind` on one object of one source, in canonical
+    /// order. An index seek: the cost does not grow with the project.
+    pub fn facts_of_object(
+        &self,
+        source_id: i64,
+        object: &ObjectId,
+        kind: &str,
+    ) -> Result<Vec<AnalysisFact>, StoreError> {
+        self.read_facts(
+            "WHERE f.source_id = ?1 AND f.kind = ?4 AND f.object_id =
+                 (SELECT object_id FROM objects
+                  WHERE source_id = ?1 AND kind = ?2 AND key = ?3)",
+            rusqlite::params![source_id, object.kind(), object.key(), kind],
+        )
+    }
+
     fn add_source_rows(&mut self, record: &SourceRecord) -> Result<i64, StoreError> {
         self.conn.execute(
             "INSERT INTO sources (kind, label, content_hash, parent_source_id)
@@ -1220,5 +1242,73 @@ mod tests {
             child.wait().unwrap();
             assert!(refused, "{mode}");
         }
+    }
+
+    /// Opening a store that does not exist fails and leaves the directory
+    /// as it was.
+    #[test]
+    fn opening_a_missing_store_creates_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("project.db");
+        assert!(matches!(
+            open_store(&db, Create::Existing, &meta()),
+            Err(crate::StoreError::ProjectNotFound(_))
+        ));
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    /// A store that is deleted while another thread opens it is never
+    /// created again: an open that finds the file gone must not leave an
+    /// empty `project.db` behind. Each round puts a store in place, starts
+    /// an open, and deletes the file after a delay that sweeps the time an
+    /// open takes.
+    #[test]
+    fn opening_a_store_that_is_deleted_never_creates_it() {
+        const ROUNDS: u32 = 600;
+        let root = tempfile::tempdir().unwrap();
+        let db = new_dir(root.path(), "p.damsel").join("project.db");
+        drop(open_store(&db, Create::New, &meta()).unwrap());
+        let saved = root.path().join("saved.db");
+        std::fs::rename(&db, &saved).unwrap();
+        let staged = root.path().join("staged.db");
+
+        let (start, started) = std::sync::mpsc::channel::<()>();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let opener = std::thread::spawn({
+            let db = db.clone();
+            move || {
+                while started.recv().is_ok() {
+                    drop(open_store(&db, Create::Existing, &meta()));
+                    finish.send(()).unwrap();
+                }
+            }
+        });
+        let mut created = 0;
+        for round in 0..ROUNDS {
+            // The store appears under its name in one step.
+            std::fs::copy(&saved, &staged).unwrap();
+            std::fs::rename(&staged, &db).unwrap();
+            start.send(()).unwrap();
+            let delay = Duration::from_micros(u64::from(round % 40) * 20);
+            let begun = Instant::now();
+            while begun.elapsed() < delay {
+                std::hint::spin_loop();
+            }
+            std::fs::remove_file(&db).unwrap();
+            finished.recv().unwrap();
+            if db.exists() {
+                created += 1;
+                std::fs::remove_file(&db).unwrap();
+            }
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let _ = std::fs::remove_file(sibling(&db, suffix));
+            }
+        }
+        drop(start);
+        opener.join().unwrap();
+        assert_eq!(
+            created, 0,
+            "an open created project.db again in {created} of {ROUNDS} rounds"
+        );
     }
 }

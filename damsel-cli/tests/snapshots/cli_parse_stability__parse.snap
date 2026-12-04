@@ -88,6 +88,10 @@ Commands:
   strings        List strings harvested from an analyzed project
   xrefs          Query stored cross-references by direction
   cache          
+  observe        Observe a running process (Linux)
+  resolve        Resolve an expression to an address and its function, section and segment
+  at             Show what is at an address: segment, section, function and offset, string
+  inspect        Report on one function: name, bound, seeds, callers, callees, strings
   help           Print this message or the help of the given subcommand(s)
 
 Options:
@@ -122,7 +126,7 @@ For more information, try '--help'.
 $ damsel-cli --pretty
 MissingSubcommand, exit code 2
 error: 'damsel-cli' requires a subcommand but one was not provided
-  [subcommands: doctor, info, sections, symbols, imports, relocs, dyld, slices, kernelcache, codesign, headers, swift, objc, disasm, ui, analyze, project, index, functions, recon, identify, corpus-export, trace, frida, debug, emulate, type, refine, query, match, timeline, diff, serve, batch, decompile, summary, search, annotate, strings, xrefs, cache, help]
+  [subcommands: doctor, info, sections, symbols, imports, relocs, dyld, slices, kernelcache, codesign, headers, swift, objc, disasm, ui, analyze, project, index, functions, recon, identify, corpus-export, trace, frida, debug, emulate, type, refine, query, match, timeline, diff, serve, batch, decompile, summary, search, annotate, strings, xrefs, cache, observe, resolve, at, inspect, help]
 
 Usage: damsel-cli [OPTIONS] <COMMAND>
 
@@ -7021,5 +7025,388 @@ UnknownArgument, exit code 2
 error: unexpected argument 'extra' found
 
 Usage: damsel-cli cache disasm [OPTIONS] <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <CACHE> <IMAGE>
+
+For more information, try '--help'.
+
+$ damsel-cli observe
+DisplayHelpOnMissingArgumentOrSubcommand, exit code 2
+Observe a running process (Linux)
+
+Usage: damsel-cli observe [OPTIONS] <COMMAND>
+
+Commands:
+  snapshot  One snapshot of a running process: modules, threads, memory
+  check     Report the tracing tools installed and what the kernel allows
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+      --format <FORMAT>  [default: text] [possible values: text, json]
+      --pretty           
+  -h, --help             Print help (see more with '--help')
+
+$ damsel-cli observe no-such-command
+InvalidSubcommand, exit code 2
+error: unrecognized subcommand 'no-such-command'
+
+Usage: damsel-cli observe [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+$ damsel-cli observe --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+Usage: damsel-cli observe [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+$ damsel-cli observe snapshot 4242
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Snapshot {
+            pid: 4242,
+            projects: [],
+        },
+    },
+}
+
+$ damsel-cli observe snapshot 4242 --project project --project other
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Snapshot {
+            pid: 4242,
+            projects: [
+                "project",
+                "other",
+            ],
+        },
+    },
+}
+
+$ damsel-cli observe snapshot
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PID>
+
+Usage: damsel-cli observe snapshot <PID>
+
+For more information, try '--help'.
+
+$ damsel-cli observe snapshot nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '<PID>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli observe snapshot -1
+UnknownArgument, exit code 2
+error: unexpected argument '-1' found
+
+  tip: to pass '-1' as a value, use '-- -1'
+
+Usage: damsel-cli observe snapshot [OPTIONS] <PID>
+
+For more information, try '--help'.
+
+$ damsel-cli observe snapshot 4294967296
+ValueValidation, exit code 2
+error: invalid value '4294967296' for '<PID>': 4294967296 is not in 0..=4294967295
+
+For more information, try '--help'.
+
+$ damsel-cli observe snapshot 4242 --project
+InvalidValue, exit code 2
+error: a value is required for '--project <PROJECT>' but none was supplied
+
+For more information, try '--help'.
+
+$ damsel-cli observe snapshot 4242 --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli observe snapshot <PID>
+
+For more information, try '--help'.
+
+$ damsel-cli observe snapshot 4242 extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli observe snapshot [OPTIONS] <PID>
+
+For more information, try '--help'.
+
+$ damsel-cli observe check
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Check,
+    },
+}
+
+$ damsel-cli observe check --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+Usage: damsel-cli observe check [OPTIONS]
+
+For more information, try '--help'.
+
+$ damsel-cli observe check extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli observe check [OPTIONS]
+
+For more information, try '--help'.
+
+$ damsel-cli resolve project expr
+Cli {
+    format: Text,
+    pretty: false,
+    command: Resolve {
+        project: "project",
+        expr: "expr",
+    },
+}
+
+$ damsel-cli resolve project -[Speaker-init]
+Cli {
+    format: Text,
+    pretty: false,
+    command: Resolve {
+        project: "project",
+        expr: "-[Speaker-init]",
+    },
+}
+
+$ damsel-cli resolve project -4
+Cli {
+    format: Text,
+    pretty: false,
+    command: Resolve {
+        project: "project",
+        expr: "-4",
+    },
+}
+
+$ damsel-cli resolve project --not-a-flag
+Cli {
+    format: Text,
+    pretty: false,
+    command: Resolve {
+        project: "project",
+        expr: "--not-a-flag",
+    },
+}
+
+$ damsel-cli resolve
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+  <EXPR>
+
+Usage: damsel-cli resolve <PROJECT> <EXPR>
+
+For more information, try '--help'.
+
+$ damsel-cli resolve project
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <EXPR>
+
+Usage: damsel-cli resolve <PROJECT> <EXPR>
+
+For more information, try '--help'.
+
+$ damsel-cli resolve project expr extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli resolve [OPTIONS] <PROJECT> <EXPR>
+
+For more information, try '--help'.
+
+$ damsel-cli resolve project expr --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli resolve <PROJECT> <EXPR>
+
+For more information, try '--help'.
+
+$ damsel-cli at project expr
+Cli {
+    format: Text,
+    pretty: false,
+    command: At {
+        project: "project",
+        expr: "expr",
+    },
+}
+
+$ damsel-cli at project -[Speaker-init]
+Cli {
+    format: Text,
+    pretty: false,
+    command: At {
+        project: "project",
+        expr: "-[Speaker-init]",
+    },
+}
+
+$ damsel-cli at
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+  <EXPR>
+
+Usage: damsel-cli at <PROJECT> <EXPR>
+
+For more information, try '--help'.
+
+$ damsel-cli at project
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <EXPR>
+
+Usage: damsel-cli at <PROJECT> <EXPR>
+
+For more information, try '--help'.
+
+$ damsel-cli at project expr extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli at [OPTIONS] <PROJECT> <EXPR>
+
+For more information, try '--help'.
+
+$ damsel-cli at project expr --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli at <PROJECT> <EXPR>
+
+For more information, try '--help'.
+
+$ damsel-cli inspect project target
+Cli {
+    format: Text,
+    pretty: false,
+    command: Inspect {
+        project: "project",
+        target: "target",
+        limit: 20,
+    },
+}
+
+$ damsel-cli inspect project target --limit 7
+Cli {
+    format: Text,
+    pretty: false,
+    command: Inspect {
+        project: "project",
+        target: "target",
+        limit: 7,
+    },
+}
+
+$ damsel-cli inspect project -[Speaker-init] --limit 7
+Cli {
+    format: Text,
+    pretty: false,
+    command: Inspect {
+        project: "project",
+        target: "-[Speaker-init]",
+        limit: 7,
+    },
+}
+
+$ damsel-cli inspect project --limit 7 target
+Cli {
+    format: Text,
+    pretty: false,
+    command: Inspect {
+        project: "project",
+        target: "target",
+        limit: 7,
+    },
+}
+
+$ damsel-cli inspect
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROJECT>
+  <TARGET>
+
+Usage: damsel-cli inspect <PROJECT> <TARGET>
+
+For more information, try '--help'.
+
+$ damsel-cli inspect project
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <TARGET>
+
+Usage: damsel-cli inspect <PROJECT> <TARGET>
+
+For more information, try '--help'.
+
+$ damsel-cli inspect project --limit 7
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <TARGET>
+
+Usage: damsel-cli inspect --limit <LIMIT> <PROJECT> <TARGET>
+
+For more information, try '--help'.
+
+$ damsel-cli inspect project target --limit
+InvalidValue, exit code 2
+error: a value is required for '--limit <LIMIT>' but none was supplied
+
+For more information, try '--help'.
+
+$ damsel-cli inspect project target --limit nope
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--limit <LIMIT>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli inspect project target --limit 7 --limit 8
+ArgumentConflict, exit code 2
+error: the argument '--limit <LIMIT>' cannot be used multiple times
+
+Usage: damsel-cli inspect [OPTIONS] <PROJECT> <TARGET>
+
+For more information, try '--help'.
+
+$ damsel-cli inspect project target extra
+UnknownArgument, exit code 2
+error: unexpected argument 'extra' found
+
+Usage: damsel-cli inspect [OPTIONS] <PROJECT> <TARGET>
+
+For more information, try '--help'.
+
+$ damsel-cli inspect project target --no-such-flag
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli inspect <PROJECT> <TARGET>
 
 For more information, try '--help'.

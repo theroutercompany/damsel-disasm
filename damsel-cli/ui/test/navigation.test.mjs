@@ -153,6 +153,40 @@ test("history_back_forward", async () => {
   assert.equal(win.history.length, 3);
 });
 
+test("history_hop_keeps_the_row_left", async () => {
+  const { createNavigator } = await loadApp();
+
+  // A decode at 0x1000; the cursor then moved to 0x1010 with no decode,
+  // and a panel sends the listing to 0x1040, a row the listing has.
+  const win = fakeWindow("");
+  const seen = [];
+  const navigator = createNavigator(win, (address) => seen.push(address));
+  navigator.visit("0x1000");
+  navigator.hop("0x1010", "0x1040");
+  assert.equal(navigator.current(), "0x1040");
+  assert.equal(win.history.length, 3);
+
+  // Back returns to the row that was left, not to the decode before it.
+  navigator.back();
+  assert.deepEqual(seen, ["0x1010"]);
+  navigator.forward();
+  assert.deepEqual(seen, ["0x1010", "0x1040"]);
+
+  // A hop from the place the history is at adds one entry; a hop to the
+  // row it left adds none.
+  navigator.hop("0x1040", "0x1080");
+  assert.equal(win.history.length, 4);
+  navigator.hop("0x1080", "0x1080");
+  assert.equal(win.history.length, 4);
+
+  // With no row to leave, or none to reach, the other is still a place.
+  navigator.hop(null, "0x10c0");
+  assert.equal(navigator.current(), "0x10c0");
+  navigator.hop("0x10d0", null);
+  assert.equal(navigator.current(), "0x10d0");
+  assert.equal(win.history.length, 6);
+});
+
 test("history_follows_a_typed_or_pasted_location", async () => {
   const { createNavigator } = await loadApp();
 
@@ -399,6 +433,7 @@ test("restore_state_try_catch", async () => {
     density: "compact",
     hex: true,
     pseudocode: true,
+    minimap: false,
   };
   saveSettings(storage, settings);
   assert.deepEqual(loadSettings(storage), settings);

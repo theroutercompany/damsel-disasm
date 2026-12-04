@@ -79,7 +79,7 @@ public struct ContentView: View {
                 Button(action: openFile) {
                     Label("Open Binary", systemImage: "folder")
                 }
-                .help("Open a Mach-O or universal binary")
+                .help("Open a Mach-O, universal or ELF64 binary")
 
                 Button {
                     activateDisassemblyAction()
@@ -113,6 +113,7 @@ public struct ContentView: View {
                 isPresented: $isCommandPalettePresented,
                 performCommand: performPaletteCommand,
                 jumpToAddress: jumpToAddress,
+                jumpToSymbol: jumpToSymbol,
                 openSection: openSection,
                 selectInstruction: selectInstruction
             )
@@ -271,11 +272,25 @@ public struct ContentView: View {
             DispatchQueue.main.async {
                 FunctionNotePrompt.editCommentOfSelection(in: store)
             }
+        case .followSelection:
+            store.toggleFollowSelection()
+        case .graphSuccessorBlock, .graphPredecessorBlock, .graphNextBlockInLayer, .graphPreviousBlockInLayer:
+            if let move = WorkbenchStore.graphMove(for: commandID) {
+                store.moveGraphSelection(move)
+            }
+        case .goToGraphBlock:
+            Task { _ = await store.openSelectedGraphBlock() }
+        case .showStrings, .stringXrefs:
+            performStringsCommand(commandID)
         }
     }
 
     private func jumpToAddress(_ address: UInt64) {
         Task { await store.jump(to: address) }
+    }
+
+    private func jumpToSymbol(_ name: String) {
+        Task { await store.jumpToSymbol(name) }
     }
 
     private func openSection(_ sectionName: String) {
@@ -309,8 +324,8 @@ public struct ContentView: View {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.title = "Open Mach-O Binary"
-        panel.message = "Choose an Apple Silicon Mach-O or universal binary for Damsel to inspect."
+        panel.title = "Open Binary"
+        panel.message = "Choose a Mach-O, universal or ELF64 binary for Damsel to inspect."
 
         guard panel.runModal() == .OK, let url = panel.url else {
             return
@@ -457,6 +472,22 @@ private struct WindowMetadataBridge: NSViewRepresentable {
 
             window.representedURL = fileURL
             window.title = DamselFormat.workbenchWindowTitle(fileName: fileName)
+        }
+    }
+}
+
+// MARK: - Strings navigator (MAC-F27)
+
+extension ContentView {
+    /// Runs Show Strings or Xrefs to Selected String from the palette.
+    fileprivate func performStringsCommand(_ commandID: DamselCommandID) {
+        switch commandID {
+        case .showStrings:
+            Task { await store.showStrings() }
+        case .stringXrefs:
+            Task { await store.showReferencesToSelectedString() }
+        default:
+            break
         }
     }
 }
