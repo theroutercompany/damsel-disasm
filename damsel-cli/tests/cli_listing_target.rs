@@ -7,9 +7,9 @@
 //! - Equivalence: for each project, the commands print recorded bytes
 //!   (stdout, stderr and exit status) kept under
 //!   `tests/golden/listing_target/`. `DAMSEL_UPDATE_GOLDEN=1` rewrites them.
-//! - Bytes read (Linux): the `rchar` of the process, read while it is a
-//!   zombie that has not been waited for, stays small when the target is
-//!   large and the command needs a few bytes of it.
+//! - Bytes read (Linux): the `rchar` a command adds to the test process
+//!   stays small when the target is large and the command needs a few
+//!   bytes of it.
 
 use assert_cmd::Command;
 use std::path::{Path, PathBuf};
@@ -54,6 +54,14 @@ fn scratch_dir(name: &str) -> ScratchDir {
     ));
     std::fs::create_dir_all(&dir).expect("create scratch dir");
     ScratchDir(dir)
+}
+
+/// Tests of this file run one at a time: the byte counts of a child are
+/// added to the `rchar` of this process, so no other test may run a child or
+/// read a large file while one is measured.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn damsel() -> Command {
@@ -228,6 +236,7 @@ fn check_golden(case: &str, project: &Path) -> Option<String> {
 
 #[test]
 fn listings_print_the_recorded_bytes_for_each_fixture() {
+    let _serial = serial();
     let dir = scratch_dir("golden");
     let mut cases: Vec<(String, PathBuf)> = Vec::new();
 
@@ -309,6 +318,7 @@ fn listings_print_the_recorded_bytes_for_each_fixture() {
 /// the strings it holds are still read.
 #[test]
 fn strings_of_an_elf_larger_than_the_header_prefix_print_their_values() {
+    let _serial = serial();
     let dir = scratch_dir("elf-large");
     let padding = damsel_elf::MAX_HEADER_PREFIX as usize * 4;
     let bytes = padded_elf(padding);
@@ -346,9 +356,23 @@ mod bytes_read {
     const FILE_SIZE: usize = 16 * 1024 * 1024;
     const LIMIT: u64 = 1024 * 1024;
 
-    /// Runs the binary and returns its `rchar` and whether it succeeded.
-    /// A child that has exited and has not been waited for still has its
-    /// `/proc/<pid>/io`.
+    fn own_rchar() -> u64 {
+        std::fs::read_to_string("/proc/self/io")
+            .expect("read /proc/self/io")
+            .lines()
+            .find_map(|line| line.strip_prefix("rchar: "))
+            .expect("rchar field")
+            .trim()
+            .parse()
+            .expect("rchar number")
+    }
+
+    /// Runs the binary to its end and returns the `rchar` it added to this
+    /// process, and whether it succeeded. The kernel adds the counters of a
+    /// child that has been waited for to its parent's `/proc/self/io`, and
+    /// that needs no privilege. The output goes to files, so the test's own
+    /// reads in between are none; every test of this file holds `serial()`
+    /// for its whole body, so no other child or read is counted.
     fn rchar_of(project: &Path, scratch: &Path, args: &[&str]) -> (u64, bool) {
         let program = assert_cmd::cargo::cargo_bin("damsel-cli");
         let mut command = std::process::Command::new(program);
@@ -363,38 +387,15 @@ mod bytes_read {
             .stderr(Stdio::from(
                 std::fs::File::create(scratch.join("stderr")).unwrap(),
             ));
-        let mut child = command.spawn().expect("spawn damsel");
-        let pid = child.id();
-        let stat = format!("/proc/{pid}/stat");
-        let started = std::time::Instant::now();
-        loop {
-            let state = std::fs::read_to_string(&stat)
-                .ok()
-                .and_then(|line| {
-                    line.rsplit_once(')')
-                        .and_then(|(_, rest)| rest.trim().chars().next())
-                })
-                .expect("process state");
-            if state == 'Z' {
-                break;
-            }
-            assert!(started.elapsed().as_secs() < 120, "the command did not end");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        let io = std::fs::read_to_string(format!("/proc/{pid}/io")).expect("process io");
-        let status = child.wait().unwrap();
-        let rchar = io
-            .lines()
-            .find_map(|line| line.strip_prefix("rchar: "))
-            .expect("rchar field")
-            .trim()
-            .parse()
-            .expect("rchar number");
-        (rchar, status.success())
+        let before = own_rchar();
+        let status = command.status().expect("run damsel");
+        let read = own_rchar().saturating_sub(before);
+        (read, status.success())
     }
 
     #[test]
     fn listings_of_an_elf_project_read_a_prefix_of_a_large_target() {
+        let _serial = serial();
         let dir = scratch_dir("rchar-elf");
         let target = analyzed_bytes(&dir, "libbig.so.1", &padded_elf(FILE_SIZE));
         let size = std::fs::metadata(&target).unwrap().len();
@@ -419,6 +420,7 @@ mod bytes_read {
 
     #[test]
     fn strings_of_a_macho_project_read_the_target_once() {
+        let _serial = serial();
         let dir = scratch_dir("rchar-macho");
         let mut bytes = fixture_bytes("arm64-symbolized");
         bytes.resize(FILE_SIZE, 0);
