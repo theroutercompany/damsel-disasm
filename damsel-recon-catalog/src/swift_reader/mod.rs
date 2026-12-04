@@ -173,6 +173,32 @@ pub fn read_both(mangled: &str, limits: Limits) -> Result<(String, String), Stop
     Ok((short, full))
 }
 
+/// Work done by one call. Placeholder: the real values arrive with the meter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Usage {
+    /// Steps charged.
+    pub steps: u32,
+    /// Output bytes written.
+    pub output_bytes: usize,
+}
+
+/// Placeholder: reads as `read` does and reports no usage.
+pub fn read_with_usage(
+    mangled: &str,
+    style: Style,
+    limits: Limits,
+) -> (Result<String, Stop>, Usage) {
+    (read(mangled, style, limits), Usage::default())
+}
+
+/// Placeholder: reads as `read_both` does and reports no usage.
+pub fn read_both_with_usage(
+    mangled: &str,
+    limits: Limits,
+) -> (Result<(String, String), Stop>, Usage) {
+    (read_both(mangled, limits), Usage::default())
+}
+
 fn parse_checked(mangled: &str, limits: Limits) -> Result<(node::Tree, node::Id), Stop> {
     if mangled.len() > MAX_MANGLED_BYTES {
         return Err(Stop::Malformed);
