@@ -135,6 +135,15 @@ pub const PATH_LEFT_OUT: &str = "[path left out]";
 /// file is looked up for it. Paths past the path budget are left out in
 /// the same way. Past the byte or region limit the rest of the map is
 /// not read. Each limit that was reached adds a note.
+///
+/// The regions come out sorted by start and apart from each other,
+/// whatever the lines say. The kernel hands the map out in pieces of
+/// about a page, and the process can map and unmap between two of them,
+/// so a line can begin inside the mapping printed before it (a mapping
+/// that grew is printed a second time, for one). Such a line is the
+/// newer one: the earlier regions it begins before are dropped, the one
+/// it begins inside is cut short at its start, and a note says that the
+/// map changed while it was read.
 pub fn read_maps(
     mut reader: impl std::io::BufRead,
     limits: MapsLimits,
@@ -146,6 +155,7 @@ pub fn read_maps(
     let mut path_bytes = 0u64;
     let mut total = 0u64;
     let mut cut = false;
+    let mut changed = 0u64;
     let mut line = Vec::new();
     let mut number = 0usize;
     loop {
@@ -203,9 +213,32 @@ pub fn read_maps(
                 region.deleted = false;
             }
         }
+        if regions
+            .last()
+            .is_some_and(|last: &MemoryRegion| region.start < last.end)
+        {
+            changed += 1;
+            // Every region is dropped at most once, so the whole map
+            // costs one pass.
+            while regions
+                .last()
+                .is_some_and(|last| last.start >= region.start)
+            {
+                regions.pop();
+            }
+            if let Some(last) = regions.last_mut() {
+                last.end = last.end.min(region.start);
+            }
+        }
         regions.push(region);
     }
     let mut notes = Vec::new();
+    if changed > 0 {
+        notes.push(format!(
+            "the memory map changed while it was read: {changed} {} inside a mapping printed before; the later lines are kept, and the map may mix two moments",
+            if changed == 1 { "line begins" } else { "lines begin" }
+        ));
+    }
     if long_lines > 0 {
         notes.push(format!(
             "{long_lines} lines of the memory map are longer than {} bytes; their paths are left out and no file is read for them",
