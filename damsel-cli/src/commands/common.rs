@@ -550,15 +550,49 @@ pub(crate) fn resolve_query_target(
         .collect();
     match matches.as_slice() {
         [one] => Ok(one.address),
-        [] => Err(CliRunError::command(
-            "function_not_found",
-            format!("no function named `{target}` (renames included)"),
-        )),
-        many => Err(CliRunError::command(
-            "ambiguous_function",
-            format!("`{target}` matches {} functions; pass 0xADDR", many.len()),
-        )),
+        [] => Err(CliRunError {
+            code: "function_not_found",
+            message: format!("no function named `{target}` (renames included)"),
+            details: near_function_names(&summaries, target),
+        }),
+        many => Err(CliRunError {
+            code: "ambiguous_function",
+            message: format!("`{target}` matches {} functions; pass 0xADDR", many.len()),
+            details: Some(function_candidates(many)),
+        }),
     }
+}
+
+/// The functions that share a name, for the details of an
+/// `ambiguous_function` error: each address with its source.
+fn function_candidates(functions: &[&damsel_project::FunctionSummary]) -> String {
+    use damsel_project::nav::resolve::{Candidate, MAX_CANDIDATES, candidates_text};
+    let mut candidates: Vec<Candidate> = functions
+        .iter()
+        .map(|function| Candidate {
+            address: function.address,
+            source_id: function.source_id,
+        })
+        .collect();
+    candidates.sort();
+    let total = candidates.len();
+    candidates.truncate(MAX_CANDIDATES);
+    candidates_text(&candidates, total)
+}
+
+/// The function names nearest to a name that no function has, for the
+/// details of a `function_not_found` error; `None` when none is near.
+fn near_function_names(
+    functions: &[damsel_project::FunctionSummary],
+    target: &str,
+) -> Option<String> {
+    use damsel_project::nav::resolve::{suggest_names, suggestions_text};
+    suggestions_text(&suggest_names(
+        target,
+        functions
+            .iter()
+            .filter_map(|function| function.name.as_deref()),
+    ))
 }
 
 pub(crate) fn resolve_function_object(
@@ -583,14 +617,18 @@ pub(crate) fn resolve_function_object(
             "function",
             format!("{:#x}", one.address),
         )),
-        [] => Err(CliRunError::command(
-            "function_not_found",
-            format!("no function named `{target}` (renames included); pass 0xADDR otherwise"),
-        )),
-        many => Err(CliRunError::command(
-            "ambiguous_function",
-            format!("`{target}` matches {} functions; pass 0xADDR", many.len()),
-        )),
+        [] => Err(CliRunError {
+            code: "function_not_found",
+            message: format!(
+                "no function named `{target}` (renames included); pass 0xADDR otherwise"
+            ),
+            details: near_function_names(&summaries, target),
+        }),
+        many => Err(CliRunError {
+            code: "ambiguous_function",
+            message: format!("`{target}` matches {} functions; pass 0xADDR", many.len()),
+            details: Some(function_candidates(many)),
+        }),
     }
 }
 

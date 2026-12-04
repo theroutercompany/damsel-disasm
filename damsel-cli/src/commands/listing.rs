@@ -270,7 +270,15 @@ pub(crate) fn handle_search(
                 .address
                 .map(|a| format!("{a:#010x}"))
                 .unwrap_or_else(|| "          ".to_string());
-            println!("  {address}  {:<8} {}", r.kind, r.name);
+            if r.kind == "string" {
+                println!(
+                    "  {address}  {:<8} {}",
+                    r.kind,
+                    damsel_core::escape_string_line(&r.name)
+                );
+            } else {
+                println!("  {address}  {:<8} {}", r.kind, r.name);
+            }
         }
     }
     Ok(())
@@ -425,7 +433,10 @@ pub(crate) fn handle_strings(
         for (row, value) in &display {
             let (address, encoding) = (row.address, &row.encoding);
             let class_text = row.class.as_deref().unwrap_or("");
-            let value_text = value.as_deref().unwrap_or("");
+            let value_text = value
+                .as_deref()
+                .map(damsel_core::escape_string_line)
+                .unwrap_or_default();
             println!("  {address:#010x}  {encoding:<8} {class_text:<12} {value_text}");
         }
     }

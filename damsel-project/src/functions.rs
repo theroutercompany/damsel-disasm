@@ -157,6 +157,59 @@ pub fn function_summaries(store: &impl ProjectStore) -> Result<Vec<FunctionSumma
     Ok(by_key.into_values().collect())
 }
 
+/// The first `limit` functions whose name `keep` accepts, in the order
+/// of [`function_summaries`] (address, then source), as that function's
+/// rows would answer. `keep` is asked once per function in that order
+/// until the limit is reached; an unnamed function is asked about as
+/// `None`.
+///
+/// `window` is an address window `from..=to`: the functions that start
+/// in it and those that start at the highest function start at or before
+/// `from`, which is the function `from` itself is in.
+///
+/// Reads the navigation index when the project has one that matches it
+/// ([`crate::nav::open_fresh`]: never builds, writes or waits for one),
+/// and the facts otherwise, with the same answer.
+pub fn list_functions(
+    store: &crate::StoreHandle,
+    window: Option<std::ops::RangeInclusive<u64>>,
+    limit: usize,
+    mut keep: impl FnMut(Option<&str>) -> bool,
+) -> Result<Vec<crate::nav::FunctionRow>, StoreError> {
+    let widened = |first: Option<u64>| match &window {
+        None => 0..=u64::MAX,
+        Some(window) => first.unwrap_or(*window.start())..=*window.end(),
+    };
+    if let Ok(nav) = crate::nav::open_fresh(store)? {
+        let first = match &window {
+            Some(window) => nav.function_start_at_or_before(*window.start())?,
+            None => None,
+        };
+        return nav.scan_functions(widened(first), limit, keep);
+    }
+    let functions = function_summaries(store)?;
+    let first = window.as_ref().and_then(|window| {
+        functions
+            .iter()
+            .map(|function| function.address)
+            .filter(|address| address <= window.start())
+            .max()
+    });
+    let starts = widened(first);
+    Ok(functions
+        .into_iter()
+        .filter(|function| starts.contains(&function.address))
+        .filter(|function| keep(function.name.as_deref()))
+        .take(limit)
+        .map(|function| crate::nav::FunctionRow {
+            address: function.address,
+            source_id: function.source_id,
+            name: function.name,
+            seeds: function.seeds,
+        })
+        .collect())
+}
+
 /// Keep only facts relevant to function summaries (used by tests and the
 /// upcoming recovery worker).
 #[allow(dead_code)]
