@@ -30,6 +30,10 @@ unsafe extern "C" fn on_open(
 ) -> c_int {
     // Called for every connection opened after `install`: SQLite calls
     // `tick` once per virtual machine instruction on the running thread.
+    // SAFETY: SQLite passes the connection it is opening, which is valid
+    // for this call; `tick` is a plain function without captured state
+    // that only touches a thread-local counter, and the user data pointer
+    // is null and never read.
     unsafe { ffi::sqlite3_progress_handler(db, 1, Some(tick), std::ptr::null_mut()) };
     ffi::SQLITE_OK
 }
@@ -39,6 +43,10 @@ unsafe extern "C" fn on_open(
 pub fn install_step_counter() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
+        // SAFETY: `on_open` has the signature SQLite expects of an
+        // automatic extension, takes no state, and stays valid for the
+        // life of the process; registration happens once, before any
+        // store of the test is opened.
         let status = unsafe { ffi::sqlite3_auto_extension(Some(on_open)) };
         assert_eq!(status, ffi::SQLITE_OK);
     });

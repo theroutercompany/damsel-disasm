@@ -4,7 +4,7 @@
 
 mod support;
 
-use damsel_project::{AnnotationKind, put_annotation};
+use damsel_project::{AnnotationKind, list_annotations, put_annotation};
 use support::{function, install_step_counter, project, steps_of};
 
 /// Steps of one rename that replaces an earlier rename, in a project whose
@@ -58,5 +58,29 @@ fn one_rename_costs_the_same_at_any_history_size() {
     assert!(
         large <= small * 2,
         "a rename took {small} steps at 100 earlier annotations and {large} at 10,000"
+    );
+}
+
+/// Steps of `list_annotations` with five annotations among `functions`
+/// functions (three facts each).
+fn list_steps(functions: u64) -> u64 {
+    install_step_counter();
+    let dir = tempfile::tempdir().unwrap();
+    let (_, mut store) = project(dir.path(), functions);
+    for i in 0..5 {
+        put_annotation(&mut store, &function(i), AnnotationKind::Tag, "t", "alice").unwrap();
+    }
+    let (listed, steps) = steps_of(|| list_annotations(&store));
+    assert_eq!(listed.unwrap().len(), 5);
+    steps
+}
+
+#[test]
+fn listing_costs_the_same_at_any_number_of_facts() {
+    let small = list_steps(100);
+    let large = list_steps(10_000);
+    assert!(
+        large <= small * 2,
+        "listing took {small} steps at 300 facts and {large} at 30,000"
     );
 }
