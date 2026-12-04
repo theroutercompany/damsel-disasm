@@ -460,15 +460,16 @@ fn recordings(
         let Some((kind, target)) = fact.payload.split_once("|to=") else {
             continue;
         };
-        let row = Recorded {
+        let row = || Recorded {
             from: site,
             kind: kind.to_string(),
             target: target.to_string(),
         };
         if site == address {
-            from.push(row);
-        } else if target_address(target) == Some(address) {
-            to.push(row);
+            from.push(row());
+        }
+        if target_address(target) == Some(address) {
+            to.push(row());
         }
     }
     from.sort_by(|a, b| (&a.kind, &a.target).cmp(&(&b.kind, &b.target)));
