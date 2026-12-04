@@ -182,7 +182,7 @@ struct InstructionSurfaceView: View {
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .help("Find Next (Cmd-G) and Find Previous (Shift-Cmd-G) step through the matches.")
+                    .help(store.keymap.current.findMatchesHelp)
                     .accessibilityLabel("Find matches: \(status)")
             }
         }
