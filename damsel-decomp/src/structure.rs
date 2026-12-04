@@ -158,6 +158,7 @@ fn operands_at_branch(
             IrStatement::Assign {
                 destination,
                 expression,
+                ..
             } => (
                 destination,
                 expression == flags_expression && (index == 0 || !opaque),

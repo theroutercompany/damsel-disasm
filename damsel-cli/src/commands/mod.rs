@@ -2,6 +2,7 @@ pub(crate) mod analyze;
 pub(crate) mod annotate;
 pub(crate) mod binary;
 pub(crate) mod cache;
+pub(crate) mod callgraph;
 pub(crate) mod common;
 pub(crate) mod compare;
 pub(crate) mod decompile;

@@ -14,6 +14,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
         start_address: instructions.first().map(|i| i.address).unwrap_or(0),
         statements: Vec::new(),
         terminator: IrTerminator::WindowEnd,
+        terminator_site: None,
     };
     let mut unknown_count = 0usize;
 
@@ -76,6 +77,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                         destination: temp.to_string(),
                         address: address.clone(),
                         access: MemAccess::UNKNOWN,
+                        site,
                     });
                     statements.push(IrStatement::Store {
                         address,
@@ -85,6 +87,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                             rhs: Box::new(value),
                         },
                         access: MemAccess::UNKNOWN,
+                        site,
                     });
                     return;
                 }
@@ -103,6 +106,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                     lhs: Box::new(operand_expr(instruction.operands.get(flag_lhs))),
                     rhs: Box::new(operand_expr(instruction.operands.get(flag_rhs))),
                 },
+                site,
             });
             if has_destination {
                 let dst = destination.clone().unwrap();
@@ -113,6 +117,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                         lhs: Box::new(operand_expr(instruction.operands.get(1))),
                         rhs: Box::new(operand_expr(instruction.operands.get(2))),
                     },
+                    site,
                 });
             }
             return;
@@ -125,6 +130,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                     lhs: Box::new(operand_expr(instruction.operands.get(1))),
                     rhs: Box::new(operand_expr(instruction.operands.get(2))),
                 },
+                site,
             });
             return;
         }
@@ -168,6 +174,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                             }),
                             rhs: Box::new(IrExpr::Value(IrValue::Const(immediate << shift))),
                         },
+                        site,
                     })
                 });
                 match merged {
@@ -186,7 +193,13 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                     statements.push(IrStatement::Assign {
                         destination: dst,
                         expression: operand_expr(instruction.operands.get(1)),
+                        site,
                     });
+                } else {
+                    // The destination is no register (an SME tile slice):
+                    // nothing is modelled, and the instruction is listed
+                    // as elided, not dropped.
+                    statements.push(super::elided_marker(&lower, site));
                 }
             }
             "stp" | "stp.nu" => {
@@ -208,6 +221,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                                 },
                                 value: IrExpr::Value(IrValue::Register(register)),
                                 access,
+                                site,
                             });
                         }
                     }
@@ -239,6 +253,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                                     displacement: displacement + pair_stride(access) * index as i64,
                                 },
                                 access,
+                                site,
                             });
                         }
                     }
@@ -262,6 +277,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                             "cond:{}",
                             lower.trim_start_matches("cset")
                         ))),
+                        site,
                     });
                 } else {
                     *unknowns += 1;
@@ -284,6 +300,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                     statements.push(IrStatement::Assign {
                         destination: dst,
                         expression: IrExpr::Value(IrValue::Const(target)),
+                        site,
                     });
                 } else {
                     *unknowns += 1;
@@ -312,6 +329,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                             destination: dst,
                             address,
                             access,
+                            site,
                         });
                         statements.extend(after);
                     } else {
@@ -321,6 +339,9 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                             site,
                         });
                     }
+                } else {
+                    // The destination is no register (an SME tile slice).
+                    statements.push(super::elided_marker(&lower, site));
                 }
             }
             "str" | "stur" | "strb" | "sturb" | "strh" | "sturh" | "stlr" | "stlrb" | "stlrh" => {
@@ -343,6 +364,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                         address,
                         value,
                         access,
+                        site,
                     });
                     statements.extend(after);
                 } else {
@@ -375,10 +397,12 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                         address,
                         value: IrExpr::Value(IrValue::Register(value)),
                         access,
+                        site,
                     });
                     statements.push(IrStatement::Assign {
                         destination: status,
                         expression: IrExpr::Value(IrValue::Unknown(format!("{lower} status"))),
+                        site,
                     });
                 } else {
                     *unknowns += 1;
@@ -445,6 +469,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                             taken: Box::new(taken),
                             not_taken: Box::new(not_taken),
                         },
+                        site,
                     });
                 } else {
                     *unknowns += 1;
@@ -461,7 +486,13 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                     statements.push(IrStatement::Assign {
                         destination: dst,
                         expression: operand_expr(instruction.operands.get(1)),
+                        site,
                     });
+                } else {
+                    // The destination is no register (an SME tile slice):
+                    // nothing is modelled, and the instruction is listed
+                    // as elided, not dropped.
+                    statements.push(super::elided_marker(&lower, site));
                 }
             }
             "madd" | "msub" => {
@@ -484,7 +515,13 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                                 rhs: Box::new(operand_expr(instruction.operands.get(2))),
                             }),
                         },
+                        site,
                     });
+                } else {
+                    // The destination is no register and `madd` sets no flags,
+                    // so the result is discarded with no other effect: the
+                    // instruction is listed as elided.
+                    statements.push(super::elided_marker(&lower, site));
                 }
             }
             "movi" => {
@@ -509,6 +546,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                     statements.push(IrStatement::Assign {
                         destination: dst,
                         expression: value,
+                        site,
                     });
                 } else {
                     *unknowns += 1;
@@ -617,6 +655,16 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
         if !is_boundary {
             let first_statement = current.statements.len();
             statement_for(instruction, &mut current.statements, &mut unknown_count);
+            // An instruction that left no statement (a pair load or store
+            // with no register operand) still writes memory or registers:
+            // it is an unknown, not a dropped line.
+            if current.statements.len() == first_statement {
+                unknown_count += 1;
+                current.statements.push(IrStatement::Unknown {
+                    mnemonic: lower.clone(),
+                    site: instruction.address,
+                });
+            }
             mark_unmodelled_effects(
                 instruction,
                 &lower,
@@ -690,6 +738,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                 }
             };
         current.terminator = terminator;
+        current.terminator_site = Some(instruction.address);
         blocks.push(std::mem::replace(
             &mut current,
             IrBlock {
@@ -699,6 +748,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                 start_address: next.unwrap_or(instruction.address),
                 statements: Vec::new(),
                 terminator: IrTerminator::WindowEnd,
+                terminator_site: None,
             },
         ));
         unknown_count += usize::from(matches!(
@@ -747,6 +797,7 @@ fn mark_unmodelled_effects(
             statements.push(IrStatement::Assign {
                 destination: register,
                 expression: unknown(),
+                site: instruction.address,
             });
         }
     }
@@ -754,6 +805,7 @@ fn mark_unmodelled_effects(
         statements.push(IrStatement::Assign {
             destination: "flags".to_string(),
             expression: unknown(),
+            site: instruction.address,
         });
     }
 }
@@ -974,6 +1026,7 @@ fn memory_operand(instruction: &DecodedInstruction) -> Option<MemoryOperand> {
                 lhs: Box::new(IrExpr::Value(IrValue::Register(base.clone()))),
                 rhs: Box::new(IrExpr::Value(IrValue::Const(amount.unsigned_abs()))),
             },
+            site: instruction.address,
         })
     };
     let address = IrExpr::AddrOf {

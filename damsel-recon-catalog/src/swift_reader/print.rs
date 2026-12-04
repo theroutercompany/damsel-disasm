@@ -10,7 +10,7 @@
 //! is `Err(Stop::Unsupported)`.
 
 use super::node::{Id, Kind, Tree};
-use super::{Limits, Meter, Stop, Style};
+use super::{Meter, Stop, Style};
 
 pub(super) type N = Option<Id>;
 type R = Result<N, Stop>;
@@ -104,20 +104,31 @@ impl Options {
     }
 }
 
-/// Prints the tree rooted at `root` in `style` (`nodeToString`). An empty string
-/// from the Swift printer (an invalid tree) is `Malformed`.
-pub(super) fn print(tree: &Tree, root: Id, style: Style, limits: Limits) -> Result<String, Stop> {
+/// Prints the tree rooted at `root` in `style` (`nodeToString`) on the caller's
+/// meter, which comes back with the steps spent. An empty string from the Swift
+/// printer (an invalid tree) is `Malformed`. The last value is the number of
+/// bytes written, also when the print stopped.
+pub(super) fn print(
+    tree: &Tree,
+    root: Id,
+    style: Style,
+    meter: Meter,
+    cap: usize,
+) -> (Result<String, Stop>, Meter, usize) {
     let options = match style {
         Style::NameOnly => Options::name_only(),
         Style::Complete => Options::complete(),
     };
-    let meter = Meter::new(limits);
-    let mut printer = Printer::new(tree, options, meter, limits.output_bytes);
-    let text = printer.print_root(Some(root))?;
-    if text.is_empty() {
-        return Err(Stop::Malformed);
-    }
-    Ok(text)
+    let mut printer = Printer::new(tree, options, meter, cap);
+    let result = match printer.print_root(Some(root)) {
+        Ok(text) if text.is_empty() => Err(Stop::Malformed),
+        other => other,
+    };
+    let bytes = match &result {
+        Ok(text) => text.len(),
+        Err(_) => printer.out.len(),
+    };
+    (result, printer.meter, bytes)
 }
 
 /// `DemanglerPrinter << QuotedString`.

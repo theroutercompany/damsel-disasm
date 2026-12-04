@@ -61,10 +61,10 @@ fn cmp_and_test_lift_as_flag_assignments() {
         .collect();
     use damsel_decomp::{IrBinOp, IrExpr, IrValue};
     assert!(statements.iter().any(|s| matches!(s,
-        IrStatement::Assign { destination, expression: IrExpr::BinOp { op: IrBinOp::Sub, .. } }
+        IrStatement::Assign { destination, expression: IrExpr::BinOp { op: IrBinOp::Sub, .. }, .. }
             if destination == "flags")));
     assert!(statements.iter().any(|s| matches!(s,
-        IrStatement::Assign { destination, expression: IrExpr::BinOp { op: IrBinOp::And, .. } }
+        IrStatement::Assign { destination, expression: IrExpr::BinOp { op: IrBinOp::And, .. }, .. }
             if destination == "flags")));
     // Both are modeled, not unknown.
     assert!(!statements.iter().any(|s| matches!(s,
@@ -134,7 +134,7 @@ fn movzx_and_movsx_lift_as_assignments() {
     assert!(statements.iter().any(|s| matches!(s,
         IrStatement::Assign { destination, .. } if destination == "eax")));
     assert!(statements.iter().any(|s| matches!(s,
-        IrStatement::Assign { destination, expression: damsel_decomp::IrExpr::Value(damsel_decomp::IrValue::Unknown(_)) }
+        IrStatement::Assign { destination, expression: damsel_decomp::IrExpr::Value(damsel_decomp::IrValue::Unknown(_)), .. }
             if destination == "rax")), "movsxd kills rax: {statements:?}");
     assert_eq!(function.unknown_count, 1, "only movsxd is unknown");
 }
