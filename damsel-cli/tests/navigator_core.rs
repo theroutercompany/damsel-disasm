@@ -503,7 +503,7 @@ fn quoted_text_reads_its_escapes() {
     );
     assert_eq!(
         parse(r#"goto "a \"b\" \\ c""#),
-        Ok(Some(Command::Goto("a \"b\" \\ c".into())))
+        Ok(Some(Command::Goto(Some("a \"b\" \\ c".into()))))
     );
     assert_eq!(
         parse(r#"goto "\u{41}\u{1b}""#),
@@ -542,7 +542,7 @@ fn a_bare_expression_is_a_command_only_in_the_palette() {
 fn errors_name_the_command_and_what_was_expected() {
     let cases = [
         ("frobnicate", "frobnicate"),
-        ("goto", "goto"),
+        ("goto \"\"", "goto"),
         ("view", "view"),
         ("view sideways", "view"),
         ("back now", "back"),
@@ -810,19 +810,19 @@ fn the_error_texts_say_what_is_wrong() {
         (
             "down 4294967296",
             "down",
-            "a whole number from 0 to 4294967295",
+            "a whole number from 1 to 4294967295",
         ),
-        ("down x", "down", "a whole number from 0 to 4294967295"),
-        ("up -1", "up", "a whole number from 0 to 4294967295"),
+        ("down x", "down", "a whole number from 1 to 4294967295"),
+        ("up -1", "up", "a whole number from 1 to 4294967295"),
         (
             "follow 99999999999",
             "follow",
-            "a whole number from 0 to 4294967295",
+            "a whole number from 1 to 4294967295",
         ),
         (
             "print lines 4294967296",
             "print",
-            "a whole number from 0 to 4294967295 after lines",
+            "a whole number from 1 to 4294967295 after lines",
         ),
         ("copy address now", "copy", "address and nothing after it"),
         ("copy", "copy", "address and nothing after it"),
@@ -1255,7 +1255,7 @@ fn every_binding_of_the_table_does_what_it_says() {
                 );
             }
             BindingTarget::Edit(action) => {
-                assert_eq!(outcome, KeyOutcome::Unbound, "{}", binding.label);
+                assert_eq!(outcome, KeyOutcome::Edit(*action), "{}", binding.label);
                 assert_eq!(
                     edit_action(binding.mode, *last),
                     Some(*action),
@@ -1532,7 +1532,10 @@ fn the_text_modes_have_their_own_keys() {
             edit_action(mode, KeyInput::plain(Key::Enter)),
             Some(EditAction::Submit)
         );
-        assert_eq!(p(mode, KeyInput::plain(Key::Enter)), KeyOutcome::Unbound);
+        assert_eq!(
+            p(mode, KeyInput::plain(Key::Enter)),
+            KeyOutcome::Edit(EditAction::Submit)
+        );
         // Text itself is not a command, and a Normal key is not one here.
         for c in ['a', 'j', 'g', 'm', '/', ':', 'q'] {
             assert_eq!(
@@ -1560,7 +1563,10 @@ fn the_text_modes_have_their_own_keys() {
         );
         assert_eq!(e(KeyInput::plain(Key::Home)), Some(EditAction::CursorHome));
         assert_eq!(e(KeyInput::plain(Key::End)), Some(EditAction::CursorEnd));
-        assert_eq!(p(mode, KeyInput::ctrl('u')), KeyOutcome::Unbound);
+        assert_eq!(
+            p(mode, KeyInput::ctrl('u')),
+            KeyOutcome::Edit(EditAction::Clear)
+        );
     }
     assert_eq!(
         edit_action(Mode::Palette, KeyInput::plain(Key::Up)),
@@ -1718,7 +1724,7 @@ fn a_pending_prefix_does_not_outlive_a_change_of_mode() {
             assert!(seq.is_pending());
             assert_eq!(
                 press(&mut seq, mode, KeyInput::plain(Key::Enter)),
-                KeyOutcome::Unbound
+                KeyOutcome::Edit(EditAction::Submit)
             );
             assert!(!seq.is_pending(), "{mode:?} {prefix}");
             assert_eq!(seq.pending_prefix(), None);
@@ -2316,9 +2322,10 @@ fn a_count_of_zero_is_refused_where_it_means_nothing() {
     for line in ["down 0", "up 0", "follow 0", "print lines 0"] {
         let error = parse(line).expect_err(line);
         assert_eq!(error.kind(), ParseErrorKind::BadArgument, "{line}");
-        assert_eq!(
-            error.expected(),
-            "a whole number from 1 to 4294967295",
+        assert!(
+            error
+                .expected()
+                .starts_with("a whole number from 1 to 4294967295"),
             "{line}"
         );
     }
