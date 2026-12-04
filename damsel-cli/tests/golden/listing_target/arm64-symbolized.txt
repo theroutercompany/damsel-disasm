@@ -1,0 +1,94 @@
+$ strings <project> 
+status: 0
+--- stdout
+strings: 1
+  0x100000500  utf8                  hello from damsel
+--- stderr
+===
+$ strings <project> --limit 5
+status: 0
+--- stdout
+strings: 1
+  0x100000500  utf8                  hello from damsel
+--- stderr
+===
+$ --format json strings <project> 
+status: 0
+--- stdout
+{"command":"strings","count":1,"strings":[{"address":"0x100000500","bytes":17,"class":null,"encoding":"utf8","value":"hello from damsel"}],"truncated":false,"values_available":true}
+--- stderr
+===
+$ --format json strings <project> --limit 5
+status: 0
+--- stdout
+{"command":"strings","count":1,"strings":[{"address":"0x100000500","bytes":17,"class":null,"encoding":"utf8","value":"hello from damsel"}],"truncated":false,"values_available":true}
+--- stderr
+===
+$ strings <project> --name a
+status: 0
+--- stdout
+strings: 1
+  0x100000500  utf8                  hello from damsel
+--- stderr
+===
+$ strings <project> --min-len 6
+status: 0
+--- stdout
+strings: 1
+  0x100000500  utf8                  hello from damsel
+--- stderr
+===
+$ --format json strings <project> --class path
+status: 0
+--- stdout
+{"command":"strings","count":0,"strings":[],"truncated":false,"values_available":true}
+--- stderr
+===
+$ search <project> a
+status: 0
+--- stdout
+search `a`: 3
+  0x100000000  function __mh_execute_header
+  0x1000004b8  function _main
+  0x100000500  string   hello from damsel
+--- stderr
+===
+$ search <project> a --kind string
+status: 0
+--- stdout
+search `a`: 1
+  0x100000500  string   hello from damsel
+--- stderr
+===
+$ search <project> a --kind function,symbol
+status: 0
+--- stdout
+search `a`: 2
+  0x100000000  function __mh_execute_header
+  0x1000004b8  function _main
+--- stderr
+===
+$ --format json search <project> a
+status: 0
+--- stdout
+{"command":"search","count":3,"query":"a","results":[{"address":"0x100000000","display_name":"__mh_execute_header","id":"function:0x100000000","kind":"function","name":"__mh_execute_header"},{"address":"0x1000004b8","display_name":"_main","id":"function:0x1000004b8","kind":"function","name":"_main"},{"address":"0x100000500","display_name":"hello from damsel","id":"string:0x100000500","kind":"string","name":"hello from damsel"}],"strings_searchable":true,"truncated":false}
+--- stderr
+===
+$ --format json search <project> a --kind string
+status: 0
+--- stdout
+{"command":"search","count":1,"query":"a","results":[{"address":"0x100000500","display_name":"hello from damsel","id":"string:0x100000500","kind":"string","name":"hello from damsel"}],"strings_searchable":true,"truncated":false}
+--- stderr
+===
+$ --format json search <project> a --kind function,symbol
+status: 0
+--- stdout
+{"command":"search","count":2,"query":"a","results":[{"address":"0x100000000","display_name":"__mh_execute_header","id":"function:0x100000000","kind":"function","name":"__mh_execute_header"},{"address":"0x1000004b8","display_name":"_main","id":"function:0x1000004b8","kind":"function","name":"_main"}],"strings_searchable":true,"truncated":false}
+--- stderr
+===
+$ --format json search <project> hello --kind string --limit 3
+status: 0
+--- stdout
+{"command":"search","count":1,"query":"hello","results":[{"address":"0x100000500","display_name":"hello from damsel","id":"string:0x100000500","kind":"string","name":"hello from damsel"}],"strings_searchable":true,"truncated":false}
+--- stderr
+===

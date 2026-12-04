@@ -1,6 +1,7 @@
 use super::common::{
-    AnalysisProjectMetaShim, CliRunError, ProjectImageSource, analyzer_version, load_project_image,
-    map_store_error, parse_address, project_image_source, project_json, resolve_project_dir,
+    AnalysisProjectMetaShim, CliRunError, ProjectImageSource, TargetLoader, analyzer_version,
+    load_image, load_macho_image_for_values, load_project_image, map_store_error, parse_address,
+    project_image_source, project_json, resolve_project_dir, target_loader,
 };
 use super::demangle::{display_name, display_names};
 use super::listing_source::{
@@ -196,7 +197,7 @@ pub(crate) fn handle_search(
         tag: wants_annotation("tag"),
     };
     let image = if search_kinds.string {
-        load_project_image(&project_dir).ok()
+        load_macho_image_for_values(&project_dir)
     } else {
         None
     };
@@ -345,18 +346,23 @@ pub(crate) fn handle_strings(
     })?;
 
     // Value display requires the target image (bytes stay out of the
-    // project by privacy design). Resolve it best-effort: ELF objects keep
-    // their dedicated reader; Mach-O files and cache projections share the
-    // project image loader.
+    // project by privacy design). Resolve it best-effort, from the first
+    // bytes of the target: an ELF object is read through its string reader,
+    // which takes the bytes of the rows it prints; a Mach-O file is loaded
+    // once; cache projections share the project image loader.
     let source = project_image_source(&project_dir)?;
-    let elf_image = match &source {
-        Some(ProjectImageSource::File(path)) => damsel_elf::load(path).ok(),
-        _ => None,
-    };
-    let image = if elf_image.is_some() {
-        None
-    } else {
-        load_project_image(&project_dir).ok()
+    let mut elf_reader = None;
+    let image = match &source {
+        Some(ProjectImageSource::File(path)) => match target_loader(path) {
+            TargetLoader::Elf => {
+                elf_reader = damsel_elf::ElfStringReader::open(path).ok();
+                None
+            }
+            TargetLoader::MachO => load_image(path.clone()).ok(),
+            TargetLoader::Other => None,
+        },
+        Some(ProjectImageSource::SharedCache { .. }) => load_project_image(&project_dir).ok(),
+        None => None,
     };
 
     let mut display: Vec<(StringRow, Option<String>)> = page
@@ -368,9 +374,9 @@ pub(crate) fn handle_strings(
                 .as_ref()
                 .and_then(|img| img.read_c_string_at_address(address, len.saturating_add(1)))
                 .or_else(|| {
-                    elf_image
+                    elf_reader
                         .as_ref()
-                        .and_then(|img| damsel_elf::read_elf_c_string(img, address, len + 1))
+                        .and_then(|reader| reader.read_c_string(address, len + 1))
                 });
             if let Some(min) = min_len {
                 let chars = value.as_deref().map(|v| v.chars().count()).unwrap_or(len);
