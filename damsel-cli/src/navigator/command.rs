@@ -17,8 +17,8 @@
 //! * Plain: the text as it is, when it is not empty, has no blank at
 //!   either end, does not start with `"` and holds no control character.
 //! * Quoted: between double quotes, with `\"`, `\\`, `\n`, `\r`, `\t` and
-//!   `\u{hex}` as the only escapes. Nothing but blanks may follow the
-//!   closing quote.
+//!   `\u{hex}` (one to six hex digits, no sign) as the only escapes.
+//!   Nothing but blanks may follow the closing quote.
 //!
 //! `Display` writes plain text when it can and quoted text otherwise, so
 //! `parse(command.to_string())` gives back the same command, including
@@ -34,6 +34,7 @@
 use std::fmt;
 
 use super::location::ViewKind;
+use super::text::escape_cell;
 
 /// The longest line, in bytes, that `parse` accepts.
 pub const MAX_LINE_BYTES: usize = 4_096;
@@ -299,9 +300,13 @@ pub struct ParseError {
 }
 
 impl ParseError {
+    /// The first 32 characters of `command`, written with `escape_cell` so
+    /// that the error never holds a control or invisible character, however
+    /// the typed word looks.
     fn new(command: &str, expected: &str) -> ParseError {
+        let word: String = command.chars().take(32).collect();
         ParseError {
-            command: command.chars().take(32).collect(),
+            command: escape_cell(&word),
             expected: expected.to_string(),
         }
     }
@@ -336,11 +341,12 @@ impl Command {
     /// The namespaced id of the command (see the command ids of the
     /// implementation spec), or `None` for a command without one.
     ///
-    /// `goto` is always `navigate.goto_route`: whether an expression
-    /// names an address or a symbol is known only after it is resolved.
+    /// `goto` is always `navigate.goto`, one id for every expression: the
+    /// text is resolved later, so the parser cannot know whether it names
+    /// an address or a symbol.
     pub fn id(&self) -> Option<&'static str> {
         Some(match self {
-            Command::Goto(_) => "navigate.goto_route",
+            Command::Goto(_) => "navigate.goto",
             Command::Back => "navigate.back",
             Command::Forward => "navigate.forward",
             Command::Xrefs { .. } => "navigate.show_xrefs",
@@ -556,7 +562,12 @@ fn read_quoted<'a>(command: &str, s: &'a str) -> Parsed<(String, &'a str)> {
                             }
                             c == '}'
                         });
-                    let ch = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32);
+                    let ch = hex
+                        .chars()
+                        .all(|c| c.is_ascii_hexdigit())
+                        .then(|| u32::from_str_radix(&hex, 16).ok())
+                        .flatten()
+                        .and_then(char::from_u32);
                     match (closed, ch) {
                         (true, Some(ch)) => out.push(ch),
                         _ => return Err(bad("a character code like \\u{41} in the quoted text")),
@@ -603,13 +614,22 @@ fn no_args(command: &str, rest: &str, value: Command) -> Parsed<Command> {
     }
 }
 
+const COUNT_EXPECTED: &str = "a whole number from 0 to 4294967295";
+
+/// A count: ASCII digits only, so that no sign is read as part of it.
+fn count(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
 fn count_arg(command: &str, rest: &str) -> Parsed<Option<u32>> {
     match rest.is_empty() {
         true => Ok(None),
-        false => rest
-            .parse()
+        false => count(rest)
             .map(Some)
-            .map_err(|_| ParseError::new(command, "a whole number of 0 or more")),
+            .ok_or_else(|| ParseError::new(command, COUNT_EXPECTED)),
     }
 }
 
@@ -717,6 +737,7 @@ fn parse_mark(rest: &str) -> Parsed<Command> {
         "jump" => MarkArg::Jump(slot()?),
         "rm" => MarkArg::Remove(slot()?),
         "list" if tail.is_empty() => MarkArg::List,
+        "list" => return Err(ParseError::new("mark", "nothing after list")),
         _ => return Err(ParseError::new("mark", "set, jump, rm or list")),
     }))
 }
@@ -798,9 +819,12 @@ fn parse_print(rest: &str) -> Parsed<Command> {
     let (word, tail) = split_word(rest);
     match word {
         "" => Ok(Command::Print { lines: None }),
-        "lines" => match tail.parse() {
-            Ok(n) => Ok(Command::Print { lines: Some(n) }),
-            Err(_) => Err(ParseError::new("print", "a whole number after lines")),
+        "lines" => match count(tail) {
+            Some(n) => Ok(Command::Print { lines: Some(n) }),
+            None => Err(ParseError::new(
+                "print",
+                &format!("{COUNT_EXPECTED} after lines"),
+            )),
         },
         _ => Err(ParseError::new("print", "lines <n> or nothing")),
     }
@@ -852,10 +876,13 @@ fn parse_line(line: &str, palette: bool) -> Result<Option<Command>, ParseError> 
         "set" => parse_set(rest)?,
         "print" => parse_print(rest)?,
         "copy" if rest == "address" => Command::CopyAddress,
-        "copy" => return Err(ParseError::new(word, "address")),
+        "copy" => {
+            return Err(ParseError::new(word, "address and nothing after it"));
+        }
         "palette" => none(Command::Palette)?,
         "cancel" if rest == "jobs" => Command::CancelJobs,
-        "cancel" => none(Command::Cancel)?,
+        "cancel" if rest.is_empty() => Command::Cancel,
+        "cancel" => return Err(ParseError::new(word, "jobs or nothing")),
         "redraw" => none(Command::Redraw)?,
         "close" => none(Command::Close)?,
         "help" => none(Command::Help)?,

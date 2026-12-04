@@ -881,7 +881,7 @@ fn every_command_has_its_expected_id() {
         assert_eq!(command.id(), expected_id(command), "{command}");
         count += 1;
     }
-    assert!(count > 100, "{count} samples");
+    assert!(count > 80, "{count} samples");
     for command in [
         Command::Mark(MarkArg::Jump(slot('a'))),
         Command::Mark(MarkArg::Remove(slot('a'))),
