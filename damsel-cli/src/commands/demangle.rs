@@ -174,11 +174,6 @@ impl IndexNames {
         }
         self.budget.cpp(name).filter(|text| text != name)
     }
-
-    #[cfg(test)]
-    pub(crate) fn reached(&self) -> bool {
-        self.budget.reached()
-    }
 }
 
 /// Runs `f` with the display of a fresh [`IndexNames`]: one build's budget.
