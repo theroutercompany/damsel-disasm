@@ -534,6 +534,70 @@ fn what_is_past_a_limit_is_counted() {
 }
 
 #[test]
+fn the_count_of_alarms_is_not_whole_when_part_of_the_log_was_not_read() {
+    // What was not read may hold the call that would raise an alarm.
+    let calls = "1.000000 getpid() = 1\n1.000001 getpid() = 1\n1.000002 getpid() = 1\n";
+    let incomplete = |text: &[u8], limits: ParseLimits| {
+        let mut reader = StraceReader::new(limits);
+        reader.read_thread_log(Some(1), text).expect("log");
+        build_trace_report(reader.finish(), &mut Files::default()).alarms_incomplete
+    };
+    // All of it read.
+    assert!(!incomplete(calls.as_bytes(), ParseLimits::default()));
+    // Events past the limit on events.
+    assert!(incomplete(
+        calls.as_bytes(),
+        ParseLimits {
+            events: 2,
+            ..ParseLimits::default()
+        }
+    ));
+    // A line over the limit on lines.
+    assert!(incomplete(
+        format!("{calls}2.000000 write(1, \"{}\", 1) = 1\n", "a".repeat(500)).as_bytes(),
+        ParseLimits {
+            line_bytes: 200,
+            ..ParseLimits::default()
+        }
+    ));
+    // A line that is not UTF-8.
+    let mut bytes = calls.as_bytes().to_vec();
+    bytes.extend_from_slice(b"2.000000 openat(AT_FDCWD, \"\xff\xfe\", O_RDONLY) = 3\n");
+    assert!(incomplete(&bytes, ParseLimits::default()));
+    // Reading stopped at the limit on bytes of log.
+    assert!(incomplete(
+        calls.as_bytes(),
+        ParseLimits {
+            text_bytes: 30,
+            ..ParseLimits::default()
+        }
+    ));
+
+    // Logs of threads past the limit on logs.
+    let directory = tempfile::tempdir().expect("temporary directory");
+    for tid in 1..=3 {
+        std::fs::write(
+            directory.path().join(format!("trace.{tid}")),
+            format!("{tid}.000000 getpid() = {tid}\n"),
+        )
+        .expect("write");
+    }
+    let report = |logs: usize| {
+        let log = read_logs(
+            &directory.path().join("trace"),
+            ParseLimits {
+                logs,
+                ..ParseLimits::default()
+            },
+        )
+        .expect("log");
+        build_trace_report(log, &mut Files::default())
+    };
+    assert!(report(2).alarms_incomplete);
+    assert!(!report(3).alarms_incomplete);
+}
+
+#[test]
 fn events_are_kept_from_a_bounded_part_of_the_log() {
     // Ten calls with one stack line each, 60 bytes the pair; reading
     // stops once 150 bytes are read.

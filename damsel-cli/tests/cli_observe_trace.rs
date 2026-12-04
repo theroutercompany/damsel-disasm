@@ -894,6 +894,8 @@ mod run {
             notes.contains("have no end in the logs: strace stopped before the program did"),
             "{notes}"
         );
+        // What the program did after strace stopped is not in the logs.
+        assert_eq!(report["alarms_incomplete"], true, "{report:#}");
 
         // A run that strace saw to its end says nothing of the kind.
         let report = json_of(
@@ -906,6 +908,7 @@ mod run {
             !report["notes"].to_string().contains("no end in the logs"),
             "{report:#}"
         );
+        assert_eq!(report["alarms_incomplete"], false, "{report:#}");
     }
 
     #[test]
