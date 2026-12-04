@@ -849,3 +849,96 @@ test("minimap_is_in_the_page_and_built_without_html_strings", async () => {
   assert.match(block, /canvas/i);
   assert.match(block, /4096/);
 });
+
+// Where a click or a key lands must be a place that decodes to instructions.
+// An address from a pixel is any byte of the bucket; on a fixed-width set
+// it can be the middle of an instruction.
+test("minimap_landing_is_aligned_on_arm64_and_never_below_the_section", async () => {
+  const { minimapSnap } = await loadApp();
+  const layout = { start: 0x100000460n, end: 0x100000560n, bucketBytes: 16n, count: 16 };
+
+  for (const architecture of ["arm64", "arm64e"]) {
+    const snap = (address) => minimapSnap({ address, layout, architecture, known: [] });
+    // The case of the report: one byte past the start.
+    assert.equal(snap("0x100000461"), "0x100000460");
+    assert.equal(snap("0x100000462"), "0x100000460");
+    assert.equal(snap("0x100000463"), "0x100000460");
+    assert.equal(snap("0x100000464"), "0x100000464");
+    assert.equal(snap("0x10000055f"), "0x10000055c");
+    // The start itself stays.
+    assert.equal(snap("0x100000460"), "0x100000460");
+  }
+
+  // A section that starts off the grid: aligned from its start, so the
+  // result never falls below it.
+  const odd = { start: 0x1003n, end: 0x1103n, bucketBytes: 16n, count: 16 };
+  const snapOdd = (address) => minimapSnap({ address, layout: odd, architecture: "arm64", known: [] });
+  assert.equal(snapOdd("0x1004"), "0x1003");
+  assert.equal(snapOdd("0x1006"), "0x1003");
+  assert.equal(snapOdd("0x1007"), "0x1007");
+  assert.equal(snapOdd("0x1009"), "0x1007");
+});
+
+test("minimap_landing_keeps_the_raw_address_on_x86_64_and_when_unsure", async () => {
+  const { minimapSnap } = await loadApp();
+  const layout = { start: 0x401000n, end: 0x401100n, bucketBytes: 16n, count: 16 };
+
+  // No alignment on x86_64: any byte can start an instruction.
+  assert.equal(minimapSnap({ address: "0x401013", layout, architecture: "x86_64", known: [] }), "0x401013");
+  // An architecture the page does not know, an address outside the section
+  // and an address that is none: the address as it came.
+  assert.equal(minimapSnap({ address: "0x401013", layout, architecture: null, known: [] }), "0x401013");
+  assert.equal(minimapSnap({ address: "0x500001", layout, architecture: "arm64", known: [] }), "0x500001");
+  assert.equal(minimapSnap({ address: "0x401013", layout: null, architecture: "arm64", known: [] }), "0x401013");
+  assert.equal(minimapSnap({ address: null, layout, architecture: "arm64", known: [] }), null);
+});
+
+test("minimap_landing_prefers_a_place_the_page_knows_inside_the_bucket", async () => {
+  const { minimapSnap } = await loadApp();
+  // Buckets of 32 bytes: the bucket of 0x401013 is 0x401000 up to 0x401020.
+  const layout = { start: 0x401000n, end: 0x401200n, bucketBytes: 32n, count: 16 };
+  const known = ["0x400ff8", "0x401004", "0x401017", "0x401020", "0x401031"];
+
+  // The nearest known place inside the bucket, on every architecture.
+  for (const architecture of ["x86_64", "arm64", "arm64e"]) {
+    assert.equal(minimapSnap({ address: "0x401013", layout, architecture, known }), "0x401017", architecture);
+    assert.equal(minimapSnap({ address: "0x401006", layout, architecture, known }), "0x401004", architecture);
+  }
+  // Known places in the next bucket or the one before do not count: x86_64
+  // keeps the address and arm64 aligns it.
+  const outside = ["0x400ff8", "0x401020", "0x401031"];
+  assert.equal(minimapSnap({ address: "0x401013", layout, architecture: "x86_64", known: outside }), "0x401013");
+  assert.equal(minimapSnap({ address: "0x401013", layout, architecture: "arm64", known: outside }), "0x401010");
+  // Two places the same distance away: the lower one, always the same.
+  assert.equal(
+    minimapSnap({ address: "0x401010", layout, architecture: "x86_64", known: ["0x401014", "0x40100c"] }),
+    "0x40100c",
+  );
+  // A place the page names badly is skipped.
+  assert.equal(
+    minimapSnap({ address: "0x401013", layout, architecture: "x86_64", known: ["nonsense", null, "0x401014"] }),
+    "0x401014",
+  );
+});
+
+test("minimap_landing_is_exact_above_2_pow_53", async () => {
+  const { minimapSnap } = await loadApp();
+  const layout = {
+    start: 0xfffffff000001000n,
+    end: 0xfffffff000002000n,
+    bucketBytes: 16n,
+    count: 256,
+  };
+  const snap = (address, known = [], architecture = "arm64") =>
+    minimapSnap({ address, layout, architecture, known });
+
+  assert.equal(snap("0xfffffff000001003"), "0xfffffff000001000");
+  assert.equal(snap("0xfffffff000001ffd"), "0xfffffff000001ffc");
+  assert.equal(snap("0xfffffff000001013", ["0xfffffff000001018"]), "0xfffffff000001018");
+  assert.equal(snap("0xfffffff000001013", [], "x86_64"), "0xfffffff000001013");
+  // A place one byte apart is told from the next: Number() would not.
+  assert.equal(
+    snap("0xfffffff000001011", ["0xfffffff000001010", "0xfffffff000001012"], "x86_64"),
+    "0xfffffff000001010",
+  );
+});
