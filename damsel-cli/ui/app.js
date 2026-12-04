@@ -6723,9 +6723,9 @@ function functionsRequest(
   } else if (Number.isSafeInteger(offset) && offset > 0) {
     query.set("offset", String(offset));
   }
-  if (total === false) {
-    query.set("total", "0");
-  }
+  // The count is asked for in words; a page whose reader has it already
+  // asks for none.
+  query.set("total", total === false ? "0" : "1");
   return `/api/projects/${encodeURIComponent(projectId)}/functions?${query}`;
 }
 
@@ -6854,12 +6854,27 @@ function createFunctionList({ size = FUNCTIONS_PAGE, kept = FUNCTIONS_KEPT_PAGES
     filter: "",
     // The number of rows of the listing, null until a page says.
     total: null,
+    // True after `refresh`: the count is read again with the next pages.
+    recount: false,
+    // Whether a request begun now asks for the count.
+    get counting() {
+      return list.total === null || list.recount;
+    },
     // How many pages are held (read, not asked for).
     get held() {
       return [...pages.values()].filter((entry) => entry.state === "loaded").length;
     },
     get failed() {
       return [...pages.values()].some((entry) => entry.state === "failed");
+    },
+    // What went wrong with the first page that failed, or "".
+    get failure() {
+      for (const entry of pages.values()) {
+        if (entry.state === "failed") {
+          return entry.message;
+        }
+      }
+      return "";
     },
     // The requests on their way: the tickets of the pages asked for.
     get loading() {
@@ -6870,11 +6885,29 @@ function createFunctionList({ size = FUNCTIONS_PAGE, kept = FUNCTIONS_KEPT_PAGES
       list.sort = FUNCTIONS_SORTS.includes(sort) ? sort : "address";
       list.filter = typeof filter === "string" ? filter : "";
       list.total = null;
+      list.recount = false;
+      pages = new Map();
+    },
+    // The rows are read again, for names that have changed: the listing, its
+    // length and so the place of the reader stay; the answers on their way
+    // and the rows held go, and the count is read again with the next pages.
+    refresh() {
+      list.generation += 1;
+      list.recount = true;
       pages = new Map();
     },
     // The state of page `page`: "loading", "loaded", "failed" or null.
     state(page) {
       return pages.get(page)?.state ?? null;
+    },
+    // What is known of row `index`: "loaded", "loading", "failed" or
+    // "missing" (not asked for).
+    rowState(index) {
+      const entry = Number.isInteger(index) && index >= 0 ? pages.get(Math.floor(index / size)) : null;
+      if (entry?.state === "loaded") {
+        return list.row(index) === null ? "missing" : "loaded";
+      }
+      return entry?.state ?? "missing";
     },
     // The row at `index`, or null when its page is not held.
     row(index) {
@@ -6918,7 +6951,7 @@ function createFunctionList({ size = FUNCTIONS_PAGE, kept = FUNCTIONS_KEPT_PAGES
     },
     // Marks the page of `ticket` as asked for.
     begin(ticket) {
-      pages.set(ticket.page, { state: "loading", ticket });
+      pages.set(ticket.page, { state: "loading", ticket, counted: list.counting });
     },
     // Gives up a request on its way: its page is as if never asked for, and
     // an answer that comes anyway is not used. False when it is not on its
@@ -6942,6 +6975,7 @@ function createFunctionList({ size = FUNCTIONS_PAGE, kept = FUNCTIONS_KEPT_PAGES
       pages.set(ticket.page, { state: "loaded", rows: page.rows.slice(0, size), next: page.next });
       if (page.total !== null) {
         list.total = page.total;
+        list.recount = false;
       }
       // The pages farthest from this one go first.
       while (list.held > kept) {
@@ -6960,12 +6994,44 @@ function createFunctionList({ size = FUNCTIONS_PAGE, kept = FUNCTIONS_KEPT_PAGES
       return true;
     },
     // Marks the page of a request that failed; false for an old request.
-    fail(ticket) {
+    fail(ticket, message = "") {
       if (!list.asked(ticket)) {
         return false;
       }
-      pages.set(ticket.page, { state: "failed" });
+      pages.set(ticket.page, { state: "failed", message });
       return true;
+    },
+    // Takes what came for `ticket`: `page` (a `functionsPage`), or null and
+    // the `failure` that says why there is none. "stale" for a request of a
+    // listing that is gone or one given up, "failed" when the answer is no
+    // page of this listing (another order, no count where the count was
+    // asked for, fewer rows than the count says: nothing in the list would
+    // ever fill them), else "loaded". A failure is kept, with its words, and
+    // can be asked again.
+    take(ticket, page, failure = "") {
+      if (!list.asked(ticket)) {
+        return "stale";
+      }
+      let problem = failure;
+      if (page === null) {
+        problem ||= "The server did not answer with functions.";
+      } else if (page.sort !== null && page.sort !== list.sort) {
+        problem = "The server answered in another order.";
+      } else if (pages.get(ticket.page).counted && page.total === null) {
+        problem = "The server did not say how many functions there are.";
+      } else {
+        const total = page.total ?? list.total;
+        const due = total === null ? 0 : Math.max(Math.min(size, total - ticket.page * size), 0);
+        if (page.rows.length < due) {
+          problem = "The server answered with fewer functions than it counts.";
+        }
+      }
+      if (problem !== "") {
+        list.fail(ticket, problem);
+        return "failed";
+      }
+      list.accept(ticket, page);
+      return "loaded";
     },
     // Whether `ticket` is a request on its way for this listing.
     asked(ticket) {
@@ -7075,13 +7141,48 @@ function functionsCountText({ total = null, all = null, filter = "", sort = "add
     }
     return known ? `${count(total)} of ${count(all)}` : `${count(total)} match`;
   }
+  if (total === 0 && sort === "name" && !known) {
+    return "No function has a name.";
+  }
   if (total === 0 && (sort === "address" || !known || all === 0)) {
     return "The project has no functions.";
   }
   if (sort === "name" && known && total < all) {
     return `${count(total)} named of ${count(all)}`;
   }
+  // The count of all the functions is not known (yet): the named ones are
+  // all there is to say.
+  if (sort === "name" && !known) {
+    return `${count(total)} named`;
+  }
   return `${count(total)} ${total === 1 ? "function" : "functions"}`;
+}
+
+// The number of all the functions of the project, from what the list has
+// read: only an answer of the whole listing (address order, no filter) says
+// it. `current` is what was known; a page that does not say keeps it.
+function functionsKnownTotal(current, { sort, filter, total }) {
+  return sort === "address" && filter === "" && Number.isSafeInteger(total) && total >= 0
+    ? total
+    : current;
+}
+
+// Whether the count of all the functions has to be asked for: the list is in
+// the name order or filtered, so that no page of it says, the first page has
+// come, and it was not asked for yet.
+function functionsNeedsAll({ all, sort, filter, total, asked }) {
+  return all === null && !asked && total !== null && (sort !== "address" || filter !== "");
+}
+
+// Writes `text` into `node` when it is not what it shows. A live region
+// announces what is written to it, the same text too, and a list that draws
+// every frame of a scroll would say the same thing sixty times a second.
+function setTextIfChanged(node, text) {
+  if (node.textContent === text) {
+    return false;
+  }
+  node.textContent = text;
+  return true;
 }
 
 // What a row shows, as text: the address, and the name with the characters
@@ -7104,8 +7205,9 @@ const functionsBox = {
   list: createFunctionList(),
   project: null,
   all: null,
+  // Whether the count of all the functions was asked for.
+  allAsked: false,
   active: null,
-  message: "",
   timer: null,
   frame: 0,
   opener: null,
@@ -7146,7 +7248,7 @@ function functionsView() {
 
 // One row of the list: row `index`, `row` read or null while its page is on
 // its way. The binary's text goes in as text nodes, never as markup.
-function functionRowNode(index, row, top) {
+function functionRowNode(index, row, top, state = row === null ? "loading" : "loaded") {
   const node = document.createElement("div");
   node.className = "functions-row";
   node.id = `function-${index}`;
@@ -7160,7 +7262,11 @@ function functionRowNode(index, row, top) {
   address.className = "mono functions-address";
   const name = document.createElement("span");
   name.className = "functions-name";
-  if (row === null) {
+  if (row === null && state === "failed") {
+    // Not busy: nothing is on its way. The line over the list says why.
+    node.classList.add("is-failed");
+    name.textContent = "Could not be read";
+  } else if (row === null) {
     node.classList.add("is-pending");
     node.setAttribute("aria-busy", "true");
     name.textContent = "…";
@@ -7181,31 +7287,61 @@ function functionRowNode(index, row, top) {
 // position the box is at; then the pages those rows need are asked for.
 function renderFunctions({ immediate = false } = {}) {
   const list = functionsBox.list;
+  if (functionsBox.active !== null && list.total !== null && functionsBox.active >= list.total) {
+    // The listing came out shorter (a rename that took a name away).
+    functionsBox.active = null;
+  }
   const found = functionsWindow({ ...functionsView() });
   elements.functionsSpace.style.height = `${found.height}px`;
   const rows = [];
   for (let index = found.first; index < found.last; index += 1) {
     rows.push(
-      functionRowNode(index, list.row(index), found.top + (index - found.first) * FUNCTIONS_ROW_HEIGHT),
+      functionRowNode(
+        index,
+        list.row(index),
+        found.top + (index - found.first) * FUNCTIONS_ROW_HEIGHT,
+        list.rowState(index),
+      ),
     );
   }
   elements.functionsSpace.replaceChildren(...rows);
   const shown = functionsBox.active !== null && document.getElementById(`function-${functionsBox.active}`);
   if (shown) {
     elements.functionsList.setAttribute("aria-activedescendant", `function-${functionsBox.active}`);
-  } else {
+  } else if (elements.functionsList.hasAttribute("aria-activedescendant")) {
     elements.functionsList.removeAttribute("aria-activedescendant");
   }
-  elements.functionsStatus.textContent = functionsCountText({
-    total: list.total,
-    all: functionsBox.all,
-    filter: list.filter,
-    sort: list.sort,
-    loading: functionsBox.project !== null && !list.failed,
-  });
-  elements.functionsMessage.textContent = functionsBox.message;
-  elements.functionsMessage.hidden = functionsBox.message === "";
-  elements.functionsRetry.hidden = !list.failed;
+  // The live regions are written when what they say changes, not per frame.
+  setTextIfChanged(
+    elements.functionsStatus,
+    functionsCountText({
+      total: list.total,
+      all: functionsBox.all,
+      filter: list.filter,
+      sort: list.sort,
+      loading: functionsBox.project !== null && !list.failed,
+    }),
+  );
+  const message = list.failed ? `The functions could not be read. ${list.failure}`.trim() : "";
+  setTextIfChanged(elements.functionsMessage, message);
+  if (elements.functionsMessage.hidden !== (message === "")) {
+    elements.functionsMessage.hidden = message === "";
+  }
+  if (elements.functionsRetry.hidden === list.failed) {
+    elements.functionsRetry.hidden = !list.failed;
+  }
+  // The count of all the functions, when this listing cannot tell it.
+  if (
+    functionsNeedsAll({
+      all: functionsBox.all,
+      sort: list.sort,
+      filter: list.filter,
+      total: list.total,
+      asked: functionsBox.allAsked,
+    })
+  ) {
+    readAllFunctions(functionsBox.project);
+  }
   // The pages the rows need, and a few rows more each side, are read
   // where the view rests; a key press is where the reader wants to be.
   loadFunctions(found.first, found.last, immediate);
@@ -7238,15 +7374,16 @@ function loadFunctions(first, last, immediate = false) {
   const list = functionsBox.list;
   const { sort, filter } = list;
   const project = functionsBox.project;
-  // The count comes with the first page; the pages after it do not ask.
-  const counted = list.total !== null;
+  // The count comes with the first page (and with the first pages after a
+  // refresh); the pages after those do not ask.
+  const counting = list.counting;
   const seen = functionsBox.fetcher.look({ first, last, now: performance.now(), immediate });
   for (const ticket of seen.abort) {
     functionsBox.requests.get(ticket)?.abort();
     functionsBox.requests.delete(ticket);
   }
   for (const ticket of seen.send) {
-    readFunctionPage(ticket, project, sort, filter, !counted);
+    readFunctionPage(ticket, project, sort, filter, counting);
   }
   if (seen.wait !== null) {
     functionsBox.settleTimer = window.setTimeout(() => {
@@ -7276,8 +7413,8 @@ async function readFunctionPage(ticket, project, sort, filter, total) {
       controller ? { signal: controller.signal } : {},
     );
     if (response.ok) {
-      page = functionsPage(await response.json());
       failure = "The server did not answer with functions.";
+      page = functionsPage(await response.json());
     } else {
       failure = await refusal(response);
     }
@@ -7285,22 +7422,38 @@ async function readFunctionPage(ticket, project, sort, filter, total) {
     // The message says so.
   }
   functionsBox.requests.delete(ticket);
-  // Given up, or of a listing that is no more: nothing to show for it.
-  if (!list.asked(ticket)) {
+  // Given up, or of a listing that is no more: nothing to show for it. A
+  // page that is none, or that the list cannot use, is a failure with its
+  // words and its retry, never a wait.
+  const taken = list.take(ticket, page, page === null ? failure : "");
+  if (taken === "stale") {
     return;
   }
-  if (page === null) {
-    if (list.fail(ticket)) {
-      functionsBox.message = `The functions could not be read. ${failure}`;
-    }
-  } else if (list.accept(ticket, page)) {
-    functionsBox.message = "";
-    if (filter === "" && sort === "address" && page.total !== null) {
-      functionsBox.all = page.total;
-    }
+  if (taken === "loaded") {
+    functionsBox.all = functionsKnownTotal(functionsBox.all, { sort, filter, total: page.total });
   }
   if (functionsOpen()) {
     renderFunctions();
+  }
+}
+
+// The number of all the functions of the project, for a listing that cannot
+// say it (the name order, a filter): one request for one row, once for a
+// project. A project that is another by the time it comes is not changed.
+async function readAllFunctions(project) {
+  functionsBox.allAsked = true;
+  let found = null;
+  try {
+    const response = await apiFetch(functionsRequest(project, { limit: 1 }));
+    found = response.ok ? functionsPage(await response.json()) : null;
+  } catch (error) {
+    // The line says what the list knows.
+  }
+  if (found !== null && found.total !== null && functionsBox.project === project) {
+    functionsBox.all = functionsKnownTotal(functionsBox.all, { sort: "address", filter: "", total: found.total });
+    if (functionsOpen()) {
+      renderFunctions();
+    }
   }
 }
 
@@ -7316,20 +7469,22 @@ function restartFunctions() {
     filter: elements.functionsFilter.value,
   });
   functionsBox.active = null;
-  functionsBox.message = "";
+  functionsBox.allAsked = functionsBox.all !== null;
   functionsBox.project = projectShown() ? state.project.id : null;
   elements.functionsList.scrollTop = 0;
   renderFunctions({ immediate: true });
 }
 
 // A rename or its undo changes names, and with them the rows and their
-// order: the rows are read again where the list is.
+// order: the rows are read again where the list is. The reader keeps their
+// place and the row they chose; the rows in view are read again, and the
+// count with them.
 function refreshFunctions() {
   if (functionsBox.project === null) {
     return;
   }
   abortFunctionRequests();
-  functionsBox.list.reset({ sort: functionsBox.list.sort, filter: functionsBox.list.filter });
+  functionsBox.list.refresh();
   if (functionsOpen()) {
     renderFunctions({ immediate: true });
   }
@@ -7472,7 +7627,7 @@ function forgetFunctions() {
   clearTimeout(functionsBox.timer);
   functionsBox.timer = null;
   functionsBox.list.reset();
-  Object.assign(functionsBox, { project: null, all: null, active: null, message: "" });
+  Object.assign(functionsBox, { project: null, all: null, allAsked: false, active: null });
   elements.functionsFilter.value = "";
   elements.functionsSort.value = "address";
   elements.functionsSpace.replaceChildren();
@@ -7489,7 +7644,6 @@ function installFunctionsHandlers() {
   elements.functionsSort.addEventListener("change", restartFunctions);
   elements.functionsRetry.addEventListener("click", () => {
     functionsBox.list.retry();
-    functionsBox.message = "";
     renderFunctions({ immediate: true });
   });
   // The server is asked once no key has come for a moment; a newer filter
@@ -12535,6 +12689,9 @@ export {
   FUNCTIONS_ROW_HEIGHT,
   createFunctionFetcher,
   createFunctionList,
+  functionsKnownTotal,
+  functionsNeedsAll,
+  setTextIfChanged,
   functionRowParts,
   functionsCountText,
   functionsPage,

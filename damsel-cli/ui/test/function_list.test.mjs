@@ -665,8 +665,8 @@ test("function_list_text_is_set_only_when_it_changes", async () => {
   const start = script.indexOf("function renderFunctions(");
   const body = script.slice(start, script.indexOf("\n}\n", start));
   assert.doesNotMatch(body, /functionsStatus\.textContent\s*=|functionsMessage\.textContent\s*=/);
-  assert.match(body, /setTextIfChanged\(elements\.functionsStatus/);
-  assert.match(body, /setTextIfChanged\(elements\.functionsMessage/);
+  assert.match(body, /setTextIfChanged\(\s*elements\.functionsStatus/);
+  assert.match(body, /setTextIfChanged\(\s*elements\.functionsMessage/);
 });
 
 test("function_list_refresh_keeps_the_count_and_asks_for_the_pages_again", async () => {

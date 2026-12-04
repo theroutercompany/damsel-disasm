@@ -1949,6 +1949,18 @@ body[data-density="compact"] #instruction-rows .label-row td {
   color: var(--text-dim);
 }
 
+/* A row whose page could not be read says so, in the colour of an error;
+   nothing is on its way, so it is not busy. */
+.functions-row.is-failed {
+  cursor: default;
+  border-bottom: 1px dotted var(--border-weak);
+}
+
+.functions-row.is-failed .functions-name {
+  color: var(--danger, var(--text-dim));
+  font-style: italic;
+}
+
 @media (max-width: 80rem) {
   .functions-pane {
     position: static;
