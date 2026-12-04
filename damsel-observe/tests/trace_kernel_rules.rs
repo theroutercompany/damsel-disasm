@@ -1106,6 +1106,69 @@ fn a_mapping_made_or_moved_is_as_long_as_whole_pages_of_the_traced_kernel() {
 }
 
 #[test]
+fn every_call_that_changes_memory_changes_whole_pages_of_the_traced_kernel() {
+    // Pages of 16 KiB, and calls that each name one byte.
+    let anonymous = "MAP_PRIVATE|MAP_ANONYMOUS, -1, 0";
+    let (c, d, heap) = (A + 0x10_0000, A + 0x20_0000, 0x5555_0000_0000u64);
+    let mut log = Log::new();
+    // `mprotect`: the whole page was writable and is executable.
+    log.call(&format!("mmap(NULL, 16384, {RW}, {anonymous}) = {A:#x}"));
+    log.protect(A, 1, RX);
+    // `munmap`: the whole page is gone.
+    log.call(&format!("mmap(NULL, 16384, {R}, {anonymous}) = {B:#x}"));
+    log.call(&format!("munmap({B:#x}, 1) = 0"));
+    let unmapped = log.probe(B + 0x3000);
+    // `mremap`: the whole page moved.
+    log.call(&format!("mmap(NULL, 16384, {R}, {anonymous}) = {c:#x}"));
+    log.call(&format!(
+        "mremap({c:#x}, 1, 1, MREMAP_MAYMOVE|MREMAP_FIXED, {d:#x}) = {d:#x}"
+    ));
+    let (moved, left) = (log.probe(d + 0x3000), log.probe(c + 0x3000));
+    // `brk`: the heap grew by a whole page.
+    log.call(&format!("brk(NULL) = {heap:#x}"));
+    log.call(&format!("brk({:#x}) = {:#x}", heap + 1, heap + 1));
+    let grown = log.probe(heap + 0x3000);
+    // And shrinks by whole pages: the page with the new end stays.
+    log.call(&format!("brk({:#x}) = {:#x}", heap + 0x4001, heap + 0x4001));
+    log.call(&format!("brk({:#x}) = {:#x}", heap + 1, heap + 1));
+    let (kept, given_back) = (log.probe(heap + 0x3000), log.probe(heap + 0x5000));
+
+    let report_with = |page_size| {
+        let mut read = read(&[(100, &log.text)]);
+        read.page_size = page_size;
+        report(read, &mut Files::default())
+    };
+    let report = report_with(Some(16_384));
+    assert_eq!(report["alarms"][0]["length"], 16_384);
+    assert!(frame_memory(&report, unmapped).is_null());
+    assert_eq!(frame_memory(&report, moved)["protection"], "r--");
+    assert!(frame_memory(&report, left).is_null());
+    assert_eq!(frame_memory(&report, grown)["protection"], "rw-");
+    assert_eq!(frame_memory(&report, kept)["protection"], "rw-");
+    assert!(frame_memory(&report, given_back).is_null());
+    assert!(
+        has_note(&report, "memory is followed in pages of 16384 bytes"),
+        "{:?}",
+        notes(&report)
+    );
+
+    // The same log with pages of 4 KiB: each call changed the first
+    // quarter of what it changed above.
+    let report = report_with(None);
+    assert_eq!(report["alarms"][0]["length"], 4_096);
+    assert_eq!(frame_memory(&report, unmapped)["protection"], "r--");
+    assert!(frame_memory(&report, moved).is_null());
+    assert_eq!(frame_memory(&report, left)["protection"], "r--");
+    assert!(frame_memory(&report, grown).is_null());
+    assert!(frame_memory(&report, kept).is_null());
+    assert!(
+        !has_note(&report, "memory is followed in pages of"),
+        "{:?}",
+        notes(&report)
+    );
+}
+
+#[test]
 fn a_frame_at_the_end_of_an_executable_segment_is_placed_and_the_file_is_not_doubted() {
     // The address after the last instruction of a segment is the place
     // a call made by that instruction returns to: a program written in
