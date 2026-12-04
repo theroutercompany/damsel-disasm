@@ -240,7 +240,7 @@ pub(crate) struct DecompileArgs {
     pub(crate) r#assert: Vec<String>,
     #[arg(
         long,
-        help = "Prefix each pseudocode line with its block address, or the statement address where the decompiler records one (text output)"
+        help = "Prefix each pseudocode line with the address of the instruction it stands for (text output)"
     )]
     pub(crate) addresses: bool,
 }

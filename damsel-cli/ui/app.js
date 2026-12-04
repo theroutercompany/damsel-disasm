@@ -4012,10 +4012,12 @@ function pseudocodeRequest(target) {
 }
 
 // The lines of the pane from an answer of the decompile route, marked for
-// the row at `address`. A line's first address is the start of its basic
-// block; a call line also has the address of the call. The lines of the
-// block that holds `address` get the mark "block"; a line that names
-// `address` itself (the call) gets "exact".
+// the row at `address`. A line has the addresses of the instructions it
+// stands for and `block`, the start of its basic block. A line that names
+// `address` itself gets the mark "exact"; the other lines of the block that
+// holds `address` get "block". An older answer has no `block`: a line's
+// first address is then the start of its block, and a call line also has
+// the address of the call.
 function pseudocodeView(payload, address) {
   if (!Array.isArray(payload?.lines)) {
     return [];
@@ -4028,23 +4030,31 @@ function pseudocodeView(payload, address) {
     const addresses = (Array.isArray(line.addresses) ? line.addresses : [])
       .map((value) => addressBigInt(value))
       .filter((value) => value !== null);
-    lines.push({ text: line.text, addresses });
+    const start = "block" in line ? addressBigInt(line.block) : (addresses[0] ?? null);
+    lines.push({ text: line.text, addresses, start, current: "block" in line });
   }
   const at = addressBigInt(address);
   let block = null;
   if (at !== null) {
-    for (const line of lines) {
-      const start = line.addresses[0];
-      if (start !== undefined && start <= at && (block === null || start > block)) {
-        block = start;
+    // The block of a line that names `address`, else the last block that
+    // starts at or before it.
+    block =
+      lines.find((line) => line.current && line.start !== null && line.addresses.includes(at))
+        ?.start ?? null;
+    if (block === null) {
+      for (const line of lines) {
+        const start = line.start;
+        if (start !== null && start <= at && (block === null || start > block)) {
+          block = start;
+        }
       }
     }
   }
   return lines.map((line) => {
     let mark = "";
-    if (block !== null && line.addresses.slice(1).includes(at)) {
+    if (block !== null && (line.current ? line.addresses : line.addresses.slice(1)).includes(at)) {
       mark = "exact";
-    } else if (block !== null && line.addresses[0] === block) {
+    } else if (block !== null && line.start === block) {
       mark = "block";
     }
     return {
@@ -4056,7 +4066,8 @@ function pseudocodeView(payload, address) {
 }
 
 // The index of the row of `instructions` that a line of the pane leads to:
-// its call, else the start of its block. -1 if the listing has no such
+// the instruction it stands for (its last address; in an older answer, its
+// call, else the start of its block). -1 if the listing has no such
 // row, or if the filter hides it (`kept` are the indexes that show).
 function pseudocodeRow(line, instructions, kept = null) {
   const target = addressBigInt(line?.addresses?.at(-1));

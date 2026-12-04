@@ -483,7 +483,7 @@ fn addresses_prefix() {
 }
 
 /// `checked_div` on x86_64: `cdq` and `idiv` lift to unknown lines that
-/// carry their own instruction address after the block address.
+/// carry their own instruction address, and nothing else.
 #[test]
 fn address_column_matches_json() {
     let target = analyzed_fixture("elf-x86_64-sample", "addresses-json");
@@ -499,11 +499,18 @@ fn address_column_matches_json() {
                 .unwrap_or_default()
         })
         .collect();
-    assert!(
-        lines(&body).iter().any(|line| line["source_addresses"]
-            .as_array()
-            .is_some_and(|a| a.len() > 1)),
-        "a line with a statement address: {body:#}"
+    let cdq = lines(&body)
+        .iter()
+        .find(|line| {
+            line["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("unknown: cdq"))
+        })
+        .unwrap_or_else(|| panic!("a `cdq` line: {body:#}"));
+    assert_eq!(
+        cdq["source_addresses"],
+        serde_json::json!([0x201396]),
+        "{body:#}"
     );
 
     let out = decompile_text(&target, &["--function", "checked_div", "--addresses"]);
