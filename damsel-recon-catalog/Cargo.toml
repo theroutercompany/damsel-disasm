@@ -9,8 +9,6 @@ damsel-macho = { path = "../damsel-macho" }
 damsel-project = { path = "../damsel-project" }
 serde = { workspace = true }
 serde_json = { workspace = true }
-symbolic-common = { workspace = true }
-symbolic-demangle = { workspace = true }
 
 [dev-dependencies]
 damsel-macho = { path = "../damsel-macho" }

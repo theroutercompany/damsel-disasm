@@ -1,0 +1,111 @@
+$ strings <project> 
+status: 0
+--- stdout
+strings: 7
+  0x000000f8  utf8                  hello from damsel elf
+  0x0000016f  utf8                  exported_func
+  0x0000017d  utf8                  malloc
+  0x00000184  utf8                  libfake.so.1
+  0x00000191  utf8                  fake.so.1
+  0x0000019b  utf8                  GLIBC_2.2.5
+  0x000001a7  utf8                  FAKE_1.0
+--- stderr
+===
+$ strings <project> --limit 5
+status: 0
+--- stdout
+strings: 7
+  0x000000f8  utf8                  hello from damsel elf
+  0x0000016f  utf8                  exported_func
+  0x0000017d  utf8                  malloc
+  0x00000184  utf8                  libfake.so.1
+  0x00000191  utf8                  fake.so.1
+--- stderr
+===
+$ --format json strings <project> 
+status: 0
+--- stdout
+{"command":"strings","count":7,"strings":[{"address":"0xf8","bytes":21,"class":null,"encoding":"utf8","value":"hello from damsel elf"},{"address":"0x16f","bytes":13,"class":null,"encoding":"utf8","value":"exported_func"},{"address":"0x17d","bytes":6,"class":null,"encoding":"utf8","value":"malloc"},{"address":"0x184","bytes":12,"class":null,"encoding":"utf8","value":"libfake.so.1"},{"address":"0x191","bytes":9,"class":null,"encoding":"utf8","value":"fake.so.1"},{"address":"0x19b","bytes":11,"class":null,"encoding":"utf8","value":"GLIBC_2.2.5"},{"address":"0x1a7","bytes":8,"class":null,"encoding":"utf8","value":"FAKE_1.0"}],"truncated":false,"values_available":false}
+--- stderr
+===
+$ --format json strings <project> --limit 5
+status: 0
+--- stdout
+{"command":"strings","count":7,"strings":[{"address":"0xf8","bytes":21,"class":null,"encoding":"utf8","value":"hello from damsel elf"},{"address":"0x16f","bytes":13,"class":null,"encoding":"utf8","value":"exported_func"},{"address":"0x17d","bytes":6,"class":null,"encoding":"utf8","value":"malloc"},{"address":"0x184","bytes":12,"class":null,"encoding":"utf8","value":"libfake.so.1"},{"address":"0x191","bytes":9,"class":null,"encoding":"utf8","value":"fake.so.1"}],"truncated":true,"values_available":false}
+--- stderr
+===
+$ strings <project> --name a
+status: 0
+--- stdout
+strings: 4
+  0x000000f8  utf8                  hello from damsel elf
+  0x0000017d  utf8                  malloc
+  0x00000184  utf8                  libfake.so.1
+  0x00000191  utf8                  fake.so.1
+--- stderr
+===
+$ strings <project> --min-len 6
+status: 0
+--- stdout
+strings: 7
+  0x000000f8  utf8                  hello from damsel elf
+  0x0000016f  utf8                  exported_func
+  0x0000017d  utf8                  malloc
+  0x00000184  utf8                  libfake.so.1
+  0x00000191  utf8                  fake.so.1
+  0x0000019b  utf8                  GLIBC_2.2.5
+  0x000001a7  utf8                  FAKE_1.0
+--- stderr
+===
+$ --format json strings <project> --class path
+status: 0
+--- stdout
+{"command":"strings","count":0,"strings":[],"truncated":false,"values_available":false}
+--- stderr
+===
+$ search <project> a
+status: 0
+--- stdout
+search `a`: 4
+              import   malloc
+              section  .dynamic
+              section  .rela.plt
+              section  .rodata
+--- stderr
+===
+$ search <project> a --kind string
+status: 0
+--- stdout
+search `a`: 0
+--- stderr
+===
+$ search <project> a --kind function,symbol
+status: 0
+--- stdout
+search `a`: 0
+--- stderr
+===
+$ --format json search <project> a
+status: 0
+--- stdout
+{"command":"search","count":4,"query":"a","results":[{"address":null,"display_name":"malloc","id":"import:malloc","kind":"import","name":"malloc"},{"address":null,"display_name":".dynamic","id":"section:.dynamic","kind":"section","name":".dynamic"},{"address":null,"display_name":".rela.plt","id":"section:.rela.plt","kind":"section","name":".rela.plt"},{"address":null,"display_name":".rodata","id":"section:.rodata","kind":"section","name":".rodata"}],"strings_searchable":false,"truncated":false}
+--- stderr
+===
+$ --format json search <project> a --kind string
+status: 0
+--- stdout
+{"command":"search","count":0,"query":"a","results":[],"strings_searchable":false,"truncated":false}
+--- stderr
+===
+$ --format json search <project> a --kind function,symbol
+status: 0
+--- stdout
+{"command":"search","count":0,"query":"a","results":[],"strings_searchable":false,"truncated":false}
+--- stderr
+===
+$ --format json search <project> hello --kind string --limit 3
+status: 0
+--- stdout
+{"command":"search","count":0,"query":"hello","results":[],"strings_searchable":false,"truncated":false}
+--- stderr
+===

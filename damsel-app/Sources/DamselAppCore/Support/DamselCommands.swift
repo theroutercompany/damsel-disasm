@@ -48,6 +48,9 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     // MARK: - Strings navigator (MAC-F27)
     case showStrings = "view.show_strings"
     case stringXrefs = "navigation.string_xrefs"
+    // MARK: - Calls panel (issue 402)
+    case showCallers = "navigation.show_callers"
+    case showCallees = "navigation.show_callees"
 }
 
 public struct DamselCommandShortcut: Equatable, Sendable {
@@ -482,6 +485,20 @@ public enum DamselCommandRegistry {
         DamselCommandDescriptor(
             id: .stringXrefs,
             title: "Xrefs to Selected String",
+            menuPath: ["Navigate"]
+        ),
+        // List the callers or the callees of the function that holds
+        // the selected instruction, in the Calls panel. They have no
+        // shortcut: a free one is not worth the risk of a clash with
+        // the keymap rules.
+        DamselCommandDescriptor(
+            id: .showCallers,
+            title: "Show Callers",
+            menuPath: ["Navigate"]
+        ),
+        DamselCommandDescriptor(
+            id: .showCallees,
+            title: "Show Callees",
             menuPath: ["Navigate"]
         ),
     ]

@@ -282,6 +282,10 @@ public struct ContentView: View {
             Task { _ = await store.openSelectedGraphBlock() }
         case .showStrings, .stringXrefs:
             performStringsCommand(commandID)
+        case .showCallers, .showCallees:
+            if let direction = CallDirection(command: commandID) {
+                Task { await store.showCalls(direction) }
+            }
         }
     }
 

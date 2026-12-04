@@ -1,0 +1,253 @@
+$ strings <project> 
+status: 0
+--- stdout
+strings: 18
+  0x1000016dc  utf8                  speaker
+  0x1000016e4  utf8                  hello
+  0x1000016ea  utf8                  prefix
+  0x1000016f1  utf8     format       %@ %@
+  0x1000016f7  utf8                  greeter
+  0x1000016ff  utf8                  class greeting
+  0x10000170e  utf8                  objc
+  0x100001713  utf8                  greeting-provider
+  0x100001725  utf8     format       %@ from %@ (%ld)
+  0x100001736  utf8                  category-token
+  0x100001745  utf8                  excited
+  0x100001751  utf8                  speaker-diagnostics
+  0x100001765  utf8                  diagnostics
+  0x100001771  utf8                  diag
+  0x100001776  utf8     format       %@ [%@:%@]
+  0x100001781  utf8                  metrics
+  0x100001789  utf8     format       %@:%ld:%@
+  0x100001793  utf8     format       %@:%@
+--- stderr
+===
+$ strings <project> --limit 5
+status: 0
+--- stdout
+strings: 18
+  0x1000016dc  utf8                  speaker
+  0x1000016e4  utf8                  hello
+  0x1000016ea  utf8                  prefix
+  0x1000016f1  utf8     format       %@ %@
+  0x1000016f7  utf8                  greeter
+--- stderr
+===
+$ --format json strings <project> 
+status: 0
+--- stdout
+{"command":"strings","count":18,"strings":[{"address":"0x1000016dc","bytes":7,"class":null,"encoding":"utf8","value":"speaker"},{"address":"0x1000016e4","bytes":5,"class":null,"encoding":"utf8","value":"hello"},{"address":"0x1000016ea","bytes":6,"class":null,"encoding":"utf8","value":"prefix"},{"address":"0x1000016f1","bytes":5,"class":"format","encoding":"utf8","value":"%@ %@"},{"address":"0x1000016f7","bytes":7,"class":null,"encoding":"utf8","value":"greeter"},{"address":"0x1000016ff","bytes":14,"class":null,"encoding":"utf8","value":"class greeting"},{"address":"0x10000170e","bytes":4,"class":null,"encoding":"utf8","value":"objc"},{"address":"0x100001713","bytes":17,"class":null,"encoding":"utf8","value":"greeting-provider"},{"address":"0x100001725","bytes":16,"class":"format","encoding":"utf8","value":"%@ from %@ (%ld)"},{"address":"0x100001736","bytes":14,"class":null,"encoding":"utf8","value":"category-token"},{"address":"0x100001745","bytes":7,"class":null,"encoding":"utf8","value":"excited"},{"address":"0x100001751","bytes":19,"class":null,"encoding":"utf8","value":"speaker-diagnostics"},{"address":"0x100001765","bytes":11,"class":null,"encoding":"utf8","value":"diagnostics"},{"address":"0x100001771","bytes":4,"class":null,"encoding":"utf8","value":"diag"},{"address":"0x100001776","bytes":10,"class":"format","encoding":"utf8","value":"%@ [%@:%@]"},{"address":"0x100001781","bytes":7,"class":null,"encoding":"utf8","value":"metrics"},{"address":"0x100001789","bytes":9,"class":"format","encoding":"utf8","value":"%@:%ld:%@"},{"address":"0x100001793","bytes":5,"class":"format","encoding":"utf8","value":"%@:%@"}],"truncated":false,"values_available":true}
+--- stderr
+===
+$ --format json strings <project> --limit 5
+status: 0
+--- stdout
+{"command":"strings","count":18,"strings":[{"address":"0x1000016dc","bytes":7,"class":null,"encoding":"utf8","value":"speaker"},{"address":"0x1000016e4","bytes":5,"class":null,"encoding":"utf8","value":"hello"},{"address":"0x1000016ea","bytes":6,"class":null,"encoding":"utf8","value":"prefix"},{"address":"0x1000016f1","bytes":5,"class":"format","encoding":"utf8","value":"%@ %@"},{"address":"0x1000016f7","bytes":7,"class":null,"encoding":"utf8","value":"greeter"}],"truncated":true,"values_available":true}
+--- stderr
+===
+$ strings <project> --name a
+status: 0
+--- stdout
+strings: 6
+  0x1000016dc  utf8                  speaker
+  0x1000016ff  utf8                  class greeting
+  0x100001736  utf8                  category-token
+  0x100001751  utf8                  speaker-diagnostics
+  0x100001765  utf8                  diagnostics
+  0x100001771  utf8                  diag
+--- stderr
+===
+$ strings <project> --min-len 6
+status: 0
+--- stdout
+strings: 13
+  0x1000016dc  utf8                  speaker
+  0x1000016ea  utf8                  prefix
+  0x1000016f7  utf8                  greeter
+  0x1000016ff  utf8                  class greeting
+  0x100001713  utf8                  greeting-provider
+  0x100001725  utf8     format       %@ from %@ (%ld)
+  0x100001736  utf8                  category-token
+  0x100001745  utf8                  excited
+  0x100001751  utf8                  speaker-diagnostics
+  0x100001765  utf8                  diagnostics
+  0x100001776  utf8     format       %@ [%@:%@]
+  0x100001781  utf8                  metrics
+  0x100001789  utf8     format       %@:%ld:%@
+--- stderr
+===
+$ --format json strings <project> --class path
+status: 0
+--- stdout
+{"command":"strings","count":0,"strings":[],"truncated":false,"values_available":true}
+--- stderr
+===
+$ search <project> a
+status: 0
+--- stdout
+search `a`: 70
+  0x100000c2c  function +[Greeter protocolClassGreeting]
+  0x100000e40  function +[Greeter(Excited) categoryKind]
+  0x100000fe0  function +[Greeter(Metrics) metricsCategory]
+  0x100000ab8  function +[Speaker speakerKind]
+  0x100000f04  function +[Speaker(Diagnostics) diagnosticCategory]
+  0x100000de4  function -[Greeter emphasis]
+  0x100000d90  function -[Greeter name]
+  0x100000cdc  function -[Greeter optionalGreeting]
+  0x100000cc0  function -[Greeter protocolLabel]
+  0x100000e00  function -[Greeter setEmphasis:]
+  0x100000dac  function -[Greeter setName:]
+  0x100000e24  function -[Greeter(Excited) categoryToken]
+  0x100000e5c  function -[Greeter(Excited) emphasizedGreeting]
+  0x100001084  function -[Greeter(Metrics) metricsSummaryWithPrefix:]
+  0x100000ffc  function -[Greeter(Metrics) metricsSummary]
+  0x100000ad4  function -[Speaker init]
+  0x100000b50  function -[Speaker prefix]
+  0x100000bd8  function -[Speaker setTitle:]
+  0x100000bbc  function -[Speaker title]
+  0x100000ee8  function -[Speaker(Diagnostics) diagnosticLabel]
+  0x100000f3c  function -[Speaker(Diagnostics) diagnosticSummary]
+  0x100000f20  function -[Speaker(Diagnostics) diagnosticToken]
+  0x100000000  function __mh_execute_header
+  0x1000010f0  function _main
+              symbol   _OBJC_CLASS_$_Speaker
+              symbol   _OBJC_IVAR_$_Greeter._emphasis
+              symbol   _OBJC_IVAR_$_Greeter._name
+              symbol   _OBJC_IVAR_$_Speaker._prefixSeed
+              symbol   _OBJC_IVAR_$_Speaker._title
+              symbol   _OBJC_METACLASS_$_Speaker
+              symbol   __OBJC_$_CLASS_METHODS_Speaker(Diagnostics)
+              symbol   __OBJC_$_INSTANCE_METHODS_Speaker(Diagnostics)
+              symbol   __OBJC_$_INSTANCE_VARIABLES_Speaker
+              symbol   __OBJC_$_PROTOCOL_INSTANCE_METHODS_DiagnosticProviding
+              symbol   __OBJC_$_PROTOCOL_INSTANCE_METHODS_OPT_DiagnosticProviding
+              symbol   __OBJC_$_PROTOCOL_METHOD_TYPES_DiagnosticProviding
+              symbol   __OBJC_$_PROTOCOL_REFS_DiagnosticProviding
+              symbol   __OBJC_CLASS_PROTOCOLS_$_Speaker(Diagnostics)
+              symbol   __OBJC_CLASS_RO_$_Speaker
+              symbol   __OBJC_LABEL_PROTOCOL_$_DiagnosticProviding
+              symbol   __OBJC_METACLASS_RO_$_Speaker
+              symbol   __OBJC_PROTOCOL_$_DiagnosticProviding
+              symbol   _objc_msgSend$diagnosticLabel
+              symbol   _objc_msgSend$diagnosticSummary
+              symbol   _objc_msgSend$diagnosticToken
+              symbol   _objc_msgSend$emphasis
+              symbol   _objc_msgSend$emphasizedGreeting
+              symbol   _objc_msgSend$metricsSummary
+              symbol   _objc_msgSend$name
+              symbol   _objc_msgSend$stringWithFormat:
+              symbol   _objc_msgSend$uppercaseString
+              import   ___CFConstantStringClassReference
+              import   __objc_empty_cache
+              import   _objc_autoreleasePoolPop
+              import   _objc_autoreleasePoolPush
+              import   _objc_setProperty_nonatomic_copy
+              section  __DATA,__data
+              section  __DATA,__objc_classrefs
+              section  __DATA,__objc_data
+              section  __DATA,__objc_ivar
+              section  __DATA_CONST,__objc_classlist
+              section  __DATA_CONST,__objc_imageinfo
+              section  __TEXT,__objc_classname
+              section  __TEXT,__objc_methname
+  0x100001736  string   category-token
+  0x1000016ff  string   class greeting
+  0x100001771  string   diag
+  0x100001765  string   diagnostics
+  0x1000016dc  string   speaker
+  0x100001751  string   speaker-diagnostics
+--- stderr
+===
+$ search <project> a --kind string
+status: 0
+--- stdout
+search `a`: 6
+  0x100001736  string   category-token
+  0x1000016ff  string   class greeting
+  0x100001771  string   diag
+  0x100001765  string   diagnostics
+  0x1000016dc  string   speaker
+  0x100001751  string   speaker-diagnostics
+--- stderr
+===
+$ search <project> a --kind function,symbol
+status: 0
+--- stdout
+search `a`: 51
+  0x100000c2c  function +[Greeter protocolClassGreeting]
+  0x100000e40  function +[Greeter(Excited) categoryKind]
+  0x100000fe0  function +[Greeter(Metrics) metricsCategory]
+  0x100000ab8  function +[Speaker speakerKind]
+  0x100000f04  function +[Speaker(Diagnostics) diagnosticCategory]
+  0x100000de4  function -[Greeter emphasis]
+  0x100000d90  function -[Greeter name]
+  0x100000cdc  function -[Greeter optionalGreeting]
+  0x100000cc0  function -[Greeter protocolLabel]
+  0x100000e00  function -[Greeter setEmphasis:]
+  0x100000dac  function -[Greeter setName:]
+  0x100000e24  function -[Greeter(Excited) categoryToken]
+  0x100000e5c  function -[Greeter(Excited) emphasizedGreeting]
+  0x100001084  function -[Greeter(Metrics) metricsSummaryWithPrefix:]
+  0x100000ffc  function -[Greeter(Metrics) metricsSummary]
+  0x100000ad4  function -[Speaker init]
+  0x100000b50  function -[Speaker prefix]
+  0x100000bd8  function -[Speaker setTitle:]
+  0x100000bbc  function -[Speaker title]
+  0x100000ee8  function -[Speaker(Diagnostics) diagnosticLabel]
+  0x100000f3c  function -[Speaker(Diagnostics) diagnosticSummary]
+  0x100000f20  function -[Speaker(Diagnostics) diagnosticToken]
+  0x100000000  function __mh_execute_header
+  0x1000010f0  function _main
+              symbol   _OBJC_CLASS_$_Speaker
+              symbol   _OBJC_IVAR_$_Greeter._emphasis
+              symbol   _OBJC_IVAR_$_Greeter._name
+              symbol   _OBJC_IVAR_$_Speaker._prefixSeed
+              symbol   _OBJC_IVAR_$_Speaker._title
+              symbol   _OBJC_METACLASS_$_Speaker
+              symbol   __OBJC_$_CLASS_METHODS_Speaker(Diagnostics)
+              symbol   __OBJC_$_INSTANCE_METHODS_Speaker(Diagnostics)
+              symbol   __OBJC_$_INSTANCE_VARIABLES_Speaker
+              symbol   __OBJC_$_PROTOCOL_INSTANCE_METHODS_DiagnosticProviding
+              symbol   __OBJC_$_PROTOCOL_INSTANCE_METHODS_OPT_DiagnosticProviding
+              symbol   __OBJC_$_PROTOCOL_METHOD_TYPES_DiagnosticProviding
+              symbol   __OBJC_$_PROTOCOL_REFS_DiagnosticProviding
+              symbol   __OBJC_CLASS_PROTOCOLS_$_Speaker(Diagnostics)
+              symbol   __OBJC_CLASS_RO_$_Speaker
+              symbol   __OBJC_LABEL_PROTOCOL_$_DiagnosticProviding
+              symbol   __OBJC_METACLASS_RO_$_Speaker
+              symbol   __OBJC_PROTOCOL_$_DiagnosticProviding
+              symbol   _objc_msgSend$diagnosticLabel
+              symbol   _objc_msgSend$diagnosticSummary
+              symbol   _objc_msgSend$diagnosticToken
+              symbol   _objc_msgSend$emphasis
+              symbol   _objc_msgSend$emphasizedGreeting
+              symbol   _objc_msgSend$metricsSummary
+              symbol   _objc_msgSend$name
+              symbol   _objc_msgSend$stringWithFormat:
+              symbol   _objc_msgSend$uppercaseString
+--- stderr
+===
+$ --format json search <project> a
+status: 0
+--- stdout
+{"command":"search","count":70,"query":"a","results":[{"address":"0x100000c2c","display_name":"+[Greeter protocolClassGreeting]","id":"function:0x100000c2c","kind":"function","name":"+[Greeter protocolClassGreeting]"},{"address":"0x100000e40","display_name":"+[Greeter(Excited) categoryKind]","id":"function:0x100000e40","kind":"function","name":"+[Greeter(Excited) categoryKind]"},{"address":"0x100000fe0","display_name":"+[Greeter(Metrics) metricsCategory]","id":"function:0x100000fe0","kind":"function","name":"+[Greeter(Metrics) metricsCategory]"},{"address":"0x100000ab8","display_name":"+[Speaker speakerKind]","id":"function:0x100000ab8","kind":"function","name":"+[Speaker speakerKind]"},{"address":"0x100000f04","display_name":"+[Speaker(Diagnostics) diagnosticCategory]","id":"function:0x100000f04","kind":"function","name":"+[Speaker(Diagnostics) diagnosticCategory]"},{"address":"0x100000de4","display_name":"-[Greeter emphasis]","id":"function:0x100000de4","kind":"function","name":"-[Greeter emphasis]"},{"address":"0x100000d90","display_name":"-[Greeter name]","id":"function:0x100000d90","kind":"function","name":"-[Greeter name]"},{"address":"0x100000cdc","display_name":"-[Greeter optionalGreeting]","id":"function:0x100000cdc","kind":"function","name":"-[Greeter optionalGreeting]"},{"address":"0x100000cc0","display_name":"-[Greeter protocolLabel]","id":"function:0x100000cc0","kind":"function","name":"-[Greeter protocolLabel]"},{"address":"0x100000e00","display_name":"-[Greeter setEmphasis:]","id":"function:0x100000e00","kind":"function","name":"-[Greeter setEmphasis:]"},{"address":"0x100000dac","display_name":"-[Greeter setName:]","id":"function:0x100000dac","kind":"function","name":"-[Greeter setName:]"},{"address":"0x100000e24","display_name":"-[Greeter(Excited) categoryToken]","id":"function:0x100000e24","kind":"function","name":"-[Greeter(Excited) categoryToken]"},{"address":"0x100000e5c","display_name":"-[Greeter(Excited) emphasizedGreeting]","id":"function:0x100000e5c","kind":"function","name":"-[Greeter(Excited) emphasizedGreeting]"},{"address":"0x100001084","display_name":"-[Greeter(Metrics) metricsSummaryWithPrefix:]","id":"function:0x100001084","kind":"function","name":"-[Greeter(Metrics) metricsSummaryWithPrefix:]"},{"address":"0x100000ffc","display_name":"-[Greeter(Metrics) metricsSummary]","id":"function:0x100000ffc","kind":"function","name":"-[Greeter(Metrics) metricsSummary]"},{"address":"0x100000ad4","display_name":"-[Speaker init]","id":"function:0x100000ad4","kind":"function","name":"-[Speaker init]"},{"address":"0x100000b50","display_name":"-[Speaker prefix]","id":"function:0x100000b50","kind":"function","name":"-[Speaker prefix]"},{"address":"0x100000bd8","display_name":"-[Speaker setTitle:]","id":"function:0x100000bd8","kind":"function","name":"-[Speaker setTitle:]"},{"address":"0x100000bbc","display_name":"-[Speaker title]","id":"function:0x100000bbc","kind":"function","name":"-[Speaker title]"},{"address":"0x100000ee8","display_name":"-[Speaker(Diagnostics) diagnosticLabel]","id":"function:0x100000ee8","kind":"function","name":"-[Speaker(Diagnostics) diagnosticLabel]"},{"address":"0x100000f3c","display_name":"-[Speaker(Diagnostics) diagnosticSummary]","id":"function:0x100000f3c","kind":"function","name":"-[Speaker(Diagnostics) diagnosticSummary]"},{"address":"0x100000f20","display_name":"-[Speaker(Diagnostics) diagnosticToken]","id":"function:0x100000f20","kind":"function","name":"-[Speaker(Diagnostics) diagnosticToken]"},{"address":"0x100000000","display_name":"__mh_execute_header","id":"function:0x100000000","kind":"function","name":"__mh_execute_header"},{"address":"0x1000010f0","display_name":"_main","id":"function:0x1000010f0","kind":"function","name":"_main"},{"address":null,"display_name":"_OBJC_CLASS_$_Speaker","id":"symbol:_OBJC_CLASS_$_Speaker","kind":"symbol","name":"_OBJC_CLASS_$_Speaker"},{"address":null,"display_name":"_OBJC_IVAR_$_Greeter._emphasis","id":"symbol:_OBJC_IVAR_$_Greeter._emphasis","kind":"symbol","name":"_OBJC_IVAR_$_Greeter._emphasis"},{"address":null,"display_name":"_OBJC_IVAR_$_Greeter._name","id":"symbol:_OBJC_IVAR_$_Greeter._name","kind":"symbol","name":"_OBJC_IVAR_$_Greeter._name"},{"address":null,"display_name":"_OBJC_IVAR_$_Speaker._prefixSeed","id":"symbol:_OBJC_IVAR_$_Speaker._prefixSeed","kind":"symbol","name":"_OBJC_IVAR_$_Speaker._prefixSeed"},{"address":null,"display_name":"_OBJC_IVAR_$_Speaker._title","id":"symbol:_OBJC_IVAR_$_Speaker._title","kind":"symbol","name":"_OBJC_IVAR_$_Speaker._title"},{"address":null,"display_name":"_OBJC_METACLASS_$_Speaker","id":"symbol:_OBJC_METACLASS_$_Speaker","kind":"symbol","name":"_OBJC_METACLASS_$_Speaker"},{"address":null,"display_name":"__OBJC_$_CLASS_METHODS_Speaker(Diagnostics)","id":"symbol:__OBJC_$_CLASS_METHODS_Speaker(Diagnostics)","kind":"symbol","name":"__OBJC_$_CLASS_METHODS_Speaker(Diagnostics)"},{"address":null,"display_name":"__OBJC_$_INSTANCE_METHODS_Speaker(Diagnostics)","id":"symbol:__OBJC_$_INSTANCE_METHODS_Speaker(Diagnostics)","kind":"symbol","name":"__OBJC_$_INSTANCE_METHODS_Speaker(Diagnostics)"},{"address":null,"display_name":"__OBJC_$_INSTANCE_VARIABLES_Speaker","id":"symbol:__OBJC_$_INSTANCE_VARIABLES_Speaker","kind":"symbol","name":"__OBJC_$_INSTANCE_VARIABLES_Speaker"},{"address":null,"display_name":"__OBJC_$_PROTOCOL_INSTANCE_METHODS_DiagnosticProviding","id":"symbol:__OBJC_$_PROTOCOL_INSTANCE_METHODS_DiagnosticProviding","kind":"symbol","name":"__OBJC_$_PROTOCOL_INSTANCE_METHODS_DiagnosticProviding"},{"address":null,"display_name":"__OBJC_$_PROTOCOL_INSTANCE_METHODS_OPT_DiagnosticProviding","id":"symbol:__OBJC_$_PROTOCOL_INSTANCE_METHODS_OPT_DiagnosticProviding","kind":"symbol","name":"__OBJC_$_PROTOCOL_INSTANCE_METHODS_OPT_DiagnosticProviding"},{"address":null,"display_name":"__OBJC_$_PROTOCOL_METHOD_TYPES_DiagnosticProviding","id":"symbol:__OBJC_$_PROTOCOL_METHOD_TYPES_DiagnosticProviding","kind":"symbol","name":"__OBJC_$_PROTOCOL_METHOD_TYPES_DiagnosticProviding"},{"address":null,"display_name":"__OBJC_$_PROTOCOL_REFS_DiagnosticProviding","id":"symbol:__OBJC_$_PROTOCOL_REFS_DiagnosticProviding","kind":"symbol","name":"__OBJC_$_PROTOCOL_REFS_DiagnosticProviding"},{"address":null,"display_name":"__OBJC_CLASS_PROTOCOLS_$_Speaker(Diagnostics)","id":"symbol:__OBJC_CLASS_PROTOCOLS_$_Speaker(Diagnostics)","kind":"symbol","name":"__OBJC_CLASS_PROTOCOLS_$_Speaker(Diagnostics)"},{"address":null,"display_name":"__OBJC_CLASS_RO_$_Speaker","id":"symbol:__OBJC_CLASS_RO_$_Speaker","kind":"symbol","name":"__OBJC_CLASS_RO_$_Speaker"},{"address":null,"display_name":"__OBJC_LABEL_PROTOCOL_$_DiagnosticProviding","id":"symbol:__OBJC_LABEL_PROTOCOL_$_DiagnosticProviding","kind":"symbol","name":"__OBJC_LABEL_PROTOCOL_$_DiagnosticProviding"},{"address":null,"display_name":"__OBJC_METACLASS_RO_$_Speaker","id":"symbol:__OBJC_METACLASS_RO_$_Speaker","kind":"symbol","name":"__OBJC_METACLASS_RO_$_Speaker"},{"address":null,"display_name":"__OBJC_PROTOCOL_$_DiagnosticProviding","id":"symbol:__OBJC_PROTOCOL_$_DiagnosticProviding","kind":"symbol","name":"__OBJC_PROTOCOL_$_DiagnosticProviding"},{"address":null,"display_name":"_objc_msgSend$diagnosticLabel","id":"symbol:_objc_msgSend$diagnosticLabel","kind":"symbol","name":"_objc_msgSend$diagnosticLabel"},{"address":null,"display_name":"_objc_msgSend$diagnosticSummary","id":"symbol:_objc_msgSend$diagnosticSummary","kind":"symbol","name":"_objc_msgSend$diagnosticSummary"},{"address":null,"display_name":"_objc_msgSend$diagnosticToken","id":"symbol:_objc_msgSend$diagnosticToken","kind":"symbol","name":"_objc_msgSend$diagnosticToken"},{"address":null,"display_name":"_objc_msgSend$emphasis","id":"symbol:_objc_msgSend$emphasis","kind":"symbol","name":"_objc_msgSend$emphasis"},{"address":null,"display_name":"_objc_msgSend$emphasizedGreeting","id":"symbol:_objc_msgSend$emphasizedGreeting","kind":"symbol","name":"_objc_msgSend$emphasizedGreeting"},{"address":null,"display_name":"_objc_msgSend$metricsSummary","id":"symbol:_objc_msgSend$metricsSummary","kind":"symbol","name":"_objc_msgSend$metricsSummary"},{"address":null,"display_name":"_objc_msgSend$name","id":"symbol:_objc_msgSend$name","kind":"symbol","name":"_objc_msgSend$name"},{"address":null,"display_name":"_objc_msgSend$stringWithFormat:","id":"symbol:_objc_msgSend$stringWithFormat:","kind":"symbol","name":"_objc_msgSend$stringWithFormat:"},{"address":null,"display_name":"_objc_msgSend$uppercaseString","id":"symbol:_objc_msgSend$uppercaseString","kind":"symbol","name":"_objc_msgSend$uppercaseString"},{"address":null,"display_name":"___CFConstantStringClassReference","id":"import:___CFConstantStringClassReference","kind":"import","name":"___CFConstantStringClassReference"},{"address":null,"display_name":"__objc_empty_cache","id":"import:__objc_empty_cache","kind":"import","name":"__objc_empty_cache"},{"address":null,"display_name":"_objc_autoreleasePoolPop","id":"import:_objc_autoreleasePoolPop","kind":"import","name":"_objc_autoreleasePoolPop"},{"address":null,"display_name":"_objc_autoreleasePoolPush","id":"import:_objc_autoreleasePoolPush","kind":"import","name":"_objc_autoreleasePoolPush"},{"address":null,"display_name":"_objc_setProperty_nonatomic_copy","id":"import:_objc_setProperty_nonatomic_copy","kind":"import","name":"_objc_setProperty_nonatomic_copy"},{"address":null,"display_name":"__DATA,__data","id":"section:__DATA,__data","kind":"section","name":"__DATA,__data"},{"address":null,"display_name":"__DATA,__objc_classrefs","id":"section:__DATA,__objc_classrefs","kind":"section","name":"__DATA,__objc_classrefs"},{"address":null,"display_name":"__DATA,__objc_data","id":"section:__DATA,__objc_data","kind":"section","name":"__DATA,__objc_data"},{"address":null,"display_name":"__DATA,__objc_ivar","id":"section:__DATA,__objc_ivar","kind":"section","name":"__DATA,__objc_ivar"},{"address":null,"display_name":"__DATA_CONST,__objc_classlist","id":"section:__DATA_CONST,__objc_classlist","kind":"section","name":"__DATA_CONST,__objc_classlist"},{"address":null,"display_name":"__DATA_CONST,__objc_imageinfo","id":"section:__DATA_CONST,__objc_imageinfo","kind":"section","name":"__DATA_CONST,__objc_imageinfo"},{"address":null,"display_name":"__TEXT,__objc_classname","id":"section:__TEXT,__objc_classname","kind":"section","name":"__TEXT,__objc_classname"},{"address":null,"display_name":"__TEXT,__objc_methname","id":"section:__TEXT,__objc_methname","kind":"section","name":"__TEXT,__objc_methname"},{"address":"0x100001736","display_name":"category-token","id":"string:0x100001736","kind":"string","name":"category-token"},{"address":"0x1000016ff","display_name":"class greeting","id":"string:0x1000016ff","kind":"string","name":"class greeting"},{"address":"0x100001771","display_name":"diag","id":"string:0x100001771","kind":"string","name":"diag"},{"address":"0x100001765","display_name":"diagnostics","id":"string:0x100001765","kind":"string","name":"diagnostics"},{"address":"0x1000016dc","display_name":"speaker","id":"string:0x1000016dc","kind":"string","name":"speaker"},{"address":"0x100001751","display_name":"speaker-diagnostics","id":"string:0x100001751","kind":"string","name":"speaker-diagnostics"}],"strings_searchable":true,"truncated":false}
+--- stderr
+===
+$ --format json search <project> a --kind string
+status: 0
+--- stdout
+{"command":"search","count":6,"query":"a","results":[{"address":"0x100001736","display_name":"category-token","id":"string:0x100001736","kind":"string","name":"category-token"},{"address":"0x1000016ff","display_name":"class greeting","id":"string:0x1000016ff","kind":"string","name":"class greeting"},{"address":"0x100001771","display_name":"diag","id":"string:0x100001771","kind":"string","name":"diag"},{"address":"0x100001765","display_name":"diagnostics","id":"string:0x100001765","kind":"string","name":"diagnostics"},{"address":"0x1000016dc","display_name":"speaker","id":"string:0x1000016dc","kind":"string","name":"speaker"},{"address":"0x100001751","display_name":"speaker-diagnostics","id":"string:0x100001751","kind":"string","name":"speaker-diagnostics"}],"strings_searchable":true,"truncated":false}
+--- stderr
+===
+$ --format json search <project> a --kind function,symbol
+status: 0
+--- stdout
+{"command":"search","count":51,"query":"a","results":[{"address":"0x100000c2c","display_name":"+[Greeter protocolClassGreeting]","id":"function:0x100000c2c","kind":"function","name":"+[Greeter protocolClassGreeting]"},{"address":"0x100000e40","display_name":"+[Greeter(Excited) categoryKind]","id":"function:0x100000e40","kind":"function","name":"+[Greeter(Excited) categoryKind]"},{"address":"0x100000fe0","display_name":"+[Greeter(Metrics) metricsCategory]","id":"function:0x100000fe0","kind":"function","name":"+[Greeter(Metrics) metricsCategory]"},{"address":"0x100000ab8","display_name":"+[Speaker speakerKind]","id":"function:0x100000ab8","kind":"function","name":"+[Speaker speakerKind]"},{"address":"0x100000f04","display_name":"+[Speaker(Diagnostics) diagnosticCategory]","id":"function:0x100000f04","kind":"function","name":"+[Speaker(Diagnostics) diagnosticCategory]"},{"address":"0x100000de4","display_name":"-[Greeter emphasis]","id":"function:0x100000de4","kind":"function","name":"-[Greeter emphasis]"},{"address":"0x100000d90","display_name":"-[Greeter name]","id":"function:0x100000d90","kind":"function","name":"-[Greeter name]"},{"address":"0x100000cdc","display_name":"-[Greeter optionalGreeting]","id":"function:0x100000cdc","kind":"function","name":"-[Greeter optionalGreeting]"},{"address":"0x100000cc0","display_name":"-[Greeter protocolLabel]","id":"function:0x100000cc0","kind":"function","name":"-[Greeter protocolLabel]"},{"address":"0x100000e00","display_name":"-[Greeter setEmphasis:]","id":"function:0x100000e00","kind":"function","name":"-[Greeter setEmphasis:]"},{"address":"0x100000dac","display_name":"-[Greeter setName:]","id":"function:0x100000dac","kind":"function","name":"-[Greeter setName:]"},{"address":"0x100000e24","display_name":"-[Greeter(Excited) categoryToken]","id":"function:0x100000e24","kind":"function","name":"-[Greeter(Excited) categoryToken]"},{"address":"0x100000e5c","display_name":"-[Greeter(Excited) emphasizedGreeting]","id":"function:0x100000e5c","kind":"function","name":"-[Greeter(Excited) emphasizedGreeting]"},{"address":"0x100001084","display_name":"-[Greeter(Metrics) metricsSummaryWithPrefix:]","id":"function:0x100001084","kind":"function","name":"-[Greeter(Metrics) metricsSummaryWithPrefix:]"},{"address":"0x100000ffc","display_name":"-[Greeter(Metrics) metricsSummary]","id":"function:0x100000ffc","kind":"function","name":"-[Greeter(Metrics) metricsSummary]"},{"address":"0x100000ad4","display_name":"-[Speaker init]","id":"function:0x100000ad4","kind":"function","name":"-[Speaker init]"},{"address":"0x100000b50","display_name":"-[Speaker prefix]","id":"function:0x100000b50","kind":"function","name":"-[Speaker prefix]"},{"address":"0x100000bd8","display_name":"-[Speaker setTitle:]","id":"function:0x100000bd8","kind":"function","name":"-[Speaker setTitle:]"},{"address":"0x100000bbc","display_name":"-[Speaker title]","id":"function:0x100000bbc","kind":"function","name":"-[Speaker title]"},{"address":"0x100000ee8","display_name":"-[Speaker(Diagnostics) diagnosticLabel]","id":"function:0x100000ee8","kind":"function","name":"-[Speaker(Diagnostics) diagnosticLabel]"},{"address":"0x100000f3c","display_name":"-[Speaker(Diagnostics) diagnosticSummary]","id":"function:0x100000f3c","kind":"function","name":"-[Speaker(Diagnostics) diagnosticSummary]"},{"address":"0x100000f20","display_name":"-[Speaker(Diagnostics) diagnosticToken]","id":"function:0x100000f20","kind":"function","name":"-[Speaker(Diagnostics) diagnosticToken]"},{"address":"0x100000000","display_name":"__mh_execute_header","id":"function:0x100000000","kind":"function","name":"__mh_execute_header"},{"address":"0x1000010f0","display_name":"_main","id":"function:0x1000010f0","kind":"function","name":"_main"},{"address":null,"display_name":"_OBJC_CLASS_$_Speaker","id":"symbol:_OBJC_CLASS_$_Speaker","kind":"symbol","name":"_OBJC_CLASS_$_Speaker"},{"address":null,"display_name":"_OBJC_IVAR_$_Greeter._emphasis","id":"symbol:_OBJC_IVAR_$_Greeter._emphasis","kind":"symbol","name":"_OBJC_IVAR_$_Greeter._emphasis"},{"address":null,"display_name":"_OBJC_IVAR_$_Greeter._name","id":"symbol:_OBJC_IVAR_$_Greeter._name","kind":"symbol","name":"_OBJC_IVAR_$_Greeter._name"},{"address":null,"display_name":"_OBJC_IVAR_$_Speaker._prefixSeed","id":"symbol:_OBJC_IVAR_$_Speaker._prefixSeed","kind":"symbol","name":"_OBJC_IVAR_$_Speaker._prefixSeed"},{"address":null,"display_name":"_OBJC_IVAR_$_Speaker._title","id":"symbol:_OBJC_IVAR_$_Speaker._title","kind":"symbol","name":"_OBJC_IVAR_$_Speaker._title"},{"address":null,"display_name":"_OBJC_METACLASS_$_Speaker","id":"symbol:_OBJC_METACLASS_$_Speaker","kind":"symbol","name":"_OBJC_METACLASS_$_Speaker"},{"address":null,"display_name":"__OBJC_$_CLASS_METHODS_Speaker(Diagnostics)","id":"symbol:__OBJC_$_CLASS_METHODS_Speaker(Diagnostics)","kind":"symbol","name":"__OBJC_$_CLASS_METHODS_Speaker(Diagnostics)"},{"address":null,"display_name":"__OBJC_$_INSTANCE_METHODS_Speaker(Diagnostics)","id":"symbol:__OBJC_$_INSTANCE_METHODS_Speaker(Diagnostics)","kind":"symbol","name":"__OBJC_$_INSTANCE_METHODS_Speaker(Diagnostics)"},{"address":null,"display_name":"__OBJC_$_INSTANCE_VARIABLES_Speaker","id":"symbol:__OBJC_$_INSTANCE_VARIABLES_Speaker","kind":"symbol","name":"__OBJC_$_INSTANCE_VARIABLES_Speaker"},{"address":null,"display_name":"__OBJC_$_PROTOCOL_INSTANCE_METHODS_DiagnosticProviding","id":"symbol:__OBJC_$_PROTOCOL_INSTANCE_METHODS_DiagnosticProviding","kind":"symbol","name":"__OBJC_$_PROTOCOL_INSTANCE_METHODS_DiagnosticProviding"},{"address":null,"display_name":"__OBJC_$_PROTOCOL_INSTANCE_METHODS_OPT_DiagnosticProviding","id":"symbol:__OBJC_$_PROTOCOL_INSTANCE_METHODS_OPT_DiagnosticProviding","kind":"symbol","name":"__OBJC_$_PROTOCOL_INSTANCE_METHODS_OPT_DiagnosticProviding"},{"address":null,"display_name":"__OBJC_$_PROTOCOL_METHOD_TYPES_DiagnosticProviding","id":"symbol:__OBJC_$_PROTOCOL_METHOD_TYPES_DiagnosticProviding","kind":"symbol","name":"__OBJC_$_PROTOCOL_METHOD_TYPES_DiagnosticProviding"},{"address":null,"display_name":"__OBJC_$_PROTOCOL_REFS_DiagnosticProviding","id":"symbol:__OBJC_$_PROTOCOL_REFS_DiagnosticProviding","kind":"symbol","name":"__OBJC_$_PROTOCOL_REFS_DiagnosticProviding"},{"address":null,"display_name":"__OBJC_CLASS_PROTOCOLS_$_Speaker(Diagnostics)","id":"symbol:__OBJC_CLASS_PROTOCOLS_$_Speaker(Diagnostics)","kind":"symbol","name":"__OBJC_CLASS_PROTOCOLS_$_Speaker(Diagnostics)"},{"address":null,"display_name":"__OBJC_CLASS_RO_$_Speaker","id":"symbol:__OBJC_CLASS_RO_$_Speaker","kind":"symbol","name":"__OBJC_CLASS_RO_$_Speaker"},{"address":null,"display_name":"__OBJC_LABEL_PROTOCOL_$_DiagnosticProviding","id":"symbol:__OBJC_LABEL_PROTOCOL_$_DiagnosticProviding","kind":"symbol","name":"__OBJC_LABEL_PROTOCOL_$_DiagnosticProviding"},{"address":null,"display_name":"__OBJC_METACLASS_RO_$_Speaker","id":"symbol:__OBJC_METACLASS_RO_$_Speaker","kind":"symbol","name":"__OBJC_METACLASS_RO_$_Speaker"},{"address":null,"display_name":"__OBJC_PROTOCOL_$_DiagnosticProviding","id":"symbol:__OBJC_PROTOCOL_$_DiagnosticProviding","kind":"symbol","name":"__OBJC_PROTOCOL_$_DiagnosticProviding"},{"address":null,"display_name":"_objc_msgSend$diagnosticLabel","id":"symbol:_objc_msgSend$diagnosticLabel","kind":"symbol","name":"_objc_msgSend$diagnosticLabel"},{"address":null,"display_name":"_objc_msgSend$diagnosticSummary","id":"symbol:_objc_msgSend$diagnosticSummary","kind":"symbol","name":"_objc_msgSend$diagnosticSummary"},{"address":null,"display_name":"_objc_msgSend$diagnosticToken","id":"symbol:_objc_msgSend$diagnosticToken","kind":"symbol","name":"_objc_msgSend$diagnosticToken"},{"address":null,"display_name":"_objc_msgSend$emphasis","id":"symbol:_objc_msgSend$emphasis","kind":"symbol","name":"_objc_msgSend$emphasis"},{"address":null,"display_name":"_objc_msgSend$emphasizedGreeting","id":"symbol:_objc_msgSend$emphasizedGreeting","kind":"symbol","name":"_objc_msgSend$emphasizedGreeting"},{"address":null,"display_name":"_objc_msgSend$metricsSummary","id":"symbol:_objc_msgSend$metricsSummary","kind":"symbol","name":"_objc_msgSend$metricsSummary"},{"address":null,"display_name":"_objc_msgSend$name","id":"symbol:_objc_msgSend$name","kind":"symbol","name":"_objc_msgSend$name"},{"address":null,"display_name":"_objc_msgSend$stringWithFormat:","id":"symbol:_objc_msgSend$stringWithFormat:","kind":"symbol","name":"_objc_msgSend$stringWithFormat:"},{"address":null,"display_name":"_objc_msgSend$uppercaseString","id":"symbol:_objc_msgSend$uppercaseString","kind":"symbol","name":"_objc_msgSend$uppercaseString"}],"strings_searchable":true,"truncated":false}
+--- stderr
+===
+$ --format json search <project> hello --kind string --limit 3
+status: 0
+--- stdout
+{"command":"search","count":1,"query":"hello","results":[{"address":"0x1000016e4","display_name":"hello","id":"string:0x1000016e4","kind":"string","name":"hello"}],"strings_searchable":true,"truncated":false}
+--- stderr
+===

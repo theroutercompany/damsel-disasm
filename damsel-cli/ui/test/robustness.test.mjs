@@ -275,6 +275,82 @@ test("request_slot_newer_request_replaces_the_older", async () => {
   assert.equal(slot.isCurrent(held[1].request), false);
 });
 
+// A place chosen in the listing that is already drawn supersedes a decode
+// still on its way: drop(phase) ends such a request without a word, so that
+// the answer of the decode cannot replace the listing afterwards.
+test("request_slot_drops_a_decode_in_flight_without_a_word", async () => {
+  const { createRequestSlot } = await loadApp();
+  const phases = [];
+  const slot = createRequestSlot((phase) => phases.push(phase));
+  const held = [];
+  const hold = (request) => new Promise((resolve) => held.push({ request, resolve }));
+
+  // Nothing in flight: nothing to drop.
+  assert.equal(slot.drop("decoding"), false);
+  assert.deepEqual(phases, []);
+
+  const decode = slot.run("decoding", hold);
+  assert.equal(slot.drop("decoding"), true);
+  assert.equal(held[0].request.signal.aborted, true);
+  // The request no longer counts as the one the page waits for, so the
+  // code that shows "Decode cancelled" (it asks isCurrent) stays quiet.
+  assert.equal(slot.isCurrent(held[0].request), false);
+  assert.deepEqual(phases, ["decoding", "idle"]);
+  // It ends late: no second "idle".
+  held[0].resolve(null);
+  assert.equal(await decode, null);
+  assert.deepEqual(phases, ["decoding", "idle"]);
+  // Dropped twice: the second time there is nothing.
+  assert.equal(slot.drop("decoding"), false);
+});
+
+test("request_slot_drop_leaves_an_upload_and_a_newer_decode_alone", async () => {
+  const { createRequestSlot } = await loadApp();
+  const phases = [];
+  const slot = createRequestSlot((phase) => phases.push(phase));
+  const held = [];
+  const hold = (request) => new Promise((resolve) => held.push({ request, resolve }));
+
+  // An upload is not a decode: choosing a row does not stop it.
+  const upload = slot.run("uploading", hold);
+  assert.equal(slot.drop("decoding"), false);
+  assert.equal(held[0].request.signal.aborted, false);
+  assert.equal(slot.isCurrent(held[0].request), true);
+  assert.deepEqual(phases, ["uploading"]);
+  slot.cancel();
+  held[0].resolve(null);
+  await upload;
+
+  // A decode dropped, then a new one started: the older one ending late
+  // does not put the page to idle under the newer one.
+  phases.length = 0;
+  held.length = 0;
+  const older = slot.run("decoding", hold);
+  slot.drop("decoding");
+  const newer = slot.run("decoding", hold);
+  held[0].resolve(null);
+  await older;
+  assert.equal(slot.isCurrent(held[1].request), true);
+  assert.deepEqual(phases, ["decoding", "idle", "decoding"]);
+  held[1].resolve("answer");
+  assert.equal(await newer, "answer");
+  assert.deepEqual(phases, ["decoding", "idle", "decoding", "idle"]);
+});
+
+// Every way to a row of the listing goes through selectInstruction: the
+// keys, the click, the go-to box and the strip. The drop is made there, so
+// that none of them can be overridden by an earlier, slower decode.
+test("a_row_chosen_in_the_listing_drops_the_decode_in_flight", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const script = await readFile(new URL("../app.js", import.meta.url), "utf8");
+  const start = script.indexOf("function selectInstruction(index) {");
+  assert.ok(start >= 0, "selectInstruction is in app.js");
+  const body = script.slice(start, script.indexOf("\n}\n", start));
+  assert.match(body, /requests\.drop\("decoding"\)/);
+  // It acts before the row is drawn as the place.
+  assert.ok(body.indexOf("requests.drop") < body.indexOf("renderDisasm()"));
+});
+
 // The first three causes carry the server's real answers for an x86_64
 // Mach-O, a truncated Mach-O and an empty file; `load_error` is the
 // server's code for any other load failure.
