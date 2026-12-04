@@ -1,6 +1,6 @@
 use super::common::{
-    AnalysisProjectMetaShim, CliRunError, analyzer_version, map_store_error, project_json,
-    resolve_project_dir,
+    AnalysisProjectMetaShim, CliRunError, OrphanIndexCleanup, analyzer_version, holds_no_store,
+    map_store_error, project_json, resolve_project_dir,
 };
 use crate::output;
 use clap::Args;
@@ -29,6 +29,14 @@ pub(crate) fn handle_index(
 
     let IndexArgs { project, force } = args;
     let project_dir = resolve_project_dir(&project)?;
+    // An `analyze --refresh` or `batch` beside this command can delete the
+    // store once it is open here. The index would then be built into a
+    // directory that holds no project, where it has no store to belong to.
+    // Declared before the store and the index, so it runs after both are
+    // closed, on every way out: it removes the index files if the store is
+    // gone or empty by then, and nothing otherwise. Armed only once the
+    // store has opened: before that, this command has written nothing.
+    let mut cleanup = OrphanIndexCleanup::idle(&project_dir);
     let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
     let store = open_store(
         &project_dir.join("project.db"),
@@ -36,6 +44,7 @@ pub(crate) fn handle_index(
         &meta_for_open,
     )
     .map_err(map_store_error)?;
+    cleanup.arm();
 
     // Rows of the index's function table. They are counted as rows: a
     // layout that keys functions by source may hold one per source.
@@ -75,6 +84,13 @@ pub(crate) fn handle_index(
             std::fs::metadata(name).map_or(0, |meta| meta.len())
         })
         .sum::<u64>();
+    if holds_no_store(&project_dir) {
+        // The same answer as for a project that was gone at the start.
+        return Err(CliRunError::command(
+            "project_not_found",
+            format!("no project database found for `{}`", project.display()),
+        ));
+    }
     let status = match status {
         NavStatus::Fresh => "fresh",
         NavStatus::Rebuilt => "rebuilt",

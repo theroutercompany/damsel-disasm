@@ -433,6 +433,7 @@ test("restore_state_try_catch", async () => {
     density: "compact",
     hex: true,
     pseudocode: true,
+    minimap: false,
   };
   saveSettings(storage, settings);
   assert.deepEqual(loadSettings(storage), settings);

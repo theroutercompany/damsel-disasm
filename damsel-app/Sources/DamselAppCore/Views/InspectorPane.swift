@@ -104,7 +104,7 @@ struct InspectorPane: View {
     private func instructionSection(_ instruction: InstructionRow) -> some View {
         InspectorSection(title: "Instruction") {
             DetailRow("Address", addressCase.address(instruction.address))
-            DetailRow("Opcode", DamselFormat.address(instruction.opcode))
+            DetailRow("Opcode", instruction.opcodeText)
             DetailRow("Rendered", instruction.rendered)
         }
     }

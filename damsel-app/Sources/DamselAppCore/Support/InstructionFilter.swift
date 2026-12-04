@@ -16,7 +16,7 @@ public enum InstructionFilter {
             instruction.rendered,
             instruction.mnemonic,
             DamselFormat.address(instruction.address),
-            DamselFormat.address(instruction.opcode),
+            instruction.opcodeText,
         ]
 
         fields.append(contentsOf: instruction.operands ?? [])

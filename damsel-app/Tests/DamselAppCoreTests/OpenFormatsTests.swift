@@ -177,6 +177,64 @@ final class OpenFormatsTests: XCTestCase {
         XCTAssertNil(uploadedFilePath)
     }
 
+    // MARK: - Instruction bytes
+
+    /// An x86_64 row has no instruction word: its `opcode` is 0. The
+    /// listing, the Inspector, Copy Row and the filter show the bytes
+    /// that the server sends with the row instead, and Copy As has them.
+    func testX86RowShowsItsBytes() throws {
+        let rows = try ElfClient.listing().instructions
+
+        XCTAssertEqual(rows.map(\.size), [5, 10])
+        XCTAssertEqual(rows.first?.bytes, [0xe8, 0xdb, 0xfd, 0xff, 0xff])
+        XCTAssertEqual(rows.map(\.opcodeText), ["e8 db fd ff ff", "66 2e 0f 1f 84 00 00 00 00 00"])
+        XCTAssertEqual(DamselFormat.instructionRow(rows[0]), "0x1480  e8 db fd ff ff  call 0x1260")
+        XCTAssertTrue(InstructionFilter.matches(rows[0], query: "db fd"))
+        XCTAssertEqual(
+            CopyFormatter.text(.hexBytes, rows: rows, architecture: "x86_64"),
+            "e8 db fd ff ff\n66 2e 0f 1f 84 00 00 00 00 00"
+        )
+        XCTAssertEqual(
+            CopyFormatter.text(.pythonBytes, rows: [rows[0]], architecture: "x86_64"),
+            "b\"\\xe8\\xdb\\xfd\\xff\\xff\""
+        )
+    }
+
+    /// A row without `bytes` (a server from before them) keeps the word,
+    /// and `bytes` that are not hex pairs are ignored.
+    func testRowWithoutUsableBytesShowsItsWord() throws {
+        let json = """
+        [{"address": "0x1480", "size": 5, "opcode": 0, "mnemonic": "call", "rendered": "call 0x1260"},
+         {"address": "0x1485", "opcode": 0, "bytes": "e8d", "mnemonic": "nop", "rendered": "nop"}]
+        """
+        let rows = try JSONDecoder().decode([InstructionRow].self, from: Data(json.utf8))
+
+        XCTAssertEqual(rows.map(\.size), [5, nil])
+        XCTAssertEqual(rows.map(\.bytes), [nil, nil])
+        XCTAssertEqual(rows.map(\.opcodeText), ["0x0", "0x0"])
+        XCTAssertNil(CopyFormatter.text(.hexBytes, rows: rows, architecture: "x86_64"))
+    }
+
+    /// Show in Hex marks the whole last row of an x86_64 listing: its
+    /// `size`, where there is no next row to measure against.
+    @MainActor
+    func testShowInHexMarksTheSizeOfTheLastX86Row() async throws {
+        let directory = try Self.makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let fileURL = directory.appendingPathComponent("true")
+        try Data(Self.elfHeader(elfClass: 2)).write(to: fileURL)
+        let store = WorkbenchStore(client: try ElfClient(), validatesLocalFiles: true)
+        await store.loadFile(fileURL)
+        let rows = try XCTUnwrap(store.disassembly?.instructions)
+        XCTAssertEqual(rows.count, 2)
+
+        await store.showInHex(rows[1])
+        XCTAssertEqual(store.hexHighlight, 0x1485..<0x148F)
+        await store.showInHex(rows[0])
+        XCTAssertEqual(store.hexHighlight, 0x1480..<0x1485)
+    }
+
     // MARK: - Wording
 
     /// An ELF section has no segment: the palette says "Section", not a
@@ -264,7 +322,7 @@ private actor ElfClient: WorkbenchAPIClient {
          "window_end": null, "bytes_len": 15, "decoded_bytes": 15,
          "instruction_count": 2, "stop_reason": "InstructionLimitReached",
          "instructions": [
-          {"address": "0x1480", "size": 5, "opcode": 0, "mnemonic": "call",
+          {"address": "0x1480", "size": 5, "opcode": 0, "bytes": "e8dbfdffff", "mnemonic": "call",
            "operands": ["0x1260"],
            "structured_operands": [{"type": "label", "display": "0x1260",
                                     "target": "0x1260", "target_hex": "0x1260"}],
@@ -272,7 +330,7 @@ private actor ElfClient: WorkbenchAPIClient {
            "references": [{"type": "call", "target": "0x1260"}],
            "annotations": [{"type": "note", "value": "range start"}],
            "recovered_values": [], "labels": []},
-          {"address": "0x1485", "size": 10, "opcode": 0, "mnemonic": "nop",
+          {"address": "0x1485", "size": 10, "opcode": 0, "bytes": "662e0f1f840000000000", "mnemonic": "nop",
            "operands": ["[rax, rax]"],
            "structured_operands": [{"type": "memory", "display": "[rax, rax]",
                                     "base": "rax", "index": "rax", "index_modifier": null,
