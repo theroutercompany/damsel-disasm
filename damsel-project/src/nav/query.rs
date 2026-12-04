@@ -3,8 +3,8 @@
 //! is in the list.
 
 use super::{Nav, address_of, key_of};
-use crate::store::StoreError;
 use crate::annotations::AnnotationKind;
+use crate::store::StoreError;
 use rusqlite::{OptionalExtension, Row, ToSql, params};
 
 /// One function of the project.
@@ -705,9 +705,8 @@ impl Nav {
             "SELECT DISTINCT object FROM nav_annotation
              WHERE object >= 'function:' AND object < 'function;' AND kind = ?1",
         )?;
-        let rows = statement.query_map([AnnotationKind::Rename.as_str()], |r| {
-            r.get::<_, String>(0)
-        })?;
+        let rows =
+            statement.query_map([AnnotationKind::Rename.as_str()], |r| r.get::<_, String>(0))?;
         let mut addresses = std::collections::BTreeSet::new();
         for object in rows {
             if let Some(address) = object?
