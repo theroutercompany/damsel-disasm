@@ -170,7 +170,7 @@ public enum KeymapRules {
             return "Tab without Command or Control moves the keyboard focus."
         case "\u{1b}":
             return "Escape without Command or Control closes the palette and cancels a recording."
-        case "\u{7f}":
+        case "\u{8}", "\u{7f}":
             return "Delete without Command or Control deletes typed text."
         case " ":
             return "Space without Command or Control is typed into the text fields."
@@ -191,7 +191,7 @@ public enum KeymapCodec {
         ("tab", "\t"),
         ("space", " "),
         ("escape", "\u{1b}"),
-        ("delete", "\u{7f}"),
+        ("delete", "\u{8}"),
         ("plus", "+"),
         ("up", KeymapRules.upArrow),
         ("down", KeymapRules.downArrow),
@@ -281,7 +281,7 @@ public enum KeyRecording {
     }
 
     /// The key as a menu item takes it: one character, a letter in small
-    /// case. Enter is Return, Backspace is Delete. Nil for no character,
+    /// case. Enter is Return, and the Delete key is Backspace. Nil for no character,
     /// several, a control character, or a function key other than an
     /// arrow.
     static func normalizedKey(_ characters: String) -> String? {
@@ -293,7 +293,9 @@ public enum KeyRecording {
         case 0x03, 0x0d:
             return "\r"
         case 0x08, 0x7f:
-            return "\u{7f}"
+            // The Delete key arrives as 0x7F. A menu item takes 0x08
+            // for it; 0x7F there is Forward Delete.
+            return "\u{8}"
         case 0x09:
             return "\t"
         case 0x1b:
