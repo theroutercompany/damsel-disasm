@@ -32,9 +32,45 @@ use super::state::{
 };
 use super::text::escape_cell;
 
-/// The narrowest screen, in cells, on which the default code view is the
-/// split view; narrower screens get the disassembly.
-pub const SPLIT_MIN_WIDTH: u16 = 100;
+/// The width, in cells, from which the screen has a side pane (the
+/// navigator) of [`SIDE_PANE_WIDTH`] cells beside the centre pane.
+pub const NARROW_LAYOUT_BELOW: u16 = 100;
+/// The width from which the screen also has a right pane of
+/// [`RIGHT_PANE_WIDTH`] cells.
+pub const WIDE_LAYOUT_FROM: u16 = 160;
+/// The width of the navigator pane in the medium layout.
+pub const SIDE_PANE_WIDTH: u16 = 32;
+/// The width of the navigator and the right pane together in the wide layout.
+pub const RIGHT_PANE_WIDTH: u16 = 76;
+/// The default code view is the split view when the centre pane is this wide.
+pub const SPLIT_MIN_CENTRE: u16 = 80;
+/// The default code view is the split view when the body is this tall.
+pub const SPLIT_MIN_BODY: usize = 36;
+
+/// The code view that opens by default: the split view when the centre pane
+/// has [`SPLIT_MIN_CENTRE`] columns or more or the body (the height less the
+/// rows that are not list rows) has [`SPLIT_MIN_BODY`] rows or more, else the
+/// disassembly.
+///
+/// The centre pane is the whole width below [`NARROW_LAYOUT_BELOW`], the
+/// width less [`SIDE_PANE_WIDTH`] from there to [`WIDE_LAYOUT_FROM`], and the
+/// width less [`RIGHT_PANE_WIDTH`] from there. The layout change that draws
+/// the panes will own this function.
+pub fn default_code_view(size: (u16, u16)) -> ViewKind {
+    let width = size.0;
+    let centre = if width < NARROW_LAYOUT_BELOW {
+        width
+    } else if width < WIDE_LAYOUT_FROM {
+        width - SIDE_PANE_WIDTH
+    } else {
+        width - RIGHT_PANE_WIDTH
+    };
+    if centre >= SPLIT_MIN_CENTRE || visible_rows(size) >= SPLIT_MIN_BODY {
+        ViewKind::Split
+    } else {
+        ViewKind::Disasm
+    }
+}
 
 /// Apply one event to the state and return what the front end has to do.
 pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
@@ -44,6 +80,9 @@ pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
             state.status = None;
             run_command(state, &mut fx, command);
         }
+        // While the help page is open the input line is hidden: it gets
+        // neither text nor editing steps.
+        Event::Edit(_) | Event::Text(_) if state.help => {}
         Event::Edit(action) => edit(state, &mut fx, action),
         Event::Text(typed) => {
             if let Some(line) = state.active_line_mut() {
@@ -81,8 +120,28 @@ fn bound(text: &str) -> String {
     text[..end].to_string()
 }
 
+/// `text` without a last escape (`\xNN`, `\u{N}`) that is cut short.
+fn without_cut_escape(text: &str) -> &str {
+    let start = text.len().saturating_sub(12);
+    let start = (start..=text.len())
+        .find(|i| text.is_char_boundary(*i))
+        .unwrap_or(text.len());
+    let Some(slash) = text[start..].rfind('\\').map(|i| start + i) else {
+        return text;
+    };
+    let tail = &text[slash..];
+    let cut = match tail.as_bytes().get(1) {
+        None => true,
+        Some(b'x') => tail.len() < 4,
+        Some(b'u') => !tail.contains('}'),
+        Some(_) => false,
+    };
+    if cut { &text[..slash] } else { text }
+}
+
 fn set_status(state: &mut State, severity: Severity, text: &str) {
-    let text = bound(&escape_cell(&bound(text)));
+    let escaped = bound(&escape_cell(&bound(text)));
+    let text = without_cut_escape(&escaped).to_string();
     state.status = Some(Status { severity, text });
 }
 
@@ -107,14 +166,6 @@ fn list_of(view: ViewKind) -> Option<ListKind> {
         ViewKind::Strings => Some(ListKind::Strings),
         ViewKind::Xrefs => Some(ListKind::Xrefs),
         _ => None,
-    }
-}
-
-fn default_code_view(size: (u16, u16)) -> ViewKind {
-    if size.0 >= SPLIT_MIN_WIDTH {
-        ViewKind::Split
-    } else {
-        ViewKind::Disasm
     }
 }
 
@@ -197,7 +248,10 @@ fn fetch_page(state: &mut State, fx: &mut Vec<Effect>, list: ListKind, fetch: Fe
         }),
     };
     if let Some(request) = request {
-        on_list!(state, list, l => l.loading = Some(fetch));
+        on_list!(state, list, l => {
+            l.loading = Some(fetch);
+            l.asked = size;
+        });
         issue(state, fx, request);
     }
 }
@@ -263,8 +317,11 @@ fn answer(state: &mut State, fx: &mut Vec<Effect>, generation: u64, response: Re
         return;
     }
     state.pending.remove(&kind);
-    match response {
-        Response::Resolved(place) => jump_to_place(state, place),
+    let proceed = match response {
+        Response::Resolved(place) => {
+            jump_to_place(state, place);
+            true
+        }
         Response::Functions(page) => received(
             state,
             fx,
@@ -290,11 +347,18 @@ fn answer(state: &mut State, fx: &mut Vec<Effect>, generation: u64, response: Re
             page.exhausted,
         ),
         Response::Count { list, count } => {
-            on_list!(state, list, l => l.total = Total::Exact(count));
+            // A count below the rows that are loaded cannot be right.
+            on_list!(state, list, l => {
+                if count >= l.len() as u64 {
+                    l.total = Total::Exact(count);
+                }
+            });
             return;
         }
+    };
+    if proceed {
+        ensure(state, fx);
     }
-    ensure(state, fx);
 }
 
 fn received<R: ListRow>(
@@ -304,12 +368,18 @@ fn received<R: ListRow>(
     pick: fn(&mut State) -> &mut ListState<R>,
     rows: Vec<R>,
     exhausted: bool,
-) {
+) -> bool {
+    let size = page_size(state.size);
     let l = pick(state);
     let Some(fetch) = l.loading.take() else {
-        return;
+        return false;
     };
-    l.receive(fetch, rows, exhausted);
+    let had_reselect = l.reselect.is_some();
+    if !l.receive(fetch, rows, exhausted, size) {
+        // The page would have cut the selected row: it is asked for again
+        // when the selection comes near that end.
+        return false;
+    }
     let total = l.total;
     let anchor = l.anchor;
     let query = l.query.clone();
@@ -325,6 +395,58 @@ fn received<R: ListRow>(
                 target: anchor,
             },
         );
+    }
+    if list_of(state.history.current().view) == Some(list) {
+        if fetch == Fetch::Reset && !had_reselect {
+            select_place_row(state, list);
+        }
+        sync_place(state, list);
+    }
+    true
+}
+
+/// Select the row the place is at, if the window holds it.
+fn select_place_row(state: &mut State, list: ListKind) {
+    let address = state.history.current().address;
+    match list {
+        ListKind::Functions => {
+            let key = state
+                .functions
+                .rows()
+                .find(|row| row.address == address)
+                .map(|row| row.key());
+            if key.is_some() {
+                state.functions.selected = key;
+            }
+        }
+        ListKind::Strings => {
+            let key = state
+                .strings
+                .rows()
+                .find(|row| row.address == address)
+                .map(|row| row.key());
+            if key.is_some() {
+                state.strings.selected = key;
+            }
+        }
+        ListKind::Xrefs => {}
+    }
+}
+
+/// The cursor of the place follows the selected row of a list view.
+fn sync_place(state: &mut State, list: ListKind) {
+    match list {
+        ListKind::Functions => {
+            if let Some(address) = state.functions.selected_row().map(|row| row.address) {
+                state.history.replace_current(Some(address), address);
+            }
+        }
+        ListKind::Strings => {
+            if let Some(address) = state.strings.selected_row().map(|row| row.address) {
+                state.history.replace_current(None, address);
+            }
+        }
+        ListKind::Xrefs => {}
     }
 }
 
@@ -582,7 +704,13 @@ fn step_history(state: &mut State, fx: &mut Vec<Effect>, back: bool) {
         state.history.forward().map(|_| ())
     };
     match moved {
-        Ok(()) => ensure(state, fx),
+        Ok(()) => {
+            // The place wins: the row it names is selected when it is loaded.
+            if let Some(list) = list_of(state.history.current().view) {
+                select_place_row(state, list);
+            }
+            ensure(state, fx);
+        }
         Err(edge) => set_status(state, Severity::Info, &edge.to_string()),
     }
 }
@@ -656,23 +784,14 @@ fn step(state: &mut State, fx: &mut Vec<Effect>, mv: Move) {
     };
     let fetch = on_list!(state, list, l => move_selection(l, mv));
     if let Some(fetch) = fetch {
-        fetch_page(state, fx, list, fetch);
+        // Pressed again while that page is on its way: nothing new to ask.
+        let pending = on_list!(state, list, l => l.loading == Some(fetch));
+        if !pending {
+            fetch_page(state, fx, list, fetch);
+        }
         return;
     }
-    // The cursor of the place follows the selected row.
-    match list {
-        ListKind::Functions => {
-            if let Some(address) = state.functions.selected_row().map(|row| row.address) {
-                state.history.replace_current(Some(address), address);
-            }
-        }
-        ListKind::Strings => {
-            if let Some(address) = state.strings.selected_row().map(|row| row.address) {
-                state.history.replace_current(None, address);
-            }
-        }
-        ListKind::Xrefs => {}
-    }
+    sync_place(state, list);
     ensure(state, fx);
 }
 

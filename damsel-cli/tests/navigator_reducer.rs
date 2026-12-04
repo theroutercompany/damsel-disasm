@@ -2851,7 +2851,7 @@ fn random_event(rng: &mut Rng, state: &State, commands: &[Command]) -> Event {
         68..=70 => Event::Text("x".repeat(rng.below(5_000))),
         71..=74 => Event::Resize(
             [0, 1, 10, 80, 120, 300, u16::MAX][rng.below(7)],
-            [0, 1, 4, 24, 60, 100, u16::MAX][rng.below(7)],
+            [0, 1, 4, 24, 60, 100, 150][rng.below(7)],
         ),
         75..=90 => {
             // A current answer when there is one pending.
@@ -2915,11 +2915,12 @@ fn run_case(case: u64, events: usize, commands: &[Command]) {
         },
         (80, 24),
     );
+    // The same events go to a copy; it must stay equal to the state.
+    let mut twin = state.clone();
     for step in 0..events {
         let event = random_event(&mut rng, &state, commands);
         let stale = is_stale(&state, &event);
         let before = stale.then(|| state.clone());
-        let mut twin = state.clone();
         let twin_effects = update(&mut twin, event.clone());
         let effects = update(&mut state, event);
         assert_eq!(

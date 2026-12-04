@@ -127,6 +127,19 @@ impl Request {
 }
 
 /// The rows a worker found for a page request.
+///
+/// What the navigator expects of the worker:
+///
+/// * at most as many rows as the request asked for (`size`);
+/// * a full page, unless the end of the list was reached in the direction of
+///   the request (`exhausted`);
+/// * the rows in list order, the first one the next row after (or the last
+///   one the row before) the key the request names;
+/// * no row whose key the window already holds.
+///
+/// The navigator defends itself anyway: it keeps at most the rows asked for
+/// and drops rows whose key it holds, so that a worker that breaks a rule
+/// cannot make the window grow without bound or hold a key twice.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Page<T> {
     /// The rows, in list order.

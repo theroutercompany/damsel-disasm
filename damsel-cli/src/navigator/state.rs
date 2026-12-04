@@ -6,7 +6,7 @@
 //! [`update`](super::reducer::update); a test may build a state by setting
 //! fields, but no other code should.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use damsel_project::nav::{FunctionCursor, NavFunction, NavString, NavXref, XrefCursor};
 
@@ -15,8 +15,13 @@ use super::effect::RequestKind;
 use super::keymap::Mode;
 use super::location::{HISTORY_CAP, History, Location};
 
-/// The most pages a list keeps loaded.
-pub const MAX_PAGES: usize = 3;
+/// The window of a list keeps at least this many pages of rows: whole pages
+/// are cut from the far side only while the rows that stay are at least
+/// this many times the page size.
+pub const WINDOW_PAGES: usize = 3;
+
+/// The most rows a page request asks for.
+pub const MAX_PAGE_SIZE: usize = 2_000;
 
 /// The fewest rows a page request asks for.
 pub const MIN_PAGE_SIZE: usize = 100;
@@ -40,10 +45,12 @@ pub fn visible_rows(size: (u16, u16)) -> usize {
     usize::from(size.1).saturating_sub(CHROME_ROWS)
 }
 
-/// How many rows a page request asks for: twice the visible rows, and at
-/// least [`MIN_PAGE_SIZE`].
+/// How many rows a page request asks for: twice the visible rows, at least
+/// [`MIN_PAGE_SIZE`] and at most [`MAX_PAGE_SIZE`].
 pub fn page_size(size: (u16, u16)) -> usize {
-    visible_rows(size).saturating_mul(2).max(MIN_PAGE_SIZE)
+    visible_rows(size)
+        .saturating_mul(2)
+        .clamp(MIN_PAGE_SIZE, MAX_PAGE_SIZE)
 }
 
 /// The key of a string row: its address and encoding.
@@ -52,10 +59,15 @@ pub type StringKey = (u64, String);
 /// A row of a list. The key names the row whatever its position is.
 pub trait ListRow: Clone + std::fmt::Debug + PartialEq + Eq {
     /// What names a row.
-    type Key: Clone + std::fmt::Debug + PartialEq + Eq;
+    type Key: Clone + std::fmt::Debug + Ord;
 
     /// The key of this row.
     fn key(&self) -> Self::Key;
+
+    /// Whether the key of this row is `key`.
+    fn has_key(&self, key: &Self::Key) -> bool {
+        self.key() == *key
+    }
 }
 
 impl ListRow for NavFunction {
@@ -71,6 +83,10 @@ impl ListRow for NavString {
 
     fn key(&self) -> StringKey {
         (self.address, self.encoding.clone())
+    }
+
+    fn has_key(&self, key: &StringKey) -> bool {
+        self.address == key.0 && self.encoding == key.1
     }
 }
 
@@ -137,7 +153,7 @@ pub enum Fetch {
     Before,
 }
 
-/// One list: a window of at most [`MAX_PAGES`] pages of a longer list.
+/// One list: a window of pages of a longer list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListState<R: ListRow> {
     /// What the list shows.
@@ -157,6 +173,8 @@ pub struct ListState<R: ListRow> {
     pub total: Total,
     /// The page that is on its way, if any.
     pub loading: Option<Fetch>,
+    /// How many rows the page that is on its way was asked for.
+    pub asked: usize,
     /// For the cross-references, the address they go to.
     pub anchor: Option<u64>,
 }
@@ -173,6 +191,7 @@ impl<R: ListRow> ListState<R> {
             reselect: None,
             total: Total::Unknown,
             loading: None,
+            asked: 0,
             anchor: None,
         }
     }
@@ -197,7 +216,7 @@ impl<R: ListRow> ListState<R> {
 
     /// The position of the row with this key in the window.
     pub fn index_of(&self, key: &R::Key) -> Option<usize> {
-        self.rows().position(|row| row.key() == *key)
+        self.rows().position(|row| row.has_key(key))
     }
 
     /// The position of the selected row in the window.
@@ -208,12 +227,12 @@ impl<R: ListRow> ListState<R> {
     /// The selected row.
     pub fn selected_row(&self) -> Option<&R> {
         let key = self.selected.as_ref()?;
-        self.rows().find(|row| row.key() == *key)
+        self.rows().find(|row| row.has_key(key))
     }
 
     /// Select the row at this position of the window; a position past the
     /// end selects the last row. Nothing happens in an empty window.
-    pub fn select_index(&mut self, index: usize) {
+    pub(crate) fn select_index(&mut self, index: usize) {
         let len = self.len();
         if len == 0 {
             return;
@@ -225,7 +244,7 @@ impl<R: ListRow> ListState<R> {
     }
 
     /// Empty the window for a new query, remembering the selected key.
-    pub fn clear_for_query(&mut self) {
+    pub(crate) fn clear_for_query(&mut self) {
         self.reselect = self.selected.take().or(self.reselect.take());
         self.pages.clear();
         self.at_start = false;
@@ -234,10 +253,46 @@ impl<R: ListRow> ListState<R> {
         self.loading = None;
     }
 
-    /// Add a page that arrived for `fetch`; see [`Fetch`].
-    pub fn receive(&mut self, fetch: Fetch, rows: Vec<R>, exhausted: bool) {
+    /// The rows of an arriving page that the window can take: at most the
+    /// rows asked for, and none whose key the window (or the page itself)
+    /// already holds.
+    fn fresh(&self, mut rows: Vec<R>, fetch: Fetch) -> Vec<R> {
+        if self.asked > 0 {
+            rows.truncate(self.asked);
+        }
+        let replaces = matches!(fetch, Fetch::Reset | Fetch::Top | Fetch::Bottom);
+        let mut known: BTreeSet<R::Key> = if replaces {
+            BTreeSet::new()
+        } else {
+            self.rows().map(R::key).collect()
+        };
+        rows.into_iter()
+            .filter(|row| known.insert(row.key()))
+            .collect()
+    }
+
+    /// The position of the page that holds the selected row.
+    fn selected_page(&self) -> Option<usize> {
+        let key = self.selected.as_ref()?;
+        self.pages
+            .iter()
+            .position(|page| page.iter().any(|row| row.has_key(key)))
+    }
+
+    /// Add a page that arrived for `fetch`, see [`Fetch`]. `size` is the
+    /// current page size. `false` when the page was not added, because
+    /// cutting the far side would remove the selected row: the selection
+    /// keeps its row and the window stays as it was.
+    pub(crate) fn receive(
+        &mut self,
+        fetch: Fetch,
+        rows: Vec<R>,
+        exhausted: bool,
+        size: usize,
+    ) -> bool {
+        let rows = self.fresh(rows, fetch);
         let exhausted = exhausted || rows.is_empty();
-        let mut prefer_first = true;
+        let keep = WINDOW_PAGES.saturating_mul(size);
         match fetch {
             Fetch::Reset | Fetch::Top | Fetch::Bottom => {
                 self.pages.clear();
@@ -263,35 +318,62 @@ impl<R: ListRow> ListState<R> {
                 };
             }
             Fetch::After => {
+                let mut lens: Vec<usize> = self.pages.iter().map(Vec::len).collect();
+                if !rows.is_empty() {
+                    lens.push(rows.len());
+                }
+                let mut remaining: usize = lens.iter().sum();
+                let mut cut = 0;
+                while cut + 1 < lens.len() && remaining.saturating_sub(lens[cut]) >= keep {
+                    remaining -= lens[cut];
+                    cut += 1;
+                }
+                if self.selected_page().is_some_and(|page| page < cut) {
+                    return false;
+                }
                 if !rows.is_empty() {
                     self.pages.push(rows);
                 }
                 self.at_end = exhausted;
-                while self.pages.len() > MAX_PAGES {
-                    self.pages.remove(0);
+                if cut > 0 {
+                    self.pages.drain(..cut);
                     self.at_start = false;
                 }
             }
             Fetch::Before => {
-                if !rows.is_empty() {
+                let added = usize::from(!rows.is_empty());
+                let mut lens: Vec<usize> = self.pages.iter().map(Vec::len).collect();
+                if added == 1 {
+                    lens.insert(0, rows.len());
+                }
+                let mut remaining: usize = lens.iter().sum();
+                let mut cut = 0;
+                while cut + 1 < lens.len()
+                    && remaining.saturating_sub(lens[lens.len() - 1 - cut]) >= keep
+                {
+                    remaining -= lens[lens.len() - 1 - cut];
+                    cut += 1;
+                }
+                let kept_pages = lens.len() - cut;
+                if self
+                    .selected_page()
+                    .is_some_and(|page| page + added >= kept_pages)
+                {
+                    return false;
+                }
+                if added == 1 {
                     self.pages.insert(0, rows);
                 }
                 self.at_start = exhausted;
-                while self.pages.len() > MAX_PAGES {
-                    self.pages.pop();
+                if cut > 0 {
+                    self.pages.truncate(kept_pages);
                     self.at_end = false;
-                    prefer_first = false;
                 }
             }
         }
-        // A selection in the part that was cut moves to the nearest row.
         if self.selected_index().is_none() && self.selected.is_some() {
-            let key = if prefer_first {
-                self.rows().next().map(R::key)
-            } else {
-                self.rows().next_back().map(R::key)
-            };
-            self.selected = key;
+            let first = self.rows().next().map(R::key);
+            self.selected = first;
         }
         let len = self.len() as u64;
         self.total = if self.at_start && self.at_end {
@@ -303,6 +385,7 @@ impl<R: ListRow> ListState<R> {
                 Total::Unknown => Total::AtLeast(len),
             }
         };
+        true
     }
 }
 
@@ -360,11 +443,17 @@ impl TextLine {
         self.text.len() <= MAX_LINE_BYTES && self.text.is_char_boundary(self.cursor)
     }
 
-    /// Insert text at the cursor. Control characters (line breaks and tabs
-    /// included) are left out, and so is every character from the first one
-    /// that does not fit under the line limit.
+    /// Insert text at the cursor. A tab, a line break and a line or
+    /// paragraph separator each become one blank, other control characters
+    /// are left out, and so is every character from the first one that does
+    /// not fit under the line limit.
     pub(crate) fn insert(&mut self, typed: &str) {
-        for c in typed.chars().filter(|c| !c.is_control()) {
+        let blank = |c: char| matches!(c, '\t' | '\n' | '\r' | '\u{2028}' | '\u{2029}');
+        for c in typed.chars().filter_map(|c| match c {
+            c if blank(c) => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        }) {
             if self.text.len().saturating_add(c.len_utf8()) > MAX_LINE_BYTES {
                 break;
             }
@@ -603,8 +692,8 @@ fn check_list<R: ListRow>(
     list: &ListState<R>,
     state: &State,
 ) -> Result<(), String> {
-    if list.pages.len() > MAX_PAGES {
-        return Err(format!("{name}: {} pages", list.pages.len()));
+    if list.len() > (WINDOW_PAGES + 1) * MAX_PAGE_SIZE {
+        return Err(format!("{name}: {} rows in the window", list.len()));
     }
     if list.pages.iter().any(Vec::is_empty) {
         return Err(format!("{name}: an empty page"));
