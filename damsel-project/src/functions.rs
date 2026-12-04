@@ -370,10 +370,12 @@ impl FactState {
 ///   for a project that does not change during the request.
 /// - An index that is missing or does not match the project at
 ///   [`FunctionLookup::open`] makes the lookups read the facts. So does an
-///   index that matches and then fails a read (it lost a table, say): the
-///   lookup that met the error, and every later one, answers from the
-///   facts, which are read once. Only an error of the facts themselves is
-///   returned.
+///   index that matches and then fails a read (it lost a table, say): an
+///   error raised inside an index-backed read, including a narrow read of
+///   the facts made as part of it, makes the lookup stop using the index;
+///   that lookup and every later one answer from the whole facts, which
+///   are read once. An error is returned only when the read of the whole
+///   facts fails.
 /// - Facts written without an event leave the index fresh: the freshness
 ///   key of the index is the project's event state, so such facts are not
 ///   seen by an indexed lookup until the index is built again. No damsel
@@ -411,9 +413,11 @@ impl<'a> FunctionLookup<'a> {
     }
 
     /// Run `read` on the index and give its answer; None where the lookup
-    /// is to read the facts: there is no index, or it was given up, or
-    /// `read` failed, which gives it up. Every lookup reads the index
-    /// through here, so that none returns an error of the index.
+    /// is to read the whole facts: there is no index, or it was given up,
+    /// or `read` failed, which gives it up. `read` fails on an error of
+    /// the index and also on one of a narrow read of the facts made inside
+    /// it. Every lookup reads the index through here, so that none returns
+    /// an error of such a read: only the read of the whole facts does.
     fn indexed<T>(
         &self,
         read: impl FnOnce(&crate::nav::Nav) -> Result<T, StoreError>,
