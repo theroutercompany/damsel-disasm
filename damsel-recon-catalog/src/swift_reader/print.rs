@@ -5061,6 +5061,7 @@ fn chunk_index(kind: Kind) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::super::node::Payload;
     use super::*;
     use crate::swift_reader::DEFAULT_LIMITS;
 
@@ -5086,5 +5087,21 @@ mod tests {
             printer.demangle_symbol_as_string(&name).err(),
             Some(Stop::Output)
         );
+    }
+
+    /// A subset-parameters thunk has at least five children. With fewer the
+    /// Swift code runs an index past the front: no reading.
+    #[test]
+    fn an_autodiff_subset_thunk_with_four_children_is_malformed() -> Result<(), Stop> {
+        let mut tree = Tree::default();
+        let thunk = tree.push(Kind::AutoDiffSubsetParametersThunk, Payload::None)?;
+        for _ in 0..4 {
+            let child = tree.push(Kind::Identifier, Payload::Text("a".to_owned()))?;
+            tree.add_child(thunk, child)?;
+        }
+        let mut printer =
+            Printer::new(&tree, Options::complete(), Meter::new(DEFAULT_LIMITS), 4096);
+        assert_eq!(printer.print_root(Some(thunk)), Err(Stop::Malformed));
+        Ok(())
     }
 }

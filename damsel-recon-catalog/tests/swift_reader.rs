@@ -246,6 +246,99 @@ fn stop_output() {
     assert_eq!(read("$s4main3fooSiyF", Style::Complete, roomy), Ok(text));
 }
 
+// ---- meaning: names where the Swift demangler's text is known to be wrong ----
+
+#[test]
+fn a_private_init_keeps_its_discriminator() {
+    // `init` of a class with a private discriminator: the Swift demangler
+    // prints `(in _PRIV_).` before `init`.
+    let name = "$s4main4TestC1xACSi_tc6_PRIV_Llfc";
+    assert_eq!(
+        read(name, Style::NameOnly, DEFAULT_LIMITS),
+        Ok("Test.init".to_owned())
+    );
+    assert_eq!(
+        read(name, Style::Complete, DEFAULT_LIMITS),
+        Ok("main.Test.(in _PRIV_).init(x: Swift.Int) -> main.Test".to_owned())
+    );
+    // The caller of the reader sees it too.
+    let named = damsel_recon_catalog::swift::demangle(name).expect("a name");
+    assert_eq!(
+        named.display,
+        "main.Test.(in _PRIV_).init(x: Swift.Int) -> main.Test"
+    );
+}
+
+/// Effects next to a sending result: the Swift demangler this reader was
+/// ported from prints the type without `async` and `throws`. The reader gives
+/// no reading for that shape, and still reads the neighbours.
+#[test]
+fn effects_next_to_a_sending_result_give_no_reading() {
+    let wrong = "$s6Review1fyySiyYaKYTXEF";
+    // The full form prints the type; the short form does not print it, so its
+    // text is the name, which is right. Together (the way the product reads a
+    // name) there is no reading.
+    assert_eq!(
+        read(wrong, Style::Complete, DEFAULT_LIMITS),
+        Err(Stop::Unsupported)
+    );
+    assert_eq!(read_both(wrong, DEFAULT_LIMITS), Err(Stop::Unsupported));
+    assert_eq!(damsel_recon_catalog::swift::demangle(wrong), None);
+    let kept = [
+        (
+            "$s6Review1fyySiyYaKXEF",
+            "Review.f(() async throws -> Swift.Int) -> ()",
+        ),
+        (
+            "$s6Review1fyySiyYaXEF",
+            "Review.f(() async -> Swift.Int) -> ()",
+        ),
+        (
+            "$s6Review1fyySiyKXEF",
+            "Review.f(() throws -> Swift.Int) -> ()",
+        ),
+        (
+            "$s6Review1fyySiyYTXEF",
+            "Review.f(() -> sending Swift.Int) -> ()",
+        ),
+    ];
+    for (name, text) in kept {
+        assert_eq!(
+            read(name, Style::Complete, DEFAULT_LIMITS),
+            Ok(text.to_owned()),
+            "{name}"
+        );
+    }
+}
+
+/// An unmangled suffix after function attributes: the Swift demangler this
+/// reader was ported from prints the suffix in the wrong place.
+#[test]
+fn a_suffix_after_function_attributes_gives_no_reading() {
+    for style in [Style::NameOnly, Style::Complete] {
+        assert_eq!(
+            read("$s4main3fooyyFTA.1", style, DEFAULT_LIMITS),
+            Err(Stop::Unsupported),
+            "{style:?}"
+        );
+        assert_eq!(
+            read("$s4main3fooyyFTf4n_n.1", style, DEFAULT_LIMITS),
+            Err(Stop::Unsupported),
+            "{style:?}"
+        );
+    }
+    // A suffix on a plain name reads as before.
+    assert_eq!(
+        read("$s4main3fooyyF.1", Style::Complete, DEFAULT_LIMITS),
+        Ok("main.foo() -> () with unmangled suffix \".1\"".to_owned())
+    );
+    // Function attributes without a suffix read as before.
+    assert_eq!(
+        read("$s4main3fooyyFTA", Style::Complete, DEFAULT_LIMITS),
+        Ok("partial apply forwarder for main.foo() -> ()".to_owned())
+    );
+}
+
 // ---- hostile names ------------------------------------------------------
 
 /// Names that make a naive demangler recurse deeply, repeat work or write
