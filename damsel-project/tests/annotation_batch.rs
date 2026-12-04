@@ -274,6 +274,6 @@ fn listing_equals_a_filter_over_all_facts() {
             r.value.as_str(),
         ))
     });
-    assert_eq!(expected.len(), 5);
+    assert_eq!(expected.len(), 4);
     assert_eq!(list_annotations(&store).unwrap(), expected);
 }

@@ -628,11 +628,27 @@ pub(crate) fn patch_annotation(
     keys: Option<(String, String)>,
     object: &ObjectId,
 ) {
+    patch_annotations(store, keys, std::slice::from_ref(object));
+}
+
+/// [`patch_annotation`] for one committed change that touched several
+/// objects: one index transaction and one key move for all of them. Call
+/// it after the store's transaction has committed. An object the patch
+/// cannot find by its spelling leaves the whole index to a rebuild, as a
+/// single such change does.
+pub(crate) fn patch_annotations(
+    store: &SqliteStore,
+    keys: Option<(String, String)>,
+    objects: &[ObjectId],
+) {
     let Some((before, after)) = keys else { return };
     // The index keys a function by its address. A patch finds the object
     // by its spelling, so another spelling of the same address is left to
     // a rebuild.
-    if object.kind() == "function" && !build::is_usual_spelling(object.key()) {
+    if objects
+        .iter()
+        .any(|object| object.kind() == "function" && !build::is_usual_spelling(object.key()))
+    {
         return;
     }
     let _ = (|| -> Result<(), StoreError> {
@@ -645,7 +661,12 @@ pub(crate) fn patch_annotation(
             if nav_key(&conn)?.as_deref() != Some(before.as_str()) || !patches(&conn)? {
                 return Ok(());
             }
-            build::patch_object(store.connection(), &conn, object)?;
+            let mut seen = std::collections::BTreeSet::new();
+            for object in objects {
+                if seen.insert(object.as_str()) {
+                    build::patch_object(store.connection(), &conn, object)?;
+                }
+            }
             conn.execute(
                 "UPDATE nav_meta SET value = ?1 WHERE key = 'key'",
                 [after.as_str()],

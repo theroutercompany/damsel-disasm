@@ -101,6 +101,16 @@ pub(crate) fn is_user_annotation(fact: &AnalysisFact) -> bool {
         && fact.provenance.pass == ANNOTATION_PASS
 }
 
+/// One annotation of a batch for [`put_annotations`]: the object it is on,
+/// its kind and its text (the new name, the comment or the tag). The text
+/// is stored as given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAnnotation {
+    pub object_id: ObjectId,
+    pub kind: AnnotationKind,
+    pub value: String,
+}
+
 /// Store one annotation. Renames are replace-semantics: an existing rename
 /// on the same object is retired first. The fact, the retirement and the
 /// audit event commit together or not at all.
@@ -111,13 +121,50 @@ pub fn put_annotation(
     value: &str,
     actor: &str,
 ) -> Result<StoredAnnotation, StoreError> {
+    let stored = put_all(store, &[(object_id, kind, value)], actor)?;
+    Ok(stored[0])
+}
+
+/// Store many annotations of one actor in one transaction: all of them or
+/// none. The result has one entry per item, in input order. Facts, audit
+/// events (one per item, in input order), retirements and the navigation
+/// index are what [`put_annotation`] gives for the same items one after
+/// the other, so an object renamed twice in a batch ends with the second
+/// name and an undo never returns the first. The items are taken as
+/// given; the caller bounds their number. An empty batch stores nothing.
+pub fn put_annotations(
+    store: &mut SqliteStore,
+    items: &[NewAnnotation],
+    actor: &str,
+) -> Result<Vec<StoredAnnotation>, StoreError> {
+    let items: Vec<_> = items
+        .iter()
+        .map(|item| (&item.object_id, item.kind, item.value.as_str()))
+        .collect();
+    put_all(store, &items, actor)
+}
+
+/// The one write path of [`put_annotation`] and [`put_annotations`].
+fn put_all(
+    store: &mut SqliteStore,
+    items: &[(&ObjectId, AnnotationKind, &str)],
+    actor: &str,
+) -> Result<Vec<StoredAnnotation>, StoreError> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
     let tracked = crate::nav::tracks(store);
     let (stored, keys) = store.atomically(|store| {
         let before = crate::nav::key_in_write(store, tracked);
-        let stored = put_annotation_rows(store, object_id, kind, value, actor)?;
+        let mut stored = Vec::with_capacity(items.len());
+        for (object_id, kind, value) in items {
+            stored.push(put_annotation_rows(store, object_id, *kind, value, actor)?);
+        }
         Ok((stored, crate::nav::keys_of_write(store, before)))
     })?;
-    crate::nav::patch_annotation(store, keys, object_id);
+    // After the commit, as for a single annotation.
+    let objects: Vec<ObjectId> = items.iter().map(|(object, _, _)| (*object).clone()).collect();
+    crate::nav::patch_annotations(store, keys, &objects);
     Ok(stored)
 }
 
