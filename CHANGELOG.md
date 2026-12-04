@@ -31,6 +31,30 @@ GitHub prerelease conventions:
   debug build): 1,000 renames applied in about 9 s and 10,000 in about
   280 s, because each annotation is a transaction of its own; a batch
   write in the project crate is a separate change.
+- `damsel disasm <project>` lists a function (`--function <place>`) or
+  instructions from an address (`--at <place> --count N`) of a project,
+  on Mach-O and on ELF (x86_64, arm64). A renamed function shows its new
+  name as the label and as the target of calls and branches; a comment
+  on an address is printed before its instruction and is `comment` in
+  the JSON rows, with `label`. `--no-annotations` gives the plain
+  listing. `disasm <file>` is unchanged. `--at` without `--count` lists
+  to the end of the function that holds the place, else 256
+  instructions, and says why it stopped (a last `; stopped ...` line;
+  `stopped` in JSON); `--count` takes 1 to 1000000. On x86_64 the
+  encoding column and the JSON `bytes` give the instruction's bytes.
+  `explain` shows renamed names, and refuses an address that is not the
+  start of an instruction.
+- `damsel hexdump <project> <place> [--len N]`: rows of 16 bytes (address,
+  hex, text) read through the target's sections or segments; `--len`
+  defaults to 256 and is at most 65,536; a run past the end of its
+  section is cut and marked as truncated; an address that is not mapped
+  is `address_not_mapped`.
+- `damsel explain <project> <place>`: one instruction in parts: bytes,
+  operands with their parts, the class where the decoder gives one
+  (call, branch, conditional branch, return), the target of a call, a
+  branch or a PC-relative reference with the name there, the function
+  and offset, and the references from and to the address that the
+  project records.
 - Call graph views. `query --callers-of F --depth N` lists the callers
   of the callers to N levels (1 to 32), and the new
   `query --callees-of F [--depth N]` goes downwards, as an indented tree
@@ -54,6 +78,12 @@ GitHub prerelease conventions:
   an error there); `query --callers-of` no longer loads every call edge
   of the project when the index answers. `summary --markdown` is
   unchanged and does not read the index.
+- `damsel_recon_catalog::bounds` holds `Limits`, `Stop` and `Usage`, which
+  the Itanium and the Swift name readers now share. `itanium::Limits` and
+  `swift_reader::Limits` are the same type, and so are the two `Stop`s;
+  every existing path still compiles. `itanium::demangle_with_usage`
+  reports the steps and the bytes written by one call. No readable name
+  and no default limit changes.
 - Itanium C++ names (`_Z…`, and `__Z…` on Mach-O) are shown in their
   readable form in the `functions` table and as `display_name` in the
   JSON of `functions`, `search` and `symbols`, as Swift names are. A
@@ -70,6 +100,27 @@ GitHub prerelease conventions:
   and each colon of the selector takes the next integer register from
   `x2`; a floating-point or struct argument is passed elsewhere, so a
   send with arguments carries that comment. arm64 selector stubs only.
+- Pseudocode lines name the instructions they come from. A statement
+  line lists the address of its instruction (`source_addresses` used to
+  hold the block start); a `goto`, `if`, `return` or `trap` line lists the
+  instruction that ends its block; in an if/else, `} else {` and `}` list
+  the jumps that close the two arms; `do {` lists the branch of its
+  `} while`. Every instruction of a function is on a line or in `elided`.
+  Each line has an `id` (`<entry>.<first address>.<kind>.<n>`, for example
+  `2012d0.2012d4.stmt.0`; `<entry>.end` for the closing brace), a `kind`
+  and `block_address`, the start of its block. They are the same on every
+  render of the same bytes, and ids are unique within the function. The
+  web route sends `id` and `block` for each line, and the pseudocode pane
+  marks the lines that stand for the selected instruction and the other
+  lines of its block. The IR records the site of every statement and of
+  every block end; IR stored before this change reads with the block start
+  in their place. Pseudocode text is unchanged except in one case: an
+  arm64 instruction with no modelled effect (an SME `mov` or `ldr` that
+  writes a tile and not a register) is now listed as elided, with the
+  reason `no modelled effect`, where it used to leave no trace; when it
+  was alone in a trailing block, that block, which used to be dropped, now
+  shows, so a `goto sub_<address>` can become `goto L_<address>` with its
+  label, or a loop can show as `do { } while`.
 - Readable Swift names in pseudocode: a call to a Swift function,
   method, getter, setter or initializer prints its demangled name
   (`Swift.print();`, `Swift.Array.count.getter();`, `main.Foo.init();`),

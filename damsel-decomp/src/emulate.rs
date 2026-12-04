@@ -251,6 +251,7 @@ impl Emulator {
             IrStatement::Assign {
                 destination,
                 expression,
+                ..
             } => {
                 let value = self.eval_expr(expression)?;
                 self.registers.insert(destination.clone(), value);
@@ -260,6 +261,7 @@ impl Emulator {
                 destination,
                 address,
                 access,
+                ..
             } => {
                 let address_value = self.eval_expr(address)?;
                 let width = access.emulated_bytes();
@@ -277,6 +279,7 @@ impl Emulator {
                 address,
                 value,
                 access,
+                ..
             } => {
                 let address_value = self.eval_expr(address)?;
                 let value = self.eval_expr(value)?;
@@ -376,6 +379,7 @@ mod tests {
                 start_address: 0x1000,
                 statements,
                 terminator,
+                terminator_site: None,
             }],
             instruction_count,
             unknown_count: 0,
@@ -389,6 +393,7 @@ mod tests {
                 IrStatement::Assign {
                     destination: "x0".into(),
                     expression: IrExpr::Value(IrValue::Const(0x10)),
+                    site: 0,
                 },
                 IrStatement::Assign {
                     destination: "x1".into(),
@@ -397,16 +402,19 @@ mod tests {
                         lhs: Box::new(IrExpr::Value(IrValue::Register("x0".into()))),
                         rhs: Box::new(IrExpr::Value(IrValue::Const(4))),
                     },
+                    site: 0,
                 },
                 IrStatement::Store {
                     address: IrExpr::Value(IrValue::Const(0x2000)),
                     value: IrExpr::Value(IrValue::Register("x1".into())),
                     access: Default::default(),
+                    site: 0,
                 },
                 IrStatement::Load {
                     destination: "x2".into(),
                     address: IrExpr::Value(IrValue::Const(0x2000)),
                     access: Default::default(),
+                    site: 0,
                 },
             ],
             IrTerminator::Return,
@@ -428,6 +436,7 @@ mod tests {
             vec![IrStatement::Assign {
                 destination: "x0".into(),
                 expression: IrExpr::Value(IrValue::Register("x0".into())),
+                site: 0,
             }],
             IrTerminator::WindowEnd,
         );
@@ -457,16 +466,19 @@ mod tests {
                 IrStatement::Assign {
                     destination: "x0".into(),
                     expression: IrExpr::Value(IrValue::Const(0x0807_0605_0403_0201)),
+                    site: 0,
                 },
                 IrStatement::Store {
                     address: IrExpr::Value(IrValue::Const(top)),
                     value: IrExpr::Value(IrValue::Register("x0".into())),
                     access: Default::default(),
+                    site: 0,
                 },
                 IrStatement::Load {
                     destination: "x1".into(),
                     address: IrExpr::Value(IrValue::Const(top)),
                     access: Default::default(),
+                    site: 0,
                 },
             ],
             IrTerminator::Return,
@@ -491,11 +503,13 @@ mod tests {
                 IrStatement::Assign {
                     destination: "x0".into(),
                     expression: IrExpr::Value(IrValue::Const(0x0807_0605_0403_0201)),
+                    site: 0,
                 },
                 IrStatement::Store {
                     address: IrExpr::Value(IrValue::Const(top)),
                     value: IrExpr::Value(IrValue::Register("x0".into())),
                     access: Default::default(),
+                    site: 0,
                 },
             ],
             IrTerminator::Return,
@@ -524,16 +538,19 @@ mod tests {
                 IrStatement::Assign {
                     destination: "x0".into(),
                     expression: IrExpr::Value(IrValue::Const(0x0403_0201)),
+                    site: 0,
                 },
                 IrStatement::Store {
                     address: IrExpr::Value(IrValue::Const(top)),
                     value: IrExpr::Value(IrValue::Register("x0".into())),
                     access: crate::ir::MemAccess::unsigned(4),
+                    site: 0,
                 },
                 IrStatement::Load {
                     destination: "x1".into(),
                     address: IrExpr::Value(IrValue::Const(top)),
                     access: Default::default(),
+                    site: 0,
                 },
             ],
             IrTerminator::Return,

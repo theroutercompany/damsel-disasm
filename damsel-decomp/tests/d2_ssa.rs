@@ -56,12 +56,14 @@ fn phi_candidates_flag_multi_def_registers_at_merges() {
                 statements: vec![IrStatement::Assign {
                     destination: "x0".into(),
                     expression: IrExpr::Value(IrValue::Const(1)),
+                    site: 0,
                 }],
                 terminator: IrTerminator::CondBranch {
                     condition: IrCondition::Raw("b.eq".into()),
                     taken: 16,
                     fallthrough: 8,
                 },
+                terminator_site: None,
             },
             IrBlock {
                 id: 1,
@@ -69,8 +71,10 @@ fn phi_candidates_flag_multi_def_registers_at_merges() {
                 statements: vec![IrStatement::Assign {
                     destination: "x0".into(),
                     expression: IrExpr::Value(IrValue::Const(2)),
+                    site: 0,
                 }],
                 terminator: IrTerminator::Branch(16),
+                terminator_site: None,
             },
             IrBlock {
                 id: 2,
@@ -78,8 +82,10 @@ fn phi_candidates_flag_multi_def_registers_at_merges() {
                 statements: vec![IrStatement::Assign {
                     destination: "x1".into(),
                     expression: IrExpr::Value(IrValue::Register("x0".into())),
+                    site: 0,
                 }],
                 terminator: IrTerminator::Return,
+                terminator_site: None,
             },
         ],
         instruction_count: 6,
@@ -111,17 +117,21 @@ fn register_renaming_versions_per_block() {
                 IrStatement::Assign {
                     destination: "x0".into(),
                     expression: IrExpr::Value(IrValue::Const(1)),
+                    site: 0,
                 },
                 IrStatement::Assign {
                     destination: "x0".into(),
                     expression: IrExpr::Value(IrValue::Const(2)),
+                    site: 0,
                 },
                 IrStatement::Assign {
                     destination: "x1".into(),
                     expression: IrExpr::Value(IrValue::Register("x0".into())),
+                    site: 0,
                 },
             ],
             terminator: IrTerminator::Return,
+            terminator_site: None,
         }],
         instruction_count: 3,
         unknown_count: 0,
@@ -132,15 +142,15 @@ fn register_renaming_versions_per_block() {
 
     // First def: x0_v1 = 1
     assert!(matches!(&statements[0],
-        IrStatement::Assign { destination, expression: IrExpr::Value(IrValue::Const(1)) }
+        IrStatement::Assign { destination, expression: IrExpr::Value(IrValue::Const(1)), .. }
             if destination == "x0_v1"));
     // Second def: x0_v2 = 2
     assert!(matches!(&statements[1],
-        IrStatement::Assign { destination, expression: IrExpr::Value(IrValue::Const(2)) }
+        IrStatement::Assign { destination, expression: IrExpr::Value(IrValue::Const(2)), .. }
             if destination == "x0_v2"));
     // Use of the latest version: x1_v1 = x0_v2
     assert!(matches!(&statements[2],
-        IrStatement::Assign { destination, expression: IrExpr::Value(IrValue::Register(r)) }
+        IrStatement::Assign { destination, expression: IrExpr::Value(IrValue::Register(r)), .. }
             if destination == "x1_v1" && r == "x0_v2"));
 }
 
@@ -175,12 +185,14 @@ fn phi_nodes_merge_cross_block_versions() {
                 statements: vec![IrStatement::Assign {
                     destination: "x0".into(),
                     expression: IrExpr::Value(IrValue::Const(1)),
+                    site: 0,
                 }],
                 terminator: IrTerminator::CondBranch {
                     condition: IrCondition::Raw("b.eq".into()),
                     taken: 0x20,
                     fallthrough: 0x10,
                 },
+                terminator_site: None,
             },
             IrBlock {
                 id: 1,
@@ -188,14 +200,17 @@ fn phi_nodes_merge_cross_block_versions() {
                 statements: vec![IrStatement::Assign {
                     destination: "x0".into(),
                     expression: IrExpr::Value(IrValue::Const(2)),
+                    site: 0,
                 }],
                 terminator: IrTerminator::Branch(0x20),
+                terminator_site: None,
             },
             IrBlock {
                 id: 2,
                 start_address: 0x20,
                 statements: vec![],
                 terminator: IrTerminator::Return,
+                terminator_site: None,
             },
         ],
         instruction_count: 5,

@@ -22,6 +22,29 @@
 //! reading or with the stop, so a caller that reads many names can keep a
 //! running total.
 //!
+//! What the [`Limits`] fields and the [`Stop`]s mean here. `steps`: parser
+//! operators, node creations, node visits and similar units of work, for one
+//! call to `read` or `read_both`; the parse and every print share this budget.
+//! `depth`: nested calls in the parser and the printer. `output_bytes`: each
+//! printed text must be shorter than this many bytes. [`Stop::Malformed`]: the
+//! name is not a Swift mangling the demangler reads (the Swift demangler gives
+//! up, asserts or crashes on it). [`Stop::Unsupported`]: the name uses a part
+//! of the grammar this reader does not carry. [`Stop::Steps`]: more work than
+//! `Limits::steps` in one call. [`Stop::Depth`]: nesting deeper than
+//! `Limits::depth`. [`Stop::Output`]: more text than `Limits::output_bytes`.
+//!
+//! [`Usage`], the work one call did. `steps` is what the call charged in
+//! total: the parse, every print, and the nested names they read. On
+//! `Stop::Steps` it is `Limits::steps`. `output_bytes` is the bytes written to
+//! the texts of the call (for `read_both` the sum of the short and the full
+//! text); on a stop it is what was written before the stop, and a text that
+//! was started and then dropped still counts. A name refused before any work
+//! (over `MAX_MANGLED_BYTES`, or without a mangling prefix the reader knows)
+//! reports `Usage::default()`: nothing is charged for those checks, so a
+//! caller that keeps a running total over arbitrary strings should count such
+//! calls itself. `output_bytes` counts text that reached the call's output,
+//! not text built for a nested name and dropped; it is not a memory figure.
+//!
 //! Stack. The reader recurses only where the Swift demangler does, and every
 //! recursive call counts one level of `Limits::depth` (64 by default). The
 //! frames are kept small on purpose: the printer's cases are split into small
@@ -59,34 +82,7 @@ mod parse;
 mod print;
 mod punycode;
 
-/// Why a name was not read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stop {
-    /// The name is not a Swift mangling the demangler reads (the Swift
-    /// demangler gives up, asserts or crashes on it).
-    Malformed,
-    /// The name uses a part of the grammar this reader does not carry.
-    Unsupported,
-    /// More work than `Limits::steps` in one call.
-    Steps,
-    /// Nesting deeper than `Limits::depth`.
-    Depth,
-    /// More text than `Limits::output_bytes`.
-    Output,
-}
-
-/// Bounds on one reading.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Limits {
-    /// Parser operators, node creations, node visits and similar units of
-    /// work, for one call to `read` or `read_both`: the parse and every print
-    /// share this budget.
-    pub steps: u32,
-    /// Nested calls in the parser and the printer.
-    pub depth: u32,
-    /// Each printed text must be shorter than this many bytes.
-    pub output_bytes: usize,
-}
+pub use crate::bounds::{Limits, Stop, Usage};
 
 /// The limits the product uses. The output bound is the size of the buffer the
 /// previous demangler wrote into: a reading of 4,096 bytes or more was refused.
@@ -117,28 +113,6 @@ pub enum Style {
     NameOnly,
     /// The full form: module names, parameter and return types.
     Complete,
-}
-
-/// The work one call did.
-///
-/// `steps` is what the call charged in total: the parse, every print, and the
-/// nested names they read. On `Stop::Steps` it is `Limits::steps`. `output_bytes`
-/// is the bytes written to the texts of the call (for `read_both` the sum of the
-/// short and the full text); on a stop it is what was written before the stop,
-/// and a text that was started and then dropped still counts.
-///
-/// A name refused before any work (over `MAX_MANGLED_BYTES`, or without
-/// a mangling prefix the reader knows) reports `Usage::default()`:
-/// nothing is charged for those checks, so a caller that keeps a running
-/// total over arbitrary strings should count such calls itself.
-/// `output_bytes` counts text that reached the call's output, not text
-/// built for a nested name and dropped; it is not a memory figure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Usage {
-    /// Steps charged.
-    pub steps: u32,
-    /// Output bytes written.
-    pub output_bytes: usize,
 }
 
 /// Counts work and depth for one call: the parse and every print share it.
