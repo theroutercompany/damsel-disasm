@@ -211,6 +211,248 @@ pub fn list_functions(
         .collect())
 }
 
+/// The function a lookup found at or before an address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionAt {
+    pub address: u64,
+    /// The source that owns the function.
+    pub source_id: i64,
+    /// The current name: the user's rename, else the symbol name.
+    pub name: Option<String>,
+    /// The smallest symbol-table name, whatever the user renamed it to.
+    pub symbol_name: Option<String>,
+}
+
+/// Single-function questions about a project, each answered as one read
+/// of [`function_summaries`] would answer it, without that read where the
+/// navigation index can answer.
+///
+/// [`FunctionLookup::open`] takes the index when the project has one that
+/// matches it ([`crate::nav::open_fresh`]: never builds, writes or waits
+/// for one) and holds it for every lookup of the route, so that it is
+/// opened once. Without an index each lookup reads the summaries from the
+/// facts, once, on first use. Both ways give the same answer; the doc of
+/// each lookup states the rule.
+pub struct FunctionLookup<'a> {
+    store: &'a crate::StoreHandle,
+    nav: Option<crate::nav::Nav>,
+    facts: std::cell::OnceCell<Vec<FunctionSummary>>,
+}
+
+impl<'a> FunctionLookup<'a> {
+    pub fn open(store: &'a crate::StoreHandle) -> Result<Self, StoreError> {
+        Ok(Self {
+            store,
+            nav: crate::nav::open_fresh(store)?.ok(),
+            facts: std::cell::OnceCell::new(),
+        })
+    }
+
+    /// True when the lookups read the navigation index.
+    pub fn is_indexed(&self) -> bool {
+        self.nav.is_some()
+    }
+
+    /// The summaries in the order of [`function_summaries`], read on first
+    /// use.
+    fn summaries(&self) -> Result<&[FunctionSummary], StoreError> {
+        if self.facts.get().is_none() {
+            let _ = self.facts.set(function_summaries(self.store)?);
+        }
+        Ok(self.facts.get().map(Vec::as_slice).unwrap_or_default())
+    }
+
+    /// The address of the first function, in the order of
+    /// [`function_summaries`] (address, then source), whose current name
+    /// is `name`. A function of any source counts, also one that another
+    /// source's function at the same address hides from
+    /// [`FunctionLookup::named_addresses`].
+    pub fn first_named(&self, name: &str) -> Result<Option<u64>, StoreError> {
+        if let Some(nav) = &self.nav {
+            let start = crate::nav::FunctionCursor {
+                address: 0,
+                source_id: i64::MIN,
+            };
+            let first = nav.functions_by_name(Some((name, start)), 1)?;
+            return Ok(first
+                .into_iter()
+                .find(|function| function.name.as_deref() == Some(name))
+                .map(|function| function.address));
+        }
+        Ok(self
+            .summaries()?
+            .iter()
+            .find(|function| function.name.as_deref() == Some(name))
+            .map(|function| function.address))
+    }
+
+    /// The addresses, ascending and each once, of the functions whose
+    /// current name is `name`, when each address is taken as its function
+    /// of the lowest source alone: a function of a higher source with the
+    /// name does not count where the lowest source's function has another
+    /// name or none.
+    pub fn named_addresses(&self, name: &str) -> Result<Vec<u64>, StoreError> {
+        let mut addresses = Vec::new();
+        if let Some(nav) = &self.nav {
+            const PAGE: usize = 64;
+            let mut cursor = crate::nav::FunctionCursor {
+                address: 0,
+                source_id: i64::MIN,
+            };
+            loop {
+                let page = nav.functions_by_name(Some((name, cursor)), PAGE)?;
+                for function in &page {
+                    if function.name.as_deref() != Some(name) {
+                        return Ok(addresses);
+                    }
+                    cursor = function.cursor();
+                    let lowest = nav.function_at(function.address)?;
+                    if lowest.is_some_and(|lowest| lowest.source_id == function.source_id) {
+                        addresses.push(function.address);
+                    }
+                }
+                if page.len() < PAGE {
+                    return Ok(addresses);
+                }
+            }
+        }
+        for function in self.summaries()? {
+            if function.name.as_deref() == Some(name) && addresses.last() != Some(&function.address)
+            {
+                // The first function of an address is the lowest source's;
+                // a later one with the name is skipped by the check below.
+                if self.lowest_source_at(function.address)? == Some(function.source_id) {
+                    addresses.push(function.address);
+                }
+            }
+        }
+        Ok(addresses)
+    }
+
+    /// The lowest source with a function at `address`, from the summaries.
+    fn lowest_source_at(&self, address: u64) -> Result<Option<i64>, StoreError> {
+        let functions = self.summaries()?;
+        let first = functions.partition_point(|function| function.address < address);
+        Ok(functions
+            .get(first)
+            .filter(|function| function.address == address)
+            .map(|function| function.source_id))
+    }
+
+    /// Like [`FunctionLookup::named_addresses`], for the symbol name: what
+    /// a function is named without a user rename. The index holds the
+    /// current name only, so this reads the facts.
+    pub fn symbol_named_addresses(&self, name: &str) -> Result<Vec<u64>, StoreError> {
+        let mut addresses: Vec<u64> = Vec::new();
+        for function in self.summaries()? {
+            if function.symbol_name.as_deref() == Some(name)
+                && self.lowest_source_at(function.address)? == Some(function.source_id)
+                && addresses.last() != Some(&function.address)
+            {
+                addresses.push(function.address);
+            }
+        }
+        Ok(addresses)
+    }
+
+    /// The function that starts last at or before `address`; of the lowest
+    /// source where several sources have a function there.
+    pub fn at_or_before(&self, address: u64) -> Result<Option<FunctionAt>, StoreError> {
+        let Some(nav) = &self.nav else {
+            let functions = self.summaries()?;
+            let after = functions.partition_point(|function| function.address <= address);
+            let Some(last) = after.checked_sub(1).map(|index| &functions[index]) else {
+                return Ok(None);
+            };
+            return Ok(self.lowest_source_at(last.address)?.and_then(|source| {
+                functions
+                    .iter()
+                    .find(|function| {
+                        function.address == last.address && function.source_id == source
+                    })
+                    .map(|function| FunctionAt {
+                        address: function.address,
+                        source_id: function.source_id,
+                        name: function.name.clone(),
+                        symbol_name: function.symbol_name.clone(),
+                    })
+            }));
+        };
+        let Some(found) = nav.function_at_or_before(address)? else {
+            return Ok(None);
+        };
+        // The index keeps the current name only. Without a name there is
+        // no symbol name either; with one, the symbol name is read from
+        // the seed facts of that one function, an index seek. Another
+        // spelling of an address in the project is not found that way, and
+        // the summaries are read instead.
+        let symbol_name = match (&found.name, nav.other_spellings()?) {
+            (None, _) => None,
+            (Some(_), false) => {
+                let object = crate::ObjectId::new("function", format!("{:#x}", found.address));
+                let facts = self
+                    .store
+                    .facts_of_object(found.source_id, &object, "seed")?;
+                let mut best: Option<&str> = None;
+                for fact in &facts {
+                    if seed_tag(&fact.payload) != SEED_SYMBOL_TABLE {
+                        continue;
+                    }
+                    if let Some(name) = symbol_name(&fact.payload) {
+                        if best.is_none_or(|current| name < current) {
+                            best = Some(name);
+                        }
+                    }
+                }
+                best.map(str::to_string)
+            }
+            (Some(_), true) => self
+                .summaries()?
+                .iter()
+                .find(|function| {
+                    function.address == found.address && function.source_id == found.source_id
+                })
+                .and_then(|function| function.symbol_name.clone()),
+        };
+        Ok(Some(FunctionAt {
+            address: found.address,
+            source_id: found.source_id,
+            name: found.name,
+            symbol_name,
+        }))
+    }
+
+    /// The lowest address above `address` where a function with a current
+    /// name starts, in any source. A function without a name is not asked
+    /// about, with a stored bound or without one.
+    pub fn next_named_start_after(&self, address: u64) -> Result<Option<u64>, StoreError> {
+        if let Some(nav) = &self.nav {
+            let Some(from) = address.checked_add(1) else {
+                return Ok(None);
+            };
+            let first = nav.scan_functions(from..=u64::MAX, 1, |name| name.is_some())?;
+            return Ok(first.first().map(|function| function.address));
+        }
+        Ok(self
+            .summaries()?
+            .iter()
+            .filter(|function| function.name.is_some() && function.address > address)
+            .map(|function| function.address)
+            .min())
+    }
+
+    /// True when a function of any source starts at `address`.
+    pub fn exists_at(&self, address: u64) -> Result<bool, StoreError> {
+        if let Some(nav) = &self.nav {
+            return Ok(nav.function_at(address)?.is_some());
+        }
+        Ok(self
+            .summaries()?
+            .iter()
+            .any(|function| function.address == address))
+    }
+}
+
 /// Keep only facts relevant to function summaries (used by tests and the
 /// upcoming recovery worker).
 #[allow(dead_code)]

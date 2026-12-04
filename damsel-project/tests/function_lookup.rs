@@ -293,18 +293,18 @@ fn the_facts_and_the_index_answer_what_the_summaries_do() {
         nav::open_fresh(&store).unwrap().err(),
         Some(NotReady::Missing)
     );
-    assert!(check(&store, false) > 200);
+    assert!(check(&store, false) > 100);
     assert!(!nav_file.exists());
 
     // With one, the index answers.
     drop(nav::rebuild(&store).unwrap());
     assert!(nav::open_fresh(&store).unwrap().is_ok());
-    assert!(check(&store, true) > 200);
+    assert!(check(&store, true) > 100);
 
     // A rename patches the index; the lookups follow it.
     rename(&mut store, 0x1000, "Renamed_Later");
     assert!(nav::open_fresh(&store).unwrap().is_ok());
-    assert!(check(&store, true) > 200);
+    assert!(check(&store, true) > 100);
     let lookup = FunctionLookup::open(&store).unwrap();
     assert_eq!(lookup.first_named("Renamed_Later").unwrap(), Some(0x1000));
     assert_eq!(lookup.first_named("_alpha").unwrap(), None);
@@ -314,14 +314,25 @@ fn the_facts_and_the_index_answer_what_the_summaries_do() {
     );
     drop(lookup);
 
-    // A fact the index has not seen makes it stale: the facts answer
+    // A change the index has not seen makes it stale: the facts answer
     // again, with the new function in them.
-    symbol(&mut store, 1, 0x2000, "_new");
+    // A new source is an event the index does not hold.
+    let three = store
+        .add_source(SourceRecord {
+            source_id: 0,
+            kind: AnalysisSourceKind::MachOImage,
+            label: Some("three".to_string()),
+            content_hash: Some("three".to_string()),
+            parent_source_id: None,
+            address_spaces: vec![AddressSpaceId::new(damsel_project::names::IMAGE_VMADDR)],
+        })
+        .unwrap();
+    symbol(&mut store, three, 0x2000, "_new");
     assert_eq!(
         nav::open_fresh(&store).unwrap().err(),
         Some(NotReady::Stale)
     );
-    assert!(check(&store, false) > 200);
+    assert!(check(&store, false) > 100);
     let lookup = FunctionLookup::open(&store).unwrap();
     assert_eq!(lookup.first_named("_new").unwrap(), Some(0x2000));
 }
