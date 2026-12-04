@@ -1727,6 +1727,19 @@ pub(crate) fn line_safe(text: &str) -> String {
 pub(crate) struct ProjectRowNote {
     pub label: Option<String>,
     pub comments: Vec<String>,
+    /// The encoding of an instruction of a machine whose decoder gives no
+    /// opcode word (x86_64). It takes the place of the opcode column, and
+    /// of the `opcode` member in JSON.
+    pub bytes: Option<Vec<u8>>,
+}
+
+/// Why a listing of a project ends where it does, when `--count` did not
+/// say: the `stopped` member of the JSON answer, and the last text line
+/// (without its `; `).
+#[derive(Debug, Clone)]
+pub(crate) struct ProjectStop {
+    pub key: &'static str,
+    pub text: String,
 }
 
 /// A listing of a project. Text: the header line, then per row the label
@@ -1738,6 +1751,7 @@ pub(crate) fn write_project_disassembly(
     out: &mut impl io::Write,
     view: &DisassemblyView<'_>,
     notes: &[ProjectRowNote],
+    stopped: Option<&ProjectStop>,
     render_options: DisassemblyRenderOptions,
     output: &OutputSettings,
 ) -> io::Result<()> {
@@ -1760,9 +1774,21 @@ pub(crate) fn write_project_disassembly(
                     std::slice::from_ref(instruction),
                     render_options,
                 )?;
-                let line = String::from_utf8_lossy(&line);
-                out.write_all(line_safe(line.trim_end_matches('\n')).as_bytes())?;
+                let mut line = String::from_utf8_lossy(&line)
+                    .trim_end_matches('\n')
+                    .to_string();
+                if let Some(bytes) = &note.bytes
+                    && line.len() >= 28
+                {
+                    // `{:>#18x}  {:08x}  ...`: the opcode word is bytes 20..28.
+                    let spaced: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                    line = format!("{}{:<23}{}", &line[..20], spaced.join(" "), &line[28..]);
+                }
+                out.write_all(line_safe(&line).as_bytes())?;
                 out.write_all(b"\n")?;
+            }
+            if let Some(stop) = stopped {
+                writeln!(out, "; {}", line_safe(&stop.text))?;
             }
             Ok(())
         }
@@ -1777,6 +1803,11 @@ pub(crate) fn write_project_disassembly(
                     else {
                         unreachable!("a row is an object")
                     };
+                    if let Some(bytes) = &note.bytes {
+                        fields.retain(|(key, _)| key != "opcode");
+                        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                        fields.push(("bytes".to_string(), JsonValue::String(hex)));
+                    }
                     fields.push((
                         "label".to_string(),
                         note.label
@@ -1799,6 +1830,7 @@ pub(crate) fn write_project_disassembly(
                 data: &ProjectDisasmJsonDto {
                     view,
                     rows: JsonValue::Array(rows),
+                    stopped: stopped.map(|stop| stop.key),
                 },
             }
             .to_json_value()
@@ -1812,11 +1844,20 @@ pub(crate) fn write_project_disassembly(
 struct ProjectDisasmJsonDto<'a> {
     view: &'a DisassemblyView<'a>,
     rows: JsonValue,
+    stopped: Option<&'static str>,
 }
 
 impl JsonDto for ProjectDisasmJsonDto<'_> {
     fn to_json_value(&self) -> JsonValue {
-        disassembly_json(self.view, self.rows.clone())
+        let mut answer = disassembly_json(self.view, self.rows.clone());
+        if let JsonValue::Object(fields) = &mut answer {
+            fields.push((
+                "stopped".to_string(),
+                self.stopped
+                    .map_or(JsonValue::Null, |key| JsonValue::String(key.to_string())),
+            ));
+        }
+        answer
     }
 }
 

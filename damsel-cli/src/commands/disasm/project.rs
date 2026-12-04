@@ -33,8 +33,11 @@ pub(crate) struct FileFlags {
     pub(crate) addr: bool,
     pub(crate) section: bool,
     pub(crate) objc: bool,
-    pub(crate) range: bool,
-    pub(crate) values: bool,
+    pub(crate) bytes: bool,
+    pub(crate) from: bool,
+    pub(crate) to: bool,
+    pub(crate) show_values: bool,
+    pub(crate) analysis: bool,
 }
 
 pub(crate) struct ProjectRequest {
@@ -154,6 +157,53 @@ pub(crate) fn load_target(project_dir: &Path) -> Result<Target, CliRunError> {
     load_project_image(project_dir).map(|image| Target::MachO(Box::new(image)))
 }
 
+/// Whether `address` holds code: an address in no mapped bytes is
+/// `address_not_mapped`, one in data is a `decode_error` that names the
+/// section.
+pub(crate) fn check_code(target: &Target, address: u64) -> Result<(), CliRunError> {
+    let data = |section: &str| {
+        CliRunError::command(
+            "decode_error",
+            format!("address {address:#x} holds data (section {section}), not an instruction"),
+        )
+    };
+    let unmapped = || {
+        CliRunError::command(
+            "address_not_mapped",
+            format!("address {address:#x} is not mapped"),
+        )
+    };
+    match target {
+        Target::MachO(image) => {
+            let section = image.containing_section(address).ok_or_else(unmapped)?;
+            if section.executable {
+                Ok(())
+            } else {
+                Err(data(&section.full_name()))
+            }
+        }
+        Target::Elf(image) => {
+            if image
+                .executable_ranges()
+                .into_iter()
+                .any(|(from, end)| (from..end).contains(&address))
+            {
+                return Ok(());
+            }
+            let section = image.sections.iter().find(|section| {
+                section.allocated
+                    && (section.address..section.address.saturating_add(section.size))
+                        .contains(&address)
+            });
+            match section {
+                Some(section) => Err(data(&section.name)),
+                None if !image.bytes_from_vaddr(address, 1).is_empty() => Err(data("-")),
+                None => Err(unmapped()),
+            }
+        }
+    }
+}
+
 /// The names of the functions of a project: the user's rename, else the
 /// analysis name, as the resolver has them. Each address is asked once.
 pub(crate) struct FunctionNames<'a> {
@@ -234,8 +284,11 @@ fn wrong_flags(flags: &FileFlags) -> Option<CliRunError> {
         (flags.addr, "--addr"),
         (flags.section, "--section"),
         (flags.objc, "--objc-selector"),
-        (flags.range, "--bytes, --from and --to"),
-        (flags.values, "--show-values and --analysis"),
+        (flags.bytes, "--bytes"),
+        (flags.from, "--from"),
+        (flags.to, "--to"),
+        (flags.show_values, "--show-values"),
+        (flags.analysis, "--analysis"),
     ] {
         if given {
             named.push(flag);
@@ -243,12 +296,30 @@ fn wrong_flags(flags: &FileFlags) -> Option<CliRunError> {
     }
     (!named.is_empty()).then(|| {
         CliRunError::invalid_args(format!(
-            "{} {} for a binary file, not for a project; on a project use \
+            "{} {} a binary file, not a project; on a project use \
              `--function <place>` or `--at <place>` (with `--count N`)",
             named.join(", "),
-            if named.len() == 1 { "is" } else { "are" },
+            if named.len() == 1 {
+                "is for"
+            } else {
+                "are for"
+            },
         ))
     })
+}
+
+/// The most instructions `--count` takes.
+const MAX_COUNT: usize = 1_000_000;
+/// How many instructions `--at` lists when it has no `--count` and no
+/// function holds the place.
+const DEFAULT_COUNT: usize = 256;
+
+/// Why a listing without `--count` ends where it does.
+enum DefaultStop {
+    /// The end of the function that holds the place.
+    FunctionEnd(String),
+    /// No function holds the place: the default number of instructions.
+    Count,
 }
 
 pub(crate) fn handle_project_disasm(
@@ -274,12 +345,18 @@ pub(crate) fn handle_project_disasm(
             "`--count` goes with `--at`; `--function` lists the whole function",
         ));
     }
+    if instruction_limit.is_some_and(|count| count > MAX_COUNT) {
+        return Err(CliRunError::invalid_args(format!(
+            "`--count` must be from 1 to {MAX_COUNT}"
+        )));
+    }
     let include_annotations = !no_annotations;
 
     let (project_dir, store) = open(&project_dir)?;
     let resolver = Resolver::open(&store).map_err(map_store_error)?;
 
     // The place, and how much of it to list.
+    let mut default_stop = None;
     let (start, window_bytes, function_label) = match (&function, &at) {
         (Some(place), _) => {
             let resolved = resolver
@@ -327,39 +404,61 @@ pub(crate) fn handle_project_disasm(
                     "an import has no address; `damsel resolve` describes it",
                 ));
             };
-            (address, None, None)
+            let mut window = None;
+            if instruction_limit.is_none() {
+                // To the end of the function that holds the place, by its
+                // stored bound; else the default number of instructions.
+                default_stop = Some(DefaultStop::Count);
+                if let Some(found) = &resolved.function {
+                    let bound = resolver
+                        .bound(found.address, found.source_id)
+                        .map_err(map_store_error)?;
+                    if let Some((from, end)) = bound.as_deref().and_then(bound_range)
+                        && (from..end).contains(&address)
+                        && let Ok(len) = usize::try_from(end - address)
+                    {
+                        window = Some(len);
+                        default_stop = Some(DefaultStop::FunctionEnd(
+                            found
+                                .current_name()
+                                .map_or_else(|| format!("sub_{:x}", found.address), str::to_string),
+                        ));
+                    }
+                }
+            }
+            (address, window, None)
         }
         (None, None) => unreachable!("clap requires a target"),
     };
 
     let target = load_target(&project_dir)?;
-    let mut execution = match &target {
-        Target::MachO(image) => execute_disassembly(
-            image,
-            DisasmFlagArgs {
-                symbol: None,
-                swift_symbol: None,
-                addr: Some(start),
-                section: None,
-                objc_owner: None,
-                objc_selector: None,
-                objc_method_kind: None,
-                count: instruction_limit,
-                limit: None,
-                bytes: window_bytes,
-                from: None,
-                to: None,
-            },
-            include_annotations,
-            false,
-        )?,
-        Target::Elf(image) => decode_elf(
-            image,
-            start,
-            window_bytes,
-            instruction_limit,
-            include_annotations,
-        )?,
+    check_code(&target, start)?;
+    let count = instruction_limit
+        .or_else(|| matches!(default_stop, Some(DefaultStop::Count)).then_some(DEFAULT_COUNT));
+    let (mut execution, encodings) = match &target {
+        Target::MachO(image) => (
+            execute_disassembly(
+                image,
+                DisasmFlagArgs {
+                    symbol: None,
+                    swift_symbol: None,
+                    addr: Some(start),
+                    section: None,
+                    objc_owner: None,
+                    objc_selector: None,
+                    objc_method_kind: None,
+                    count,
+                    limit: None,
+                    bytes: window_bytes,
+                    from: None,
+                    to: None,
+                },
+                include_annotations,
+                false,
+            )?,
+            None,
+        ),
+        Target::Elf(image) => decode_elf(image, start, window_bytes, count, include_annotations)?,
     };
     remove_range_start_note(&mut execution.instructions);
 
@@ -380,6 +479,24 @@ pub(crate) fn handle_project_disasm(
                 .unwrap_or_default();
         }
     }
+    if let Some(encodings) = encodings {
+        for (note, bytes) in notes.iter_mut().zip(encodings) {
+            note.bytes = Some(bytes);
+        }
+    }
+    let stopped = match default_stop {
+        Some(DefaultStop::FunctionEnd(label)) => Some(output::ProjectStop {
+            key: "function_end",
+            text: format!("stopped at the end of {label}"),
+        }),
+        Some(DefaultStop::Count) if execution.instructions.len() == DEFAULT_COUNT => {
+            Some(output::ProjectStop {
+                key: "default_count",
+                text: format!("stopped after {DEFAULT_COUNT} instructions, pass --count for more"),
+            })
+        }
+        _ => None,
+    };
 
     let render_options = output::DisassemblyRenderOptions {
         include_annotations,
@@ -393,7 +510,14 @@ pub(crate) fn handle_project_disasm(
     let mut view = execution.view();
     view.target = &shown_target;
     output::with_buffered_stdout(|out| {
-        output::write_project_disassembly(out, &view, &notes, render_options, output_settings)
+        output::write_project_disassembly(
+            out,
+            &view,
+            &notes,
+            stopped.as_ref(),
+            render_options,
+            output_settings,
+        )
     });
     Ok(())
 }
@@ -401,7 +525,7 @@ pub(crate) fn handle_project_disasm(
 /// Puts the names of the project on one instruction: the symbol at a
 /// function start, and the name of each call or branch target and of each
 /// target the decoder named.
-fn apply_names(
+pub(crate) fn apply_names(
     instruction: &mut DecodedInstruction,
     names: &mut FunctionNames<'_>,
 ) -> Result<(), CliRunError> {
@@ -454,7 +578,7 @@ fn decode_elf(
     window_bytes: Option<usize>,
     count: Option<usize>,
     include_annotations: bool,
-) -> Result<DisassemblyExecution, CliRunError> {
+) -> Result<(DisassemblyExecution, Option<Vec<Vec<u8>>>), CliRunError> {
     let range_end = image
         .executable_ranges()
         .into_iter()
@@ -488,11 +612,22 @@ fn decode_elf(
             instruction.annotations.clear();
         }
     }
+    // An x86_64 instruction has no opcode word: its bytes are its encoding.
+    let encodings = (image.architecture == damsel_core::Architecture::X86_64).then(|| {
+        instructions
+            .iter()
+            .map(|instruction| {
+                let from = usize::try_from(instruction.address - start).unwrap_or(0);
+                let end = from.saturating_add(usize::from(instruction.size));
+                bytes.get(from..end).unwrap_or_default().to_vec()
+            })
+            .collect()
+    });
     let end_address = instructions
         .last()
         .map_or(start, |last| last.address + u64::from(last.size));
     let decoded: u64 = instructions.iter().map(|i| u64::from(i.size)).sum();
-    Ok(DisassemblyExecution {
+    let execution = DisassemblyExecution {
         target: format!("{start:#x}"),
         start_address: start,
         bytes_len: usize::try_from(end_address - start).unwrap_or(0),
@@ -507,5 +642,6 @@ fn decode_elf(
         .to_string(),
         window_end: window_bytes.map(|len| start + len as u64),
         instructions,
-    })
+    };
+    Ok((execution, encodings))
 }

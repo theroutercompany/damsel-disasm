@@ -1761,9 +1761,10 @@ fn at_count_must_be_from_1_to_1000000() {
 }
 
 #[test]
-fn hexdump_cut_at_a_segment_end_says_segment() {
+fn hexdump_names_the_section_that_ends_at_the_cut() {
     let project = Project::fixture("elf-x86_64-sample");
-    // `.eh_frame_hdr` ends at 0x2001e0; the segment goes on to 0x2002bc.
+    // The dump starts in `.eh_frame_hdr`, which ends at 0x2001e0; the cut is
+    // at 0x2002bc, where `.eh_frame` ends, so that is the section named.
     let dump = project.text("hexdump", &["0x200190", "--len", "700"]);
     dump.ok();
     let marker = dump
@@ -1772,7 +1773,7 @@ fn hexdump_cut_at_a_segment_end_says_segment() {
         .find(|line| line.starts_with("; truncated"))
         .expect("marker");
     assert!(marker.contains("0x2002bc"), "{marker}");
-    assert!(marker.contains("(end of segment)"), "{marker}");
+    assert!(marker.contains("(end of .eh_frame)"), "{marker}");
     assert!(!marker.contains(".eh_frame_hdr"), "{marker}");
     // A cut at the end of a section names the section.
     let dump = project.text("hexdump", &["0x2013d0", "--len", "700"]);

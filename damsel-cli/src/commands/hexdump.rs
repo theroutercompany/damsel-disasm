@@ -46,6 +46,8 @@ pub(crate) struct Mapped {
     pub(crate) region: Option<String>,
     /// Where the run stops being mapped, when it was cut.
     pub(crate) region_end: Option<u64>,
+    /// What ends where the run was cut: a section, or a segment.
+    pub(crate) cut_at: Option<String>,
 }
 
 fn not_mapped(address: u64, why: &str) -> CliRunError {
@@ -93,6 +95,7 @@ pub(crate) fn read_mapped(
                 truncated: take < len,
                 region_end: (take < len).then(|| address + take as u64),
                 bytes: bytes.to_vec(),
+                cut_at: (take < len).then(|| section.full_name()),
                 region: Some(section.full_name()),
             })
         }
@@ -110,7 +113,20 @@ pub(crate) fn read_mapped(
                             .contains(&address)
                 })
                 .map(|section| section.name.clone());
+            // The cut is the end of a segment; a section is named only when
+            // it ends exactly there.
+            let cut_end = address + bytes.len() as u64;
+            let cut_at = (bytes.len() < len).then(|| {
+                image
+                    .sections
+                    .iter()
+                    .find(|section| {
+                        section.allocated && section.address.saturating_add(section.size) == cut_end
+                    })
+                    .map_or_else(|| "segment".to_string(), |section| section.name.clone())
+            });
             Ok(Mapped {
+                cut_at,
                 truncated: bytes.len() < len,
                 region_end: (bytes.len() < len).then(|| address + bytes.len() as u64),
                 bytes: bytes.to_vec(),
@@ -212,11 +228,11 @@ pub(crate) fn handle_hexdump(
             mapped.bytes.len(),
             args.len,
             mapped
-                .region
+                .cut_at
                 .as_deref()
-                .map_or(String::new(), |region| format!(
+                .map_or(String::new(), |what| format!(
                     " (end of {})",
-                    output::line_safe(region)
+                    output::line_safe(what)
                 ))
         );
     }

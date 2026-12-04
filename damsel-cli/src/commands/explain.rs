@@ -5,7 +5,9 @@
 //! decoder does not know something, the output says nothing about it.
 
 use super::common::{CliRunError, map_store_error, project_json};
-use super::disasm::project::{FunctionNames, Target, load_target, open, place_error};
+use super::disasm::project::{
+    FunctionNames, Target, apply_names, check_code, load_target, open, place_error,
+};
 use super::disasm::{DisasmFlagArgs, execute_disassembly};
 use super::hexdump::hex_string;
 use crate::output::{self, line_safe};
@@ -15,7 +17,7 @@ use damsel_core::{
     semantics_arm64, semantics_x86_64,
 };
 use damsel_project::nav::XrefTarget;
-use damsel_project::nav::resolve::{NameSpace, Resolver};
+use damsel_project::nav::resolve::{NameSpace, Resolved, Resolver, bound_range};
 use damsel_project::{ProjectStore, StoreHandle};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -157,6 +159,68 @@ fn decode_one(
             ))
         }
     }
+}
+
+/// Whether `address` is where an instruction starts. arm64 instructions are
+/// four bytes, so a misaligned address is refused. On x86_64 the starts
+/// are found by decoding from the start of the function that holds the
+/// address; an address inside an instruction is refused. Where no function
+/// is known the answer is `false`: the address is explained, unchecked.
+fn check_start(
+    target: &Target,
+    resolver: &Resolver<'_>,
+    place: &Resolved,
+    address: u64,
+) -> Result<bool, CliRunError> {
+    let architecture = match target {
+        Target::MachO(image) => image.architecture(),
+        Target::Elf(image) => image.architecture,
+    };
+    if architecture != Architecture::X86_64 {
+        if address % 4 != 0 {
+            return Err(CliRunError::command(
+                "decode_error",
+                format!(
+                    "address {address:#x} is not aligned to an instruction (arm64 instructions are 4 bytes); the nearest start below is {:#x}",
+                    address & !3
+                ),
+            ));
+        }
+        return Ok(true);
+    }
+    let (Target::Elf(image), Some(function)) = (target, place.function.as_ref()) else {
+        return Ok(false);
+    };
+    let bound = resolver
+        .bound(function.address, function.source_id)
+        .map_err(map_store_error)?;
+    let Some((from, end)) = bound.as_deref().and_then(bound_range) else {
+        return Ok(false);
+    };
+    if !(from..end).contains(&address) {
+        return Ok(false);
+    }
+    let len = usize::try_from(end.min(address + MAX_INSTRUCTION_BYTES as u64) - from).unwrap_or(0);
+    let bytes = image.bytes_from_vaddr(from, len);
+    let Ok(instructions) = image.decode(bytes, from) else {
+        return Ok(false);
+    };
+    for instruction in &instructions {
+        if instruction.address == address {
+            return Ok(true);
+        }
+        let next = instruction.address + u64::from(instruction.size);
+        if instruction.address < address && address < next {
+            return Err(CliRunError::command(
+                "decode_error",
+                format!(
+                    "address {address:#x} is inside the instruction at {:#x} ({} bytes)",
+                    instruction.address, instruction.size
+                ),
+            ));
+        }
+    }
+    Ok(false)
 }
 
 /// The class the decoder's classification gives, and whether the transfer
@@ -435,8 +499,12 @@ pub(crate) fn handle_explain(
         ));
     };
     let target = load_target(&project_dir)?;
-    let (instruction, bytes, architecture) = decode_one(&target, address)?;
     let place = resolver.locate(address).map_err(map_store_error)?;
+    check_code(&target, address)?;
+    let start_checked = check_start(&target, &resolver, &place, address)?;
+    let (mut instruction, bytes, architecture) = decode_one(&target, address)?;
+    let mut project_names = FunctionNames::new(&resolver);
+    apply_names(&mut instruction, &mut project_names)?;
     let class = class_of(&instruction, architecture);
     let recorded = recordings(&store, &resolver, address)?;
 
@@ -489,6 +557,7 @@ pub(crate) fn handle_explain(
                 "offset": hex(function.offset),
             })),
             "section": section,
+            "start_checked": start_checked,
             "annotations": annotations,
             "references_from": {
                 "total": recorded.from_total,
@@ -555,6 +624,11 @@ pub(crate) fn handle_explain(
     }
     for annotation in &annotations {
         println!("note:         {}", line_safe(annotation));
+    }
+    if !start_checked {
+        println!(
+            "note:         the start of this instruction could not be checked: no known function holds the address"
+        );
     }
     println!("references from: {}", recorded.from_total);
     for row in &recorded.from {
