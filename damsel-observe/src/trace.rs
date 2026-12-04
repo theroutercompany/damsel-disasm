@@ -73,8 +73,9 @@ impl Protection {
                 "PROT_READ" => protection.read = true,
                 "PROT_WRITE" => protection.write = true,
                 "PROT_EXEC" => protection.execute = true,
-                // PROT_GROWSDOWN, PROT_SEM, PROT_BTI, PROT_MTE: not about
-                // reading, writing or running.
+                // PROT_SEM, PROT_BTI, PROT_MTE: not about reading,
+                // writing or running. PROT_GROWSDOWN and PROT_GROWSUP
+                // are about which pages: see `grows`.
                 other if other.starts_with("PROT_") => {}
                 other if other.starts_with(|character: char| character.is_ascii_digit()) => {
                     let bits = number(other)?;
@@ -706,8 +707,8 @@ pub struct EndpointUse {
 pub struct ThreadSummary {
     pub tid: u32,
     pub events: u64,
-    /// `exited with N`, `killed by SIGNAL`, or `None` when the log does
-    /// not say.
+    /// `exited with N`, `killed by SIGNAL`, `went on as thread N by
+    /// execve`, or `None` when the log does not say.
     pub end: Option<String>,
 }
 
@@ -912,6 +913,20 @@ fn mapping(
     };
     let (first, end) = pages(start, length, page)?;
     Some((first, end, protection, backing))
+}
+
+/// Whether a `mprotect` asks for the pages up to the end of a mapping
+/// that grows: `PROT_GROWSDOWN` or `PROT_GROWSUP`, as names or as bits
+/// of a number.
+fn grows(protection: &str) -> bool {
+    const GROWS: u64 = 0x0100_0000 | 0x0200_0000;
+    protection.split('|').any(|flag| {
+        let flag = flag.trim();
+        flag == "PROT_GROWSDOWN"
+            || flag == "PROT_GROWSUP"
+            || (flag.starts_with(|character: char| character.is_ascii_digit())
+                && number(flag).is_some_and(|bits| bits & GROWS != 0))
+    })
 }
 
 /// The pages a `mprotect` names and the protection it asks for.
@@ -1428,6 +1443,14 @@ impl Replay {
             }
             "mprotect" | "pkey_mprotect" => {
                 let (first, end, protection) = protecting(&arguments, self.page)?;
+                // The call also changes pages it does not name, to the
+                // end of a mapping that grows (a stack). Which those
+                // are is not followed: the pages named change as for
+                // any call, and the call is counted.
+                if arguments.get(2).is_some_and(|flags| grows(flags)) {
+                    self.not_followed += 1;
+                    self.first_not_followed.get_or_insert(index);
+                }
                 let unknown = self.backing(MemoryBacking::Unknown);
                 let heap = self.backing(MemoryBacking::Heap);
                 let space_index = self.space(tid);
@@ -1810,8 +1833,11 @@ impl Replay {
                 let heap_start = *space.heap_start.get_or_insert(now);
                 let old_end = space.heap_end.unwrap_or(heap_start);
                 space.heap_end = Some(now);
-                if now > old_end {
-                    let (first, end) = pages(old_end, now - old_end, page)?;
+                // The kernel maps from the end of the last page of the
+                // old heap to the end of the last page of the new one:
+                // a break that moves within a page maps nothing.
+                let (first, end) = (round_up(old_end, page)?, round_up(now, page)?);
+                if end > first {
                     let protection = Protection {
                         read: true,
                         write: true,
@@ -1842,9 +1868,8 @@ impl Replay {
                         backing: Some(heap as usize),
                     }));
                 }
-                let (kept_end, old_page_end) = (round_up(now, page)?, round_up(old_end, page)?);
-                if kept_end < old_page_end {
-                    space.unmap(kept_end, old_page_end, &mut self.budget);
+                if end < first {
+                    space.unmap(end, first, &mut self.budget);
                 }
                 Some(None)
             }
@@ -2043,6 +2068,8 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
     let mut endpoints: Vec<EndpointUse> = Vec::new();
     let mut endpoint_index: HashMap<(String, String), usize> = HashMap::new();
     let mut threads: BTreeMap<u32, ThreadSummary> = BTreeMap::new();
+    // (a thread that ran `execve`, the thread it went on as)
+    let mut became: Vec<(u32, u32)> = Vec::new();
     let started_us = events.iter().find_map(|event| event.time_us);
 
     let mut reports = Vec::with_capacity(events.len());
@@ -2061,6 +2088,10 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         });
         summary.events += 1;
         match &kind {
+            // Another thread ran `execve` and goes on under this id:
+            // that is the end of that thread, which has no line for it
+            // in its own log.
+            EventKind::Superseded { by } => became.push((*by, tid)),
             EventKind::Exited { code } => summary.end = Some(format!("exited with {code}")),
             EventKind::Killed { signal } => summary.end = Some(format!("killed by {signal}")),
             _ => {}
@@ -2464,7 +2495,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
     }
     if replay.not_followed > 0 {
         notes.push(format!(
-            "{} calls that change memory were not followed (the first is event {}): `shmat`, `remap_file_pages`, or arguments that were not understood; the alarms may be incomplete",
+            "{} calls that change memory were not followed (the first is event {}): `shmat`, `remap_file_pages`, a `mprotect` with `PROT_GROWSDOWN` or `PROT_GROWSUP` beyond the pages it names, or arguments that were not understood; the alarms may be incomplete",
             replay.not_followed,
             replay.first_not_followed.unwrap_or(0)
         ));
@@ -2474,6 +2505,14 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
             "strace named {tool_symbols_absent} frames with symbols their files do not have: {}; those files may not be the ones that ran",
             first_absent.unwrap_or_default()
         ));
+    }
+
+    for (thread, first) in became {
+        if let Some(summary) = threads.get_mut(&thread)
+            && summary.end.is_none()
+        {
+            summary.end = Some(format!("went on as thread {first} by execve"));
+        }
     }
 
     TraceReport {

@@ -334,6 +334,33 @@ fn imported_logs_of_a_thread_with_no_end_leave_the_count_of_alarms_incomplete() 
 }
 
 #[test]
+fn a_thread_that_went_on_by_execve_does_not_leave_the_count_of_alarms_incomplete() {
+    // A thread that is not the first ran `execve`: its log has no line
+    // for an exit, and nothing is missing.
+    let dir = work_dir("exec-thread");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../damsel-observe/tests/fixtures/strace-6.8/exec-thread");
+    for (name, before) in [
+        ("t.32684", ""),
+        ("t.32685", "1796155309.038000 getpid() = 32684 <0.000001>\n"),
+    ] {
+        let recorded = std::fs::read_to_string(fixture.join(name)).expect("fixture");
+        std::fs::write(dir.join(name), format!("{before}{recorded}")).expect("write log");
+    }
+    let report = json_of(
+        damsel()
+            .args(["observe", "trace", "--format", "json", "--import"])
+            .arg(dir.join("t")),
+    );
+    assert_eq!(report["threads"].as_array().map(Vec::len), Some(2));
+    assert_eq!(report["alarms_incomplete"], false, "{report:#}");
+    assert!(
+        !report["notes"].to_string().contains("no end in the logs"),
+        "{report:#}"
+    );
+}
+
+#[test]
 fn imported_logs_are_followed_in_the_page_size_given() {
     // A log does not say how large a page was where it was recorded.
     // With pages of 64 KiB, unmapping one byte unmaps the page: what is
