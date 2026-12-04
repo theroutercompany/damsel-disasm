@@ -24,12 +24,20 @@ GitHub prerelease conventions:
   the jumps that close the two arms; `do {` lists the branch of its
   `} while`. Every instruction of a function is on a line or in `elided`.
   Each line has an `id` (`<entry>.<first address>.<kind>.<n>`, for example
-  `2012d0.2012d4.stmt.0`) that is the same on every render of the same
-  bytes and unique within the function. An arm64 `mov` or `ldr` that
-  writes an SME tile and not a register is listed as elided (`no modelled
-  effect`) instead of being dropped. The IR records the site of every
-  statement and of every block end; IR stored before this change reads
-  with the block start in their place.
+  `2012d0.2012d4.stmt.0`; `<entry>.end` for the closing brace), a `kind`
+  and `block_address`, the start of its block. They are the same on every
+  render of the same bytes, and ids are unique within the function. The
+  web route sends `id` and `block` for each line, and the pseudocode pane
+  marks the lines that stand for the selected instruction and the other
+  lines of its block. The IR records the site of every statement and of
+  every block end; IR stored before this change reads with the block start
+  in their place. Pseudocode text is unchanged except in one case: an
+  arm64 instruction with no modelled effect (an SME `mov` or `ldr` that
+  writes a tile and not a register) is now listed as elided, with the
+  reason `no modelled effect`, where it used to leave no trace; when it
+  was alone in a trailing block, that block, which used to be dropped, now
+  shows, so a `goto sub_<address>` can become `goto L_<address>` with its
+  label, or a loop can show as `do { } while`.
 - Readable Swift names in pseudocode: a call to a Swift function,
   method, getter, setter or initializer prints its demangled name
   (`Swift.print();`, `Swift.Array.count.getter();`, `main.Foo.init();`),
