@@ -40,6 +40,8 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case copySelectedInstruction = "edit.copy_selected_instruction"
     case copySelectedRow = "edit.copy_selected_row"
     case copySelectedRoute = "edit.copy_selected_route"
+    case copyBytes = "edit.copy_bytes"
+    case copyBytesAsCArray = "edit.copy_bytes_as_c_array"
     case undoAnnotation = "edit.undo"
     case redoAnnotation = "edit.redo"
     case renameFunction = "edit.rename_function"
@@ -435,6 +437,18 @@ public enum DamselCommandRegistry {
         DamselCommandDescriptor(
             id: .copySelectedRoute,
             title: "Copy Selected Route",
+            menuPath: ["Edit"]
+        ),
+        // The Copy As forms of the context menu, for the selected
+        // instruction, with no default key.
+        DamselCommandDescriptor(
+            id: .copyBytes,
+            title: "Copy as Hex Bytes",
+            menuPath: ["Edit"]
+        ),
+        DamselCommandDescriptor(
+            id: .copyBytesAsCArray,
+            title: "Copy as C Array",
             menuPath: ["Edit"]
         ),
         // Undo and Redo of the renames and comments of the open project
