@@ -1064,7 +1064,13 @@ fn with_unreadable_seed_and_bound(target: &Path) {
     assert!(rewritten >= 2, "both payloads are in project.db");
     std::fs::write(&db, bytes).unwrap();
 
-    // Any read of the seeds or bounds now fails.
+    // Any read of the seeds or bounds now fails. The navigation index holds
+    // its own copy of the functions and reads the facts of one function
+    // only, so it would answer without touching these; the project is
+    // read from its facts here.
+    for name in ["nav.db", "nav.db-wal", "nav.db-shm"] {
+        let _ = std::fs::remove_file(db.with_file_name(name));
+    }
     let out = decompile_text(target, &["--function", "sum_to"]);
     assert_eq!(error_code(&out), "store_error", "{out:?}");
 }

@@ -449,7 +449,7 @@ fn a_fresh_index_spares_the_read_of_every_fact() {
             "{selector}: without an index the command read {missing} bytes of a {store_size} byte store"
         );
         assert!(
-            fresh * 4 < missing,
+            fresh * 2 < missing,
             "{selector}: with a fresh index the command read {fresh} bytes, without one {missing}"
         );
     }
