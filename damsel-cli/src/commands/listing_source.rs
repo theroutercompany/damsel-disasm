@@ -99,12 +99,14 @@ impl<'a> ListingSource<'a> {
         let index = match mode {
             IndexMode::Off => None,
             // Any error, locked or not, leaves the facts as the source.
-            IndexMode::Auto => match nav::open_within(store, INDEX_WAIT) {
+            IndexMode::Auto => match super::demangle::open_index_within(store, INDEX_WAIT) {
                 Ok(Ok(index)) => Some(index),
                 Ok(Err(_)) | Err(_) => None,
             },
             IndexMode::Require => {
-                match nav::open_within(store, INDEX_WAIT).map_err(map_store_error)? {
+                match super::demangle::open_index_within(store, INDEX_WAIT)
+                    .map_err(map_store_error)?
+                {
                     Ok(index) => Some(index),
                     Err(reason) => return Err(busy_error(reason)),
                 }
@@ -625,6 +627,16 @@ pub(crate) struct SearchQuery<'a> {
     pub(crate) strings: Option<&'a StringValues>,
 }
 
+/// What a source knows of the readable form of a candidate's name.
+pub(crate) enum Readable {
+    /// Nothing: the caller makes the name readable when it needs the text.
+    Unknown,
+    /// The index's answer: the stored readable form of a C++ name, `None`
+    /// for a name without one (a Swift name, a plain name, a name the
+    /// reader does not take, or one past the build budget).
+    Stored(Option<String>),
+}
+
 /// One named object a search may list.
 pub(crate) struct Candidate {
     pub(crate) kind_priority: u8,
@@ -632,9 +644,15 @@ pub(crate) struct Candidate {
     pub(crate) name: String,
     pub(crate) object: String,
     pub(crate) address: Option<u64>,
+    pub(crate) readable: Readable,
 }
 
-fn name_candidate(kind: NameKind, name: String, address: Option<u64>) -> Candidate {
+fn name_candidate(
+    kind: NameKind,
+    name: String,
+    address: Option<u64>,
+    readable: Readable,
+) -> Candidate {
     let (kind_priority, kind) = match kind {
         NameKind::Function => (0, "function"),
         NameKind::Symbol => (1, "symbol"),
@@ -651,6 +669,7 @@ fn name_candidate(kind: NameKind, name: String, address: Option<u64>) -> Candida
         name,
         object,
         address: address.filter(|_| kind == "function"),
+        readable,
     }
 }
 
@@ -677,6 +696,7 @@ fn annotation_candidate(
         name: value.to_string(),
         object: object.to_string(),
         address,
+        readable: Readable::Unknown,
     })
 }
 
@@ -688,20 +708,17 @@ struct ReadableScan {
     starts: &'static [&'static str],
 }
 
-/// Swift, then Itanium C++ (ELF `_Z`, Mach-O `__Z`).
-const READABLE_SCANS: [ReadableScan; 2] = [
-    ReadableScan {
-        contains: "$s",
-        starts: &["$s", "_$s"],
-    },
-    ReadableScan {
-        contains: "_Z",
-        starts: &["_Z", "__Z"],
-    },
-];
+/// Swift only: the index stores the readable form of C++ names, so a
+/// search matches those through the index; a Swift name is made readable
+/// when it is shown, and is found by this scan.
+const READABLE_SCANS: [ReadableScan; 1] = [ReadableScan {
+    contains: "$s",
+    starts: &["$s", "_$s"],
+}];
 
-/// The scans a literal search makes for readable-form matches: none with
-/// `--raw-names`, or when no wanted kind has a readable form.
+/// The scans a literal search makes for readable-form matches the index
+/// does not hold: none with `--raw-names`, or when no wanted kind has a
+/// readable form.
 fn readable_scans(raw_names: bool, wanted: bool) -> &'static [ReadableScan] {
     if raw_names || !wanted {
         &[]
@@ -731,15 +748,25 @@ fn search_from_index(index: &Nav, query: &SearchQuery<'_>) -> Result<Vec<Candida
     match query.literal {
         Some(literal) => {
             for kind in &per_kind {
-                for hit in index.search_names_raw(literal, *kind, usize::MAX)? {
-                    candidates.push(name_candidate(hit.kind, hit.name, hit.address));
+                // The raw text or the stored readable form contains the
+                // literal; `--raw-names` looks at the raw text alone.
+                let hits = if query.raw_names {
+                    index.search_names_raw(literal, *kind, usize::MAX)?
+                } else {
+                    index.search_names(literal, *kind, usize::MAX)?
+                };
+                for hit in hits {
+                    candidates.push(name_candidate(
+                        hit.kind,
+                        hit.name,
+                        hit.address,
+                        Readable::Stored(hit.display),
+                    ));
                 }
             }
-            // A readable name differs from the raw one only for a Swift
-            // name (`$s` or `_$s` first) or a C++ name (`_Z` or `__Z`
-            // first), so these are all the names that can match by their
-            // readable form alone. Temporary until #371 stores the
-            // readable names in the index.
+            // The index stores no readable form for a Swift name (`$s` or
+            // `_$s` first), so these are all the names that can match by
+            // their readable form alone.
             // One scan of the name table for all kinds.
             let readable = |kind: NameKind| kind != NameKind::Section && name_kinds.contains(&kind);
             let wanted = name_kinds.iter().any(|kind| readable(*kind));
@@ -749,7 +776,12 @@ fn search_from_index(index: &Nav, query: &SearchQuery<'_>) -> Result<Vec<Candida
                         && !hit.name.contains(literal)
                         && scan.starts.iter().any(|start| hit.name.starts_with(start))
                     {
-                        candidates.push(name_candidate(hit.kind, hit.name, hit.address));
+                        candidates.push(name_candidate(
+                            hit.kind,
+                            hit.name,
+                            hit.address,
+                            Readable::Stored(hit.display),
+                        ));
                     }
                 }
             }
@@ -763,7 +795,12 @@ fn search_from_index(index: &Nav, query: &SearchQuery<'_>) -> Result<Vec<Candida
                     let last_page = page.len() < PAGE;
                     after = page.last().map(|row| row.id);
                     for row in page {
-                        candidates.push(name_candidate(row.kind, row.name, row.address));
+                        candidates.push(name_candidate(
+                            row.kind,
+                            row.name,
+                            row.address,
+                            Readable::Stored(row.display),
+                        ));
                     }
                     if last_page {
                         break;
@@ -784,6 +821,7 @@ fn search_from_index(index: &Nav, query: &SearchQuery<'_>) -> Result<Vec<Candida
                     name: value,
                     object: format!("string:{:#x}", string.address),
                     address: Some(string.address),
+                    readable: Readable::Unknown,
                 });
             }
         }
@@ -818,6 +856,7 @@ fn search_from_facts(
             name: name.to_string(),
             object,
             address,
+            readable: Readable::Unknown,
         });
     };
 
@@ -955,23 +994,28 @@ mod readable_scan_tests {
             .iter()
             .map(|scan| scan.contains)
             .collect();
-        assert_eq!(contains, ["$s", "_Z"]);
+        assert_eq!(contains, ["$s"]);
     }
 
     #[test]
-    fn the_two_scans_take_disjoint_names() {
-        for name in ["_Z3fooi", "__Z3fooi", "$s4main", "_$s4main", "_Z1a$s"] {
-            let taken = READABLE_SCANS
+    fn the_scan_takes_swift_names_only() {
+        for (name, taken) in [
+            ("$s4main", true),
+            ("_$s4main", true),
+            ("_Z3fooi", false),
+            ("__Z3fooi", false),
+            ("_Z1a$s", false),
+        ] {
+            let scanned = READABLE_SCANS
                 .iter()
-                .filter(|scan| scan.starts.iter().any(|start| name.starts_with(start)))
-                .count();
-            assert_eq!(taken, 1, "{name}");
+                .any(|scan| scan.starts.iter().any(|start| name.starts_with(start)));
+            assert_eq!(scanned, taken, "{name}");
         }
     }
 
-    /// The names that reach `search` by their readable form alone: a name
-    /// with `_Z` inside it, and a name that holds the query text, are not
-    /// among them.
+    /// The C++ names that reach `search` by their readable form come from
+    /// the index, which stores it: a name with `_Z` inside it has none, and
+    /// a name that holds the query text comes once.
     #[test]
     fn the_readable_scan_takes_neither_a_late_start_nor_the_query_text() {
         use damsel_project::{
@@ -1028,27 +1072,44 @@ mod readable_scan_tests {
         }
         store.commit_batch().expect("commit");
 
-        let found = ListingSource::open(&store, IndexMode::Require)
-            .expect("open index")
-            .search(&SearchQuery {
-                literal: Some("foo"),
-                raw_names: false,
-                kinds: SearchKinds {
-                    function: true,
-                    symbol: false,
-                    import: false,
-                    section: false,
-                    string: false,
-                    comment: false,
-                    tag: false,
-                },
-                strings: None,
-            })
-            .expect("search");
-        let mut found: Vec<&str> = found.iter().map(|c| c.name.as_str()).collect();
-        found.sort_unstable();
-        // The name with the query text comes once, from the literal search.
-        assert_eq!(found, ["_Z3barv", "_Z3foov"]);
+        let source = ListingSource::open(&store, IndexMode::Require).expect("open index");
+        let search = |literal: &str| {
+            let found = source
+                .search(&SearchQuery {
+                    literal: Some(literal),
+                    raw_names: false,
+                    kinds: SearchKinds {
+                        function: true,
+                        symbol: false,
+                        import: false,
+                        section: false,
+                        string: false,
+                        comment: false,
+                        tag: false,
+                    },
+                    strings: None,
+                })
+                .expect("search");
+            let mut found: Vec<(String, Option<String>)> = found
+                .into_iter()
+                .map(|c| match c.readable {
+                    Readable::Stored(stored) => (c.name, stored),
+                    Readable::Unknown => panic!("the index gave no stored answer for {}", c.name),
+                })
+                .collect();
+            found.sort();
+            found
+        };
+        // The name with the query text comes once, with its stored form.
+        assert_eq!(
+            search("foo"),
+            [("_Z3foov".to_string(), Some("foo()".to_string()))]
+        );
+        // A readable form alone matches; `x_Z3barv` has none.
+        assert_eq!(
+            search("bar()"),
+            [("_Z3barv".to_string(), Some("bar()".to_string()))]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
