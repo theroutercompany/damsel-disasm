@@ -517,3 +517,76 @@ fn only_so_many_files_are_looked_at_for_one_trace() {
         "{notes:?}"
     );
 }
+
+#[test]
+fn only_so_many_functions_are_held_for_one_trace() {
+    // A file with a symbol for every frame of the log: 1,048,640 frames,
+    // each in a function of its own. A function costs an entry, and a
+    // file chooses how many it has.
+    const LIMIT: u64 = 1 << 20;
+    const CALLS: u64 = LIMIT / 64 + 1;
+    const BASE: u64 = 0x10_0000;
+    let mut files = Files::default();
+    files.images.insert(
+        "/opt/app".to_string(),
+        (
+            ModuleImage {
+                layout: ModuleLayout {
+                    segments: vec![LoadSegment {
+                        address: BASE,
+                        file_offset: BASE,
+                        file_size: 0x20_0000,
+                        executable: true,
+                    }],
+                },
+                symbols: SymbolIndex::from_entries(
+                    (0..CALLS * 64).map(|index| (BASE + index, 1, "f".to_string())),
+                    [(BASE, BASE + 0x20_0000)],
+                ),
+                build_id: None,
+            },
+            None,
+        ),
+    );
+    let mut text = String::new();
+    for call in 0..CALLS {
+        text.push_str(&format!("1700000000.{call:06} getpid() = 100\n"));
+        for frame in 0..64 {
+            text.push_str(&format!(
+                " > /opt/app() [{:#x}]\n",
+                BASE + call * 64 + frame
+            ));
+        }
+    }
+    // Read as the report itself: a million frames as JSON values would
+    // be the larger part of this test.
+    let report = build_trace_report(read(&[(100, &text)]), &mut files);
+    assert_eq!(report.functions.len() as u64, LIMIT);
+    let frames: Vec<_> = report
+        .events
+        .iter()
+        .flat_map(|event| event.frames.iter())
+        .collect();
+    assert_eq!(frames.len() as u64, CALLS * 64);
+    // Every frame is placed; the last 64 are in no function.
+    assert!(frames.iter().all(|frame| frame.static_address.is_some()));
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| frame.function.is_none())
+            .count(),
+        64
+    );
+    assert!(
+        frames[LIMIT as usize..]
+            .iter()
+            .all(|frame| frame.function.is_none())
+    );
+    assert!(
+        report.notes.iter().any(|note| note.starts_with(
+            "64 stack frames are in functions past the limit of 1048576 functions for one trace"
+        )),
+        "{:?}",
+        report.notes
+    );
+}
