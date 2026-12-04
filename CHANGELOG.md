@@ -15,17 +15,24 @@ GitHub prerelease conventions:
   `query --callees-of F [--depth N]` goes downwards, as an indented tree
   (JSON: a `tree` beside the direct `callers`/`callees`). A function
   seen before is a leaf marked `repeated` and is not expanded twice, and
-  an answer holds at most `--max-nodes` functions (default 10,000, at
-  most 1,000,000) and says when it was cut. Without `--depth`,
-  `--callers-of` prints what it printed before. The new
+  an answer holds at most `--max-nodes` functions, the root included
+  (at most 1,000,000), and says when it was cut. The default bound is
+  10,000 above depth 1 and in `callgraph`; at depth 1 of `query` there
+  is no default bound, so every direct caller or callee is listed unless
+  `--max-nodes` is passed. Without `--depth`, `--callers-of` prints what
+  it printed before. The new
   `damsel callgraph <project> --root F [--depth N] [--direction
   callees|callers] [--max-nodes N] [--dot]` prints the neighbourhood as
   `caller -> callee` edges, as `nodes` and `edges` in JSON, or as a
   Graphviz digraph with escaped names. `summary` lists the callers of
-  the function (a `callers` array in JSON). These read the navigation
+  the function (a `callers` array in JSON; at most 9,999 of them, then
+  a marker row and `callers_truncated`). These read the navigation
   index when it is usable and the stored facts otherwise, with the same
-  output (`DAMSEL_NAV_INDEX`); `query --callers-of` no longer loads
-  every call edge of the project when the index answers.
+  output (`DAMSEL_NAV_INDEX`: `query --callers-of` and `summary` now
+  follow it too, so a value that is not `auto`, `off` or `require` is
+  an error there); `query --callers-of` no longer loads every call edge
+  of the project when the index answers. `summary --markdown` is
+  unchanged and does not read the index.
 - Pseudocode prints an Objective-C message send in bracket form:
   `[x0 title];`, `[x0 setName:x2 age:x3]; /* arguments as integer
   registers */`. It used to print the stub name with two fixed
@@ -140,6 +147,9 @@ GitHub prerelease conventions:
 - Portable self-tests for the real-cache evidence packaging and audit gates.
 
 ### Changed
+- `query --callers-of` prints function names for a line of text, as the
+  other listings do: a control or invisible character or a backslash in
+  a name is written as an escape (JSON keeps the name as it is).
 - The summary of one function (`damsel summary`, the server's summary
   routes and the MCP summary tool) is read from the navigation index
   when the project has a fresh one and a single source, instead of from

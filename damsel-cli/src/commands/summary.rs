@@ -45,6 +45,10 @@ pub(crate) fn handle_summary(
     let report = damsel_decomp::summarize_named_indexed(&store, source.source_id, selector)
         .map_err(|e| CliRunError::command("function_not_found", e.to_string()))?;
 
+    if markdown {
+        print!("{}", damsel_decomp::render_summary_markdown(&report));
+        return Ok(());
+    }
     // The callers: the functions with a call to this one, from the index
     // or the facts as the listings choose.
     let callers = match report
@@ -56,10 +60,6 @@ pub(crate) fn handle_summary(
         None => (Vec::new(), false),
     };
 
-    if markdown {
-        print!("{}", damsel_decomp::render_summary_markdown(&report));
-        return Ok(());
-    }
     if output_settings.format == output::OutputFormat::Json {
         let mut summary = serde_json::to_value(&report).unwrap_or_default();
         summary["callers"] = callers

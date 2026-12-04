@@ -208,11 +208,7 @@ fn handle_neighbours(
     let json_format = output_settings.format == output::OutputFormat::Json;
     let word = direction.word();
     let direct = found.direct();
-    // The first level keeps the spelling `--callers-of` always had.
-    let raw = direction == Direction::Callers;
-    let name_of = |a: u64| {
-        if raw { found.label(a) } else { found.shown(a) }
-    };
+    let name_of = |a: u64| found.shown(a);
     let tree = depth > 1;
 
     if json_format {
