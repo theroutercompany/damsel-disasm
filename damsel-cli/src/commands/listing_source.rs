@@ -968,4 +968,87 @@ mod readable_scan_tests {
             assert_eq!(taken, 1, "{name}");
         }
     }
+
+    /// The names that reach `search` by their readable form alone: a name
+    /// with `_Z` inside it, and a name that holds the query text, are not
+    /// among them.
+    #[test]
+    fn the_readable_scan_takes_neither_a_late_start_nor_the_query_text() {
+        use damsel_project::{
+            AddressSpaceId, AnalysisFact, AnalysisProjectMeta, AnalysisSourceKind, Confidence,
+            Create, FactKind, FactProvenance, ObjectId, ProjectId, SourceRecord, TypedStore,
+            open_store,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "damsel-readable-scan-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        ));
+        let meta = AnalysisProjectMeta {
+            project_id: ProjectId::new("01a183ce-ed53-743d-bec2-6451f8ed4bc9"),
+            name: "readable-scan".to_string(),
+            analyzer_version: "0.1.0".to_string(),
+        };
+        let mut store = open_store(&dir.join("p.damsel").join("project.db"), Create::New, &meta)
+            .expect("open store");
+        let source = store
+            .add_source(SourceRecord {
+                source_id: 0,
+                kind: AnalysisSourceKind::MachOImage,
+                label: Some("names".to_string()),
+                content_hash: Some("names".to_string()),
+                parent_source_id: None,
+                address_spaces: vec![AddressSpaceId::new(damsel_project::names::IMAGE_VMADDR)],
+            })
+            .expect("add source");
+        // The first name is read by its readable form alone. The second has
+        // `_Z` inside it. The third holds the query text.
+        let names = ["_Z3barv", "x_Z3barv", "_Z3foov"];
+        store.begin_batch().expect("begin");
+        for (index, name) in names.iter().enumerate() {
+            let object = format!("function:{:#x}", 0x1000 + index * 0x100);
+            for payload in [
+                "function_starts".to_string(),
+                format!("symbol_table|name={name}|size=0"),
+            ] {
+                store
+                    .put_fact(AnalysisFact {
+                        source_id: source,
+                        object_id: Some(ObjectId::parse(&object).expect("object")),
+                        kind: FactKind::new("seed"),
+                        payload,
+                        confidence: Confidence::Exact,
+                        provenance: FactProvenance::analyzer("ingest_v1", "0.1.0"),
+                    })
+                    .expect("put fact");
+            }
+        }
+        store.commit_batch().expect("commit");
+
+        let found = ListingSource::open(&store, IndexMode::Require)
+            .expect("open index")
+            .search(&SearchQuery {
+                literal: Some("foo"),
+                raw_names: false,
+                kinds: SearchKinds {
+                    function: true,
+                    symbol: false,
+                    import: false,
+                    section: false,
+                    string: false,
+                    comment: false,
+                    tag: false,
+                },
+                image: None,
+            })
+            .expect("search");
+        let mut found: Vec<&str> = found.iter().map(|c| c.name.as_str()).collect();
+        found.sort_unstable();
+        // The name with the query text comes once, from the literal search.
+        assert_eq!(found, ["_Z3barv", "_Z3foov"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

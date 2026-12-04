@@ -737,6 +737,7 @@ const CHARGES: &[(&str, u32)] = &[
     ("_ZGVZ3foovE1x", 16),
     ("_ZTVN2ns5KlassE", 14),
     ("_Z3fooRA10_i", 24),
+    ("_Z3fooRKA10_i", 28),
     ("_Z3fooPA3_A4_i", 23),
     ("_Z3fooPFivE", 20),
     ("_Z1fPDwiEFvvE", 25),

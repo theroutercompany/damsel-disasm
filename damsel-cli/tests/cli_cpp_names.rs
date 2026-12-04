@@ -219,12 +219,7 @@ fn scratch_dir(name: &str) -> ScratchDir {
 }
 
 fn damsel() -> Command {
-    // `DAMSEL_BIN` names another binary, to record the golden files with
-    // the build from before the change.
-    match std::env::var_os("DAMSEL_BIN") {
-        Some(path) => Command::new(path),
-        None => Command::cargo_bin("damsel-cli").expect("damsel-cli binary"),
-    }
+    Command::cargo_bin("damsel-cli").expect("damsel-cli binary")
 }
 
 const NOP: u32 = 0xd503_201f;
@@ -505,17 +500,11 @@ fn search_matches_the_readable_and_the_raw_form() {
 // 15: `--raw-names` output is what it was before the change
 // ---------------------------------------------------------------------------
 
-/// Compares `actual` with the golden file `name`. With `DAMSEL_RECORD_GOLDEN`
-/// set, the file is written instead.
+/// Compares `actual` with the golden file `name`.
 fn assert_golden(name: &str, actual: &[u8]) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/cpp_names")
         .join(name);
-    if std::env::var_os("DAMSEL_RECORD_GOLDEN").is_some() {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, actual).unwrap();
-        return;
-    }
     let golden = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     assert!(
         golden == actual,
@@ -626,4 +615,275 @@ fn worst_case_names_exit_zero_and_keep_their_raw_name_over_a_bound() {
         assert!(stopped > 0, "{command}: no synthetic name stops on a bound");
         assert_eq!(display(CPP_NAMES[0].0), CPP_NAMES[0].1, "{command}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Many long readable names
+// ---------------------------------------------------------------------------
+
+/// Names that differ in a number, each with a readable form of about 16 KB:
+/// `m<n>` taking `P<int, int>` and nine levels of the substitution doubling.
+fn doubling_names(count: usize) -> Vec<String> {
+    let levels: String = (0..9)
+        .map(|level| format!("S_IS{level}_S{level}_E"))
+        .collect();
+    (0..count)
+        .map(|n| format!("_Z7m{n:06}1PIiiE{levels}"))
+        .collect()
+}
+
+/// The readable forms of the doubling names are long, and each one stays
+/// within the output bound.
+#[test]
+fn doubling_names_have_long_readable_forms() {
+    let names = doubling_names(3);
+    for name in &names {
+        let text = itanium::demangle_with(name, &DEFAULT_LIMITS).expect("readable");
+        assert!(text.len() > 8_000, "{} bytes", text.len());
+        assert!(text.len() <= TEXT_CAP);
+    }
+}
+
+/// What a measured run left behind: its exit code, the start of its output,
+/// the size of the output, its number of lines, what it wrote to stderr and
+/// the peak resident memory of the process in KiB.
+#[cfg(target_os = "linux")]
+struct Measured {
+    code: i32,
+    head: Vec<u8>,
+    len: u64,
+    lines: u64,
+    stderr: Vec<u8>,
+    peak_kib: u64,
+}
+
+/// Runs `damsel` with `args`, reading its output as it comes without
+/// keeping it, so the test itself stays small.
+#[cfg(target_os = "linux")]
+fn run_measured(args: &[&str]) -> Measured {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start damsel");
+    let mut stderr = child.stderr.take().expect("stderr");
+    let errors = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes);
+        bytes
+    });
+    let mut stdout = child.stdout.take().expect("stdout");
+    let (mut head, mut len, mut lines) = (Vec::new(), 0_u64, 0_u64);
+    let mut chunk = vec![0_u8; 1 << 16];
+    loop {
+        let read = stdout.read(&mut chunk).expect("read stdout");
+        if read == 0 {
+            break;
+        }
+        let room = 4096_usize.saturating_sub(head.len()).min(read);
+        head.extend_from_slice(&chunk[..room]);
+        len += read as u64;
+        lines += chunk[..read].iter().filter(|byte| **byte == b'\n').count() as u64;
+    }
+    let stderr = errors.join().expect("stderr reader");
+    let mut status = 0;
+    // SAFETY: `rusage` is plain data that `wait4` fills in, and the child
+    // is waited for exactly once, here.
+    let usage = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        let pid = libc::wait4(child.id() as libc::pid_t, &mut status, 0, &mut usage);
+        assert_eq!(pid, child.id() as libc::pid_t, "wait4");
+        usage
+    };
+    assert!(libc::WIFEXITED(status), "damsel did not exit: {status}");
+    Measured {
+        code: libc::WEXITSTATUS(status),
+        head,
+        len,
+        lines,
+        stderr,
+        peak_kib: u64::try_from(usage.ru_maxrss).expect("maxrss"),
+    }
+}
+
+/// Names for the memory tests: enough that all their readable forms
+/// together are 330 MB, in a file of 2.6 MB.
+#[cfg(target_os = "linux")]
+const MEMORY_TEST_NAMES: usize = 20_000;
+
+/// The peak memory, in KiB, that a default `search` and a text `functions`
+/// may use on those names. The process itself needs about 30 to 50 MB.
+#[cfg(target_os = "linux")]
+const SEARCH_PEAK_KIB: u64 = 120 * 1024;
+#[cfg(target_os = "linux")]
+const FUNCTIONS_PEAK_KIB: u64 = 100 * 1024;
+
+/// A search that matches nothing does not keep the readable forms of the
+/// names it looked at.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_default_search_does_not_hold_every_readable_form() {
+    let dir = scratch_dir("memory-search");
+    let names = doubling_names(MEMORY_TEST_NAMES);
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let project = analyzed(&dir, &refs);
+    drop(names);
+
+    let run = run_measured(&["search", &project, "zzzz"]);
+    eprintln!("search zzzz: peak {} KiB", run.peak_kib);
+    assert_eq!(run.code, 0, "{}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&run.head),
+        "search `zzzz`: 0\n",
+        "a search that matches nothing prints only its count"
+    );
+    assert!(
+        run.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        run.peak_kib < SEARCH_PEAK_KIB,
+        "search used {} KiB, over {SEARCH_PEAK_KIB} KiB",
+        run.peak_kib
+    );
+}
+
+/// The text listing makes the readable form of a row when it prints the
+/// row, so its memory does not grow with the size of its output.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_functions_listing_does_not_hold_every_readable_form() {
+    let dir = scratch_dir("memory-functions");
+    let names = doubling_names(MEMORY_TEST_NAMES);
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let project = analyzed(&dir, &refs);
+    drop(names);
+
+    let run = run_measured(&["functions", &project]);
+    eprintln!("functions: peak {} KiB, {} bytes", run.peak_kib, run.len);
+    assert_eq!(run.code, 0, "{}", String::from_utf8_lossy(&run.stderr));
+    assert!(
+        run.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        run.head.starts_with(b"functions: 20000\n"),
+        "{}",
+        String::from_utf8_lossy(&run.head[..64.min(run.head.len())])
+    );
+    assert_eq!(run.lines, MEMORY_TEST_NAMES as u64 + 1);
+    // Every row shows its readable form, which is far longer than its name.
+    assert!(run.len > 300_000_000, "{} bytes", run.len);
+    assert!(
+        run.peak_kib < FUNCTIONS_PEAK_KIB,
+        "functions used {} KiB, over {FUNCTIONS_PEAK_KIB} KiB",
+        run.peak_kib
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `inspect` shows the readable form
+// ---------------------------------------------------------------------------
+
+#[test]
+fn inspect_shows_the_readable_form_of_a_cpp_function() {
+    let dir = scratch_dir("inspect");
+    let project = ordinary_project(&dir);
+    let raw = "_ZN10SkiaHelper16isVCLSkiaEnabledEv";
+    let text = "SkiaHelper::isVCLSkiaEnabled()";
+
+    let body = json_of("inspect", &project, &[raw]);
+    assert_eq!(body["function"]["name"], raw, "{body}");
+    assert_eq!(body["function"]["display_name"], text, "{body}");
+
+    let out = run(false, "inspect", &project, &[raw]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).expect("utf-8");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == format!("readable: {text}")),
+        "{stdout}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The step total over many names
+// ---------------------------------------------------------------------------
+
+/// A number inside a valid, length-prefixed component, in the shapes that
+/// ordinary names have.
+fn numbered_names(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|n| {
+            let id = format!("m{n}");
+            let len = id.len();
+            match n % 8 {
+                0 => format!("_Z{len}{id}PKci"),
+                1 => format!("_ZN4llvm{len}{id}C1Ev"),
+                2 => format!("_ZN{len}{id}4nextEv"),
+                3 => format!("_ZNK2ns{len}{id}3getEv"),
+                4 => format!("_ZTV{len}{id}"),
+                5 => format!("__Z{len}{id}ILi4EEvv"),
+                6 => format!("_ZN2ns{len}{id}D2Ev"),
+                _ => format!("_Z4swapI{len}{id}EvRT_S1_"),
+            }
+        })
+        .collect()
+}
+
+/// Names of the doubling family that differ in a number and are as long as
+/// a name may be: they stop on the step bound.
+fn bound_stopping_names(count: usize) -> Vec<String> {
+    let prefix_len = "_Z7m0000001PIiiE".len();
+    let mut levels = String::new();
+    let mut level = 0;
+    loop {
+        let previous = base36(level);
+        let next = format!("S_IS{previous}_S{previous}_E");
+        if prefix_len + levels.len() + next.len() > NAME_CAP {
+            break;
+        }
+        levels.push_str(&next);
+        level += 1;
+    }
+    (0..count)
+        .map(|n| format!("_Z7m{n:06}1PIiiE{levels}"))
+        .collect()
+}
+
+/// 300,000 ordinary names and 3,000 that stop on the step bound cost no more
+/// than a stated number of steps in all.
+#[test]
+fn many_names_stay_within_a_step_total() {
+    const ORDINARY: usize = 300_000;
+    const AT_THE_BOUND: usize = 3_000;
+    let ordinary = numbered_names(ORDINARY);
+    let hostile = bound_stopping_names(AT_THE_BOUND);
+
+    let mut ordinary_steps = 0_u64;
+    for name in &ordinary {
+        let (result, stats) = itanium::demangle_with_stats(name, &DEFAULT_LIMITS);
+        assert!(result.is_ok(), "{name}: {result:?}");
+        ordinary_steps += u64::from(stats.steps);
+    }
+    let mut hostile_steps = 0_u64;
+    for name in &hostile {
+        let (result, stats) = itanium::demangle_with_stats(name, &DEFAULT_LIMITS);
+        assert_eq!(result, Err(Stop::Steps), "{name}");
+        assert!(stats.steps <= DEFAULT_LIMITS.steps, "{}", stats.steps);
+        hostile_steps += u64::from(stats.steps);
+    }
+    eprintln!("steps: ordinary {ordinary_steps}, at the bound {hostile_steps}");
+    // Measured: 5,661,250 steps for the ordinary names (19 a name) and
+    // 49,152,000 for the others (16,384 a name, the bound).
+    assert!(ordinary_steps < 8_500_000, "ordinary {ordinary_steps}");
+    assert!(hostile_steps <= 50_000_000, "at the bound {hostile_steps}");
 }
