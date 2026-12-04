@@ -40,15 +40,15 @@ pub use resolve::{
     LoadSegment, ModuleLayout, ResolveError, StaticLocation, load_biases, region_containing,
     resolve,
 };
-pub use trace::{
-    Alarm, AlarmKind, EndpointUse, EventReport, FileUse, FrameMemory, FramePlace, FrameUnresolved,
-    MemoryBacking, MemoryEffect, Protection, ThreadSummary, TraceFile, TraceFileLoader,
-    TraceModule, TraceReport, build_trace_report, frame_names_left_out_note,
-    static_address_of_offset, trace_name_budget,
-};
 pub use tools::{
     Ability, Access, KernelSettings, Tier, ToolReport, ToolState, access, check_tools,
     parse_tool_version, tool_names,
+};
+pub use trace::{
+    Alarm, AlarmKind, EndpointUse, EventReport, FileUse, FrameMemory, FramePlace, FrameUnresolved,
+    MemoryBacking, MemoryEffect, Protection, ThreadSummary, TraceFile, TraceFileLoader,
+    TraceFunction, TraceModule, TraceReport, build_trace_report, frame_names_left_out_note,
+    static_address_of_offset, trace_name_budget,
 };
 
 /// Read the memory map and the threads of process `pid` once.

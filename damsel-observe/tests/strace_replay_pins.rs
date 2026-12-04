@@ -212,12 +212,16 @@ const R: &str = "PROT_READ";
 const PAGE_A: u64 = 0x1000_0000;
 
 #[test]
-fn a_failed_mprotect_changes_nothing() {
+fn a_mprotect_refused_for_its_arguments_changes_nothing() {
+    // `EINVAL`: the kernel refused the call before it looked at a page.
     let mut scenario = Scenario::new();
     scenario.map(100, RW, PAGE_A);
     let failed = scenario.event(
         100,
-        &format!("mprotect({PAGE_A:#x}, 4096, {RX}) = -1 EACCES (Permission denied) <0.000005>"),
+        &format!(
+            "mprotect({:#x}, 4096, {RX}) = -1 EINVAL (Invalid argument) <0.000005>",
+            PAGE_A + 1
+        ),
     );
     let probe = scenario.probe(100, PAGE_A + 0x10);
     let flip = scenario.protect(100, PAGE_A, RX);
@@ -233,6 +237,69 @@ fn a_failed_mprotect_changes_nothing() {
     assert_eq!(found[0].0, flip);
     assert!(found[0].1.contains(&"writable_to_executable".to_string()));
     assert_eq!(report["alarms"][0]["before"], "rw-");
+    assert!(report["alarms"][0].get("call_failed").is_none());
+}
+
+#[test]
+fn a_mprotect_that_failed_for_access_raises_its_alarm_and_the_next_one_does_too() {
+    // `EACCES`: the kernel went through the areas and stopped at one
+    // that may not have the protection. The areas before it changed,
+    // and the trace does not say which that one was: the alarm is
+    // raised and says the call failed, and the page keeps a protection
+    // without execute, so the call that works raises the alarm again.
+    let mut scenario = Scenario::new();
+    scenario.map(100, RW, PAGE_A);
+    let failed = scenario.event(
+        100,
+        &format!("mprotect({PAGE_A:#x}, 4096, {RX}) = -1 EACCES (Permission denied) <0.000005>"),
+    );
+    let probe = scenario.probe(100, PAGE_A + 0x10);
+    let flip = scenario.protect(100, PAGE_A, RX);
+    let report = scenario.report();
+
+    assert!(report["events"][failed]["memory"].is_null());
+    assert_eq!(frame_memory(&report, probe)["protection"], "rw-");
+    let found = alarms(&report);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found[0].0, failed);
+    assert!(found[0].1.contains(&"writable_to_executable".to_string()));
+    assert_eq!(report["alarms"][0]["call_failed"], "EACCES");
+    assert_eq!(found[1].0, flip);
+    assert!(found[1].1.contains(&"writable_to_executable".to_string()));
+    assert!(report["alarms"][1].get("call_failed").is_none());
+}
+
+#[test]
+fn a_range_past_unknown_pages_keeps_its_protection_when_a_mprotect_fails_at_a_hole() {
+    // Read-write pages, pages no traced call mapped, read-write pages,
+    // and one call over all of them to read-execute that fails with
+    // `ENOMEM`. The hole is in the pages not known: the range before
+    // them changed. The range after them changed only if the hole is
+    // further on, so the alarm covers it and it stays as it was.
+    let mut scenario = Scenario::new();
+    scenario.map(100, RW, PAGE_A);
+    scenario.map(100, RW, PAGE_A + 0x2000);
+    let failed = scenario.event(
+        100,
+        &format!(
+            "mprotect({PAGE_A:#x}, 16384, {RX}) = -1 ENOMEM (Cannot allocate memory) <0.000005>"
+        ),
+    );
+    let before_the_gap = scenario.probe(100, PAGE_A + 0x10);
+    let after_the_gap = scenario.probe(100, PAGE_A + 0x2010);
+    let in_the_gap = scenario.probe(100, PAGE_A + 0x1010);
+    let report = scenario.report();
+
+    let found = alarms(&report);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, failed);
+    assert_eq!(report["alarms"][0]["call_failed"], "ENOMEM");
+    assert_eq!(report["alarms"][0]["start"], format!("{PAGE_A:#x}"));
+    // To the end of the last range known, not into the pages after it.
+    assert_eq!(report["alarms"][0]["length"], 0x3000);
+    assert_eq!(frame_memory(&report, before_the_gap)["protection"], "r-x");
+    assert_eq!(frame_memory(&report, after_the_gap)["protection"], "rw-");
+    assert!(frame_memory(&report, in_the_gap).is_null());
 }
 
 #[test]

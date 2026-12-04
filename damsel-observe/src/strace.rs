@@ -12,7 +12,7 @@
 //! it follows in the file of one thread; and every limit that drops
 //! something counts what it dropped.
 
-use crate::trace::FramePlace;
+use crate::trace::{FramePlace, FrameUnresolved};
 use serde::Serialize;
 use std::io::BufRead;
 
@@ -31,6 +31,10 @@ pub struct ParseLimits {
     pub text_bytes: u64,
     /// Logs of threads read for one trace, lowest thread ids first.
     pub logs: usize,
+    /// Different files the stack lines of one trace may name. A frame
+    /// in a file past this many is kept without its path and is not
+    /// placed: each file named costs an entry and an open.
+    pub modules: usize,
 }
 
 impl Default for ParseLimits {
@@ -41,6 +45,7 @@ impl Default for ParseLimits {
             frames: 64,
             text_bytes: 256 << 20,
             logs: 1 << 16,
+            modules: 1 << 16,
         }
     }
 }
@@ -161,6 +166,11 @@ pub struct StraceLog {
     /// `execve`, `clone` and the like): the alarms may be incomplete.
     /// They are counted in `unknown_lines` too.
     pub unknown_memory_lines: u64,
+    /// Stack frames in a file past the limit on files named by one
+    /// trace: kept without the path, and not placed.
+    pub frames_past_module_limit: u64,
+    /// That limit.
+    pub module_limit: u64,
 }
 
 /// Why a log was refused as a whole.
@@ -681,7 +691,10 @@ impl StraceReader {
     pub fn new(limits: ParseLimits) -> Self {
         Self {
             limits,
-            log: StraceLog::default(),
+            log: StraceLog {
+                module_limit: limits.modules as u64,
+                ..StraceLog::default()
+            },
             order: Vec::new(),
             next_sequence: 0,
             file_time: 0,
@@ -823,13 +836,21 @@ impl StraceReader {
                         let event = &mut self.log.events[index];
                         if event.frames.len() < self.limits.frames {
                             if let Some(module) = frame.module.take() {
-                                frame.module = Some(match self.modules.get(&module) {
-                                    Some(held) => held.clone(),
-                                    None => {
+                                match self.modules.get(&module) {
+                                    Some(held) => frame.module = Some(held.clone()),
+                                    None if self.modules.len() < self.limits.modules => {
                                         self.modules.insert(module.clone());
-                                        module
+                                        frame.module = Some(module);
                                     }
-                                });
+                                    None => {
+                                        // One file too many: the frame
+                                        // stays, the path does not.
+                                        self.log.frames_past_module_limit += 1;
+                                        frame.unresolved = Some(FrameUnresolved {
+                                            reason: "module_over_limit",
+                                        });
+                                    }
+                                }
                             }
                             event.frames.push(frame);
                         } else {

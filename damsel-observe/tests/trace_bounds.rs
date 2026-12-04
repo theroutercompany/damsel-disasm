@@ -128,12 +128,26 @@ fn pages_side_by_side(count: u64) -> String {
 
 #[test]
 fn a_trace_that_goes_over_its_ranges_again_and_again_is_followed_up_to_a_point_and_says_so() {
-    // 3,000 mappings, each made by its own call, so that none is one
-    // range with its neighbour. Then one call makes them executable (an
-    // alarm), and 3,000 calls change all of them back and forth: nine
-    // million ranges to go over for a log of half a megabyte.
+    // 3,000 one-page mappings side by side, by turns read-write and
+    // read-only: a page that was writable and one that never was are
+    // not one range, whatever is done to both. One call makes them
+    // executable (an alarm), and 3,000 calls change all of them back
+    // and forth: nine million ranges to go over for a log of half a
+    // megabyte.
     const PAGES: u64 = 3_000;
-    let mut text = pages_side_by_side(PAGES);
+    let mut text = String::new();
+    for index in 0..PAGES {
+        let protection = if index % 2 == 0 {
+            "PROT_READ|PROT_WRITE"
+        } else {
+            "PROT_READ"
+        };
+        text.push_str(&format!(
+            "1.{index:06} mmap({:#x}, 4096, {protection}, MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS, -1, 0) = {:#x}\n",
+            BASE + index * 0x1000,
+            BASE + index * 0x1000
+        ));
+    }
     let all = PAGES * 0x1000;
     text.push_str(&format!(
         "2.000000 mprotect({BASE:#x}, {all}, PROT_READ|PROT_EXEC) = 0\n"
@@ -142,18 +156,22 @@ fn a_trace_that_goes_over_its_ranges_again_and_again_is_followed_up_to_a_point_a
         let protection = if index % 2 == 0 {
             "PROT_READ"
         } else {
-            "PROT_READ|PROT_WRITE"
+            "PROT_NONE"
         };
         text.push_str(&format!(
             "3.{index:06} mprotect({BASE:#x}, {all}, {protection}) = 0\n"
         ));
     }
-    // Past the point where the replay stops, nothing is claimed.
+    // Past the point where the replay stops: a call that makes written
+    // pages executable, and one that says by itself what it does.
     text.push_str(&format!(
-        "4.000000 mprotect({BASE:#x}, {all}, PROT_READ|PROT_WRITE|PROT_EXEC) = 0\n"
+        "4.000000 mprotect({BASE:#x}, {all}, PROT_READ|PROT_EXEC) = 0\n"
+    ));
+    text.push_str(&format!(
+        "4.000001 mprotect({BASE:#x}, {all}, PROT_READ|PROT_WRITE|PROT_EXEC) = 0\n"
     ));
     let report = report(read(&[(100, &text)]), &mut Files::default());
-    assert_eq!(report["events"].as_array().map(Vec::len), Some(6_002));
+    assert_eq!(report["events"].as_array().map(Vec::len), Some(6_003));
     let notes = notes(&report);
     assert!(
         notes
@@ -161,12 +179,19 @@ fn a_trace_that_goes_over_its_ranges_again_and_again_is_followed_up_to_a_point_a
             .any(|note| note.contains("the memory changes are followed up to event")),
         "{notes:?}"
     );
-    // The alarm from before the stop stands; the call after it raises
-    // none, and the note says alarms are missing.
+    let stopped = report["replay_stopped_at"].as_u64().expect("stopped");
+    assert!((3_001..6_001).contains(&stopped), "{stopped}");
+    // The alarm from before the stop stands. After it the first call
+    // raises none (the note says so), and the second raises the one
+    // that needs no history.
     assert_eq!(
         kinds(&report),
-        [["writable_to_executable", "executable_without_file"]]
+        [
+            vec!["writable_to_executable", "executable_without_file"],
+            vec!["writable_and_executable"]
+        ]
     );
+    assert_eq!(report["alarms"][1]["event"], 6_002);
 }
 
 #[test]

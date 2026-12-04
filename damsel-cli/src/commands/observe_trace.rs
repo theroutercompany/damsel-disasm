@@ -9,8 +9,8 @@
 
 use super::common::{CliRunError, resolve_project_dir};
 use super::observe::{
-    FunctionSource, IDENTITY_UNVERIFIED, NameBudget, OpenedProject, beside_project, function_text,
-    open_project, owned_by, shown, trusted_dir,
+    FunctionSource, IDENTITY_UNVERIFIED, NameBudget, OpenedProject, beside_project, open_project,
+    owned_by, shown, trusted_dir,
 };
 use crate::output;
 use damsel_observe::strace::{CallResult, EventKind, ParseLimits};
@@ -19,7 +19,8 @@ use damsel_observe::strace_run::{
     strace_version_text, thread_logs, trace_set,
 };
 use damsel_observe::{
-    EventReport, FramePlace, KernelSettings, NameSource, ProjectUse, TraceModule, TraceReport,
+    EventReport, FramePlace, KernelSettings, NameSource, ProjectUse, TraceFunction, TraceModule,
+    TraceReport,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -283,21 +284,12 @@ fn add_trace_project_names(
         .collect::<Result<Vec<_>, CliRunError>>()?;
     let own_uid = KernelSettings::read().effective_uid;
 
-    let TraceReport {
-        modules,
-        events,
-        notes,
-        name_budget,
-        ..
-    } = report;
-    let name_budget = *name_budget;
-
     // The project of each module that has one to use, opened once.
     let mut opened: Vec<Result<OpenedProject<damsel_project::nav::Nav>, String>> = Vec::new();
     let mut opened_at: HashMap<String, usize> = HashMap::new();
     // module path -> (its place in `modules`, its project in `opened`)
     let mut project_of: HashMap<String, (usize, usize)> = HashMap::new();
-    for (at, module) in modules.iter_mut().enumerate() {
+    for (at, module) in report.modules.iter_mut().enumerate() {
         let Some(mut project) = trace_project_of(module, &mut given, own_uid) else {
             continue;
         };
@@ -319,39 +311,9 @@ fn add_trace_project_names(
         module.project = Some(project);
     }
 
-    // One pass over the frames: each is named by the project of its
-    // module, and a project that fails is given up for that module.
-    let (held, left_out) = frame_names(events);
-    let mut names = NameBudget::holding(name_budget, held, left_out);
     if !project_of.is_empty() {
-        for frame in events.iter_mut().flat_map(|event| event.frames.iter_mut()) {
-            let Some(path) = frame.module.as_deref() else {
-                continue;
-            };
-            if frame.static_address.is_none() {
-                continue;
-            }
-            let Some((at, index)) = project_of.get(path).copied() else {
-                continue;
-            };
-            let Ok(project) = &mut opened[index] else {
-                continue;
-            };
-            if let Err(error) = name_frame(project, frame, &mut names) {
-                if let Some(path) = frame.module.as_deref() {
-                    project_of.remove(path);
-                }
-                if let Some(project) = modules[at].project.as_mut() {
-                    project.used = false;
-                    project.detail = Some(format!("the project could not be read: {error}"));
-                }
-            }
-        }
+        name_frames(report, &mut opened, project_of);
     }
-    let (_, left_out) = frame_names(events);
-    names.finish_with(notes, left_out, |count| {
-        damsel_observe::frame_names_left_out_note(count, name_budget)
-    });
     Ok(given
         .iter()
         .filter(|project| !project.used)
@@ -368,48 +330,164 @@ fn add_trace_project_names(
         .collect())
 }
 
-/// (bytes of function names the frames hold, frames whose function
-/// name was left out).
-fn frame_names(events: &[damsel_observe::EventReport]) -> (u64, usize) {
-    let mut held = 0u64;
-    let mut left_out = 0;
-    for function in events
+/// Name the frames with the functions of the projects of their
+/// modules. `project_of` gives, for the path of a module, its place in
+/// the modules of the report and its project in `opened`.
+///
+/// A project is asked once for an address and once for a function, and
+/// a function is held once in the report, however many frames are in
+/// it. The name a frame had from the symbols of its file is dropped
+/// when no frame has it any more, before any name is read from a
+/// project: the names of one report are limited in all, and a report
+/// that came full has room for the names that take their place.
+fn name_frames<S: FunctionSource>(
+    report: &mut TraceReport,
+    opened: &mut [Result<OpenedProject<S>, String>],
+    mut project_of: HashMap<String, (usize, usize)>,
+) {
+    let name_budget = report.name_budget;
+    let held: u64 = report
+        .functions
         .iter()
-        .flat_map(|event| event.frames.iter())
-        .filter_map(|frame| frame.function.as_ref())
-    {
-        held += function.name.as_ref().map_or(0, |name| name.len() as u64);
-        left_out += usize::from(function.name_left_out);
+        .filter_map(|function| function.name.as_ref())
+        .map(|name| name.len() as u64)
+        .sum();
+    let mut names = NameBudget::holding(name_budget, held, names_left_out(report));
+    let TraceReport {
+        modules,
+        events,
+        functions,
+        ..
+    } = &mut *report;
+
+    // Frames that are in each function now.
+    let mut frames_in = vec![0u32; functions.len()];
+    for frame in events.iter().flat_map(|event| event.frames.iter()) {
+        if let Some(count) = frame
+            .function
+            .and_then(|function| frames_in.get_mut(function as usize))
+        {
+            *count = count.saturating_add(1);
+        }
     }
-    (held, left_out)
+
+    // First where each frame is: the function of the project that holds
+    // its address. (project, start of the function) -> its place in
+    // `functions`.
+    let mut placed: HashMap<(usize, u64), u32> = HashMap::new();
+    // (project, module, place in `functions`) of each function to name.
+    let mut to_name: Vec<(usize, usize, u32)> = Vec::new();
+    let mut frames_named: HashMap<usize, u64> = HashMap::new();
+    let gave_up = |project: &mut ProjectUse, named: u64, error: &str| {
+        project.used = named > 0;
+        project.detail = Some(if named > 0 {
+            format!(
+                "the project could not be read to the end: {named} frames are in functions it gave, and the frames it was not asked about keep the names of the file's symbols: {error}"
+            )
+        } else {
+            format!("the project could not be read: {error}")
+        });
+    };
+    for frame in events.iter_mut().flat_map(|event| event.frames.iter_mut()) {
+        let (Some(path), Some(address)) = (frame.module.as_deref(), frame.static_address) else {
+            continue;
+        };
+        let Some((at, index)) = project_of.get(path).copied() else {
+            continue;
+        };
+        let Ok(project) = &mut opened[index] else {
+            continue;
+        };
+        let start = match project.start_at(address) {
+            Ok(Some(start)) => start,
+            Ok(None) => continue,
+            Err(error) => {
+                // The project is given up for this module from here.
+                project_of.remove(path);
+                if let Some(project) = modules[at].project.as_mut() {
+                    gave_up(project, frames_named.get(&at).copied().unwrap_or(0), &error);
+                }
+                continue;
+            }
+        };
+        let function = match placed.get(&(index, start)) {
+            Some(function) => *function,
+            None => {
+                let Ok(function) = u32::try_from(functions.len()) else {
+                    continue;
+                };
+                functions.push(TraceFunction {
+                    name: None,
+                    address: start,
+                    source: NameSource::Project,
+                    name_left_out: false,
+                });
+                placed.insert((index, start), function);
+                to_name.push((index, at, function));
+                function
+            }
+        };
+        if let Some(old) = frame.function.replace(function)
+            && let Some(count) = frames_in.get_mut(old as usize)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0
+                && let Some(name) = functions[old as usize].name.take()
+            {
+                names.give_back(name.len() as u64);
+            }
+        }
+        *frames_named.entry(at).or_default() += 1;
+    }
+
+    // Then the names, one for each function.
+    let without_names = |error: &str| {
+        format!(
+            "the project could not be read to the end: its functions are used, and some are shown without the name it has for them: {error}"
+        )
+    };
+    let mut failed: HashMap<usize, String> = HashMap::new();
+    for (index, at, function) in to_name {
+        if let Some(error) = failed.get(&index) {
+            if let Some(project) = modules[at].project.as_mut() {
+                project.detail = Some(without_names(error));
+            }
+            continue;
+        }
+        let Ok(project) = &mut opened[index] else {
+            continue;
+        };
+        let start = functions[function as usize].address;
+        match project.function_of(start, 0, &mut names) {
+            Ok(Some(named)) => {
+                let function = &mut functions[function as usize];
+                function.name = named.name;
+                function.name_left_out = named.name_left_out;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if let Some(project) = modules[at].project.as_mut() {
+                    project.detail = Some(without_names(&error));
+                }
+                failed.insert(index, error);
+            }
+        }
+    }
+
+    report.drop_unused_functions();
+    let left_out = names_left_out(report);
+    names.finish_with(&mut report.notes, left_out, |count| {
+        damsel_observe::frame_names_left_out_note(count, name_budget)
+    });
 }
 
-/// Name `frame` with the function of the project that its static
-/// address is in. A frame is named by a project once.
-fn name_frame<S: FunctionSource>(
-    project: &mut OpenedProject<S>,
-    frame: &mut FramePlace,
-    names: &mut NameBudget,
-) -> Result<(), String> {
-    let Some(address) = frame.static_address else {
-        return Ok(());
-    };
-    if frame
-        .function
-        .as_ref()
-        .is_some_and(|function| function.source == NameSource::Project)
-    {
-        return Ok(());
-    }
-    let held = frame
-        .function
-        .as_ref()
-        .and_then(|function| function.name.as_ref())
-        .map_or(0, |name| name.len() as u64);
-    if let Some(function) = project.function_of(address, held, names)? {
-        frame.function = Some(Box::new(function));
-    }
-    Ok(())
+/// Functions of the report whose name was left out.
+fn names_left_out(report: &TraceReport) -> usize {
+    report
+        .functions
+        .iter()
+        .filter(|function| function.name_left_out)
+        .count()
 }
 
 pub(crate) struct TraceRequest<'a> {
@@ -584,10 +662,13 @@ fn frame_text(report: &TraceReport, frame: &FramePlace) -> String {
         }
         _ => String::new(),
     };
-    match (&frame.function, frame.static_address) {
-        (Some(function), Some(address)) => format!(
-            "{} in {module} ({address:#x}) [{}{strace_named}]",
-            function_text(function),
+    match (report.function_of(frame), frame.static_address) {
+        (Some((function, offset)), Some(address)) => format!(
+            "{}+{offset:#x} in {module} ({address:#x}) [{}{strace_named}]",
+            match &function.name {
+                Some(name) => shown(name),
+                None => format!("sub_{:x}", function.address).into(),
+            },
             match function.source {
                 NameSource::ElfSymbols => "elf symbols",
                 NameSource::Project => "project",
@@ -702,7 +783,14 @@ fn trace_text(report: &TraceReport, info: &RunInfo, timeline: usize) -> String {
         ));
     }
 
-    out.add(format_args!("alarms: {}", report.alarms.len()));
+    match report.replay_stopped_at {
+        // Said here, where the count is read, and again in a note.
+        Some(event) => out.add(format_args!(
+            "alarms: {} (incomplete: memory was followed up to event {event} only; see the note)",
+            report.alarms.len()
+        )),
+        None => out.add(format_args!("alarms: {}", report.alarms.len())),
+    }
     for alarm in &report.alarms {
         let kinds: Vec<&str> = alarm
             .kinds
@@ -731,6 +819,11 @@ fn trace_text(report: &TraceReport, info: &RunInfo, timeline: usize) -> String {
                 .map_or_else(String::new, |before| format!(" (was {before})")),
             backing_text(report, alarm.backing)
         ));
+        if let Some(error) = alarm.call_failed {
+            out.add(format_args!(
+                "    the call failed ({error}): the kernel changes pages up to the place it fails at, and these are the pages it may have changed"
+            ));
+        }
         if let Some(mapped_by) = alarm.mapped_by.filter(|mapped| *mapped != alarm.event) {
             out.add(format_args!("    mapped by event {mapped_by}"));
         }
@@ -835,141 +928,298 @@ fn trace_text(report: &TraceReport, info: &RunInfo, timeline: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{frame_names, name_frame};
-    use crate::commands::observe::{FunctionSource, NameBudget, OpenedProject};
-    use damsel_observe::strace::EventKind;
+    use super::name_frames;
+    use crate::commands::observe::{FunctionSource, OpenedProject};
+    use damsel_observe::strace::{ParseLimits, StraceReader};
     use damsel_observe::{
-        EventReport, FUNCTION_NAME_BUDGET, FramePlace, FunctionName, NameSource,
+        FUNCTION_NAME_BUDGET, LoadSegment, ModuleImage, ModuleLayout, NameSource, ProjectUse,
+        SymbolIndex, TraceFile, TraceFileLoader, TraceReport, build_trace_report,
         frame_names_left_out_note,
     };
     use std::cell::Cell;
+    use std::collections::HashMap;
     use std::rc::Rc;
 
-    /// A project with one function, which starts at 0x1000 and holds
-    /// every address; it counts what it is asked.
-    struct OneFunction {
+    const MIB: usize = 1 << 20;
+
+    /// A project whose functions are 16 bytes each, all with the same
+    /// name; it counts what it is asked, and fails where told to.
+    struct Functions {
         name: String,
         starts_asked: Rc<Cell<usize>>,
         names_asked: Rc<Cell<usize>>,
+        /// Asking for a start fails from this many asked on.
+        starts_fail_after: usize,
+        /// Asking for a name fails from this many asked on.
+        names_fail_after: usize,
     }
 
-    impl FunctionSource for OneFunction {
-        fn start_of(&self, _address: u64) -> Result<Option<u64>, String> {
+    impl Functions {
+        fn named(name: String) -> Self {
+            Self {
+                name,
+                starts_asked: Rc::new(Cell::new(0)),
+                names_asked: Rc::new(Cell::new(0)),
+                starts_fail_after: usize::MAX,
+                names_fail_after: usize::MAX,
+            }
+        }
+    }
+
+    impl FunctionSource for Functions {
+        fn start_of(&self, address: u64) -> Result<Option<u64>, String> {
+            if self.starts_asked.get() >= self.starts_fail_after {
+                return Err("the database is gone".to_string());
+            }
             self.starts_asked.set(self.starts_asked.get() + 1);
-            Ok(Some(0x1000))
+            Ok(Some(address & !0xf))
         }
 
         fn name_of(&self, _start: u64) -> Result<Option<String>, String> {
+            if self.names_asked.get() >= self.names_fail_after {
+                return Err("the database is gone".to_string());
+            }
             self.names_asked.set(self.names_asked.get() + 1);
             Ok(Some(self.name.clone()))
         }
     }
 
-    const MIB: usize = 1 << 20;
+    /// `/opt/app` with `functions` functions of 16 bytes from 0x1000,
+    /// each named `symbol` in its symbol table.
+    struct App {
+        functions: u64,
+        symbol: String,
+    }
 
-    /// `count` calls of one frame each, at static addresses 0x1010,
-    /// 0x1011 and so on, `distinct` different ones in all. The first
-    /// `named` hold `symbol` from the symbol table; for the others the
-    /// report left that name out.
-    fn events(count: u32, distinct: u32, named: u32, symbol: &str) -> Vec<EventReport> {
-        (0..count)
-            .map(|index| {
-                let offset = 0x10 + u64::from(index % distinct);
-                EventReport {
-                    tid: 1,
-                    time_us: Some(u64::from(index)),
-                    kind: EventKind::Exited { code: 0 },
-                    frames: vec![FramePlace {
-                        module: Some("/opt/app".into()),
-                        symbol: None,
-                        symbol_offset: None,
-                        value: 0x1000 + offset,
-                        deleted: false,
-                        static_address: Some(0x1000 + offset),
-                        function: Some(Box::new(FunctionName {
-                            name: (index < named).then(|| symbol.to_string()),
+    impl TraceFileLoader for App {
+        fn load(&mut self, _path: &str) -> TraceFile {
+            TraceFile {
+                state: "read",
+                detail: None,
+                image: Some(ModuleImage {
+                    layout: ModuleLayout {
+                        segments: vec![LoadSegment {
                             address: 0x1000,
-                            offset,
-                            source: NameSource::ElfSymbols,
-                            name_left_out: index >= named,
-                        })),
-                        tool_symbol_absent: false,
-                        memory: None,
-                        unresolved: None,
-                    }],
-                    frames_dropped: 0,
-                    caller: Some(0),
-                    memory: None,
-                }
-            })
-            .collect()
+                            file_offset: 0x1000,
+                            file_size: 0x1000,
+                            executable: true,
+                        }],
+                    },
+                    symbols: SymbolIndex::from_entries(
+                        (0..self.functions)
+                            .map(|index| (0x1000 + index * 0x10, 0x10, self.symbol.clone())),
+                        [(0x1000, 0x2000)],
+                    ),
+                    build_id: None,
+                }),
+                changed_us: None,
+            }
+        }
+    }
+
+    /// The report of a trace of `/opt/app`: for each of its functions
+    /// two calls from each of two addresses in it, one frame a call.
+    fn report(functions: u64, symbol: &str) -> TraceReport {
+        let mut text = String::new();
+        for call in 0..functions * 4 {
+            let address = 0x1000 + (call % functions) * 0x10 + 4 + (call / functions) % 2;
+            text.push_str(&format!(
+                "{call}.000000 getpid() = 1\n > /opt/app() [{address:#x}]\n"
+            ));
+        }
+        let mut reader = StraceReader::new(ParseLimits::default());
+        reader
+            .read_thread_log(Some(1), text.as_bytes())
+            .expect("log");
+        let mut report = build_trace_report(
+            reader.finish(),
+            &mut App {
+                functions,
+                symbol: symbol.to_string(),
+            },
+        );
+        report.modules[0].project = Some(ProjectUse {
+            path: "/opt/app.damsel".to_string(),
+            used: true,
+            identity: "unverified",
+            detail: None,
+        });
+        report
+    }
+
+    fn name(report: &mut TraceReport, project: Functions) {
+        let mut opened = vec![Ok(OpenedProject::new(project))];
+        let project_of = HashMap::from([("/opt/app".to_string(), (0, 0))]);
+        name_frames(report, &mut opened, project_of);
+    }
+
+    fn held(report: &TraceReport) -> usize {
+        report
+            .functions
+            .iter()
+            .filter_map(|function| function.name.as_ref())
+            .map(String::len)
+            .sum()
+    }
+
+    fn left_out(report: &TraceReport) -> usize {
+        report
+            .functions
+            .iter()
+            .filter(|function| function.name_left_out)
+            .count()
     }
 
     #[test]
     fn the_frames_of_a_trace_ask_a_project_once_for_each_address_and_function() {
-        // 100 calls from 10 addresses of one function. The report came
+        // 400 calls from 200 addresses in 100 functions. The report came
         // with 64 names of 1 MiB kept and 36 left out; the project has
-        // the function under a name as long.
+        // every function under a name as long.
         let symbol = "s".repeat(MIB);
-        let mut events = events(100, 10, 64, &symbol);
-        let mut notes = vec![
-            "another note".to_string(),
-            frame_names_left_out_note(36, FUNCTION_NAME_BUDGET),
-        ];
-        let (held, left_out) = frame_names(&events);
-        assert_eq!((held, left_out), (64 * MIB as u64, 36));
-        let mut names = NameBudget::holding(FUNCTION_NAME_BUDGET, held, left_out);
-        let (starts_asked, names_asked) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
-        let mut project = OpenedProject::new(OneFunction {
-            name: "p".repeat(MIB),
-            starts_asked: starts_asked.clone(),
-            names_asked: names_asked.clone(),
-        });
-        for event in &mut events {
-            name_frame(&mut project, &mut event.frames[0], &mut names).expect("named");
-        }
-        // A second module with the same frames names nothing again.
-        for event in &mut events {
-            name_frame(&mut project, &mut event.frames[0], &mut names).expect("named");
-        }
-        assert_eq!((starts_asked.get(), names_asked.get()), (10, 1));
-        let (held, left_out) = frame_names(&events);
-        assert_eq!((held, left_out), (64 * MIB as u64, 36));
-        assert!(events.iter().all(|event| {
-            event.frames[0]
-                .function
-                .as_ref()
-                .is_some_and(|function| function.source == NameSource::Project)
+        let mut report = report(100, &symbol);
+        assert_eq!((held(&report), left_out(&report)), (64 * MIB, 36));
+        let note = frame_names_left_out_note(36, FUNCTION_NAME_BUDGET);
+        assert!(report.notes.contains(&note), "{:?}", report.notes);
+
+        let project = Functions::named("p".repeat(MIB));
+        let (starts_asked, names_asked) =
+            (project.starts_asked.clone(), project.names_asked.clone());
+        name(&mut report, project);
+        assert_eq!((starts_asked.get(), names_asked.get()), (200, 100));
+        // The names of the symbols went before the project's came: the
+        // report holds as many names as before, each once, and every
+        // frame is in a function of the project.
+        assert_eq!(report.functions.len(), 100);
+        assert_eq!((held(&report), left_out(&report)), (64 * MIB, 36));
+        assert!(
+            report
+                .functions
+                .iter()
+                .all(|function| function.source == NameSource::Project)
+        );
+        let frames: Vec<_> = report
+            .events
+            .iter()
+            .flat_map(|event| event.frames.iter())
+            .collect();
+        assert_eq!(frames.len(), 400);
+        assert!(frames.iter().all(|frame| {
+            report.function_of(frame).is_some_and(|(function, offset)| {
+                function.address % 0x10 == 0 && (offset == 4 || offset == 5)
+            })
         }));
-        names.finish_with(&mut notes, left_out, |count| {
-            frame_names_left_out_note(count, FUNCTION_NAME_BUDGET)
-        });
         assert_eq!(
-            notes,
-            vec![
-                "another note".to_string(),
-                frame_names_left_out_note(36, FUNCTION_NAME_BUDGET)
-            ]
+            report.notes.iter().filter(|kept| **kept == note).count(),
+            1,
+            "{:?}",
+            report.notes
         );
 
-        // With a short name every frame is named and the note goes.
-        let mut events = self::events(100, 10, 64, &symbol);
-        let mut notes = vec![frame_names_left_out_note(36, FUNCTION_NAME_BUDGET)];
-        let (held, left_out) = frame_names(&events);
-        let mut names = NameBudget::holding(FUNCTION_NAME_BUDGET, held, left_out);
-        let mut project = OpenedProject::new(OneFunction {
-            name: "parse".to_string(),
-            starts_asked: Rc::new(Cell::new(0)),
-            names_asked: Rc::new(Cell::new(0)),
-        });
-        for event in &mut events {
-            name_frame(&mut project, &mut event.frames[0], &mut names).expect("named");
-        }
-        let (held, left_out) = frame_names(&events);
-        assert_eq!((held, left_out), (500, 0));
-        names.finish_with(&mut notes, left_out, |count| {
-            frame_names_left_out_note(count, FUNCTION_NAME_BUDGET)
-        });
-        assert!(notes.is_empty(), "{notes:?}");
+        // With a short name every function is named and the note goes.
+        let mut report = self::report(100, &symbol);
+        name(&mut report, Functions::named("parse".to_string()));
+        assert_eq!((held(&report), left_out(&report)), (500, 0));
+        assert!(
+            !report.notes.iter().any(|note| note.contains("left out")),
+            "{:?}",
+            report.notes
+        );
+    }
+
+    #[test]
+    fn a_project_that_fails_part_way_says_what_it_named_and_what_it_did_not() {
+        // The project answers for 3 addresses and then fails: the frames
+        // at those addresses are in its functions, the others keep the
+        // symbols of the file, and the module says both.
+        let mut report = report(4, "from_the_file");
+        let project = Functions {
+            starts_fail_after: 3,
+            ..Functions::named("from_the_project".to_string())
+        };
+        name(&mut report, project);
+        let sources: Vec<NameSource> = report
+            .events
+            .iter()
+            .flat_map(|event| event.frames.iter())
+            .map(|frame| report.function_of(frame).expect("a function").0.source)
+            .collect();
+        assert_eq!(sources.len(), 16);
+        assert_eq!(
+            sources
+                .iter()
+                .filter(|source| **source == NameSource::Project)
+                .count(),
+            3
+        );
+        assert_eq!(
+            sources
+                .iter()
+                .filter(|source| **source == NameSource::ElfSymbols)
+                .count(),
+            13
+        );
+        let project = report.modules[0].project.as_ref().expect("project");
+        assert!(project.used);
+        let detail = project.detail.as_deref().expect("detail");
+        assert!(
+            detail.starts_with(
+                "the project could not be read to the end: 3 frames are in functions it gave"
+            ),
+            "{detail}"
+        );
+        assert!(detail.ends_with("the database is gone"), "{detail}");
+
+        // A project that fails at the first question named nothing.
+        let mut report = self::report(4, "from_the_file");
+        let project = Functions {
+            starts_fail_after: 0,
+            ..Functions::named("from_the_project".to_string())
+        };
+        name(&mut report, project);
+        let project = report.modules[0].project.as_ref().expect("project");
+        assert!(!project.used);
+        assert_eq!(
+            project.detail.as_deref(),
+            Some("the project could not be read: the database is gone")
+        );
+        assert!(
+            report
+                .functions
+                .iter()
+                .all(|function| function.source == NameSource::ElfSymbols)
+        );
+
+        // A project that gives the functions and fails at a name: its
+        // functions stand, without the names it did not give.
+        let mut report = self::report(4, "from_the_file");
+        let project = Functions {
+            names_fail_after: 1,
+            ..Functions::named("from_the_project".to_string())
+        };
+        name(&mut report, project);
+        assert_eq!(report.functions.len(), 4);
+        assert_eq!(
+            report
+                .functions
+                .iter()
+                .filter(|function| function.name.as_deref() == Some("from_the_project"))
+                .count(),
+            1
+        );
+        assert!(
+            report
+                .functions
+                .iter()
+                .all(|function| function.source == NameSource::Project
+                    && function.name.as_deref() != Some("from_the_file"))
+        );
+        let project = report.modules[0].project.as_ref().expect("project");
+        assert!(project.used);
+        assert!(
+            project.detail.as_deref().is_some_and(|detail| detail
+                .starts_with("the project could not be read to the end: its functions are used")),
+            "{:?}",
+            project.detail
+        );
     }
 }

@@ -6,7 +6,7 @@
 //! anything and reads no file itself: module files come through a
 //! [`TraceFileLoader`].
 
-use crate::report::{FunctionName, ModuleImage, NameSource, ProjectUse};
+use crate::report::{ModuleImage, NameSource, ProjectUse};
 use crate::strace::{
     Call, CallResult, EventKind, StraceLog, TraceEvent, split_top_level, unescape,
 };
@@ -155,10 +155,14 @@ impl Range {
     /// Equal in everything but where it ends: two such ranges that
     /// touch are one range.
     fn same_kind(&self, other: &Range) -> bool {
+        self.same_pages(other) && self.mapped_by == other.mapped_by
+    }
+
+    /// Equal in everything but where it ends and which call mapped it.
+    fn same_pages(&self, other: &Range) -> bool {
         self.protection == other.protection
             && self.backing == other.backing
             && self.were_writable == other.were_writable
-            && self.mapped_by == other.mapped_by
     }
 }
 
@@ -257,7 +261,7 @@ impl Space {
         }
         self.ranges.insert(start, Range { end, ..range });
         budget.live += 1;
-        self.join(start, end, budget);
+        self.join(start, end, None, budget);
     }
 
     /// Make one range of the ranges from the one before `start` to the
@@ -265,7 +269,14 @@ impl Space {
     /// does with its areas. A range cut in two and set back is then one
     /// range again, and the count of ranges follows what the program
     /// has, not how many calls it made.
-    fn join(&mut self, start: u64, end: u64, budget: &mut Budget) {
+    ///
+    /// Ranges mapped by different calls stay apart, so that each says
+    /// which call mapped it, but for those inside `across`: one call
+    /// went over all of them, and going over them one by one at every
+    /// later call would let a program spend the work of the replay with
+    /// pages the kernel holds as one area. The range made of them names
+    /// no call.
+    fn join(&mut self, start: u64, end: u64, across: Option<(u64, u64)>, budget: &mut Budget) {
         let from = self
             .ranges
             .range(..start)
@@ -280,13 +291,21 @@ impl Space {
         for (key, range) in run {
             match &mut kept {
                 Some((kept_key, kept_range))
-                    if kept_range.end == key && kept_range.same_kind(&range) =>
+                    if kept_range.end == key
+                        && (kept_range.same_kind(&range)
+                            || (kept_range.same_pages(&range)
+                                && across.is_some_and(|(first, last)| {
+                                    *kept_key >= first && range.end <= last
+                                }))) =>
                 {
                     kept_range.end = range.end;
+                    if kept_range.mapped_by != range.mapped_by {
+                        kept_range.mapped_by = None;
+                    }
                     self.ranges.remove(&key);
                     budget.live = budget.live.saturating_sub(1);
                     if let Some(first) = self.ranges.get_mut(kept_key) {
-                        first.end = range.end;
+                        *first = *kept_range;
                     }
                 }
                 _ => kept = Some((key, range)),
@@ -331,8 +350,15 @@ pub struct Alarm {
     /// What stands behind the pages: an index in
     /// [`TraceReport::backings`].
     pub backing: usize,
-    /// Event that mapped the pages, when it was traced.
+    /// Event that mapped the pages, when it was traced and one call
+    /// mapped all of them.
     pub mapped_by: Option<usize>,
+    /// The error of the call, when it failed: `ENOMEM`, `EACCES`,
+    /// `EPERM`. A `mprotect` that fails has changed the pages before the
+    /// place it failed at, and the trace does not say where that is: the
+    /// alarm is for the pages the call may have changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_failed: Option<&'static str>,
 }
 
 /// What a call did to memory.
@@ -372,6 +398,12 @@ impl FrameUnresolved {
             "file_mismatch" => "the file at this path is not the file that was traced",
             "path_ambiguous" => {
                 "the path holds `\\012`, which the kernel also writes for a newline, so the file cannot be told from another"
+            }
+            "path_relative" => {
+                "the path does not start at the root, so it names no one file; strace prints whole paths"
+            }
+            "module_over_limit" => {
+                "the trace names more files than are looked at for one trace; the path was not kept"
             }
             "outside_segments" => "the file offset is in no loadable segment",
             "ambiguous_offset" => "the file offset is in more than one loadable segment",
@@ -413,9 +445,12 @@ pub struct FramePlace {
     /// The file was deleted when strace looked it up.
     pub deleted: bool,
     pub static_address: Option<u64>,
-    pub function: Option<Box<FunctionName>>,
-    /// strace named a symbol the file does not have, where the file has
-    /// another one: the file may not be the one that ran.
+    /// The function the static address is in: an index in
+    /// [`TraceReport::functions`]. The distance into the function is
+    /// `static_address` less the function's address.
+    pub function: Option<u32>,
+    /// strace named a symbol that none of the file's symbol tables
+    /// holds: the file may not be the one that ran.
     pub tool_symbol_absent: bool,
     /// For a frame in memory with no file: the traced mapping that
     /// holds it.
@@ -508,6 +543,23 @@ impl Serialize for FramePlace {
     }
 }
 
+/// A function that frames of the trace are in. Each is held once,
+/// however many frames are in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TraceFunction {
+    /// `None` for a function the source has no name for.
+    pub name: Option<String>,
+    /// Static address of the function.
+    #[serde(serialize_with = "hex")]
+    pub address: u64,
+    pub source: NameSource,
+    /// True when the source has a name for the function and the name
+    /// was left out, because the names of one report are limited in
+    /// all. `name` is then `None`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub name_left_out: bool,
+}
+
 /// The traced mapping a frame with no file runs in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FrameMemory {
@@ -556,8 +608,8 @@ pub struct TraceModule {
     pub symbols: usize,
     /// Frames in this file.
     pub frames: u64,
-    /// Frames for which strace named a symbol this file does not have,
-    /// where the file has another one.
+    /// Frames for which strace named a symbol that none of this file's
+    /// symbol tables holds.
     pub tool_symbols_absent: u64,
     pub project: Option<ProjectUse>,
 }
@@ -602,9 +654,18 @@ pub struct TraceReport {
     pub threads: Vec<ThreadSummary>,
     pub events: Vec<EventReport>,
     pub alarms: Vec<Alarm>,
+    /// The event at which the replay of memory stopped for lack of
+    /// work; `None` when it went to the end. After it the only alarms
+    /// are those a call raises by itself (writable and executable at
+    /// once, executable with no file mapped), and frames are not tied
+    /// to mappings.
+    pub replay_stopped_at: Option<usize>,
     /// What stands behind the memory that events, alarms and frames
     /// refer to by index. Each is held once, however many refer to it.
     pub backings: Vec<MemoryBacking>,
+    /// The functions that frames are in, which they name by index: from
+    /// the symbols of the files, and from projects.
+    pub functions: Vec<TraceFunction>,
     pub files: Vec<FileUse>,
     pub endpoints: Vec<EndpointUse>,
     pub modules: Vec<TraceModule>,
@@ -623,6 +684,50 @@ impl TraceReport {
     /// refers to by `index`.
     pub fn backing(&self, index: usize) -> &MemoryBacking {
         self.backings.get(index).unwrap_or(&MemoryBacking::Unknown)
+    }
+
+    /// Drop the functions no frame is in, and number the others anew.
+    pub fn drop_unused_functions(&mut self) {
+        drop_unused_functions(&mut self.events, &mut self.functions);
+    }
+
+    /// The function `frame` is in, and the distance of the frame from
+    /// the function's start.
+    pub fn function_of(&self, frame: &FramePlace) -> Option<(&TraceFunction, u64)> {
+        let function = self.functions.get(frame.function? as usize)?;
+        let offset = frame.static_address?.checked_sub(function.address)?;
+        Some((function, offset))
+    }
+}
+
+fn drop_unused_functions(events: &mut [EventReport], functions: &mut Vec<TraceFunction>) {
+    let mut used = vec![false; functions.len()];
+    for frame in events.iter().flat_map(|event| event.frames.iter()) {
+        if let Some(used) = frame
+            .function
+            .and_then(|function| used.get_mut(function as usize))
+        {
+            *used = true;
+        }
+    }
+    if used.iter().all(|used| *used) {
+        return;
+    }
+    let mut renumbered = vec![None; used.len()];
+    let (mut at, mut next) = (0usize, 0u32);
+    functions.retain(|_| {
+        let keep = used[at];
+        if keep {
+            renumbered[at] = Some(next);
+            next += 1;
+        }
+        at += 1;
+        keep
+    });
+    for frame in events.iter_mut().flat_map(|event| event.frames.iter_mut()) {
+        frame.function = frame
+            .function
+            .and_then(|function| renumbered.get(function as usize).copied().flatten());
     }
 }
 
@@ -644,9 +749,9 @@ pub fn frame_names_left_out_note(count: usize, budget: u64) -> String {
         if count == 1 { "name" } else { "names" },
         budget >> 20,
         if count == 1 {
-            "that frame shows"
+            "the frames in that function show"
         } else {
-            "those frames show"
+            "the frames in those functions show"
         },
     )
 }
@@ -711,6 +816,54 @@ fn descriptor_backing(argument: &str) -> Option<MemoryBacking> {
     } else {
         MemoryBacking::File(path)
     })
+}
+
+/// What a `mmap` that returned maps: its pages, their protection and
+/// what stands behind them.
+fn mapping(call: &Call, arguments: &[&str]) -> Option<(u64, u64, Protection, MemoryBacking)> {
+    let start = returned(call)?;
+    let length = number(arguments.get(1)?)?;
+    let protection = Protection::parse(arguments.get(2)?)?;
+    let backing = if anonymous(arguments.get(3)?) {
+        MemoryBacking::Anonymous
+    } else {
+        arguments
+            .get(4)
+            .and_then(|argument| descriptor_backing(argument))
+            .unwrap_or(MemoryBacking::Unknown)
+    };
+    let (first, end) = pages(start, length)?;
+    Some((first, end, protection, backing))
+}
+
+/// The pages a `mprotect` names and the protection it asks for.
+fn protecting(arguments: &[&str]) -> Option<(u64, u64, Protection)> {
+    let start = number(arguments.first()?)?;
+    let length = number(arguments.get(1)?)?;
+    let protection = Protection::parse(arguments.get(2)?)?;
+    let (first, end) = pages(start, length)?;
+    Some((first, end, protection))
+}
+
+const MREMAP_FIXED: u64 = 2;
+const MREMAP_DONTUNMAP: u64 = 4;
+
+/// The flags of a `mremap`, as names or as a number. `None` for a flag
+/// this replay does not know: what the call did is then not known.
+fn remap_flags(text: &str) -> Option<u64> {
+    let mut bits = 0;
+    for flag in text.split('|') {
+        bits |= match flag.trim() {
+            "MREMAP_MAYMOVE" => 1,
+            "MREMAP_FIXED" => MREMAP_FIXED,
+            "MREMAP_DONTUNMAP" => MREMAP_DONTUNMAP,
+            other if other.starts_with(|character: char| character.is_ascii_digit()) => {
+                number(other)?
+            }
+            _ => return None,
+        };
+    }
+    (bits & !(1 | MREMAP_FIXED | MREMAP_DONTUNMAP) == 0).then_some(bits)
 }
 
 fn returned(call: &Call) -> Option<u64> {
@@ -928,20 +1081,41 @@ impl Replay {
         call: &Call,
         alarms: &mut Vec<Alarm>,
     ) -> Option<MemoryEffect> {
-        if self.budget.exhausted || !changes_memory(&call.name) {
+        if !changes_memory(&call.name) {
             return None;
         }
-        if !matches!(call.result, CallResult::Value { .. }) {
+        let failed = match &call.result {
+            CallResult::Value { .. } => None,
+            // A `mprotect` goes through the areas it names one after
+            // the other, and one that fails at a hole, or at an area
+            // that may not have the protection, has changed the areas
+            // before it. One refused for its arguments (`EINVAL`) has
+            // changed nothing.
+            CallResult::Error { errno, .. }
+                if matches!(call.name.as_str(), "mprotect" | "pkey_mprotect") =>
+            {
+                match errno.as_str() {
+                    "ENOMEM" => Some("ENOMEM"),
+                    "EACCES" => Some("EACCES"),
+                    "EPERM" => Some("EPERM"),
+                    _ => return None,
+                }
+            }
             // The call failed, or did not return: nothing changed.
+            _ => return None,
+        };
+        if self.budget.exhausted {
+            self.alarms_without_history(index, tid, time_us, call, failed, alarms);
             return None;
         }
         let before = alarms.len();
-        let effect = self.apply_call(index, tid, time_us, call, alarms);
+        let effect = self.apply_call(index, tid, time_us, call, failed, alarms);
         if self.budget.exhausted {
             // The call was not followed to its end: what it found is
             // not the whole of it.
             alarms.truncate(before);
             self.stopped_at = Some(index);
+            self.alarms_without_history(index, tid, time_us, call, failed, alarms);
             return None;
         }
         match effect {
@@ -954,6 +1128,65 @@ impl Replay {
         }
     }
 
+    /// The alarms of a call that the call alone tells, once the replay
+    /// has stopped: pages mapped or set writable and executable at
+    /// once, and executable pages mapped with no file behind them.
+    /// Whether pages made executable were written before is not known
+    /// any more.
+    fn alarms_without_history(
+        &mut self,
+        index: usize,
+        tid: u32,
+        time_us: Option<u64>,
+        call: &Call,
+        failed: Option<&'static str>,
+        alarms: &mut Vec<Alarm>,
+    ) {
+        let arguments = split_top_level(&call.arguments);
+        let mut kinds = Vec::new();
+        let (first, end, protection, backing, mapped_by) = match call.name.as_str() {
+            "mmap" | "mmap2" => {
+                let Some((first, end, protection, backing)) = mapping(call, &arguments) else {
+                    return;
+                };
+                if protection.execute && protection.write {
+                    kinds.push(AlarmKind::WritableAndExecutable);
+                }
+                if protection.execute && backing.without_file() {
+                    kinds.push(AlarmKind::ExecutableWithoutFile);
+                }
+                (first, end, protection, backing, Some(index))
+            }
+            "mprotect" | "pkey_mprotect" => {
+                let Some((first, end, protection)) = protecting(&arguments) else {
+                    return;
+                };
+                if protection.execute && protection.write {
+                    kinds.push(AlarmKind::WritableAndExecutable);
+                }
+                (first, end, protection, MemoryBacking::Unknown, None)
+            }
+            _ => return,
+        };
+        if kinds.is_empty() {
+            return;
+        }
+        let backing = self.backing(backing) as usize;
+        alarms.push(Alarm {
+            kinds,
+            event: index,
+            tid,
+            time_us,
+            start: first,
+            length: end - first,
+            protection,
+            before: None,
+            backing,
+            mapped_by,
+            call_failed: failed,
+        });
+    }
+
     /// `None` when the call was not understood; `Some(None)` when it
     /// was and has no effect on the pages to show.
     fn apply_call(
@@ -962,6 +1195,7 @@ impl Replay {
         tid: u32,
         time_us: Option<u64>,
         call: &Call,
+        failed: Option<&'static str>,
         alarms: &mut Vec<Alarm>,
     ) -> Option<Option<MemoryEffect>> {
         let arguments = split_top_level(&call.arguments);
@@ -975,19 +1209,7 @@ impl Replay {
             }
             "clone" | "clone3" | "fork" | "vfork" => self.created(tid, call).map(|()| None),
             "mmap" | "mmap2" => {
-                let start = returned(call)?;
-                let length = number(arguments.get(1)?)?;
-                let protection = Protection::parse(arguments.get(2)?)?;
-                let flags = arguments.get(3)?;
-                let backing = if anonymous(flags) {
-                    MemoryBacking::Anonymous
-                } else {
-                    arguments
-                        .get(4)
-                        .and_then(|argument| descriptor_backing(argument))
-                        .unwrap_or(MemoryBacking::Unknown)
-                };
-                let (first, end) = pages(start, length)?;
+                let (first, end, protection, backing) = mapping(call, &arguments)?;
                 let without_file = backing.without_file();
                 let backing = self.backing(backing);
                 let space = self.space(tid);
@@ -1010,6 +1232,7 @@ impl Replay {
                         before: None,
                         backing: backing as usize,
                         mapped_by: Some(index),
+                        call_failed: None,
                     });
                 }
                 self.spaces[space].map(
@@ -1033,10 +1256,7 @@ impl Replay {
                 }))
             }
             "mprotect" | "pkey_mprotect" => {
-                let start = number(arguments.first()?)?;
-                let length = number(arguments.get(1)?)?;
-                let protection = Protection::parse(arguments.get(2)?)?;
-                let (first, end) = pages(start, length)?;
+                let (first, end, protection) = protecting(&arguments)?;
                 let unknown = self.backing(MemoryBacking::Unknown);
                 let heap = self.backing(MemoryBacking::Heap);
                 let space_index = self.space(tid);
@@ -1070,11 +1290,28 @@ impl Replay {
                         gaps.push((cursor, *key));
                     }
                     cursor = range.end;
-                    range.protection = protection;
+                    // A call that failed changed the pages up to the
+                    // place it failed at. `ENOMEM` is a hole, and the
+                    // ranges before the first pages this replay does
+                    // not know are before any hole. Any other range of
+                    // a failed call may have changed or not: it keeps a
+                    // protection without execute where it has one, so
+                    // that making it executable later raises its alarm
+                    // either way.
+                    let changed = match failed {
+                        None => true,
+                        Some(error) => error == "ENOMEM" && gaps.is_empty(),
+                    };
+                    if changed || range.protection.execute || !protection.execute {
+                        range.protection = protection;
+                    }
                     range.were_writable |= protection.write;
                     let backing = range.backing;
                     no_file |= self.without_file(backing);
                 }
+                // The pages of the alarm: those the call named, or for
+                // a call that failed those it may have changed.
+                let known_end = cursor;
                 if cursor < end {
                     gaps.push((cursor, end));
                 }
@@ -1082,35 +1319,42 @@ impl Replay {
                     kinds.push(AlarmKind::WritableToExecutable);
                 }
                 // Pages no traced call mapped: known from now on, with
-                // what they held before unknown.
+                // what they held before unknown. A call that failed
+                // leaves them unknown: the hole may be in them.
                 let space = &mut self.spaces[space_index];
-                for (gap_start, gap_end) in gaps {
-                    let backing = match (space.heap_start, space.heap_end) {
-                        (Some(heap_start), Some(heap_end))
-                            if gap_start >= heap_start && gap_end <= heap_end =>
-                        {
-                            no_file = true;
-                            heap
-                        }
-                        _ => unknown,
-                    };
-                    space.map(
-                        gap_start,
-                        gap_end,
-                        Range {
-                            end: gap_end,
-                            protection,
-                            backing,
-                            were_writable: protection.write,
-                            mapped_by: None,
-                        },
-                        &mut self.budget,
-                    );
+                if failed.is_none() {
+                    for (gap_start, gap_end) in gaps {
+                        let backing = match (space.heap_start, space.heap_end) {
+                            (Some(heap_start), Some(heap_end))
+                                if gap_start >= heap_start && gap_end <= heap_end =>
+                            {
+                                no_file = true;
+                                heap
+                            }
+                            _ => unknown,
+                        };
+                        space.map(
+                            gap_start,
+                            gap_end,
+                            Range {
+                                end: gap_end,
+                                protection,
+                                backing,
+                                were_writable: protection.write,
+                                mapped_by: None,
+                            },
+                            &mut self.budget,
+                        );
+                    }
                 }
-                space.join(first, end, &mut self.budget);
+                space.join(first, end, Some((first, end)), &mut self.budget);
                 if protection.execute && no_file {
                     kinds.push(AlarmKind::ExecutableWithoutFile);
                 }
+                let alarm_end = match failed {
+                    Some(_) if first_range.is_some() => known_end,
+                    _ => end,
+                };
                 let backing = first_range.map(|range| range.backing as usize);
                 if !kinds.is_empty() {
                     alarms.push(Alarm {
@@ -1119,7 +1363,7 @@ impl Replay {
                         tid,
                         time_us,
                         start: first,
-                        length: end - first,
+                        length: alarm_end - first,
                         protection,
                         before: (!before.is_empty()).then(|| {
                             before
@@ -1132,7 +1376,11 @@ impl Replay {
                         mapped_by: first_range
                             .and_then(|range| range.mapped_by)
                             .map(|event| event as usize),
+                        call_failed: failed,
                     });
+                }
+                if failed.is_some() {
+                    return Some(None);
                 }
                 Some(Some(MemoryEffect {
                     operation: "protect",
@@ -1158,35 +1406,92 @@ impl Replay {
             }
             "mremap" => {
                 let old = number(arguments.first()?)?;
-                let old_length = number(arguments.get(1)?)?;
-                let new_length = number(arguments.get(2)?)?;
+                let old_length = round_up(number(arguments.get(1)?)?)?;
+                let new_length = round_up(number(arguments.get(2)?)?)?;
+                let flags = remap_flags(arguments.get(3)?)?;
                 let new = returned(call)?;
-                let (old_first, old_end) = pages(old, old_length.max(1))?;
-                let (new_first, new_end) = pages(new, new_length)?;
+                if old % PAGE != 0 || new % PAGE != 0 || new_length == 0 {
+                    return None;
+                }
+                let old_end = old.checked_add(old_length)?;
+                let new_end = new.checked_add(new_length)?;
                 let space_index = self.space(tid);
                 let space = &mut self.spaces[space_index];
-                let moved = space.find(old_first).map(|(_, range)| *range);
-                space.unmap(old_first, old_end, &mut self.budget);
-                if let Some(range) = moved {
+                let budget = &mut self.budget;
+                let effect = Some(Some(MemoryEffect {
+                    operation: "move",
+                    start: new,
+                    length: new_length,
+                    protection: None,
+                    backing: None,
+                }));
+                // Pages that come to be from pages of a range are of
+                // its kind; where that range is not known, neither are
+                // they.
+                let mut like = |space: &mut Space, from: u64, start: u64, end: u64| match space
+                    .find(from)
+                    .map(|(_, range)| *range)
+                {
+                    Some(range) => space.map(start, end, Range { end, ..range }, budget),
+                    None => space.unmap(start, end, budget),
+                };
+                if old_length == 0 {
+                    // A second mapping of the same shared pages. The
+                    // old one stays.
+                    like(space, old, new, new_end);
+                    return effect;
+                }
+                if new == old {
+                    // In place: the end moves.
+                    if new_length < old_length {
+                        space.unmap(new_end, old_end, budget);
+                    } else if new_length > old_length {
+                        like(space, old_end - 1, old_end, new_end);
+                    }
+                    return effect;
+                }
+                // To another place: each range goes with its own
+                // history. The old pages stay mapped, and empty, with
+                // `MREMAP_DONTUNMAP`.
+                let moved_end = old + old_length.min(new_length);
+                let Some(keys) = space.cut(old, moved_end, budget) else {
+                    return Some(None);
+                };
+                let moved: Vec<(u64, Range)> = keys
+                    .iter()
+                    .filter_map(|key| space.ranges.get(key).map(|range| (*key, *range)))
+                    .collect();
+                if flags & MREMAP_DONTUNMAP == 0 {
+                    space.unmap(old, old_end, budget);
+                }
+                space.unmap(new, new_end, budget);
+                let mut last = None;
+                for (start, range) in moved {
+                    let (to, to_end) = (start - old + new, range.end - old + new);
                     space.map(
-                        new_first,
+                        to,
+                        to_end,
+                        Range {
+                            end: to_end,
+                            ..range
+                        },
+                        budget,
+                    );
+                    last = (range.end == moved_end).then_some(range);
+                }
+                // What the mapping grew by is of the kind of its end.
+                if let (true, Some(range)) = (new_length > old_length, last) {
+                    space.map(
+                        new + old_length,
                         new_end,
                         Range {
                             end: new_end,
                             ..range
                         },
-                        &mut self.budget,
+                        budget,
                     );
-                } else {
-                    space.unmap(new_first, new_end, &mut self.budget);
                 }
-                Some(Some(MemoryEffect {
-                    operation: "move",
-                    start: new_first,
-                    length: new_end - new_first,
-                    protection: None,
-                    backing: None,
-                }))
+                effect
             }
             "brk" => {
                 let now = returned(call)?;
@@ -1283,9 +1588,14 @@ struct Loaded {
     disagreements: u64,
     agreements: u64,
     first_disagreement: Option<String>,
+    /// Of the disagreements, frames at an offset in no segment.
+    outside: u64,
     /// Frames whose strace name the file does not have.
     absent: u64,
     first_absent: Option<String>,
+    /// The functions of this file that frames are in, by their start:
+    /// places in the report's list of functions.
+    functions: HashMap<u64, u32>,
 }
 
 /// A name as a C compiler leaves it in a symbol table: one that strace
@@ -1310,7 +1620,7 @@ fn ambiguous_path(path: &str) -> bool {
 enum NameCheck {
     Agrees,
     Disagrees(String),
-    /// The file has no symbol of that name, and another one there.
+    /// None of the file's symbol tables holds the name.
     Absent(String),
     /// Nothing to compare.
     Unchecked,
@@ -1332,18 +1642,20 @@ fn check_name(
         Some(Some(false)) | None => NameCheck::Disagrees(format!(
             "strace placed file offset {value:#x} at {symbol}+{offset:#x}, and this file has no {symbol} that starts {offset:#x} before {address:#x}"
         )),
-        Some(None) => match image.symbols.lookup_name(address) {
-            // The file does not have the name at all. strace can know
-            // names this reader does not (separate debug files), and
-            // prints C++ and Rust names demangled, so this alone does
-            // not prove another file: it is counted and shown.
-            Some((here, _, here_offset)) if plain_name(symbol) && plain_name(here) => {
-                NameCheck::Absent(format!(
+        // The file does not have the name at all. strace can know
+        // names this reader does not (separate debug files), so this
+        // alone does not prove another file: it is counted and shown,
+        // whether the file has another symbol at the place or none. A
+        // C++ or Rust name is printed demangled and cannot be compared.
+        Some(None) if plain_name(symbol) => {
+            NameCheck::Absent(match image.symbols.lookup_name(address) {
+                Some((here, _, here_offset)) => format!(
                     "strace named {symbol}+{offset:#x} where this file has {here}+{here_offset:#x}"
-                ))
-            }
-            _ => NameCheck::Unchecked,
-        },
+                ),
+                None => format!("strace named {symbol}+{offset:#x} where this file has no symbol"),
+            })
+        }
+        Some(None) => NameCheck::Unchecked,
     }
 }
 
@@ -1365,6 +1677,8 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         unread_logs,
         unread_bytes,
         unknown_memory_lines,
+        frames_past_module_limit,
+        module_limit,
     } = log;
     let name_budget = trace_name_budget(bytes);
     let mut names_left = name_budget;
@@ -1373,6 +1687,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
     let mut replay = Replay::new(bytes);
     let mut alarms = Vec::new();
     let mut loaded: HashMap<Arc<str>, Loaded> = HashMap::new();
+    let mut functions: Vec<TraceFunction> = Vec::new();
     let mut module_order: Vec<Arc<str>> = Vec::new();
     let mut ambiguous: HashMap<Arc<str>, u64> = HashMap::new();
     let mut ambiguous_order: Vec<Arc<str>> = Vec::new();
@@ -1409,6 +1724,8 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         for place in &mut frames {
             let unresolved = |reason: &'static str| Some(FrameUnresolved { reason });
             match &place.module {
+                // The reader left the frame out of the files looked at.
+                _ if place.unresolved.is_some() => {}
                 None => {
                     place.memory = replay.memory_at(tid, place.value).map(Box::new);
                     place.unresolved = unresolved("no_file");
@@ -1418,6 +1735,12 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
                 }
                 Some(_) if place.deleted => {
                     place.unresolved = unresolved("file_deleted");
+                }
+                // strace prints whole paths. Another one would be
+                // opened from the directory this command runs in, which
+                // is not where the traced program was.
+                Some(path) if !path.starts_with('/') => {
+                    place.unresolved = unresolved("path_relative");
                 }
                 Some(path) if ambiguous_path(path) => {
                     *ambiguous.entry(Arc::clone(path)).or_insert_with(|| {
@@ -1436,8 +1759,10 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
                             disagreements: 0,
                             agreements: 0,
                             first_disagreement: None,
+                            outside: 0,
                             absent: 0,
                             first_absent: None,
+                            functions: HashMap::new(),
                         }
                     });
                     module.frames += 1;
@@ -1463,7 +1788,22 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
                             place.unresolved = unresolved("file_changed");
                         }
                         Some(image) => match static_address_of_offset(image, place.value) {
-                            Err(reason) => place.unresolved = unresolved(reason),
+                            Err(reason) => {
+                                // Code of a file runs from a segment the
+                                // file loads: this file is not laid out
+                                // as the traced one was.
+                                if reason == "outside_segments" {
+                                    module.disagreements += 1;
+                                    module.outside += 1;
+                                    module.first_disagreement.get_or_insert_with(|| {
+                                        format!(
+                                            "strace has a frame at file offset {:#x}, which is in no loadable segment of this file",
+                                            place.value
+                                        )
+                                    });
+                                }
+                                place.unresolved = unresolved(reason);
+                            }
                             Ok(address) => {
                                 if let (Some(symbol), Some(offset)) =
                                     (&place.symbol, place.symbol_offset)
@@ -1483,8 +1823,14 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
                                     }
                                 }
                                 place.static_address = Some(address);
-                                place.function = image.symbols.lookup_name(address).map(
-                                    |(name, address, offset)| {
+                                place.function = image.symbols.lookup_name(address).and_then(
+                                    |(name, start, _)| {
+                                        if let Some(held) = module.functions.get(&start) {
+                                            return Some(*held);
+                                        }
+                                        // The name is held once, and
+                                        // counted once.
+                                        let index = u32::try_from(functions.len()).ok()?;
                                         let bytes = name.len() as u64;
                                         let fits = bytes <= names_left;
                                         if fits {
@@ -1492,13 +1838,14 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
                                         } else {
                                             names_left_out += 1;
                                         }
-                                        Box::new(FunctionName {
+                                        functions.push(TraceFunction {
                                             name: fits.then(|| name.to_string()),
-                                            address,
-                                            offset,
+                                            address: start,
                                             source: NameSource::ElfSymbols,
                                             name_left_out: !fits,
-                                        })
+                                        });
+                                        module.functions.insert(start, index);
+                                        Some(index)
                                     },
                                 );
                             }
@@ -1560,7 +1907,10 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         for report in &mut reports {
             for frame in &mut report.frames {
                 if let Some(module) = &frame.module
-                    && frame.static_address.is_some()
+                    && (frame.static_address.is_some()
+                        || frame
+                            .unresolved
+                            .is_some_and(|why| why.reason == "outside_segments"))
                     && loaded
                         .get(module)
                         .is_some_and(|entry| entry.disagreements > 0)
@@ -1574,6 +1924,12 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
                 }
             }
         }
+        // The functions of such a file go with its frames.
+        drop_unused_functions(&mut reports, &mut functions);
+        names_left_out = functions
+            .iter()
+            .filter(|function| function.name_left_out)
+            .count();
     }
 
     let mut tool_symbols_absent = 0u64;
@@ -1588,12 +1944,22 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         let (state, detail) = if mismatch {
             (
                 "mismatch",
-                Some(format!(
-                    "this file is not the one that was traced: {} of {} frames named by strace disagree with its symbol table; {}",
-                    module.disagreements,
-                    module.disagreements + module.agreements,
-                    module.first_disagreement.unwrap_or_default()
-                )),
+                Some(if module.outside == 0 {
+                    format!(
+                        "this file is not the one that was traced: {} of {} frames named by strace disagree with its symbol table; {}",
+                        module.disagreements,
+                        module.disagreements + module.agreements,
+                        module.first_disagreement.unwrap_or_default()
+                    )
+                } else {
+                    format!(
+                        "this file is not the one that was traced: of {} frames in it, {} are at an offset in no loadable segment of it and {} disagree with its symbol table; the first: {}",
+                        module.frames,
+                        module.outside,
+                        module.disagreements - module.outside,
+                        module.first_disagreement.unwrap_or_default()
+                    )
+                }),
             )
         } else if module.changed_frames > 0 {
             (
@@ -1682,6 +2048,11 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
             limit >> 20
         ));
     }
+    if frames_past_module_limit > 0 {
+        notes.push(format!(
+            "{frames_past_module_limit} stack frames are in files past the limit of {module_limit} files for one trace: their paths were not kept and they are not placed"
+        ));
+    }
     if dropped_logs > 0 {
         notes.push(format!(
             "the logs of {dropped_logs} threads past the limit of logs for one trace were not read"
@@ -1717,7 +2088,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
     }
     if let Some(event) = replay.stopped_at {
         notes.push(format!(
-            "the memory changes are followed up to event {event} only: the calls of this trace cover more ranges of memory than are followed for a log of its size, so alarms after that event are missing and frames after it are not tied to a mapping"
+            "the memory changes are followed up to event {event} only: the calls of this trace cover more ranges of memory than are followed for a log of its size; after that event a call that maps or sets memory writable and executable at once, or maps executable memory with no file, still raises its alarm, an alarm for written memory made executable is missing, and frames are not tied to a mapping"
         ));
     }
     if replay.budget.dropped > 0 {
@@ -1751,7 +2122,9 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         threads: threads.into_values().collect(),
         events: reports,
         alarms,
+        replay_stopped_at: replay.stopped_at,
         backings: replay.backings,
+        functions,
         files,
         endpoints,
         modules,

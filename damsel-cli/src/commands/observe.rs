@@ -534,6 +534,11 @@ impl NameBudget {
         }
     }
 
+    /// `bytes` of names are held no longer.
+    pub(crate) fn give_back(&mut self, bytes: u64) {
+        self.left = self.left.saturating_add(bytes);
+    }
+
     /// `name`, when it fits in what is left.
     fn take(&mut self, name: &str) -> Option<String> {
         let bytes = name.len() as u64;
@@ -616,6 +621,21 @@ impl<S: FunctionSource> OpenedProject<S> {
             .sum()
     }
 
+    /// Where the function of this project that holds `address` starts.
+    /// The project is asked once for an address.
+    pub(crate) fn start_at(&mut self, address: u64) -> Result<Option<u64>, String> {
+        if let Some(start) = self.starts.get(&address) {
+            return Ok(*start);
+        }
+        let start = self.source.start_of(address)?;
+        self.starts.insert(address, start);
+        // A function holds its own first address.
+        if let Some(start) = start {
+            self.starts.insert(start, Some(start));
+        }
+        Ok(start)
+    }
+
     /// The function of this project that holds `address`, with a copy
     /// of its name while the budget lasts. `held` is the bytes of name
     /// the asker holds for that address now: they go back to the budget
@@ -627,15 +647,7 @@ impl<S: FunctionSource> OpenedProject<S> {
         held: u64,
         names: &mut NameBudget,
     ) -> Result<Option<FunctionName>, String> {
-        let start = match self.starts.get(&address) {
-            Some(start) => *start,
-            None => {
-                let start = self.source.start_of(address)?;
-                self.starts.insert(address, start);
-                start
-            }
-        };
-        let Some(start) = start else {
+        let Some(start) = self.start_at(address)? else {
             return Ok(None);
         };
         let read = if self.known.contains_key(&start) {

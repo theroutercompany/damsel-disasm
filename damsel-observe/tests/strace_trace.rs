@@ -220,9 +220,9 @@ fn a_flip_from_writable_to_executable_names_the_function_that_made_it() {
     let caller = &event.frames[event.caller.expect("a caller")];
     assert_eq!(caller.module.as_deref(), Some("/work/flip"));
     assert_eq!(caller.static_address, Some(0x1362));
-    let function = caller.function.as_ref().expect("named");
+    let (function, offset) = report.function_of(caller).expect("named");
     assert_eq!(function.name.as_deref(), Some("unpack_and_run"));
-    assert_eq!(function.offset, 0x57);
+    assert_eq!(offset, 0x57);
     assert_eq!(function.source, NameSource::ElfSymbols);
 }
 
@@ -597,8 +597,9 @@ fn the_function_names_of_one_trace_are_limited_by_the_size_of_the_log() {
                 layout: ModuleLayout {
                     segments: vec![segment(0x1000, 0x1000, 0x1000, true)],
                 },
+                // 100 functions of 16 bytes, each with a name of 1 MiB.
                 symbols: SymbolIndex::from_entries(
-                    [(0x1000, 0x100, "n".repeat(MIB))],
+                    (0..100u64).map(|index| (0x1000 + index * 0x10, 0x10, "n".repeat(MIB))),
                     [(0x1000, 0x2000)],
                 ),
                 build_id: None,
@@ -608,26 +609,29 @@ fn the_function_names_of_one_trace_are_limited_by_the_size_of_the_log() {
     );
     let mut text = String::new();
     for index in 0..100 {
+        // Two frames in each function: a name is held and counted once.
+        let offset = 0x1000 + index * 0x10 + 4;
         text.push_str(&format!(
-            "{index}.000000 getpid() = 1\n > /opt/app() [0x1010]\n"
+            "{index}.000000 getpid() = 1\n > /opt/app() [{offset:#x}]\n > /opt/app() [{offset:#x}]\n"
         ));
     }
     let report = build_trace_report(
         read_text(&text, ParseLimits::default()).expect("log"),
         &mut files,
     );
-    let functions: Vec<_> = report
+    let frames: Vec<_> = report
         .events
         .iter()
         .flat_map(|event| event.frames.iter())
-        .filter_map(|frame| frame.function.as_ref())
         .collect();
+    assert_eq!(frames.len(), 200);
+    assert!(frames.iter().all(|frame| {
+        report
+            .function_of(frame)
+            .is_some_and(|(function, offset)| offset == 4 && function.address % 0x10 == 0)
+    }));
+    let functions = &report.functions;
     assert_eq!(functions.len(), 100);
-    assert!(
-        functions
-            .iter()
-            .all(|function| (function.address, function.offset) == (0x1000, 0x10))
-    );
     let held: usize = functions
         .iter()
         .filter_map(|function| function.name.as_ref())

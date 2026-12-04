@@ -676,6 +676,15 @@ mod run {
         (alarm, caller)
     }
 
+    /// The function a frame is in: the frame names it by its place in
+    /// the report's `functions`.
+    fn function_of<'a>(report: &'a Value, frame: &Value) -> &'a Value {
+        let index = frame["function"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("no function: {frame:#}"));
+        &report["functions"][index as usize]
+    }
+
     #[test]
     fn a_flip_is_reported_with_the_function_and_static_address_that_made_it() {
         let _alone = alone();
@@ -704,9 +713,12 @@ mod run {
         // 0x10000 further on.
         assert_eq!(caller["value"], hex(flip_return - TEXT + TEXT_OFFSET));
         assert_eq!(caller["static_address"], hex(flip_return), "{caller:#}");
-        assert_eq!(caller["function"]["name"], "unpack_here");
-        assert_eq!(caller["function"]["offset"], FLIP_RETURN);
-        assert_eq!(caller["function"]["source"], "elf_symbols");
+        // The function is held once in `functions`; the frame is
+        // FLIP_RETURN bytes into it.
+        let function = function_of(&report, caller);
+        assert_eq!(function["name"], "unpack_here");
+        assert_eq!(function["address"], hex(UNPACK_HERE));
+        assert_eq!(function["source"], "elf_symbols");
 
         let text = damsel()
             .args(["observe", "trace", "--"])
@@ -884,12 +896,20 @@ mod run {
 
         let report = trace(&program, &[]);
         let (_, caller) = flip(&report);
-        assert_eq!(
-            caller["function"]["name"], "decrypt_stage_two",
-            "{caller:#}"
+        let function = function_of(&report, caller);
+        assert_eq!(function["name"], "decrypt_stage_two", "{caller:#}");
+        assert_eq!(function["source"], "project");
+        assert_eq!(function["address"], hex(UNPACK_HERE));
+        // No function is left in the list that no frame is in.
+        assert!(
+            report["functions"]
+                .as_array()
+                .expect("functions")
+                .iter()
+                .all(|function| function["name"] != "unpack_here"),
+            "{:#}",
+            report["functions"]
         );
-        assert_eq!(caller["function"]["source"], "project");
-        assert_eq!(caller["function"]["address"], hex(UNPACK_HERE));
         let module = report["modules"]
             .as_array()
             .expect("modules")
@@ -916,7 +936,11 @@ mod run {
 
         let report = trace(&program, &[]);
         let (_, caller) = flip(&report);
-        assert_eq!(caller["function"]["source"], "elf_symbols", "{caller:#}");
+        assert_eq!(
+            function_of(&report, caller)["source"],
+            "elf_symbols",
+            "{caller:#}"
+        );
         let module = report["modules"]
             .as_array()
             .expect("modules")
