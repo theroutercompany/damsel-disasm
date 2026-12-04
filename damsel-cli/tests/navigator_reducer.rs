@@ -1133,6 +1133,66 @@ fn a_resolved_place_in_a_list_view_shows_the_list_of_that_view_when_the_view_is_
 }
 
 #[test]
+fn a_resolved_place_keeps_the_code_view_that_is_shown() {
+    for view in [
+        ViewKind::Hex,
+        ViewKind::Pseudo,
+        ViewKind::Split,
+        ViewKind::Disasm,
+    ] {
+        // A narrow screen, whose default code view is the disassembly.
+        let mut state = State::new(at(view, 0), (80, 24));
+        run(&mut state, "goto main");
+        respond(
+            &mut state,
+            1,
+            Response::Resolved(Place {
+                source_id: 1,
+                function: Some(0x1000),
+                address: 0x1000,
+            }),
+        );
+        assert_eq!(state.history.current().view, view);
+    }
+}
+
+#[test]
+fn the_cross_reference_list_follows_the_address_of_the_place() {
+    let mut state = State::new(at(ViewKind::Disasm, 0x10), (80, 24));
+    let (generation, request) = only_request(&run(&mut state, "view xrefs"));
+    assert!(matches!(request, Request::Xrefs { target: 0x10, .. }));
+    respond(
+        &mut state,
+        generation,
+        Response::Xrefs(Page {
+            rows: vec![xref(0x40, 0)],
+            exhausted: true,
+        }),
+    );
+    assert_eq!(state.xrefs.anchor, Some(0x10));
+    // The same place again asks for nothing.
+    run(&mut state, "view disasm");
+    assert!(run(&mut state, "view xrefs").is_empty());
+    // Another address is another list.
+    run(&mut state, "view disasm");
+    run(&mut state, "goto main");
+    respond(
+        &mut state,
+        2,
+        Response::Resolved(Place {
+            source_id: 1,
+            function: Some(0x99),
+            address: 0x99,
+        }),
+    );
+    let (_, request) = only_request(&run(&mut state, "view xrefs"));
+    assert!(matches!(request, Request::Xrefs { target: 0x99, .. }));
+    assert_eq!(state.xrefs.anchor, Some(0x99));
+    assert!(state.xrefs.is_empty());
+    assert_eq!(state.xrefs.selected, None);
+}
+
+#[test]
 fn a_failed_resolve_sets_an_error_and_leaves_the_history_alone() {
     let mut state = new_state(ViewKind::Disasm);
     run(&mut state, "goto nowhere");
