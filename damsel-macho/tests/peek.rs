@@ -34,11 +34,27 @@ fn image_bytes(image: &BinaryImage, address: u64, len: usize) -> Option<Vec<u8>>
         .map(|(_, data)| data.to_vec())
 }
 
-/// Checks one address with several lengths. Returns how many strings
-/// were read.
-fn agree_at(image: &BinaryImage, reader: &MachoStringReader, address: u64, label: &str) -> usize {
-    let mut strings = 0;
-    for len in [0usize, 1, 2, 7, 64, 300, 5000] {
+/// Checks one address with several lengths. Returns how many strings and
+/// how many byte spans the image answered, which the reader answered the
+/// same.
+fn agree_at(
+    image: &BinaryImage,
+    reader: &MachoStringReader,
+    address: u64,
+    label: &str,
+) -> (usize, usize) {
+    agree_lens(image, reader, address, &[0, 1, 2, 7, 64, 300, 5000], label)
+}
+
+fn agree_lens(
+    image: &BinaryImage,
+    reader: &MachoStringReader,
+    address: u64,
+    lens: &[usize],
+    label: &str,
+) -> (usize, usize) {
+    let (mut strings, mut spans) = (0, 0);
+    for &len in lens {
         let by_image = image.read_c_string_at_address(address, len);
         assert_eq!(
             reader.read_c_string(address, len),
@@ -46,13 +62,15 @@ fn agree_at(image: &BinaryImage, reader: &MachoStringReader, address: u64, label
             "{label}: string at {address:#x}, {len} bytes"
         );
         strings += usize::from(by_image.is_some());
+        let span = image_bytes(image, address, len);
         assert_eq!(
             reader.read_bytes(address, len),
-            image_bytes(image, address, len),
+            span,
             "{label}: bytes at {address:#x}, {len} bytes"
         );
+        spans += usize::from(span.is_some());
     }
-    strings
+    (strings, spans)
 }
 
 /// Addresses around and across every segment and section of the loaded
@@ -69,7 +87,7 @@ fn agree_everywhere(path: &Path) -> usize {
         let start = segment.address.saturating_sub(32);
         let mut address = start;
         while address < start.saturating_add(span) {
-            strings += agree_at(&image, &reader, address, &label);
+            strings += agree_at(&image, &reader, address, &label).0;
             address += step;
         }
     }
@@ -82,7 +100,7 @@ fn agree_everywhere(path: &Path) -> usize {
             end.wrapping_sub(1),
             end,
         ] {
-            strings += agree_at(&image, &reader, address, &label);
+            strings += agree_at(&image, &reader, address, &label).0;
         }
         // Every string start of a section that holds bytes, and one byte
         // into each string.
@@ -91,7 +109,7 @@ fn agree_everywhere(path: &Path) -> usize {
             for (index, byte) in bytes.iter().enumerate() {
                 if *byte == 0 {
                     for at in [start, start + 1] {
-                        strings += agree_at(&image, &reader, section.address + at as u64, &label);
+                        strings += agree_at(&image, &reader, section.address + at as u64, &label).0;
                     }
                     start = index + 1;
                 }
@@ -109,25 +127,28 @@ fn agree_everywhere(path: &Path) -> usize {
         }
     }
     for address in [0u64, 1, 0x1000, u64::MAX, u64::MAX - 3, 1 << 63] {
-        agree_at(&image, &reader, address, &label);
+        strings += agree_at(&image, &reader, address, &label).0;
     }
     strings
 }
 
-/// The Mach-O files of the fixture directory that the loader takes.
+/// The Mach-O files of the fixture directory and its subdirectories that
+/// the loader takes, named by their path in the directory.
 fn loadable_fixtures() -> Vec<(String, PathBuf)> {
-    let mut found = Vec::new();
-    let dir = fixture("");
-    for entry in std::fs::read_dir(dir).expect("fixture dir") {
-        let path = entry.expect("entry").path();
-        if !path.is_file() || !looks_like_macho(&path).unwrap_or(false) {
-            continue;
-        }
-        if load(&path).is_ok() {
-            let name = path.file_name().unwrap().to_string_lossy().to_string();
-            found.push((name, path));
+    fn walk(dir: &Path, root: &Path, found: &mut Vec<(String, PathBuf)>) {
+        for entry in std::fs::read_dir(dir).expect("fixture dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                walk(&path, root, found);
+            } else if looks_like_macho(&path).unwrap_or(false) && load(&path).is_ok() {
+                let name = path.strip_prefix(root).expect("inside the fixtures");
+                found.push((name.to_string_lossy().to_string(), path));
+            }
         }
     }
+    let root = fixture("");
+    let mut found = Vec::new();
+    walk(&root, &root, &mut found);
     found.sort();
     found
 }
@@ -136,7 +157,14 @@ fn loadable_fixtures() -> Vec<(String, PathBuf)> {
 fn every_loadable_fixture_agrees_with_its_image() {
     let fixtures = loadable_fixtures();
     let names: Vec<&str> = fixtures.iter().map(|(name, _)| name.as_str()).collect();
-    for expected in ["universal-hello", "arm64e-sample", "arm64-stripped"] {
+    for expected in [
+        "universal-hello",
+        "arm64e-sample",
+        "arm64-stripped",
+        "adversarial/timing-arm64",
+        "adversarial/strcrypt-arm64",
+        "arm64-symbolized-dwarf.dSYM/Contents/Resources/DWARF/arm64-symbolized-dwarf",
+    ] {
         assert!(names.contains(&expected), "{expected} not in {names:?}");
     }
     let mut strings = 0;
@@ -614,6 +642,7 @@ fn files_the_loader_takes_are_still_served_from_their_headers() {
     let cases = header_oddities();
     assert!(cases.len() > 30, "{} cases", cases.len());
     let mut wrong = Vec::new();
+    let mut strings = 0;
     for (name, bytes) in &cases {
         let file = temp_file(bytes);
         if let Err(error) = load(&file.path) {
@@ -622,7 +651,7 @@ fn files_the_loader_takes_are_still_served_from_their_headers() {
         }
         match MachoStringReader::open(&file.path) {
             Ok(reader) if reader.reads_on_demand() => {
-                agree_everywhere(&file.path);
+                strings += agree_everywhere(&file.path);
             }
             Ok(_) => wrong.push(format!("{name}: loaded in full")),
             Err(error) => wrong.push(format!("{name}: refused: {error}")),
@@ -634,6 +663,7 @@ fn files_the_loader_takes_are_still_served_from_their_headers() {
         wrong.len(),
         cases.len()
     );
+    assert!(strings > 100, "only {strings} strings were read");
 }
 
 /// What the headers do not show is left to `load`, and the documentation
@@ -775,10 +805,21 @@ fn crafted_thin() -> Vec<(String, Vec<u8>)> {
     cases
 }
 
+/// What `check_crafted` found out about one file.
+struct Checked {
+    /// The loader took the file.
+    loaded: bool,
+    /// The reader serves it from its headers.
+    on_demand: bool,
+    /// Answers (strings and byte spans) that the header-served reader
+    /// gave and the loaded image gave the same: zero unless both.
+    answers: usize,
+}
+
 /// What a crafted file must do: a reader opens it or fails with the
 /// loader's error; where the loader takes the file, every answer equals
-/// the image's; huge lengths read nothing.
-fn check_crafted(name: &str, bytes: &[u8]) {
+/// the image's; huge lengths read nothing the file does not hold.
+fn check_crafted(name: &str, bytes: &[u8]) -> Checked {
     let file = temp_file(bytes);
     let loaded = load(&file.path);
     let reader = match MachoStringReader::open(&file.path) {
@@ -786,64 +827,99 @@ fn check_crafted(name: &str, bytes: &[u8]) {
         Err(error) => {
             let by_loader = loaded.err().map(|error| error.to_string());
             assert_eq!(Some(error.to_string()), by_loader, "{name}");
-            return;
+            return Checked {
+                loaded: false,
+                on_demand: false,
+                answers: 0,
+            };
         }
     };
+    let on_demand = reader.reads_on_demand();
     let mut addresses = vec![0u64, 1, 0x1000, 0x1_0000_0000, u64::MAX, u64::MAX - 1];
-    if let Ok(image) = &loaded {
-        for section in image.sections() {
-            addresses.push(section.address);
-            addresses.push(section.address.wrapping_add(section.size));
-        }
-        for segment in image.segments() {
-            addresses.push(segment.address);
-        }
-        for address in &addresses {
-            agree_at(image, &reader, *address, name);
-        }
-    }
-    for address in &addresses {
-        for len in [bytes.len() + 1, 1 << 40, isize::MAX as usize, usize::MAX] {
-            if let Ok(image) = &loaded {
-                assert_eq!(
-                    reader.read_bytes(*address, len),
-                    image_bytes(image, *address, len),
-                    "{name}: {len}"
-                );
-                assert_eq!(
-                    reader.read_c_string(*address, len),
-                    image.read_c_string_at_address(*address, len),
-                    "{name}: {len}"
-                );
-            } else {
-                // Nothing in a file can hold more than the file.
-                assert_eq!(reader.read_bytes(*address, len), None, "{name}: {len}");
+    let mut answers = 0;
+    match &loaded {
+        Ok(image) => {
+            for section in image.sections() {
+                addresses.push(section.address);
+                addresses.push(section.address.wrapping_add(section.size));
+            }
+            for segment in image.segments() {
+                addresses.push(segment.address);
+            }
+            for address in &addresses {
+                let (strings, spans) = agree_at(image, &reader, *address, name);
+                if on_demand {
+                    answers += strings + spans;
+                }
+                for len in [bytes.len() + 1, 1 << 40, isize::MAX as usize, usize::MAX] {
+                    assert_eq!(
+                        reader.read_bytes(*address, len),
+                        image_bytes(image, *address, len),
+                        "{name}: {len}"
+                    );
+                    assert_eq!(
+                        reader.read_c_string(*address, len),
+                        image.read_c_string_at_address(*address, len),
+                        "{name}: {len}"
+                    );
+                }
             }
         }
-        // A read of any size must not abort.
-        let _ = reader.read_c_string(*address, usize::MAX);
+        Err(_) => {
+            for address in &addresses {
+                for len in [bytes.len() + 1, 1 << 40, isize::MAX as usize, usize::MAX] {
+                    // Nothing in a file can hold more than the file.
+                    assert_eq!(reader.read_bytes(*address, len), None, "{name}: {len}");
+                }
+                let text = reader.read_c_string(*address, usize::MAX);
+                assert!(
+                    text.is_none_or(|text| text.len() < bytes.len()),
+                    "{name}: a string longer than the file"
+                );
+            }
+        }
     }
+    Checked {
+        loaded: loaded.is_ok(),
+        on_demand,
+        answers,
+    }
+}
+
+/// The files that the loader takes and the reader serves from its headers
+/// are the ones whose answers were compared: there are some, and they
+/// gave answers.
+fn assert_compared(checked: &[Checked], at_least: usize) {
+    let compared: Vec<&Checked> = checked.iter().filter(|c| c.loaded && c.on_demand).collect();
+    assert!(
+        compared.len() >= at_least,
+        "{} of {} files were loaded and served from their headers",
+        compared.len(),
+        checked.len()
+    );
+    let answers: usize = compared.iter().map(|c| c.answers).sum();
+    assert!(
+        answers >= 10 * compared.len(),
+        "{answers} answers of {} files",
+        compared.len()
+    );
+    // Some files are left to the loader, so the loader's side is not
+    // the only one that ran.
+    assert!(
+        checked.iter().any(|c| !c.on_demand),
+        "every file was served"
+    );
 }
 
 #[test]
 fn crafted_thin_headers_read_nothing_wrong() {
     let cases = crafted_thin();
     assert!(cases.len() > 30);
-    for (name, bytes) in &cases {
-        check_crafted(name, bytes);
-    }
-    // The check is not empty: some crafted files load and are served
-    // from their headers, and some are left to the loader.
-    let (mut served, mut loaded) = (0, 0);
-    for (_, bytes) in &cases {
-        let file = temp_file(bytes);
-        loaded += usize::from(load(&file.path).is_ok());
-        if let Ok(reader) = MachoStringReader::open(&file.path) {
-            served += usize::from(reader.reads_on_demand());
-        }
-    }
-    assert!(served > 5 && loaded > 5, "served {served}, loaded {loaded}");
-    assert!(served < cases.len(), "every crafted file was served");
+    let checked: Vec<Checked> = cases
+        .iter()
+        .map(|(name, bytes)| check_crafted(name, bytes))
+        .collect();
+    assert_compared(&checked, 6);
 }
 
 #[test]
@@ -897,16 +973,17 @@ fn crafted_fat_headers_read_nothing_wrong() {
     cases.push(("fat64-offset-max", fat64_wrap));
     cases.push(("fat64-size-max", fat64_huge));
     cases.push(("good", good.clone()));
-    for (name, bytes) in &cases {
-        check_crafted(name, bytes);
+    let checked: Vec<Checked> = cases
+        .iter()
+        .map(|(name, bytes)| check_crafted(name, bytes))
+        .collect();
+    assert_compared(&checked, 2);
+    // The unchanged file, and the fat64 file, are loaded and served from
+    // their headers.
+    for name in ["good", "fat64"] {
+        let at = cases.iter().position(|(case, _)| *case == name).unwrap();
+        assert!(checked[at].loaded && checked[at].on_demand, "{name}");
     }
-    // The unchanged file is served from its headers.
-    let file = temp_file(&good);
-    assert!(
-        MachoStringReader::open(&file.path)
-            .expect("opens")
-            .reads_on_demand()
-    );
 }
 
 #[test]
@@ -940,6 +1017,267 @@ fn a_file_that_became_shorter_reads_nothing() {
         .set_len(0)
         .expect("truncate");
     assert_eq!(reader.read_c_string(address, 64), None);
+}
+
+/// The first section named `name` of the thin file `bytes`: the offset
+/// of its header.
+fn section_header(bytes: &[u8], name: &str) -> usize {
+    let mut wanted = [0u8; 16];
+    wanted[..name.len()].copy_from_slice(name.as_bytes());
+    layout(bytes)
+        .segments
+        .iter()
+        .flat_map(|(_, sections)| sections.iter().copied())
+        .find(|at| bytes[*at..*at + 16] == wanted)
+        .expect("a section of that name")
+}
+
+/// Where `with_cstring` puts the text: in the zero bytes at the end of the
+/// `__TEXT` segment's file range.
+const CSTRING_AT: usize = 8192;
+
+/// The thin arm64e fixture with `content` written at `CSTRING_AT` and the
+/// `__cstring` section moved there with the declared `size`. Returns the
+/// file and the address of the text.
+fn with_cstring(content: &[u8], size: u64) -> (Vec<u8>, u64) {
+    let mut bytes = fixture_bytes("arm64e-sample");
+    let section = section_header(&bytes, "__cstring");
+    let old_address = u64::from_le_bytes(bytes[section + 32..section + 40].try_into().unwrap());
+    let old_offset = u64::from(u32_in(&bytes, section + 48));
+    let address = old_address - old_offset + CSTRING_AT as u64;
+    put_u64(&mut bytes, section + 32, address);
+    put_u64(&mut bytes, section + 40, size);
+    put_u32(&mut bytes, section + 48, CSTRING_AT as u32);
+    assert!(
+        bytes[CSTRING_AT..CSTRING_AT + content.len()]
+            .iter()
+            .all(|b| *b == 0)
+    );
+    bytes[CSTRING_AT..CSTRING_AT + content.len()].copy_from_slice(content);
+    (bytes, address)
+}
+
+/// Loads and opens `bytes`; the reader must be served from its headers.
+fn load_and_open(bytes: &[u8]) -> (Temp, BinaryImage, MachoStringReader) {
+    let file = temp_file(bytes);
+    let image = load(&file.path).expect("loads");
+    let reader = MachoStringReader::open(&file.path).expect("opens");
+    assert!(reader.reads_on_demand());
+    (file, image, reader)
+}
+
+#[test]
+fn strings_longer_than_a_scan_chunk_are_read_across_chunks() {
+    // A 1500 byte string: its terminator is in the second chunk of the
+    // scan. A short string follows it.
+    let mut content = vec![b'a'; 1500];
+    content.push(0);
+    content.extend_from_slice(b"tail\0");
+    let (bytes, address) = with_cstring(&content, content.len() as u64);
+    let (_file, image, reader) = load_and_open(&bytes);
+    let lens = [
+        1,
+        2,
+        1023,
+        1024,
+        1025,
+        1499,
+        1500,
+        1501,
+        1502,
+        2047,
+        2048,
+        5000,
+        1 << 20,
+    ];
+    let (strings, _) = agree_lens(&image, &reader, address, &lens, "long");
+    assert_eq!(strings, lens.len());
+    let long = "a".repeat(1500);
+    assert_eq!(reader.read_c_string(address, 5000), Some(long.clone()));
+    assert_eq!(reader.read_c_string(address, 1500), Some(long));
+    assert_eq!(reader.read_c_string(address, 1024), Some("a".repeat(1024)));
+    assert_eq!(
+        reader.read_c_string(address + 1501, 5000).as_deref(),
+        Some("tail")
+    );
+    agree_lens(&image, &reader, address + 1400, &lens, "long, inside");
+}
+
+#[test]
+fn a_run_without_a_terminator_is_read_to_the_window_or_not_at_all() {
+    // 3000 bytes, none of them zero, and the section ends there; the
+    // bytes after it in the file are zero.
+    for size in [1100usize, 1024, 1025, 2048, 3000] {
+        let content = vec![b'b'; size];
+        let (bytes, address) = with_cstring(&content, size as u64);
+        let (_file, image, reader) = load_and_open(&bytes);
+        let lens = [
+            1,
+            1023,
+            1024,
+            1025,
+            size - 1,
+            size,
+            size + 1,
+            size + 1024,
+            1 << 20,
+        ];
+        agree_lens(&image, &reader, address, &lens, &format!("run of {size}"));
+        // Cut by `max_len`: text. Cut by the section: not a C string.
+        assert_eq!(reader.read_c_string(address, size), Some("b".repeat(size)));
+        assert_eq!(
+            reader.read_c_string(address, size - 1),
+            Some("b".repeat(size - 1))
+        );
+        assert_eq!(reader.read_c_string(address, size + 1), None);
+        assert_eq!(reader.read_c_string(address, 1 << 20), None);
+    }
+    // The same run in a section that goes on past it, with the terminator
+    // in a later chunk than the window.
+    let mut content = vec![b'c'; 2500];
+    content.push(0);
+    let (bytes, address) = with_cstring(&content, 2501);
+    let (_file, image, reader) = load_and_open(&bytes);
+    let lens = [1024, 1025, 2047, 2048, 2049, 2499, 2500, 2501, 2502];
+    agree_lens(&image, &reader, address, &lens, "later terminator");
+    assert_eq!(reader.read_c_string(address, 2048), Some("c".repeat(2048)));
+}
+
+#[test]
+fn a_multi_byte_character_cut_by_max_len_is_left_out() {
+    // One run of characters of each width, each a string of its own.
+    let strings = ["aaaaaaaa", "éééééé", "€€€€€€", "𝄞𝄞𝄞𝄞𝄞", "a€é𝄞z"];
+    let mut content = Vec::new();
+    let mut starts = Vec::new();
+    for text in strings {
+        starts.push(content.len());
+        content.extend_from_slice(text.as_bytes());
+        content.push(0);
+    }
+    // And a string that is not UTF-8.
+    starts.push(content.len());
+    content.extend_from_slice(&[b'o', b'k', 0xe2, 0x82, 0xff, b'x', 0]);
+    let (bytes, address) = with_cstring(&content, content.len() as u64);
+    let (_file, image, reader) = load_and_open(&bytes);
+    let lens: Vec<usize> = (0..=24).collect();
+    for (start, text) in starts.iter().zip(strings) {
+        let at = address + *start as u64;
+        agree_lens(&image, &reader, at, &lens, text);
+        for len in 1..text.len() {
+            // The whole characters before the cut.
+            let end = (0..=len).rev().find(|n| text.is_char_boundary(*n)).unwrap();
+            let expected = (end > 0).then(|| text[..end].to_string());
+            assert_eq!(reader.read_c_string(at, len), expected, "{text}: {len}");
+        }
+        assert_eq!(reader.read_c_string(at, 100).as_deref(), Some(text));
+    }
+    let at = address + *starts.last().unwrap() as u64;
+    agree_lens(&image, &reader, at, &lens, "not UTF-8");
+}
+
+#[test]
+fn an_earlier_section_over_the_cstring_wins_as_in_the_image() {
+    let base = fixture_bytes("arm64e-sample");
+    let cstring = section_header(&base, "__cstring");
+    let address = u64::from_le_bytes(base[cstring + 32..cstring + 40].try_into().unwrap());
+    let text = section_header(&base, "__text");
+    // The unchanged file reads the string.
+    let (_file, image, reader) = load_and_open(&base);
+    assert!(image.read_c_string_at_address(address, 64).is_some());
+    assert_eq!(
+        reader.read_c_string(address, 64),
+        image.read_c_string_at_address(address, 64)
+    );
+    let near: Vec<u64> = (0..0x30).map(|n| address - 8 + n).collect();
+    let lens = [0, 1, 4, 18, 64, 300];
+    let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+    // `__text` grows over the cstring: the first section that holds the
+    // address is not a string section.
+    let mut over = base.clone();
+    put_u64(&mut over, text + 40, 0x400);
+    cases.push(("code over the strings", over));
+    // The first section is zero-fill and covers the address.
+    let mut zero = base.clone();
+    put_u64(&mut zero, text + 40, 0x400);
+    put_u32(&mut zero, text + 64, 0x1);
+    cases.push(("zero-fill over the strings", zero));
+    // The first section is a string section of its own, elsewhere in the
+    // file, over the same addresses.
+    let mut other = base.clone();
+    put_u64(&mut other, text + 40, 0x400);
+    other[text..text + 16].copy_from_slice(b"__cstring\0\0\0\0\0\0\0");
+    cases.push(("another cstring over the strings", other));
+    let mut checked = 0;
+    for (name, bytes) in &cases {
+        let (_file, image, reader) = load_and_open(bytes);
+        for at in &near {
+            let (strings, spans) = agree_lens(&image, &reader, *at, &lens, name);
+            checked += strings + spans;
+        }
+    }
+    assert!(checked > 0);
+    // The zero-fill section answers nothing where it covers; the string
+    // that is under it is not read.
+    let (_file, image, reader) = load_and_open(&cases[1].1);
+    assert_eq!(image.read_c_string_at_address(address, 64), None);
+    assert_eq!(reader.read_c_string(address, 64), None);
+    assert_eq!(reader.read_bytes(address, 4), None);
+    let (_file, image, reader) = load_and_open(&cases[0].1);
+    assert_eq!(image.read_c_string_at_address(address, 64), None);
+    assert_eq!(reader.read_c_string(address, 64), None);
+    assert!(reader.read_bytes(address, 4).is_some());
+}
+
+#[test]
+fn a_section_at_file_offset_zero_reads_the_header() {
+    let base = fixture_bytes("arm64e-sample");
+    let cstring = section_header(&base, "__cstring");
+    let address = u64::from_le_bytes(base[cstring + 32..cstring + 40].try_into().unwrap());
+    let lens = [0, 1, 4, 18, 32, 64, 300];
+    for (name, size) in [("size 18", 18u64), ("size 4096", 4096), ("size 0", 0)] {
+        let mut bytes = base.clone();
+        put_u32(&mut bytes, cstring + 48, 0);
+        put_u64(&mut bytes, cstring + 40, size);
+        let (_file, image, reader) = load_and_open(&bytes);
+        let mut spans = 0;
+        for at in address - 2..address + 40 {
+            spans += agree_lens(&image, &reader, at, &lens, name).1;
+        }
+        if size > 0 {
+            // The bytes are the header's.
+            assert_eq!(reader.read_bytes(address, 4).as_deref(), Some(&bytes[..4]));
+            assert!(spans > 0, "{name}");
+        } else {
+            assert_eq!(reader.read_bytes(address, 4), None);
+        }
+    }
+}
+
+#[test]
+fn two_fat_entries_for_one_slice_are_served_from_it() {
+    let thin = fixture_bytes("arm64e-sample");
+    // The labels differ (arm64, arm64e) and the ranges are the same.
+    let mut bytes = fat_file(&[(ARM64, 0, &thin), (ARM64, 2, &thin)]);
+    let first: [u8; 8] = bytes[8 + 8..8 + 16].try_into().unwrap();
+    bytes[8 + 20 + 8..8 + 20 + 16].copy_from_slice(&first);
+    let file = temp_file(&bytes);
+    let image = load(&file.path).expect("loads");
+    assert!(image.selected_slice().is_universal);
+    let reader = MachoStringReader::open(&file.path).expect("opens");
+    assert!(reader.reads_on_demand());
+    assert!(agree_everywhere(&file.path) > 0);
+    // The other labelling, arm64e first.
+    let mut bytes = fat_file(&[(ARM64, 2, &thin), (ARM64, 0, &thin)]);
+    let first: [u8; 8] = bytes[8 + 8..8 + 16].try_into().unwrap();
+    bytes[8 + 20 + 8..8 + 20 + 16].copy_from_slice(&first);
+    let file = temp_file(&bytes);
+    assert!(load(&file.path).is_ok());
+    assert!(
+        MachoStringReader::open(&file.path)
+            .expect("opens")
+            .reads_on_demand()
+    );
+    assert!(agree_everywhere(&file.path) > 0);
 }
 
 #[cfg(target_os = "linux")]
