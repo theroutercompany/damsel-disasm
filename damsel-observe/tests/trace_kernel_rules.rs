@@ -293,6 +293,72 @@ fn mremap_of_size_zero_on_a_shared_mapping_leaves_the_old_mapping_so_it_can_be_a
     assert_eq!(flips[0]["start"], "0x7fad19221000");
 }
 
+/// A second mapping of `length` bytes of the shared pages at `old`.
+fn second_mapping(log: &mut Log, old: u64, length: u64, new: u64) -> usize {
+    log.call(&format!(
+        "mremap({old:#x}, 0, {length}, MREMAP_MAYMOVE) = {new:#x}"
+    ))
+}
+
+/// Two shared pages mapped read-only; the second is writable for a
+/// while and read-only again. Then a second mapping of both.
+fn second_mapping_of_a_written_page(mapping: &str) -> Log {
+    let mut log = Log::new();
+    log.call(&format!(
+        "mmap(NULL, 8192, PROT_READ, {mapping}, 0) = {A:#x}"
+    ));
+    log.protect(A + 0x1000, 4096, RW);
+    log.protect(A + 0x1000, 4096, R);
+    second_mapping(&mut log, A, 8192, B);
+    log
+}
+
+const B: u64 = A + 0x80_0000;
+
+#[test]
+fn a_page_written_through_one_mapping_and_made_executable_in_a_second_raises_its_alarm() {
+    // Each page of the second mapping is the page of the first at the
+    // same place: the second page was writable, the first never was.
+    let mut log = second_mapping_of_a_written_page("MAP_SHARED|MAP_ANONYMOUS, -1");
+    let flip = log.protect(B + 0x1000, 4096, RX);
+    let report = log.report();
+    assert_eq!(kinds(&report), [W_TO_X]);
+    assert_eq!(report["alarms"][0]["event"], flip);
+    assert_eq!(report["alarms"][0]["start"], "0x7f0000801000");
+    assert_eq!(report["alarms"][0]["before"], "r--");
+}
+
+#[test]
+fn a_written_page_of_a_shared_file_made_executable_in_a_second_mapping_raises_its_alarm() {
+    // With a file behind the pages this is the only alarm there is.
+    let mut log = second_mapping_of_a_written_page("MAP_SHARED, 3</tmp/f>");
+    let flip = log.protect(B + 0x1000, 4096, RX);
+    let report = log.report();
+    assert_eq!(kinds(&report), [["writable_to_executable"]]);
+    assert_eq!(report["alarms"][0]["event"], flip);
+}
+
+#[test]
+fn a_second_mapping_has_one_protection_and_the_history_of_each_page() {
+    // The kernel makes the second mapping one area with the protection
+    // of the area at the old address (checked on Linux 6.18: `r--s` for
+    // both pages here, though the second page of the first mapping is
+    // `rw-s`). What each page was is the page's own.
+    let mut log = Log::new();
+    log.call(&format!(
+        "mmap(NULL, 8192, PROT_READ, MAP_SHARED|MAP_ANONYMOUS, -1, 0) = {A:#x}"
+    ));
+    log.protect(A + 0x1000, 4096, RW);
+    second_mapping(&mut log, A, 8192, B);
+    let first = log.probe(B + 0x10);
+    let second = log.probe(B + 0x1010);
+    let report = log.report();
+    assert_eq!(frame_memory(&report, first)["protection"], "r--");
+    assert_eq!(frame_memory(&report, first)["were_writable"], false);
+    assert_eq!(frame_memory(&report, second)["protection"], "r--");
+    assert_eq!(frame_memory(&report, second)["were_writable"], true);
+}
+
 // `mremap` that moves pages with different histories (`e6.c`).
 
 #[test]
