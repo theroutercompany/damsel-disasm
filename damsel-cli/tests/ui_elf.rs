@@ -1603,8 +1603,10 @@ fn elf_project_callgraph_same_in_every_index_state() {
 }
 
 /// The pseudocode, cfg and resolve routes look one function up. Their
-/// bodies are the same with a current index, with no index, and with an
-/// index of an older project state, also after a rename.
+/// bodies are the same with a current index, with a patched index (a
+/// rename committed while the index was there), with an index of an older
+/// project state, with no index and with a rebuilt one; each is compared
+/// with the bodies read from the facts alone in the same project state.
 #[test]
 fn elf_project_function_routes_same_in_every_index_state() {
     let scratch = Scratch::new("lookup-states");
@@ -1618,6 +1620,7 @@ fn elf_project_function_routes_same_in_every_index_state() {
             "leaf",
             "main",
             "Leaf_Renamed",
+            "Walk_Renamed",
             "0x10012",
             "0x10013",
             "0x10024",
@@ -1631,6 +1634,8 @@ fn elf_project_function_routes_same_in_every_index_state() {
             "expr=walk",
             "expr=leaf",
             "expr=Leaf_Renamed",
+            "expr=Walk_Renamed",
+            "expr=Walk_Renamed%2B1",
             "expr=Leaf_Renamed%2B1",
             "expr=main%2B2",
             "expr=nothing",
@@ -1656,6 +1661,46 @@ fn elf_project_function_routes_same_in_every_index_state() {
             let _ = std::fs::remove_file(project.join(name));
         }
     };
+    // The files of the index, copied to `aside` and back.
+    let aside = scratch.0.join("index-aside");
+    let save_index = |label: &str| {
+        let dir = aside.join(label);
+        std::fs::create_dir_all(&dir).expect("aside dir");
+        for name in ["nav.db", "nav.db-wal", "nav.db-shm"] {
+            let from = project.join(name);
+            if from.is_file() {
+                std::fs::copy(&from, dir.join(name)).expect("copy index aside");
+            }
+        }
+    };
+    let restore_index = |label: &str| {
+        remove_index();
+        let dir = aside.join(label);
+        for name in ["nav.db", "nav.db-wal", "nav.db-shm"] {
+            let from = dir.join(name);
+            if from.is_file() {
+                std::fs::copy(&from, project.join(name)).expect("put index back");
+            }
+        }
+    };
+    // Whether the lookups of the project read an index, asked of the same
+    // store the routes read.
+    let is_indexed = || {
+        let meta = damsel_project::AnalysisProjectMeta {
+            project_id: damsel_project::ProjectId::new("test"),
+            name: String::new(),
+            analyzer_version: env!("CARGO_PKG_VERSION").to_string(),
+        };
+        let store = damsel_project::open_store(
+            &project.join("project.db"),
+            damsel_project::Create::Existing,
+            &meta,
+        )
+        .expect("open store");
+        damsel_project::FunctionLookup::open(&store)
+            .expect("open lookup")
+            .is_indexed()
+    };
     let index = project.join("nav.db");
     let assert_answers = |expected: &[(u16, Value)], what: &str| {
         let got = answers();
@@ -1664,28 +1709,65 @@ fn elf_project_function_routes_same_in_every_index_state() {
             assert_eq!(got, expected, "{what}");
         }
     };
+    let rename = |function: &str, value: &str| {
+        let (status, body) = server.post(
+            &format!("/api/projects/{id}/annotations"),
+            &json!({ "function": function, "kind": "rename", "value": value }),
+        );
+        assert_eq!(status, 200, "{body}");
+    };
 
+    // The index of the analysed project: fresh. Its bodies are those of
+    // the facts alone.
     assert!(index.is_file(), "analyze builds the index");
+    assert!(is_indexed(), "the index matches the project");
     let indexed = answers();
     assert!(indexed.iter().any(|(status, _)| *status == 200));
     assert!(indexed.iter().any(|(status, _)| *status == 404));
+    save_index("analyzed");
     remove_index();
+    assert!(!is_indexed());
     assert_answers(&indexed, "no index");
     assert!(!index.exists(), "the routes do not create the index");
+    restore_index("analyzed");
+    assert!(is_indexed(), "the index put back is fresh");
+    assert_answers(&indexed, "index put back");
 
-    // A rename moves the project on and is not in the index put back.
-    let (status, body) = server.post(
-        &format!("/api/projects/{id}/annotations"),
-        &json!({ "function": "leaf", "kind": "rename", "value": "Leaf_Renamed" }),
-    );
-    assert_eq!(status, 200, "{body}");
-    let renamed = answers();
-    assert_ne!(renamed, indexed, "the rename shows");
+    // A rename while the index is there patches it: a current index of a
+    // new project state.
+    rename("leaf", "Leaf_Renamed");
     assert!(
-        renamed.iter().filter(|(status, _)| *status == 200).count()
+        is_indexed(),
+        "a rename patches the index and keeps it fresh"
+    );
+    let patched = answers();
+    assert_ne!(patched, indexed, "the rename shows");
+    assert!(
+        patched.iter().filter(|(status, _)| *status == 200).count()
             > indexed.iter().filter(|(status, _)| *status == 200).count(),
         "the new name resolves"
     );
+    save_index("patched");
+    remove_index();
+    assert!(!is_indexed());
+    assert_answers(&patched, "facts of the patched state");
+    restore_index("patched");
+    assert!(is_indexed());
+    assert_answers(&patched, "patched index");
+
+    // A rename with no index there leaves the index put back behind: an
+    // index of an older project state, which no route reads.
+    remove_index();
+    rename("walk", "Walk_Renamed");
+    assert!(!index.exists(), "a rename does not create the index");
+    let walked = answers();
+    assert_ne!(walked, patched, "the second rename shows");
+    restore_index("patched");
+    assert!(index.is_file());
+    assert!(!is_indexed(), "the index of the older state is stale");
+    assert_answers(&walked, "stale index");
+
+    // `damsel index` makes the index current again.
     let status = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
         .arg("index")
         .arg(scratch.0.join("calls.so"))
@@ -1694,10 +1776,12 @@ fn elf_project_function_routes_same_in_every_index_state() {
         .expect("run index");
     assert!(status.success());
     assert!(index.is_file(), "`damsel index` builds the index");
-    assert_answers(&renamed, "rebuilt index");
+    assert!(is_indexed(), "the rebuilt index is fresh");
+    assert_answers(&walked, "rebuilt index");
     // And with no index again.
     remove_index();
-    assert_answers(&renamed, "no index after the rename");
+    assert!(!is_indexed());
+    assert_answers(&walked, "no index after the renames");
 }
 
 /// Names for the fuzzy symbol search: an exact match of `mlc`, a prefix
