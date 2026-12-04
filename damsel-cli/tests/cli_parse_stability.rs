@@ -385,10 +385,29 @@ refine project extra
 # query
 query project
 query project --from source --to sink --callers-of callee --taint-from tainted --taint-to reached
+query project --callees-of caller --depth 3 --max-nodes 50
 # rejected
 query
 query project --no-such-flag
 query project extra
+query project --depth
+query project --depth nope
+query project --max-nodes
+query project --max-nodes -1
+
+# callgraph
+callgraph project --root main
+callgraph project --root main --depth 3 --direction callers --max-nodes 50 --dot
+callgraph project --root main --direction callees
+# rejected
+callgraph
+callgraph project
+callgraph --root main
+callgraph project --root main --direction sideways
+callgraph project --root main --depth nope
+callgraph project --root main --max-nodes nope
+callgraph project --root main --no-such-flag
+callgraph project --root main extra
 
 # match
 match left right

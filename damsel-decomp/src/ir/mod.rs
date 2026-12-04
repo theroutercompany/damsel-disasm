@@ -276,18 +276,30 @@ pub enum IrStatement {
     Assign {
         destination: String,
         expression: IrExpr,
+        /// Address of the instruction the statement comes from; 0 in IR
+        /// stored before sites were recorded.
+        #[serde(default)]
+        site: u64,
     },
     Load {
         destination: String,
         address: IrExpr,
         #[serde(default)]
         access: MemAccess,
+        /// Address of the instruction the statement comes from; 0 in IR
+        /// stored before sites were recorded.
+        #[serde(default)]
+        site: u64,
     },
     Store {
         address: IrExpr,
         value: IrExpr,
         #[serde(default)]
         access: MemAccess,
+        /// Address of the instruction the statement comes from; 0 in IR
+        /// stored before sites were recorded.
+        #[serde(default)]
+        site: u64,
     },
     Call {
         target: IrCallTarget,
@@ -298,6 +310,21 @@ pub enum IrStatement {
         mnemonic: String,
         site: u64,
     },
+}
+
+impl IrStatement {
+    /// The statement with the address of the instruction it comes from
+    /// set. Calls and unknown statements keep the site they were built
+    /// with.
+    pub(crate) fn with_site(mut self, address: u64) -> Self {
+        match &mut self {
+            Self::Assign { site, .. } | Self::Load { site, .. } | Self::Store { site, .. } => {
+                *site = address;
+            }
+            Self::Call { .. } | Self::Unknown { .. } => {}
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,6 +365,11 @@ pub struct IrBlock {
     pub start_address: u64,
     pub statements: Vec<IrStatement>,
     pub terminator: IrTerminator,
+    /// Address of the instruction that ends the block. `None` when the
+    /// block ends at the end of the decoded window, and in IR stored
+    /// before sites were recorded.
+    #[serde(default)]
+    pub terminator_site: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,6 +393,7 @@ fn elided_marker(mnemonic: &str, site: u64) -> IrStatement {
     IrStatement::Assign {
         destination: format!("{ELIDED_PREFIX}{mnemonic}"),
         expression: IrExpr::Value(IrValue::Const(site)),
+        site,
     }
 }
 
@@ -371,6 +404,7 @@ pub(crate) fn elided_instruction(statement: &IrStatement) -> Option<(&str, u64)>
         IrStatement::Assign {
             destination,
             expression: IrExpr::Value(IrValue::Const(site)),
+            ..
         } => Some((destination.strip_prefix(ELIDED_PREFIX)?, *site)),
         _ => None,
     }
