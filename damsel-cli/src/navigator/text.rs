@@ -162,8 +162,8 @@ pub fn truncate_middle_counted(text: &str, width: usize) -> (String, usize) {
 }
 
 /// `text` from a binary written so that it can be shown in one terminal
-/// cell row. No control character reaches the output, and the width of the
-/// output follows its length:
+/// cell row. No control character reaches the output, and a long run of
+/// zero-width characters cannot hide in a narrow cell:
 ///
 /// * The shared rule for one line of text escapes controls, separators and
 ///   characters that reorder or hide text. Controls are written as `\xNN`
@@ -176,8 +176,12 @@ pub fn truncate_middle_counted(text: &str, width: usize) -> (String, usize) {
 ///   text, is written as `\u{..}`, and so is every zero-width character
 ///   that follows it before the first base.
 ///
-/// So a long run of marks takes a long cell, and a cut to a width
-/// bounds the bytes as well as the columns.
+/// So a long run of marks takes a long cell, and [`truncate_middle`] of
+/// the result bounds the bytes as well as the columns. That holds for the
+/// cut only: in some scripts a string is narrower than its characters
+/// taken one by one (a consonant joined under another, for example), so
+/// [`display_width`] of the result can stay small while its length grows.
+/// Always pass a cell through [`truncate_middle`] before it is drawn.
 pub fn escape_cell(text: &str) -> String {
     let line = escape_string_line(text);
     let mut out = String::with_capacity(line.len());
