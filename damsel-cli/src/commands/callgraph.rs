@@ -242,14 +242,16 @@ pub(crate) fn neighbourhood(
 ) -> Result<Neighbourhood, CliRunError> {
     let index = match mode {
         IndexMode::Off => None,
-        IndexMode::Auto => match nav::open_within(store, INDEX_WAIT) {
+        IndexMode::Auto => match super::demangle::open_index_within(store, INDEX_WAIT) {
             Ok(Ok(index)) => Some(index),
             Ok(Err(_)) | Err(_) => None,
         },
-        IndexMode::Require => match nav::open_within(store, INDEX_WAIT).map_err(map_store_error)? {
-            Ok(index) => Some(index),
-            Err(reason) => return Err(busy_error(reason)),
-        },
+        IndexMode::Require => {
+            match super::demangle::open_index_within(store, INDEX_WAIT).map_err(map_store_error)? {
+                Ok(index) => Some(index),
+                Err(reason) => return Err(busy_error(reason)),
+            }
+        }
     };
     if let Some(index) = &index {
         match from_index(index, root, direction, depth, max_nodes) {
