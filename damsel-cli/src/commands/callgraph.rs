@@ -53,11 +53,14 @@ impl Direction {
     }
 }
 
-/// The depth and the node bound of a request, checked.
+/// The depth and the node bound of a request, checked. With
+/// `open_at_depth_one`, an answer of depth 1 that did not ask for a bound
+/// has none (`usize::MAX`): the default bound applies above depth 1 only.
 pub(crate) fn check_bounds(
     depth: Option<usize>,
     max_nodes: Option<usize>,
     default_depth: usize,
+    open_at_depth_one: bool,
 ) -> Result<(usize, usize), CliRunError> {
     let depth = depth.unwrap_or(default_depth);
     if !(1..=MAX_DEPTH).contains(&depth) {
@@ -65,7 +68,17 @@ pub(crate) fn check_bounds(
             "--depth must be between 1 and {MAX_DEPTH}, got {depth}"
         )));
     }
-    let max_nodes = max_nodes.unwrap_or(DEFAULT_MAX_NODES);
+    let Some(max_nodes) = max_nodes else {
+        let unbounded = open_at_depth_one && depth == 1;
+        return Ok((
+            depth,
+            if unbounded {
+                usize::MAX
+            } else {
+                DEFAULT_MAX_NODES
+            },
+        ));
+    };
     if !(1..=MAX_NODES_LIMIT).contains(&max_nodes) {
         return Err(CliRunError::invalid_args(format!(
             "--max-nodes must be between 1 and {MAX_NODES_LIMIT}, got {max_nodes}"
@@ -469,7 +482,7 @@ pub(crate) fn handle_callgraph(
             "--dot prints Graphviz text; it cannot be combined with --format json",
         ));
     }
-    let (depth, max_nodes) = check_bounds(args.depth, args.max_nodes, 2)?;
+    let (depth, max_nodes) = check_bounds(args.depth, args.max_nodes, 2, false)?;
     let mode = IndexMode::from_env()?;
     let project_dir = resolve_project_dir(&args.project)?;
     let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());

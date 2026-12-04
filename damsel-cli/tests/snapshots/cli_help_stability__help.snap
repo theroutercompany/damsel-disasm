@@ -707,7 +707,7 @@ Options:
 ===== damsel-cli query --help
 Query the call graph derived from stored xref facts.
 
---from/--to resolve names (renames included) or 0xADDR and report the shortest call path; --from alone lists reachable functions; --callers-of and --callees-of list the direct callers or callees, and with --depth N the callers of the callers (or the callees of the callees) as a tree, to N levels. A function that was already listed is shown again as a leaf marked repeated and is not expanded twice; a tree holds at most --max-nodes functions and says when it was cut. Every edge is a stored fact — paths carry provenance by construction. --callers-of and --callees-of read the navigation index when they can and the stored facts otherwise, with the same output (DAMSEL_NAV_INDEX=auto|off|require).
+--from/--to resolve names (renames included) or 0xADDR and report the shortest call path; --from alone lists reachable functions; --callers-of and --callees-of list the direct callers or callees, and with --depth N the callers of the callers (or the callees of the callees) as a tree, to N levels. A function that was already listed is shown again as a leaf marked repeated and is not expanded twice; a tree holds at most --max-nodes functions (default 10000, but no bound at depth 1 unless you pass it) and says when it was cut. Every edge is a stored fact — paths carry provenance by construction. --callers-of and --callees-of read the navigation index when they can and the stored facts otherwise, with the same output (DAMSEL_NAV_INDEX=auto|off|require).
 
 Example: damsel query app.damsel --callers-of _helper --depth 3
 
@@ -741,7 +741,7 @@ Options:
           Levels of --callers-of/--callees-of to follow, 1 to 32 [default: 1]
 
       --max-nodes <N>
-          Most functions in a --callers-of/--callees-of answer, 1 to 1000000 [default: 10000]
+          Most functions in a --callers-of/--callees-of answer, 1 to 1000000; without it, depth 1 lists every function and deeper answers stop at 10000
 
       --taint-from <TARGET>
           Taint source: the function whose parameters are the taint source

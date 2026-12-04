@@ -145,7 +145,7 @@ fn handle_taint_query(
 #[group(id = "Query")]
 #[command(
     about = "Query the call graph: paths, reachability, callers/callees",
-    long_about = "Query the call graph derived from stored xref facts.\n\n--from/--to resolve names (renames included) or 0xADDR and report the shortest call path; --from alone lists reachable functions; --callers-of and --callees-of list the direct callers or callees, and with --depth N the callers of the callers (or the callees of the callees) as a tree, to N levels. A function that was already listed is shown again as a leaf marked repeated and is not expanded twice; a tree holds at most --max-nodes functions and says when it was cut. Every edge is a stored fact — paths carry provenance by construction. --callers-of and --callees-of read the navigation index when they can and the stored facts otherwise, with the same output (DAMSEL_NAV_INDEX=auto|off|require).\n\nExample: damsel query app.damsel --callers-of _helper --depth 3"
+    long_about = "Query the call graph derived from stored xref facts.\n\n--from/--to resolve names (renames included) or 0xADDR and report the shortest call path; --from alone lists reachable functions; --callers-of and --callees-of list the direct callers or callees, and with --depth N the callers of the callers (or the callees of the callees) as a tree, to N levels. A function that was already listed is shown again as a leaf marked repeated and is not expanded twice; a tree holds at most --max-nodes functions (default 10000, but no bound at depth 1 unless you pass it) and says when it was cut. Every edge is a stored fact — paths carry provenance by construction. --callers-of and --callees-of read the navigation index when they can and the stored facts otherwise, with the same output (DAMSEL_NAV_INDEX=auto|off|require).\n\nExample: damsel query app.damsel --callers-of _helper --depth 3"
 )]
 pub(crate) struct QueryArgs {
     pub(crate) project: PathBuf,
@@ -174,7 +174,7 @@ pub(crate) struct QueryArgs {
     #[arg(
         long,
         value_name = "N",
-        help = "Most functions in a --callers-of/--callees-of answer, 1 to 1000000 [default: 10000]"
+        help = "Most functions in a --callers-of/--callees-of answer, 1 to 1000000; without it, depth 1 lists every function and deeper answers stop at 10000"
     )]
     pub(crate) max_nodes: Option<usize>,
     #[arg(
@@ -290,7 +290,7 @@ pub(crate) fn handle_query(
         ));
     }
     let bounds = if neighbours {
-        Some(check_bounds(depth, max_nodes, 1)?)
+        Some(check_bounds(depth, max_nodes, 1, true)?)
     } else {
         None
     };
