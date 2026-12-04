@@ -567,6 +567,7 @@ pub(crate) fn handle_trace(
             .filter(|thread| thread.end.is_none())
             .count();
         if open > 0 {
+            report.alarms_incomplete = true;
             report.notes.push(format!(
                 "{open} threads have no end in the logs: strace stopped before the program did, so the trace ends early and the exit status is strace's own (strace 6.8 stops this way when a thread that is not the first runs `execve` with stacks on)"
             ));

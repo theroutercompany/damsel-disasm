@@ -720,8 +720,9 @@ pub struct TraceReport {
     pub replay_stopped_at: Option<usize>,
     /// Alarms may be missing: the replay stopped, ranges of memory or
     /// the memory of a forked process were left out at the limit of
-    /// ranges, or a call that changes memory was not followed. The
-    /// notes say which.
+    /// ranges, a call that changes memory was not followed, or part of
+    /// the log was not read (events, lines or logs past a limit, lines
+    /// that are not text). The notes say which.
     pub alarms_incomplete: bool,
     /// What stands behind the memory that events, alarms and frames
     /// refer to by index. Each is held once, however many refer to it.
@@ -2450,7 +2451,12 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
             || replay.budget.dropped > 0
             || replay.copies_left_out > 0
             || replay.not_followed > 0
-            || unknown_memory_lines > 0,
+            || unknown_memory_lines > 0
+            || dropped_events > 0
+            || long_lines > 0
+            || undecodable_lines > 0
+            || text_limit_reached.is_some()
+            || dropped_logs > 0,
         backings: replay.backings,
         functions,
         files,
