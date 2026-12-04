@@ -25,10 +25,13 @@ fn fixture(path: &str) -> PathBuf {
 #[derive(Default)]
 struct Files {
     images: HashMap<String, (ModuleImage, Option<u64>)>,
+    /// How many times a file was asked for.
+    asked: usize,
 }
 
 impl TraceFileLoader for Files {
     fn load(&mut self, path: &str) -> TraceFile {
+        self.asked += 1;
         match self.images.get(path) {
             Some((image, changed_us)) => TraceFile {
                 state: "read",
@@ -422,4 +425,70 @@ fn an_offset_from_a_symbol_as_large_as_a_number_can_be_is_a_mismatch_and_no_more
     let frame = &frames_of(&report, 0)[0];
     assert_eq!(frame["static_address"], Value::Null);
     assert_eq!(frame["unresolved"]["reason"], "file_mismatch");
+}
+
+#[test]
+fn the_name_of_a_function_is_held_once_however_many_frames_are_in_it() {
+    // A file can give a function a name far longer than the line of a
+    // frame in the log.
+    let name = "n".repeat(5_000);
+    let mut files = Files::default();
+    files.images.insert(
+        "/opt/app".to_string(),
+        (image(&[(0x1000, 0x100, &name)]), None),
+    );
+    let mut text = String::new();
+    for index in 0..50 {
+        text.push_str(&format!(
+            "1700000000.{index:06} getpid() = 100\n > /opt/app() [{:#x}]\n",
+            0x1000 + index
+        ));
+    }
+    let report = report(read(&[(100, &text)]), &mut files);
+    for event in 0..50 {
+        assert_eq!(
+            frames_of(&report, event)[0]["static_address"],
+            format!("{:#x}", 0x1000 + event)
+        );
+    }
+    let json = serde_json::to_string(&report).expect("json");
+    assert_eq!(json.matches(&name).count(), 1, "{} bytes", json.len());
+}
+
+#[test]
+fn only_so_many_files_are_looked_at_for_one_trace() {
+    // 65,600 frames, each in a file of its own: a log chooses how many
+    // files a trace names, and each one costs an open and an entry in
+    // the report.
+    const LIMIT: usize = 65_536;
+    let mut text = String::new();
+    for call in 0..1_025 {
+        text.push_str(&format!("1700000000.{call:06} getpid() = 100\n"));
+        for frame in 0..64 {
+            text.push_str(&format!(" > /z{}() [0x10]\n", call * 64 + frame));
+        }
+    }
+    let mut files = Files::default();
+    let report = report(read(&[(100, &text)]), &mut files);
+    assert_eq!(files.asked, LIMIT);
+    assert_eq!(report["modules"].as_array().map(Vec::len), Some(LIMIT));
+    // The last call's frames are all past the limit.
+    let last = frames_of(&report, 1_024);
+    assert_eq!(last.len(), 64);
+    for frame in last {
+        assert_eq!(frame["unresolved"]["reason"], "module_over_limit");
+        assert_eq!(frame["static_address"], Value::Null);
+    }
+    // The first call's frames were looked up (the files are not there).
+    assert_eq!(
+        frames_of(&report, 0)[0]["unresolved"]["reason"],
+        "file_deleted"
+    );
+    let notes = notes(&report);
+    assert!(
+        notes.iter().any(|note| note.starts_with(
+            "64 stack frames are in files past the limit of 65536 files for one trace"
+        )),
+        "{notes:?}"
+    );
 }
