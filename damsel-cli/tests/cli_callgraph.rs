@@ -1394,3 +1394,102 @@ fn summary_lists_the_callers() {
         assert!(!text.ok().contains("caller"), "{text:?}");
     }
 }
+
+// ---------------------------------------------------------------------
+// More direct callers than the default node bound
+// ---------------------------------------------------------------------
+
+/// Callers of `_leaf`: more than the default bound of 10,000 nodes.
+const CROWD: usize = 10_001;
+
+/// `_leaf` and `CROWD` functions `_c<n>` that each call it.
+fn crowd() -> Project {
+    let mut words = vec![RET];
+    let mut names = vec![("_leaf".to_string(), address_of(0))];
+    for n in 0..CROWD {
+        let at = words.len();
+        words.extend([bl(at, 0), RET]);
+        names.push((format!("_c{n}"), address_of(at)));
+    }
+    let symbols: Vec<(&str, u64)> = names
+        .iter()
+        .map(|(name, address)| (name.as_str(), *address))
+        .collect();
+    Project::of_bytes("crowd", &macho_with_text(&words, &symbols))
+}
+
+/// At depth 1 the default bound does not apply: every direct caller is
+/// listed and nothing is marked. `--max-nodes` applies at any depth, and
+/// the default applies above depth 1.
+#[test]
+fn depth_one_lists_every_caller_and_the_default_bound_applies_above_it() {
+    let project = crowd();
+    for mode in [Mode::Default, Mode::Off] {
+        let json = project
+            .json(mode, "query", &["--callers-of", "_leaf"])
+            .json();
+        assert_eq!(
+            json["callers"].as_array().map(Vec::len),
+            Some(CROWD),
+            "{mode:?}"
+        );
+        assert!(json.get("truncated").is_none(), "{mode:?}");
+        let text = project.text(mode, "query", &["--callers-of", "_leaf"]);
+        let text = text.ok();
+        assert!(
+            text.starts_with(&format!("callers of _leaf (0x100001000): {CROWD}\n")),
+            "{mode:?}"
+        );
+        assert_eq!(text.lines().count(), CROWD + 1, "{mode:?}");
+        assert!(!text.contains("truncated"), "{mode:?}");
+        let callees = project.json(mode, "query", &["--callers-of", "_leaf", "--depth", "1"]);
+        assert_eq!(
+            callees.json()["callers"].as_array().map(Vec::len),
+            Some(CROWD)
+        );
+
+        // With the flag the bound holds at depth 1: 50 nodes, the root and 49 callers.
+        let cut = project
+            .json(
+                mode,
+                "query",
+                &["--callers-of", "_leaf", "--max-nodes", "50"],
+            )
+            .json();
+        assert_eq!(
+            cut["callers"].as_array().map(Vec::len),
+            Some(49),
+            "{mode:?}"
+        );
+        assert_eq!(cut["truncated"], true, "{mode:?}");
+        let cut = project.text(
+            mode,
+            "query",
+            &["--callers-of", "_leaf", "--max-nodes", "50"],
+        );
+        let cut = cut.ok();
+        assert_eq!(cut.lines().count(), 1 + 49 + 1, "{mode:?}");
+        assert!(
+            cut.lines()
+                .last()
+                .is_some_and(|l| l.starts_with("truncated")),
+            "{mode:?}"
+        );
+
+        // Above depth 1 the default bound of 10,000 nodes holds.
+        let deep = project
+            .json(mode, "query", &["--callers-of", "_leaf", "--depth", "2"])
+            .json();
+        assert_eq!(count_nodes(&deep["tree"]), 10_000, "{mode:?}");
+        assert_eq!(deep["truncated"], true, "{mode:?}");
+    }
+    // `callgraph` is bounded by default.
+    let graph = project.json(
+        Mode::Default,
+        "callgraph",
+        &["--root", "_leaf", "--direction", "callers"],
+    );
+    let graph = graph.json();
+    assert_eq!(graph["nodes"].as_array().map(Vec::len), Some(10_000));
+    assert_eq!(graph["truncated"], true);
+}
