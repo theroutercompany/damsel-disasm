@@ -284,6 +284,16 @@ fn listings_print_the_recorded_bytes_for_each_fixture() {
     std::fs::write(&cut, &damsel_elf::synth::shared_object()[..100]).unwrap();
     cases.push(("elf-target-cut-short".into(), cut));
 
+    // An ELF target whose section table can no longer be read (its offset
+    // points past the end of the file). The strings are in the segments, and
+    // the listings read them through the program headers: values are printed.
+    let odd = analyzed_bytes(&dir, "odd-sections-elf", &damsel_elf::synth::shared_object());
+    let mut bytes = damsel_elf::synth::shared_object();
+    let past_the_end = bytes.len() as u64 + 0x10_0000;
+    bytes[0x28..0x30].copy_from_slice(&past_the_end.to_le_bytes());
+    std::fs::write(&odd, &bytes).unwrap();
+    cases.push(("elf-target-section-table-past-end".into(), odd));
+
     let garbage = analyzed_bytes(&dir, "garbage-macho", &fixture_bytes("arm64-symbolized"));
     std::fs::write(&garbage, b"this is not a binary, only text\n").unwrap();
     cases.push(("target-is-text".into(), garbage));

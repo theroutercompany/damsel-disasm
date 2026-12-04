@@ -129,6 +129,14 @@ GitHub prerelease conventions:
   when the project has a fresh one and a single source, instead of from
   every fact of the project. The report is the same; without a fresh
   index it is read from the facts as before.
+- `search` and `strings` read only the part of the target file they
+  use: nothing when no string value is printed, the load commands or the
+  program headers and the bytes of the printed strings otherwise. On a
+  124 MB ELF library a selective `search` went from about 155 ms to
+  10 ms. One visible difference: for an ELF file whose section table
+  cannot be read any more (changed or cut after analysis), `strings`
+  now prints the values it finds through the program headers, where it
+  printed rows without values before.
 - `damsel decompile --all` follows `--format`: the default text format
   prints pseudocode, and JSON lines need `--format json` (before, stdout
   was always JSON lines). It covers functions without a name and ELF
