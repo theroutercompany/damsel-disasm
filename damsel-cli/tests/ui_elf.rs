@@ -1602,6 +1602,100 @@ fn elf_project_callgraph_same_in_every_index_state() {
     assert_eq!(answers(), indexed, "rebuilt index");
 }
 
+/// The pseudocode, cfg and resolve routes look one function up. Their
+/// bodies are the same with a current index, with no index, and with an
+/// index of an older project state, also after a rename.
+#[test]
+fn elf_project_function_routes_same_in_every_index_state() {
+    let scratch = Scratch::new("lookup-states");
+    let project = scratch.analyze("calls.so", &call_graph_elf());
+    let server = UiServer::spawn(&[]);
+    let id = encode_segment(&project.canonicalize().expect("project path"));
+    let answers = || {
+        let mut answers = Vec::new();
+        for selector in [
+            "walk",
+            "leaf",
+            "main",
+            "Leaf_Renamed",
+            "0x10012",
+            "0x10013",
+            "0x10024",
+            "nothing",
+        ] {
+            for route in ["pseudocode", "cfg"] {
+                answers.push(server.get(&format!("/api/projects/{id}/{route}/{selector}")));
+            }
+        }
+        for query in [
+            "expr=walk",
+            "expr=leaf",
+            "expr=Leaf_Renamed",
+            "expr=Leaf_Renamed%2B1",
+            "expr=main%2B2",
+            "expr=nothing",
+            "expr=0x10000%2B3",
+            "address=0x10000",
+            "address=0x10011",
+            "address=0x10012",
+            "address=0x10013",
+            "address=0x10022",
+            "address=0x10",
+            "address=0x20000",
+        ] {
+            answers.push(server.get(&format!("/api/projects/{id}/resolve?{query}")));
+        }
+        answers
+    };
+    let remove_index = || {
+        for name in ["nav.db", "nav.db-wal", "nav.db-shm", "nav.db-journal"] {
+            let _ = std::fs::remove_file(project.join(name));
+        }
+    };
+    let index = project.join("nav.db");
+    let assert_answers = |expected: &[(u16, Value)], what: &str| {
+        let got = answers();
+        assert_eq!(got.len(), expected.len());
+        for (got, expected) in got.iter().zip(expected) {
+            assert_eq!(got, expected, "{what}");
+        }
+    };
+
+    assert!(index.is_file(), "analyze builds the index");
+    let indexed = answers();
+    assert!(indexed.iter().any(|(status, _)| *status == 200));
+    assert!(indexed.iter().any(|(status, _)| *status == 404));
+    remove_index();
+    assert_answers(&indexed, "no index");
+    assert!(!index.exists(), "the routes do not create the index");
+
+    // A rename moves the project on and is not in the index put back.
+    let (status, body) = server.post(
+        &format!("/api/projects/{id}/annotations"),
+        &json!({ "function": "leaf", "kind": "rename", "value": "Leaf_Renamed" }),
+    );
+    assert_eq!(status, 200, "{body}");
+    let renamed = answers();
+    assert_ne!(renamed, indexed, "the rename shows");
+    assert!(
+        renamed.iter().filter(|(status, _)| *status == 200).count()
+            > indexed.iter().filter(|(status, _)| *status == 200).count(),
+        "the new name resolves"
+    );
+    let status = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+        .arg("index")
+        .arg(scratch.0.join("calls.so"))
+        .stdout(Stdio::null())
+        .status()
+        .expect("run index");
+    assert!(status.success());
+    assert!(index.is_file(), "`damsel index` builds the index");
+    assert_answers(&renamed, "rebuilt index");
+    // And with no index again.
+    remove_index();
+    assert_answers(&renamed, "no index after the rename");
+}
+
 /// Names for the fuzzy symbol search: an exact match of `mlc`, a prefix
 /// match, a run after a word boundary in a name with a two-byte
 /// character, the scattered matches `malloc` and `memlocate_cache`, and
