@@ -159,6 +159,12 @@ const elements = !inPage ? {} : {
   bookmarkSection: document.getElementById("bookmark-section"),
   bookmarkList: document.getElementById("bookmark-list"),
   shortcutOverlay: document.getElementById("shortcut-overlay"),
+  paletteOverlay: document.getElementById("palette-overlay"),
+  palettePanel: document.getElementById("palette-panel"),
+  paletteInput: document.getElementById("palette-input"),
+  paletteList: document.getElementById("palette-list"),
+  paletteStatus: document.getElementById("palette-status"),
+  paletteButton: document.getElementById("palette-button"),
   copyMenu: document.getElementById("copy-menu"),
   filterInput: document.getElementById("filter-input"),
   filterCount: document.getElementById("filter-count"),
@@ -639,6 +645,7 @@ function forgetImage() {
   // The names held are those of the file that goes.
   suggest.symbol?.clear();
   suggest.goto?.clear();
+  resetPalette();
   closeXrefs();
   forgetCalls();
   previews.clear();
@@ -669,6 +676,7 @@ function adoptImage(image) {
   // The names held are those of the file that goes.
   suggest.symbol?.clear();
   suggest.goto?.clear();
+  resetPalette();
   closeXrefs();
   forgetCalls();
   previews.clear();
@@ -855,12 +863,12 @@ function createSymbolSearch({
 
 // The ranked symbols of the loaded file for `query`, or null when the file
 // was replaced while the answer came or the server refused.
-async function askSymbols(query, signal) {
+async function askSymbols(query, signal, limit = SYMBOL_SEARCH_LIMIT) {
   const imageId = state.imageId;
   if (!imageId) {
     return null;
   }
-  const response = await apiFetch(symbolSearchRequest(imageId, query), { signal });
+  const response = await apiFetch(symbolSearchRequest(imageId, query, limit), { signal });
   if (!response.ok) {
     return null;
   }
@@ -3097,139 +3105,248 @@ function pendingPlaceFor(pending, fileName) {
   return pending.address;
 }
 
-// One table for the key handler and for the list that `?` shows. `match`
-// is the key, or the two keys in a row, that start the action; the list
-// shows the same field. `always` marks a key that acts in every state:
-// while the user types, with a modifier held, after a first key.
+// What the page has when a command is asked for, as the availability checks
+// below read it (`commandContext()` builds it): `image` is a loaded file,
+// `rows` a selected row of the listing, `project` is "ready" when the
+// project's own file is loaded, "other" when another file is, "none" without
+// a project; `references` is the open list of references and `target` a
+// function of the project at the selected row. A check answers null when the
+// command can run, else the reason it cannot, in words for the reader.
+const needsImage = (ctx) => (ctx.image ? null : "Load a binary first.");
+const needsRow = (ctx) =>
+  needsImage(ctx) ?? (ctx.rows ? null : "Select a row of the listing first.");
+const needsProject = (ctx) => {
+  if (ctx.project === "ready") {
+    return null;
+  }
+  return ctx.project === "none"
+    ? "Needs a project: start the server with --project."
+    : "The loaded file is not the file of the project.";
+};
+const needsFunction = (ctx) =>
+  needsProject(ctx) ??
+  needsRow(ctx) ??
+  (ctx.target ? null : "The project knows no function at the selected row.");
+const needsReferences = (ctx) =>
+  ctx.references ? null : "Press x on a row to list its references first.";
+const anyTime = () => null;
+
+// One table for the key handler, for the list that `?` shows and for the
+// command palette. `match` is the key, or the two keys in a row, that start
+// the action; the list shows the same field. `always` marks a key that acts
+// in every state: while the user types, with a modifier held, after a first
+// key. `title` is the short name the palette lists and finds the command by;
+// `description` is the line of the help list. `available(ctx)` is null when
+// the command can run, else the reason it cannot; the key itself still runs
+// and tells the reader, the palette shows the reason and does nothing.
+// `run()` does the action, for the key and for the palette alike.
 const SHORTCUTS = [
   {
     action: "help",
     match: [{ key: "?" }],
+    title: "Keyboard shortcuts",
     description: "Show or hide this list",
+    available: anyTime,
+    run: () => toggleShortcutOverlay(),
   },
   {
     action: "back",
     match: [{ key: "ArrowLeft", alt: true }],
+    title: "Go back",
     description: "Go back to the previous location",
+    available: anyTime,
+    run: () => places.back(),
   },
   {
     action: "forward",
     match: [{ key: "ArrowRight", alt: true }],
+    title: "Go forward",
     description: "Go forward again",
+    available: anyTime,
+    run: () => places.forward(),
   },
   {
     action: "cancel",
     match: [{ key: "Escape" }],
     always: true,
+    title: "Cancel and close panels",
     description:
       "Cancel the running request, close this list, the references or a menu, clear the marked operand",
+    available: anyTime,
+    run: () => cancelLayers(),
   },
   {
     action: "goto",
     match: [{ key: "g" }],
+    title: "Go to an address or a name",
     description: "Go to an address, a symbol or section:offset",
+    available: needsImage,
+    run: () => openGoto(),
   },
   {
     action: "hex",
     match: [{ key: "h" }],
+    title: "Show or hide the hex bytes",
     description: "Show or hide the bytes around the selected row",
+    available: needsRow,
+    run: () => toggleHex(),
   },
   {
     action: "pseudocode",
     match: [{ key: "d" }],
+    title: "Show or hide the pseudocode",
     description: "Show or hide the pseudocode of the function of the selected row",
+    available: needsRow,
+    run: () => togglePseudocode(),
   },
   {
     action: "next-function",
     match: [{ key: "]" }],
+    title: "Next function start",
     description: "Select the next function start in the listing",
+    available: needsRow,
+    run: () => stepFunction(1),
   },
   {
     action: "previous-function",
     match: [{ key: "[" }],
+    title: "Previous function start",
     description: "Select the previous function start in the listing",
+    available: needsRow,
+    run: () => stepFunction(-1),
   },
   {
     action: "bookmark",
     match: [{ key: " " }],
+    title: "Bookmark the selected row",
     description: "Add or remove a bookmark on the selected row",
+    available: needsRow,
+    run: () => toggleSelectedBookmark(),
   },
   {
     action: "references",
     match: [{ key: "x" }],
+    title: "List the references to the row",
     description: "List the references to the selected row (project only)",
+    available: (ctx) => needsProject(ctx) ?? needsRow(ctx),
+    run: () => openXrefs(),
   },
   {
     action: "strings",
     match: [{ key: "s" }],
+    title: "Show or hide the strings",
     description:
       "Show or hide the strings of the project (project only); in the list, Enter goes to a string and x lists its uses",
+    available: needsProject,
+    run: () => toggleStrings(),
   },
   {
     action: "calls",
     match: [{ key: "k" }],
+    title: "Show or hide callers and callees",
     description:
       "Show or hide the callers and callees of the function of the selected row (project only); in the list, → opens a row, Enter goes to a function and Shift+Enter to its first call",
+    available: needsProject,
+    run: () => toggleCalls(),
   },
   {
     action: "next-reference",
     match: [{ key: "." }],
+    title: "Next reference",
     description: "Go to the next reference of the list",
+    available: needsReferences,
+    run: () => stepXref(1),
   },
   {
     action: "previous-reference",
     match: [{ key: "," }],
+    title: "Previous reference",
     description: "Go to the previous reference of the list",
+    available: needsReferences,
+    run: () => stepXref(-1),
   },
   {
     action: "rename",
     match: [{ key: "n" }],
+    title: "Rename the function",
     description: "Rename the function of the selected row (project only)",
+    available: needsFunction,
+    run: () => openNote("rename"),
   },
   {
     action: "comment",
     match: [{ key: ";" }],
+    title: "Comment on the function",
     description: "Comment on the function of the selected row (project only)",
+    available: needsFunction,
+    run: () => openNote("comment"),
   },
   {
     action: "undo-note",
     match: [{ key: "u" }],
+    title: "Undo the last rename or comment",
     description: "Undo the newest rename, comment or tag (also Ctrl+Z or Cmd+Z)",
+    available: needsProject,
+    run: () => undoNote(),
   },
   {
     action: "filter",
     match: [{ key: "/" }],
+    title: "Filter the listing",
     description: "Go to the filter of the listing",
+    available: anyTime,
+    run: () => {
+      elements.filterInput.focus();
+      elements.filterInput.select();
+    },
   },
   {
     action: "copy-address",
     match: [{ key: "c" }, { key: "a" }],
+    title: "Copy the address",
     description: "Copy the address of the selected row",
+    available: needsRow,
+    run: () => copySelected("address"),
   },
   {
     action: "copy-instruction",
     match: [{ key: "c" }, { key: "i" }],
+    title: "Copy the instruction",
     description: "Copy the instruction text",
+    available: needsRow,
+    run: () => copySelected("instruction"),
   },
   {
     action: "copy-row",
     match: [{ key: "c" }, { key: "r" }],
+    title: "Copy the row",
     description: "Copy the whole row",
+    available: needsRow,
+    run: () => copySelected("row"),
   },
   {
     action: "copy-bytes",
     match: [{ key: "c" }, { key: "b" }],
+    title: "Copy the bytes",
     description: "Copy the bytes of the instruction",
+    available: needsRow,
+    run: () => copySelected("bytes"),
   },
   {
     action: "copy-c-array",
     match: [{ key: "c" }, { key: "c" }],
+    title: "Copy the bytes as a C array",
     description: "Copy the bytes as a C array",
+    available: needsRow,
+    run: () => copySelected("c-array"),
   },
   {
     action: "copy-permalink",
     match: [{ key: "c" }, { key: "p" }],
+    title: "Copy a link to the row",
     description: "Copy a link to the selected row",
+    available: needsRow,
+    run: () => copySelected("permalink"),
   },
 ];
 
@@ -3295,14 +3412,17 @@ function shortcutAction(
   return none;
 }
 
+// The help list: the rows of the table of commands, which the palette reads
+// too, then the chord of the palette itself, which is not in that table.
 function renderShortcutOverlay() {
-  const rows = SHORTCUTS.map(
-    (shortcut) => `
+  const row = (keys, description) => `
       <div class="shortcut-row">
-        <dt>${shortcutKeys(shortcut).map((key) => `<kbd>${escapeHtml(key)}</kbd>`).join(" ")}</dt>
-        <dd>${escapeHtml(shortcut.description)}</dd>
-      </div>`,
-  ).join("");
+        <dt>${keys.map((key) => `<kbd>${escapeHtml(key)}</kbd>`).join(" ")}</dt>
+        <dd>${escapeHtml(description)}</dd>
+      </div>`;
+  const rows =
+    SHORTCUTS.map((shortcut) => row(shortcutKeys(shortcut), shortcut.description)).join("") +
+    row(PALETTE_KEY_NAMES, PALETTE_KEY_TEXT);
   return `
     <div class="shortcut-panel">
       <h2>Keyboard shortcuts</h2>
@@ -3516,6 +3636,11 @@ function installEventHandlers() {
     }
   });
   document.addEventListener("keydown", (event) => {
+    // The palette takes every key while it is open; its handler in the
+    // capture phase has dealt with the chord and with Escape.
+    if (paletteOpen()) {
+      return;
+    }
     const modal =
       !elements.shortcutOverlay.hidden ||
       !elements.gotoOverlay.hidden ||
@@ -3622,6 +3747,7 @@ function installEventHandlers() {
   installXrefHandlers();
   installStringsHandlers();
   installCallsHandlers();
+  installPaletteHandlers();
   elements.hexButton.addEventListener("click", toggleHex);
   installPseudocodeHandlers();
 }
@@ -3926,13 +4052,17 @@ async function submitGoto() {
     await jumpToAddress(address);
     return;
   }
-  // The symbol itself: decode it by name, so that the listing is titled so.
+  await decodeSymbol(place.name);
+}
+
+// Decodes the symbol `name` itself, by name, so that the listing is titled so.
+function decodeSymbol(name) {
   document.querySelector('input[name="target-kind"][value="symbol"]').checked = true;
   updateTargetControls();
-  elements.symbolInput.value = place.name;
+  elements.symbolInput.value = name;
   elements.fromInput.value = "";
   elements.toInput.value = "";
-  await runDisasm();
+  return runDisasm();
 }
 
 // --- Where the selected row is.
@@ -5894,13 +6024,22 @@ function goToCall(address, pin = null) {
     return;
   }
   callBox.pin = pin === null ? null : { ...pin, until: Date.now() + 5000, landed: false };
-  const rowAddress = () =>
-    normalAddress(
-      formatAddress(state.disasm?.instructions?.[state.selectedInstructionIndex]?.address),
-    );
-  const from = rowAddress();
+  goWithHistory(address);
+}
+
+// The address of the selected row of the listing, or null.
+function selectedRowAddress() {
+  return normalAddress(
+    formatAddress(state.disasm?.instructions?.[state.selectedInstructionIndex]?.address),
+  );
+}
+
+// The listing goes to `address`, and the history keeps where the reader
+// was, so that Back returns there.
+function goWithHistory(address) {
+  const from = selectedRowAddress();
   showAddress(address);
-  if (rowAddress() === address) {
+  if (selectedRowAddress() === address) {
     // The listing had the row: no decode records the place, so the row
     // left and the row reached go into the history here.
     places.hop(from, address);
@@ -6461,6 +6600,538 @@ function installGotoHandlers() {
     }
   });
 }
+
+// --- The command palette.
+
+// The kinds of row, in the order the palette lists them. The order between
+// kinds is fixed and does not depend on the query or on any score: commands
+// first, since a command is the shortest thing to type and the one that the
+// reader meant most often; then the bookmarks, which the reader placed; then
+// the recent places, which the page recorded; last the names of the file,
+// which are the most and come from the server, so that they are never
+// above what the page itself knows. Inside a kind the rows are ranked: the
+// local kinds by the score of the match, the names by the server.
+const PALETTE_KINDS = ["command", "bookmark", "recent", "name"];
+const PALETTE_KIND_LABELS = {
+  command: "Command",
+  bookmark: "Bookmark",
+  recent: "Recent",
+  name: "Name",
+};
+
+// Rows of each local kind for a query. Commands are all listed for an empty
+// query; recent places are the newest ones.
+const PALETTE_LIMITS = { command: 12, bookmark: 6, recent: 8 };
+
+// Names asked of the server: a short list, the best first.
+const PALETTE_NAME_LIMIT = 20;
+
+// The keys of the palette are not in the table of commands: the chord works
+// in every state of the page, which no entry of that table does.
+const PALETTE_KEY_NAMES = ["Ctrl", "K"];
+const PALETTE_KEY_TEXT =
+  "Open the command palette (Cmd+K on a Mac); it opens in a text field and over a panel too";
+
+// True for Ctrl+K and Cmd+K, and for no other chord on K.
+function isPaletteKey(event) {
+  return (
+    typeof event?.key === "string" &&
+    event.key.toLowerCase() === "k" &&
+    (Boolean(event.ctrlKey) || Boolean(event.metaKey)) &&
+    !event.altKey &&
+    !event.shiftKey &&
+    !event.isComposing
+  );
+}
+
+// Whether `query` is a subsequence of `text`, and how well it fits:
+// `{ score, ranges }`, or null when it is not one. The letters of the query
+// (white space left out) are looked for in order, without regard to case; the
+// match is the tightest one that ends where the first match ends. `ranges`
+// are `[start, end)` pairs in characters, as the server gives them for names,
+// so that `matchParts` reads them. A higher score is a better match: letters
+// in a row, letters that start a word, the start of the text and a short text
+// score higher. An empty query matches everything with score 0.
+function subsequenceMatch(query, text) {
+  const wanted = Array.from(String(query ?? ""))
+    .filter((character) => !/\s/u.test(character))
+    .map((character) => character.toLowerCase());
+  if (wanted.length === 0) {
+    return { score: 0, ranges: [] };
+  }
+  const characters = Array.from(String(text ?? ""));
+  const lower = characters.map((character) => character.toLowerCase());
+  let found = 0;
+  let last = -1;
+  for (let index = 0; index < lower.length && found < wanted.length; index += 1) {
+    if (lower[index] === wanted[found]) {
+      found += 1;
+      last = index;
+    }
+  }
+  if (found < wanted.length) {
+    return null;
+  }
+  // From the end of that match back to its tightest start.
+  const at = new Array(wanted.length);
+  let want = wanted.length - 1;
+  for (let index = last; index >= 0 && want >= 0; index -= 1) {
+    if (lower[index] === wanted[want]) {
+      at[want] = index;
+      want -= 1;
+    }
+  }
+  let score = 0;
+  const ranges = [];
+  at.forEach((index, order) => {
+    score += 10;
+    if (order > 0 && at[order - 1] === index - 1) {
+      score += 8;
+      ranges[ranges.length - 1][1] = index + 1;
+    } else {
+      if (order > 0) {
+        score -= Math.min(index - at[order - 1] - 1, 5);
+      }
+      ranges.push([index, index + 1]);
+    }
+    if (index === 0 || !/[\p{L}\p{N}]/u.test(characters[index - 1])) {
+      score += 6;
+    }
+  });
+  if (at[0] === 0) {
+    score += 10;
+  }
+  return { score: score - characters.length * 0.1, ranges };
+}
+
+// Why `command` cannot run in the state `ctx`, as `{ available, reason }`.
+function commandAvailability(command, ctx) {
+  const reason = command.available(ctx);
+  return reason === null ? { available: true, reason: null } : { available: false, reason };
+}
+
+// The rows of the palette for `query`, in the order of PALETTE_KINDS, as the
+// page draws them. Rows hold data only: the page draws every name, note and
+// title from them as text. `ctx` is what `commandContext()` gives;
+// `bookmarks` and `recent` are the page's lists, `names` the rows of the
+// server's answer (`{ name, ranges }`). An empty query lists the commands
+// and the recent places and asks nothing of the names.
+//   command:  { kind, key, action, title, ranges, score, keys, available, reason }
+//   bookmark, recent: { kind, key, address, label, labelRanges, addressRanges, score }
+//   name:     { kind, key, name, ranges }
+function paletteRows({ query, ctx, bookmarks = [], recent = [], names = [] }) {
+  const text = String(query ?? "").trim();
+  const asked = text !== "";
+  const best = (rows, limit) =>
+    rows
+      .filter((row) => row !== null)
+      // The sort is stable: equal scores keep the order of the list.
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit);
+
+  const commands = SHORTCUTS.map((command) => {
+    const match = subsequenceMatch(text, command.title);
+    return match === null
+      ? null
+      : {
+          kind: "command",
+          key: `command:${command.action}`,
+          action: command.action,
+          title: command.title,
+          ranges: match.ranges,
+          score: match.score,
+          keys: shortcutKeys(command),
+          ...commandAvailability(command, ctx),
+        };
+  });
+
+  const place = (kind, entry) => {
+    const byLabel = subsequenceMatch(text, entry.label);
+    const byAddress = subsequenceMatch(text, entry.address);
+    // The marks go on the one field that matched better.
+    const useLabel = byLabel !== null && (byAddress === null || byLabel.score >= byAddress.score);
+    const match = useLabel ? byLabel : byAddress;
+    return match === null
+      ? null
+      : {
+          kind,
+          key: `${kind}:${entry.address}`,
+          address: entry.address,
+          label: entry.label,
+          labelRanges: useLabel ? match.ranges : [],
+          addressRanges: useLabel ? [] : match.ranges,
+          score: match.score,
+        };
+  };
+
+  const rows = best(commands, asked ? PALETTE_LIMITS.command : commands.length);
+  if (!asked) {
+    return [
+      ...rows,
+      ...best(
+        recent.map((entry) => place("recent", entry)),
+        PALETTE_LIMITS.recent,
+      ),
+    ];
+  }
+  const marked = best(
+    bookmarks.map((entry) => place("bookmark", entry)),
+    PALETTE_LIMITS.bookmark,
+  );
+  // A place that is listed as a bookmark is not listed again.
+  const listed = new Set(marked.map((row) => row.address));
+  const places = best(
+    recent.filter((entry) => !listed.has(entry.address)).map((entry) => place("recent", entry)),
+    PALETTE_LIMITS.recent,
+  );
+  const found = names.map((row) => ({
+    kind: "name",
+    key: `name:${row.name}`,
+    name: row.name,
+    ranges: Array.isArray(row.ranges) ? row.ranges : [],
+  }));
+  return [...rows, ...marked, ...places, ...found];
+}
+
+// What the palette knows of the page: see `needsImage` and the checks of the
+// table for the meaning of each field.
+function commandContext() {
+  const instructions = state.disasm?.instructions;
+  const rows = Boolean(instructions?.[state.selectedInstructionIndex]);
+  const shown = projectShown();
+  return {
+    image: Boolean(state.imageId),
+    rows,
+    project: shown ? "ready" : state.project === null ? "none" : "other",
+    references: xrefsOpen(),
+    target:
+      shown &&
+      rows &&
+      noteTarget(instructions, state.selectedInstructionIndex, state.notes, state.functions) !==
+        null,
+  };
+}
+
+// The rows on show, the row that Enter acts on (by its key), the text of
+// the field, the names the server last answered for it, the line under the
+// list, a message for a command that cannot run, and the element that had the
+// focus before the palette opened.
+const paletteBox = {
+  rows: [],
+  active: null,
+  query: "",
+  names: [],
+  status: "",
+  message: "",
+  opener: null,
+  search: null,
+  swallowUntil: 0,
+};
+
+// `box` as it is after the file or the project of the page changed: the
+// names and their count line belong to the file that went, and so do the
+// message and the chosen row. What the reader typed stays.
+function paletteCleared(box) {
+  return { ...box, names: [], status: "", message: "", active: null };
+}
+
+// The file or the project changed: the palette drops the names of the old
+// file, gives up the search for them (a late answer is dropped), and, if
+// open, looks the typed text up again in the new file and is drawn again.
+function resetPalette() {
+  if (paletteBox.search === null) {
+    return;
+  }
+  paletteBox.search.cancel();
+  Object.assign(paletteBox, paletteCleared(paletteBox));
+  if (!paletteOpen()) {
+    return;
+  }
+  const text = paletteBox.query.trim();
+  if (text !== "" && state.imageId) {
+    paletteBox.status = "Looking up names.";
+    paletteBox.search.type(text);
+  }
+  renderPalette();
+}
+
+function paletteOpen() {
+  return !elements.paletteOverlay.hidden;
+}
+
+// One option of the list. Every name, note and title goes in as text.
+function paletteRowNode(row, index) {
+  const item = document.createElement("li");
+  item.id = `palette-option-${index}`;
+  item.className = `palette-row is-${row.kind}`;
+  item.setAttribute("role", "option");
+  item.setAttribute("aria-selected", "false");
+  const kind = document.createElement("span");
+  kind.className = "palette-kind";
+  kind.textContent = PALETTE_KIND_LABELS[row.kind];
+  const main = document.createElement("span");
+  main.className = "palette-main";
+  const tail = document.createElement("span");
+  tail.className = "palette-tail";
+  if (row.kind === "command") {
+    appendMatchParts(main, row.title, row.ranges);
+    if (row.available) {
+      for (const key of row.keys) {
+        const cap = document.createElement("kbd");
+        cap.textContent = key;
+        tail.append(cap);
+      }
+    } else {
+      item.classList.add("is-unavailable");
+      item.setAttribute("aria-disabled", "true");
+      const reason = document.createElement("span");
+      reason.className = "palette-reason";
+      reason.textContent = row.reason;
+      tail.append(reason);
+    }
+  } else if (row.kind === "name") {
+    main.classList.add("mono");
+    appendMatchParts(main, row.name, row.ranges);
+  } else {
+    const address = document.createElement("span");
+    address.className = "mono";
+    appendMatchParts(address, row.address, row.addressRanges);
+    const label = document.createElement("span");
+    label.className = "palette-label";
+    const shown = row.label === row.address ? "" : row.label;
+    appendMatchParts(label, shown, row.labelRanges);
+    main.append(address, label);
+  }
+  item.append(kind, main, tail);
+  return item;
+}
+
+function paletteActiveIndex() {
+  return paletteBox.rows.findIndex((row) => row.key === paletteBox.active);
+}
+
+// Row `index` is the one Enter acts on: marked, in view and named to the
+// field for a screen reader.
+function setPaletteActive(index) {
+  const options = elements.paletteList.children;
+  for (const option of options) {
+    option.setAttribute("aria-selected", "false");
+  }
+  const row = paletteBox.rows[index];
+  const option = options[index];
+  if (!row || !option) {
+    paletteBox.active = null;
+    elements.paletteInput.removeAttribute("aria-activedescendant");
+    return;
+  }
+  paletteBox.active = row.key;
+  option.setAttribute("aria-selected", "true");
+  option.scrollIntoView({ block: "nearest" });
+  elements.paletteInput.setAttribute("aria-activedescendant", option.id);
+}
+
+function renderPalette() {
+  paletteBox.rows = paletteRows({
+    query: paletteBox.query,
+    ctx: commandContext(),
+    bookmarks: state.bookmarks,
+    recent: state.recent,
+    names: paletteBox.names,
+  });
+  elements.paletteList.replaceChildren(...paletteBox.rows.map(paletteRowNode));
+  const kept = paletteActiveIndex();
+  // The best match is the first row; a row the reader moved to stays.
+  setPaletteActive(paletteBox.rows.length === 0 ? -1 : Math.max(kept, 0));
+  elements.paletteInput.setAttribute("aria-expanded", String(paletteBox.rows.length > 0));
+  elements.paletteStatus.textContent =
+    paletteBox.message ||
+    paletteBox.status ||
+    (paletteBox.rows.length === 0 ? "Nothing matches." : "");
+}
+
+function openPalette() {
+  if (paletteOpen()) {
+    elements.paletteInput.focus();
+    return;
+  }
+  paletteBox.opener = document.activeElement;
+  hidePreview();
+  paletteBox.query = "";
+  paletteBox.names = [];
+  paletteBox.status = "";
+  paletteBox.message = "";
+  paletteBox.active = null;
+  elements.paletteInput.value = "";
+  elements.paletteOverlay.hidden = false;
+  elements.paletteButton.setAttribute("aria-expanded", "true");
+  renderPalette();
+  elements.paletteInput.focus();
+}
+
+// Closes the palette, and nothing else, and gives the focus back to the
+// element that had it. An answer that is still on its way is for a palette
+// that is gone.
+function closePalette() {
+  if (!paletteOpen()) {
+    return;
+  }
+  paletteBox.search.cancel();
+  elements.paletteOverlay.hidden = true;
+  elements.paletteButton.setAttribute("aria-expanded", "false");
+  elements.paletteInput.blur();
+  const opener = paletteBox.opener;
+  paletteBox.opener = null;
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus();
+  }
+}
+
+function togglePalette() {
+  if (paletteOpen()) {
+    closePalette();
+  } else {
+    openPalette();
+  }
+}
+
+// Enter on a row, or a click. A command that cannot run says why and the
+// palette stays; anything else closes the palette first, so that the focus is
+// back where it was before the command moves it, and then acts once.
+function runPaletteRow(row) {
+  if (!row) {
+    return;
+  }
+  if (row.kind === "command") {
+    const command = SHORTCUTS.find((entry) => entry.action === row.action);
+    const now = commandAvailability(command, commandContext());
+    if (!now.available) {
+      paletteBox.message = now.reason;
+      renderPalette();
+      return;
+    }
+    closePalette();
+    command.run();
+  } else if (row.kind === "name") {
+    closePalette();
+    goToSymbol(row.name);
+  } else {
+    closePalette();
+    goWithHistory(row.address);
+  }
+}
+
+// Decodes the symbol `name`; the history keeps the row the reader was on.
+function goToSymbol(name) {
+  if (!state.imageId) {
+    return;
+  }
+  places.visit(selectedRowAddress());
+  decodeSymbol(name);
+}
+
+function installPaletteHandlers() {
+  paletteBox.search = createSymbolSearch({
+    ask: (query, signal) => askSymbols(query, signal, PALETTE_NAME_LIMIT),
+    show: (answer) => {
+      paletteBox.names = answer === null ? [] : answer.rows;
+      paletteBox.status = answer === null ? "" : symbolCountText(answer);
+      renderPalette();
+    },
+  });
+  elements.paletteButton.addEventListener("click", openPalette);
+  elements.paletteInput.addEventListener("input", () => {
+    paletteBox.query = elements.paletteInput.value;
+    paletteBox.message = "";
+    paletteBox.names = [];
+    paletteBox.active = null;
+    const text = paletteBox.query.trim();
+    if (text !== "" && state.imageId) {
+      paletteBox.status = "Looking up names.";
+      paletteBox.search.type(text);
+    } else {
+      paletteBox.search.cancel();
+      paletteBox.status = "";
+    }
+    renderPalette();
+  });
+  elements.paletteInput.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+    if (event.key === "Enter") {
+      // Not a key press for a button that gets the focus as the palette closes.
+      event.preventDefault();
+      if (!event.repeat) {
+        runPaletteRow(paletteBox.rows[paletteActiveIndex()]);
+      }
+      return;
+    }
+    if (event.key === "Tab") {
+      // The field is all there is to reach in the palette.
+      event.preventDefault();
+      return;
+    }
+    const next = suggestStep(paletteBox.rows.length, paletteActiveIndex(), event.key);
+    if (next !== null) {
+      event.preventDefault();
+      setPaletteActive(next);
+    }
+  });
+  // A press anywhere in the panel but the field must not take the focus
+  // from the field.
+  elements.palettePanel.addEventListener("mousedown", (event) => {
+    if (event.target !== elements.paletteInput) {
+      event.preventDefault();
+    }
+  });
+  elements.paletteList.addEventListener("click", (event) => {
+    const item = event.target instanceof Element ? event.target.closest(".palette-row") : null;
+    const index = item === null ? -1 : Array.prototype.indexOf.call(elements.paletteList.children, item);
+    if (index >= 0) {
+      // The second click of a double click would land on the page under
+      // the palette that this click closes.
+      paletteBox.swallowUntil = Date.now() + 500;
+      runPaletteRow(paletteBox.rows[index]);
+    }
+  });
+  document.addEventListener(
+    "click",
+    (event) => {
+      if (event.detail > 1 && Date.now() < paletteBox.swallowUntil) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    },
+    true,
+  );
+  elements.paletteOverlay.addEventListener("mousedown", (event) => {
+    if (event.target === elements.paletteOverlay) {
+      closePalette();
+    }
+  });
+  // Before every other handler of the page, so that the chord opens the
+  // palette in each state, and Escape closes the palette and no layer under it.
+  document.addEventListener(
+    "keydown",
+    (event) => {
+      if (isPaletteKey(event)) {
+        // Browsers take Ctrl+K for their own search field.
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) {
+          togglePalette();
+        }
+      } else if (paletteOpen() && event.key === "Escape" && !event.isComposing) {
+        event.preventDefault();
+        event.stopPropagation();
+        closePalette();
+      }
+    },
+    true,
+  );
+}
+
+// --- end of the command palette.
 
 // --- The pseudocode pane.
 
@@ -7035,87 +7706,54 @@ function showCopyMenu(x, y) {
   elements.copyMenu.querySelector("button")?.focus();
 }
 
+// What the key `action` of the table does; the palette runs the same `run`.
 function runShortcut(action) {
-  if (action === "help") {
-    toggleShortcutOverlay();
-  } else if (action === "back") {
-    places.back();
-  } else if (action === "forward") {
-    places.forward();
-  } else if (action === "filter") {
-    elements.filterInput.focus();
-    elements.filterInput.select();
-  } else if (action === "goto") {
-    openGoto();
-  } else if (action === "hex") {
-    toggleHex();
-  } else if (action === "pseudocode") {
-    togglePseudocode();
-  } else if (action === "next-function") {
-    stepFunction(1);
-  } else if (action === "previous-function") {
-    stepFunction(-1);
-  } else if (action === "bookmark") {
-    toggleSelectedBookmark();
-  } else if (action === "rename" || action === "comment") {
-    openNote(action);
-  } else if (action === "undo-note") {
-    undoNote();
-  } else if (action === "references") {
-    openXrefs();
-  } else if (action === "strings") {
-    toggleStrings();
-  } else if (action === "calls") {
-    toggleCalls();
-  } else if (action === "next-reference") {
-    stepXref(1);
-  } else if (action === "previous-reference") {
-    stepXref(-1);
-  } else if (action === "cancel") {
-    // One press closes one layer: the references only when nothing else
-    // is open or running and the key is not for a text field.
-    const busy = {
-      help: !elements.shortcutOverlay.hidden,
-      goto: !elements.gotoOverlay.hidden,
-      note: !elements.noteOverlay.hidden,
-      copy: !elements.copyMenu.hidden,
-      settings: !elements.settingsPopover.hidden,
-      preview: preview.anchor !== null,
-      highlight: state.highlight !== null,
-      request: elements.body.dataset.phase !== "idle",
-    };
-    // With the focus in the strings panel the press is the panel's: it
-    // clears the panel's filter or closes the panel.
-    const strings = escapeClosesReferences(busy) && escapeInStrings();
-    // The same for the calls panel; else the references close first, then
-    // the calls.
-    const calls = !strings && escapeClosesReferences(busy) && escapeInCalls();
-    const alone =
-      !strings &&
-      !calls &&
-      escapeClosesReferences({ ...busy, typing: isTextEntry(document.activeElement) });
-    elements.shortcutOverlay.hidden = true;
-    if (alone) {
-      if (xrefsOpen()) {
-        closeXrefs();
-      } else {
-        closeCalls();
-      }
+  SHORTCUTS.find((command) => command.action === action)?.run();
+}
+
+// Escape: one press closes one layer.
+function cancelLayers() {
+  // One press closes one layer: the references only when nothing else
+  // is open or running and the key is not for a text field.
+  const busy = {
+    help: !elements.shortcutOverlay.hidden,
+    goto: !elements.gotoOverlay.hidden,
+    note: !elements.noteOverlay.hidden,
+    copy: !elements.copyMenu.hidden,
+    settings: !elements.settingsPopover.hidden,
+    preview: preview.anchor !== null,
+    highlight: state.highlight !== null,
+    request: elements.body.dataset.phase !== "idle",
+  };
+  // With the focus in the strings panel the press is the panel's: it
+  // clears the panel's filter or closes the panel.
+  const strings = escapeClosesReferences(busy) && escapeInStrings();
+  // The same for the calls panel; else the references close first, then
+  // the calls.
+  const calls = !strings && escapeClosesReferences(busy) && escapeInCalls();
+  const alone =
+    !strings &&
+    !calls &&
+    escapeClosesReferences({ ...busy, typing: isTextEntry(document.activeElement) });
+  elements.shortcutOverlay.hidden = true;
+  if (alone) {
+    if (xrefsOpen()) {
+      closeXrefs();
+    } else {
+      closeCalls();
     }
-    closeGoto();
-    closeNote();
-    elements.copyMenu.hidden = true;
-    closeSettings();
-    hidePreview();
-    if (state.highlight !== null) {
-      state.highlight = null;
-      renderDisasm();
-    }
-    // With nothing in flight this does nothing.
-    requests.cancel();
-  } else if (action.startsWith("copy-")) {
-    copySelected(action.slice("copy-".length));
   }
+  closeGoto();
+  closeNote();
+  elements.copyMenu.hidden = true;
+  closeSettings();
+  hidePreview();
+  if (state.highlight !== null) {
+    state.highlight = null;
+    renderDisasm();
+  }
+  // With nothing in flight this does nothing.
+  requests.cancel();
 }
 
 // The exact bytes of an instruction, from the hex route. The opcode field
@@ -7239,10 +7877,12 @@ async function restorePlace() {
       state.project = project;
       updateFileSummary();
       refreshNotes();
+      resetPalette();
     }
     return;
   }
   state.project = project;
+  resetPalette();
   state.notes = new Map();
   // The notes arrive on their own; the listing is drawn again with them.
   refreshNotes();
@@ -7367,6 +8007,14 @@ if (inPage) {
 
 // Pure helpers, for the tests in ui/test/. The page imports nothing from here.
 export {
+  paletteCleared,
+  PALETTE_KINDS,
+  PALETTE_LIMITS,
+  PALETTE_NAME_LIMIT,
+  commandAvailability,
+  isPaletteKey,
+  paletteRows,
+  subsequenceMatch,
   SYMBOL_SEARCH_DELAY,
   SYMBOL_SEARCH_LIMIT,
   createSymbolSearch,

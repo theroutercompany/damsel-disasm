@@ -79,7 +79,12 @@ pub fn harvest_elf_strings(
 /// Read a zero-terminated string a reader wants at a virtual address
 /// (bounded); CLI display mirror of `read_c_string_at_address`.
 pub fn read_elf_c_string(image: &ElfImage, vaddr: u64, max_len: usize) -> Option<String> {
-    let bytes = image.read_at_vaddr(vaddr, max_len)?;
+    c_string_of(image.read_at_vaddr(vaddr, max_len)?)
+}
+
+/// The printable string that `bytes` starts with, up to its first zero
+/// byte or, without one, its end.
+pub(crate) fn c_string_of(bytes: &[u8]) -> Option<String> {
     let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
     if end == 0 {
         return None;

@@ -170,8 +170,51 @@ pub(crate) fn pipeline<T: Send, E>(
 /// One decode chunk: `(start, end, function windows merged into it)`.
 pub(crate) type XrefChunk = (u64, u64, usize);
 
-/// One group of chunks with their decoded instructions, in chunk order.
-pub(crate) type DecodedGroup = Vec<(XrefChunk, damsel_core::DisassemblyResultV2)>;
+/// What the writer needs of one decoded chunk. A decode worker builds it
+/// and frees the decoded instructions there, so the writing thread, which
+/// every worker waits on, only writes.
+pub(crate) struct ChunkXrefs {
+    /// Function windows merged into the chunk.
+    window_count: usize,
+    /// Instructions decoded in the chunk.
+    instructions: usize,
+    /// `(instruction object key, payload)` of every xref fact, in
+    /// instruction order and, within an instruction, reference order.
+    rows: Vec<(String, String)>,
+    /// Targets of the direct calls, in the same order.
+    call_targets: Vec<u64>,
+}
+
+impl ChunkXrefs {
+    fn of(chunk: XrefChunk, result: &damsel_core::DisassemblyResultV2) -> Self {
+        let (_address, _end, window_count) = chunk;
+        let mut rows = Vec::new();
+        let mut call_targets = Vec::new();
+        for instruction in &result.instructions {
+            for reference in &instruction.references {
+                if let Reference::Call { target } = reference {
+                    call_targets.push(*target);
+                }
+                let Some((kind, target_object)) = classify_reference(reference) else {
+                    continue;
+                };
+                rows.push((
+                    format!("{:#x}", instruction.address),
+                    format!("{kind}|to={target_object}"),
+                ));
+            }
+        }
+        Self {
+            window_count,
+            instructions: result.instructions.len(),
+            rows,
+            call_targets,
+        }
+    }
+}
+
+/// One group of chunks reduced to their xref facts, in chunk order.
+pub(crate) type DecodedGroup = Vec<ChunkXrefs>;
 
 /// Plan the decode chunks of the xref pass: every seed inside an
 /// executable section starts a window that runs to the next seed or the
@@ -256,7 +299,7 @@ pub(crate) fn decode_groups(
                     },
                 };
                 disassemble_v2_with_index(image, annotation_index, &request)
-                    .map(|result| (chunk, result))
+                    .map(|result| ChunkXrefs::of(chunk, &result))
             })
             .collect();
         let failed = decoded.is_err();
@@ -269,14 +312,8 @@ pub(crate) fn decode_groups(
 /// Direct call targets among the references of a decoded group: the
 /// addresses its `call|to=function:` facts name.
 pub(crate) fn call_targets(group: &DecodedGroup, targets: &mut Vec<u64>) {
-    for (_chunk, result) in group {
-        for instruction in &result.instructions {
-            for reference in &instruction.references {
-                if let Reference::Call { target } = reference {
-                    targets.push(*target);
-                }
-            }
-        }
+    for chunk in group {
+        targets.extend_from_slice(&chunk.call_targets);
     }
 }
 
@@ -305,27 +342,19 @@ impl XrefWriter {
         store: &mut impl TypedStore,
         group: DecodedGroup,
     ) -> Result<(), damsel_project::StoreError> {
-        for ((_address, _end, window_count), result) in &group {
-            self.outcome.function_windows += window_count;
-            self.outcome.instructions += result.instructions.len();
-            for instruction in &result.instructions {
-                for reference in &instruction.references {
-                    let Some((kind, target_object)) = classify_reference(reference) else {
-                        continue;
-                    };
-                    let object =
-                        ObjectId::new("instruction", format!("{:#x}", instruction.address));
-                    let payload = format!("{kind}|to={target_object}");
-                    store.put_fact(AnalysisFact {
-                        source_id: self.source_id,
-                        object_id: Some(object),
-                        kind: FactKind::new("xref"),
-                        payload,
-                        confidence: Confidence::Strong,
-                        provenance: self.provenance.clone(),
-                    })?;
-                    self.outcome.xref_count += 1;
-                }
+        for chunk in group {
+            self.outcome.function_windows += chunk.window_count;
+            self.outcome.instructions += chunk.instructions;
+            for (object, payload) in chunk.rows {
+                store.put_fact(AnalysisFact {
+                    source_id: self.source_id,
+                    object_id: Some(ObjectId::new("instruction", object)),
+                    kind: FactKind::new("xref"),
+                    payload,
+                    confidence: Confidence::Strong,
+                    provenance: self.provenance.clone(),
+                })?;
+                self.outcome.xref_count += 1;
             }
         }
         Ok(())

@@ -8,6 +8,7 @@ mod errors;
 mod kernelcache;
 mod loader;
 mod objc;
+mod peek;
 mod shared_cache;
 mod shared_cache_query;
 
@@ -41,6 +42,7 @@ pub use kernelcache::{
     is_kernelcache_bytes, project_entry, resolve_entry,
 };
 pub use loader::{load, load_bytes};
+pub use peek::{looks_like_macho, looks_like_shared_cache};
 pub use shared_cache::{
     SharedCacheExportRecord, SharedCacheSession, inspect_shared_cache, load_shared_cache,
 };
