@@ -183,23 +183,6 @@ fn older_project_hint(error: StoreError) -> StoreError {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_read_only_failure_gets_the_upgrade_hint() {
-        let failure = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY);
-        let error = StoreError::Sqlite(rusqlite::Error::SqliteFailure(failure, None));
-        let text = older_project_hint(error).to_string();
-        assert!(text.contains("written by an older version"), "{text}");
-        assert!(text.contains("opened once with write access"), "{text}");
-        let busy = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY);
-        let other = StoreError::Sqlite(rusqlite::Error::SqliteFailure(busy, None));
-        assert!(!older_project_hint(other).to_string().contains("older version"));
-    }
-}
-
 fn v1(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(
         r#"
@@ -255,4 +238,21 @@ fn v1(conn: &Connection) -> Result<(), StoreError> {
         "#,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_only_failure_gets_the_upgrade_hint() {
+        let failure = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY);
+        let error = StoreError::Sqlite(rusqlite::Error::SqliteFailure(failure, None));
+        let text = older_project_hint(error).to_string();
+        assert!(text.contains("written by an older version"), "{text}");
+        assert!(text.contains("opened once with write access"), "{text}");
+        let busy = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY);
+        let other = StoreError::Sqlite(rusqlite::Error::SqliteFailure(busy, None));
+        assert!(!older_project_hint(other).to_string().contains("older version"));
+    }
 }
