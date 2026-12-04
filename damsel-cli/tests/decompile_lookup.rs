@@ -7,6 +7,12 @@
 //! index states (fresh, stale, missing) and asserts that stdout, stderr
 //! and the exit code do not depend on the state. The second measures what
 //! the command reads of a large project in each state.
+//!
+//! "The same answers" holds for a project changed by damsel commands. A fact
+//! written straight to the store without an event after the index was built
+//! (no damsel command does this) is not seen by the index until it is
+//! rebuilt, so the states can differ for such a project; the tests here add
+//! facts of that kind only before the index of the run is built.
 
 use assert_cmd::Command;
 use damsel_project::nav::{self, NotReady};
@@ -394,9 +400,13 @@ fn an_index_without_its_annotation_table_runs_as_without_an_index() {
 /// The bytes the process `args` and its children read, as the kernel
 /// counts them (`rchar`), without the output of the command. A shell runs
 /// the command and reports its own counter, which includes the children
-/// it waited for.
+/// it waited for. None where the kernel gives no such counter (no `/proc`,
+/// or a kernel without task I/O accounting, or a sandbox that hides it).
 #[cfg(target_os = "linux")]
-fn bytes_read(args: &[&std::ffi::OsStr]) -> u64 {
+fn bytes_read(args: &[&std::ffi::OsStr]) -> Option<u64> {
+    if std::fs::read_to_string("/proc/self/io").is_err() {
+        return None;
+    }
     let program = damsel().get_program().to_owned();
     let script = r#"program=$1; shift
 "$program" "$@" >/dev/null 2>&1
@@ -418,15 +428,12 @@ exit $status"#;
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8(out.stdout)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap()
+    String::from_utf8(out.stdout).ok()?.trim().parse().ok()
 }
 
 /// Seeds and bounds for `count` functions far above the image, enough for
 /// a read of every fact to show next to the read of a few.
+#[cfg(target_os = "linux")]
 fn add_many_functions(project: &Analyzed, count: u64) {
     let mut store = project.open_store();
     let source_id = store.sources().unwrap().first().unwrap().source_id;
@@ -488,6 +495,10 @@ fn a_fresh_index_spares_the_read_of_every_fact() {
         let fresh = bytes_read(&args(selector));
         project.remove_nav();
         let missing = bytes_read(&args(selector));
+        let (Some(fresh), Some(missing)) = (fresh, missing) else {
+            eprintln!("skipped: /proc/<pid>/io gives no read counter here");
+            return;
+        };
         // Put the index back for the next selector.
         damsel()
             .arg("index")
