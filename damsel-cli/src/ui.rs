@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// the server stops anyway.
 const SHUTDOWN_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
+mod coverage;
 mod image;
 #[cfg(test)]
 mod project_image_tests;
@@ -778,6 +779,7 @@ async fn run_async(
             "/api/projects/{project_id}/callgraph",
             get(project_callgraph),
         )
+        .route("/api/projects/{project_id}/coverage", get(project_coverage))
         .route("/api/projects/{project_id}/resolve", get(project_resolve))
         .route(
             "/api/projects/{project_id}/summary/{function}",
@@ -2109,6 +2111,157 @@ fn string_text(image: &ServedImage, string: &ProjectString) -> Option<(String, b
         None => decoded,
     };
     Some((text, truncated))
+}
+
+/// GET /api/projects/{id}/coverage?section=NAME&buckets=N — what the
+/// analysis recovered across the sections of the image: where functions,
+/// strings and much-referenced addresses lie, in one cheap request, for a
+/// strip or a minimap.
+///
+/// Without `section` the answer lists the sections of the image, in the
+/// order of the image's own listing, with their totals:
+///
+/// ```json
+/// { "sections": [{ "name": "__TEXT:__text",
+///                  "start": "0x100000460", "end": "0x1000004f4",
+///                  "functions": 3, "function_bytes": 148,
+///                  "estimated_bytes": 0, "xref_targets": 2, "strings": 0 }] }
+/// ```
+///
+/// With `section` it cuts that section into buckets of equal width:
+///
+/// ```json
+/// { "section": { "name": "__TEXT:__text", "start": "0x100000460", .. },
+///   "bucket_bytes": 37,
+///   "buckets": [{ "start": "0x100000460", "end": "0x100000485",
+///                 "functions": 1, "function_bytes": 37,
+///                 "estimated_bytes": 0, "xref_targets": 1, "strings": 0 }] }
+/// ```
+///
+/// **Names.** A section is named as the image listing and the resolve
+/// route name it: `__TEXT:__text` in a Mach-O (segment, colon, section;
+/// not the short name and not a comma), `.text` in an ELF (`load@0x..`
+/// for an image with no section headers). The match is exact, of the
+/// whole name, with case; the first section of the name answers. A name
+/// that no section has is a 404 `section_not_found`. A Mach-O section
+/// with no bytes is listed with zero counts and has no buckets.
+///
+/// **Ranges.** `start` is the first address of the section and `end` the
+/// first one after it, as `0x` strings like every address of the page.
+/// Counts and byte counts are numbers.
+///
+/// **Buckets.** `buckets` is the number of buckets asked for: 256 when
+/// absent, from 1 to 4096; anything else (zero, a sign, a fraction, text,
+/// a number over 4096) is a 400 `invalid_args`, with or without `section`,
+/// before the project is read. The width, `bucket_bytes`, is the section's
+/// size divided by it, rounded up, so the answer has at most that many
+/// buckets: `ceil(size / bucket_bytes)`. All buckets are that wide and
+/// the last one is shorter where the size is no multiple; none is empty. A
+/// section smaller than `buckets` has one bucket per byte. A bucket's
+/// range is `start..end`, and the buckets tile the section.
+///
+/// **What is counted.** `functions` counts the function starts in the
+/// bucket; a function is a function seed of the project or the start of a
+/// stored bound (the functions of `decompile --all`). `strings` counts the
+/// strings of the project that start in it. `xref_targets` counts the
+/// distinct addresses in it that some reference points at, whatever its
+/// kind: ten calls to one function make one target. A reference whose
+/// target is no address (an import, a register) is in no bucket. The sum
+/// over the buckets of every count is the count of the section, and the
+/// section entry is the one the list gives; an address of the image that
+/// no section holds is in no entry.
+///
+/// **Function extent.** `function_bytes` counts the bytes of the bucket
+/// that functions cover, each byte once however many functions overlap
+/// it, and only inside the section the function starts in. A function's
+/// extent follows the rule of the pseudocode route and `decompile --all`
+/// for the stored bounds of older projects, which end at the first return
+/// and so are a lower bound: where the image has a size for the symbol
+/// at the start (ELF), that long; else it runs from its start to the next
+/// function start or the end of its section, or to the end of its stored
+/// bound if that is further. The bytes that only the second rule gives,
+/// past the end of a stored bound or a symbol, or all of a function with
+/// neither, are an estimate, and `estimated_bytes` counts them: it is the
+/// part of `function_bytes` that is not certain, so `0` means that every
+/// covered byte is a stored bound or a symbol size. The numbers of a
+/// project analysed by an older version differ from those of a newer one
+/// only through those estimates.
+///
+/// **Cost.** The functions of the section are read once; the strings and
+/// the targets are counted by the index in SQL, one pass over the rows of
+/// the section, whatever the number of buckets, with no query per bucket.
+/// The navigation index answers when it matches the project, like the
+/// cross-reference route: this route never builds or rebuilds it, creates
+/// no file and takes no write lock, and the facts give the same numbers
+/// without it.
+async fn project_coverage(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    // The parameters are checked before anything is read.
+    let invalid = |message: String| ApiError::from(CliRunError::invalid_args(message));
+    let requested = match query.get("buckets") {
+        None => coverage::DEFAULT_BUCKETS,
+        Some(text) => Some(text)
+            .filter(|text| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|text| text.parse::<u64>().ok())
+            .filter(|buckets| (1..=coverage::MAX_BUCKETS).contains(buckets))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "`buckets` must be a whole number from 1 to {}",
+                    coverage::MAX_BUCKETS
+                ))
+            })?,
+    };
+
+    let store = project_store(&project_id)?;
+    let image = resolve_image(&state, &project_id)?;
+    let sections = image.section_ranges();
+    let wanted = match query.get("section") {
+        None => None,
+        Some(name) => Some(
+            sections
+                .iter()
+                .find(|(found, _)| found == name)
+                .ok_or_else(|| {
+                    ApiError::not_found(
+                        "section_not_found",
+                        format!("the image has no section named `{name}`"),
+                    )
+                })?,
+        ),
+    };
+
+    let sizes = image.symbol_sizes();
+    let Some((name, range)) = wanted else {
+        // One bucket for each section: its totals.
+        let listed = coverage::with_rows(&store, |rows| {
+            sections
+                .iter()
+                .map(|(name, range)| {
+                    let tally = coverage::tally(rows, &sizes, range, 1)?;
+                    Ok(tally.totals().entry(Some(name), range))
+                })
+                .collect::<Result<Vec<_>, damsel_project::StoreError>>()
+        })
+        .map_err(store_failure)?;
+        return Ok(Json(json!({ "sections": listed })));
+    };
+    let tally = coverage::with_rows(&store, |rows| {
+        coverage::tally(rows, &sizes, range, requested)
+    })
+    .map_err(store_failure)?;
+    let buckets: Vec<_> = tally
+        .buckets
+        .iter()
+        .map(|(bucket, counts)| counts.entry(None, bucket))
+        .collect();
+    Ok(Json(json!({
+        "section": tally.totals().entry(Some(name), range),
+        "bucket_bytes": tally.bucket_bytes,
+        "buckets": buckets,
+    })))
 }
 
 /// The most edges one page of the callgraph route holds; a larger `limit`

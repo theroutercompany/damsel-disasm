@@ -207,7 +207,7 @@ fn select_slice(bytes: &[u8]) -> Result<(SliceInfo, Vec<SliceDescriptor>)> {
     }
 }
 
-fn has_macho_magic(bytes: &[u8]) -> bool {
+pub(crate) fn has_macho_magic(bytes: &[u8]) -> bool {
     const KNOWN_MAGICS: [[u8; 4]; 8] = [
         [0xfe, 0xed, 0xfa, 0xce],
         [0xce, 0xfa, 0xed, 0xfe],
