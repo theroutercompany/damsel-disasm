@@ -1156,8 +1156,8 @@ async fn project_pseudocode(
     .into_response())
 }
 
-/// The lines of a pseudocode answer: the id, the text and the addresses it came
-/// from.
+/// The lines of a pseudocode answer: the id, the start of the block, the text
+/// and the addresses of the instructions it stands for.
 fn pseudocode_lines(pseudocode: &damsel_decomp::Pseudocode) -> Vec<serde_json::Value> {
     pseudocode
         .lines
@@ -1165,6 +1165,7 @@ fn pseudocode_lines(pseudocode: &damsel_decomp::Pseudocode) -> Vec<serde_json::V
         .map(|line| {
             json!({
                 "id": line.id,
+                "block": line.block_address.map(|a| format!("{a:#x}")),
                 "text": line.text,
                 "addresses": line.source_addresses.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>(),
             })

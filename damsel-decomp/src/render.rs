@@ -1,10 +1,28 @@
 //! D5 pseudocode renderer v1 (Wave 6; strategy §Pseudocode Renderer).
 //!
-//! Line model: every line carries the addresses it was derived from
-//! (v1 granularity: block start; statement-level sites where the IR
-//! records them). Control flow renders in honest goto form until D4
-//! structuring lands; `Unknown` statements render as visible comments
-//! — never fabricated arithmetic.
+//! Line model: every line carries the addresses of the instructions it
+//! stands for, in address order, and the start of the block it belongs
+//! to. A statement line names the instruction its statement was lifted
+//! from (one instruction can give several lines); a line that ends a
+//! block (`goto`, `if (...) { goto ... }`, `return;`, `trap;`) names the
+//! instruction that ends it. IR stored before sites were recorded has no
+//! such addresses, and its lines name the block start. Structural lines
+//! follow one rule:
+//!
+//! - the signature line: the entry of the function; the closing `}` of
+//!   the function: no address;
+//! - a label `L_x:`: the start of the block it labels;
+//! - `if (...) {` of an if/else: the conditional branch;
+//! - `} else {` and `}` of an if/else: the jumps that end the then arm and
+//!   the else arm (the arms' jumps to the merge block have no line of their
+//!   own);
+//! - the `goto` printed after an if/else when the merge block is not next:
+//!   the conditional branch;
+//! - `do {`: the branch of the `} while (...);` that closes the loop.
+//!
+//! Instructions without a line are listed in `Pseudocode::elided`. Control
+//! flow renders in honest goto form until D4 structuring lands; `Unknown`
+//! statements render as visible comments, never fabricated arithmetic.
 
 use crate::ir::{IrCallTarget, IrExpr, IrFunction, IrStatement, IrTerminator, IrValue, MemAccess};
 use serde::{Deserialize, Serialize};
@@ -25,8 +43,7 @@ pub struct PseudocodeLine {
     pub block_address: Option<u64>,
     pub indent: usize,
     pub text: String,
-    /// Addresses this line derives from (v1: block start + statement
-    /// sites where recorded).
+    /// The instructions this line stands for, in address order.
     pub source_addresses: Vec<u64>,
     /// Warnings (unknown semantics, unresolved targets).
     pub warnings: Vec<String>,
@@ -418,8 +435,7 @@ pub fn render_pseudocode_with_loops(
     if !do_whiles.is_empty() {
         // Line of each `do {`, in rising order, with the instruction of
         // the branch that closes the loop.
-        let mut openings: Vec<(usize, Vec<u64>, Option<u64>)> =
-            Vec::with_capacity(do_whiles.len());
+        let mut openings: Vec<(usize, Vec<u64>, Option<u64>)> = Vec::with_capacity(do_whiles.len());
         for (first_line, branch_line, condition) in do_whiles {
             pseudocode.lines[branch_line].text = format!("}} while ({condition});");
             pseudocode.lines[branch_line].kind = "while".to_string();
