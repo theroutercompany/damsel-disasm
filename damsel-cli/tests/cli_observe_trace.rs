@@ -300,6 +300,105 @@ fn the_count_of_alarms_says_when_a_call_that_changes_memory_was_not_followed() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn imported_logs_of_a_thread_with_no_end_leave_the_count_of_alarms_incomplete() {
+    // A recording that stopped before the program did (the tracer was
+    // killed, or the log was cut) says nothing of what came after.
+    let dir = work_dir("no-end");
+    let call = "1796134001.000000 getpid() = 300 <0.000001>\n";
+    std::fs::write(dir.join("cut.300"), call).expect("write log");
+    std::fs::write(
+        dir.join("whole.300"),
+        format!("{call}1796134001.000001 +++ exited with 0 +++\n"),
+    )
+    .expect("write log");
+    let report_of = |prefix: &str| {
+        json_of(
+            damsel()
+                .args(["observe", "trace", "--format", "json", "--import"])
+                .arg(dir.join(prefix)),
+        )
+    };
+    let cut = report_of("cut");
+    assert_eq!(cut["alarms_incomplete"], true, "{cut:#}");
+    let notes = cut["notes"].to_string();
+    assert!(
+        notes.contains("1 threads have no end in the logs: the recording stopped before they did"),
+        "{notes}"
+    );
+    let whole = report_of("whole");
+    assert_eq!(whole["alarms_incomplete"], false, "{whole:#}");
+    assert!(
+        !whole["notes"].to_string().contains("no end in the logs"),
+        "{whole:#}"
+    );
+}
+
+#[test]
+fn imported_logs_are_followed_in_the_page_size_given() {
+    // A log does not say how large a page was where it was recorded.
+    // With pages of 64 KiB, unmapping one byte unmaps the page: what is
+    // mapped in its place was never writable.
+    let dir = work_dir("page-size");
+    let a = "0x7f0000000000";
+    std::fs::write(
+        dir.join("trace.300"),
+        format!(
+            "1796134001.000000 mmap(NULL, 65536, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = {a} <0.000001>\n\
+             1796134001.000001 munmap({a}, 1) = 0 <0.000001>\n\
+             1796134001.000002 mmap({a}, 1, PROT_READ, MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS, -1, 0) = {a} <0.000001>\n\
+             1796134001.000003 mprotect({a}, 65536, PROT_READ|PROT_EXEC) = 0 <0.000001>\n\
+             1796134001.000004 +++ exited with 0 +++\n"
+        ),
+    )
+    .expect("write log");
+    let report_of = |more: &[&str]| {
+        json_of(
+            damsel()
+                .args(["observe", "trace", "--format", "json", "--import"])
+                .arg(dir.join("trace"))
+                .args(more),
+        )
+    };
+    let small = report_of(&[]);
+    assert_eq!(small["page_size"], 4096, "{small:#}");
+    assert_eq!(
+        small["alarms"][0]["kinds"],
+        serde_json::json!(["writable_to_executable", "executable_without_file"])
+    );
+    let large = report_of(&["--page-size", "65536"]);
+    assert_eq!(large["page_size"], 65536, "{large:#}");
+    assert_eq!(
+        large["alarms"][0]["kinds"],
+        serde_json::json!(["executable_without_file"])
+    );
+    // The text says so when pages are not of 4 KiB.
+    let text = damsel()
+        .args(["observe", "trace", "--page-size", "65536", "--import"])
+        .arg(dir.join("trace"))
+        .output()
+        .expect("run damsel-cli");
+    let text = String::from_utf8(text.stdout).expect("utf-8 text");
+    assert!(
+        text.contains("memory is followed in pages of 65536 bytes"),
+        "{text}"
+    );
+
+    // Only the sizes a supported kernel has, and only for saved logs: a
+    // run is followed in the pages of this kernel.
+    for wrong in [
+        &["--page-size", "5000", "--import", "x"][..],
+        &["--page-size", "4096", "--", "/bin/true"][..],
+    ] {
+        let output = damsel()
+            .args(["observe", "trace"])
+            .args(wrong)
+            .output()
+            .expect("run damsel-cli");
+        assert_eq!(output.status.code(), Some(2), "{wrong:?}: {output:?}");
+    }
+}
+
+#[test]
 fn an_alarm_for_what_another_mapping_of_shared_memory_did_says_so() {
     // A file mapped shared and executable, a second mapping of it made
     // writable: the pages are written through one while they run

@@ -1006,6 +1006,105 @@ fn a_frame_at_an_offset_in_no_segment_makes_every_frame_of_the_file_a_mismatch()
     assert_eq!(report["modules"][0]["state"], "mismatch");
 }
 
+/// `/opt/app` with `count` segments of one page each, side by side
+/// from 0x1000 in the file and in memory.
+fn app_of_segments(count: u64) -> Files {
+    let mut image = image(&[(0x1000, 0x100, "main")]);
+    image.layout.segments = (0..count)
+        .map(|index| LoadSegment {
+            address: 0x1000 + index * 0x1000,
+            file_offset: 0x1000 + index * 0x1000,
+            file_size: 0x1000,
+            executable: true,
+        })
+        .collect();
+    let mut files = Files::default();
+    files.images.insert("/opt/app".to_string(), (image, None));
+    files
+}
+
+#[test]
+fn a_file_with_more_segments_than_a_loader_would_take_is_not_searched_for_every_frame() {
+    // Every frame is looked for in every segment of its file, and a log
+    // names millions of frames: a file is taken with 1,024 segments at
+    // most, the limit of `observe snapshot`. Past that its frames are
+    // not placed, and the file is not called a mismatch for it.
+    let text = "1700000000.000000 getpid() = 100\n > /opt/app() [0x1005]\n";
+    let placed = report(read(&[(100, text)]), &mut app_of_segments(1_024));
+    assert_eq!(placed["events"][0]["frames"][0]["static_address"], "0x1005");
+    let past = report(read(&[(100, text)]), &mut app_of_segments(1_025));
+    let frame = &past["events"][0]["frames"][0];
+    assert_eq!(frame["static_address"], Value::Null);
+    assert_eq!(frame["unresolved"]["reason"], "too_many_segments");
+    assert_ne!(past["modules"][0]["state"], "mismatch");
+}
+
+/// One page of 64 KiB mapped writable, its first byte unmapped, one
+/// byte mapped read-only in its place, and the page made executable.
+fn a_large_page_replaced_and_made_executable(page_size: Option<u64>) -> Value {
+    let mut log = Log::new();
+    log.call(&format!(
+        "mmap(NULL, 65536, {RW}, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = {A:#x}"
+    ));
+    log.call(&format!("munmap({A:#x}, 1) = 0"));
+    log.call(&format!(
+        "mmap({A:#x}, 1, {R}, MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS, -1, 0) = {A:#x}"
+    ));
+    log.protect(A, 65536, RX);
+    let mut read = read(&[(100, &log.text)]);
+    read.page_size = page_size;
+    report(read, &mut Files::default())
+}
+
+#[test]
+fn memory_is_followed_in_the_pages_of_the_kernel_that_was_traced() {
+    // With pages of 64 KiB the kernel unmapped all of the writable
+    // page and the page in its place was never writable.
+    let large = a_large_page_replaced_and_made_executable(Some(65_536));
+    assert_eq!(kinds(&large), [["executable_without_file"]]);
+    assert_eq!(large["alarms"][0]["length"], 65_536);
+    assert_eq!(large["page_size"], 65_536);
+    // With pages of 4 KiB fifteen of the sixteen pages are still the
+    // ones that were writable.
+    for small in [Some(4_096), None] {
+        let small = a_large_page_replaced_and_made_executable(small);
+        assert_eq!(kinds(&small), [W_TO_X]);
+        assert_eq!(small["page_size"], 4_096);
+    }
+    // A size no kernel has is not taken.
+    for wrong in [0, 1, 4_095, 5_000, 2_048, 1 << 40] {
+        let wrong = a_large_page_replaced_and_made_executable(Some(wrong));
+        assert_eq!(wrong["page_size"], 4_096);
+    }
+}
+
+#[test]
+fn a_mapping_made_or_moved_is_as_long_as_whole_pages_of_the_traced_kernel() {
+    // One byte mapped is one page of 16 KiB; a `mremap` to an address
+    // that is not on a page of that size is not followed.
+    let mut log = Log::new();
+    log.call(&format!(
+        "mmap(NULL, 1, {RW}, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = {A:#x}"
+    ));
+    let last = log.probe(A + 0x3ff0);
+    let past = log.probe(A + 0x4000);
+    log.call(&format!(
+        "mremap({A:#x}, 16384, 16384, MREMAP_MAYMOVE|MREMAP_FIXED, {:#x}) = {:#x}",
+        B + 0x1000,
+        B + 0x1000
+    ));
+    let mut read = read(&[(100, &log.text)]);
+    read.page_size = Some(16_384);
+    let report = report(read, &mut Files::default());
+    assert_eq!(frame_memory(&report, last)["protection"], "rw-");
+    assert!(frame_memory(&report, past).is_null());
+    assert!(
+        has_note(&report, "1 calls that change memory were not followed"),
+        "{:?}",
+        notes(&report)
+    );
+}
+
 #[test]
 fn a_frame_at_the_end_of_an_executable_segment_is_placed_and_the_file_is_not_doubted() {
     // The address after the last instruction of a segment is the place

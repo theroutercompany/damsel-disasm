@@ -87,6 +87,12 @@ pub fn report(pid: u32) -> Result<ProcessReport, ObserveError> {
     }
 }
 
+/// The size of a page of memory in the kernel this process runs on, in
+/// bytes; `None` where it cannot be read.
+pub fn kernel_page_size() -> Option<u64> {
+    None
+}
+
 /// Place a parsed trace: memory replayed, alarms raised, every stack
 /// frame placed in its file and named from its symbol table. The files
 /// are opened by their plain path, and a frame is not placed in a file

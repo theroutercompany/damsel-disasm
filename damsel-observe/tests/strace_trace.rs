@@ -533,6 +533,22 @@ fn what_is_past_a_limit_is_counted() {
     assert_eq!(log.orphan_frames, 0);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn the_page_size_of_this_kernel_is_read() {
+    let Ok(asked) = std::process::Command::new("getconf")
+        .arg("PAGESIZE")
+        .output()
+    else {
+        return;
+    };
+    let expected: u64 = String::from_utf8_lossy(&asked.stdout)
+        .trim()
+        .parse()
+        .expect("a number from getconf");
+    assert_eq!(damsel_observe::kernel_page_size(), Some(expected));
+}
+
 #[test]
 fn the_count_of_alarms_is_not_whole_when_part_of_the_log_was_not_read() {
     // What was not read may hold the call that would raise an alarm.

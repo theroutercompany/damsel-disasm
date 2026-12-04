@@ -1232,6 +1232,69 @@ mod tests {
     }
 
     #[test]
+    fn the_projects_of_a_trace_are_asked_about_a_limited_number_of_addresses_together() {
+        // Two files with a project each, and calls from one and the
+        // other in turn, each from an address of its own. The limit is
+        // for the trace, not for each project: with 6 answers kept (an
+        // address and the start of its function are one each), three
+        // addresses are asked about in all.
+        let mut text = String::new();
+        for call in 0..16u64 {
+            let (file, address) = (
+                ["/opt/app", "/opt/lib"][(call % 2) as usize],
+                0x1004 + (call / 2) * 0x10,
+            );
+            text.push_str(&format!(
+                "{call}.000000 getpid() = 1\n > {file}() [{address:#x}]\n"
+            ));
+        }
+        let mut reader = StraceReader::new(ParseLimits::default());
+        reader
+            .read_thread_log(Some(1), text.as_bytes())
+            .expect("log");
+        let mut report = build_trace_report(
+            reader.finish(),
+            &mut App {
+                functions: 8,
+                symbol: "from_the_file".to_string(),
+            },
+        );
+        let mut opened = Vec::new();
+        let mut project_of = HashMap::new();
+        let mut asked = Vec::new();
+        for (at, module) in report.modules.iter_mut().enumerate() {
+            module.project = Some(ProjectUse {
+                path: format!("{}.damsel", module.path),
+                used: true,
+                identity: "unverified",
+                detail: None,
+            });
+            let project = Functions::named("from_the_project".to_string());
+            asked.push(project.starts_asked.clone());
+            opened.push(Ok(OpenedProject::new(project)));
+            project_of.insert(module.path.clone(), (at, at));
+        }
+        assert_eq!(opened.len(), 2);
+        name_frames(&mut report, &mut opened, project_of, 6);
+        assert_eq!(asked.iter().map(|asked| asked.get()).sum::<usize>(), 3);
+        assert_eq!(
+            report
+                .functions
+                .iter()
+                .filter(|function| function.source == NameSource::Project)
+                .count(),
+            3
+        );
+        assert!(
+            report.notes.iter().any(|note| note.starts_with(
+                "13 stack frames were not looked up in a project: the projects of one trace are asked about 6 different addresses at most, all together"
+            )),
+            "{:?}",
+            report.notes
+        );
+    }
+
+    #[test]
     fn a_project_is_asked_about_a_limited_number_of_addresses() {
         // 8 addresses in 4 functions, and a project that may be asked
         // until it has 6 answers kept (an address and the start of its

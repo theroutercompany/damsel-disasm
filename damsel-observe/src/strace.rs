@@ -171,6 +171,9 @@ pub struct StraceLog {
     pub frames_past_module_limit: u64,
     /// That limit.
     pub module_limit: u64,
+    /// The size of a page of memory in the kernel that was traced, in
+    /// bytes, when it is known; pages of 4 KiB are taken otherwise.
+    pub page_size: Option<u64>,
 }
 
 /// Why a log was refused as a whole.

@@ -1993,6 +1993,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         unknown_memory_lines,
         frames_past_module_limit,
         module_limit,
+        page_size: _,
     } = log;
     let name_budget = trace_name_budget(bytes);
     let mut names_left = name_budget;
