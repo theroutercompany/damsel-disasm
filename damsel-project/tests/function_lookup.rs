@@ -1316,3 +1316,128 @@ fn a_project_without_tag_annotations_reads_no_annotation_facts() {
         assert_eq!(lookup.loaded_summaries(), !indexed);
     }
 }
+
+/// What every lookup answers, for the addresses and names of both
+/// fixtures, as one text to compare.
+fn every_answer(store: &StoreHandle) -> String {
+    use std::fmt::Write;
+    let lookup = FunctionLookup::open(store).unwrap();
+    let mut out = String::new();
+    let mut addresses = vec![0, 1, 0x10, 0x11, 0x800, HIGH, u64::MAX - 1, u64::MAX];
+    for base in [
+        0x1000u64, 0x1100, 0x1180, 0x1200, 0x1300, 0x1380, 0x1400, 0x1500, 0x1600, 0x1700, 0x1800,
+        0x1900, 0x1a00, 0x1b00, 0x1d00, 0x1e00,
+    ] {
+        addresses.extend([base - 1, base, base + 1]);
+    }
+    for &address in &addresses {
+        writeln!(out, "{address:#x}").unwrap();
+        writeln!(
+            out,
+            " at_or_before {:?}",
+            lookup.at_or_before(address).unwrap()
+        )
+        .unwrap();
+        writeln!(
+            out,
+            " next_named {:?}",
+            lookup.next_named_start_after(address).unwrap()
+        )
+        .unwrap();
+        writeln!(out, " exists {:?}", lookup.exists_at(address).unwrap()).unwrap();
+        writeln!(out, " entry {:?}", lookup.entry_at(address).unwrap()).unwrap();
+        writeln!(out, " next {:?}", lookup.next_start_after(address).unwrap()).unwrap();
+        writeln!(
+            out,
+            " containing {:?}",
+            lookup.containing_start(address).unwrap()
+        )
+        .unwrap();
+        writeln!(
+            out,
+            " extent {:?}",
+            lookup.seed_extent_end(address).unwrap()
+        )
+        .unwrap();
+    }
+    for name in [
+        "",
+        "_dup",
+        "_nothing",
+        "_first",
+        "_alpha",
+        "_gamma",
+        "_orig",
+        "_clash",
+        "_old_clash",
+        "_multi_a",
+        "_shared_one",
+        "_shared_renamed",
+        "Renamed_By_Hand",
+        "Renamed_Window",
+        "Named_Bound_Only",
+        "Named_Elsewhere",
+        "_widest",
+        "_twin",
+        "_low",
+        "_high",
+        "_tiny",
+        "_last",
+    ] {
+        writeln!(out, "{name:?}").unwrap();
+        writeln!(out, " first {:?}", lookup.first_named(name).unwrap()).unwrap();
+        writeln!(out, " named {:?}", lookup.named_addresses(name).unwrap()).unwrap();
+        writeln!(
+            out,
+            " symbol {:?}",
+            lookup.symbol_named_addresses(name).unwrap()
+        )
+        .unwrap();
+        writeln!(out, " entries {:?}", lookup.entries_named(name, 2).unwrap()).unwrap();
+    }
+    writeln!(out, "tags {:?}", lookup.tag_annotations().unwrap()).unwrap();
+    out
+}
+
+/// A fresh index that lost one of its tables answers every lookup as the
+/// project without an index does: the facts are read instead.
+fn damaged_index_answers_from_the_facts(table: &str) {
+    for make in [project as fn(&Path) -> StoreHandle, window_project] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = make(dir.path());
+        let expected = every_answer(&store);
+        assert!(expected.contains("tags"));
+
+        drop(nav::rebuild(&store).unwrap());
+        let index = dir.path().join("p.damsel").join(nav::NAV_FILE);
+        let conn = rusqlite::Connection::open(&index).unwrap();
+        conn.execute_batch(&format!("DROP TABLE {table}")).unwrap();
+        drop(conn);
+
+        // The key still matches, so the index is taken at open.
+        let lookup = FunctionLookup::open(&store).unwrap();
+        assert!(lookup.is_indexed());
+        drop(lookup);
+        assert_eq!(every_answer(&store), expected);
+
+        // One lookup that hits the damage settles on the facts for the
+        // rest of the route.
+        let lookup = FunctionLookup::open(&store).unwrap();
+        assert!(!lookup.loaded_summaries());
+        let _ = lookup.exists_at(0x10).unwrap();
+        let _ = lookup.tag_annotations().unwrap();
+        let _ = lookup.entry_at(0x1000).unwrap();
+        assert!(!lookup.is_indexed(), "the damaged index is given up");
+        assert!(lookup.loaded_summaries());
+    }
+}
+
+#[test]
+fn an_index_without_its_function_table_answers_from_the_facts() {
+    damaged_index_answers_from_the_facts("nav_function");
+}
+
+#[test]
+fn an_index_without_its_annotation_table_answers_from_the_facts() {
+    damaged_index_answers_from_the_facts("nav_annotation");
+}

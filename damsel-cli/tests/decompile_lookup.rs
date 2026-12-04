@@ -340,6 +340,57 @@ fn elf_output_does_not_depend_on_the_index() {
     );
 }
 
+/// An index that is fresh by its key and lost a table does not fail the
+/// command: it answers as it does without an index.
+fn damaged_index_runs_as_without_an_index(table: &str) {
+    let project = analyzed("elf-x86_64-sample");
+    project.rename("checked_div", "mydiv");
+    let selectors = [
+        "add_bias",
+        "sum_to",
+        "mydiv",
+        "checked_div",
+        "_nope",
+        "0x2012c0",
+        "0x201340",
+        "0x201341",
+        "0x2013dd",
+        "0xffffffffffffffff",
+    ];
+    project.remove_nav();
+    let missing = decompile_all(&project.target, &selectors);
+    let answered = missing
+        .iter()
+        .filter(|(_, run)| run.code == Some(0))
+        .count();
+    assert!(answered > 0 && answered < missing.len());
+
+    damsel()
+        .arg("index")
+        .arg(&project.target)
+        .assert()
+        .success();
+    assert_eq!(project.nav_state(), Ok(()));
+    let index = project.project.join("nav.db");
+    let conn = rusqlite::Connection::open(&index).unwrap();
+    conn.execute_batch(&format!("DROP TABLE {table}")).unwrap();
+    drop(conn);
+    assert_eq!(project.nav_state(), Ok(()), "the damaged index is fresh");
+
+    let damaged = decompile_all(&project.target, &selectors);
+    assert_eq!(damaged, missing);
+}
+
+#[test]
+fn an_index_without_its_function_table_runs_as_without_an_index() {
+    damaged_index_runs_as_without_an_index("nav_function");
+}
+
+#[test]
+fn an_index_without_its_annotation_table_runs_as_without_an_index() {
+    damaged_index_runs_as_without_an_index("nav_annotation");
+}
+
 /// The bytes the process `args` and its children read, as the kernel
 /// counts them (`rchar`), without the output of the command. A shell runs
 /// the command and reports its own counter, which includes the children

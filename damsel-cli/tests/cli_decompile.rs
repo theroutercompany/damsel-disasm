@@ -1012,10 +1012,16 @@ fn elf_window_stops_at_the_symbol_extent() {
 // CLI-D46: an unknown ELF name reads only the annotations
 // ---------------------------------------------------------------------------
 
+fn project_db(target: &Path) -> PathBuf {
+    let name = target.file_name().unwrap().to_str().unwrap();
+    target.with_file_name(format!("{name}.damsel/project.db"))
+}
+
 /// Add a seed and a bound fact to the project of `target` whose payloads
 /// cannot be read back: their bytes in `project.db` are rewritten to
-/// invalid UTF-8, so any read of the seed or bound facts fails.
-fn with_unreadable_seed_and_bound(target: &Path) {
+/// invalid UTF-8, so any read of the seed or bound facts fails. The
+/// navigation index is left as it is.
+fn write_unreadable_seed_and_bound(target: &Path) {
     use damsel_project::{
         AnalysisFact, AnalysisProjectMeta, Confidence, Create, FactKind, FactProvenance, ObjectId,
         ProjectId, ProjectStore, TypedStore, open_store,
@@ -1024,7 +1030,7 @@ fn with_unreadable_seed_and_bound(target: &Path) {
     // the payload indexes stay ordered.
     const MARK: &[u8] = &[0x7f; 32];
     let name = target.file_name().unwrap().to_str().unwrap();
-    let db = target.with_file_name(format!("{name}.damsel/project.db"));
+    let db = project_db(target);
     let probe = AnalysisProjectMeta {
         project_id: ProjectId::new("probe"),
         name: name.to_string(),
@@ -1063,11 +1069,16 @@ fn with_unreadable_seed_and_bound(target: &Path) {
     }
     assert!(rewritten >= 2, "both payloads are in project.db");
     std::fs::write(&db, bytes).unwrap();
+}
 
+/// [`write_unreadable_seed_and_bound`], and the navigation index removed.
+fn with_unreadable_seed_and_bound(target: &Path) {
+    write_unreadable_seed_and_bound(target);
     // Any read of the seeds or bounds now fails. The navigation index holds
     // its own copy of the functions and reads the facts of one function
     // only, so it would answer without touching these; the project is
     // read from its facts here.
+    let db = project_db(target);
     for name in ["nav.db", "nav.db-wal", "nav.db-shm"] {
         let _ = std::fs::remove_file(db.with_file_name(name));
     }
@@ -1089,7 +1100,26 @@ fn unknown_elf_name_reads_only_the_annotations() {
     assert!(stderr.contains("no_such_function"), "{stderr}");
     assert!(out.stdout.is_empty());
 
-    // A rename's name still needs the seeds (and so fails here).
+    // Without an index a rename's name still needs the seeds (and so
+    // fails here). With one it does not: see the next test.
     let out = decompile_text(&target, &["--function", "renamed_sum"]);
     assert_eq!(error_code(&out), "store_error", "{out:?}");
+}
+
+#[test]
+fn an_index_reads_the_facts_of_the_function_asked_about_only() {
+    // A fresh index, and then a seed and a bound written on one function
+    // object without an event: the index stays fresh. What a selector
+    // reads decides whether it sees the facts.
+    let target = analyzed_fixture("elf-x86_64-sample", "indexed-unreadable");
+    write_unreadable_seed_and_bound(&target);
+    assert!(project_db(&target).with_file_name("nav.db").is_file());
+
+    // The address of the object reads its facts.
+    let out = decompile_text(&target, &["--function", "0x201000"]);
+    assert_eq!(error_code(&out), "store_error", "{out:?}");
+    // An unrelated function does not.
+    let out = decompile_text(&target, &["--function", "sum_to"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(!out.stdout.is_empty());
 }
