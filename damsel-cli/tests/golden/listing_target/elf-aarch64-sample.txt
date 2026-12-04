@@ -1,0 +1,98 @@
+$ strings <project> 
+status: 0
+--- stdout
+strings: 0
+--- stderr
+===
+$ strings <project> --limit 5
+status: 0
+--- stdout
+strings: 0
+--- stderr
+===
+$ --format json strings <project> 
+status: 0
+--- stdout
+{"command":"strings","count":0,"strings":[],"truncated":false,"values_available":false}
+--- stderr
+===
+$ --format json strings <project> --limit 5
+status: 0
+--- stdout
+{"command":"strings","count":0,"strings":[],"truncated":false,"values_available":false}
+--- stderr
+===
+$ strings <project> --name a
+status: 0
+--- stdout
+strings: 0
+--- stderr
+===
+$ strings <project> --min-len 6
+status: 0
+--- stdout
+strings: 0
+--- stderr
+===
+$ --format json strings <project> --class path
+status: 0
+--- stdout
+{"command":"strings","count":0,"strings":[],"truncated":false,"values_available":false}
+--- stderr
+===
+$ search <project> a
+status: 0
+--- stdout
+search `a`: 8
+  0x002102d4  function add_bias
+  0x00210378  function _start
+  0x00210334  function classify
+  0x00210390  function early_return
+  0x00210344  function sample_main
+  0x002103e4  function several_returns
+              section  .eh_frame
+              section  .eh_frame_hdr
+--- stderr
+===
+$ search <project> a --kind string
+status: 0
+--- stdout
+search `a`: 0
+--- stderr
+===
+$ search <project> a --kind function,symbol
+status: 0
+--- stdout
+search `a`: 6
+  0x002102d4  function add_bias
+  0x00210378  function _start
+  0x00210334  function classify
+  0x00210390  function early_return
+  0x00210344  function sample_main
+  0x002103e4  function several_returns
+--- stderr
+===
+$ --format json search <project> a
+status: 0
+--- stdout
+{"command":"search","count":8,"query":"a","results":[{"address":"0x2102d4","display_name":"add_bias","id":"function:0x2102d4","kind":"function","name":"add_bias"},{"address":"0x210378","display_name":"_start","id":"function:0x210378","kind":"function","name":"_start"},{"address":"0x210334","display_name":"classify","id":"function:0x210334","kind":"function","name":"classify"},{"address":"0x210390","display_name":"early_return","id":"function:0x210390","kind":"function","name":"early_return"},{"address":"0x210344","display_name":"sample_main","id":"function:0x210344","kind":"function","name":"sample_main"},{"address":"0x2103e4","display_name":"several_returns","id":"function:0x2103e4","kind":"function","name":"several_returns"},{"address":null,"display_name":".eh_frame","id":"section:.eh_frame","kind":"section","name":".eh_frame"},{"address":null,"display_name":".eh_frame_hdr","id":"section:.eh_frame_hdr","kind":"section","name":".eh_frame_hdr"}],"strings_searchable":false,"truncated":false}
+--- stderr
+===
+$ --format json search <project> a --kind string
+status: 0
+--- stdout
+{"command":"search","count":0,"query":"a","results":[],"strings_searchable":false,"truncated":false}
+--- stderr
+===
+$ --format json search <project> a --kind function,symbol
+status: 0
+--- stdout
+{"command":"search","count":6,"query":"a","results":[{"address":"0x2102d4","display_name":"add_bias","id":"function:0x2102d4","kind":"function","name":"add_bias"},{"address":"0x210378","display_name":"_start","id":"function:0x210378","kind":"function","name":"_start"},{"address":"0x210334","display_name":"classify","id":"function:0x210334","kind":"function","name":"classify"},{"address":"0x210390","display_name":"early_return","id":"function:0x210390","kind":"function","name":"early_return"},{"address":"0x210344","display_name":"sample_main","id":"function:0x210344","kind":"function","name":"sample_main"},{"address":"0x2103e4","display_name":"several_returns","id":"function:0x2103e4","kind":"function","name":"several_returns"}],"strings_searchable":false,"truncated":false}
+--- stderr
+===
+$ --format json search <project> hello --kind string --limit 3
+status: 0
+--- stdout
+{"command":"search","count":0,"query":"hello","results":[],"strings_searchable":false,"truncated":false}
+--- stderr
+===
