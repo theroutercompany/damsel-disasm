@@ -812,6 +812,9 @@ impl<'a> FunctionLookup<'a> {
         name: &str,
         limit: usize,
     ) -> Result<Vec<FunctionEntry>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         if let Some(found) = self.narrow(|nav| {
             const PAGE: usize = 64;
             let mut entries = Vec::new();
@@ -820,7 +823,8 @@ impl<'a> FunctionLookup<'a> {
                 source_id: i64::MIN,
             };
             'pages: while entries.len() < limit {
-                let page = nav.functions_by_name(Some((name, cursor)), PAGE.min(limit))?;
+                let asked = PAGE.min(limit - entries.len());
+                let page = nav.functions_by_name(Some((name, cursor)), asked)?;
                 for function in &page {
                     if function.name.as_deref() != Some(name) {
                         break 'pages;
@@ -832,7 +836,7 @@ impl<'a> FunctionLookup<'a> {
                         bound: self.bound_of(function.address)?,
                     });
                 }
-                if page.len() < PAGE.min(limit) {
+                if page.len() < asked {
                     break;
                 }
             }
