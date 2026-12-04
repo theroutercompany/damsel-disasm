@@ -1,4 +1,5 @@
 use crate::errors::{MachoError, Result};
+use crate::export_trie;
 use damsel_core::{
     DyldMetadata, ExportFlags, ExportKind, ExportRecord, ImportBindingKind, ImportBindingRecord,
     ImportBindingSource, Segment, StubEntry, StubHelperEntry, StubKind,
@@ -76,9 +77,7 @@ pub(crate) fn collect_dyld_metadata(
         .unwrap_or_default();
     let function_starts = parse_function_starts(bytes, text_base, &macho.load_commands);
     validate_export_payload_ranges(bytes, &macho.load_commands)?;
-    let exported_symbols = macho
-        .exports()
-        .map_err(export_trie_parse_error)?
+    let exported_symbols = export_trie::exports(bytes, &macho.load_commands, &macho.libs)?
         .into_iter()
         .map(|export| build_export_record(export.name, export.offset, &export.info, image_base))
         .collect::<Vec<_>>();
@@ -166,12 +165,6 @@ pub(crate) fn collect_dyld_metadata(
         },
         import_hints,
     })
-}
-
-fn export_trie_parse_error(error: goblin::error::Error) -> MachoError {
-    MachoError::MalformedDyldPayload(format!(
-        "failed to parse export trie (invalid node or terminal payload): {error}"
-    ))
 }
 
 fn validate_export_payload_ranges(

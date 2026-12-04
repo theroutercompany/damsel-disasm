@@ -622,11 +622,11 @@ fn build(arena: &mut Vec<Built>, items: &[(Vec<u8>, Vec<u8>)]) -> usize {
         children: Vec::new(),
     });
     let mut rest = items;
-    if let Some((name, terminal)) = rest.first() {
-        if name.is_empty() {
-            arena[index].terminal = terminal.clone();
-            rest = &rest[1..];
-        }
+    if let Some((name, terminal)) = rest.first()
+        && name.is_empty()
+    {
+        arena[index].terminal = terminal.clone();
+        rest = &rest[1..];
     }
     let mut at = 0;
     while at < rest.len() {
@@ -794,10 +794,9 @@ fn fixtures_with_tries() -> Vec<(String, Vec<u8>)> {
                 for arch in fat.iter_arches().flatten() {
                     let slice = &bytes[arch.offset as usize..(arch.offset + arch.size) as usize];
                     if let Ok(goblin::mach::Mach::Binary(macho)) = goblin::mach::Mach::parse(slice)
+                        && macho.exports().is_ok_and(|exports| !exports.is_empty())
                     {
-                        if macho.exports().is_ok_and(|exports| !exports.is_empty()) {
-                            found.push((format!("{name}#{}", arch.cputype), slice.to_vec()));
-                        }
+                        found.push((format!("{name}#{}", arch.cputype), slice.to_vec()));
                     }
                 }
             }
