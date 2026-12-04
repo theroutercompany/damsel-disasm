@@ -198,10 +198,8 @@ fn a_load_under_the_bind_limit_has_a_bounded_cost() {
         );
         // The work is bounded by the limit on binds and by the symbol
         // table: the imports are one per slot and one per undefined symbol.
-        if let Some(imports) = measured.imports {
-            if imports > (1 << 18) + undefined + 64 {
-                failures.push(format!("{name}: {imports} imports"));
-            }
+        if let Some(imports) = measured.imports.filter(|n| *n > (1 << 18) + undefined + 64) {
+            failures.push(format!("{name}: {imports} imports"));
         }
         if measured.peak > 200 * MIB {
             failures.push(format!("{name}: peak {} MiB", measured.peak / MIB));
