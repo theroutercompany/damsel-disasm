@@ -75,7 +75,7 @@ final class DamselCommandsTests: XCTestCase {
     func testCommandPaletteListsCommandsAndCarriesAvailability() {
         let results = DamselCommandPalette.results(matching: "") { commandID in
             commandID == .runDisassembly
-                ? .disabled("Load a Mach-O binary before disassembling.")
+                ? .disabled("Load a Mach-O or ELF binary before disassembling.")
                 : .enabled
         }
 
@@ -83,7 +83,7 @@ final class DamselCommandsTests: XCTestCase {
         XCTAssertEqual(Set(results.map(\.id)), Set(DamselCommandID.allCases))
         XCTAssertEqual(
             results.first(where: { $0.id == .runDisassembly })?.availability,
-            .disabled("Load a Mach-O binary before disassembling.")
+            .disabled("Load a Mach-O or ELF binary before disassembling.")
         )
     }
 

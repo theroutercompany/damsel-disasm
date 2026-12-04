@@ -37,9 +37,11 @@
 mod build;
 mod coverage;
 pub mod fuzzy;
+mod listing;
 mod query;
 pub mod resolve;
 
+pub use listing::FunctionRow;
 pub use query::{
     FunctionCursor, NameHit, NameKind, NameRow, NavAnnotation, NavFunction, NavString, NavXref,
     XrefCursor, XrefTarget,
@@ -133,6 +135,64 @@ pub(crate) fn parse_address(text: &str) -> Option<u64> {
 pub fn nav_path(store: &SqliteStore) -> Option<PathBuf> {
     let db = store.connection().path().filter(|path| !path.is_empty())?;
     Some(Path::new(db).parent()?.join(NAV_FILE))
+}
+
+/// What [`file_kind`] found under the index's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavFileKind {
+    /// A navigation index: its `nav_meta` table holds the key of the
+    /// project state it was built from, as every build writes it.
+    Index,
+    /// Nothing: a file without a byte, or a database without a table. A
+    /// build leaves the file like this until its first commit is folded
+    /// into it.
+    Empty,
+    /// Anything else, a file that cannot be read, or no regular file.
+    Other,
+}
+
+/// Says what the file at `path` is, for a caller that has no project
+/// store to open the index with. It looks at what [`open`] looks at to
+/// tell an index from another file: the `nav_meta` table and its key.
+///
+/// Reads only, and only the file itself: no lock is taken, no side file
+/// is created or changed, and rows still in a `-wal` are not seen. A link
+/// is not followed, and nothing but a regular file is opened.
+pub fn file_kind(path: &Path) -> NavFileKind {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return NavFileKind::Other;
+    };
+    if !meta.is_file() {
+        return NavFileKind::Other;
+    }
+    if meta.len() == 0 {
+        return NavFileKind::Empty;
+    }
+    let Some(text) = path.to_str() else {
+        return NavFileKind::Other;
+    };
+    let uri = format!(
+        "file:{}?immutable=1",
+        text.replace('%', "%25")
+            .replace('?', "%3f")
+            .replace('#', "%23")
+    );
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let read = || -> Result<NavFileKind, StoreError> {
+        let conn = Connection::open_with_flags(uri, flags)?;
+        let entries: i64 =
+            conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+        if entries == 0 {
+            return Ok(NavFileKind::Empty);
+        }
+        Ok(match nav_key(&conn)? {
+            Some(key) if key.starts_with("nav=") => NavFileKind::Index,
+            _ => NavFileKind::Other,
+        })
+    };
+    read().unwrap_or(NavFileKind::Other)
 }
 
 /// The key of the project state an index must have been built from.
@@ -609,6 +669,96 @@ mod tests {
         assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
         for address in addresses {
             assert_eq!(address_of(key_of(address)), address);
+        }
+    }
+
+    /// Names and bytes of the files in `dir`.
+    fn contents(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name, std::fs::read(entry.path()).unwrap_or_default())
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn file_kind_tells_an_index_from_other_files() {
+        use crate::{AnalysisProjectMeta, Create, ProjectId, open_store};
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p.damsel");
+        std::fs::create_dir(&dir).unwrap();
+        let meta = AnalysisProjectMeta {
+            project_id: ProjectId::new("p"),
+            name: "p".to_string(),
+            analyzer_version: "test".to_string(),
+        };
+        let store = open_store(&dir.join("project.db"), Create::New, &meta).unwrap();
+        drop(rebuild(&store).unwrap());
+        drop(store);
+        let index = dir.join(NAV_FILE);
+
+        // A real index, and the look leaves the directory as it was.
+        let before = contents(&dir);
+        assert_eq!(
+            before.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            ["nav.db", "project.db"]
+        );
+        assert_eq!(file_kind(&index), NavFileKind::Index);
+        assert!(contents(&dir) == before, "the look changed the directory");
+
+        // The project store is a database, and not an index.
+        assert_eq!(file_kind(&dir.join("project.db")), NavFileKind::Other);
+
+        // No bytes; a database without a table.
+        let empty = root.path().join("empty.db");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(file_kind(&empty), NavFileKind::Empty);
+        let no_table = root.path().join("no-table.db");
+        let conn = Connection::open(&no_table).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        drop(conn);
+        assert!(std::fs::metadata(&no_table).unwrap().len() > 0);
+        assert_eq!(file_kind(&no_table), NavFileKind::Empty);
+
+        // Other bytes, short and long.
+        for bytes in [&b"index"[..], &[0xAA; 8192]] {
+            let other = root.path().join("other.db");
+            std::fs::write(&other, bytes).unwrap();
+            assert_eq!(file_kind(&other), NavFileKind::Other);
+        }
+
+        // A `nav_meta` table without the key of a build, or with another.
+        for (name, rows) in [
+            ("no-key.db", ""),
+            (
+                "other-key.db",
+                "INSERT INTO nav_meta VALUES ('key', 'mine');",
+            ),
+        ] {
+            let path = root.path().join(name);
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE nav_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); {rows}"
+            ))
+            .unwrap();
+            drop(conn);
+            assert_eq!(file_kind(&path), NavFileKind::Other, "{name}");
+        }
+
+        // No file, a directory, and a link to a real index.
+        assert_eq!(file_kind(&root.path().join("gone.db")), NavFileKind::Other);
+        assert_eq!(file_kind(&dir), NavFileKind::Other);
+        #[cfg(unix)]
+        {
+            let link = root.path().join("link.db");
+            std::os::unix::fs::symlink(&index, &link).unwrap();
+            assert_eq!(file_kind(&link), NavFileKind::Other);
         }
     }
 
