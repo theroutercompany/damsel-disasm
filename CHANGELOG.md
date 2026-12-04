@@ -17,6 +17,19 @@ GitHub prerelease conventions:
   and each colon of the selector takes the next integer register from
   `x2`; a floating-point or struct argument is passed elsewhere, so a
   send with arguments carries that comment. arm64 selector stubs only.
+- Pseudocode lines name the instructions they come from. A statement
+  line lists the address of its instruction (`source_addresses` used to
+  hold the block start); a `goto`, `if`, `return` or `trap` line lists the
+  instruction that ends its block; in an if/else, `} else {` and `}` list
+  the jumps that close the two arms; `do {` lists the branch of its
+  `} while`. Every instruction of a function is on a line or in `elided`.
+  Each line has an `id` (`<entry>.<first address>.<kind>.<n>`, for example
+  `2012d0.2012d4.stmt.0`) that is the same on every render of the same
+  bytes and unique within the function. An arm64 `mov` or `ldr` that
+  writes an SME tile and not a register is listed as elided (`no modelled
+  effect`) instead of being dropped. The IR records the site of every
+  statement and of every block end; IR stored before this change reads
+  with the block start in their place.
 - Readable Swift names in pseudocode: a call to a Swift function,
   method, getter, setter or initializer prints its demangled name
   (`Swift.print();`, `Swift.Array.count.getter();`, `main.Foo.init();`),
