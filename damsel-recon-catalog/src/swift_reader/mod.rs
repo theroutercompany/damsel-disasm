@@ -12,6 +12,16 @@
 //! output is counted or capped, so a
 //! hostile name ends in a [`Stop`] and never in a crash or a long wait.
 //!
+//! Budget. `Limits::steps` is the budget of one call, across all its phases:
+//! one meter is made per call and is shared by the parse and by every print
+//! (`read_both` prints twice), and by the nested names a print reads. A call
+//! never charges more than `Limits::steps` in total. Depth is counted per
+//! recursion. `Limits::output_bytes` caps each printed text, not the sum of
+//! the two texts of `read_both`. [`read_with_usage`] and
+//! [`read_both_with_usage`] report the work a call did ([`Usage`]) with the
+//! reading or with the stop, so a caller that reads many names can keep a
+//! running total.
+//!
 //! Stack. The reader recurses only where the Swift demangler does, and every
 //! recursive call counts one level of `Limits::depth` (64 by default). The
 //! frames are kept small on purpose: the printer's cases are split into small
@@ -57,7 +67,7 @@ pub enum Stop {
     Malformed,
     /// The name uses a part of the grammar this reader does not carry.
     Unsupported,
-    /// More work than `Limits::steps`.
+    /// More work than `Limits::steps` in one call.
     Steps,
     /// Nesting deeper than `Limits::depth`.
     Depth,
@@ -68,11 +78,13 @@ pub enum Stop {
 /// Bounds on one reading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// Parser operators, node creations, node visits and similar units of work.
+    /// Parser operators, node creations, node visits and similar units of
+    /// work, for one call to `read` or `read_both`: the parse and every print
+    /// share this budget.
     pub steps: u32,
     /// Nested calls in the parser and the printer.
     pub depth: u32,
-    /// A reading must be shorter than this many bytes.
+    /// Each printed text must be shorter than this many bytes.
     pub output_bytes: usize,
 }
 
@@ -107,9 +119,32 @@ pub enum Style {
     Complete,
 }
 
-/// Counts work and depth for one parse or one print.
+/// The work one call did.
+///
+/// `steps` is what the call charged in total: the parse, every print, and the
+/// nested names they read. On `Stop::Steps` it is `Limits::steps`. `output_bytes`
+/// is the bytes written to the texts of the call (for `read_both` the sum of the
+/// short and the full text); on a stop it is what was written before the stop,
+/// and a text that was started and then dropped still counts.
+///
+/// A name refused before any work (over `MAX_MANGLED_BYTES`, or without
+/// a mangling prefix the reader knows) reports `Usage::default()`:
+/// nothing is charged for those checks, so a caller that keeps a running
+/// total over arbitrary strings should count such calls itself.
+/// `output_bytes` counts text that reached the call's output, not text
+/// built for a nested name and dropped; it is not a memory figure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Usage {
+    /// Steps charged.
+    pub steps: u32,
+    /// Output bytes written.
+    pub output_bytes: usize,
+}
+
+/// Counts work and depth for one call: the parse and every print share it.
 #[derive(Clone)]
 pub(crate) struct Meter {
+    steps_start: u32,
     steps_left: u32,
     depth: u32,
     max_depth: u32,
@@ -118,10 +153,21 @@ pub(crate) struct Meter {
 impl Meter {
     pub(crate) fn new(limits: Limits) -> Self {
         Meter {
+            steps_start: limits.steps,
             steps_left: limits.steps,
             depth: 0,
             max_depth: limits.depth,
         }
+    }
+
+    /// The steps charged so far.
+    pub(crate) fn used(&self) -> u32 {
+        self.steps_start.saturating_sub(self.steps_left)
+    }
+
+    /// Starts a phase (a print) at depth 0 and keeps the steps spent.
+    pub(crate) fn begin_phase(&mut self) {
+        self.depth = 0;
     }
 
     /// Charges `n` steps.
@@ -160,29 +206,99 @@ impl Meter {
 }
 
 /// Reads one mangled name in one style.
+///
+/// `limits.steps` is the budget of the whole call (the parse and the print).
 pub fn read(mangled: &str, style: Style, limits: Limits) -> Result<String, Stop> {
-    let (tree, root) = parse_checked(mangled, limits)?;
-    print::print(&tree, root, style, limits)
+    read_with_usage(mangled, style, limits).0
 }
 
 /// Reads one mangled name in both styles, parsing once.
+///
+/// `limits.steps` is the budget of the whole call: the parse, the short print
+/// and the full print share it. `limits.output_bytes` caps each text.
 pub fn read_both(mangled: &str, limits: Limits) -> Result<(String, String), Stop> {
-    let (tree, root) = parse_checked(mangled, limits)?;
-    let short = print::print(&tree, root, Style::NameOnly, limits)?;
-    let full = print::print(&tree, root, Style::Complete, limits)?;
-    Ok((short, full))
+    read_both_with_usage(mangled, limits).0
 }
 
-fn parse_checked(mangled: &str, limits: Limits) -> Result<(node::Tree, node::Id), Stop> {
+/// [`read`], with the [`Usage`] of the call on success and on a stop.
+pub fn read_with_usage(
+    mangled: &str,
+    style: Style,
+    limits: Limits,
+) -> (Result<String, Stop>, Usage) {
+    let mut meter = Meter::new(limits);
+    let mut written = 0usize;
+    let result = parse_checked(mangled, &mut meter)
+        .and_then(|(tree, root)| print_in(&tree, root, style, limits, &mut meter, &mut written));
+    (result, usage_of(&meter, written))
+}
+
+/// [`read_both`], with the [`Usage`] of the call on success and on a stop.
+pub fn read_both_with_usage(
+    mangled: &str,
+    limits: Limits,
+) -> (Result<(String, String), Stop>, Usage) {
+    let mut meter = Meter::new(limits);
+    let mut written = 0usize;
+    let result = parse_checked(mangled, &mut meter).and_then(|(tree, root)| {
+        let short = print_in(
+            &tree,
+            root,
+            Style::NameOnly,
+            limits,
+            &mut meter,
+            &mut written,
+        )?;
+        let full = print_in(
+            &tree,
+            root,
+            Style::Complete,
+            limits,
+            &mut meter,
+            &mut written,
+        )?;
+        Ok((short, full))
+    });
+    (result, usage_of(&meter, written))
+}
+
+fn usage_of(meter: &Meter, written: usize) -> Usage {
+    Usage {
+        steps: meter.used(),
+        output_bytes: written,
+    }
+}
+
+/// One print on the call's meter; adds the bytes it wrote to `written`.
+fn print_in(
+    tree: &node::Tree,
+    root: node::Id,
+    style: Style,
+    limits: Limits,
+    meter: &mut Meter,
+    written: &mut usize,
+) -> Result<String, Stop> {
+    meter.begin_phase();
+    let (result, back, bytes) = print::print(tree, root, style, meter.clone(), limits.output_bytes);
+    *meter = back;
+    *written = written.saturating_add(bytes);
+    result
+}
+
+/// Parses on the call's meter. A name over `MAX_MANGLED_BYTES` is refused
+/// before any work and charges nothing.
+fn parse_checked(mangled: &str, meter: &mut Meter) -> Result<(node::Tree, node::Id), Stop> {
     if mangled.len() > MAX_MANGLED_BYTES {
         return Err(Stop::Malformed);
     }
-    parse::demangle_symbol(mangled.as_bytes(), limits)
+    let (outcome, back) = parse::demangle_symbol_metered(mangled.as_bytes(), meter.clone());
+    *meter = back;
+    outcome?.ok_or(Stop::Malformed)
 }
 
 /// The parse tree in the format of the Swift node dumper (tests and tooling).
 #[allow(dead_code)]
 pub(crate) fn dump_tree(mangled: &str, limits: Limits) -> Result<String, Stop> {
-    let (tree, root) = parse_checked(mangled, limits)?;
+    let (tree, root) = parse_checked(mangled, &mut Meter::new(limits))?;
     Ok(tree.dump(root))
 }

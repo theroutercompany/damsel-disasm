@@ -247,6 +247,11 @@ public final class WorkbenchStore: ObservableObject {
     /// The check of the Calls panel against the selection, after the
     /// newest change of the selection.
     private(set) var callsSyncTask: Task<Void, Never>?
+    /// Waits for the selection to rest before the scheduled check of the
+    /// Calls panel. A test puts a wait in its place that it ends itself.
+    var callsSyncDelay: @MainActor @Sendable () async -> Void = {
+        _ = try? await Task.sleep(nanoseconds: ProjectCallList.syncDelayNanoseconds)
+    }
     /// Counts the project opens. A newer open ends an older one that
     /// still waits for its server.
     private var projectOpenID = 0
@@ -4979,22 +4984,32 @@ extension WorkbenchStore {
         resetProjectCalls()
     }
 
-    /// Starts the check of the panel against the selection. A newer
-    /// call ends nothing: the check only asks when the function of the
-    /// selection is not the one that was asked for. A check does not
-    /// wait for an older one: a new selection empties the lists and asks
-    /// at once, and the answer for the function that was left is
-    /// dropped. So the newest task is not always the one that loads.
-    /// Nothing runs while the panel is closed.
+    /// Starts the check of the panel against the selection, after a short
+    /// wait. A newer call ends a check that still waits, so a burst of
+    /// changes asks once. A check that loads is not ended: it runs on in
+    /// a task of its own, and an answer for a function that the selection
+    /// has left is dropped. The task covers the wait and the check. The
+    /// calls that a person asks for, `showCalls`, Try Again, Load More
+    /// and the reload after a rename, do not wait. Nothing runs while the
+    /// panel is closed.
     fileprivate func scheduleCallsSync() {
         guard showsCallsPanel else {
             return
         }
+        callsSyncTask?.cancel()
+        let delay = callsSyncDelay
         callsSyncTask = Task { [weak self] in
-            guard let self else {
+            guard !Task.isCancelled else {
                 return
             }
-            await self.syncCalls()
+            await delay()
+            guard !Task.isCancelled, let self else {
+                return
+            }
+            let check = Task { @MainActor in
+                await self.syncCalls()
+            }
+            await check.value
         }
     }
 
