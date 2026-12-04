@@ -487,3 +487,149 @@ test("function_list_row_height_is_the_one_of_the_style_sheet", async () => {
   // A narrow window keeps the rows one line high: no wrapping text.
   assert.match(css, /\.functions-row\s*\{[^}]*white-space:\s*nowrap/s);
 });
+
+// The pages asked of the server while the view moves. The scroll bar of a
+// list of hundreds of thousands of rows moves the view thousands of pages
+// in a second; the server reads one request at a time, so what is asked
+// must follow where the view rests, not where it passes.
+async function listWith({ total = 100_000, size = 10 } = {}) {
+  const { createFunctionList, createFunctionFetcher, functionsPage } = await loadApp();
+  const list = createFunctionList({ size, kept: 40 });
+  list.reset({ sort: "name", filter: "a" });
+  const fetcher = createFunctionFetcher(list, { settle: 100, inflight: 2, ahead: 5 });
+  const answer = (ticket) => {
+    const from = ticket.page * size;
+    const rows = Math.min(size, total - from);
+    return list.accept(
+      ticket,
+      functionsPage(answerOf(from, from + rows, { total, next: `k${from + rows}`, sort: "name" })),
+    );
+  };
+  return { list, fetcher, answer };
+}
+
+test("function_list_fetcher_asks_for_the_first_page_at_once_and_goes_on_by_key", async () => {
+  const { list, fetcher, answer } = await listWith();
+  let seen = fetcher.look({ first: 0, last: 20, now: 0 });
+  assert.deepEqual(seen.send.map((ticket) => ticket.page), [0]);
+  assert.deepEqual(seen.abort, []);
+  const [firstPage] = seen.send;
+  // Asked once, however often the view is looked at.
+  seen = fetcher.look({ first: 0, last: 20, now: 5 });
+  assert.deepEqual(seen.send, []);
+  assert.equal(list.state(0), "loading");
+  assert.equal(answer(firstPage), true);
+  // The pages after it go on by the key the page gave, with no wait; the
+  // page that no key leads to yet is for a view that rests.
+  seen = fetcher.look({ first: 0, last: 20, now: 10 });
+  assert.deepEqual(seen.send.map((ticket) => [ticket.page, ticket.after]), [[1, "k10"]]);
+  assert.equal(seen.wait, 90);
+});
+
+test("function_list_fetcher_asks_nothing_while_the_scroll_bar_is_dragged", async () => {
+  const { list, fetcher, answer } = await listWith();
+  const [first] = fetcher.look({ first: 0, last: 20, now: 0 }).send;
+  answer(first);
+  // 60 frames of a drag across 90 % of 100,000 rows, 1,500 rows a frame.
+  let sent = 0;
+  let aborted = 0;
+  let waits = [];
+  for (let frame = 1; frame <= 60; frame += 1) {
+    const at = 1_500 * frame;
+    const seen = fetcher.look({ first: at, last: at + 20, now: 1_000 + frame * 16 });
+    sent += seen.send.length;
+    aborted += seen.abort.length;
+    waits.push(seen.wait);
+  }
+  assert.equal(sent, 0, "the pages the view passes are not asked for");
+  assert.equal(aborted, 0);
+  assert.ok(waits.every((wait) => wait !== null && wait > 0 && wait <= 100), `waits ${waits}`);
+  // The view rests: the pages it rests on are asked for, two at a time.
+  const rest = 1_000 + 60 * 16 + 100;
+  const seen = fetcher.look({ first: 90_000, last: 90_020, now: rest });
+  assert.deepEqual(seen.send.map((ticket) => ticket.page), [9000, 9001]);
+  assert.deepEqual(seen.send.map((ticket) => ticket.offset), [90_000, 90_010]);
+  assert.equal(seen.wait, null);
+  // Looking again asks for nothing more while those are on their way.
+  assert.deepEqual(fetcher.look({ first: 90_000, last: 90_020, now: rest + 16 }).send, []);
+});
+
+test("function_list_fetcher_waits_until_the_view_has_rested_as_long_as_it_says", async () => {
+  const { fetcher } = await listWith();
+  fetcher.look({ first: 0, last: 20, now: 0 });
+  // The view moves at 1000 ms and rests there.
+  assert.deepEqual(fetcher.look({ first: 50_000, last: 50_020, now: 1_000 }).send, []);
+  const early = fetcher.look({ first: 50_000, last: 50_020, now: 1_060 });
+  assert.deepEqual(early.send, []);
+  assert.equal(early.wait, 40);
+  const due = fetcher.look({ first: 50_000, last: 50_020, now: 1_100 });
+  assert.deepEqual(due.send.map((ticket) => ticket.page), [5000, 5001]);
+  // The view moving within the pages it rests on is not a move.
+  const { fetcher: other } = await listWith();
+  other.look({ first: 0, last: 20, now: 0 });
+  other.look({ first: 50_000, last: 50_020, now: 1_000 });
+  other.look({ first: 50_001, last: 50_021, now: 1_060 });
+  assert.equal(other.look({ first: 50_002, last: 50_022, now: 1_100 }).send.length, 2);
+});
+
+test("function_list_fetcher_gives_up_the_pages_the_view_has_left", async () => {
+  const { list, fetcher, answer } = await listWith();
+  answer(fetcher.look({ first: 0, last: 20, now: 0 }).send[0]);
+  const rest = fetcher.look({ first: 50_000, last: 50_020, now: 1_000 });
+  const onTheWay = fetcher.look({ first: 50_000, last: 50_020, now: 1_100 }).send;
+  assert.equal(onTheWay.length, 2);
+  assert.deepEqual(rest.send, []);
+  // The view moves on before they come: their requests are given up, and
+  // the list can ask for those pages again if the view returns.
+  const gone = fetcher.look({ first: 20_000, last: 20_020, now: 1_200 });
+  assert.deepEqual(gone.abort, onTheWay);
+  assert.deepEqual(gone.send, [], "the new place is waited for");
+  assert.equal(list.state(5000), null);
+  // An answer that comes anyway is not used.
+  assert.equal(answer(onTheWay[0]), false);
+  assert.equal(list.row(50_000), null);
+  // A page near the view stays on its way when the view moves a little.
+  const back = fetcher.look({ first: 20_000, last: 20_020, now: 1_300 }).send;
+  assert.equal(back.length, 2);
+  const little = fetcher.look({ first: 20_030, last: 20_050, now: 1_316 });
+  assert.deepEqual(little.abort.map((ticket) => ticket.page), []);
+});
+
+test("function_list_fetcher_has_a_few_requests_on_their_way_at_most", async () => {
+  const { list, fetcher, answer } = await listWith();
+  answer(fetcher.look({ first: 0, last: 20, now: 0 }).send[0]);
+  // The End key: a tall view of the last rows, asked for at once, the
+  // pages nearest the rows in view first.
+  const end = fetcher.look({ first: 99_960, last: 100_000, now: 500, immediate: true });
+  assert.equal(end.send.length, 2);
+  assert.deepEqual(end.send.map((ticket) => ticket.page), [9996, 9997]);
+  assert.equal(list.loading.length, 2);
+  assert.deepEqual(fetcher.look({ first: 99_960, last: 100_000, now: 510, immediate: true }).send, []);
+  // An answer frees a place, and a page that follows one held goes by key.
+  answer(end.send[0]);
+  const more = fetcher.look({ first: 99_960, last: 100_000, now: 520 });
+  assert.deepEqual(more.send.map((ticket) => ticket.page), [9998]);
+  answer(end.send[1]);
+  answer(more.send[0]);
+  const rest = fetcher.look({ first: 99_960, last: 100_000, now: 530 });
+  assert.deepEqual(rest.send.map((ticket) => ticket.page), [9999]);
+  assert.equal(rest.send[0].after, "k99990");
+});
+
+test("function_list_fetcher_goes_at_once_for_a_key_press_and_for_a_slow_scroll", async () => {
+  const { list, fetcher, answer } = await listWith();
+  answer(fetcher.look({ first: 0, last: 20, now: 0 }).send[0]);
+  // A key press: no wait for a page that only a position leads to.
+  const jump = fetcher.look({ first: 70_000, last: 70_020, now: 10, immediate: true });
+  assert.deepEqual(jump.send.map((ticket) => ticket.offset), [70_000, 70_010]);
+  assert.equal(jump.wait, null);
+  // Reading down page after page: each page is asked for as the one before
+  // comes, with no wait, because a key leads to it.
+  for (let at = 20; at < 100; at += 10) {
+    const seen = fetcher.look({ first: at - 10, last: at + 10, now: 100 + at });
+    const keyed = seen.send.filter((ticket) => ticket.after !== null);
+    assert.ok(keyed.length >= 1, `a keyed page at row ${at}`);
+    keyed.forEach(answer);
+    assert.equal(list.failed, false);
+  }
+});
