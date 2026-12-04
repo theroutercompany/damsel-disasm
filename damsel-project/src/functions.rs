@@ -6,7 +6,6 @@
 //! extends this in later units; the read model stays fact-derived so the
 //! canonical export remains the single source of truth.
 
-use crate::annotations::AnnotationKind;
 use crate::facts::AnalysisFact;
 use crate::store::{ProjectStore, StoreError};
 use std::collections::BTreeMap;
@@ -383,19 +382,8 @@ impl<'a> FunctionLookup<'a> {
         if nav.other_spellings()? {
             return self.symbol_named_from_summaries(name);
         }
-        let mut renamed: std::collections::BTreeSet<u64> = Default::default();
-        for annotation in nav.annotations()? {
-            if annotation.kind != AnnotationKind::Rename.as_str() {
-                continue;
-            }
-            if let Some(address) = annotation
-                .object
-                .strip_prefix("function:")
-                .and_then(crate::nav::parse_address)
-            {
-                renamed.insert(address);
-            }
-        }
+        let renamed: std::collections::BTreeSet<u64> =
+            nav.renamed_function_addresses()?.into_iter().collect();
         let mut found: std::collections::BTreeSet<(u64, i64)> = Default::default();
         // No rename reaches these: the current name is the symbol name.
         const PAGE: usize = 64;
