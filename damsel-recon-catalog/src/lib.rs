@@ -13,6 +13,7 @@ pub use catalog::{
 };
 pub mod swift;
 pub mod itanium;
+pub mod swift_reader;
 pub mod matching;
 pub mod refine;
 pub mod types;

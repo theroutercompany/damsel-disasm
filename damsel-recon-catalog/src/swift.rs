@@ -1,10 +1,18 @@
 //! Swift symbol demangling: `_$s`-prefixed mangled names to readable
-//! `Module.function` form, read by the Swift project's own demangler (as
-//! vendored by `symbolic-demangle`), plus Swift reflection metadata
-//! parsing.
+//! `Module.function` form, read by the bounded Swift name reader
+//! (`swift_reader`, a port of the Swift project's own demangler), plus
+//! Swift reflection metadata parsing.
 
 use serde::Serialize;
 use std::collections::HashMap;
+
+/// The version of the Swift name reading. A change of the reader that can
+/// change a reading raises it, so a stored reading can be told from a newer one.
+pub const VERSION: u32 = 2;
+
+/// The longest mangled name `demangle` reads, in bytes. A longer name has no
+/// reading.
+pub const MAX_MANGLED_BYTES: usize = 4096;
 
 /// A demangled Swift symbol.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,13 +37,12 @@ pub struct Demangled {
     pub is_thunk: bool,
 }
 
-/// Demangle a Swift symbol with the Swift project's own demangler (as
-/// vendored by `symbolic-demangle`). Returns `None` for a name that is
+/// Demangle a Swift symbol with the bounded Swift name reader (a port of
+/// the Swift project's own demangler). Returns `None` for a name that is
 /// not a Swift mangling (`_$s` or `$s` prefix, ASCII letters, digits,
-/// `_` and `$` only) or that the demangler cannot read.
+/// `_` and `$` only) or that the reader cannot read.
 pub fn demangle(mangled: &str) -> Option<Demangled> {
-    use symbolic_common::{Language, Name, NameMangling};
-    use symbolic_demangle::{Demangle, DemangleOptions};
+    use crate::swift_reader::{DEFAULT_LIMITS, read_both};
 
     let rest = mangled
         .strip_prefix("_$s")
@@ -47,9 +54,9 @@ pub fn demangle(mangled: &str) -> Option<Demangled> {
     if !well_formed {
         return None;
     }
-    let name = Name::new(mangled, NameMangling::Mangled, Language::Swift);
-    let reading = name.demangle(DemangleOptions::name_only())?;
-    let full = name.demangle(DemangleOptions::complete())?;
+    // The bounded reader gives the text the Swift demangler gives, in the
+    // short form and in the full form, or no reading at all.
+    let (reading, full) = read_both(mangled, DEFAULT_LIMITS).ok()?;
     // The demangler gives the input back when it cannot read it, reads a
     // cut-off mangling as a bare word, and gives up on deep nesting.
     let unread = |text: &str| {

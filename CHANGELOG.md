@@ -151,6 +151,37 @@ GitHub prerelease conventions:
 - Release/operator documentation was added at the repo root.
 - Real shared-cache smoke validation now samples multiple projected images per
   unique cache UUID instead of only the first image.
+- Readable Swift names are now read by a bounded reader written in safe
+  Rust (`damsel_recon_catalog::swift_reader`), a port of the Swift
+  project's own demangler. It replaces the C++ demangler of the
+  `symbolic-demangle` crate, which a crafted name could stop the whole
+  process with (an assertion or an `abort()` that no build flag
+  removes). Its readings, in the short form and the full form, are
+  compared with the Swift demangler snapshot it was ported from
+  (`symbolic-demangle` 12.18.3), not with newer Swift versions. Where
+  that snapshot is known to print a wrong reading (an unmangled suffix
+  after function attributes)
+  the reader gives no reading, and it gives no reading for a name it
+  does not carry. Time, stack, memory and output are bounded per name: a
+  name over 4,096 bytes (a name inside another one too), the text of one
+  node over 4,096 bytes, nesting over 64 levels, more than 400,000 steps
+  or a reading of 4,096 bytes or more ends in a stop (`Malformed`,
+  `Unsupported`, `Steps`, `Depth`, `Output`) and not in a crash. It runs
+  on a 256 KB thread stack. `symbolic-common` and `symbolic-demangle` are
+  no longer dependencies. A name that used to stop the process is read
+  or has no reading. A mangling in the old `_T0` spelling inside a
+  specialization is `Unsupported`.
+- The Swift name reader reads a function type that has `async`, `throws`,
+  `@Sendable` or an isolation attribute next to a `sending` result
+  (`() async throws -> sending Swift.Int`), which it gave no reading for.
+  It takes the function-type annotations in the order the parser adds
+  them, as newer Swift does, and prints `@Sendable` or the isolation
+  before the parameters, then `async`, `throws`, ` -> ` and `sending`.
+  A function type with two isolation attributes at once still has no
+  reading, and one with an isolation attribute and a `sending` result
+  reads only when the mangled name puts the `sending` result first;
+  the order current Swift writes is not read yet. `swift::VERSION` is
+  2 (#407).
 
 ### Fixed
 - Lifting arm64 or x86_64 code that ends at the top of the address space

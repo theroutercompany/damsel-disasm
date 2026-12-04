@@ -852,7 +852,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
                 textField.textColor = .secondaryLabelColor
                 textField.lineBreakMode = .byTruncatingMiddle
             case "opcode":
-                textField.stringValue = DamselFormat.address(instruction.opcode)
+                textField.stringValue = instruction.opcodeText
                 textField.textColor = .tertiaryLabelColor
                 textField.lineBreakMode = .byTruncatingMiddle
             case "comment":

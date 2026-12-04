@@ -2030,3 +2030,395 @@ body[data-density="compact"] #instruction-rows .label-row td {
     max-width: 10rem;
   }
 }
+
+/* The minimap: a strip at the right edge of the listing that maps the
+   section of the selected row (app.js, "The minimap"). app.js places it
+   from the listing's rectangle, so that it stays in view as the page
+   scrolls; two canvases draw it. The colours are read by the script from
+   the custom properties, which follow the theme. */
+.minimap {
+  --minimap-known: var(--interactive);
+  --minimap-estimated: var(--interactive);
+  --minimap-string: var(--success);
+  --minimap-target: var(--warning);
+  --minimap-track: var(--background-weaker);
+  --minimap-window: var(--text-strong);
+  --minimap-cursor: var(--highlight-edge);
+  --minimap-bookmark: var(--danger);
+  --minimap-edge: var(--background);
+  position: fixed;
+  z-index: 6;
+  width: 2.25rem;
+}
+
+.minimap[hidden],
+.minimap-tip[hidden] {
+  display: none;
+}
+
+.minimap-strip {
+  position: relative;
+  height: calc(100vh - 16rem);
+  min-height: 9rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--background-weak);
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+}
+
+.minimap-strip:focus-visible {
+  outline: none;
+  box-shadow: var(--focus), 0 0 0 3px var(--interactive-soft);
+}
+
+.minimap-layer {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* The words for a bucket, to the left of the strip, over the listing. */
+.minimap-tip {
+  position: absolute;
+  right: calc(100% + 10px);
+  width: min(22rem, 70vw);
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface-float);
+  box-shadow: 0 6px 20px var(--shadow);
+  color: var(--text-strong);
+  font-size: 0.8rem;
+  pointer-events: none;
+}
+
+.minimap-tip p {
+  margin: 0;
+}
+
+.minimap-tip-legend {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-weak);
+  color: var(--text-muted);
+  font-size: 0.72rem;
+}
+
+/* The legend is read to a screen reader through aria-describedby and shown
+   in the tooltip; it takes no room on the page. */
+.minimap-legend {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Room at the right of the rows for the strip. */
+body[data-minimap="on"] .table-shell {
+  padding-right: calc(2.25rem + 14px);
+}
+
+/* The graph view: one dialog over the page, with the drawing or the list. */
+html.graph-open {
+  overflow: hidden;
+}
+
+.graph-overlay {
+  overscroll-behavior: contain;
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.graph-overlay[hidden],
+.graph-retry[hidden],
+.graph-list[hidden] {
+  display: none;
+}
+
+.graph-panel {
+  position: absolute;
+  inset: 12px;
+  display: grid;
+  grid-template-rows: auto auto auto minmax(0, 1fr);
+  min-width: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--background);
+  color: var(--text);
+  box-shadow: 0 8px 24px var(--shadow);
+  overflow: hidden;
+}
+
+.graph-head {
+  grid-row: 1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-items: center;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-weak);
+  background: var(--background-weak);
+}
+
+.graph-head h2 {
+  flex: 1 1 12rem;
+  text-transform: none;
+  letter-spacing: normal;
+  min-width: 0;
+  margin: 0;
+  color: var(--text-strong);
+  font-size: 1rem;
+  overflow-wrap: anywhere;
+}
+
+.graph-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.graph-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 0;
+  padding: 0;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  list-style: none;
+}
+
+.graph-legend li {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+/* A sample of a line, drawn with the same classes as the edges. */
+.graph-key {
+  flex: none;
+  width: 38px;
+  height: 12px;
+  overflow: visible;
+}
+
+.graph-status {
+  grid-row: 2;
+  margin: 0;
+  padding: 8px 12px;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.graph-panel[data-state="loading"] .graph-status,
+.graph-panel[data-state="none"] .graph-status,
+.graph-panel[data-state="not-function"] .graph-status,
+.graph-panel[data-state="too-large"] .graph-status,
+.graph-panel[data-state="failed"] .graph-status {
+  color: var(--text-strong);
+  font-size: 0.95rem;
+}
+
+.graph-panel[data-state="failed"] .graph-status,
+.graph-panel[data-state="too-large"] .graph-status {
+  border-left: 3px solid var(--warning);
+}
+
+.graph-retry {
+  grid-row: 3;
+  justify-self: start;
+  margin: 0 12px 8px;
+}
+
+.graph-stage {
+  grid-row: 4;
+  position: relative;
+  min-height: 0;
+  overflow: hidden;
+  touch-action: none;
+  cursor: grab;
+  user-select: none;
+}
+
+.graph-stage.is-dragging {
+  cursor: grabbing;
+}
+
+.graph-panel[data-state="list"] .graph-stage {
+  display: none;
+}
+
+.graph-panel:not([data-state="graph"]) .graph-tools button:not(#graph-close),
+.graph-panel:not([data-state="graph"]) .graph-legend {
+  display: none;
+}
+
+.graph-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  outline: none;
+}
+
+.graph-svg:focus-visible {
+  outline: 2px solid var(--interactive);
+  outline-offset: -2px;
+}
+
+.graph-svg.graph-measure {
+  position: absolute;
+  width: 400px;
+  height: 40px;
+  visibility: hidden;
+}
+
+.graph-svg text {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  white-space: pre;
+}
+
+.graph-block rect {
+  fill: var(--background-weak);
+  stroke: var(--border-strong);
+  stroke-width: 1;
+}
+
+.graph-block {
+  cursor: pointer;
+}
+
+.graph-block .graph-title {
+  fill: var(--text-strong);
+  font-weight: 600;
+}
+
+.graph-block .graph-line {
+  fill: var(--text);
+}
+
+.graph-block .graph-more,
+.graph-block .graph-tag {
+  fill: var(--text-muted);
+  font-style: italic;
+}
+
+.graph-block .graph-rule {
+  stroke: var(--border-weak);
+  stroke-width: 1;
+}
+
+.graph-block.is-cursor rect {
+  fill: var(--highlight);
+  stroke: var(--highlight-edge);
+  stroke-width: 2;
+}
+
+.graph-block.is-cursor .graph-tag {
+  fill: var(--text-strong);
+  font-style: normal;
+  font-weight: 600;
+}
+
+.graph-block.is-active rect {
+  stroke: var(--interactive);
+  stroke-width: 3;
+}
+
+.graph-edge {
+  fill: none;
+  stroke: var(--interactive);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+}
+
+.graph-edge.is-taken {
+  stroke: var(--success);
+}
+
+/* The line of each kind (solid, dotted, dashed) is the `stroke-dasharray`
+   that the page sets from one table; a back edge has the line of its kind
+   and a diamond at its start. */
+.graph-edge.is-fallthrough {
+  stroke: var(--warning);
+  stroke-linecap: round;
+  stroke-width: 2;
+}
+
+.graph-edge.is-linked {
+  stroke-width: 3;
+}
+
+.graph-arrow {
+  fill: var(--interactive);
+}
+
+.graph-arrow.is-taken {
+  fill: var(--success);
+}
+
+.graph-arrow.is-fallthrough {
+  fill: var(--warning);
+}
+
+.graph-list {
+  grid-row: 4;
+  min-height: 0;
+  margin: 0;
+  padding: 0 12px 12px;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.graph-list-row {
+  display: grid;
+  gap: 2px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border-weak);
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
+.graph-list-head {
+  color: var(--text-strong);
+}
+
+.graph-list-exits {
+  color: var(--text-muted);
+}
+
+.graph-list a {
+  color: var(--interactive);
+}
+
+.graph-announce {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+@media (max-width: 40rem) {
+  .graph-panel {
+    inset: 6px;
+  }
+
+  .graph-head {
+    padding: 8px;
+  }
+}
