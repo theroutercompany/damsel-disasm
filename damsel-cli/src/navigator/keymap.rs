@@ -63,7 +63,11 @@ pub struct Mods {
     pub ctrl: bool,
     /// Alt (Option).
     pub alt: bool,
-    /// Shift. Ignored for characters, whose case already says it.
+    /// Shift. Ignored for characters, whose case already says it, and for
+    /// `Key::BackTab`, which is Shift-Tab by definition. With any other
+    /// named key (Tab, Enter, the arrows, Home, End, Page Up and Down, the
+    /// function keys, Esc, Backspace) Shift makes a different key, which is
+    /// unbound unless a row of the table names it.
     pub shift: bool,
 }
 
@@ -127,7 +131,7 @@ impl KeySeq {
 
     /// The first key that is waiting for its second, for a status line.
     pub fn pending_prefix(&self) -> Option<Key> {
-        None
+        self.prefix.map(Key::Char)
     }
 }
 
@@ -196,25 +200,31 @@ pub fn default_bindings() -> Vec<Binding> {
 }
 
 /// Feed one key press. `seq` holds the first key of a two-key sequence
-/// between calls. `Esc`, or a second key that completes nothing, clears it
-/// and gives `Unbound`.
+/// between calls.
+///
+/// In the Normal mode, `Esc`, or a second key that completes nothing,
+/// clears the pending first key and gives `Unbound`; the key is used up.
+/// Two keys are never used up this way: Control-c, which has its usual
+/// outcome (the first key is dropped), and any key in another mode. When
+/// `mode` is not Normal while a first key is pending, the first key is
+/// dropped and the key is looked up as usual, so `Esc` cancels there.
 pub fn translate(seq: &mut KeySeq, mode: Mode, key: KeyInput) -> KeyOutcome {
     let key = normalize(key);
     if let Some(first) = seq.prefix.take() {
-        // The second key of a sequence: anything that completes nothing
-        // (Esc included) only clears the prefix.
-        if let (Mode::Normal, Key::Char(second), false, false) =
-            (mode, key.key, key.mods.ctrl, key.mods.alt)
-        {
-            let found = TABLE.iter().find_map(|row| match row.input {
-                Input::Seq(f, s) if row.mode == mode && f == first => row.complete(s, second),
-                _ => None,
-            });
-            if let Some(command) = found {
-                return KeyOutcome::Command(command);
+        if mode == Mode::Normal && key != KeyInput::ctrl('c') {
+            // The second key of a sequence: anything that completes nothing
+            // (Esc included) only clears the prefix.
+            if let (Key::Char(second), false, false) = (key.key, key.mods.ctrl, key.mods.alt) {
+                let found = TABLE.iter().find_map(|row| match row.input {
+                    Input::Seq(f, s) if row.mode == mode && f == first => row.complete(s, second),
+                    _ => None,
+                });
+                if let Some(command) = found {
+                    return KeyOutcome::Command(command);
+                }
             }
+            return KeyOutcome::Unbound;
         }
-        return KeyOutcome::Unbound;
     }
     for row in TABLE.iter().filter(|row| row.mode == mode) {
         match (row.input, &row.target) {
@@ -306,9 +316,10 @@ impl EditAction {
     }
 }
 
-/// A character key ignores Shift: its case already says it.
+/// A character key ignores Shift: its case already says it. So does
+/// `BackTab`, which is Shift-Tab already.
 fn normalize(mut key: KeyInput) -> KeyInput {
-    if matches!(key.key, Key::Char(_)) {
+    if matches!(key.key, Key::Char(_) | Key::BackTab) {
         key.mods.shift = false;
     }
     key
@@ -413,18 +424,22 @@ fn ch(c: char, label: &'static str, command: Command) -> Row {
     )
 }
 
-fn ctrl(c: char, label: &'static str, command: Command) -> Row {
+fn ctrl_in(mode: Mode, c: char, label: &'static str, command: Command) -> Row {
     let mods = Mods {
         ctrl: true,
         alt: false,
         shift: false,
     };
     row(
-        Mode::Normal,
+        mode,
         Input::Key(Key::Char(c), mods),
         label,
         Target::Command(command),
     )
+}
+
+fn ctrl(c: char, label: &'static str, command: Command) -> Row {
+    ctrl_in(Mode::Normal, c, label, command)
 }
 
 fn key(k: Key, label: &'static str, command: Command) -> Row {
@@ -467,6 +482,8 @@ fn text_mode_keys(mode: Mode) -> Vec<Row> {
             "Esc",
             Target::Command(Command::Cancel),
         ),
+        ctrl_in(mode, 'c', "Ctrl-c", Command::Cancel),
+        ctrl_in(mode, 'l', "Ctrl-l", Command::Redraw),
         edit(mode, Key::Enter, "Enter", EditAction::Submit),
         row(
             mode,
@@ -575,6 +592,8 @@ fn build_table() -> Vec<Row> {
             "Esc",
             Target::Command(Command::Cancel),
         ),
+        ctrl_in(Mode::Palette, 'c', "Ctrl-c", Command::Cancel),
+        ctrl_in(Mode::Palette, 'l', "Ctrl-l", Command::Redraw),
         edit(Mode::Palette, Key::Enter, "Enter", EditAction::Submit),
         edit(Mode::Palette, Key::Up, "Up", EditAction::SelectPrev),
         edit(Mode::Palette, Key::Down, "Down", EditAction::SelectNext),
