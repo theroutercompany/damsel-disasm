@@ -55,6 +55,8 @@ enum Mode {
     Default,
     Off,
     Require,
+    /// `DAMSEL_NAV_INDEX` set to a value that is not a mode.
+    Bogus,
 }
 
 impl Mode {
@@ -98,6 +100,7 @@ fn run(mode: Mode, args: &[&str]) -> Run {
         Mode::Default => command.env_remove(NAV_INDEX),
         Mode::Off => command.env(NAV_INDEX, "off"),
         Mode::Require => command.env(NAV_INDEX, "require"),
+        Mode::Bogus => command.env(NAV_INDEX, "bogus"),
     };
     let output = command.output().expect("run damsel-cli");
     Run {
@@ -315,7 +318,7 @@ fn loops() -> Project {
 
 /// The name of the function at `HOSTILE`: everything that can end a DOT
 /// string or a statement, or a line of text.
-const HOSTILE_NAME: &str = "_h\"q\\b\nc->d\u{1b}[0m;}";
+const HOSTILE_NAME: &str = "_h\"q\\b\nc->d\u{1b}[0m;}\r\t\u{2028}\u{202e}";
 const HOSTILE: usize = 1;
 
 /// `_victim` (at 0) is called by the function with the hostile name, and
@@ -1097,6 +1100,11 @@ fn callgraph_reports_an_unknown_root_and_bad_flags() {
 /// escapes `\"` and `\\` and no control character. Returns the labels,
 /// decoded, by node id.
 fn check_dot(text: &str) -> Vec<(String, String)> {
+    for ch in [
+        '\r', '\u{2028}', '\u{2029}', '\u{85}', '\u{202e}', '\u{feff}',
+    ] {
+        assert!(!text.contains(ch), "{ch:?} in {text:?}");
+    }
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.first(), Some(&"digraph callgraph {"), "{text}");
     assert_eq!(lines.last(), Some(&"}"), "{text}");
@@ -1238,7 +1246,13 @@ fn dot_survives_a_hostile_function_name() {
         .collect();
     assert!(names.contains(&HOSTILE_NAME), "{names:?}");
     let hostile_address = format!("{:#x}", address_of(HOSTILE));
-    let spelled = HOSTILE_NAME.replace('\n', "\\n").replace('\u{1b}', "\\x1b");
+    let spelled = HOSTILE_NAME
+        .replace('\n', "\\n")
+        .replace('\u{1b}', "\\x1b")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
+        .replace('\u{2028}', "\\u{2028}")
+        .replace('\u{202e}', "\\u{202e}");
     for mode in Mode::ALL {
         for direction in ["callers", "callees"] {
             let root = if direction == "callers" {
@@ -1288,8 +1302,9 @@ fn dot_survives_a_hostile_function_name() {
         ],
     );
     assert!(
-        dot.ok()
-            .contains("[label=\"_h\\\"q\\\\b\\\\nc->d\\\\x1b[0m;}\"];"),
+        dot.ok().contains(
+            "[label=\"_h\\\"q\\\\b\\\\nc->d\\\\x1b[0m;}\\\\r\\\\t\\\\u{2028}\\\\u{202e}\"];"
+        ),
         "{}",
         dot.stdout
     );
@@ -1316,7 +1331,10 @@ fn text_rows_escape_a_hostile_function_name() {
     for row in rows {
         let text = row.ok();
         assert!(!text.contains('\u{1b}'), "{text:?}");
-        assert!(text.contains("_h\"q\\\\b\\nc->d\\u{1b}[0m;}"), "{text:?}");
+        assert!(
+            text.contains("_h\"q\\\\b\\nc->d\\u{1b}[0m;}\\r\\t\\u{2028}\\u{202e}"),
+            "{text:?}"
+        );
         assert!(text.lines().all(|line| !line.is_empty()), "{text:?}");
     }
     // JSON carries the name itself.
@@ -1492,4 +1510,207 @@ fn depth_one_lists_every_caller_and_the_default_bound_applies_above_it() {
     let graph = graph.json();
     assert_eq!(graph["nodes"].as_array().map(Vec::len), Some(10_000));
     assert_eq!(graph["truncated"], true);
+}
+
+// ---------------------------------------------------------------------
+// Names for a terminal, unnamed functions, summary caps, held index
+// ---------------------------------------------------------------------
+
+/// A character a terminal acts on or that reorders or splits a line.
+fn is_terminal_hazard(ch: char) -> bool {
+    ch.is_control() && !matches!(ch, '\n') || matches!(ch, '\u{2028}' | '\u{2029}' | '\u{202e}')
+}
+
+/// The text of depth 1 holds no raw control or reordering character,
+/// whatever the function is called; JSON carries the name as it is.
+#[test]
+fn depth_one_text_escapes_names_and_json_keeps_them() {
+    let project = hostile();
+    let hostile_address = format!("{:#x}", address_of(HOSTILE));
+    for mode in [Mode::Default, Mode::Off] {
+        for (target, flag) in [
+            ("_victim", "--callers-of"),
+            (hostile_address.as_str(), "--callers-of"),
+            ("_boss", "--callees-of"),
+        ] {
+            let text = project.text(mode, "query", &[flag, target]);
+            let text = text.ok();
+            assert!(!text.chars().any(is_terminal_hazard), "{text:?}");
+            assert!(text.contains("_h\"q\\\\b\\nc->d"), "{text:?}");
+            assert!(text.contains("\\u{1b}[0m;}\\r\\t"), "{text:?}");
+        }
+        let json = project
+            .json(mode, "query", &["--callers-of", "_victim"])
+            .json();
+        assert_eq!(json["callers"][0]["name"], HOSTILE_NAME, "{mode:?}");
+        let json = project
+            .json(mode, "query", &["--callers-of", &hostile_address])
+            .json();
+        assert_eq!(json["function"], HOSTILE_NAME, "{mode:?}");
+    }
+    // The cut line and the empty case stay plain lines as well.
+    let cut = project.text(
+        Mode::Default,
+        "query",
+        &["--callers-of", &hostile_address, "--max-nodes", "1"],
+    );
+    assert!(!cut.ok().chars().any(is_terminal_hazard), "{cut:?}");
+}
+
+/// `_caller` calls a function that has no symbol: it prints as
+/// `sub_<hex>` in lower case, in every output.
+#[test]
+fn an_unnamed_function_prints_as_sub_and_lower_case_hex() {
+    // Instruction 3 is at 0x10000100c: its hex holds a letter.
+    let words = [bl(0, 3), RET, RET, RET];
+    let project = Project::of_bytes(
+        "unnamed",
+        &macho_with_text(&words, &[("_caller", address_of(0))]),
+    );
+    for mode in Mode::ALL {
+        let flat = project.text(mode, "query", &["--callees-of", "_caller"]);
+        assert_eq!(
+            flat.ok(),
+            "callees of _caller (0x100001000): 1\n  0x10000100c  sub_10000100c\n",
+            "{mode:?}"
+        );
+        let graph = project.text(mode, "callgraph", &["--root", "_caller"]);
+        assert_eq!(
+            graph.ok(),
+            "0x100001000  _caller -> 0x10000100c  sub_10000100c\n",
+            "{mode:?}"
+        );
+        let json = project
+            .json(mode, "query", &["--callees-of", "_caller", "--depth", "2"])
+            .json();
+        assert_eq!(
+            json["tree"]["children"][0]["name"], "sub_10000100c",
+            "{mode:?}"
+        );
+        let up = project.text(mode, "query", &["--callers-of", "0x10000100c"]);
+        assert_eq!(
+            up.ok(),
+            "callers of sub_10000100c (0x10000100c): 1\n  0x100001000  _caller\n",
+            "{mode:?}"
+        );
+    }
+}
+
+/// A function with more callers than the cap: nine thousand nine hundred
+/// ninety-nine rows (the root counts as a node), a marker row and the
+/// JSON member.
+#[test]
+fn summary_of_a_function_with_more_callers_than_the_cap() {
+    let project = crowd();
+    for mode in [Mode::Default, Mode::Off] {
+        let json = project
+            .json(mode, "summary", &["--function", "_leaf"])
+            .json();
+        assert_eq!(
+            json["summary"]["callers"].as_array().map(Vec::len),
+            Some(9_999),
+            "{mode:?}"
+        );
+        assert_eq!(json["summary"]["callers_truncated"], true, "{mode:?}");
+        let text = project.text(mode, "summary", &["--function", "_leaf"]);
+        let text = text.ok();
+        let rows = text
+            .lines()
+            .filter(|line| line.starts_with("  caller  0x"))
+            .count();
+        assert_eq!(rows, 9_999, "{mode:?}");
+        assert_eq!(
+            text.lines().last(),
+            Some("  caller  ... more callers than the list holds"),
+            "{mode:?}"
+        );
+    }
+    // A function below the cap has no member and no marker.
+    let few = loops();
+    let json = few
+        .json(Mode::Default, "summary", &["--function", "_leaf"])
+        .json();
+    assert!(json["summary"].get("callers_truncated").is_none());
+}
+
+/// The index of `project_dir` held by another connection, as a process
+/// that is stopped in the middle of a build holds it.
+fn hold_index(project_dir: &Path) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(project_dir.join("nav.db")).expect("open index");
+    conn.execute_batch(
+        "PRAGMA locking_mode = EXCLUSIVE;
+         BEGIN EXCLUSIVE;
+         SELECT count(*) FROM sqlite_master;",
+    )
+    .expect("hold index");
+    conn
+}
+
+/// With `require` and an index that another process holds, the commands
+/// that read it fail with `store_error`; the facts answer in `auto`.
+#[test]
+fn require_with_a_held_index_is_a_store_error() {
+    let project = loops();
+    let expected: Vec<Run> = [
+        vec!["query", "--callers-of", "_leaf", "--depth", "2"],
+        vec!["callgraph", "--root", "_top"],
+        vec!["summary", "--function", "_leaf"],
+    ]
+    .iter()
+    .map(|command| {
+        let (name, rest) = command.split_first().expect("command");
+        project.json(Mode::Off, name, rest)
+    })
+    .collect();
+    let _held = hold_index(&project.dir);
+    let commands: [&[&str]; 3] = [
+        &["query", "--callers-of", "_leaf", "--depth", "2"],
+        &["callgraph", "--root", "_top"],
+        &["summary", "--function", "_leaf"],
+    ];
+    for (command, facts) in commands.iter().zip(&expected) {
+        let (name, rest) = command.split_first().expect("command");
+        let failed = project.json(Mode::Require, name, rest);
+        assert_eq!(failed.error()["code"], "store_error", "{command:?}");
+        // Without `require` the facts answer, with the bytes of `off`.
+        let auto = project.json(Mode::Default, name, rest);
+        assert_eq!(&auto, facts, "{command:?}");
+    }
+}
+
+/// `summary --markdown` prints no callers, so it does not read the index
+/// or the call edges: no index is built, a bad mode is not looked at, and
+/// a held index does not matter.
+#[test]
+fn summary_markdown_does_not_touch_the_index() {
+    let project = loops();
+    project.remove_index();
+    let markdown = project.text(
+        Mode::Default,
+        "summary",
+        &["--function", "_leaf", "--markdown"],
+    );
+    assert!(!markdown.ok().is_empty(), "{markdown:?}");
+    assert!(!project.dir.join("nav.db").exists(), "an index was built");
+
+    let bogus = project.text(
+        Mode::Bogus,
+        "summary",
+        &["--function", "_leaf", "--markdown"],
+    );
+    assert_eq!(bogus, markdown);
+
+    // Build the index, hold it, and ask for `require`.
+    project.text(Mode::Default, "index", &[]).ok();
+    assert!(project.dir.join("nav.db").exists());
+    let _held = hold_index(&project.dir);
+    let required = project.text(
+        Mode::Require,
+        "summary",
+        &["--function", "_leaf", "--markdown"],
+    );
+    assert_eq!(required, markdown);
+    // The listing of callers does look at the mode.
+    let plain = project.json(Mode::Bogus, "summary", &["--function", "_leaf"]);
+    assert_eq!(plain.error()["code"], "invalid_args", "{plain:?}");
 }
