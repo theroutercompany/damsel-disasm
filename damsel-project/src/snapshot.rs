@@ -25,10 +25,7 @@ pub fn canonical_export(
     facts: &[AnalysisFact],
 ) -> Vec<u8> {
     let mut root = BTreeMap::new();
-    root.insert(
-        "schema_version".to_string(),
-        Value::from(EXPORT_SCHEMA_VERSION),
-    );
+    root.insert("schema_version".to_string(), Value::from(EXPORT_SCHEMA_VERSION));
     root.insert("project".to_string(), canonical_project(meta));
     root.insert("sources".to_string(), canonical_sources(sources));
     root.insert("facts".to_string(), canonical_facts(facts));
