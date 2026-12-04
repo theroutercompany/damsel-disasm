@@ -77,6 +77,11 @@ struct ProjectFunctionsPane: View {
         .onChange(of: store.functionFilterText) { _, _ in
             scheduleReload()
         }
+        .onAppear {
+            // A text typed just before the pane went away was not asked
+            // for. The request does not end with the pane.
+            Task { await store.resumeProjectFunctionsFilter() }
+        }
         .onDisappear {
             reloadTask?.cancel()
             reloadTask = nil
@@ -92,7 +97,9 @@ struct ProjectFunctionsPane: View {
             guard !Task.isCancelled else {
                 return
             }
-            await store.loadProjectFunctions()
+            // The request, once made, does not end with the pane: a
+            // request that is given up fails the list.
+            Task { await store.loadProjectFunctions() }
         }
     }
 }

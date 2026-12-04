@@ -5,9 +5,12 @@ import SwiftUI
 /// it is made.
 public struct SettingsView: View {
     @ObservedObject private var preferences: PreferenceStore
+    /// The shortcuts of the commands (MAC-F22).
+    private let keymap: KeymapStore
 
-    public init(preferences: PreferenceStore) {
+    public init(preferences: PreferenceStore, keymap: KeymapStore) {
         self.preferences = preferences
+        self.keymap = keymap
     }
 
     public var body: some View {
@@ -67,6 +70,10 @@ public struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+
+                followSection
+
+                KeymapSettingsView(keymap: keymap)
             }
             .formStyle(.grouped)
 
@@ -80,7 +87,7 @@ public struct SettingsView: View {
             .padding(.bottom, 16)
         }
         // The form scrolls if its rows need more room than this.
-        .frame(width: 460, height: 560)
+        .frame(width: 520, height: 620)
     }
 
     private var fontSizeBinding: Binding<Int> {
@@ -122,6 +129,26 @@ public struct SettingsView: View {
         Binding(
             get: { preferences.defaultDecodeLimit },
             set: { preferences.setDefaultDecodeLimit($0) }
+        )
+    }
+}
+
+// MARK: - Follow the selection (MAC-F08)
+
+extension SettingsView {
+    private var followSection: some View {
+        Section("Pseudocode and graph") {
+            Toggle("Follow the selection", isOn: followsSelectionBinding)
+            Text("The pseudocode and the graph on screen load the function of the selected instruction.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var followsSelectionBinding: Binding<Bool> {
+        Binding(
+            get: { preferences.followsSelection },
+            set: { preferences.setFollowsSelection($0) }
         )
     }
 }

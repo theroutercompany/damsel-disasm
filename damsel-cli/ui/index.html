@@ -32,8 +32,23 @@
 
               <div class="field-group" id="symbol-group" hidden>
                 <label for="symbol-input">Symbol</label>
-                <input id="symbol-input" list="symbol-suggestions" type="text" placeholder="_main">
-                <datalist id="symbol-suggestions"></datalist>
+                <div class="suggest-anchor">
+                  <input
+                    id="symbol-input"
+                    type="text"
+                    autocomplete="off"
+                    spellcheck="false"
+                    role="combobox"
+                    aria-autocomplete="list"
+                    aria-expanded="false"
+                    aria-controls="symbol-suggestions"
+                    placeholder="_main"
+                  >
+                  <div class="suggest-box is-floating" id="symbol-suggest" hidden>
+                    <ul class="suggest-list" id="symbol-suggestions" role="listbox" aria-label="Symbols that match, best first"></ul>
+                    <p class="suggest-count" id="symbol-count" role="status"></p>
+                  </div>
+                </div>
               </div>
 
               <div class="field-group" id="address-group" hidden>
@@ -104,6 +119,23 @@
               <ol class="recent-list" id="xref-list"></ol>
             </section>
 
+            <section class="pane-section calls-section" id="calls-section" aria-labelledby="calls-title" hidden>
+              <div class="section-head xref-head">
+                <p class="micro-label">Project</p>
+                <h2 id="calls-title">Calls</h2>
+                <button class="bookmark-remove calls-close" id="calls-close" type="button" title="Close the calls (Esc)" aria-label="Close the calls">×</button>
+              </div>
+              <p class="xref-target mono" id="calls-target"></p>
+              <div class="calls-tabs" role="tablist" aria-label="Direction of the calls">
+                <button class="tool-button" id="calls-callers" type="button" role="tab" aria-selected="true" aria-controls="calls-panel">Callers</button>
+                <button class="tool-button" id="calls-callees" type="button" role="tab" aria-selected="false" aria-controls="calls-panel" tabindex="-1">Callees</button>
+              </div>
+              <p class="xref-message" id="calls-message" role="status" aria-live="polite"></p>
+              <div id="calls-panel" role="tabpanel" aria-labelledby="calls-callers">
+                <ul class="calls-tree" id="calls-tree" role="tree" tabindex="0" aria-labelledby="calls-title"></ul>
+              </div>
+            </section>
+
             <section class="pane-section" id="bookmark-section" hidden>
               <div class="section-head">
                 <p class="micro-label">Marked</p>
@@ -166,6 +198,24 @@
                 title="The strings of the project (s)"
                 hidden
               >Strings</button>
+              <button
+                class="tool-button"
+                id="calls-button"
+                type="button"
+                aria-pressed="false"
+                aria-controls="calls-section"
+                title="The callers and callees of the function of the selected row (k)"
+                hidden
+              >Calls</button>
+              <button
+                class="tool-button"
+                id="palette-button"
+                type="button"
+                aria-haspopup="dialog"
+                aria-expanded="false"
+                aria-controls="palette-overlay"
+                title="Find a command, a place or a name (Ctrl+K or Cmd+K)"
+              >Commands</button>
               <button
                 class="tool-button"
                 id="settings-button"
@@ -316,10 +366,16 @@
           type="text"
           autocomplete="off"
           spellcheck="false"
-          list="goto-suggestions"
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded="false"
+          aria-controls="goto-suggestions"
           placeholder="0x100000460, _main, _main+0x24, __text:0x40"
         >
-        <datalist id="goto-suggestions"></datalist>
+        <div class="suggest-box" id="goto-suggest" hidden>
+          <ul class="suggest-list" id="goto-suggestions" role="listbox" aria-label="Symbols that match, best first"></ul>
+          <p class="suggest-count" id="goto-count" role="status"></p>
+        </div>
         <p class="goto-message" id="goto-message" role="alert"></p>
       </form>
     </div>
@@ -331,6 +387,24 @@
       </form>
     </div>
     <div class="copy-menu" id="copy-menu" role="menu" aria-label="Copy from the selected row" hidden></div>
+    <div class="palette-overlay" id="palette-overlay" hidden>
+      <div class="palette-panel" id="palette-panel" role="dialog" aria-modal="true" aria-label="Command palette">
+        <input
+          id="palette-input"
+          type="text"
+          autocomplete="off"
+          spellcheck="false"
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded="false"
+          aria-controls="palette-list"
+          aria-label="Find a command, a bookmark, a recent place or a name"
+          placeholder="Type a command, a place or a name"
+        >
+        <ul class="palette-list" id="palette-list" role="listbox" aria-label="Results"></ul>
+        <p class="palette-status" id="palette-status" role="status"></p>
+      </div>
+    </div>
     <div
       class="shortcut-overlay"
       id="shortcut-overlay"

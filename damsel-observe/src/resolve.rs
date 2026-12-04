@@ -64,7 +64,7 @@ pub fn region_containing(regions: &[MemoryRegion], address: u64) -> Option<&Memo
     regions[index].contains(address).then(|| &regions[index])
 }
 
-fn same_file(a: &MemoryRegion, b: &MemoryRegion) -> bool {
+pub(crate) fn same_file(a: &MemoryRegion, b: &MemoryRegion) -> bool {
     a.inode == b.inode && a.device == b.device && a.backing == b.backing && a.deleted == b.deleted
 }
 
@@ -118,7 +118,102 @@ fn fit(
 /// Most segments with file bytes that a table may have. Real files
 /// have a handful. Placing the segments costs time that grows with the
 /// square of their number, so a crafted table is refused instead.
-const MAX_SEGMENTS: usize = 1024;
+pub(crate) const MAX_SEGMENTS: usize = 1024;
+
+/// The segments of `layout` that have bytes in the file, refused when
+/// there are none or too many.
+fn placed_segments(layout: &ModuleLayout) -> Result<Vec<&LoadSegment>, ResolveError> {
+    let segments: Vec<&LoadSegment> = layout
+        .segments
+        .iter()
+        .filter(|segment| segment.file_size > 0)
+        .collect();
+    if segments.is_empty() {
+        return Err(ResolveError::NoLoadSegments);
+    }
+    if segments.len() > MAX_SEGMENTS {
+        return Err(ResolveError::TooManySegments {
+            count: segments.len(),
+        });
+    }
+    Ok(segments)
+}
+
+/// Why a mapping gives no load bias.
+enum NoBias {
+    /// No bias places the segments on mappings of the file.
+    NoFit,
+    /// Several do, and the permissions do not single one out.
+    Ambiguous,
+}
+
+/// Load bias of the instance of the image that `region` is a mapping
+/// of, by the rule `resolve` documents.
+fn bias_at(
+    regions: &[MemoryRegion],
+    region: &MemoryRegion,
+    segments: &[&LoadSegment],
+) -> Result<u64, NoBias> {
+    // Runtime address the start of the file would have if this mapping
+    // went on down to file offset 0. Modular arithmetic: a bias may
+    // wrap for unusual link addresses.
+    let file_start = region.start.wrapping_sub(region.offset);
+    let mut candidates: Vec<u64> = segments
+        .iter()
+        .map(|segment| {
+            file_start
+                .wrapping_add(segment.file_offset)
+                .wrapping_sub(segment.address)
+        })
+        .collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    let fits: Vec<(u64, bool)> = candidates
+        .into_iter()
+        .filter_map(|bias| Some((bias, fit(regions, region, segments, bias)?)))
+        .collect();
+    match fits.as_slice() {
+        [] => Err(NoBias::NoFit),
+        [(bias, _)] => Ok(*bias),
+        several => {
+            let mut agreeing = several
+                .iter()
+                .filter(|(_, permissions_agree)| *permissions_agree);
+            match (agreeing.next(), agreeing.next()) {
+                (Some((bias, _)), None) => Ok(*bias),
+                _ => Err(NoBias::Ambiguous),
+            }
+        }
+    }
+}
+
+/// Load bias of every instance of the file behind `of` that is loaded
+/// as an image, ascending. Empty when the file is mapped but not
+/// loaded (a program that reads its own file), when `layout` is not the
+/// segment table of that file, and for a region with no file or with a
+/// deleted file.
+///
+/// Every mapping of the file is asked for its bias by the rule of
+/// [`resolve`]. A mapping that is part of no instance, or that the rule
+/// cannot assign to one instance, adds nothing.
+pub fn load_biases(regions: &[MemoryRegion], of: &MemoryRegion, layout: &ModuleLayout) -> Vec<u64> {
+    if of.file_path().is_none() || of.deleted {
+        // As for `resolve`: memory without a file has no image, and the
+        // path of a deleted file may name another file by now.
+        return Vec::new();
+    }
+    let Ok(segments) = placed_segments(layout) else {
+        return Vec::new();
+    };
+    let mut biases: Vec<u64> = regions
+        .iter()
+        .filter(|region| same_file(region, of))
+        .filter_map(|region| bias_at(regions, region, &segments).ok())
+        .collect();
+    biases.sort_unstable();
+    biases.dedup();
+    biases
+}
 
 /// Static address of `address` in the file mapped there.
 ///
@@ -179,57 +274,20 @@ pub fn resolve(
             path: path.to_string(),
         });
     }
-    let segments: Vec<&LoadSegment> = layout
-        .segments
-        .iter()
-        .filter(|segment| segment.file_size > 0)
-        .collect();
-    if segments.is_empty() {
-        return Err(ResolveError::NoLoadSegments);
-    }
-    if segments.len() > MAX_SEGMENTS {
-        return Err(ResolveError::TooManySegments {
-            count: segments.len(),
-        });
-    }
-
-    // Runtime address the start of the file would have if this mapping
-    // went on down to file offset 0. Modular arithmetic: a bias may
-    // wrap for unusual link addresses.
-    let file_start = region.start.wrapping_sub(region.offset);
-    let mut candidates: Vec<u64> = segments
-        .iter()
-        .map(|segment| {
-            file_start
-                .wrapping_add(segment.file_offset)
-                .wrapping_sub(segment.address)
-        })
-        .collect();
-    candidates.sort_unstable();
-    candidates.dedup();
-    let fits: Vec<(u64, bool)> = candidates
-        .into_iter()
-        .filter_map(|bias| Some((bias, fit(regions, region, &segments, bias)?)))
-        .collect();
-    let load_bias = match fits.as_slice() {
-        [] => {
+    let segments = placed_segments(layout)?;
+    let load_bias = match bias_at(regions, region, &segments) {
+        Ok(bias) => bias,
+        Err(NoBias::NoFit) => {
             return Err(ResolveError::LayoutMismatch {
                 address,
                 path: path.to_string(),
             });
         }
-        [(bias, _)] => *bias,
-        several => {
-            let mut agreeing = several.iter().filter(|(_, permissions_agree)| *permissions_agree);
-            match (agreeing.next(), agreeing.next()) {
-                (Some((bias, _)), None) => *bias,
-                _ => {
-                    return Err(ResolveError::AmbiguousLayout {
-                        address,
-                        path: path.to_string(),
-                    });
-                }
-            }
+        Err(NoBias::Ambiguous) => {
+            return Err(ResolveError::AmbiguousLayout {
+                address,
+                path: path.to_string(),
+            });
         }
     };
 

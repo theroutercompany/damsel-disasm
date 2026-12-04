@@ -445,3 +445,12 @@ fn memory_expr_from(operand: &Operand) -> Option<IrExpr> {
         _ => None,
     }
 }
+
+/// Whether the loader marked `instruction` as holding a relocation field
+/// it did not apply (an object file): its operand there is a placeholder.
+pub(super) fn holds_unapplied_relocation(instruction: &damsel_core::DecodedInstruction) -> bool {
+    instruction.annotations.iter().any(|annotation| {
+        matches!(annotation, damsel_core::Annotation::Relocation { kind, .. }
+            if kind == damsel_core::UNAPPLIED_RELOCATION)
+    })
+}

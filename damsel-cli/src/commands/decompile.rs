@@ -129,6 +129,21 @@ pub(crate) fn decompile_project_function(
         .map(|(decompiled, _)| decompiled)
 }
 
+/// `decompile_project_function` for a function the server has sized
+/// itself: the `length` bytes at `start`, rendered as the function `name`.
+pub(crate) fn decompile_project_window(
+    image: &BinaryImage,
+    start: u64,
+    length: usize,
+    name: &str,
+) -> Result<DecompiledFunction, CliRunError> {
+    let request = disassembly_request(
+        damsel_core::DisassemblyTarget::Address(start),
+        damsel_core::DisassemblyLimit::Bytes(length),
+    );
+    lift_request(image, &request, name, None).map(|(decompiled, _)| decompiled)
+}
+
 /// A parsed steering assertion: register = value, optionally pinned at
 /// an instruction site (`x8@0x1004=0x1000`). Site-less assertions apply
 /// at the function entry.
@@ -977,9 +992,12 @@ fn handle_decompile_elf(
             "function bytes unreadable",
         ));
     };
-    let instructions = image
+    // The decoder and lift of the image's machine; calls to a function
+    // symbol, or to an object file's external slot, are named.
+    let mut instructions = image
         .decode(bytes, start)
         .map_err(|e| CliRunError::command("engine_error", e.to_string()))?;
+    image.target_names().annotate(&mut instructions);
     let function = match image.architecture {
         Architecture::Arm64 | Architecture::Arm64e => damsel_decomp::lift_arm64(&instructions),
         Architecture::X86_64 => damsel_decomp::lift_x86_64(&instructions),

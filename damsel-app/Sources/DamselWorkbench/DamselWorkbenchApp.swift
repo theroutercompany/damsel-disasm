@@ -19,6 +19,10 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     /// The one Settings window (MAC-F21). It is made when first shown.
     private var settingsWindowController: NSWindowController?
     private var appearanceObservation: AnyCancellable?
+    /// The menu item of each command, which takes the shortcut of the
+    /// keymap (MAC-F22).
+    private var commandMenuItems: [DamselCommandID: NSMenuItem] = [:]
+    private var keymapObservation: AnyCancellable?
     private var openedLaunchFile = false
     /// A file that Finder opened before the launch decided about the
     /// last session (MAC-F12).
@@ -47,6 +51,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
+        followKeymap()
         installNavigationGestureMonitor()
         followAppearancePreference()
         DispatchQueue.main.async { [weak self] in
@@ -111,6 +116,9 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         }
         if commandID == .toggleSymbolLabels {
             menuItem.state = store.showsSymbolLabels ? .on : .off
+        }
+        if commandID == .followSelection {
+            menuItem.state = store.preferences.followsSelection ? .on : .off
         }
         if let editor = activeTextEditor, commandID == .undoAnnotation || commandID == .redoAnnotation {
             // The item acts on the text that is being typed.
@@ -500,7 +508,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
 
     private func makeSettingsWindowController() -> NSWindowController {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 560),
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 620),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -509,7 +517,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         window.isReleasedWhenClosed = false
         // The window takes the size of its content.
         window.contentViewController = NSHostingController(
-            rootView: SettingsView(preferences: store.preferences)
+            rootView: SettingsView(preferences: store.preferences, keymap: store.keymap)
         )
         window.center()
         return NSWindowController(window: window)
@@ -673,6 +681,9 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(.separator())
         menu.addItem(commandMenuItem(.togglePseudocodeSplit, action: #selector(togglePseudocodeSplit(_:))))
         menu.addItem(commandMenuItem(.toggleSymbolLabels, action: #selector(toggleSymbolLabels(_:))))
+        menu.addItem(commandMenuItem(.followSelection, action: #selector(toggleFollowSelection(_:))))
+        menu.addItem(.separator())
+        menu.addItem(commandMenuItem(.showStrings, action: #selector(showStrings(_:))))
         return menu
     }
 
@@ -707,6 +718,17 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(commandMenuItem(.showReferences, action: #selector(showReferences(_:))))
         menu.addItem(commandMenuItem(.nextReference, action: #selector(nextReference(_:))))
         menu.addItem(commandMenuItem(.previousReference, action: #selector(previousReference(_:))))
+        menu.addItem(commandMenuItem(.stringXrefs, action: #selector(showStringXrefs(_:))))
+        menu.addItem(.separator())
+        for commandID in [
+            DamselCommandID.graphSuccessorBlock,
+            .graphPredecessorBlock,
+            .graphNextBlockInLayer,
+            .graphPreviousBlockInLayer,
+        ] {
+            menu.addItem(commandMenuItem(commandID, action: #selector(moveGraphBlockSelection(_:))))
+        }
+        menu.addItem(commandMenuItem(.goToGraphBlock, action: #selector(goToGraphBlock(_:))))
         return menu
     }
 
@@ -717,7 +739,9 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     private func commandMenuItem(_ commandID: DamselCommandID, action: Selector) -> NSMenuItem {
-        let descriptor = DamselCommandRegistry.descriptor(for: commandID)
+        // The shortcut of the keymap, which is the default of the
+        // registry unless the user chose another one (MAC-F22).
+        let descriptor = store.keymap.descriptor(for: commandID)
         let item = NSMenuItem(
             title: descriptor.title,
             action: action,
@@ -726,6 +750,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         item.keyEquivalentModifierMask = descriptor.shortcut?.appKitModifierFlags ?? []
         item.target = self
         item.representedObject = commandID.rawValue
+        commandMenuItems[commandID] = item
         return item
     }
 
@@ -835,6 +860,85 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
             y: visibleFrame.midY - frame.height / 2
         )
         window.setFrameOrigin(origin)
+    }
+}
+
+// MARK: - Follow the selection and graph blocks (MAC-F08, MAC-F09)
+
+extension DamselWorkbenchApplication {
+    @objc private func toggleFollowSelection(_ sender: Any?) {
+        store.toggleFollowSelection()
+    }
+
+    @objc private func moveGraphBlockSelection(_ sender: NSMenuItem) {
+        guard let rawCommandID = sender.representedObject as? String,
+              let commandID = DamselCommandID(rawValue: rawCommandID),
+              let move = WorkbenchStore.graphMove(for: commandID),
+              store.commandAvailability(for: commandID).isEnabled
+        else {
+            NSSound.beep()
+            return
+        }
+        store.moveGraphSelection(move)
+    }
+
+    @objc private func goToGraphBlock(_ sender: Any?) {
+        guard store.commandAvailability(for: .goToGraphBlock).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { _ = await store.openSelectedGraphBlock() }
+    }
+}
+
+// MARK: - Keymap (MAC-F22)
+
+extension DamselWorkbenchApplication {
+    /// The menu items of the commands take each new shortcut of the
+    /// keymap that Settings records.
+    private func followKeymap() {
+        guard keymapObservation == nil else {
+            return
+        }
+        // The publisher sends the keymap at once, then each new one.
+        keymapObservation = store.keymap.$current.sink { [weak self] keymap in
+            guard let self else {
+                return
+            }
+            // The keymap changes on the main thread.
+            MainActor.assumeIsolated {
+                self.applyKeymap(keymap)
+            }
+        }
+    }
+
+    private func applyKeymap(_ keymap: Keymap) {
+        for (commandID, item) in commandMenuItems {
+            let shortcut = keymap.shortcut(for: commandID)
+            item.keyEquivalent = shortcut?.keyEquivalent ?? ""
+            item.keyEquivalentModifierMask = shortcut?.appKitModifierFlags ?? []
+        }
+    }
+}
+
+// MARK: - Strings navigator (MAC-F27)
+
+extension DamselWorkbenchApplication {
+    @objc private func showStrings(_ sender: Any?) {
+        guard store.commandAvailability(for: .showStrings).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        openMainWindow()
+        Task { await store.showStrings() }
+    }
+
+    @objc private func showStringXrefs(_ sender: Any?) {
+        guard store.commandAvailability(for: .stringXrefs).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.showReferencesToSelectedString() }
     }
 }
 

@@ -35,6 +35,8 @@
 //! reader.
 
 mod build;
+mod coverage;
+pub mod fuzzy;
 mod query;
 
 pub use query::{

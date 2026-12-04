@@ -6,6 +6,7 @@ public enum DamselPaletteEntry: Equatable, Identifiable, Sendable {
     case workbenchRoute(DamselWorkbenchRoutePaletteResult)
     case bookmark(DamselBookmarkPaletteResult)
     case recentRoute(DamselRecentRoutePaletteResult)
+    case symbol(DamselSymbolPaletteResult)
     case basicBlock(DamselBasicBlockPaletteResult)
     case analysisFact(DamselAnalysisFactPaletteResult)
     case instruction(DamselInstructionPaletteResult)
@@ -23,6 +24,8 @@ public enum DamselPaletteEntry: Equatable, Identifiable, Sendable {
             return "bookmark:\(DamselFormat.address(result.id))"
         case .recentRoute(let result):
             return "recent:\(result.id)"
+        case .symbol(let result):
+            return "symbol:\(result.id)"
         case .basicBlock(let result):
             return "block:\(result.id)"
         case .analysisFact(let result):
@@ -54,6 +57,14 @@ public enum DamselPaletteEntry: Equatable, Identifiable, Sendable {
         }
         return nil
     }
+
+    /// The name of a symbol row, nil for any other row (MAC-F02).
+    public var symbolName: String? {
+        if case .symbol(let result) = self {
+            return result.name
+        }
+        return nil
+    }
 }
 
 /// A bookmark as a palette row (MAC-F11).
@@ -75,10 +86,13 @@ public struct DamselBookmarkPaletteResult: Equatable, Identifiable, Sendable {
 
 public extension DamselCommandPalette {
     /// Every palette row for the query, in the order the palette shows
-    /// them: address, route, bookmarks, recent routes, blocks, analysis
-    /// facts, instructions, sections, commands.
+    /// them: address, route, bookmarks, recent routes, symbols, blocks,
+    /// analysis facts, instructions, sections, commands.
     ///
-    /// A query that starts with `:bm` lists bookmarks only.
+    /// A query that starts with `:bm` lists bookmarks only. `symbols`
+    /// are the names the server answered for the query (MAC-F02).
+    /// `commands` are the commands with the shortcuts of the keymap
+    /// (MAC-F22).
     static func entries(
         matching query: String,
         recentRoutes: [WorkbenchRoute],
@@ -87,6 +101,8 @@ public extension DamselCommandPalette {
         analysis: AnalysisPayload?,
         basicBlocks: [BasicBlockSummary]? = nil,
         bookmarks: [Bookmark] = [],
+        symbols: [String] = [],
+        commands: [DamselCommandDescriptor] = DamselCommandRegistry.all,
         availability: (DamselCommandID) -> DamselCommandAvailability
     ) -> [DamselPaletteEntry] {
         if bookmarkOnlyQuery(query) != nil {
@@ -101,12 +117,15 @@ public extension DamselCommandPalette {
         }
         entries += bookmarkResults(matching: query, bookmarks: bookmarks).map(DamselPaletteEntry.bookmark)
         entries += recentRouteResults(matching: query, routes: recentRoutes).map(DamselPaletteEntry.recentRoute)
+        entries += symbolResults(matching: query, symbols: symbols).map(DamselPaletteEntry.symbol)
         entries += basicBlockResults(matching: query, blocks: basicBlocks ?? analysis?.basicBlocks ?? [])
             .map(DamselPaletteEntry.basicBlock)
         entries += analysisFactResults(matching: query, analysis: analysis).map(DamselPaletteEntry.analysisFact)
         entries += instructionResults(matching: query, instructions: instructions).map(DamselPaletteEntry.instruction)
         entries += sectionResults(matching: query, sections: sections).map(DamselPaletteEntry.section)
-        entries += results(matching: query, availability: availability).map(DamselPaletteEntry.command)
+        // The commands carry the shortcuts of the keymap (MAC-F22).
+        entries += results(matching: query, descriptors: commands, availability: availability)
+            .map(DamselPaletteEntry.command)
         return entries
     }
 
@@ -216,7 +235,8 @@ public extension DamselCommandPalette {
     /// 2. An enabled command when the query is a command word
     ///    (`isCommandWordQuery`), so that `route` runs Copy Selected Route
     ///    and does not open a recent route.
-    /// 3. The first row that can run, in the order of `entries`.
+    /// 3. The first row that can run, in the order of `entries`. A
+    ///    symbol row comes before the rows of the listing (MAC-F02).
     static func defaultEntry(matching query: String, in entries: [DamselPaletteEntry]) -> DamselPaletteEntry? {
         for entry in entries {
             switch entry {

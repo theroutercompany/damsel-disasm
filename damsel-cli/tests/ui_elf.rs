@@ -795,33 +795,132 @@ fn unsupported_elf_is_refused() {
 /// `damsel analyze` takes an object file that is not linked (ET_REL), so
 /// the server serves the project made from one: `ui --project` starts, the
 /// image routes list its sections and the project routes answer.
+///
+/// The file is real compiler output (`fixtures/bin/elf-object-x86_64.o`,
+/// from `fixtures/src/elf-object.c`): `f` at `.text` + 0 and `h` at
+/// `.text` + 0xd, which calls `f` and the undefined `ext`. The loader lays
+/// `.text` out at 0x1000 and gives `ext` a slot after the sections, at
+/// 0x10b0; the calls are relocated to them.
 #[test]
 fn elf_object_file_project_is_served() {
-    let mut object_file = shared_object();
-    object_file[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
+    let object_file = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/bin/elf-object-x86_64.o"),
+    )
+    .expect("object file fixture");
     let scratch = Scratch::new("object");
-    let project = scratch.analyze("fake.o", &object_file);
+    let project = scratch.analyze("elf-object-x86_64.o", &object_file);
     let server = UiServer::spawn(&["--project".as_ref(), project.as_os_str()]);
 
     let (status, session) = server.get("/api/session");
     assert_eq!(status, 200, "{session}");
     let image = &session["project"]["image"];
     let image_id = image["imageId"].as_str().expect("image id");
+    assert_eq!(image["defaultSection"], ".text", "{image}");
+    assert_eq!(
+        image["sections"][0],
+        json!({
+            "name": ".text",
+            "shortName": ".text",
+            "segmentName": "",
+            "address": "0x1000",
+            "size": "0x31",
+            "executable": true,
+        }),
+        "{image}"
+    );
+
+    // `.text` lists with rows: `f`, then `h` with its two calls.
     let (status, section) = server.listing(image_id, "section", ".text", json!({}));
     assert_eq!(status, 200, "{section}");
     assert_eq!(section["target"], ".text");
-    assert_eq!(mnemonics(&section)[0], "push", "{section}");
+    assert_eq!(section["start_address"], "0x1000");
+    assert_eq!(section["end_address"], "0x1031");
+    assert_eq!(
+        mnemonics(&section),
+        [
+            "endbr64", "mov", "add", "ret", // f
+            "endbr64", "push", "push", "sub", "mov", "call", "mov", "mov", "call", "lea", "add",
+            "pop", "pop", "ret", // h
+        ],
+        "{section}"
+    );
+    let rows = section["instructions"].as_array().expect("rows");
+    assert_eq!(rows[0]["address"], "0x1000");
+    assert_eq!(rows[0]["labels"], json!(["f"]));
+    assert_eq!(rows[4]["address"], "0x100d");
+    assert_eq!(rows[4]["labels"], json!(["h"]));
+    for (row, target, name) in [(&rows[9], "0x1000", "f"), (&rows[12], "0x10b0", "ext")] {
+        assert_eq!(
+            row["references"],
+            json!([{ "type": "call", "target": target }]),
+            "{row}"
+        );
+        assert!(
+            row["annotations"].as_array().is_some_and(|annotations| {
+                annotations.iter().any(|annotation| {
+                    annotation["type"] == "target_symbol" && annotation["name"] == name
+                })
+            }),
+            "{row}"
+        );
+    }
 
     let id = encode_segment(&project.canonicalize().expect("project path"));
     let (status, functions) = server.get(&format!("/api/projects/{id}/functions"));
     assert_eq!(status, 200, "{functions}");
-    let (status, cfg) = server.get(&format!("/api/projects/{id}/cfg/exported_func"));
+    for (address, name) in [("0x1000", "f"), ("0x100d", "h")] {
+        assert!(
+            functions["functions"].as_array().is_some_and(|list| list
+                .iter()
+                .any(|function| { function["address"] == address && function["name"] == name })),
+            "{functions}"
+        );
+    }
+    let (status, cfg) = server.get(&format!("/api/projects/{id}/cfg/h"));
     assert_eq!(status, 200, "{cfg}");
+    assert_eq!(cfg["blocks"][0]["address"], "0x100d", "{cfg}");
     // An upload of an object file stays refused (`unsupported_elf_is_refused`);
     // an upload of these same bytes answers with the bound project's image.
-    let (status, body) = server.upload("fake.o", object_file);
+    let (status, body) = server.upload("elf-object-x86_64.o", object_file);
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["imageId"], image_id, "{body}");
+}
+
+/// An absolute symbol of an object file whose value equals an address of
+/// the layout labels no row and names no call target.
+#[test]
+fn elf_object_file_absolute_symbol_is_no_label() {
+    let mut object_file = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/bin/elf-object-x86_64.o"),
+    )
+    .expect("object file fixture");
+    // `.symtab` is at 0x120. Symbol 1 (`elf-object.c`, STT_FILE, SHN_ABS)
+    // becomes an untyped absolute symbol with the value 0x1000, where `f`
+    // is laid out.
+    let symbol = 0x120 + 24;
+    assert_eq!(object_file[symbol + 6..symbol + 8], 0xfff1u16.to_le_bytes());
+    object_file[symbol + 4] = 0;
+    object_file[symbol + 8..symbol + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+    let scratch = Scratch::new("object-absolute");
+    let project = scratch.analyze("absolute.o", &object_file);
+    let server = UiServer::spawn(&["--project".as_ref(), project.as_os_str()]);
+    let (status, session) = server.get("/api/session");
+    assert_eq!(status, 200, "{session}");
+    let image_id = session["project"]["image"]["imageId"]
+        .as_str()
+        .expect("image id");
+    let (status, section) = server.listing(image_id, "section", ".text", json!({}));
+    assert_eq!(status, 200, "{section}");
+    let rows = section["instructions"].as_array().expect("rows");
+    assert_eq!(rows[0]["labels"], json!(["f"]), "{}", rows[0]);
+    let names: Vec<&str> = rows[9]["annotations"]
+        .as_array()
+        .expect("annotations of the call to f")
+        .iter()
+        .filter(|annotation| annotation["type"] == "target_symbol")
+        .filter_map(|annotation| annotation["name"].as_str())
+        .collect();
+    assert_eq!(names, ["f"], "{}", rows[9]);
 }
 
 /// Where `elf_with_code` maps its code.
@@ -1501,4 +1600,424 @@ fn elf_project_callgraph_same_in_every_index_state() {
     assert!(status.success());
     assert!(index.is_file(), "`damsel index` builds the index");
     assert_eq!(answers(), indexed, "rebuilt index");
+}
+
+/// Names for the fuzzy symbol search: an exact match of `mlc`, a prefix
+/// match, a run after a word boundary in a name with a two-byte
+/// character, the scattered matches `malloc` and `memlocate_cache`, and
+/// a name that has no `m`.
+const FUZZY_NAMES: [&str; 6] = [
+    "memlocate_cache",
+    "calloc",
+    "malloc",
+    "café_mlc",
+    "mlc_init",
+    "mlc",
+];
+
+/// An x86_64 ELF with one `ret` per name, each a function.
+fn fuzzy_elf(names: &[&str]) -> Vec<u8> {
+    let code = vec![0xc3; names.len()];
+    let symbols: Vec<(&str, u64, u64)> = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (*name, CODE_BASE + index as u64, 1))
+        .collect();
+    elf_with_code(EM_X86_64, &code, &symbols)
+}
+
+/// The status of a GET, whatever the body is.
+fn status_of(server: &UiServer, path: &str) -> u16 {
+    server
+        .client()
+        .get(format!("{}{path}", server.base_url))
+        .send()
+        .expect("get request")
+        .status()
+        .as_u16()
+}
+
+/// The names, scores and ranges of a fuzzy answer, checked for shape:
+/// scores never go up, and on equal scores the shorter name comes first.
+fn fuzzy_rows(answer: &Value, member: &str) -> Vec<(String, i64, Value)> {
+    let rows: Vec<(String, i64, Value)> = answer[member]
+        .as_array()
+        .unwrap_or_else(|| panic!("`{member}` is a list: {answer}"))
+        .iter()
+        .map(|row| {
+            (
+                row["name"].as_str().expect("name").to_string(),
+                row["score"].as_i64().expect("an integer score"),
+                row["ranges"].clone(),
+            )
+        })
+        .collect();
+    for pair in rows.windows(2) {
+        let (left, right) = (&pair[0], &pair[1]);
+        assert!(
+            left.1 > right.1
+                || (left.1 == right.1 && left.0.chars().count() <= right.0.chars().count()),
+            "{} ({}) before {} ({})",
+            left.0,
+            left.1,
+            right.0,
+            right.1
+        );
+    }
+    assert_eq!(answer["count"], rows.len(), "{answer}");
+    // Every name was read: the cap on names read is far above these.
+    assert_eq!(answer["truncated"], false, "{answer}");
+    rows
+}
+
+/// The status and the body of a GET, as the bytes the server sent.
+fn get_text(server: &UiServer, path: &str) -> (u16, String) {
+    let response = server
+        .client()
+        .get(format!("{}{path}", server.base_url))
+        .send()
+        .expect("get request");
+    (
+        response.status().as_u16(),
+        response.text().expect("a text body"),
+    )
+}
+
+/// `symbols?mode=fuzzy` ranks names by a subsequence score: the exact
+/// name first, then the prefix, then a contiguous run after a boundary,
+/// then scattered matches with the shorter name first. The ranges are
+/// character (not byte) indices of the matched characters.
+#[test]
+fn elf_symbols_fuzzy_rank_and_ranges() {
+    let server = UiServer::spawn(&[]);
+    let (status, image) = server.upload("fuzzy.so", fuzzy_elf(&FUZZY_NAMES));
+    assert_eq!(status, 200, "{image}");
+    let image_id = image["imageId"].as_str().expect("image id");
+
+    let (status, answer) = server.get(&format!("/api/images/{image_id}/symbols?q=mlc&mode=fuzzy"));
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["mode"], "fuzzy", "{answer}");
+    let rows = fuzzy_rows(&answer, "symbols");
+    let names: Vec<&str> = rows.iter().map(|row| row.0.as_str()).collect();
+    assert_eq!(
+        names,
+        ["mlc", "mlc_init", "café_mlc", "malloc", "memlocate_cache"],
+        "{answer}"
+    );
+    assert_eq!(answer["total"], 5, "{answer}");
+    let ranges: Vec<&Value> = rows.iter().map(|row| &row.2).collect();
+    assert_eq!(
+        ranges,
+        [
+            &json!([[0, 3]]),
+            &json!([[0, 3]]),
+            // `é` is one character and two bytes: the run starts at
+            // character 5, byte 6.
+            &json!([[5, 8]]),
+            &json!([[0, 1], [2, 3], [5, 6]]),
+            &json!([[0, 1], [3, 4], [5, 6]]),
+        ],
+        "{answer}"
+    );
+    // An exact match outranks a prefix match, which outranks the rest.
+    assert!(rows[0].1 > rows[1].1 && rows[1].1 > rows[2].1, "{answer}");
+
+    // A percent-encoded upper-case `É` matches the `é` of the name.
+    let (status, answer) = server.get(&format!(
+        "/api/images/{image_id}/symbols?q=%C3%89M&mode=fuzzy"
+    ));
+    assert_eq!(status, 200, "{answer}");
+    let rows = fuzzy_rows(&answer, "symbols");
+    assert_eq!(rows.len(), 1, "{answer}");
+    assert_eq!(rows[0].0, "café_mlc");
+    assert_eq!(rows[0].2, json!([[3, 4], [5, 6]]));
+
+    // The default mode answers as before: names that contain the query,
+    // prefix matches first, then by lower-case name.
+    let (status, answer) = server.get(&format!("/api/images/{image_id}/symbols?q=mlc"));
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        answer,
+        json!({ "symbols": ["mlc", "mlc_init", "café_mlc"] })
+    );
+    let (status, explicit) = server.get(&format!(
+        "/api/images/{image_id}/symbols?q=mlc&mode=substring"
+    ));
+    assert_eq!(status, 200, "{explicit}");
+    assert_eq!(explicit, answer);
+}
+
+/// `limit` is 50 by default and at most 500 in fuzzy mode; an empty
+/// query has no results; a query over 128 characters, one that is not
+/// UTF-8, an unknown mode and a bad `limit` are refused with 400, never
+/// a 500.
+#[test]
+fn elf_symbols_fuzzy_limits_and_hostile_queries() {
+    let server = UiServer::spawn(&[]);
+    let names: Vec<String> = (0..600)
+        .map(|index| format!("sym_mlc_{index:04}"))
+        .collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (status, image) = server.upload("many.so", fuzzy_elf(&names));
+    assert_eq!(status, 200, "{image}");
+    let image_id = image["imageId"].as_str().expect("image id");
+    let route = |query: &str| format!("/api/images/{image_id}/symbols?{query}");
+
+    for (query, count) in [
+        ("q=mlc&mode=fuzzy", 50),
+        ("q=mlc&mode=fuzzy&limit=7", 7),
+        ("q=mlc&mode=fuzzy&limit=0", 1),
+        ("q=mlc&mode=fuzzy&limit=500", 500),
+        ("q=mlc&mode=fuzzy&limit=100000", 500),
+    ] {
+        let (status, answer) = server.get(&route(query));
+        assert_eq!(status, 200, "{query}: {answer}");
+        assert_eq!(fuzzy_rows(&answer, "symbols").len(), count, "{query}");
+        assert_eq!(answer["total"], 600, "{query}");
+    }
+    // Equal scores: shorter names first, then by name.
+    let (_, answer) = server.get(&route("q=mlc&mode=fuzzy&limit=3"));
+    let names: Vec<String> = fuzzy_rows(&answer, "symbols")
+        .into_iter()
+        .map(|row| row.0)
+        .collect();
+    assert_eq!(names, ["sym_mlc_0000", "sym_mlc_0001", "sym_mlc_0002"]);
+
+    let longest = "a".repeat(128);
+    for query in [
+        "q=&mode=fuzzy".to_string(),
+        "mode=fuzzy".to_string(),
+        "q=%20%20&mode=fuzzy".to_string(),
+        "q=%00&mode=fuzzy".to_string(),
+        "q=%25&mode=fuzzy".to_string(),
+        format!("q={longest}&mode=fuzzy"),
+    ] {
+        let (status, answer) = server.get(&route(&query));
+        assert_eq!(status, 200, "{query}: {answer}");
+        assert_eq!(answer["symbols"], json!([]), "{query}: {answer}");
+    }
+    let started = Instant::now();
+    for query in [
+        format!("q={longest}a&mode=fuzzy"),
+        format!("q={}&mode=fuzzy", "m".repeat(20_000)),
+        "q=mlc&mode=bogus".to_string(),
+        // Bytes that are not UTF-8: a lone byte, a cut sequence, and one
+        // in a parameter the route does not read.
+        "q=%FF&mode=fuzzy".to_string(),
+        "q=ml%C3&mode=fuzzy".to_string(),
+        "q=mlc&mode=fuzzy&other=%FF".to_string(),
+    ] {
+        let (status, answer) = server.get(&route(&query));
+        assert_eq!(status, 400, "{query}: {answer}");
+        assert_eq!(answer["code"], "invalid_args", "{query}: {answer}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(
+        status_of(&server, &route("q=mlc&mode=fuzzy&limit=many")),
+        400
+    );
+    // The default mode still reads such a query as U+FFFD, which no name
+    // has.
+    let (status, body) = get_text(&server, &route("q=%FF"));
+    assert_eq!((status, body.as_str()), (200, r#"{"symbols":[]}"#));
+}
+
+/// The ranges count Unicode scalar values: not bytes and not UTF-16 code
+/// units. `𝔵` (U+1D535) is one scalar value, two UTF-16 units and four
+/// bytes; `日` and `本` are one scalar value and three bytes each.
+#[test]
+fn elf_symbols_fuzzy_ranges_count_scalar_values() {
+    let server = UiServer::spawn(&[]);
+    let (status, image) = server.upload("wide.so", fuzzy_elf(&["日本_mlc", "𝔵_mlc", "𝔵m𝔵lc"]));
+    assert_eq!(status, 200, "{image}");
+    let image_id = image["imageId"].as_str().expect("image id");
+    let (status, answer) = server.get(&format!("/api/images/{image_id}/symbols?q=mlc&mode=fuzzy"));
+    assert_eq!(status, 200, "{answer}");
+    let rows: Vec<(String, Value)> = fuzzy_rows(&answer, "symbols")
+        .into_iter()
+        .map(|row| (row.0, row.2))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            // UTF-16 units would give [3, 6], bytes [5, 8].
+            ("𝔵_mlc".to_string(), json!([[2, 5]])),
+            ("日本_mlc".to_string(), json!([[3, 6]])),
+            ("𝔵m𝔵lc".to_string(), json!([[1, 2], [3, 5]])),
+        ],
+        "{answer}"
+    );
+    // A query character outside the BMP matches, percent-encoded.
+    let (status, answer) = server.get(&format!(
+        "/api/images/{image_id}/symbols?q=%F0%9D%94%B5_&mode=fuzzy"
+    ));
+    assert_eq!(status, 200, "{answer}");
+    let rows = fuzzy_rows(&answer, "symbols");
+    assert_eq!(rows.len(), 1, "{answer}");
+    assert_eq!(rows[0].0, "𝔵_mlc", "{answer}");
+    assert_eq!(rows[0].2, json!([[0, 2]]), "{answer}");
+}
+
+/// Without `mode=fuzzy` both routes send the bytes they sent before the
+/// mode existed: the same members in the same order, no `mode`, no
+/// scores. `mode=substring` names the default.
+#[test]
+fn elf_default_search_bytes_unchanged_by_fuzzy_mode() {
+    let scratch = Scratch::new("fuzzy-default");
+    let bytes = fuzzy_elf(&FUZZY_NAMES);
+    let project = scratch.analyze("fuzzy.so", &bytes);
+    let server = UiServer::spawn(&[]);
+    let (status, image) = server.upload("fuzzy.so", bytes);
+    assert_eq!(status, 200, "{image}");
+    let image_id = image["imageId"].as_str().expect("image id");
+    let id = encode_segment(&project.canonicalize().expect("project path"));
+
+    let symbols = r#"{"symbols":["mlc","mlc_init","café_mlc"]}"#;
+    let search = concat!(
+        r#"{"count":3,"results":["#,
+        r#"{"address":"0x10003","kind":"function","name":"café_mlc"},"#,
+        r#"{"address":"0x10004","kind":"function","name":"mlc_init"},"#,
+        r#"{"address":"0x10005","kind":"function","name":"mlc"}]}"#,
+    );
+    for (path, expected) in [
+        (format!("/api/images/{image_id}/symbols?q=mlc"), symbols),
+        (
+            format!("/api/images/{image_id}/symbols?q=mlc&mode=substring"),
+            symbols,
+        ),
+        (
+            format!("/api/images/{image_id}/symbols?q=MLC&limit=2"),
+            r#"{"symbols":["mlc","mlc_init"]}"#,
+        ),
+        (
+            format!("/api/images/{image_id}/symbols?q="),
+            r#"{"symbols":[]}"#,
+        ),
+        (format!("/api/projects/{id}/search?q=mlc"), search),
+        (
+            format!("/api/projects/{id}/search?q=mlc&mode=substring"),
+            search,
+        ),
+        (
+            format!("/api/projects/{id}/search?q=mlc&limit=many"),
+            search,
+        ),
+        (
+            format!("/api/projects/{id}/search?q=%FF"),
+            r#"{"count":0,"results":[]}"#,
+        ),
+    ] {
+        let (status, body) = get_text(&server, &path);
+        assert_eq!((status, body.as_str()), (200, expected), "{path}");
+    }
+}
+
+/// The project search route in fuzzy mode: the functions of an ELF
+/// project ranked like the image route ranks them, with their addresses,
+/// and the same answer with the index `analyze` built, with no index
+/// (the route does not create one) and with the one `damsel index`
+/// builds. The default mode answers as before.
+#[test]
+fn elf_project_fuzzy_search_same_in_every_index_state() {
+    let scratch = Scratch::new("fuzzy-search");
+    let project = scratch.analyze("fuzzy.so", &fuzzy_elf(&FUZZY_NAMES));
+    let server = UiServer::spawn(&[]);
+    let id = encode_segment(&project.canonicalize().expect("project path"));
+    let answers = || {
+        [
+            "q=mlc&mode=fuzzy",
+            "q=%C3%89M&mode=fuzzy",
+            "q=lc&mode=fuzzy&limit=2",
+            "q=mlc",
+        ]
+        .map(|query| {
+            let (status, answer) = server.get(&format!("/api/projects/{id}/search?{query}"));
+            assert_eq!(status, 200, "{query}: {answer}");
+            answer
+        })
+    };
+    let index = project.join("nav.db");
+    assert!(index.is_file(), "analyze builds the index");
+    let indexed = answers();
+
+    let rows = fuzzy_rows(&indexed[0], "results");
+    let functions: Vec<(&str, &str, &Value)> = indexed[0]["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .filter(|row| row["kind"] == "function")
+        .map(|row| {
+            (
+                row["name"].as_str().expect("name"),
+                row["address"].as_str().expect("a function has an address"),
+                &row["ranges"],
+            )
+        })
+        .collect();
+    assert_eq!(
+        functions,
+        [
+            ("mlc", "0x10005", &json!([[0, 3]])),
+            ("mlc_init", "0x10004", &json!([[0, 3]])),
+            ("café_mlc", "0x10003", &json!([[5, 8]])),
+            ("malloc", "0x10002", &json!([[0, 1], [2, 3], [5, 6]])),
+            (
+                "memlocate_cache",
+                "0x10000",
+                &json!([[0, 1], [3, 4], [5, 6]])
+            ),
+        ],
+        "{}",
+        indexed[0]
+    );
+    assert!(rows.iter().all(|row| row.0 != "calloc"));
+    assert_eq!(indexed[0]["mode"], "fuzzy");
+    assert_eq!(indexed[1]["results"][0]["name"], "café_mlc");
+    assert_eq!(indexed[1]["results"][0]["ranges"], json!([[3, 4], [5, 6]]));
+    assert_eq!(fuzzy_rows(&indexed[2], "results").len(), 2);
+    // The default mode: function names that contain the query, as before.
+    assert_eq!(
+        indexed[3],
+        json!({
+            "results": [
+                { "kind": "function", "name": "café_mlc", "address": "0x10003" },
+                { "kind": "function", "name": "mlc_init", "address": "0x10004" },
+                { "kind": "function", "name": "mlc", "address": "0x10005" },
+            ],
+            "count": 3,
+        })
+    );
+
+    for name in ["nav.db", "nav.db-wal", "nav.db-shm", "nav.db-journal"] {
+        let _ = std::fs::remove_file(project.join(name));
+    }
+    assert_eq!(answers(), indexed, "no index");
+    assert!(
+        !index.exists(),
+        "the search route does not create the index"
+    );
+    let status = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+        .arg("index")
+        .arg(scratch.0.join("fuzzy.so"))
+        .stdout(Stdio::null())
+        .status()
+        .expect("run index");
+    assert!(status.success());
+    assert!(index.is_file(), "`damsel index` builds the index");
+    assert_eq!(answers(), indexed, "rebuilt index");
+
+    // Hostile queries are refused or empty in the project route too.
+    for (query, expected) in [
+        (format!("q={}&mode=fuzzy", "a".repeat(129)), 400),
+        ("q=mlc&mode=bogus".to_string(), 400),
+        ("q=mlc&mode=fuzzy&limit=many".to_string(), 400),
+        ("q=%FF&mode=fuzzy".to_string(), 400),
+        ("q=&mode=fuzzy".to_string(), 200),
+        ("mode=fuzzy".to_string(), 200),
+    ] {
+        let path = format!("/api/projects/{id}/search?{query}");
+        assert_eq!(status_of(&server, &path), expected, "{query}");
+    }
+    let (_, empty) = server.get(&format!("/api/projects/{id}/search?q=&mode=fuzzy"));
+    assert_eq!(empty["results"], json!([]), "{empty}");
 }
