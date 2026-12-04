@@ -267,6 +267,8 @@ fn a_private_init_keeps_its_discriminator() {
         named.display,
         "main.Test.(in _PRIV_).init(x: Swift.Int) -> main.Test"
     );
+    // The same classification as when the C++ demangler read the name.
+    assert!(named.is_thunk);
 }
 
 /// Effects next to a sending result: the Swift demangler this reader was

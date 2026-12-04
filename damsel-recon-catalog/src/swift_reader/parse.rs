@@ -408,6 +408,17 @@ impl<'a> Demangler<'a> {
         if !self.parse_and_push_nodes()? {
             return Ok(None);
         }
+        // An unmangled suffix (`.1`) that follows function attributes sits above
+        // them on the stack, so the attribute loop below does not see them and
+        // the Swift demangler this code is ported from prints the attributes
+        // and the suffix in the wrong places (later Swift versions fixed it).
+        // That is not a reading to give: no reading.
+        if let [.., attr, suffix] = self.node_stack.as_slice()
+            && self.tree.kind(*suffix)? == Kind::Suffix
+            && is_function_attr(self.tree.kind(*attr)?)
+        {
+            return Err(Stop::Unsupported);
+        }
         let top_level = self.create_node(Kind::Global)?;
         let mut parent = top_level;
         while let Some(func_attr) = self.pop_node_if(is_function_attr)? {

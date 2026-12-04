@@ -694,7 +694,10 @@ impl<'t> Printer<'t> {
             Kind::ObjCBlock => self.print_convention_with_mangled_c_type(node, "block", depth)?,
             _ => return Err(Stop::Malformed),
         }
-        let arg_index = self.num_children(node)?.saturating_sub(2);
+        let arg_index = self
+            .num_children(node)?
+            .checked_sub(2)
+            .ok_or(Stop::Malformed)?;
         let mut start_index = 0usize;
         let mut is_sendable = false;
         let mut is_async = false;
@@ -740,6 +743,16 @@ impl<'t> Printer<'t> {
         }
         if kind_at(self, start_index)? == Kind::SendingResultFunctionType {
             has_sending_result = true;
+            start_index = inc_usize(start_index);
+        }
+        // The parser adds the annotations in one order and the C++ printer checks
+        // them in another (a sending result is checked last, and the printer
+        // does not step over it), so effects next to a sending result are dropped
+        // from the text, and so are other annotations that come after it. Later
+        // Swift versions changed both sides. The reader prints a type only when
+        // every annotation was consumed, and gives no reading otherwise.
+        if start_index != arg_index {
+            return Err(Stop::Unsupported);
         }
         match diff_kind {
             b'f' => self.w("@differentiable(_forward) ")?,
@@ -3666,7 +3679,9 @@ impl<'t> Printer<'t> {
         Ok({
             self.w("autodiff subset parameters thunk for ")?;
             let n = self.num_children(node)?;
-            if n < 4 {
+            // The Swift code decrements an unsigned index that wraps when there
+            // are fewer than five children: no reading for those.
+            if n < 5 {
                 return Err(Stop::Malformed);
             }
             let mut current_index = n.saturating_sub(1);
@@ -4028,9 +4043,9 @@ impl<'t> Printer<'t> {
                 as_prefix_context,
                 TypePrinting::FunctionStyle,
                 false,
-                "",
-                -1,
                 name,
+                -1,
+                "",
             )?
         })
     }
@@ -4046,9 +4061,9 @@ impl<'t> Printer<'t> {
                 as_prefix_context,
                 TypePrinting::FunctionStyle,
                 has_name,
-                "",
-                -1,
                 "init",
+                -1,
+                "",
             )?
         })
     }
@@ -4062,9 +4077,9 @@ impl<'t> Printer<'t> {
             as_prefix_context,
             TypePrinting::NoType,
             false,
-            "",
-            -1,
             "deinit",
+            -1,
+            "",
         )
     }
 
@@ -4084,9 +4099,9 @@ impl<'t> Printer<'t> {
                 as_prefix_context,
                 TypePrinting::NoType,
                 false,
-                "",
-                -1,
                 name,
+                -1,
+                "",
             )?
         })
     }
@@ -4100,9 +4115,9 @@ impl<'t> Printer<'t> {
             as_prefix_context,
             TypePrinting::NoType,
             false,
-            "",
-            -1,
             "__ivar_initializer",
+            -1,
+            "",
         )
     }
 
@@ -4115,9 +4130,9 @@ impl<'t> Printer<'t> {
             as_prefix_context,
             TypePrinting::NoType,
             false,
-            "",
-            -1,
             "__ivar_destroyer",
+            -1,
+            "",
         )
     }
 
