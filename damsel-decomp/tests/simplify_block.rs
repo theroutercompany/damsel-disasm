@@ -179,3 +179,125 @@ fn a_definition_is_removed_only_when_overwritten() {
         ]
     );
 }
+
+/// The reviewer's smallest case: a branch enters the block at its store.
+/// The store writes 7 on the path from `0x1008` and 5 on the path from
+/// the fall-through, so it reads `w0`.
+#[test]
+fn an_arm64_branch_into_a_block_stops_the_fold() {
+    // cmp w0,#2 ; b.lt 0x1010 ; mov w0,#7 ; b 0x1014 ;
+    // mov w0,#5 ; str w0,[sp,#12] ; mov w0,#0 ; ret
+    let pseudocode = arm64(&[
+        0x7100_081f,
+        0x5400_006b,
+        0x5280_00e0,
+        0x1400_0002,
+        0x5280_00a0,
+        0xb900_0fe0,
+        0x5280_0000,
+        RET,
+    ]);
+    let lines = body(&pseudocode);
+    assert!(
+        lines.contains(&("w0 = 0x5;".to_string(), vec![0x1010])),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&("*(uint32_t *)(sp + 0xc) = w0;".to_string(), vec![0x1014])),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&("w0 = 0x7;".to_string(), vec![0x1008])),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn an_x86_branch_into_a_block_stops_the_fold() {
+    // cmp edi,2 ; jl +7 ; mov eax,7 ; jmp +5 ; mov eax,5 ;
+    // mov [rsp+0xc],eax ; mov eax,0 ; ret
+    let pseudocode = x86(&[
+        0x83, 0xff, 0x02, 0x7c, 0x07, 0xb8, 0x07, 0, 0, 0, 0xeb, 0x05, 0xb8, 0x05, 0, 0, 0, 0x89,
+        0x44, 0x24, 0x0c, 0xb8, 0, 0, 0, 0, 0xc3,
+    ]);
+    let lines = body(&pseudocode);
+    let store = lines
+        .iter()
+        .find(|(text, _)| text.contains("= eax;") && text.contains("0xc"))
+        .unwrap_or_else(|| panic!("{lines:?}"));
+    assert_eq!(store.1, vec![0x1011], "{lines:?}");
+    assert!(
+        lines.contains(&("eax = 0x5;".to_string(), vec![0x100c])),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_function_with_an_indirect_branch_folds_nothing_across_instructions() {
+    // mov w0,#5 ; add w1,w0,#1 ; br x2
+    let pseudocode = arm64(&[0x5280_00a0, 0x1100_0401, 0xd61f_0040]);
+    assert_eq!(texts(&pseudocode), ["w0 = 0x5;", "w1 = (w0 + 0x1);"]);
+    // x86: mov eax,5 ; add ebx,eax ; jmp rcx
+    let pseudocode = x86(&[0xb8, 5, 0, 0, 0, 0x01, 0xc3, 0xff, 0xe1]);
+    assert_eq!(texts(&pseudocode), ["eax = 0x5;", "ebx = (ebx + eax);"]);
+}
+
+#[test]
+fn a_function_without_a_branch_into_it_still_folds() {
+    // The same shape with a direct branch to the instruction after: not
+    // an entry in the middle of anything that matters.
+    let pseudocode = arm64(&[0x5280_00a0, 0x1100_0401, RET]);
+    assert_eq!(texts(&pseudocode), ["w0 = 0x5;", "w1 = 0x6;"]);
+}
+
+#[test]
+fn a_type_bound_register_stays_in_an_address() {
+    use damsel_decomp::{StructFieldHint, TypeHints, lift_arm64, render_pseudocode_with_types};
+    // adrp x19,#0 ; ldr w8,[x19,#0x10] ; ret
+    let instructions =
+        damsel_core::decode_aarch64(&words(&[0x9000_0013, 0xb940_1268, RET]), 0x1000, None)
+            .unwrap();
+    let function = lift_arm64(&instructions);
+    let mut hints = TypeHints::new();
+    hints.bind(
+        "x19",
+        vec![StructFieldHint {
+            offset: 0x10,
+            field_name: "count".to_string(),
+        }],
+    );
+    let typed = render_pseudocode_with_types(&function, Some("f"), &hints);
+    let lines = body(&typed);
+    assert!(
+        lines.iter().any(|(text, _)| text.contains("count")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_32_bit_lea_address_is_computed_in_32_bits() {
+    // mov ecx,0xfffffff0 ; lea rax,[ecx+0x20] (address-size prefix)
+    let pseudocode = x86(&[
+        0xb9, 0xf0, 0xff, 0xff, 0xff, 0x67, 0x48, 0x8d, 0x41, 0x20, 0xc3,
+    ]);
+    let lines = texts(&pseudocode);
+    assert!(
+        !lines.iter().any(|line| line.contains("0x100000010")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"rax = 0x10;".to_string())
+            || lines.iter().any(|line| line.contains("unknown")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_signed_operator_keeps_its_operands_unless_the_whole_folds() {
+    // mov w1,#-1 (movn w1,#0) ; sdiv w0,w2,w1 ; ret
+    let lines = texts(&arm64(&[0x1280_0001, 0x1ac1_0c40, RET]));
+    assert_eq!(lines[1], "w0 = (w2 / w1);", "{lines:?}");
+    // mov w1,#33 ; asr w0,w2,w1 ; ret
+    let lines = texts(&arm64(&[0x5280_0421, 0x1ac1_2840, RET]));
+    assert_eq!(lines[1], "w0 = (w2 >> w1);", "{lines:?}");
+}
