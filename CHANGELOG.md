@@ -16,7 +16,9 @@ GitHub prerelease conventions:
   search matches the readable or the raw form. `--raw-names` keeps the
   raw output byte for byte. A name the demangler does not read, or one
   over 4096 bytes, keeps its raw name. Readable names in the navigation
-  index are tracked in #371.
+  index are tracked in #371. `inspect` shows the readable form of a C++
+  function name too: a `readable:` line in the text output, and
+  `display_name` in the JSON.
 - Pseudocode prints an Objective-C message send in bracket form:
   `[x0 title];`, `[x0 setName:x2 age:x3]; /* arguments as integer
   registers */`. It used to print the stub name with two fixed

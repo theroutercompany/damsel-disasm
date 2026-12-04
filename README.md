@@ -131,9 +131,9 @@ damsel functions fixtures/bin/swift-sample
 **C++ demangling** — Itanium C++ names (`_Z…`, and `__Z…` on Mach-O) display as readable names in the same places, and a search matches the readable or the raw form. `--raw-names` keeps the raw names:
 
 ```sh
-damsel functions fixtures/bin/cpp-sample
+damsel functions ./your-binary
   0x100001020  SkiaHelper::isVCLSkiaEnabled()
-damsel functions fixtures/bin/cpp-sample --raw-names
+damsel functions ./your-binary --raw-names
   0x100001020  _ZN10SkiaHelper16isVCLSkiaEnabledEv
 ```
 
