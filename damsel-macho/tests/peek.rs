@@ -455,6 +455,18 @@ fn crafted_thin_headers_read_nothing_wrong() {
     for (name, bytes) in &cases {
         check_crafted(name, bytes);
     }
+    // The check is not empty: some crafted files load and are served
+    // from their headers, and some are left to the loader.
+    let (mut served, mut loaded) = (0, 0);
+    for (_, bytes) in &cases {
+        let file = temp_file(bytes);
+        loaded += usize::from(load(&file.path).is_ok());
+        if let Ok(reader) = MachoStringReader::open(&file.path) {
+            served += usize::from(reader.reads_on_demand());
+        }
+    }
+    assert!(served > 5 && loaded > 5, "served {served}, loaded {loaded}");
+    assert!(served < cases.len(), "every crafted file was served");
 }
 
 #[test]
