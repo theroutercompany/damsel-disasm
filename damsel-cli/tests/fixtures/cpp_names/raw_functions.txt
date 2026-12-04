@@ -1,0 +1,25 @@
+functions: 24
+  0x100001000  _Z7GetpAppv                              [symbol_table                ] 0x100001000-0x100001008|stop=return
+  0x100001008  _Z11utf16ToUtf8PKtPi                     [symbol_table                ] 0x100001008-0x100001010|stop=return
+  0x100001010  _Z9SizeToStrB5cxx11d                     [symbol_table                ] 0x100001010-0x100001018|stop=return
+  0x100001018  _Z10copy_countILi4EEjPsPKsl              [symbol_table                ] 0x100001018-0x100001020|stop=return
+  0x100001020  _ZN10SkiaHelper16isVCLSkiaEnabledEv      [symbol_table                ] 0x100001020-0x100001028|stop=return
+  0x100001028  _ZN4DictC1EPKS_                          [symbol_table                ] 0x100001028-0x100001030|stop=return
+  0x100001030  _ZN3vcl4FontC1EOS0_                      [symbol_table                ] 0x100001030-0x100001038|stop=return
+  0x100001038  _ZN6JSInfoD1Ev                           [symbol_table                ] 0x100001038-0x100001040|stop=return
+  0x100001040  _ZN14EditTextObjectD2Ev                  [symbol_table                ] 0x100001040-0x100001048|stop=return
+  0x100001048  _ZN4llvm5APIntmmEv                       [symbol_table                ] 0x100001048-0x100001050|stop=return
+  0x100001050  _ZN4llvm4UsernwEm                        [symbol_table                ] 0x100001050-0x100001058|stop=return
+  0x100001058  _ZN4lldb7SBErrorptEv                     [symbol_table                ] 0x100001058-0x100001060|stop=return
+  0x100001060  _ZN4llvm5APIntlSERKS0_                   [symbol_table                ] 0x100001060-0x100001068|stop=return
+  0x100001068  _ZN15FLAGS_nofromenvMUlvE_4_FUNEv        [symbol_table                ] 0x100001068-0x100001070|stop=return
+  0x100001070  _ZTVN5clang4ento18SimpleFunctionCallE    [symbol_table                ] 0x100001070-0x100001078|stop=return
+  0x100001078  _ZTI4Menu                                [symbol_table                ] 0x100001078-0x100001080|stop=return
+  0x100001080  _ZGVNSt7collateIcE2idE                   [symbol_table                ] 0x100001080-0x100001088|stop=return
+  0x100001088  _ZNSt3__13cinE                           [symbol_table                ] 0x100001088-0x100001090|stop=return
+  0x100001090  _ZSt4findIPKccET_S2_S2_RKT0_             [symbol_table                ] 0x100001090-0x100001098|stop=return
+  0x100001098  _ZNSt3__18numpunctIwED0Ev                [symbol_table                ] 0x100001098-0x1000010a0|stop=return
+  0x1000010a0  __Z8openFilePKcS0_                       [symbol_table                ] 0x1000010a0-0x1000010a8|stop=return
+  0x1000010a8  _$s17DamselSwiftSample9publicAddyS2iF    [symbol_table                ] 0x1000010a8-0x1000010b0|stop=return
+  0x1000010b0  _main                                    [symbol_table                ] 0x1000010b0-0x1000010b8|stop=return
+  0x1000010b8  _helper                                  [symbol_table                ] 0x1000010b8-0x1000010c0|stop=return

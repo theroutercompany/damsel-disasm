@@ -318,7 +318,7 @@ pub(crate) struct SymbolsArgs {
     smart_case: bool,
     #[arg(
         long,
-        help = "Leave display_name out of JSON. Text and --name always use raw names; JSON demangles Swift names in process"
+        help = "Leave display_name out of JSON. Text and --name always use raw names; JSON demangles Swift and C++ names in process"
     )]
     raw_names: bool,
 }

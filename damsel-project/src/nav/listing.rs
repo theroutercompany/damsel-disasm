@@ -61,11 +61,7 @@ impl Nav {
                 address: address_of(row.get(0)?),
                 source_id: row.get(1)?,
                 name: name.map(str::to_string),
-                seeds: seeds
-                    .split(',')
-                    .filter(|seed| !seed.is_empty())
-                    .map(str::to_string)
-                    .collect(),
+                seeds: super::split_seeds(seeds),
             });
             if kept.len() == limit {
                 break;

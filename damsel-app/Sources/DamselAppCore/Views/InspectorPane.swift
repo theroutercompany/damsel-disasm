@@ -48,6 +48,13 @@ struct InspectorPane: View {
                 ProjectReferencesPane(store: store)
                     .frame(height: CGFloat(ProjectReferenceList.panelHeight(for: references)))
             }
+            if store.showsCallsPanel {
+                // The callers and the callees of the function that holds
+                // the selected instruction (issue 402).
+                Divider()
+                ProjectCallsPane(store: store)
+                    .frame(height: CGFloat(ProjectCallsPane.panelHeight))
+            }
         }
         .background(Color(nsColor: .underPageBackgroundColor))
         // The jump buttons read the store for their target previews.

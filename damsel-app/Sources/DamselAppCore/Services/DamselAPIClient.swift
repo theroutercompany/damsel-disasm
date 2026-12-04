@@ -34,6 +34,8 @@ protocol WorkbenchAPIClient: AnyObject {
     func projectXrefs(projectId: String, to address: UInt64) async throws -> [ProjectXref]
     /// One page of the strings of a project, in address order (MAC-F27).
     func projectStrings(projectId: String, query: ProjectStringsQuery) async throws -> ProjectStringsResponse
+    /// One page of the callers or the callees of a function (issue 402).
+    func projectCallgraph(projectId: String, query: ProjectCallsQuery) async throws -> ProjectCallsResponse
 }
 
 extension WorkbenchAPIClient {
@@ -96,6 +98,16 @@ extension WorkbenchAPIClient {
     /// A client that knows no strings route refuses, as for the project
     /// routes above.
     func projectStrings(projectId: String, query: ProjectStringsQuery) async throws -> ProjectStringsResponse {
+        throw DamselClientError.invalidResponse
+    }
+}
+
+// MARK: - Calls panel (issue 402)
+
+extension WorkbenchAPIClient {
+    /// A client that knows no callgraph route refuses, as for the
+    /// strings route above.
+    func projectCallgraph(projectId: String, query: ProjectCallsQuery) async throws -> ProjectCallsResponse {
         throw DamselClientError.invalidResponse
     }
 }
@@ -491,5 +503,37 @@ extension DamselAPIClient {
             items.append("class=\(uriComponent(stringClass))")
         }
         return "api/projects/\(project)/strings?\(items.joined(separator: "&"))"
+    }
+}
+
+// MARK: - Calls panel (issue 402)
+
+extension DamselAPIClient {
+    public func projectCallgraph(
+        projectId: String,
+        query: ProjectCallsQuery
+    ) async throws -> ProjectCallsResponse {
+        let url = try apiURL(Self.projectCallgraphPath(projectId: projectId, query: query))
+        return try await send(URLRequest(url: url), as: ProjectCallsResponse.self)
+    }
+
+    /// The path and the query of the callgraph route, relative to the
+    /// server URL. The function is sent by its start address, because
+    /// two functions can have one name. `fn` and `after` are `0x` and
+    /// hex digits.
+    static func projectCallgraphPath(projectId: String, query: ProjectCallsQuery) throws -> String {
+        let project = uriComponent(projectId)
+        guard !project.isEmpty else {
+            throw DamselClientError.invalidURL("project id")
+        }
+        var items = [
+            "fn=\(AddressValue(query.function).requestString)",
+            "dir=\(query.direction.rawValue)",
+            "limit=\(query.limit)",
+        ]
+        if let after = query.after {
+            items.append("after=\(AddressValue(after).requestString)")
+        }
+        return "api/projects/\(project)/callgraph?\(items.joined(separator: "&"))"
     }
 }
