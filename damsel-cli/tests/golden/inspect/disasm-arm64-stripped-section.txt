@@ -1,0 +1,38 @@
+target: __TEXT:__text start=0x100000460 end=0x1000004f4 bytes=0x94 decoded=0x94 instructions=37 stop=TargetRangeEnd
+       0x100000460  d10083ff  sub sp, sp, #0x20 ; range start | symbol _exported_sum
+       0x100000464  a9017bfd  stp fp, lr, [sp, #0x10]
+       0x100000468  910043fd  add fp, sp, #0x10
+       0x10000046c  b81fc3a0  stur w0, [fp, #0xfffffffffffffffc]
+       0x100000470  b9000be1  str w1, [sp, #0x8]
+       0x100000474  b85fc3a8  ldur w8, [fp, #0xfffffffffffffffc]
+       0x100000478  b9400be9  ldr w9, [sp, #0x8]
+       0x10000047c  0b090108  add w8, w8, w9
+       0x100000480  b90007e8  str w8, [sp, #0x4]
+       0x100000484  52800020  mov w0, #0x1
+       0x100000488  94000006  bl 0x1000004a0
+       0x10000048c  b94007e8  ldr w8, [sp, #0x4]
+       0x100000490  0b000100  add w0, w8, w0
+       0x100000494  a9417bfd  ldp fp, lr, [sp, #0x10]
+       0x100000498  910083ff  add sp, sp, #0x20
+       0x10000049c  d65f03c0  ret
+       0x1000004a0  d10043ff  sub sp, sp, #0x10
+       0x1000004a4  b9000fe0  str w0, [sp, #0xc]
+       0x1000004a8  b9400fe8  ldr w8, [sp, #0xc]
+       0x1000004ac  11001500  add w0, w8, #0x5
+       0x1000004b0  910043ff  add sp, sp, #0x10
+       0x1000004b4  d65f03c0  ret
+       0x1000004b8  d10083ff  sub sp, sp, #0x20 ; symbol _main
+       0x1000004bc  a9017bfd  stp fp, lr, [sp, #0x10]
+       0x1000004c0  910043fd  add fp, sp, #0x10
+       0x1000004c4  b81fc3bf  stur wzr, [fp, #0xfffffffffffffffc]
+       0x1000004c8  90000000  adrp x0, 0x100000000 ; target __mh_execute_header (0x100000000)
+       0x1000004cc  91140000  add x0, x0, #0x500
+       0x1000004d0  94000009  bl 0x1000004f4 ; binding-evidence /usr/lib/libSystem.B.dylib:_puts addr=0x100004000 off=- addend=0 kind=NonLazy source=Stub
+       0x1000004d4  52800040  mov w0, #0x2
+       0x1000004d8  52800061  mov w1, #0x3
+       0x1000004dc  97ffffe1  bl 0x100000460 ; target _exported_sum (0x100000460)
+       0x1000004e0  71002c08  subs w8, w0, #0xb
+       0x1000004e4  1a9f07e0  cset w0, ne
+       0x1000004e8  a9417bfd  ldp fp, lr, [sp, #0x10]
+       0x1000004ec  910083ff  add sp, sp, #0x20
+       0x1000004f0  d65f03c0  ret

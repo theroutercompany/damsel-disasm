@@ -54,6 +54,8 @@ Commands:
   resolve        Resolve an expression to an address and its function, section and segment
   at             Show what is at an address: segment, section, function and offset, string
   inspect        Report on one function: name, bound, seeds, callers, callees, strings
+  hexdump        Show the bytes at a place of a project as hex and text
+  explain        Explain one instruction: operands, class, target, function, references
   help           Print this message or the help of the given subcommand(s)
 
 Options:
@@ -322,31 +324,63 @@ Options:
   -h, --help
           Print help
 ===== damsel-cli disasm --help
-Usage: damsel-cli disasm [OPTIONS] <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>> <PATH>
+Usage: damsel-cli disasm [OPTIONS] <--symbol <SYMBOL>|--swift-symbol <SWIFT_SYMBOL>|--addr <ADDR>|--section <SECTION>|--objc-selector <OBJC_SELECTOR>|--function <PLACE>|--at <PLACE>> <PATH>
 
 Arguments:
   <PATH>  
 
 Options:
-      --format <FORMAT>                      [default: text] [possible values: text, json]
-      --symbol <SYMBOL>                      
-      --pretty                               
-      --swift-symbol <SWIFT_SYMBOL>          
-      --addr <ADDR>                          
-      --section <SECTION>                    
-      --objc-owner <OBJC_OWNER>              
-      --objc-selector <OBJC_SELECTOR>        
-      --objc-method-kind <OBJC_METHOD_KIND>  [possible values: instance, class]
-      --count <COUNT>                        
-      --limit <LIMIT>                        
-      --bytes <BYTES>                        
-      --from <FROM>                          
-      --to <TO>                              
-      --no-annotations                       
-      --show-references                      
-      --show-values                          
-      --analysis                             
-  -h, --help                                 Print help
+      --format <FORMAT>
+          [default: text] [possible values: text, json]
+      --symbol <SYMBOL>
+          
+      --pretty
+          
+      --swift-symbol <SWIFT_SYMBOL>
+          
+      --addr <ADDR>
+          
+      --section <SECTION>
+          
+      --objc-owner <OBJC_OWNER>
+          
+      --objc-selector <OBJC_SELECTOR>
+          
+      --objc-method-kind <OBJC_METHOD_KIND>
+          [possible values: instance, class]
+      --function <PLACE>
+          Project: the whole function that holds PLACE (e.g. --function main_entry)
+      --at <PLACE>
+          Project: --count N instructions (1 to 1000000) from PLACE; without it to the end of its function, else 256 (e.g. --at 0x1f00 --count 8)
+      --count <COUNT>
+          
+      --limit <LIMIT>
+          
+      --bytes <BYTES>
+          
+      --from <FROM>
+          
+      --to <TO>
+          
+      --no-annotations
+          
+      --show-references
+          
+      --show-values
+          
+      --analysis
+          
+  -h, --help
+          Print help
+
+On a binary file the target is --symbol, --swift-symbol, --addr, --section or --objc-selector.
+
+On a project (a project directory, or a binary that has been analyzed, with --function or --at) the target is --function <place> or --at <place>, where <place> is anything `damsel resolve` takes. The bytes are those of the analyzed binary as it is on disk now, decoded at the function's recorded start and length. A renamed function shows its new name as the label and as the target of calls and branches, and a comment on an address is printed before its instruction; --no-annotations gives the plain listing. ELF projects are decoded with the decoder of the file's machine. `--at` without `--count` lists to the end of the function that holds the place (its recorded bound); where no function holds it, 256 instructions; the listing then ends with a line saying why it stopped, and JSON has `stopped` (`function_end` or `default_count`). With `--count N`, N is 1 to 1000000. An address that is not in an executable section is a `decode_error`. On x86_64 the encoding column shows the bytes of each instruction.
+
+Examples:
+  damsel disasm app --symbol _main --count 20
+  damsel disasm app.damsel --function main_entry
+  damsel disasm app.damsel --at main_entry+0x10 --count 8
 ===== damsel-cli ui --help
 Usage: damsel-cli ui [OPTIONS]
 
@@ -1498,6 +1532,69 @@ Options:
           Maximum items to print per list
           
           [default: 20]
+
+      --pretty
+          
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli hexdump --help
+Show the bytes at a place of a project: rows of 16 bytes, each with its address, the bytes in hex and the printable ASCII (a dot for every other byte).
+
+The place is anything `damsel resolve` takes. The bytes are read from the analyzed binary as it is on disk now, through its sections (Mach-O) or segments (ELF). An address that is not in the mapped bytes is an `address_not_mapped` error; a range that runs past the end of its section or segment is cut there and marked as truncated.
+
+JSON gives the start address, the length read, whether it was cut, and the bytes as one hex string.
+
+Examples:
+  damsel hexdump app.damsel 0x100003f40
+  damsel hexdump app.damsel main_entry+0x10 --len 64
+
+Usage: damsel-cli hexdump [OPTIONS] <PROJECT> <PLACE>
+
+Arguments:
+  <PROJECT>
+          Project directory or analyzed binary
+
+  <PLACE>
+          Address or expression: 0x1f00, a function or symbol name, name+0x10, SECTION:offset
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --len <LEN>
+          Bytes to read, 1 to 65536 (e.g. --len 64)
+          
+          [default: 256]
+
+      --pretty
+          
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli explain --help
+Explain one instruction of a project: its address and bytes, mnemonic and operands; its class (call, branch, conditional branch, return) as far as the decoder knows it; each operand with its parts (register; immediate in hex and decimal; memory operand with base, index, scale and displacement); for a call, a branch or a PC-relative reference, the computed target and the name there; the function that holds the instruction and the offset in it; and the cross references from and to this address that the project records.
+
+The place is anything `damsel resolve` takes. The instruction is decoded from the analyzed binary as it is on disk now. An address in data is a `decode_error`; an address that is not mapped is an `address_not_mapped` error. Where the decoder does not give a class, none is printed.
+
+Examples:
+  damsel explain app.damsel 0x100003f58
+  damsel explain app.damsel main_entry+0x14 --format json
+
+Usage: damsel-cli explain [OPTIONS] <PROJECT> <PLACE>
+
+Arguments:
+  <PROJECT>
+          Project directory or analyzed binary
+
+  <PLACE>
+          Address or expression: 0x1f00, a function or symbol name, name+0x10, SECTION:offset
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
 
       --pretty
           

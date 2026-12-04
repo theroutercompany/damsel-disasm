@@ -1,0 +1,13 @@
+target: 0x100000648 start=0x100000648 end=0x100000678 bytes=0x30 decoded=0x30 instructions=12 stop=InstructionLimitReached
+       0x100000648  d10303ff  sub sp, sp, #0xc0 ; range start | symbol _main
+       0x10000064c  a90b7bfd  stp fp, lr, [sp, #0xb0]
+       0x100000650  9102c3fd  add fp, sp, #0xb0
+       0x100000654  9400013e  bl 0x100000b4c ; binding-evidence /usr/lib/swift/libswiftCore.dylib:_$ss11CommandLineO9argumentsSaySSGvgZ addr=0x100004038 off=- addend=0 kind=NonLazy source=Stub
+       0x100000658  f90003e0  str x0, [sp]
+       0x10000065c  90000021  adrp x1, 0x100004000 ; import /usr/lib/swift/libswiftCore.dylib:_$sSS19stringInterpolationSSs013DefaultStringB0V_tcfC | binding-evidence /usr/lib/swift/libswiftCore.dylib:_$sSS19stringInterpolationSSs013DefaultStringB0V_tcfC addr=0x100004000 off=0x4000 addend=0 kind=ChainedFixup source=ChainedFixup | binding-evidence /usr/lib/swift/libswiftCore.dylib:_$sSS19stringInterpolationSSs013DefaultStringB0V_tcfC addr=0x100004000 off=0x4000 addend=0 kind=NonLazy source=IndirectSymbol
+       0x100000660  f9400821  ldr x1, [x1, #0x10]
+       0x100000664  f81c83a1  stur x1, [fp, #0xffffffffffffffc8]
+       0x100000668  94000133  bl 0x100000b34 ; binding-evidence /usr/lib/swift/libswiftCore.dylib:_$sSa5countSivg addr=0x100004018 off=- addend=0 kind=NonLazy source=Stub
+       0x10000066c  aa0003e8  mov x8, x0
+       0x100000670  f94003e0  ldr x0, [sp]
+       0x100000674  f90007e8  str x8, [sp, #0x8]

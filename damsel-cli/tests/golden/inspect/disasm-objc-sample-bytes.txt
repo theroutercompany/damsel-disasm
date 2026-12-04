@@ -1,0 +1,25 @@
+target: 0x100000af8 start=0x100000af8 end=0x100000b58 bytes=0x60 decoded=0x60 instructions=24 stop=ByteLimitReached
+       0x100000af8  f9431908  ldr x8, [x8, #0x630] ; range start
+       0x100000afc  f90007e8  str x8, [sp, #0x8]
+       0x100000b00  90000048  adrp x8, 0x100008000 ; target __OBJC_METACLASS_RO_$_Speaker (0x100008000)
+       0x100000b04  f9425101  ldr x1, [x8, #0x4a0]
+       0x100000b08  940001b6  bl 0x1000011e0 ; binding-evidence /usr/lib/libobjc.A.dylib:_objc_msgSendSuper2 addr=0x100004020 off=- addend=0 kind=NonLazy source=Stub
+       0x100000b0c  f81f83a0  stur x0, [fp, #0xfffffffffffffff8]
+       0x100000b10  f85f83a8  ldur x8, [fp, #0xfffffffffffffff8]
+       0x100000b14  b4000168  cbz x8, 0x100000b40
+       0x100000b18  14000001  b 0x100000b1c
+       0x100000b1c  f85f83a9  ldur x9, [fp, #0xfffffffffffffff8]
+       0x100000b20  90000028  adrp x8, 0x100004000 ; import /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation:_NSLog | binding-evidence /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation:_NSLog addr=0x100004000 off=0x4000 addend=0 kind=ChainedFixup source=ChainedFixup | binding-evidence /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation:_NSLog addr=0x100004000 off=0x4000 addend=0 kind=NonLazy source=IndirectSymbol
+       0x100000b24  91016108  add x8, x8, #0x58
+       0x100000b28  f9000528  str x8, [x9, #0x8]
+       0x100000b2c  f85f83a9  ldur x9, [fp, #0xfffffffffffffff8]
+       0x100000b30  90000028  adrp x8, 0x100004000 ; import /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation:_NSLog | binding-evidence /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation:_NSLog addr=0x100004000 off=0x4000 addend=0 kind=ChainedFixup source=ChainedFixup | binding-evidence /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation:_NSLog addr=0x100004000 off=0x4000 addend=0 kind=NonLazy source=IndirectSymbol
+       0x100000b34  9101e108  add x8, x8, #0x78
+       0x100000b38  f9000928  str x8, [x9, #0x10]
+       0x100000b3c  14000001  b 0x100000b40
+       0x100000b40  f85f83a0  ldur x0, [fp, #0xfffffffffffffff8]
+       0x100000b44  a9427bfd  ldp fp, lr, [sp, #0x20]
+       0x100000b48  9100c3ff  add sp, sp, #0x30
+       0x100000b4c  d65f03c0  ret
+       0x100000b50  d10143ff  sub sp, sp, #0x50 ; symbol -[Speaker prefix]
+       0x100000b54  a9047bfd  stp fp, lr, [sp, #0x40]
