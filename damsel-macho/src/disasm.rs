@@ -1640,10 +1640,25 @@ pub struct AnnotationIndex<'a> {
     bindings_by_address: BTreeMap<u64, Vec<&'a ImportBindingRecord>>,
 }
 
+thread_local! {
+    /// How many annotation indexes this thread has built.
+    static INDEX_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times the calling thread has built an annotation index, by
+/// [`AnnotationIndex::build`] or by a disassembly that is not given one.
+/// A server that keeps an index with its image reads this to check that a
+/// request on a warm image builds none; a difference of two reads is the
+/// number of builds in between.
+pub fn annotation_index_builds() -> u64 {
+    INDEX_BUILDS.with(std::cell::Cell::get)
+}
+
 impl<'a> AnnotationIndex<'a> {
     /// Builds the index for `image`. Pass it, with the same image, to
     /// [`disassemble_v2_with_index`].
     pub fn build(image: &'a BinaryImage) -> Self {
+        INDEX_BUILDS.with(|builds| builds.set(builds.get() + 1));
         let symbols_by_address = image
             .symbols()
             .iter()

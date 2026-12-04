@@ -1,0 +1,189 @@
+//! How the routes that disassemble a function treat the annotation index of
+//! a Mach-O image (#455).
+//!
+//! The index is the engine's lookup table of an image's symbols, imports and
+//! stubs. A request that rebuilds it costs what the image's size costs, for
+//! a function of a few instructions. The tests call the routes as the server
+//! calls them: one at a time, on one thread, which
+//! `damsel_macho::annotation_index_builds` counts the builds of.
+
+use super::project_image_tests::{Answer, Project, answer, fixture, text, unbound_state};
+use super::{
+    AppState, ImageStore, ServedImage, bind_project, cfg_image, decompile_image, disassemble_image,
+    project_cfg, project_pseudocode,
+};
+use crate::ui::project_images::ProjectImages;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use damsel_macho::annotation_index_builds;
+use std::sync::Arc;
+
+const MACHO: &str = "arm64-symbolized";
+const FUNCTION: &str = "_main";
+const ADDRESS: &str = "0x1000004b8";
+
+/// Run `request` and count the indexes it built.
+fn builds_of(request: impl FnOnce() -> Answer) -> (Answer, u64) {
+    let before = annotation_index_builds();
+    let answer = request();
+    let answer_builds = annotation_index_builds() - before;
+    assert_eq!(answer.0, StatusCode::OK, "{}", text(&answer));
+    (answer, answer_builds)
+}
+
+fn project_requests(state: &AppState, project: &Project) -> Vec<(&'static str, Answer, u64)> {
+    let ask = |function: &str| {
+        [
+            (
+                "pseudocode",
+                builds_of(|| {
+                    answer(project_pseudocode(
+                        State(state.clone()),
+                        Path((project.id.clone(), function.to_string())),
+                    ))
+                }),
+            ),
+            (
+                "cfg",
+                builds_of(|| {
+                    answer(project_cfg(
+                        State(state.clone()),
+                        Path((project.id.clone(), function.to_string())),
+                    ))
+                }),
+            ),
+        ]
+    };
+    ask(FUNCTION)
+        .into_iter()
+        .chain(ask(ADDRESS))
+        .map(|(route, (answer, builds))| (route, answer, builds))
+        .collect()
+}
+
+/// An image of the project's binary served as an upload: its id, in a store
+/// of a server that is not bound.
+fn uploaded(state: &AppState, name: &str) -> String {
+    let bytes = fixture(name);
+    let digest = state.store.digest(&bytes);
+    let len = bytes.len();
+    let image = ServedImage::from_bytes(name.to_string(), bytes).expect("load the fixture");
+    state.store.insert(image, digest, len).0
+}
+
+fn image_request(kind: &str, value: &str) -> axum::Json<super::DisasmApiRequest> {
+    axum::Json(
+        serde_json::from_value(serde_json::json!({
+            "target": { "kind": kind, "value": value },
+            "window": { "limit": 24 },
+        }))
+        .expect("request"),
+    )
+}
+
+fn image_requests(state: &AppState, image_id: &str) -> Vec<(&'static str, Answer, u64)> {
+    let mut out = Vec::new();
+    for (kind, value) in [("symbol", FUNCTION), ("address", ADDRESS)] {
+        let (body, builds) = builds_of(|| {
+            answer(decompile_image(
+                State(state.clone()),
+                Path(image_id.to_string()),
+                image_request(kind, value),
+            ))
+        });
+        out.push(("decompile", body, builds));
+        let (body, builds) = builds_of(|| {
+            answer(cfg_image(
+                State(state.clone()),
+                Path(image_id.to_string()),
+                image_request(kind, value),
+            ))
+        });
+        out.push(("cfg", body, builds));
+        let (body, builds) = builds_of(|| {
+            answer(disassemble_image(
+                State(state.clone()),
+                Path(image_id.to_string()),
+                image_request(kind, value),
+            ))
+        });
+        out.push(("disasm", body, builds));
+    }
+    out
+}
+
+/// Every request after the first on a project's image builds no index, and
+/// the first builds one.
+#[test]
+fn a_second_project_request_does_not_build_the_index_again() {
+    let state = unbound_state();
+    let project = Project::new("index-project", MACHO, &fixture(MACHO));
+    let requests = project_requests(&state, &project);
+    let builds: Vec<u64> = requests.iter().map(|(_, _, builds)| *builds).collect();
+    assert_eq!(
+        builds,
+        [1, 0, 0, 0],
+        "pseudocode and cfg, by name and address"
+    );
+
+    // The answers are the same whether the index was built for the request
+    // or found.
+    let again = project_requests(&state, &project);
+    for ((route, answer, _), (_, again, builds)) in requests.iter().zip(&again) {
+        assert_eq!(answer, again, "{route}");
+        assert_eq!(*builds, 0, "{route}");
+    }
+}
+
+/// The same for the image of a project the server is bound to, which the
+/// server holds for its life.
+#[test]
+fn a_second_request_on_a_bound_project_does_not_build_the_index_again() {
+    let mut project = Project::new("index-bound", MACHO, &fixture(MACHO));
+    let store = ImageStore::new();
+    let bound = bind_project(&store, std::path::Path::new(&project.id)).expect("bind");
+    project.id = bound["id"].as_str().expect("project id").to_string();
+    let state = AppState {
+        store: Arc::new(store),
+        project: Arc::new(bound),
+        project_images: Arc::new(ProjectImages::without_settle_time()),
+    };
+    let builds: Vec<u64> = project_requests(&state, &project)
+        .iter()
+        .map(|(_, _, builds)| *builds)
+        .collect();
+    assert_eq!(builds, [1, 0, 0, 0]);
+}
+
+/// Every request after the first on an uploaded image builds no index.
+#[test]
+fn a_second_image_request_does_not_build_the_index_again() {
+    let state = unbound_state();
+    let image_id = uploaded(&state, MACHO);
+    let requests = image_requests(&state, &image_id);
+    let builds: Vec<u64> = requests.iter().map(|(_, _, builds)| *builds).collect();
+    assert_eq!(
+        builds,
+        [1, 0, 0, 0, 0, 0],
+        "decompile, cfg and disasm, by symbol and by address"
+    );
+    let again = image_requests(&state, &image_id);
+    for ((route, answer, _), (_, again, builds)) in requests.iter().zip(&again) {
+        assert_eq!(answer, again, "{route}");
+        assert_eq!(*builds, 0, "{route}");
+    }
+}
+
+/// An index belongs to its image: a second image builds its own, once.
+#[test]
+fn each_image_builds_its_own_index_once() {
+    let state = unbound_state();
+    let first = uploaded(&state, MACHO);
+    let second = uploaded(&state, "arm64-symbolized-v2");
+    let builds: u64 = [&first, &second, &first, &second]
+        .into_iter()
+        .flat_map(|image_id| image_requests(&state, image_id))
+        .map(|(_, _, builds)| builds)
+        .sum();
+    assert_eq!(builds, 2);
+}

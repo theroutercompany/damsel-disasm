@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// the server stops anyway.
 const SHUTDOWN_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
+#[cfg(test)]
+mod annotation_index_tests;
 mod coverage;
 mod functions;
 mod image;
