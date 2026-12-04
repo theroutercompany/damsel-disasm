@@ -5,10 +5,11 @@
 use damsel_project::nav::{self, NotReady};
 use damsel_project::{
     AddressSpaceId, AnalysisFact, AnalysisProjectMeta, AnalysisSourceKind, AnnotationKind,
-    Confidence, Create, FactKind, FactProvenance, FunctionLookup, FunctionSummary, ObjectId,
-    ProjectId, SourceRecord, StoreHandle, TypedStore, function_summaries, open_store,
-    put_annotation,
+    Confidence, Create, FactKind, FactProvenance, FunctionBounds, FunctionEntry, FunctionLookup,
+    FunctionSummary, ObjectId, ProjectId, ProjectStore, SourceRecord, StoreHandle, TypedStore,
+    function_summaries, list_annotations, open_store, put_annotation,
 };
+use std::collections::BTreeMap;
 use std::path::Path;
 
 fn put(store: &mut StoreHandle, source_id: i64, object: &str, kind: &str, payload: &str) {
@@ -783,4 +784,532 @@ fn two_renames_at_one_address_one_per_source() {
     });
     let lookup = FunctionLookup::open(&store).unwrap();
     assert_eq!(lookup.first_named("Renamed_Again").unwrap(), Some(0x2000));
+}
+
+// ---------------------------------------------------------------------------
+// The questions of a function window: bounds, seed extents, the next start
+// ---------------------------------------------------------------------------
+
+/// What a reader of the whole facts takes for the window of one function:
+/// the summaries, the widest stored bound by address across sources (the
+/// first among equals in the store's order), the larger seed extent end by
+/// address, and the annotations. This is the reader the lookups replace;
+/// the lookups must answer as it does.
+struct Whole {
+    functions: Vec<FunctionSummary>,
+    bounds: BTreeMap<u64, String>,
+    extents: BTreeMap<u64, u64>,
+}
+
+fn object_address(fact: &AnalysisFact) -> Option<u64> {
+    let object = fact.object_id.as_ref().filter(|o| o.kind() == "function")?;
+    let key = object.key();
+    u64::from_str_radix(key.strip_prefix("0x").unwrap_or(key), 16).ok()
+}
+
+fn range_of(payload: &str) -> Option<(u64, u64)> {
+    FunctionBounds::parse_payload(payload).filter(|(start, end)| end > start)
+}
+
+fn extent_end(address: u64, payload: &str) -> Option<u64> {
+    let (tag, rest) = payload.split_once('|')?;
+    match tag {
+        "eh_frame" => range_of(rest)
+            .filter(|(start, _)| *start == address)
+            .map(|(_, end)| end),
+        "symbol_table" => rest
+            .split('|')
+            .find_map(|part| part.strip_prefix("size="))
+            .and_then(|size| size.parse::<u64>().ok())
+            .filter(|size| *size > 0)
+            .map(|size| address.saturating_add(size)),
+        _ => None,
+    }
+}
+
+fn whole(store: &StoreHandle) -> Whole {
+    let mut widest: BTreeMap<u64, (u64, String)> = BTreeMap::new();
+    for fact in store.facts_of_kinds(&["function_bound"]).unwrap() {
+        let Some(address) = object_address(&fact) else {
+            continue;
+        };
+        let width = range_of(&fact.payload).map_or(0, |(start, end)| end - start);
+        if widest.get(&address).is_none_or(|(old, _)| width > *old) {
+            widest.insert(address, (width, fact.payload.clone()));
+        }
+    }
+    let mut extents: BTreeMap<u64, u64> = BTreeMap::new();
+    for fact in store.facts_of_kinds(&["seed"]).unwrap() {
+        let Some(address) = object_address(&fact) else {
+            continue;
+        };
+        if let Some(end) = extent_end(address, &fact.payload) {
+            let entry = extents.entry(address).or_insert(end);
+            *entry = (*entry).max(end);
+        }
+    }
+    Whole {
+        functions: function_summaries(store).unwrap(),
+        bounds: widest
+            .into_iter()
+            .map(|(address, (_, payload))| (address, payload))
+            .collect(),
+        extents,
+    }
+}
+
+impl Whole {
+    /// The function that starts at `address`: of several sources the
+    /// highest one's name, or a stored bound that starts there.
+    fn at(&self, address: u64) -> Option<FunctionEntry> {
+        let bound = self.bounds.get(&address).cloned();
+        match self.functions.iter().rev().find(|f| f.address == address) {
+            Some(function) => Some(FunctionEntry {
+                address,
+                name: function.name.clone(),
+                bound,
+            }),
+            None => bound.map(|bound| FunctionEntry {
+                address,
+                name: None,
+                bound: Some(bound),
+            }),
+        }
+    }
+
+    fn named(&self, name: &str, limit: usize) -> Vec<FunctionEntry> {
+        self.functions
+            .iter()
+            .filter(|f| f.name.as_deref() == Some(name))
+            .take(limit)
+            .map(|f| FunctionEntry {
+                address: f.address,
+                name: f.name.clone(),
+                bound: self.bounds.get(&f.address).cloned(),
+            })
+            .collect()
+    }
+
+    fn next_start_after(&self, address: u64) -> Option<u64> {
+        let function = self
+            .functions
+            .iter()
+            .map(|f| f.address)
+            .filter(|a| *a > address)
+            .min();
+        let bound = self.bounds.keys().copied().filter(|a| *a > address).min();
+        function.into_iter().chain(bound).min()
+    }
+
+    fn containing_start(&self, address: u64) -> Option<u64> {
+        let function = self
+            .functions
+            .iter()
+            .map(|f| f.address)
+            .filter(|a| *a <= address)
+            .max();
+        let bound = self.bounds.keys().copied().filter(|a| *a <= address).max();
+        function.into_iter().chain(bound).max()
+    }
+}
+
+fn bound_fact(store: &mut StoreHandle, source: i64, key: &str, payload: &str) {
+    put(
+        store,
+        source,
+        &format!("function:{key}"),
+        "function_bound",
+        payload,
+    );
+}
+
+/// Two sources. What each function tests is named in its comment.
+fn window_project(dir: &Path) -> StoreHandle {
+    let (mut store, one, two) = empty_project(dir);
+    store.begin_batch().unwrap();
+    // Several bounds of one function: the widest wins, across sources; of
+    // equal widths the first in the store's order, which is source one's.
+    symbol(&mut store, one, 0x1000, "_widest");
+    bound_fact(&mut store, one, "0x1000", "0x1000-0x1010|stop=return");
+    bound_fact(&mut store, one, "0x1000", "0x1000-0x1020|stop=return");
+    bound_fact(&mut store, two, "0x1000", "0x1000-0x1020|stop=trap");
+    // Seed extents: the larger end wins, a symbol size of 0 and an FDE
+    // that starts elsewhere count for nothing.
+    put(
+        &mut store,
+        one,
+        "function:0x1000",
+        "seed",
+        "eh_frame|0x1000-0x1030",
+    );
+    put(
+        &mut store,
+        two,
+        "function:0x1000",
+        "seed",
+        "symbol_table|name=_widest|size=64",
+    );
+    symbol(&mut store, one, 0x1080, "_zero_size");
+    put(
+        &mut store,
+        one,
+        "function:0x1080",
+        "seed",
+        "eh_frame|0x1070-0x10a0",
+    );
+    // Bound starts that no seed claims, in either source.
+    bound_fact(&mut store, one, "0x1100", "0x1100-0x1140|stop=return");
+    bound_fact(&mut store, two, "0x1200", "0x1200-0x1210|stop=return");
+    bound_fact(&mut store, two, "0x1200", "0x1200-0x1280|stop=return");
+    // A payload that is no range, an empty range, a reversed one.
+    bound_fact(&mut store, one, "0x1180", "garbage");
+    bound_fact(&mut store, one, "0x1300", "0x1300-0x1300|stop=return");
+    bound_fact(&mut store, two, "0x1310", "0x1330-0x1310|stop=return");
+    // A malformed payload is replaced by any range, and kept otherwise.
+    bound_fact(&mut store, one, "0x1380", "garbage");
+    bound_fact(&mut store, one, "0x1380", "0x1380-0x1388|stop=return");
+    // A seeded function without a bound; one with a bound whose payload
+    // starts elsewhere; one with a bound on an object that is no function.
+    put(
+        &mut store,
+        one,
+        "function:0x1400",
+        "seed",
+        "function_starts",
+    );
+    symbol(&mut store, one, 0x1500, "_elsewhere");
+    bound_fact(&mut store, one, "0x1500", "0x1510-0x1520|stop=return");
+    symbol(&mut store, one, 0x1600, "_block_bound");
+    put(
+        &mut store,
+        one,
+        "block:0x1600",
+        "function_bound",
+        "0x1600-0x1680|stop=return",
+    );
+    // Two sources, two names at one address.
+    symbol(&mut store, one, 0x1700, "_low");
+    symbol(&mut store, two, 0x1700, "_high");
+    bound_fact(&mut store, two, "0x1700", "0x1700-0x1720|stop=return");
+    // Three functions of one name.
+    for address in [0x1800, 0x1900, 0x1a00] {
+        symbol(&mut store, one, address, "_twin");
+    }
+    // Starts of every digit count, the end of the address space and 0.
+    bound_fact(&mut store, one, "0x0", "0x0-0x8|stop=return");
+    symbol(&mut store, one, 0x10, "_tiny");
+    bound_fact(&mut store, one, "0xfff", "0xfff-0x1000|stop=return");
+    bound_fact(&mut store, one, "0xfffff", "0xfffff-0x100000|stop=return");
+    bound_fact(
+        &mut store,
+        two,
+        "0x12345678",
+        "0x12345678-0x12345680|stop=return",
+    );
+    bound_fact(&mut store, one, &format!("{HIGH:#x}"), "garbage");
+    bound_fact(
+        &mut store,
+        one,
+        &format!("{:#x}", u64::MAX - 0x10),
+        "garbage",
+    );
+    symbol(&mut store, two, u64::MAX, "_last");
+    put(
+        &mut store,
+        one,
+        "function:0x7fffffffffffffff",
+        "seed",
+        "function_starts",
+    );
+    bound_fact(
+        &mut store,
+        one,
+        "0x8000000000000000",
+        "0x8000000000000000-0x8000000000000010|stop=return",
+    );
+    store.commit_batch().unwrap();
+    rename(&mut store, 0x1700, "Renamed_Window");
+    rename(&mut store, 0x1100, "Named_Bound_Only");
+    for (object, value) in [
+        ("type:struct:S", "struct|S"),
+        ("type:bind:fp", "bind|fp"),
+        ("function:0x1000", "plain tag"),
+    ] {
+        put_annotation(
+            &mut store,
+            &ObjectId::parse(object).unwrap(),
+            AnnotationKind::Tag,
+            value,
+            "tester",
+        )
+        .unwrap();
+    }
+    put_annotation(
+        &mut store,
+        &ObjectId::parse("function:0x1400").unwrap(),
+        AnnotationKind::Comment,
+        "a comment",
+        "tester",
+    )
+    .unwrap();
+    store
+}
+
+/// Every window question, asked for every interesting address and name,
+/// against what the whole facts give.
+fn check_window(store: &StoreHandle, indexed: bool) -> usize {
+    let lookup = FunctionLookup::open(store).unwrap();
+    assert_eq!(lookup.is_indexed(), indexed);
+    let whole = whole(store);
+    let mut addresses = vec![
+        0,
+        1,
+        7,
+        8,
+        0xfff,
+        0x1000,
+        0xffff,
+        0x10_0000,
+        0x12345677,
+        0x12345678,
+        0x7fff_ffff_ffff_ffff,
+        0x8000_0000_0000_0000,
+        HIGH,
+        u64::MAX - 0x11,
+        u64::MAX - 0x10,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    for function in &whole.functions {
+        addresses.push(function.address);
+    }
+    addresses.extend(whole.bounds.keys().copied());
+    addresses.extend(whole.extents.keys().copied());
+    let near: Vec<u64> = addresses
+        .iter()
+        .flat_map(|a| [a.saturating_sub(1), a.saturating_add(1)])
+        .collect();
+    addresses.extend(near);
+    addresses.sort_unstable();
+    addresses.dedup();
+    let mut asked = 0;
+    for &address in &addresses {
+        assert_eq!(
+            lookup.entry_at(address).unwrap(),
+            whole.at(address),
+            "at {address:#x}"
+        );
+        assert_eq!(
+            lookup.next_start_after(address).unwrap(),
+            whole.next_start_after(address),
+            "next start after {address:#x}"
+        );
+        assert_eq!(
+            lookup.containing_start(address).unwrap(),
+            whole.containing_start(address),
+            "containing start of {address:#x}"
+        );
+        assert_eq!(
+            lookup.seed_extent_end(address).unwrap(),
+            whole.extents.get(&address).copied(),
+            "seed extent at {address:#x}"
+        );
+        asked += 4;
+    }
+    let mut names: Vec<String> = ["", "_twin", "_nothing", "_low", "_high", "Renamed_Window"]
+        .map(String::from)
+        .to_vec();
+    names.extend(whole.functions.iter().filter_map(|f| f.name.clone()));
+    names.sort();
+    names.dedup();
+    for name in &names {
+        for limit in [1, 2, 5] {
+            assert_eq!(
+                lookup.entries_named(name, limit).unwrap(),
+                whole.named(name, limit),
+                "named {name:?} (limit {limit})"
+            );
+            asked += 1;
+        }
+    }
+    let tags: Vec<_> = list_annotations(store)
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.kind == AnnotationKind::Tag)
+        .collect();
+    assert!(!tags.is_empty());
+    assert_eq!(lookup.tag_annotations().unwrap(), tags);
+    // A project the index covers answers without reading the summaries.
+    if indexed {
+        assert!(!lookup.loaded_summaries(), "the index answered");
+    }
+    asked + 1
+}
+
+#[test]
+fn window_questions_answer_what_the_whole_facts_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = window_project(dir.path());
+
+    // The fixture holds what it means to test.
+    let whole_facts = whole(&store);
+    assert_eq!(
+        whole_facts.bounds[&0x1000], "0x1000-0x1020|stop=return",
+        "the widest bound, the first of two equals"
+    );
+    assert_eq!(whole_facts.bounds[&0x1380], "0x1380-0x1388|stop=return");
+    assert_eq!(whole_facts.bounds[&0x1180], "garbage");
+    assert_eq!(whole_facts.extents[&0x1000], 0x1040);
+    assert!(!whole_facts.extents.contains_key(&0x1080));
+    assert_eq!(
+        whole_facts.at(0x1700).unwrap().name.as_deref(),
+        Some("Renamed_Window")
+    );
+
+    assert!(check_window(&store, false) > 500);
+    drop(nav::rebuild(&store).unwrap());
+    assert!(nav::open_fresh(&store).unwrap().is_ok());
+    assert!(check_window(&store, true) > 500);
+
+    // A rename patches the index; the answers follow it.
+    rename(&mut store, 0x1800, "Renamed_After");
+    rename(&mut store, 0x1100, "Renamed_Bound_Only");
+    assert!(nav::open_fresh(&store).unwrap().is_ok());
+    assert!(check_window(&store, true) > 500);
+
+    // A change the index has not seen makes it stale: the facts answer,
+    // with the new source's function and bound in them.
+    let nav_file = dir.path().join("p.damsel").join(nav::NAV_FILE);
+    let three = store
+        .add_source(SourceRecord {
+            source_id: 0,
+            kind: AnalysisSourceKind::MachOImage,
+            label: Some("three".to_string()),
+            content_hash: Some("three".to_string()),
+            parent_source_id: None,
+            address_spaces: vec![AddressSpaceId::new(damsel_project::names::IMAGE_VMADDR)],
+        })
+        .unwrap();
+    symbol(&mut store, three, 0x1100, "_late");
+    bound_fact(&mut store, three, "0x1180", "0x1180-0x11c0|stop=return");
+    assert_eq!(
+        nav::open_fresh(&store).unwrap().err(),
+        Some(NotReady::Stale)
+    );
+    assert!(check_window(&store, false) > 500);
+    std::fs::remove_file(nav_file).unwrap();
+    assert!(check_window(&store, false) > 500);
+}
+
+#[test]
+fn window_questions_hold_with_addresses_under_another_spelling() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, one, two) = empty_project(dir.path());
+    store.begin_batch().unwrap();
+    symbol(&mut store, one, 0x1000, "_usual");
+    bound_fact(&mut store, one, "0x1000", "0x1000-0x1010|stop=return");
+    // The bound of 0x1100 under a padded key, the extent of 0x1200 under
+    // an upper-case one, and a bound start that only a padded key names.
+    symbol(&mut store, one, 0x1100, "_padded");
+    bound_fact(&mut store, one, "0x00001100", "0x1100-0x1180|stop=return");
+    put(
+        &mut store,
+        two,
+        "function:0x1200",
+        "seed",
+        "symbol_table|name=_upper|size=32",
+    );
+    put(
+        &mut store,
+        one,
+        "function:0x1200",
+        "seed",
+        "symbol_table|name=_upper|size=16",
+    );
+    bound_fact(&mut store, one, "0X1200", "0x1200-0x1240|stop=return");
+    bound_fact(&mut store, two, "0x00001300", "0x1300-0x1310|stop=return");
+    store.commit_batch().unwrap();
+    put_annotation(
+        &mut store,
+        &ObjectId::parse("type:struct:S").unwrap(),
+        AnnotationKind::Tag,
+        "struct|S",
+        "tester",
+    )
+    .unwrap();
+
+    assert!(check_window(&store, false) > 50);
+    drop(nav::rebuild(&store).unwrap());
+    let fresh = nav::open_fresh(&store).unwrap().unwrap();
+    assert!(fresh.other_spellings().unwrap());
+    drop(fresh);
+    // The facts are read: the index cannot answer for another spelling.
+    let lookup = FunctionLookup::open(&store).unwrap();
+    assert!(lookup.is_indexed());
+    drop(lookup);
+    assert!(check_window_with_summaries(&store) > 50);
+}
+
+/// `check_window` for a project whose index defers to the facts.
+fn check_window_with_summaries(store: &StoreHandle) -> usize {
+    let lookup = FunctionLookup::open(store).unwrap();
+    assert!(lookup.is_indexed());
+    let whole = whole(store);
+    let mut asked = 0;
+    for address in [
+        0,
+        0xfff,
+        0x1000,
+        0x1100,
+        0x1180,
+        0x1200,
+        0x1240,
+        0x1300,
+        0x1310,
+        u64::MAX,
+    ] {
+        assert_eq!(
+            lookup.entry_at(address).unwrap(),
+            whole.at(address),
+            "{address:#x}"
+        );
+        assert_eq!(
+            lookup.next_start_after(address).unwrap(),
+            whole.next_start_after(address),
+            "{address:#x}"
+        );
+        assert_eq!(
+            lookup.containing_start(address).unwrap(),
+            whole.containing_start(address),
+            "{address:#x}"
+        );
+        assert_eq!(
+            lookup.seed_extent_end(address).unwrap(),
+            whole.extents.get(&address).copied(),
+            "{address:#x}"
+        );
+        asked += 4;
+    }
+    assert!(lookup.loaded_summaries());
+    for name in ["_usual", "_padded", "_upper", "_nothing"] {
+        assert_eq!(lookup.entries_named(name, 2).unwrap(), whole.named(name, 2));
+        asked += 1;
+    }
+    asked
+}
+
+#[test]
+fn a_project_without_tag_annotations_reads_no_annotation_facts() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = project(dir.path());
+    for indexed in [false, true] {
+        if indexed {
+            drop(nav::rebuild(&store).unwrap());
+        }
+        let lookup = FunctionLookup::open(&store).unwrap();
+        assert_eq!(lookup.is_indexed(), indexed);
+        // The fixture has renames only.
+        assert_eq!(lookup.tag_annotations().unwrap(), Vec::new());
+        assert_eq!(lookup.loaded_summaries(), !indexed);
+    }
 }
