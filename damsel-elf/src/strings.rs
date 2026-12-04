@@ -1,11 +1,10 @@
 //! ELF string harvesting (`strings_v1`, Wave 5B.4b): zero-terminated
-//! printable runs over read-only data sections, same fact vocabulary as
-//! the Mach-O pass. Values stay out of the project (privacy design).
+//! runs of text (`damsel_core::reader_string`) over read-only data
+//! sections, same fact vocabulary as the Mach-O pass. Values stay out
+//! of the project (privacy design).
 
 use crate::image::ElfImage;
-use damsel_project::{
-    AnalysisFact, Confidence, FactKind, FactProvenance, ObjectId, TypedStore,
-};
+use damsel_project::{AnalysisFact, Confidence, FactKind, FactProvenance, ObjectId, TypedStore};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -50,14 +49,15 @@ pub fn harvest_elf_strings(
                 .unwrap_or(bytes.len());
             let run = &bytes[start..end];
             cursor = (end + 1).min(bytes.len());
+            // The minimum counts characters, as the Mach-O pass does; a
+            // string is at least as many bytes as characters.
             if run.len() < MIN_LEN {
                 continue;
             }
-            let value = String::from_utf8_lossy(run);
-            let printable = value
-                .chars()
-                .all(|ch| ch.is_ascii_graphic() || ch == ' ' || ch == ':');
-            if !printable {
+            let Some(value) = damsel_core::reader_string(run) else {
+                continue;
+            };
+            if value.chars().count() < MIN_LEN {
                 continue;
             }
             let address = section.address + start as u64;
@@ -76,17 +76,19 @@ pub fn harvest_elf_strings(
     Ok(ElfStringsOutcome { strings: count })
 }
 
-/// Read a zero-terminated printable string at a virtual address
+/// Read a zero-terminated string a reader wants at a virtual address
 /// (bounded); CLI display mirror of `read_c_string_at_address`.
 pub fn read_elf_c_string(image: &ElfImage, vaddr: u64, max_len: usize) -> Option<String> {
-    let bytes = image.read_at_vaddr(vaddr, max_len)?;
+    c_string_of(image.read_at_vaddr(vaddr, max_len)?)
+}
+
+/// The printable string that `bytes` starts with, up to its first zero
+/// byte or, without one, its end.
+pub(crate) fn c_string_of(bytes: &[u8]) -> Option<String> {
     let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
     if end == 0 {
         return None;
     }
-    let value = String::from_utf8_lossy(&bytes[..end]).into_owned();
-    let printable = value
-        .chars()
-        .all(|ch| ch.is_ascii_graphic() || ch == ' ' || ch == ':');
-    printable.then_some(value)
+    // A string cut off by `max_len` can end inside a character.
+    damsel_core::reader_string_cut(&bytes[..end], end == bytes.len()).map(str::to_string)
 }

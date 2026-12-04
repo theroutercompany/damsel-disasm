@@ -1,5 +1,6 @@
 //! The string pass reads every string of a string section: a string it
-//! does not keep (empty, with a control character, not ASCII) is skipped,
+//! does not keep (empty, with a control character other than a newline,
+//! a tab or a carriage return, not UTF-8) is skipped,
 //! and the strings after it are still read.
 
 use damsel_macho::{harvest_strings, ingest_binary_image, load};
@@ -62,8 +63,8 @@ fn strings_after_a_rejected_string_are_read() {
     let parts: [&[u8]; 5] = [
         b"first string\0",
         b"\0",
-        b"usage: %s\n\0",
-        "caf\u{e9} cr\u{e8}me\0".as_bytes(),
+        b"ring\x07 the bell\0",
+        b"bad \xff\xfe bytes\0",
         b"last string\0",
     ];
     let contents = parts.concat();
@@ -73,8 +74,8 @@ fn strings_after_a_rejected_string_are_read() {
     let addresses = string_addresses(&path, dir.path());
     assert!(addresses.contains(&base), "{addresses:#x?}");
     assert!(addresses.contains(&last), "{addresses:#x?}");
-    // The kept strings stay printable ASCII, as before: the two in the
-    // middle are skipped, not stored.
+    // The two in the middle are not text a reader wants: they are
+    // skipped, not stored.
     assert_eq!(addresses, vec![base, last], "{addresses:#x?}");
 }
 

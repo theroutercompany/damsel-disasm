@@ -311,6 +311,9 @@ public final class WorkbenchStore: ObservableObject {
     /// preference is announced as a change of this store, so a view that
     /// observes the store follows it.
     public let preferences: PreferenceStore
+    /// The shortcuts of the commands (MAC-F22). A change is announced as
+    /// a change of this store.
+    public let keymap: KeymapStore
     private var preferenceObservations: Set<AnyCancellable> = []
     /// True while the limit field shows the default limit. An edit of
     /// the field ends it. A new binary starts it again.
@@ -358,6 +361,7 @@ public final class WorkbenchStore: ObservableObject {
         self.recordRecentDocument = recordRecentDocument
         self.defaults = defaults
         preferences = PreferenceStore(defaults: defaults)
+        keymap = KeymapStore(defaults: defaults)
         self.bookmarkStore = bookmarkStore
         annotationActor = ProjectNotes.serverActor(in: ProcessInfo.processInfo.environment)
         instructionSearchMode = Self.storedSearchMode(in: defaults)
@@ -389,6 +393,7 @@ public final class WorkbenchStore: ObservableObject {
         self.recordRecentDocument = recordRecentDocument
         self.defaults = defaults
         preferences = PreferenceStore(defaults: defaults)
+        keymap = KeymapStore(defaults: defaults)
         self.bookmarkStore = bookmarkStore
         self.annotationActor = annotationActor
         selectedSection = loadedImage?.defaultSection ?? loadedImage?.sections.first?.name ?? ""
@@ -408,6 +413,11 @@ public final class WorkbenchStore: ObservableObject {
     /// changes.
     private func observePreferences() {
         preferences.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &preferenceObservations)
+        keymap.objectWillChange
             .sink { [weak self] _ in
                 self?.objectWillChange.send()
             }
@@ -509,7 +519,7 @@ public final class WorkbenchStore: ObservableObject {
 
     public var resultSubtitle: String {
         guard let disassembly else {
-            return "Load a Mach-O or dyld-cache projected image to begin."
+            return "Load a Mach-O, ELF or dyld-cache projected image to begin."
         }
 
         let analysisText = disassembly.analysis.map { analysis in
@@ -690,7 +700,7 @@ public final class WorkbenchStore: ObservableObject {
             return "Cancel the current Damsel operation."
         }
         guard loadedImage != nil else {
-            return "Load a Mach-O binary before disassembling."
+            return "Load a Mach-O or ELF binary before disassembling."
         }
         if let decodeValidationMessage {
             return decodeValidationMessage
@@ -799,7 +809,7 @@ public final class WorkbenchStore: ObservableObject {
             return .enabled
         case .runDisassembly, .refreshDisassembly:
             guard loadedImage != nil else {
-                return .disabled("Load a Mach-O binary before disassembling.")
+                return .disabled("Load a Mach-O or ELF binary before disassembling.")
             }
             guard !isBusy else {
                 return .disabled("Wait for the current Damsel operation to finish.")
@@ -2934,7 +2944,7 @@ public final class WorkbenchStore: ObservableObject {
         into assign: (T) -> Bool
     ) async {
         guard loadedImage != nil else {
-            bannerMessage = "Load a Mach-O first."
+            bannerMessage = "Load a Mach-O or ELF binary first."
             return
         }
         guard let target = requestedTarget ?? functionTarget else {
@@ -2957,7 +2967,7 @@ public final class WorkbenchStore: ObservableObject {
     /// Load the hex surface (plan feature 20b).
     public func loadHex() async {
         guard loadedImage != nil else {
-            bannerMessage = "Load a Mach-O first."
+            bannerMessage = "Load a Mach-O or ELF binary first."
             return
         }
         let address: String?
@@ -3041,7 +3051,7 @@ public final class WorkbenchStore: ObservableObject {
         }
 
         guard loadedImage != nil else {
-            bannerMessage = "Load a Mach-O before requesting disassembly."
+            bannerMessage = "Load a Mach-O or ELF binary before requesting disassembly."
             return false
         }
 
@@ -3050,7 +3060,7 @@ public final class WorkbenchStore: ObservableObject {
             return false
         }
         guard let imageId = loadedImage?.imageId else {
-            bannerMessage = "Load a Mach-O before requesting disassembly."
+            bannerMessage = "Load a Mach-O or ELF binary before requesting disassembly."
             return false
         }
 
@@ -4355,7 +4365,7 @@ public final class WorkbenchStore: ObservableObject {
 
     private func buildRequest() throws -> DisasmAPIRequest {
         guard loadedImage != nil else {
-            throw WorkbenchValidationError("Load a Mach-O before requesting disassembly.")
+            throw WorkbenchValidationError("Load a Mach-O or ELF binary before requesting disassembly.")
         }
 
         let targetValue: String
@@ -4555,7 +4565,7 @@ enum LocalFileValidator {
             return "Selected file does not exist: \(url.lastPathComponent)"
         }
         if isDirectory.boolValue {
-            return "Choose a Mach-O file, not a folder: \(url.lastPathComponent)"
+            return "Choose a Mach-O or ELF file, not a folder: \(url.lastPathComponent)"
         }
         guard fileManager.isReadableFile(atPath: path) else {
             return "Selected file is not readable: \(url.lastPathComponent)"
@@ -4570,36 +4580,31 @@ enum LocalFileValidator {
                 return "Selected file is too large for the \(limit) MiB upload limit: \(url.lastPathComponent)"
             }
         }
-        guard isSupportedBinaryHeader(url) else {
-            return "Selected file is not a Mach-O or universal binary: \(url.lastPathComponent)"
+        switch headerKind(of: url) {
+        case .machO, .universal, .elf64:
+            return nil
+        case .elf32:
+            return "Selected file is a 32-bit ELF; Damsel opens ELF64 only: \(url.lastPathComponent)"
+        case .unsupported:
+            return "Selected file is not a Mach-O, universal or ELF64 binary: \(url.lastPathComponent)"
         }
-        return nil
     }
 
-    private static func isSupportedBinaryHeader(_ url: URL) -> Bool {
+    /// The format the first bytes of the file name; `.unsupported` when
+    /// they cannot be read.
+    private static func headerKind(of url: URL) -> BinaryHeaderKind {
         guard let handle = try? FileHandle(forReadingFrom: url) else {
-            return false
+            return .unsupported
         }
         defer {
             try? handle.close()
         }
 
-        guard let header = try? handle.read(upToCount: 4), header.count == 4 else {
-            return false
+        guard let header = try? handle.read(upToCount: BinaryHeaderKind.headerLength) else {
+            return .unsupported
         }
-        return supportedBinaryMagics.contains([UInt8](header))
+        return BinaryHeaderKind.sniff([UInt8](header))
     }
-
-    private static let supportedBinaryMagics: Set<[UInt8]> = [
-        [0xFE, 0xED, 0xFA, 0xCE],
-        [0xCE, 0xFA, 0xED, 0xFE],
-        [0xFE, 0xED, 0xFA, 0xCF],
-        [0xCF, 0xFA, 0xED, 0xFE],
-        [0xCA, 0xFE, 0xBA, 0xBE],
-        [0xBE, 0xBA, 0xFE, 0xCA],
-        [0xCA, 0xFE, 0xBA, 0xBF],
-        [0xBF, 0xBA, 0xFE, 0xCA],
-    ]
 }
 
 /// How the launch went with the last session (MAC-F12).
