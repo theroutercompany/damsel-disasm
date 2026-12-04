@@ -256,6 +256,18 @@ impl Request {
     }
 }
 
+impl Request {
+    /// How many rows are asked of the listing: all of a window, and one
+    /// more than the page, so that the caller sees whether a page follows.
+    fn reads(&self) -> usize {
+        if self.window.is_some() {
+            usize::MAX
+        } else {
+            self.limit.saturating_add(1)
+        }
+    }
+}
+
 /// `limit + 1` rows at most, so that the caller sees whether a page
 /// follows, and the number of rows of the whole listing (`None` when the
 /// request left it out).
@@ -338,7 +350,7 @@ fn windowed(
     window: RangeInclusive<u64>,
 ) -> Result<Found, damsel_project::StoreError> {
     let pattern = request.filter.as_deref();
-    let rows = damsel_project::list_functions(store, Some(window), usize::MAX, |name| {
+    let rows = damsel_project::list_functions(store, Some(window), request.reads(), |name| {
         pattern.is_none_or(|pattern| name.is_some_and(|name| name.contains(pattern)))
     })?;
     let rows: Vec<Row> = rows
@@ -373,7 +385,7 @@ fn indexed_page(nav: &Nav, request: &Request) -> Result<Found, damsel_project::S
             }
         }
     };
-    let want = request.limit.saturating_add(1);
+    let want = request.reads();
     let page = match request.order {
         FunctionOrder::Address => nav.functions(after.as_ref().map(Key::cursor), filter, want)?,
         FunctionOrder::Name => nav.functions_by_name_containing(
@@ -448,15 +460,76 @@ fn scanned_page(
             }
         }),
     };
-    let to = from
-        .saturating_add(request.limit.saturating_add(1))
-        .min(rows.len());
+    let to = from.saturating_add(request.reads()).min(rows.len());
     Ok((rows[from..to].to_vec(), total))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parsed(query: &str) -> Request {
+        let query: HashMap<String, String> = query
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| {
+                let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+                (name.to_string(), value.to_string())
+            })
+            .collect();
+        Request::parse(&query).expect("a request")
+    }
+
+    /// A request with none of `sort`, `after`, `offset` and `total` is the
+    /// old route's: it reads the rows it answers and no more, and counts
+    /// nothing. The Mac app asks `from=ADDR&limit=1` of a project of
+    /// hundreds of thousands of functions, and a filter that keeps a few.
+    #[test]
+    fn a_request_of_the_old_style_reads_what_it_answers() {
+        for (query, rows) in [
+            ("limit=5&from=0x0", 5),
+            ("limit=1&from=0x1000", 1),
+            ("limit=201&from=0x1000", 201),
+            ("limit=100&name=lloc", 100),
+            ("limit=100", 100),
+            ("", DEFAULT_LIMIT),
+            ("from=0x10&to=0x20", DEFAULT_LIMIT),
+        ] {
+            let request = parsed(query);
+            assert_eq!(request.reads(), rows, "{query}");
+            assert!(!request.count, "{query} counts");
+        }
+    }
+
+    /// The old route took a `limit` it could not read as the default.
+    #[test]
+    fn an_old_style_limit_that_is_no_number_is_the_default() {
+        for query in ["limit=abc", "limit=-1", "limit=", "limit=1.5&from=0x0"] {
+            assert_eq!(parsed(query).limit, DEFAULT_LIMIT, "{query}");
+        }
+    }
+
+    /// The count is for a request that asks: the paged ones by default,
+    /// any other with `total=1`, and a window then counts its own rows.
+    #[test]
+    fn the_count_is_for_a_request_that_asks() {
+        for query in [
+            "sort=address",
+            "after=a.1.1",
+            "offset=3",
+            "total=1",
+            "total=true&from=0x0",
+        ] {
+            assert!(parsed(query).count, "{query}");
+        }
+        for query in ["total=0", "sort=name&total=false", "from=0x0&total=0"] {
+            assert!(!parsed(query).count, "{query}");
+        }
+        // A page of the paged listing reads one row more than it answers.
+        assert_eq!(parsed("sort=address&limit=5").reads(), 6);
+        // A window with a count reads the rows it answers.
+        assert_eq!(parsed("from=0x0&limit=5&total=1").reads(), 5);
+    }
 
     #[test]
     fn a_key_round_trips_for_any_name() {

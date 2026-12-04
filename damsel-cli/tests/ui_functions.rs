@@ -482,8 +482,10 @@ fn offset_starts_the_page_at_a_position() {
     }
 }
 
-/// What the route has always answered stays, and gains `total`, `sort`
-/// and, when more rows follow, `next`.
+/// What the route has always answered stays: a request with none of `sort`,
+/// `after`, `offset` and `total` answers its rows, the way it did, and no
+/// count and no key (the count is a scan the old readers never paid for);
+/// `total=1` asks for the count.
 #[test]
 fn a_request_without_the_new_parameters_answers_as_before() {
     let project = Project::new("legacy", "arm64-symbolized");
@@ -493,30 +495,49 @@ fn a_request_without_the_new_parameters_answers_as_before() {
         all["functions"][0],
         json!({ "address": "0x100000000", "name": "__mh_execute_header", "seeds": ["symbol_table"] })
     );
-    assert_eq!(all["total"], 4);
     assert_eq!(all["sort"], "address");
+    assert!(all.get("total").is_none(), "{all}");
     assert!(all.get("next").is_none());
+    assert_eq!(project.get("limit=1000&total=1")["total"], 4);
     // The default limit and a limit that cuts the answer.
     assert_eq!(project.get("")["count"], 4);
     let cut = project.get("limit=2");
     assert_eq!(cut["count"], 2);
-    assert_eq!(cut["total"], 4);
-    assert!(cut["next"].is_string());
-    // The largest limit of the old route stays: a window of a listing.
+    assert!(cut.get("total").is_none(), "{cut}");
+    assert!(cut.get("next").is_none(), "{cut}");
+    assert_eq!(project.get("limit=2&total=1")["total"], 4);
+    // A limit that is no number is the default, as it always was; the
+    // largest limit of the old route stays.
+    for odd in ["limit=abc", "limit=-1", "limit=", "limit=1.5"] {
+        assert_eq!(project.get(odd)["count"], 4, "{odd}");
+    }
     assert_eq!(project.get("limit=100000")["count"], 4);
-    // A window answers its rows, the number of them and no key, even when
-    // `limit` cuts the answer.
+    // A window answers the rows that start in it, at most `limit`, and no
+    // key; with `total=1` it counts them all.
     let window = project.get("from=0x1000004a8&to=0x1000004b8");
     assert_eq!(window["count"], 2);
     assert_eq!(window["sort"], "address");
-    assert_eq!(window["total"], 2);
+    assert!(window.get("total").is_none(), "{window}");
     assert!(window.get("next").is_none());
-    let cut = project.get("from=0x0&limit=1");
     assert_eq!(
-        (cut["count"].clone(), cut["total"].clone()),
+        project.get("from=0x1000004a8&to=0x1000004b8&total=1")["total"],
+        2
+    );
+    let cut = project.get("from=0x0&limit=1");
+    assert_eq!(cut["count"], 1);
+    assert!(cut.get("total").is_none(), "{cut}");
+    assert!(cut.get("next").is_none());
+    let counted = project.get("from=0x0&limit=1&total=1");
+    assert_eq!(
+        (counted["count"].clone(), counted["total"].clone()),
         (json!(1), json!(4))
     );
-    assert!(cut.get("next").is_none());
+    assert_eq!(counted["functions"], cut["functions"]);
+    // A filter keeps the rows of the page that has the same filter.
+    let named = project.get("limit=100&name=e");
+    let paged = project.get("limit=100&name=e&sort=address");
+    assert!(named.get("total").is_none(), "{named}");
+    assert_eq!(named["functions"], paged["functions"]);
 }
 
 /// A value the route cannot use is a 400 of the usual shape that says
@@ -548,8 +569,8 @@ fn bad_values_are_refused() {
     refused(&format!("after={name_key}&sort=address"), "after");
     refused(&format!("after={key}x"), "after");
     refused("limit=0&sort=address", "limit");
-    refused("limit=abc", "limit");
-    refused("limit=-1", "limit");
+    refused("limit=abc&sort=address", "limit");
+    refused("limit=-1&after=a.0.0", "limit");
     refused("limit=1001&sort=address", "1000");
     refused("offset=abc", "offset");
     refused("offset=-1", "offset");
