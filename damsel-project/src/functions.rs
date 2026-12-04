@@ -368,16 +368,21 @@ impl FactState {
 ///   rename or a rebuild committed between two of them can mix project
 ///   states in the answers of that request. The answers equal the facts
 ///   for a project that does not change during the request.
-/// - A read error of the index is returned as an error, like
-///   [`list_functions`] does; it does not fall back to the facts. Only an
-///   index that is missing or does not match the project at
-///   [`FunctionLookup::open`] makes the lookups read the facts.
+/// - An index that is missing or does not match the project at
+///   [`FunctionLookup::open`] makes the lookups read the facts. So does an
+///   index that matches and then fails a read (it lost a table, say): the
+///   lookup that met the error, and every later one, answers from the
+///   facts, which are read once. Only an error of the facts themselves is
+///   returned.
 /// - Facts written without an event leave the index fresh: the freshness
 ///   key of the index is the project's event state, so such facts are not
-///   seen by an indexed lookup until the index is built again.
+///   seen by an indexed lookup until the index is built again. No damsel
+///   command writes facts that way.
 pub struct FunctionLookup<'a> {
     store: &'a crate::StoreHandle,
     nav: Option<crate::nav::Nav>,
+    /// Set when a read of the index failed: the lookups use the facts.
+    given_up: std::cell::Cell<bool>,
     facts: std::cell::OnceCell<Vec<FunctionSummary>>,
     /// What the questions of a function window read from the facts: the
     /// summaries with the bounds, extents and annotations.
@@ -392,15 +397,35 @@ impl<'a> FunctionLookup<'a> {
         Ok(Self {
             store,
             nav: crate::nav::open_fresh(store)?.ok(),
+            given_up: std::cell::Cell::new(false),
             facts: std::cell::OnceCell::new(),
             state: std::cell::OnceCell::new(),
             spellings: std::cell::Cell::new(None),
         })
     }
 
-    /// True when the lookups read the navigation index.
+    /// True when the lookups read the navigation index: not when there is
+    /// none, nor after a read of it failed.
     pub fn is_indexed(&self) -> bool {
-        self.nav.is_some()
+        self.nav.is_some() && !self.given_up.get()
+    }
+
+    /// Run `read` on the index and give its answer; None where the lookup
+    /// is to read the facts: there is no index, or it was given up, or
+    /// `read` failed, which gives it up. Every lookup reads the index
+    /// through here, so that none returns an error of the index.
+    fn indexed<T>(
+        &self,
+        read: impl FnOnce(&crate::nav::Nav) -> Result<T, StoreError>,
+    ) -> Option<T> {
+        let nav = self.nav.as_ref().filter(|_| !self.given_up.get())?;
+        match read(nav) {
+            Ok(answer) => Some(answer),
+            Err(_) => {
+                self.given_up.set(true);
+                None
+            }
+        }
     }
 
     /// True once a lookup has read the summaries from the facts. A lookup
@@ -428,16 +453,18 @@ impl<'a> FunctionLookup<'a> {
     /// source's function at the same address hides from
     /// [`FunctionLookup::named_addresses`].
     pub fn first_named(&self, name: &str) -> Result<Option<u64>, StoreError> {
-        if let Some(nav) = &self.nav {
+        if let Some(found) = self.indexed(|nav| {
             let start = crate::nav::FunctionCursor {
                 address: 0,
                 source_id: i64::MIN,
             };
             let first = nav.functions_by_name(Some((name, start)), 1)?;
-            return Ok(first
+            Ok(first
                 .into_iter()
                 .find(|function| function.name.as_deref() == Some(name))
-                .map(|function| function.address));
+                .map(|function| function.address))
+        }) {
+            return Ok(found);
         }
         Ok(self
             .summaries()?
@@ -452,8 +479,8 @@ impl<'a> FunctionLookup<'a> {
     /// name does not count where the lowest source's function has another
     /// name or none.
     pub fn named_addresses(&self, name: &str) -> Result<Vec<u64>, StoreError> {
-        let mut addresses = Vec::new();
-        if let Some(nav) = &self.nav {
+        if let Some(found) = self.indexed(|nav| {
+            let mut addresses = Vec::new();
             const PAGE: usize = 64;
             let mut cursor = crate::nav::FunctionCursor {
                 address: 0,
@@ -475,7 +502,10 @@ impl<'a> FunctionLookup<'a> {
                     return Ok(addresses);
                 }
             }
+        }) {
+            return Ok(found);
         }
+        let mut addresses = Vec::new();
         for function in self.summaries()? {
             if function.name.as_deref() == Some(name) && addresses.last() != Some(&function.address)
             {
@@ -513,11 +543,22 @@ impl<'a> FunctionLookup<'a> {
     /// project has an address under another spelling the facts are
     /// read whole instead.
     pub fn symbol_named_addresses(&self, name: &str) -> Result<Vec<u64>, StoreError> {
-        let Some(nav) = &self.nav else {
-            return self.symbol_named_from_summaries(name);
-        };
+        if let Some(Some(found)) = self.indexed(|nav| self.symbol_named_from_index(nav, name)) {
+            return Ok(found);
+        }
+        self.symbol_named_from_summaries(name)
+    }
+
+    /// The addresses of [`FunctionLookup::symbol_named_addresses`] from
+    /// the index; None where the project has another spelling of an
+    /// address.
+    fn symbol_named_from_index(
+        &self,
+        nav: &crate::nav::Nav,
+        name: &str,
+    ) -> Result<Option<Vec<u64>>, StoreError> {
         if nav.other_spellings()? {
-            return self.symbol_named_from_summaries(name);
+            return Ok(None);
         }
         let renamed: std::collections::BTreeSet<u64> =
             nav.renamed_function_addresses()?.into_iter().collect();
@@ -565,7 +606,7 @@ impl<'a> FunctionLookup<'a> {
                 addresses.push(address);
             }
         }
-        Ok(addresses)
+        Ok(Some(addresses))
     }
 
     fn symbol_named_from_summaries(&self, name: &str) -> Result<Vec<u64>, StoreError> {
@@ -584,26 +625,32 @@ impl<'a> FunctionLookup<'a> {
     /// The function that starts last at or before `address`; of the lowest
     /// source where several sources have a function there.
     pub fn at_or_before(&self, address: u64) -> Result<Option<FunctionAt>, StoreError> {
-        let Some(nav) = &self.nav else {
-            let functions = self.summaries()?;
-            let after = functions.partition_point(|function| function.address <= address);
-            let Some(last) = after.checked_sub(1).map(|index| &functions[index]) else {
-                return Ok(None);
-            };
-            return Ok(self.lowest_source_at(last.address)?.and_then(|source| {
-                functions
-                    .iter()
-                    .find(|function| {
-                        function.address == last.address && function.source_id == source
-                    })
-                    .map(|function| FunctionAt {
-                        address: function.address,
-                        source_id: function.source_id,
-                        name: function.name.clone(),
-                        symbol_name: function.symbol_name.clone(),
-                    })
-            }));
+        if let Some(found) = self.indexed(|nav| self.at_or_before_indexed(nav, address)) {
+            return Ok(found);
+        }
+        let functions = self.summaries()?;
+        let after = functions.partition_point(|function| function.address <= address);
+        let Some(last) = after.checked_sub(1).map(|index| &functions[index]) else {
+            return Ok(None);
         };
+        Ok(self.lowest_source_at(last.address)?.and_then(|source| {
+            functions
+                .iter()
+                .find(|function| function.address == last.address && function.source_id == source)
+                .map(|function| FunctionAt {
+                    address: function.address,
+                    source_id: function.source_id,
+                    name: function.name.clone(),
+                    symbol_name: function.symbol_name.clone(),
+                })
+        }))
+    }
+
+    fn at_or_before_indexed(
+        &self,
+        nav: &crate::nav::Nav,
+        address: u64,
+    ) -> Result<Option<FunctionAt>, StoreError> {
         let Some(found) = nav.function_at_or_before(address)? else {
             return Ok(None);
         };
@@ -641,12 +688,14 @@ impl<'a> FunctionLookup<'a> {
     /// name starts, in any source. A function without a name is not asked
     /// about, with a stored bound or without one.
     pub fn next_named_start_after(&self, address: u64) -> Result<Option<u64>, StoreError> {
-        if let Some(nav) = &self.nav {
+        if let Some(found) = self.indexed(|nav| {
             let Some(from) = address.checked_add(1) else {
                 return Ok(None);
             };
             let first = nav.scan_functions(from..=u64::MAX, 1, |name| name.is_some())?;
-            return Ok(first.first().map(|function| function.address));
+            Ok(first.first().map(|function| function.address))
+        }) {
+            return Ok(found);
         }
         Ok(self
             .summaries()?
@@ -666,22 +715,25 @@ impl<'a> FunctionLookup<'a> {
         Ok(self.state.get_or_init(|| state))
     }
 
-    /// The index, when it can answer a question about the function at an
-    /// address by the key `{:#x}` writes: not when the project has an
-    /// address under another spelling, where those facts are read instead.
-    fn narrow(&self) -> Result<Option<&crate::nav::Nav>, StoreError> {
-        let Some(nav) = &self.nav else {
-            return Ok(None);
-        };
-        let spellings = match self.spellings.get() {
-            Some(spellings) => spellings,
-            None => {
-                let spellings = nav.other_spellings()?;
-                self.spellings.set(Some(spellings));
-                spellings
+    /// [`FunctionLookup::indexed`] for a question about the function at
+    /// an address by the key `{:#x}` writes: not when the project has an
+    /// address under another spelling, where the facts are read instead.
+    fn narrow<T>(&self, read: impl FnOnce(&crate::nav::Nav) -> Result<T, StoreError>) -> Option<T> {
+        self.indexed(|nav| {
+            let spellings = match self.spellings.get() {
+                Some(spellings) => spellings,
+                None => {
+                    let spellings = nav.other_spellings()?;
+                    self.spellings.set(Some(spellings));
+                    spellings
+                }
+            };
+            if spellings {
+                return Ok(None);
             }
-        };
-        Ok((!spellings).then_some(nav))
+            read(nav).map(Some)
+        })
+        .flatten()
     }
 
     /// The stored bound of the function at `address` read from the facts
@@ -712,16 +764,10 @@ impl<'a> FunctionLookup<'a> {
     /// [`FunctionEntry::bound`] says, also where no source has the
     /// function.
     pub fn entry_at(&self, address: u64) -> Result<Option<FunctionEntry>, StoreError> {
-        let Some(nav) = self.narrow()? else {
-            let state = self.state()?;
-            let functions = &state.summaries;
-            let end = functions.partition_point(|function| function.address <= address);
-            let function = end
-                .checked_sub(1)
-                .map(|index| &functions[index])
-                .filter(|function| function.address == address);
-            let bound = state.bounds.get(&address).cloned();
-            return Ok(match function {
+        if let Some(found) = self.narrow(|nav| {
+            let rows = nav.scan_functions(address..=address, usize::MAX, |_| true)?;
+            let bound = self.bound_of(address)?;
+            Ok(match rows.last() {
                 Some(function) => Some(FunctionEntry {
                     address,
                     name: function.name.clone(),
@@ -732,11 +778,19 @@ impl<'a> FunctionLookup<'a> {
                     name: None,
                     bound: Some(bound),
                 }),
-            });
-        };
-        let rows = nav.scan_functions(address..=address, usize::MAX, |_| true)?;
-        let bound = self.bound_of(address)?;
-        Ok(match rows.last() {
+            })
+        }) {
+            return Ok(found);
+        }
+        let state = self.state()?;
+        let functions = &state.summaries;
+        let end = functions.partition_point(|function| function.address <= address);
+        let function = end
+            .checked_sub(1)
+            .map(|index| &functions[index])
+            .filter(|function| function.address == address);
+        let bound = state.bounds.get(&address).cloned();
+        Ok(match function {
             Some(function) => Some(FunctionEntry {
                 address,
                 name: function.name.clone(),
@@ -758,44 +812,46 @@ impl<'a> FunctionLookup<'a> {
         name: &str,
         limit: usize,
     ) -> Result<Vec<FunctionEntry>, StoreError> {
-        let Some(nav) = self.narrow()? else {
-            let state = self.state()?;
-            return Ok(state
-                .summaries
-                .iter()
-                .filter(|function| function.name.as_deref() == Some(name))
-                .take(limit)
-                .map(|function| FunctionEntry {
-                    address: function.address,
-                    name: function.name.clone(),
-                    bound: state.bounds.get(&function.address).cloned(),
-                })
-                .collect());
-        };
-        const PAGE: usize = 64;
-        let mut entries = Vec::new();
-        let mut cursor = crate::nav::FunctionCursor {
-            address: 0,
-            source_id: i64::MIN,
-        };
-        'pages: while entries.len() < limit {
-            let page = nav.functions_by_name(Some((name, cursor)), PAGE.min(limit))?;
-            for function in &page {
-                if function.name.as_deref() != Some(name) {
-                    break 'pages;
+        if let Some(found) = self.narrow(|nav| {
+            const PAGE: usize = 64;
+            let mut entries = Vec::new();
+            let mut cursor = crate::nav::FunctionCursor {
+                address: 0,
+                source_id: i64::MIN,
+            };
+            'pages: while entries.len() < limit {
+                let page = nav.functions_by_name(Some((name, cursor)), PAGE.min(limit))?;
+                for function in &page {
+                    if function.name.as_deref() != Some(name) {
+                        break 'pages;
+                    }
+                    cursor = function.cursor();
+                    entries.push(FunctionEntry {
+                        address: function.address,
+                        name: function.name.clone(),
+                        bound: self.bound_of(function.address)?,
+                    });
                 }
-                cursor = function.cursor();
-                entries.push(FunctionEntry {
-                    address: function.address,
-                    name: function.name.clone(),
-                    bound: self.bound_of(function.address)?,
-                });
+                if page.len() < PAGE.min(limit) {
+                    break;
+                }
             }
-            if page.len() < PAGE.min(limit) {
-                break;
-            }
+            Ok(entries)
+        }) {
+            return Ok(found);
         }
-        Ok(entries)
+        let state = self.state()?;
+        Ok(state
+            .summaries
+            .iter()
+            .filter(|function| function.name.as_deref() == Some(name))
+            .take(limit)
+            .map(|function| FunctionEntry {
+                address: function.address,
+                name: function.name.clone(),
+                bound: state.bounds.get(&function.address).cloned(),
+            })
+            .collect())
     }
 
     /// The lowest address above `address` where a function of any source
@@ -805,26 +861,28 @@ impl<'a> FunctionLookup<'a> {
         let Some(from) = address.checked_add(1) else {
             return Ok(None);
         };
-        let Some(nav) = self.narrow()? else {
-            let state = self.state()?;
-            let functions = &state.summaries;
-            let index = functions.partition_point(|function| function.address <= address);
-            let function = functions.get(index).map(|function| function.address);
-            let bound = state.bounds.range(from..).next().map(|(start, _)| *start);
-            return Ok(function.into_iter().chain(bound).min());
-        };
-        let function = nav
-            .scan_functions(from..=u64::MAX, 1, |_| true)?
-            .first()
-            .map(|function| function.address);
-        // A bound start that a function does not claim lies below the
-        // next function: only that stretch is asked about.
-        let below = function.map_or(u64::MAX, |function| function - 1);
-        let bound = if from <= below {
-            self.store.first_function_bound_start(from..=below)?
-        } else {
-            None
-        };
+        if let Some(found) = self.narrow(|nav| {
+            let function = nav
+                .scan_functions(from..=u64::MAX, 1, |_| true)?
+                .first()
+                .map(|function| function.address);
+            // A bound start that a function does not claim lies below the
+            // next function: only that stretch is asked about.
+            let below = function.map_or(u64::MAX, |function| function - 1);
+            let bound = if from <= below {
+                self.store.first_function_bound_start(from..=below)?
+            } else {
+                None
+            };
+            Ok(function.into_iter().chain(bound).min())
+        }) {
+            return Ok(found);
+        }
+        let state = self.state()?;
+        let functions = &state.summaries;
+        let index = functions.partition_point(|function| function.address <= address);
+        let function = functions.get(index).map(|function| function.address);
+        let bound = state.bounds.range(from..).next().map(|(start, _)| *start);
         Ok(function.into_iter().chain(bound).min())
     }
 
@@ -833,32 +891,34 @@ impl<'a> FunctionLookup<'a> {
     /// [`FunctionLookup::next_start_after`]: the nearest start whose window
     /// can contain `address`.
     pub fn containing_start(&self, address: u64) -> Result<Option<u64>, StoreError> {
-        let Some(nav) = self.narrow()? else {
-            let state = self.state()?;
-            let functions = &state.summaries;
-            let function = functions
-                .partition_point(|function| function.address <= address)
-                .checked_sub(1)
-                .map(|index| functions[index].address);
-            let bound = state
-                .bounds
-                .range(..=address)
-                .next_back()
-                .map(|(start, _)| *start);
-            return Ok(function.into_iter().chain(bound).max());
-        };
-        let function = nav.function_start_at_or_before(address)?;
-        // A bound start above that function is one no function claims.
-        let above = match function {
-            Some(function) => function.checked_add(1),
-            None => Some(0),
-        };
-        let bound = match above {
-            Some(above) if above <= address => {
-                self.store.last_function_bound_start(above..=address)?
-            }
-            _ => None,
-        };
+        if let Some(found) = self.narrow(|nav| {
+            let function = nav.function_start_at_or_before(address)?;
+            // A bound start above that function is one no function claims.
+            let above = match function {
+                Some(function) => function.checked_add(1),
+                None => Some(0),
+            };
+            let bound = match above {
+                Some(above) if above <= address => {
+                    self.store.last_function_bound_start(above..=address)?
+                }
+                _ => None,
+            };
+            Ok(function.into_iter().chain(bound).max())
+        }) {
+            return Ok(found);
+        }
+        let state = self.state()?;
+        let functions = &state.summaries;
+        let function = functions
+            .partition_point(|function| function.address <= address)
+            .checked_sub(1)
+            .map(|index| functions[index].address);
+        let bound = state
+            .bounds
+            .range(..=address)
+            .next_back()
+            .map(|(start, _)| *start);
         Ok(function.into_iter().chain(bound).max())
     }
 
@@ -866,19 +926,21 @@ impl<'a> FunctionLookup<'a> {
     /// the ends of the FDE ranges that start there and the sizes of the
     /// symbols there, of every source ([`seed_extent_end`]).
     pub fn seed_extent_end(&self, address: u64) -> Result<Option<u64>, StoreError> {
-        if self.narrow()?.is_none() {
-            return Ok(self.state()?.extents.get(&address).copied());
-        }
-        let object = crate::ObjectId::new("function", format!("{address:#x}"));
-        let mut end: Option<u64> = None;
-        for source in self.store.sources_for_object(&object)? {
-            for fact in self.store.facts_of_object(source, &object, "seed")? {
-                if let Some(found) = seed_extent_end(address, &fact.payload) {
-                    end = Some(end.map_or(found, |end| end.max(found)));
+        if let Some(found) = self.narrow(|_| {
+            let object = crate::ObjectId::new("function", format!("{address:#x}"));
+            let mut end: Option<u64> = None;
+            for source in self.store.sources_for_object(&object)? {
+                for fact in self.store.facts_of_object(source, &object, "seed")? {
+                    if let Some(found) = seed_extent_end(address, &fact.payload) {
+                        end = Some(end.map_or(found, |end| end.max(found)));
+                    }
                 }
             }
+            Ok(end)
+        }) {
+            return Ok(found);
         }
-        Ok(end)
+        Ok(self.state()?.extents.get(&address).copied())
     }
 
     /// The annotations of kind `tag`, in the order of [`list_annotations`]:
@@ -896,8 +958,10 @@ impl<'a> FunctionLookup<'a> {
                 .filter(|annotation| annotation.kind == AnnotationKind::Tag)
                 .collect()
         };
-        if let Some(nav) = &self.nav {
-            if !nav.has_annotation_of_kind(AnnotationKind::Tag)? {
+        // Only the check is the index's: the facts it sends on are read
+        // by the facts, where an error of theirs is returned.
+        if let Some(any) = self.indexed(|nav| nav.has_annotation_of_kind(AnnotationKind::Tag)) {
+            if !any {
                 return Ok(Vec::new());
             }
             if let Some(state) = self.state.get() {
@@ -913,8 +977,8 @@ impl<'a> FunctionLookup<'a> {
 
     /// True when a function of any source starts at `address`.
     pub fn exists_at(&self, address: u64) -> Result<bool, StoreError> {
-        if let Some(nav) = &self.nav {
-            return Ok(nav.function_at(address)?.is_some());
+        if let Some(found) = self.indexed(|nav| Ok(nav.function_at(address)?.is_some())) {
+            return Ok(found);
         }
         Ok(self
             .summaries()?
