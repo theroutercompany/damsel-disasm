@@ -1427,6 +1427,7 @@ fn damaged_index_answers_from_the_facts(table: &str) {
         let _ = lookup.exists_at(0x10).unwrap();
         let _ = lookup.tag_annotations().unwrap();
         let _ = lookup.entry_at(0x1000).unwrap();
+        let _ = lookup.next_start_after(0x1000).unwrap();
         assert!(!lookup.is_indexed(), "the damaged index is given up");
         assert!(lookup.loaded_summaries());
     }
@@ -1440,4 +1441,9 @@ fn an_index_without_its_function_table_answers_from_the_facts() {
 #[test]
 fn an_index_without_its_annotation_table_answers_from_the_facts() {
     damaged_index_answers_from_the_facts("nav_annotation");
+}
+
+#[test]
+fn an_index_without_its_bound_start_table_answers_from_the_facts() {
+    damaged_index_answers_from_the_facts("nav_bound_start");
 }

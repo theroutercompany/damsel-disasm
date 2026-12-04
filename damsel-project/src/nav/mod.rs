@@ -56,7 +56,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Layout version of `nav.db`. A change here rebuilds every index.
-const NAV_SCHEMA: u32 = 4;
+const NAV_SCHEMA: u32 = 5;
 /// File name of the index, beside `project.db`.
 pub const NAV_FILE: &str = "nav.db";
 

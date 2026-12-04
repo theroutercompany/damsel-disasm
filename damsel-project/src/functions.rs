@@ -870,7 +870,7 @@ impl<'a> FunctionLookup<'a> {
             // next function: only that stretch is asked about.
             let below = function.map_or(u64::MAX, |function| function - 1);
             let bound = if from <= below {
-                self.store.first_function_bound_start(from..=below)?
+                nav.bound_start_in(from..=below, false)?
             } else {
                 None
             };
@@ -899,9 +899,7 @@ impl<'a> FunctionLookup<'a> {
                 None => Some(0),
             };
             let bound = match above {
-                Some(above) if above <= address => {
-                    self.store.last_function_bound_start(above..=address)?
-                }
+                Some(above) if above <= address => nav.bound_start_in(above..=address, true)?,
                 _ => None,
             };
             Ok(function.into_iter().chain(bound).max())
