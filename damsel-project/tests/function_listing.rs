@@ -268,3 +268,77 @@ fn the_test_is_asked_in_order_and_no_further_than_the_limit() {
         assert_eq!(asked, 0);
     }
 }
+
+/// Functions whose facts are spelled in ways the analyzer does not write:
+/// an empty seed tag, a seed tag with a comma, the same tag twice, and
+/// object keys that are not `0x` plus hex digits.
+#[test]
+fn odd_seed_tags_and_keys_list_the_same_from_the_facts_and_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("p.damsel").join("project.db");
+    let meta = AnalysisProjectMeta {
+        project_id: ProjectId::new("01a183ce-ed53-743d-bec2-6451f8ed4bc9"),
+        name: "odd-facts".to_string(),
+        analyzer_version: "0.1.0".to_string(),
+    };
+    let mut store = open_store(&db, Create::New, &meta).unwrap();
+    let source = store
+        .add_source(SourceRecord {
+            source_id: 0,
+            kind: AnalysisSourceKind::MachOImage,
+            label: Some("bin".to_string()),
+            content_hash: Some("abc".to_string()),
+            parent_source_id: None,
+            address_spaces: vec![AddressSpaceId::new(damsel_project::names::IMAGE_VMADDR)],
+        })
+        .unwrap();
+    store.begin_batch().unwrap();
+    for (object, payload) in [
+        ("function:0x1000", "|x"),
+        ("function:0x1100", "a,b|name=q"),
+        ("function:0x1200", ""),
+        ("function:0x1200", "function_starts"),
+        ("function:0x1300", ",|y"),
+        ("function:0x1400", "entry_point"),
+        ("function:0x1400", "entry_point|again"),
+        ("function:0x1400", "symbol_table|name=_main|size=0"),
+        ("function:0x0x30", "function_starts"),
+        ("function:0x", "function_starts"),
+        ("function:40", "function_starts"),
+        ("function:0X50", "function_starts"),
+        ("function:+60", "function_starts"),
+    ] {
+        put(&mut store, source, object, "seed", payload);
+    }
+    store.commit_batch().unwrap();
+
+    let from_facts = list_functions(&store, None, usize::MAX, |_| true).unwrap();
+    assert_eq!(
+        nav::open_fresh(&store).unwrap().err(),
+        Some(NotReady::Missing)
+    );
+    drop(nav::rebuild(&store).unwrap());
+    assert!(nav::open_fresh(&store).unwrap().is_ok());
+    let from_index = list_functions(&store, None, usize::MAX, |_| true).unwrap();
+    assert_eq!(from_index, from_facts);
+
+    let seeds_at = |address: u64| -> Vec<&str> {
+        let row = from_facts
+            .iter()
+            .find(|row| row.address == address)
+            .unwrap_or_else(|| panic!("no function at {address:#x}"));
+        row.seeds.iter().map(String::as_str).collect()
+    };
+    assert_eq!(seeds_at(0x1000), [""]);
+    assert_eq!(seeds_at(0x1100), ["a,b"]);
+    assert_eq!(seeds_at(0x1200), ["", "function_starts"]);
+    assert_eq!(seeds_at(0x1300), [","]);
+    assert_eq!(seeds_at(0x1400), ["entry_point", "symbol_table"]);
+    // An address is `0x` once, or bare, then what Rust reads as a hex
+    // number (a leading `+` included).
+    let addresses: Vec<u64> = from_facts.iter().map(|row| row.address).collect();
+    assert_eq!(
+        addresses,
+        [0x40, 0x60, 0x1000, 0x1100, 0x1200, 0x1300, 0x1400]
+    );
+}

@@ -4,6 +4,7 @@ mod debug;
 mod frida_bridge;
 mod llm_refiner;
 mod mcp;
+pub mod navigator;
 mod output;
 mod taint;
 mod ui;

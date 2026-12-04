@@ -56,7 +56,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Layout version of `nav.db`. A change here rebuilds every index.
-const NAV_SCHEMA: u32 = 3;
+const NAV_SCHEMA: u32 = 4;
 /// File name of the index, beside `project.db`.
 pub const NAV_FILE: &str = "nav.db";
 
@@ -123,6 +123,19 @@ pub(crate) fn key_of(address: u64) -> i64 {
 
 pub(crate) fn address_of(key: i64) -> u64 {
     (key as u64) ^ (1 << 63)
+}
+
+/// The seed tags of a function as one column value. A tag is the part
+/// of a seed payload before its first `|`, so it never holds one, and a
+/// function has at least one seed: the value splits back into the same
+/// tags, an empty tag included.
+pub(crate) fn join_seeds(seeds: &[String]) -> String {
+    seeds.join("|")
+}
+
+/// The tags [`join_seeds`] wrote.
+pub(crate) fn split_seeds(column: &str) -> Vec<String> {
+    column.split('|').map(str::to_string).collect()
 }
 
 /// `0x` plus hex digits, as fact object keys spell an address.
