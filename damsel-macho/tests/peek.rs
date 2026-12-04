@@ -288,6 +288,383 @@ fn files_the_loader_refuses_are_refused_with_its_error() {
     }
 }
 
+/// Load command numbers the header-refusal tests change.
+const LC_SEGMENT_64: u32 = 0x19;
+const LC_SYMTAB: u32 = 0x2;
+const LC_DYSYMTAB: u32 = 0xb;
+const LC_CODE_SIGNATURE: u32 = 0x1d;
+const LC_FUNCTION_STARTS: u32 = 0x26;
+const LC_DATA_IN_CODE: u32 = 0x29;
+const LC_DYLD_INFO_ONLY: u32 = 0x8000_0022;
+const LC_DYLD_EXPORTS_TRIE: u32 = 0x8000_0033;
+const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034;
+
+/// Offsets of the load commands of a thin arm64 file with the number `cmd`.
+fn commands_of(bytes: &[u8], cmd: u32) -> Vec<usize> {
+    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let mut at = 32;
+    let mut found = Vec::new();
+    for _ in 0..u32_at(16) {
+        if u32_at(at) == cmd {
+            found.push(at);
+        }
+        at += u32_at(at + 4) as usize;
+    }
+    found
+}
+
+fn u32_in(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+}
+
+/// Variants of two thin files that the loader refuses for a reason the
+/// load commands and the file length show: a range that ends past the
+/// file, a segment without its `__TEXT` for `LC_MAIN`, and the like.
+fn header_refusals() -> Vec<(String, Vec<u8>)> {
+    let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut add = |name: &str, bytes: Vec<u8>, edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut bytes = bytes;
+        edit(&mut bytes);
+        cases.push((name.to_string(), bytes));
+    };
+    let main = fixture_bytes("arm64e-sample");
+    let len = main.len() as u32;
+    let past = len + 4096;
+    let at = |cmd: u32, index: usize| commands_of(&main, cmd)[index];
+    add("truncated-by-one", main.clone(), &|b| {
+        b.pop();
+    });
+    add("truncated-by-100", main.clone(), &|b| {
+        b.truncate(b.len() - 100);
+    });
+    for (index, segment) in commands_of(&main, LC_SEGMENT_64).into_iter().enumerate() {
+        add(
+            &format!("segment-{index}-filesize-max"),
+            main.clone(),
+            &|b| put_u64(b, segment + 48, u64::MAX),
+        );
+        add(
+            &format!("segment-{index}-fileoff-eof-size-1"),
+            main.clone(),
+            &|b| {
+                put_u64(b, segment + 40, len as u64);
+                put_u64(b, segment + 48, 1);
+            },
+        );
+        add(
+            &format!("segment-{index}-fileoff-max-size-1"),
+            main.clone(),
+            &|b| {
+                put_u64(b, segment + 40, u64::MAX);
+                put_u64(b, segment + 48, 1);
+            },
+        );
+    }
+    // `LC_MAIN` needs a segment named `__TEXT`; a name that is not that
+    // (a byte that is not UTF-8 among them) leaves the file without one.
+    let text = commands_of(&main, LC_SEGMENT_64)
+        .into_iter()
+        .find(|at| &main[at + 8..at + 15] == b"__TEXT\0")
+        .expect("a text segment");
+    add("text-segment-name-not-utf8", main.clone(), &|b| {
+        b[text + 8] = 0xff
+    });
+    add("text-segment-name-renamed", main.clone(), &|b| {
+        b[text + 8] = b'x'
+    });
+    add("text-segment-name-longer", main.clone(), &|b| {
+        b[text + 14] = b'x'
+    });
+    let symtab = at(LC_SYMTAB, 0);
+    let symoff = u32_in(&main, symtab + 8);
+    add("symtab-symoff-past-eof", main.clone(), &|b| {
+        put_u32(b, symtab + 8, past);
+        put_u32(b, symtab + 12, 0);
+        put_u32(b, symtab + 16, past);
+    });
+    add("symtab-nsyms-past-eof", main.clone(), &|b| {
+        put_u32(b, symtab + 12, (len - symoff) / 16 + 1)
+    });
+    add("symtab-nsyms-max", main.clone(), &|b| {
+        put_u32(b, symtab + 12, u32::MAX)
+    });
+    add("symtab-stroff-before-symoff", main.clone(), &|b| {
+        put_u32(b, symtab + 16, symoff - 1)
+    });
+    let dysymtab = at(LC_DYSYMTAB, 0);
+    let indirect = u32_in(&main, dysymtab + 56);
+    add("dysymtab-indirect-offset-past-eof", main.clone(), &|b| {
+        put_u32(b, dysymtab + 56, past)
+    });
+    add("dysymtab-indirect-count-past-eof", main.clone(), &|b| {
+        put_u32(b, dysymtab + 60, (len - indirect) / 4 + 1)
+    });
+    add("dysymtab-indirect-count-max", main.clone(), &|b| {
+        put_u32(b, dysymtab + 60, u32::MAX)
+    });
+    let fixups = at(LC_DYLD_CHAINED_FIXUPS, 0);
+    for size in [0u32, 1, 27] {
+        add(&format!("chained-fixups-size-{size}"), main.clone(), &|b| {
+            put_u32(b, fixups + 12, size)
+        });
+    }
+    add("chained-fixups-size-past-eof", main.clone(), &|b| {
+        put_u32(b, fixups + 12, past)
+    });
+    add("chained-fixups-offset-past-eof", main.clone(), &|b| {
+        put_u32(b, fixups + 8, len - 95)
+    });
+    let trie = at(LC_DYLD_EXPORTS_TRIE, 0);
+    add("exports-trie-past-eof", main.clone(), &|b| {
+        put_u32(b, trie + 8, len);
+        put_u32(b, trie + 12, 1);
+    });
+    add("exports-trie-size-max", main.clone(), &|b| {
+        put_u32(b, trie + 12, u32::MAX)
+    });
+    // A file with `LC_DYLD_INFO_ONLY`.
+    let info_file = fixture_bytes("lazy-got-sample");
+    let info_len = info_file.len() as u32;
+    let info = commands_of(&info_file, LC_DYLD_INFO_ONLY)[0];
+    for (name, field) in [("bind", 16usize), ("lazy-bind", 32)] {
+        add(
+            &format!("dyld-info-{name}-offset-past-eof"),
+            info_file.clone(),
+            &|b| {
+                put_u32(b, info + field, info_len);
+                put_u32(b, info + field + 4, 1);
+            },
+        );
+    }
+    add("dyld-info-export-past-eof", info_file.clone(), &|b| {
+        put_u32(b, info + 40, info_len);
+        put_u32(b, info + 44, 1);
+    });
+    add("dyld-info-export-size-max", info_file.clone(), &|b| {
+        put_u32(b, info + 44, u32::MAX)
+    });
+    cases
+}
+
+/// Variants the loader takes although a range of them ends past the file
+/// or a name is odd: the header check must leave them to the reader.
+fn header_oddities() -> Vec<(String, Vec<u8>)> {
+    let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut add = |name: &str, bytes: Vec<u8>, edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut bytes = bytes;
+        edit(&mut bytes);
+        cases.push((name.to_string(), bytes));
+    };
+    let main = fixture_bytes("arm64e-sample");
+    let len = main.len() as u32;
+    let past = len + 4096;
+    let at = |cmd: u32, index: usize| commands_of(&main, cmd)[index];
+    for cmd in [LC_CODE_SIGNATURE, LC_FUNCTION_STARTS, LC_DATA_IN_CODE] {
+        let command = at(cmd, 0);
+        add(
+            &format!("linkedit-data-{cmd:#x}-offset-past-eof"),
+            main.clone(),
+            &|b| put_u32(b, command + 8, past),
+        );
+        add(
+            &format!("linkedit-data-{cmd:#x}-size-max"),
+            main.clone(),
+            &|b| put_u32(b, command + 12, u32::MAX),
+        );
+    }
+    for (index, segment) in commands_of(&main, LC_SEGMENT_64).into_iter().enumerate() {
+        let name_at = segment + 8;
+        let text = &main[name_at..name_at + 7] == b"__TEXT\0";
+        // The walk of the chained fixups leaves a data segment that has
+        // no bytes: that refusal is the payload's, not the headers'.
+        if &main[name_at..name_at + 6] != b"__DATA" {
+            add(&format!("segment-{index}-filesize-0"), main.clone(), &|b| {
+                put_u64(b, segment + 48, 0)
+            });
+            add(
+                &format!("segment-{index}-fileoff-past-eof-size-0"),
+                main.clone(),
+                &|b| {
+                    put_u64(b, segment + 40, past as u64);
+                    put_u64(b, segment + 48, 0);
+                },
+            );
+        }
+        if !text {
+            add(
+                &format!("segment-{index}-name-not-utf8"),
+                main.clone(),
+                &|b| b[name_at] = 0xff,
+            );
+        }
+        let sections = u32_in(&main, segment + 64) as usize;
+        for section in (0..sections).map(|n| segment + 72 + n * 80) {
+            add(
+                &format!("section-{section}-name-not-utf8"),
+                main.clone(),
+                &|b| b[section] = 0xff,
+            );
+            add(
+                &format!("section-{section}-offset-past-eof"),
+                main.clone(),
+                &|b| put_u32(b, section + 48, past),
+            );
+            add(
+                &format!("section-{section}-relocations-past-eof"),
+                main.clone(),
+                &|b| {
+                    put_u32(b, section + 56, past);
+                    put_u32(b, section + 60, 1000);
+                },
+            );
+        }
+    }
+    let symtab = at(LC_SYMTAB, 0);
+    let symoff = u32_in(&main, symtab + 8);
+    add("symtab-ends-at-eof", main.clone(), &|b| {
+        put_u32(b, symtab + 12, (len - symoff) / 16)
+    });
+    add("symtab-stroff-at-symoff", main.clone(), &|b| {
+        put_u32(b, symtab + 16, symoff)
+    });
+    let fixups = at(LC_DYLD_CHAINED_FIXUPS, 0);
+    add("chained-fixups-size-97", main.clone(), &|b| {
+        put_u32(b, fixups + 12, 97)
+    });
+    let trie = at(LC_DYLD_EXPORTS_TRIE, 0);
+    add("exports-trie-empty-past-eof", main.clone(), &|b| {
+        put_u32(b, trie + 8, past);
+        put_u32(b, trie + 12, 0);
+    });
+    let info_file = fixture_bytes("lazy-got-sample");
+    let info_len = info_file.len() as u32;
+    let info = commands_of(&info_file, LC_DYLD_INFO_ONLY)[0];
+    add("dyld-info-rebase-past-eof", info_file.clone(), &|b| {
+        put_u32(b, info + 8, info_len);
+        put_u32(b, info + 12, 1);
+    });
+    add("dyld-info-bind-empty-past-eof", info_file.clone(), &|b| {
+        put_u32(b, info + 16, info_len);
+        put_u32(b, info + 20, 0);
+    });
+    cases
+}
+
+/// Files the loader refuses for a reason the headers and the file length
+/// show are refused by `open` with the loader's error, and are not served
+/// from their headers: a thin file, and a slice of a universal file
+/// shorter than the file.
+#[test]
+fn files_refused_for_a_reason_the_headers_show_are_refused_with_the_loaders_error() {
+    let cases = header_refusals();
+    assert!(cases.len() > 30, "{} cases", cases.len());
+    let mut wrong = Vec::new();
+    for (name, bytes) in &cases {
+        let file = temp_file(bytes);
+        let by_loader = load(&file.path).err().map(|error| error.to_string());
+        if by_loader.is_none() {
+            wrong.push(format!("{name}: the loader took it"));
+            continue;
+        }
+        match MachoStringReader::open(&file.path) {
+            Ok(reader) => wrong.push(format!(
+                "{name}: opened, on demand {}",
+                reader.reads_on_demand()
+            )),
+            Err(error) if Some(error.to_string()) != by_loader => {
+                wrong.push(format!("{name}: {error} for {by_loader:?}"))
+            }
+            Err(_) => {}
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {}: {wrong:#?}",
+        wrong.len(),
+        cases.len()
+    );
+}
+
+/// The lengths are the slice's: a slice of a universal file that stops
+/// short of what its load commands name is refused though the file goes on.
+#[test]
+fn a_universal_slice_is_judged_by_its_own_length() {
+    let base = fixture_bytes("arm64e-sample");
+    let cut = &base[..base.len() - 1];
+    let file = temp_file(&fat_file(&[(ARM64, 0, cut)]));
+    let by_loader = load(&file.path).err().map(|error| error.to_string());
+    assert!(by_loader.is_some(), "the loader took the short slice");
+    let by_reader = MachoStringReader::open(&file.path)
+        .err()
+        .map(|error| error.to_string());
+    assert_eq!(by_reader, by_loader);
+    // The whole slice, with the same padding after it, is served.
+    let file = temp_file(&fat_file(&[(ARM64, 0, &base)]));
+    assert!(
+        MachoStringReader::open(&file.path)
+            .expect("opens")
+            .reads_on_demand()
+    );
+}
+
+/// What the loader takes it is not made to refuse: each variant loads, is
+/// served from its headers, and gives the image's answers.
+#[test]
+fn files_the_loader_takes_are_still_served_from_their_headers() {
+    let cases = header_oddities();
+    assert!(cases.len() > 30, "{} cases", cases.len());
+    let mut wrong = Vec::new();
+    for (name, bytes) in &cases {
+        let file = temp_file(bytes);
+        if let Err(error) = load(&file.path) {
+            wrong.push(format!("{name}: the loader refused it: {error}"));
+            continue;
+        }
+        match MachoStringReader::open(&file.path) {
+            Ok(reader) if reader.reads_on_demand() => {
+                agree_everywhere(&file.path);
+            }
+            Ok(_) => wrong.push(format!("{name}: loaded in full")),
+            Err(error) => wrong.push(format!("{name}: refused: {error}")),
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {}: {wrong:#?}",
+        wrong.len(),
+        cases.len()
+    );
+}
+
+/// What the headers do not show is left to `load`, and the documentation
+/// says so: these files open on demand and fail to load.
+#[test]
+fn what_the_headers_do_not_show_opens_and_fails_in_the_loader() {
+    let main = fixture_bytes("arm64e-sample");
+    let symtab = commands_of(&main, LC_SYMTAB)[0];
+    let data_const = commands_of(&main, LC_SEGMENT_64)
+        .into_iter()
+        .find(|at| &main[at + 8..at + 20] == b"__DATA_CONST")
+        .expect("a data segment");
+    let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut bad_strings = main.clone();
+    put_u32(&mut bad_strings, symtab + 20, u32::MAX);
+    cases.push(("string-table-size", bad_strings));
+    let mut no_data = main.clone();
+    put_u64(&mut no_data, data_const + 48, 0);
+    cases.push(("chained-fixups-walk-leaves-the-segment", no_data));
+    for (name, bytes) in &cases {
+        let file = temp_file(bytes);
+        assert!(load(&file.path).is_err(), "{name}: the loader took it");
+        assert!(
+            MachoStringReader::open(&file.path)
+                .expect("opens")
+                .reads_on_demand(),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn a_missing_file_is_an_error() {
     let path = std::env::temp_dir().join("damsel-macho-peek-no-such-file");
