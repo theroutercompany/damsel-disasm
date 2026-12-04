@@ -25,11 +25,13 @@ use std::time::{Duration, SystemTime};
 /// A page works on one project; a second and a third are the other side
 /// of a comparison or a library of the first. Four covers that, and each
 /// kept image also holds its parsed tables, which the byte bound does not
-/// count.
+/// count; it counts only the lookup tables of the disassembler.
 pub(super) const MAX_PROJECT_IMAGES: usize = 4;
 
-/// Most file bytes the kept images hold together. An image with more is
-/// served and not kept: its requests load it each time, as before #348.
+/// Most bytes the kept images hold together: their files, and the lookup
+/// tables of their disassemblers once a request has built them
+/// (`ServedImage::index_bytes`). An image with more is served and not
+/// kept: its requests load it each time, as before #348.
 ///
 /// The bound has to admit the binaries the reload cost most for, and a
 /// project's binary has no size limit, unlike an upload. The largest
@@ -147,6 +149,14 @@ struct KeptImage {
     image: Arc<ServedImage>,
     /// The file bytes the image holds.
     bytes: usize,
+}
+
+impl KeptImage {
+    /// What the image counts against the byte bound now: its file, and the
+    /// lookup tables built since it was kept.
+    fn counted_bytes(&self) -> usize {
+        self.bytes + self.image.index_bytes()
+    }
 }
 
 /// The project images a server keeps between requests.
@@ -279,13 +289,28 @@ impl ProjectImages {
             image: Arc::clone(&image),
             bytes,
         });
-        // The new image is inside the byte bound, so it is never dropped.
+        self.drop_over_bounds(&mut kept);
+        image
+    }
+
+    /// Bring the kept images back inside the bounds after a request that
+    /// may have built the lookup tables of one of them: the tables count
+    /// with the image's bytes. The least recently used image goes first;
+    /// where one image alone is over the byte bound, it is served and not
+    /// kept, as an image whose file is over it is.
+    pub(super) fn settle(&self) {
+        let mut kept = self.kept.lock().expect("project images lock");
+        self.drop_over_bounds(&mut kept);
+    }
+
+    fn drop_over_bounds(&self, kept: &mut Vec<KeptImage>) {
+        // The new image is inside the byte bound by its file, so a new
+        // image is never dropped: the tables of an image are built later.
         while kept.len() > self.limits.images
-            || kept.iter().map(|kept| kept.bytes).sum::<usize>() > self.limits.bytes
+            || kept.iter().map(KeptImage::counted_bytes).sum::<usize>() > self.limits.bytes
         {
             kept.remove(0);
         }
-        image
     }
 }
 
@@ -368,8 +393,31 @@ mod tests {
 
         fn bytes(&self) -> usize {
             let kept = self.kept.lock().expect("project images lock");
-            kept.iter().map(|kept| kept.bytes).sum()
+            kept.iter().map(KeptImage::counted_bytes).sum()
         }
+    }
+
+    /// The bytes of the Mach-O fixture, and a scratch file of them.
+    fn macho(files: &Files, name: &str) -> (PathBuf, usize) {
+        let bytes = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../fixtures/bin")
+                .join("arm64-symbolized"),
+        )
+        .expect("fixture");
+        let path = files.0.join(name);
+        std::fs::write(&path, &bytes).expect("write the binary");
+        (path, bytes.len())
+    }
+
+    /// Build the lookup tables of a Mach-O image, as a request on it does,
+    /// and return what they count.
+    fn build_tables(image: &ServedImage) -> usize {
+        let ServedImage::MachO(macho) = image else {
+            panic!("a Mach-O image");
+        };
+        macho.tables();
+        image.index_bytes()
     }
 
     #[test]
@@ -439,6 +487,64 @@ mod tests {
             (images.projects(), images.bytes()),
             (vec!["a".into()], unit)
         );
+    }
+
+    /// The lookup tables of an image count with its file: a request that
+    /// builds them can push the kept images over the byte bound, and the
+    /// least recently used image goes, as when a file is added.
+    #[test]
+    fn the_lookup_tables_count_against_the_byte_bound() {
+        let files = Files::new("tables");
+        let (a, length) = macho(&files, "a");
+        let (b, _) = macho(&files, "b");
+        let tables = build_tables(&load(&a).expect("image"));
+        assert!(tables > 0);
+        let loads = Cell::new(0);
+
+        // Two files fit; with the tables of one of them they do not.
+        let images = images(4, 2 * length + tables - 1);
+        images.ask("a", &a, &loads);
+        images.ask("b", &b, &loads);
+        let used = images.ask("a", &a, &loads);
+        assert_eq!(
+            (images.projects(), images.bytes()),
+            (vec!["b".into(), "a".into()], 2 * length)
+        );
+        assert_eq!(build_tables(&used), tables);
+        assert_eq!(images.bytes(), 2 * length + tables);
+        images.settle();
+        assert_eq!(
+            (images.projects(), images.bytes()),
+            (vec!["a".into()], length + tables)
+        );
+        // The dropped image is loaded again; the kept one is not.
+        let before = loads.get();
+        images.ask("a", &a, &loads);
+        assert_eq!(loads.get(), before);
+        images.ask("b", &b, &loads);
+        assert_eq!(loads.get(), before + 1);
+    }
+
+    /// An image whose file and tables together pass the bound alone is
+    /// served and not kept, as an image whose file passes it is.
+    #[test]
+    fn an_image_that_is_over_the_byte_bound_with_its_tables_is_not_kept() {
+        let files = Files::new("tables-alone");
+        let (a, length) = macho(&files, "a");
+        let tables = build_tables(&load(&a).expect("image"));
+        let loads = Cell::new(0);
+        let images = images(4, length + tables - 1);
+
+        let image = images.ask("a", &a, &loads);
+        assert_eq!(images.projects(), ["a"]);
+        build_tables(&image);
+        images.settle();
+        assert_eq!((images.projects(), images.bytes()), (vec![], 0));
+        // The request that built them still holds its image and its tables.
+        assert_eq!(image.index_bytes(), tables);
+        // The next request loads the image and builds its tables again.
+        let again = images.ask("a", &a, &loads);
+        assert_eq!((loads.get(), again.index_bytes()), (2, 0));
     }
 
     #[test]

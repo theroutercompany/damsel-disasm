@@ -7,7 +7,7 @@ use super::common::{
 use crate::output;
 use clap::Args;
 use damsel_core::BinaryImage;
-use damsel_macho::disassemble_v2;
+use damsel_macho::{AnnotationTables, disassemble_v2, disassemble_v2_with_tables};
 use std::path::PathBuf;
 
 /// The project's user types (plan feature 7, slice 2) from the facts
@@ -85,14 +85,20 @@ fn selector_request(selector: &str) -> Result<damsel_core::DisassemblyRequestV2,
 }
 
 /// Disassemble `request`, lift and render it; with `hints`, through the
-/// typed renderer. Returns the start address of the window too.
+/// typed renderer. Returns the start address of the window too. With
+/// `tables` (built from `image`) the request does not build its own.
 fn lift_request(
     image: &BinaryImage,
+    tables: Option<&AnnotationTables>,
     request: &damsel_core::DisassemblyRequestV2,
     selector: &str,
     hints: Option<&damsel_decomp::TypeHints>,
 ) -> Result<(DecompiledFunction, u64), CliRunError> {
-    let result = disassemble_v2(image, request).map_err(map_macho_error)?;
+    let result = match tables {
+        Some(tables) => disassemble_v2_with_tables(image, tables, request),
+        None => disassemble_v2(image, request),
+    }
+    .map_err(map_macho_error)?;
     if result.instructions.is_empty() {
         return Err(CliRunError::command(
             "function_not_found",
@@ -125,14 +131,26 @@ pub(crate) fn decompile_project_function(
     image: &BinaryImage,
     selector: &str,
 ) -> Result<DecompiledFunction, CliRunError> {
-    lift_request(image, &selector_request(selector)?, selector, None)
+    decompile_project_function_with(image, None, selector)
+}
+
+/// `decompile_project_function` with the lookup tables of a server that
+/// keeps them with its image.
+pub(crate) fn decompile_project_function_with(
+    image: &BinaryImage,
+    tables: Option<&AnnotationTables>,
+    selector: &str,
+) -> Result<DecompiledFunction, CliRunError> {
+    lift_request(image, tables, &selector_request(selector)?, selector, None)
         .map(|(decompiled, _)| decompiled)
 }
 
 /// `decompile_project_function` for a function the server has sized
 /// itself: the `length` bytes at `start`, rendered as the function `name`.
-pub(crate) fn decompile_project_window(
+/// With the lookup tables of a server that keeps them with its image.
+pub(crate) fn decompile_project_window_with(
     image: &BinaryImage,
+    tables: Option<&AnnotationTables>,
     start: u64,
     length: usize,
     name: &str,
@@ -141,7 +159,7 @@ pub(crate) fn decompile_project_window(
         damsel_core::DisassemblyTarget::Address(start),
         damsel_core::DisassemblyLimit::Bytes(length),
     );
-    lift_request(image, &request, name, None).map(|(decompiled, _)| decompiled)
+    lift_request(image, tables, &request, name, None).map(|(decompiled, _)| decompiled)
 }
 
 /// A parsed steering assertion: register = value, optionally pinned at
@@ -826,7 +844,7 @@ pub(crate) fn handle_decompile(
         MachoWindow::Engine => selector_request(selector)?,
     };
     drop(index);
-    let (decompiled, function_address) = lift_request(&image, &request, selector, hints)?;
+    let (decompiled, function_address) = lift_request(&image, None, &request, selector, hints)?;
 
     // Persist the assertions as user_asserted facts (provenance steer_v1
     // + actor) and surface the pins in the output.

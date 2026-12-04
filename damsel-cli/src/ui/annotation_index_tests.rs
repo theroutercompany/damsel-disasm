@@ -174,6 +174,71 @@ fn a_second_image_request_does_not_build_the_index_again() {
     }
 }
 
+/// A store of uploaded images: the fixture, `count` times.
+fn store_of(count: usize) -> (super::StoreInner, usize) {
+    let bytes = fixture(MACHO);
+    let length = bytes.len();
+    let mut inner = super::StoreInner::default();
+    for at in 0..count {
+        let image = ServedImage::from_bytes(MACHO.to_string(), bytes.clone()).expect("load");
+        inner.images.insert(
+            format!("{at}"),
+            super::StoredImage {
+                image: Arc::new(image),
+                labels: Arc::new(std::sync::OnceLock::new()),
+                digest: at as u64,
+                len: length,
+                last_used: at as u64,
+            },
+        );
+        inner.total_bytes += length;
+    }
+    (inner, length)
+}
+
+fn build_tables(inner: &super::StoreInner, id: &str) -> usize {
+    let ServedImage::MachO(macho) = &*inner.images[id].image else {
+        panic!("a Mach-O image");
+    };
+    macho.tables();
+    inner.images[id].image.index_bytes()
+}
+
+/// The lookup tables of an uploaded image count with its file: a request
+/// that builds them can push the stored images over the byte bound, and the
+/// least recently used one goes. The image the request is for, and the
+/// pinned one, stay.
+#[test]
+fn the_lookup_tables_count_against_the_byte_bound_of_uploads() {
+    let (mut inner, length) = store_of(3);
+    let tables = build_tables(&inner, "2");
+    assert!(tables > 0);
+    assert_eq!(inner.counted_bytes(), 3 * length + tables);
+    // Three files fit; with the tables of two of them they do not.
+    let bound = 3 * length + tables;
+    inner.evict_over_bounds("2", bound);
+    assert_eq!(inner.images.len(), 3);
+    build_tables(&inner, "1");
+    inner.evict_over_bounds("2", bound);
+    let mut kept: Vec<_> = inner.images.keys().cloned().collect();
+    kept.sort();
+    assert_eq!(kept, ["1", "2"]);
+    assert_eq!(inner.total_bytes, 2 * length);
+
+    // The image of the request stays, though it is over the bound alone.
+    inner.evict_over_bounds("2", length);
+    assert_eq!(inner.images.keys().cloned().collect::<Vec<_>>(), ["2"]);
+
+    // The pinned image stays, too.
+    let (mut inner, length) = store_of(3);
+    inner.pinned = Some("0".to_string());
+    build_tables(&inner, "0");
+    inner.evict_over_bounds("2", length);
+    let mut kept: Vec<_> = inner.images.keys().cloned().collect();
+    kept.sort();
+    assert_eq!(kept, ["0", "2"]);
+}
+
 /// An index belongs to its image: a second image builds its own, once.
 #[test]
 fn each_image_builds_its_own_index_once() {

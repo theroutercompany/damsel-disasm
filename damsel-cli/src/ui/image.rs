@@ -9,9 +9,12 @@ use super::{ApiError, DisasmOptions, DisasmWindow, TargetKind};
 use crate::{CliRunError, map_macho_error, output, parse_address};
 use damsel_core::{Annotation, Architecture, BinaryImage, DecodedInstruction, Reference};
 use damsel_elf::{ElfImage, ElfSymbol};
+use damsel_macho::AnnotationTables;
 use serde_json::json;
 use std::borrow::Cow;
+use std::ops::Deref;
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// The most code the server lifts and renders as one function: bytes,
 /// instructions and basic blocks.
@@ -79,8 +82,56 @@ thread_local! {
 
 /// An image the server holds.
 pub(super) enum ServedImage {
-    MachO(Box<BinaryImage>),
+    MachO(Box<MachoImage>),
     Elf(Box<ElfImage>),
+}
+
+/// A Mach-O image and the lookup tables of its disassembler.
+///
+/// The tables are the engine's annotation index and its tables of symbols
+/// (`damsel_macho::AnnotationTables`). Building them costs what the size of
+/// the image's symbol, import and stub lists costs, about a tenth of a
+/// second for a large program, where decoding, lifting and rendering a
+/// small function cost a few milliseconds. So they are built once, by the
+/// first request that disassembles, and every later request on the image
+/// reads them. They live and die with the image: whoever holds the image
+/// keeps them, and the caches that hold images count their size
+/// ([`ServedImage::index_bytes`]).
+///
+/// Threads: the tables are built by `OnceLock`, so two requests that ask at
+/// the same time build them once, and are read-only after that.
+pub(super) struct MachoImage {
+    image: BinaryImage,
+    tables: OnceLock<AnnotationTables>,
+}
+
+impl MachoImage {
+    pub(super) fn new(image: BinaryImage) -> Self {
+        Self {
+            image,
+            tables: OnceLock::new(),
+        }
+    }
+
+    /// The tables of the image, built by the first call.
+    pub(super) fn tables(&self) -> &AnnotationTables {
+        self.tables
+            .get_or_init(|| AnnotationTables::build(&self.image))
+    }
+
+    /// The bytes the tables hold now: none before the first request that
+    /// disassembles.
+    fn tables_bytes(&self) -> usize {
+        self.tables.get().map_or(0, AnnotationTables::heap_bytes)
+    }
+}
+
+impl Deref for MachoImage {
+    type Target = BinaryImage;
+
+    fn deref(&self) -> &BinaryImage {
+        &self.image
+    }
 }
 
 /// The section that holds an address, for the resolve route.
@@ -99,7 +150,7 @@ impl ServedImage {
             return load_elf(label, bytes, Linking::Linked).map(|image| Self::Elf(Box::new(image)));
         }
         damsel_macho::load_bytes(Some(label), bytes)
-            .map(|image| Self::MachO(Box::new(image)))
+            .map(|image| Self::MachO(Box::new(MachoImage::new(image))))
             .map_err(map_macho_error)
     }
 
@@ -107,9 +158,8 @@ impl ServedImage {
     pub(super) fn from_project(project_dir: &Path) -> Result<Self, CliRunError> {
         match Self::elf_of_project(project_dir)? {
             Some(image) => Ok(image),
-            None => {
-                crate::load_project_image(project_dir).map(|image| Self::MachO(Box::new(image)))
-            }
+            None => crate::load_project_image(project_dir)
+                .map(|image| Self::MachO(Box::new(MachoImage::new(image)))),
         }
     }
 
@@ -137,6 +187,16 @@ impl ServedImage {
         // out at (from 0x1000, one after another).
         load_elf(label, bytes, Linking::ObjectAllowed)
             .map(|image| Some(Self::Elf(Box::new(image))))
+    }
+
+    /// The bytes the image holds beside its file: the lookup tables of its
+    /// disassembler, once a request has built them. The caches that bound
+    /// the bytes of the images they keep count this with the file.
+    pub(super) fn index_bytes(&self) -> usize {
+        match self {
+            Self::MachO(image) => image.tables_bytes(),
+            Self::Elf(_) => 0,
+        }
     }
 
     /// The bytes of the file the image was loaded from.
@@ -220,6 +280,19 @@ impl ServedImage {
                 .iter()
                 .find(|region| region.name == name)
                 .map(|region| region.address),
+        }
+    }
+
+    /// `symbol_address`, for a request that disassembles: a Mach-O image
+    /// answers from its tables, which that request builds or finds anyway,
+    /// where `symbol_address` scans the symbol table.
+    pub(super) fn symbol_address_for_disassembly(&self, name: &str) -> Option<u64> {
+        match self {
+            Self::MachO(image) => image
+                .tables()
+                .symbol_by_name(image, name)
+                .map(|symbol| symbol.address),
+            Self::Elf(_) => self.symbol_address(name),
         }
     }
 
