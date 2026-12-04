@@ -18,6 +18,7 @@ if (inPage) {
       state.notes = new Map();
       state.functions = [];
       forgetStrings();
+      forgetFunctions();
       forgetCalls();
       forgetImage();
       restorePlace().catch(() => forgetImage());
@@ -212,6 +213,16 @@ const elements = !inPage ? {} : {
   stringsList: document.getElementById("strings-list"),
   stringsMore: document.getElementById("strings-more"),
   stringsFirst: document.getElementById("strings-first"),
+  functionsButton: document.getElementById("functions-button"),
+  functionsPane: document.getElementById("functions-pane"),
+  functionsClose: document.getElementById("functions-close"),
+  functionsFilter: document.getElementById("functions-filter"),
+  functionsSort: document.getElementById("functions-sort"),
+  functionsStatus: document.getElementById("functions-status"),
+  functionsMessage: document.getElementById("functions-message"),
+  functionsRetry: document.getElementById("functions-retry"),
+  functionsList: document.getElementById("functions-list"),
+  functionsSpace: document.getElementById("functions-space"),
   callsButton: document.getElementById("calls-button"),
   callsSection: document.getElementById("calls-section"),
   callsClose: document.getElementById("calls-close"),
@@ -356,6 +367,7 @@ function pulseSurface(node) {
 
 function updateFileSummary() {
   elements.stringsButton.hidden = state.project === null;
+  elements.functionsButton.hidden = state.project === null;
   elements.callsButton.hidden = state.project === null;
   const label = elements.fileSummary.querySelector(".summary-label");
   const value = elements.fileSummary.querySelector(".summary-value");
@@ -663,6 +675,7 @@ function forgetImage() {
   suggest.goto?.clear();
   resetPalette();
   closeXrefs();
+  forgetFunctions();
   forgetCalls();
   forgetGraph();
   previews.clear();
@@ -695,6 +708,7 @@ function adoptImage(image) {
   suggest.goto?.clear();
   resetPalette();
   closeXrefs();
+  forgetFunctions();
   forgetCalls();
   forgetGraph();
   previews.clear();
@@ -4604,6 +4618,15 @@ const SHORTCUTS = [
     available: needsRow,
     run: () => openGraph(),
   },
+  {
+    action: "functions",
+    match: [{ key: "l" }],
+    title: "Show or hide the function list",
+    description:
+      "Show or hide the functions of the project (project only); in the list, the arrows, Page keys, Home and End move over all of them, Enter goes to a function and / filters by name",
+    available: needsProject,
+    run: () => toggleFunctions(),
+  },
 ];
 
 const KEY_NAMES = { ArrowLeft: "←", ArrowRight: "→", Escape: "Esc", " ": "Space" };
@@ -5010,6 +5033,7 @@ function installEventHandlers() {
   installNoteHandlers();
   installXrefHandlers();
   installStringsHandlers();
+  installFunctionsHandlers();
   installCallsHandlers();
   installPaletteHandlers();
   elements.hexButton.addEventListener("click", toggleHex);
@@ -6380,21 +6404,7 @@ async function showStringUses() {
 // pseudocode, and over it when both are on; on a narrow one it is part of
 // the page flow.
 function placeStrings() {
-  const pane = elements.stringsPane;
-  if (pane.hidden) {
-    return;
-  }
-  const column = elements.inspectorPane.getBoundingClientRect();
-  if (window.matchMedia("(max-width: 80rem)").matches || column.width === 0) {
-    pane.style.cssText = "";
-    return;
-  }
-  const top = Math.max(column.top, 0);
-  const bottom = Math.min(column.bottom, window.innerHeight);
-  pane.style.left = `${column.left}px`;
-  pane.style.width = `${column.width}px`;
-  pane.style.top = `${top}px`;
-  pane.style.height = `${Math.max(bottom - top, 0)}px`;
+  placeOverInspector(elements.stringsPane);
 }
 
 // `s` or the Strings button: shows the panel, or hides it.
@@ -6412,6 +6422,8 @@ function toggleStrings() {
     );
     return;
   }
+  // One panel at a time over the inspector column.
+  closeFunctions();
   stringsBox.opener = document.activeElement;
   elements.stringsPane.hidden = false;
   elements.stringsButton.setAttribute("aria-pressed", "true");
@@ -6592,6 +6604,792 @@ function installStringsHandlers() {
   );
   window.addEventListener("resize", placeStrings);
   document.addEventListener("scroll", placeStrings, { capture: true, passive: true });
+}
+
+// --- The functions of the bound project (WEB-F06).
+//
+// A virtual list over every function of the project: the scroll height
+// comes from the count the server gives, only the rows in view (and a few
+// more each side) are in the document, and the pages they are in are read
+// as the reader scrolls. The filter and the order are the server's. A page
+// is read by the key the page before gave when that page is held, and by
+// position when it is not (a jump with the End key or the scroll bar),
+// because no key leads to it.
+
+// Rows asked of the server at a time; the route refuses more than 1000.
+const FUNCTIONS_PAGE = 100;
+// The most rows a page can be asked to hold.
+const FUNCTIONS_MAX_PAGE = 1000;
+// The height of a row in CSS pixels. The style sheet gives the rows this
+// height; the layout of the list is computed from it.
+const FUNCTIONS_ROW_HEIGHT = 28;
+// Rows drawn above and below the ones in view.
+const FUNCTIONS_OVERSCAN = 6;
+// The tallest scroll area the list asks a browser for. Chrome stops at
+// about 33 million pixels, Firefox at 17 million; past this the area is
+// squeezed and a pixel of scroll is more than a row.
+const FUNCTIONS_MAX_HEIGHT = 16_000_000;
+// Pages the list keeps. The ones farthest from the last page that arrived
+// go first.
+const FUNCTIONS_KEPT_PAGES = 40;
+// The wait after a key in the filter before the server is asked.
+const FUNCTIONS_FILTER_DELAY = 250;
+const FUNCTIONS_SORTS = ["address", "name"];
+
+// The URL of one page of the functions route: of the order `sort` and the
+// functions whose name contains `filter`, after the key `after` (the `next`
+// of the page before) or else from row `offset`; the first page has
+// neither. `total: false` asks for no count, for a list that has it. What the
+// server would refuse is not sent.
+function functionsRequest(
+  projectId,
+  {
+    sort = "address",
+    filter = "",
+    after = null,
+    offset = null,
+    limit = FUNCTIONS_PAGE,
+    total = true,
+  } = {},
+) {
+  const rows = Number.isInteger(limit)
+    ? Math.min(Math.max(limit, 1), FUNCTIONS_MAX_PAGE)
+    : FUNCTIONS_PAGE;
+  const query = new URLSearchParams({
+    limit: String(rows),
+    sort: FUNCTIONS_SORTS.includes(sort) ? sort : "address",
+  });
+  if (typeof filter === "string" && filter !== "") {
+    query.set("name", filter);
+  }
+  if (typeof after === "string" && after !== "") {
+    query.set("after", after);
+  } else if (Number.isSafeInteger(offset) && offset > 0) {
+    query.set("offset", String(offset));
+  }
+  if (total === false) {
+    query.set("total", "0");
+  }
+  return `/api/projects/${encodeURIComponent(projectId)}/functions?${query}`;
+}
+
+// A page of the route as the list keeps it: `{ rows, next, total, sort }`,
+// each row `{ address, name, seeds }` with the address as "0x..." in lower
+// case and a null name for a function without one. `next` is null on the
+// last page, `total` and `sort` null when the answer has none the page can
+// use. A row is where its position says, so an answer with an entry that is
+// no function, or of another form, is no page: null.
+function functionsPage(answer) {
+  if (answer === null || typeof answer !== "object" || !Array.isArray(answer.functions)) {
+    return null;
+  }
+  const rows = [];
+  for (const entry of answer.functions) {
+    const address = normalAddress(entry?.address);
+    if (address === null) {
+      return null;
+    }
+    rows.push({
+      address,
+      name: typeof entry.name === "string" && entry.name !== "" ? entry.name : null,
+      seeds: Array.isArray(entry.seeds) ? entry.seeds.filter((seed) => typeof seed === "string") : [],
+    });
+  }
+  return {
+    rows,
+    next: typeof answer.next === "string" && answer.next !== "" ? answer.next : null,
+    total: Number.isSafeInteger(answer.total) && answer.total >= 0 ? answer.total : null,
+    sort: FUNCTIONS_SORTS.includes(answer.sort) ? answer.sort : null,
+  };
+}
+
+// Which rows of a list of `total` are in the document when the box, `viewport`
+// pixels high, is scrolled to `scrollTop`: rows `first` up to (not including)
+// `last`, the row `first` at `top` pixels from the top of the scroll area,
+// which is `height` pixels high. The rows in view and `overscan` more each
+// side; each row is `rowHeight` high. A list taller than `maxHeight` is
+// squeezed: the scroll area is `maxHeight` high and the position in it is the
+// same share of the list, so that the first row is at the top and the last
+// row at the bottom. No count yet, or none to show: no rows.
+function functionsWindow({
+  scrollTop = 0,
+  viewport = 0,
+  total = null,
+  rowHeight = FUNCTIONS_ROW_HEIGHT,
+  overscan = FUNCTIONS_OVERSCAN,
+  maxHeight = FUNCTIONS_MAX_HEIGHT,
+} = {}) {
+  if (!Number.isSafeInteger(total) || total <= 0) {
+    return { first: 0, last: 0, top: 0, height: 0 };
+  }
+  const squeezed = total * rowHeight > maxHeight;
+  const height = squeezed ? maxHeight : total * rowHeight;
+  const reach = Math.max(height - viewport, 0);
+  const at = Math.min(Math.max(Number.isFinite(scrollTop) ? scrollTop : 0, 0), reach);
+  const inView = viewport / rowHeight;
+  const topRow = squeezed
+    ? reach === 0
+      ? 0
+      : (at / reach) * Math.max(total - inView, 0)
+    : at / rowHeight;
+  const first = Math.max(Math.floor(topRow) - overscan, 0);
+  const last = Math.min(Math.ceil(topRow + inView) + overscan, total);
+  return {
+    first,
+    last,
+    top: squeezed ? at - (topRow - first) * rowHeight : first * rowHeight,
+    height,
+  };
+}
+
+// The scroll position that brings row `index` into view with the least
+// movement, or null when it is in view already (or is no row of the list).
+// A row below the view ends where the box ends, a row above starts at its
+// top. In a squeezed list the position is right to the row.
+function functionsScrollFor(
+  index,
+  {
+    scrollTop = 0,
+    viewport = 0,
+    total = null,
+    rowHeight = FUNCTIONS_ROW_HEIGHT,
+    maxHeight = FUNCTIONS_MAX_HEIGHT,
+  } = {},
+) {
+  if (!Number.isSafeInteger(total) || !Number.isInteger(index) || index < 0 || index >= total) {
+    return null;
+  }
+  const squeezed = total * rowHeight > maxHeight;
+  const height = squeezed ? maxHeight : total * rowHeight;
+  const reach = Math.max(height - viewport, 0);
+  const at = Math.min(Math.max(scrollTop, 0), reach);
+  const inView = viewport / rowHeight;
+  const slack = 1e-6;
+  const topRow = squeezed
+    ? reach === 0
+      ? 0
+      : (at / reach) * Math.max(total - inView, 0)
+    : at / rowHeight;
+  let target;
+  if (index < topRow - slack) {
+    target = index;
+  } else if (index + 1 > topRow + inView + slack) {
+    target = Math.max(index + 1 - inView, 0);
+  } else {
+    return null;
+  }
+  const scroll = squeezed
+    ? (target / Math.max(total - inView, slack)) * reach
+    : target * rowHeight;
+  return Math.min(Math.max(scroll, 0), reach);
+}
+
+// The pages of one listing: the rows read so far and where each came from.
+// The list is of one `sort` and `filter`; `reset` starts another listing
+// and an answer to a question asked of the one before is dropped. `plan`
+// says which pages the rows from `first` to `last` need and marks them as
+// asked; `accept` or `fail` answers one of them.
+function createFunctionList({ size = FUNCTIONS_PAGE, kept = FUNCTIONS_KEPT_PAGES } = {}) {
+  let pages = new Map();
+  const list = {
+    generation: 0,
+    sort: "address",
+    filter: "",
+    // The number of rows of the listing, null until a page says.
+    total: null,
+    // How many pages are held (read, not asked for).
+    get held() {
+      return [...pages.values()].filter((entry) => entry.state === "loaded").length;
+    },
+    get failed() {
+      return [...pages.values()].some((entry) => entry.state === "failed");
+    },
+    reset({ sort = "address", filter = "" } = {}) {
+      list.generation += 1;
+      list.sort = FUNCTIONS_SORTS.includes(sort) ? sort : "address";
+      list.filter = typeof filter === "string" ? filter : "";
+      list.total = null;
+      pages = new Map();
+    },
+    // The state of page `page`: "loading", "loaded", "failed" or null.
+    state(page) {
+      return pages.get(page)?.state ?? null;
+    },
+    // The row at `index`, or null when its page is not held.
+    row(index) {
+      if (!Number.isInteger(index) || index < 0) {
+        return null;
+      }
+      const entry = pages.get(Math.floor(index / size));
+      return entry?.state === "loaded" ? (entry.rows[index % size] ?? null) : null;
+    },
+    // The requests the rows `first` up to `last` need: each `{ generation,
+    // page, after, offset }`, with the key of the page before when that is
+    // held and its position when not. Until the count is known only the
+    // first page is asked for. A page asked for, held or failed is not
+    // asked for again.
+    plan(first, last) {
+      const found = [];
+      const count = list.total === null ? 1 : Math.ceil(list.total / size);
+      const from = list.total === null ? 0 : Math.max(Math.floor(first / size), 0);
+      const to = Math.min(Math.floor((Math.max(last, first + 1) - 1) / size), count - 1);
+      for (let page = from; page <= to; page += 1) {
+        if (pages.has(page)) {
+          continue;
+        }
+        const before = pages.get(page - 1);
+        const after = page > 0 && before?.state === "loaded" ? before.next : null;
+        pages.set(page, { state: "loading" });
+        found.push({
+          generation: list.generation,
+          page,
+          after,
+          offset: page === 0 || after !== null ? null : page * size,
+        });
+      }
+      return found;
+    },
+    // Takes the answer to a request, a `functionsPage`. False for an
+    // answer to a question of an older listing, one asked for no longer,
+    // or one of another order than the list's.
+    accept(ticket, page) {
+      if (ticket.generation !== list.generation || pages.get(ticket.page)?.state !== "loading") {
+        return false;
+      }
+      if (page.sort !== null && page.sort !== list.sort) {
+        return false;
+      }
+      pages.set(ticket.page, { state: "loaded", rows: page.rows.slice(0, size), next: page.next });
+      if (page.total !== null) {
+        list.total = page.total;
+      }
+      // The pages farthest from this one go first.
+      while (list.held > kept) {
+        let farthest = null;
+        for (const [number, entry] of pages) {
+          if (
+            entry.state === "loaded" &&
+            (farthest === null ||
+              Math.abs(number - ticket.page) > Math.abs(farthest - ticket.page))
+          ) {
+            farthest = number;
+          }
+        }
+        pages.delete(farthest);
+      }
+      return true;
+    },
+    // Marks the page of a request that failed; false for an old request.
+    fail(ticket) {
+      if (ticket.generation !== list.generation || pages.get(ticket.page)?.state !== "loading") {
+        return false;
+      }
+      pages.set(ticket.page, { state: "failed" });
+      return true;
+    },
+    // Lets the pages that failed be asked for again.
+    retry() {
+      for (const [number, entry] of [...pages]) {
+        if (entry.state === "failed") {
+          pages.delete(number);
+        }
+      }
+    },
+  };
+  return list;
+}
+
+// The line over the list: how many functions match the filter of how many
+// the project has (`all`, in address order with no filter, null while not
+// known), or how many there are. In name order the functions without a name
+// are not listed, which the line says. `loading` is true while the first page
+// is on its way.
+function functionsCountText({ total = null, all = null, filter = "", sort = "address", loading = false } = {}) {
+  if (!Number.isSafeInteger(total) || total < 0) {
+    return loading ? "Reading the functions…" : "";
+  }
+  const count = (value) => String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  const known = Number.isSafeInteger(all) && all >= 0;
+  if (filter !== "") {
+    if (total === 0) {
+      return known ? `No function matches \u00b7 0 of ${count(all)}` : "No function matches";
+    }
+    return known ? `${count(total)} of ${count(all)}` : `${count(total)} match`;
+  }
+  if (total === 0 && (sort === "address" || !known || all === 0)) {
+    return "The project has no functions.";
+  }
+  if (sort === "name" && known && total < all) {
+    return `${count(total)} named of ${count(all)}`;
+  }
+  return `${count(total)} ${total === 1 ? "function" : "functions"}`;
+}
+
+// What a row shows, as text: the address, and the name with the characters
+// that would hide or reorder text escaped like a string's (a name is the
+// binary's own text). A function without a name says so in words.
+function functionRowParts(row) {
+  const unnamed = row.name === null || row.name === undefined || row.name === "";
+  return {
+    address: row.address,
+    name: unnamed ? "(unnamed)" : stringDisplay(row.name),
+    unnamed,
+  };
+}
+
+// The list as the page has it. `list` holds the rows; `all` is the number of
+// functions of the project (known once a page of the whole list has come);
+// `active` the index of the chosen row, null for none; `project` the project
+// the rows are of.
+const functionsBox = {
+  list: createFunctionList(),
+  project: null,
+  all: null,
+  active: null,
+  message: "",
+  timer: null,
+  frame: 0,
+  opener: null,
+  abort: null,
+  watcher: null,
+};
+
+function functionsOpen() {
+  return !elements.functionsPane.hidden;
+}
+
+// How many rows fit in the box, for the Page keys.
+function functionsRowsInView() {
+  return Math.max(Math.floor(elements.functionsList.clientHeight / FUNCTIONS_ROW_HEIGHT) - 1, 1);
+}
+
+function functionsView() {
+  return {
+    scrollTop: elements.functionsList.scrollTop,
+    viewport: elements.functionsList.clientHeight,
+    total: functionsBox.list.total,
+  };
+}
+
+// One row of the list: row `index`, `row` read or null while its page is on
+// its way. The binary's text goes in as text nodes, never as markup.
+function functionRowNode(index, row, top) {
+  const node = document.createElement("div");
+  node.className = "functions-row";
+  node.id = `function-${index}`;
+  node.dataset.index = String(index);
+  node.style.top = `${top}px`;
+  node.setAttribute("role", "option");
+  node.setAttribute("aria-posinset", String(index + 1));
+  node.setAttribute("aria-setsize", String(functionsBox.list.total));
+  node.setAttribute("aria-selected", String(index === functionsBox.active));
+  const address = document.createElement("span");
+  address.className = "mono functions-address";
+  const name = document.createElement("span");
+  name.className = "functions-name";
+  if (row === null) {
+    node.classList.add("is-pending");
+    node.setAttribute("aria-busy", "true");
+    name.textContent = "…";
+  } else {
+    const parts = functionRowParts(row);
+    address.textContent = parts.address;
+    name.textContent = parts.name;
+    node.title = `${parts.address} ${parts.name}`;
+    if (parts.unnamed) {
+      name.classList.add("is-unnamed");
+    }
+  }
+  node.append(address, name);
+  return node;
+}
+
+// The status line, the buttons and the rows in the document for the scroll
+// position the box is at; then the pages those rows need are asked for.
+function renderFunctions() {
+  const list = functionsBox.list;
+  const found = functionsWindow({ ...functionsView() });
+  elements.functionsSpace.style.height = `${found.height}px`;
+  const rows = [];
+  for (let index = found.first; index < found.last; index += 1) {
+    rows.push(
+      functionRowNode(index, list.row(index), found.top + (index - found.first) * FUNCTIONS_ROW_HEIGHT),
+    );
+  }
+  elements.functionsSpace.replaceChildren(...rows);
+  const shown = functionsBox.active !== null && document.getElementById(`function-${functionsBox.active}`);
+  if (shown) {
+    elements.functionsList.setAttribute("aria-activedescendant", `function-${functionsBox.active}`);
+  } else {
+    elements.functionsList.removeAttribute("aria-activedescendant");
+  }
+  elements.functionsStatus.textContent = functionsCountText({
+    total: list.total,
+    all: functionsBox.all,
+    filter: list.filter,
+    sort: list.sort,
+    loading: functionsBox.project !== null && !list.failed,
+  });
+  elements.functionsMessage.textContent = functionsBox.message;
+  elements.functionsMessage.hidden = functionsBox.message === "";
+  elements.functionsRetry.hidden = !list.failed;
+  // A few rows more each side are read ahead.
+  loadFunctions(found.first - FUNCTIONS_PAGE / 2, found.last + FUNCTIONS_PAGE / 2);
+}
+
+// Draws the list once for the scrolling that came since the last drawing.
+function scheduleFunctions() {
+  if (functionsBox.frame !== 0) {
+    return;
+  }
+  functionsBox.frame = window.requestAnimationFrame(() => {
+    functionsBox.frame = 0;
+    if (functionsOpen()) {
+      renderFunctions();
+    }
+  });
+}
+
+// Reads the pages the rows `first` up to `last` need. Each answer is used
+// only if the list it was asked for is still the list: a newer filter or
+// order has started another one.
+function loadFunctions(first, last) {
+  if (!projectShown() || functionsBox.project === null) {
+    return;
+  }
+  const list = functionsBox.list;
+  const { sort, filter } = list;
+  const project = functionsBox.project;
+  // The count comes with the first page; the pages after it do not ask.
+  const counted = list.total !== null;
+  for (const ticket of list.plan(Math.max(first, 0), last)) {
+    readFunctionPage(ticket, project, sort, filter, !counted);
+  }
+}
+
+async function readFunctionPage(ticket, project, sort, filter, total) {
+  const list = functionsBox.list;
+  const signal = functionsBox.abort?.signal;
+  let page = null;
+  let failure = "The server could not be reached.";
+  try {
+    const response = await apiFetch(
+      functionsRequest(project, {
+        sort,
+        filter,
+        after: ticket.after,
+        offset: ticket.offset,
+        total,
+      }),
+      { signal },
+    );
+    if (response.ok) {
+      page = functionsPage(await response.json());
+      failure = "The server did not answer with functions.";
+    } else {
+      failure = await refusal(response);
+    }
+  } catch (error) {
+    // The message says so.
+  }
+  if (ticket.generation !== list.generation) {
+    return;
+  }
+  if (page === null) {
+    if (list.fail(ticket)) {
+      functionsBox.message = `The functions could not be read. ${failure}`;
+    }
+  } else if (list.accept(ticket, page)) {
+    functionsBox.message = "";
+    if (filter === "" && sort === "address" && page.total !== null) {
+      functionsBox.all = page.total;
+    }
+  }
+  if (functionsOpen()) {
+    renderFunctions();
+  }
+}
+
+// Starts the listing again with the order and the filter of the controls:
+// the first page is read, the list is at its top and no row is chosen. What
+// is on its way for the listing before is given up.
+function restartFunctions() {
+  functionsBox.abort?.abort();
+  functionsBox.abort = typeof AbortController === "undefined" ? null : new AbortController();
+  clearTimeout(functionsBox.timer);
+  functionsBox.timer = null;
+  functionsBox.list.reset({
+    sort: elements.functionsSort.value,
+    filter: elements.functionsFilter.value,
+  });
+  functionsBox.active = null;
+  functionsBox.message = "";
+  functionsBox.project = projectShown() ? state.project.id : null;
+  elements.functionsList.scrollTop = 0;
+  renderFunctions();
+}
+
+// A rename or its undo changes names, and with them the rows and their
+// order: the rows are read again where the list is.
+function refreshFunctions() {
+  if (functionsBox.project === null) {
+    return;
+  }
+  functionsBox.abort?.abort();
+  functionsBox.abort = typeof AbortController === "undefined" ? null : new AbortController();
+  functionsBox.list.reset({ sort: functionsBox.list.sort, filter: functionsBox.list.filter });
+  if (functionsOpen()) {
+    renderFunctions();
+  }
+}
+
+// Chooses row `index` and, unless `reveal` is false, scrolls so that it is
+// in view; the rows are drawn at once, not at the next frame.
+function selectFunction(index, { reveal = true } = {}) {
+  const total = functionsBox.list.total;
+  if (!Number.isSafeInteger(total) || index < 0 || index >= total) {
+    return;
+  }
+  functionsBox.active = index;
+  const scrollTop = reveal ? functionsScrollFor(index, functionsView()) : null;
+  if (scrollTop !== null) {
+    elements.functionsList.scrollTop = scrollTop;
+  }
+  renderFunctions();
+}
+
+// Enter or a click: the listing goes to the function, through the page's
+// history like any other place.
+function openFunction(index) {
+  const row = functionsBox.list.row(index);
+  if (row === null || !projectShown()) {
+    return;
+  }
+  selectFunction(index);
+  showAddress(row.address);
+}
+
+// The first row of the list that is wholly or partly in view.
+function firstFunctionInView() {
+  const found = functionsWindow({ ...functionsView() });
+  const view = functionsView();
+  return Math.min(
+    Math.max(Math.floor(found.first + (view.scrollTop - found.top) / FUNCTIONS_ROW_HEIGHT), 0),
+    Math.max((functionsBox.list.total ?? 1) - 1, 0),
+  );
+}
+
+// On a wide window the panel is laid over the inspector column, like the
+// pseudocode and the strings; on a narrow one it is part of the page flow.
+function placeOverInspector(pane) {
+  if (pane.hidden) {
+    return;
+  }
+  const column = elements.inspectorPane.getBoundingClientRect();
+  if (window.matchMedia("(max-width: 80rem)").matches || column.width === 0) {
+    pane.style.cssText = "";
+    return;
+  }
+  const top = Math.max(column.top, 0);
+  const bottom = Math.min(column.bottom, window.innerHeight);
+  pane.style.left = `${column.left}px`;
+  pane.style.width = `${column.width}px`;
+  pane.style.top = `${top}px`;
+  pane.style.height = `${Math.max(bottom - top, 0)}px`;
+}
+
+function placeFunctions() {
+  placeOverInspector(elements.functionsPane);
+}
+
+// `l` or the Functions button: shows the panel, or hides it.
+function toggleFunctions() {
+  if (functionsOpen()) {
+    closeFunctions();
+    return;
+  }
+  if (!projectShown()) {
+    setBanner(
+      state.project === null
+        ? "The functions are read from a project. Start the server with --project to use them."
+        : `The functions belong to the project ${state.project.name}; another file is loaded.`,
+      "info",
+    );
+    return;
+  }
+  // One panel at a time over the inspector column.
+  closeStrings();
+  functionsBox.opener = document.activeElement;
+  elements.functionsPane.hidden = false;
+  elements.functionsButton.setAttribute("aria-pressed", "true");
+  elements.body.dataset.functions = "on";
+  placeFunctions();
+  if (functionsBox.project !== state.project.id) {
+    restartFunctions();
+  } else {
+    renderFunctions();
+  }
+  elements.functionsList.focus({ preventScroll: true });
+  if (window.matchMedia("(max-width: 80rem)").matches) {
+    // On a narrow window the panel is in the page flow, below the listing.
+    elements.functionsPane.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function closeFunctions() {
+  if (!functionsOpen()) {
+    return;
+  }
+  const inside = elements.functionsPane.contains(document.activeElement);
+  elements.functionsPane.hidden = true;
+  elements.functionsButton.setAttribute("aria-pressed", "false");
+  delete elements.body.dataset.functions;
+  const opener = functionsBox.opener;
+  functionsBox.opener = null;
+  if (!inside) {
+    return;
+  }
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus({ preventScroll: true });
+  } else {
+    document.activeElement.blur();
+  }
+}
+
+// What Escape does with the focus in the panel: clears a filter with text in
+// it, else closes the panel. Returns false when the focus is elsewhere.
+function escapeInFunctions() {
+  if (!functionsOpen() || !elements.functionsPane.contains(document.activeElement)) {
+    return false;
+  }
+  if (document.activeElement === elements.functionsFilter && elements.functionsFilter.value !== "") {
+    elements.functionsFilter.value = "";
+    restartFunctions();
+    return true;
+  }
+  closeFunctions();
+  return true;
+}
+
+// The file or the project of the page changed: what the list holds is of
+// another. The panel closes, what is on its way is given up, the rows go, and
+// the filter and the order are the ones a new list starts with.
+function forgetFunctions() {
+  closeFunctions();
+  functionsBox.abort?.abort();
+  functionsBox.abort = null;
+  clearTimeout(functionsBox.timer);
+  functionsBox.timer = null;
+  functionsBox.list.reset();
+  Object.assign(functionsBox, { project: null, all: null, active: null, message: "" });
+  elements.functionsFilter.value = "";
+  elements.functionsSort.value = "address";
+  elements.functionsSpace.replaceChildren();
+  elements.functionsSpace.style.height = "0px";
+  elements.functionsList.scrollTop = 0;
+  elements.functionsStatus.textContent = "";
+  elements.functionsMessage.hidden = true;
+  elements.functionsRetry.hidden = true;
+}
+
+function installFunctionsHandlers() {
+  elements.functionsButton.addEventListener("click", toggleFunctions);
+  elements.functionsClose.addEventListener("click", closeFunctions);
+  elements.functionsSort.addEventListener("change", restartFunctions);
+  elements.functionsRetry.addEventListener("click", () => {
+    functionsBox.list.retry();
+    functionsBox.message = "";
+    renderFunctions();
+  });
+  // The server is asked once no key has come for a moment; a newer filter
+  // drops what an older one is waiting for.
+  elements.functionsFilter.addEventListener("input", () => {
+    clearTimeout(functionsBox.timer);
+    functionsBox.timer = window.setTimeout(restartFunctions, FUNCTIONS_FILTER_DELAY);
+  });
+  elements.functionsFilter.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      restartFunctions();
+      elements.functionsList.focus();
+    } else if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (functionsBox.timer !== null) {
+        restartFunctions();
+      }
+      elements.functionsList.focus();
+    }
+  });
+  elements.functionsList.addEventListener("scroll", scheduleFunctions, { passive: true });
+  elements.functionsList.addEventListener("click", (event) => {
+    const node = event.target instanceof Element ? event.target.closest(".functions-row") : null;
+    if (node) {
+      openFunction(Number(node.dataset.index));
+    }
+  });
+  elements.functionsList.addEventListener("keydown", (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+    const total = functionsBox.list.total;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (functionsBox.active !== null) {
+        openFunction(functionsBox.active);
+      }
+      return;
+    }
+    if (event.key === " ") {
+      // Space is the list's: it never toggles the listing's bookmark.
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (event.key === "/") {
+      event.preventDefault();
+      event.stopPropagation();
+      elements.functionsFilter.focus();
+      elements.functionsFilter.select();
+      return;
+    }
+    if (!Number.isSafeInteger(total)) {
+      return;
+    }
+    // With no row chosen yet an arrow or a Page key chooses the first row
+    // in view; Home and End go to the ends.
+    const relative = ["ArrowDown", "ArrowUp", "PageDown", "PageUp"].includes(event.key);
+    if (relative && functionsBox.active === null) {
+      event.preventDefault();
+      selectFunction(firstFunctionInView());
+      return;
+    }
+    const step = stringsStep(total, functionsBox.active, event.key, functionsRowsInView());
+    if (step === null) {
+      return;
+    }
+    event.preventDefault();
+    selectFunction(step);
+  });
+  if (typeof ResizeObserver !== "undefined") {
+    functionsBox.watcher = new ResizeObserver(() => {
+      if (functionsOpen()) {
+        renderFunctions();
+      }
+    });
+    functionsBox.watcher.observe(elements.functionsList);
+  }
+  window.addEventListener("resize", placeFunctions);
+  // The page scrolling moves the column the panel lies over; the list's own
+  // scrolling does not.
+  document.addEventListener(
+    "scroll",
+    (event) => {
+      if (event.target !== elements.functionsList) {
+        placeFunctions();
+      }
+    },
+    { capture: true, passive: true },
+  );
 }
 
 // --- The callers and callees of the function at the cursor (WEB-F26).
@@ -7792,6 +8590,7 @@ async function submitNote() {
     "info",
   );
   await refreshNotes();
+  refreshFunctions();
 }
 
 async function undoNote() {
@@ -7819,6 +8618,7 @@ async function undoNote() {
     noteBox.busy = false;
   }
   await refreshNotes();
+  refreshFunctions();
 }
 
 function installNoteHandlers() {
@@ -9790,14 +10590,16 @@ function cancelLayers() {
     highlight: state.highlight !== null,
     request: elements.body.dataset.phase !== "idle",
   };
-  // With the focus in the strings panel the press is the panel's: it
-  // clears the panel's filter or closes the panel.
+  // With the focus in the strings panel or the function list the press is
+  // the panel's: it clears the panel's filter or closes the panel.
   const strings = escapeClosesReferences(busy) && escapeInStrings();
   // The same for the calls panel; else the references close first, then
   // the calls.
-  const calls = !strings && escapeClosesReferences(busy) && escapeInCalls();
+  const functions = !strings && escapeClosesReferences(busy) && escapeInFunctions();
+  const calls = !strings && !functions && escapeClosesReferences(busy) && escapeInCalls();
   const alone =
     !strings &&
+    !functions &&
     !calls &&
     escapeClosesReferences({ ...busy, typing: isTextEntry(document.activeElement) });
   elements.shortcutOverlay.hidden = true;
@@ -9940,6 +10742,7 @@ async function restorePlace() {
     // a file was loaded: that newer state stays.
     if (launch === sessionToken) {
       state.project = project;
+      forgetFunctions();
       updateFileSummary();
       refreshNotes();
       resetPalette();
@@ -9947,6 +10750,7 @@ async function restorePlace() {
     return;
   }
   state.project = project;
+  forgetFunctions();
   resetPalette();
   state.notes = new Map();
   // The notes arrive on their own; the listing is drawn again with them.
@@ -9999,76 +10803,6 @@ if (inPage) {
     forgetImage();
   });
 }
-
-// --- Project Functions Panel (RE Power Wave 7) ---
-(function() {
-  if (!inPage) return;
-  const listEl = document.getElementById("function-list");
-  const filterEl = document.getElementById("function-filter");
-  const sectionEl = document.getElementById("project-functions-section");
-  if (!listEl || !filterEl || !sectionEl) return;
-
-  let allFunctions = [];
-
-  async function loadProjectFunctions(projectPath) {
-    if (!projectPath) return;
-    try {
-      const response = await apiFetch(`/api/projects/${encodeURIComponent(projectPath)}/functions?limit=500`);
-      if (!response.ok) return;
-      const data = await response.json();
-      allFunctions = data.functions || [];
-      render("");
-      sectionEl.style.display = "";
-    } catch (e) {
-      // Project not available — keep the panel hidden
-    }
-  }
-
-  function render(filter) {
-    const lower = filter.toLowerCase();
-    const items = allFunctions.filter(f =>
-      !filter || (f.name || "").toLowerCase().includes(lower)
-    );
-    // Names come from the analysed binary: build rows as text, never as HTML.
-    listEl.replaceChildren(...items.map(f => {
-      const row = document.createElement("div");
-      row.className = "function-row";
-      row.dataset.address = f.address;
-      row.style.cssText = "padding:2px 4px;cursor:pointer;border-bottom:1px solid #eee;";
-      const address = document.createElement("code");
-      address.textContent = f.address;
-      const name = document.createElement(f.name ? "span" : "em");
-      name.textContent = f.name || "unnamed";
-      row.append(address, " ", name);
-      return row;
-    }));
-    if (!items.length) {
-      listEl.innerHTML = "<div class='hint'>No matching functions</div>";
-    }
-
-    // Click to disassemble at function address
-    listEl.querySelectorAll(".function-row").forEach(row => {
-      row.addEventListener("click", () => {
-        const address = row.dataset.address;
-        const kindRadio = document.querySelector('input[name="target-kind"][value="address"]');
-        if (kindRadio) {
-          kindRadio.checked = true;
-          kindRadio.dispatchEvent(new Event("change"));
-        }
-        const addrInput = document.getElementById("address-input");
-        if (addrInput) {
-          addrInput.value = address;
-          addrInput.dispatchEvent(new Event("input"));
-        }
-      });
-    });
-  }
-
-  filterEl.addEventListener("input", () => render(filterEl.value));
-
-  // Expose for the main app to call when a project is available
-  window.loadProjectFunctions = loadProjectFunctions;
-})();
 
 // Pure helpers, for the tests in ui/test/. The page imports nothing from here.
 export {
@@ -10213,6 +10947,15 @@ export {
   stringsStatus,
   stringsStep,
   usedByText,
+  FUNCTIONS_PAGE,
+  FUNCTIONS_ROW_HEIGHT,
+  createFunctionList,
+  functionRowParts,
+  functionsCountText,
+  functionsPage,
+  functionsRequest,
+  functionsScrollFor,
+  functionsWindow,
   projectSummary,
   placeAfterStart,
   loadSettings,

@@ -1792,6 +1792,177 @@ body[data-density="compact"] #instruction-rows .label-row td {
   }
 }
 
+/* The functions of the bound project: a virtual list. app.js lays the panel
+   over the inspector column on a wide window, like the strings, and draws
+   only the rows in view, each `--functions-row` high (app.js has the same
+   number). The chosen row has a bar at its side and is bold: the state is
+   not told by colour alone. */
+.functions-pane {
+  --functions-row: 28px;
+  position: fixed;
+  z-index: 10;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  /* Room at the bottom for the floating dock. */
+  padding: 24px 18px 11rem;
+  background: var(--background-weak);
+  border-left: 1px solid var(--border-weak);
+}
+
+.functions-pane[hidden],
+.functions-message[hidden],
+.functions-bar .tool-button[hidden] {
+  display: none;
+}
+
+.functions-head {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.functions-head .micro-label {
+  grid-column: 1 / -1;
+}
+
+.functions-tools {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 9rem);
+  gap: 8px;
+}
+
+.functions-tools input,
+.functions-tools select {
+  min-height: 34px;
+}
+
+.functions-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.functions-bar .tool-button {
+  flex: none;
+  min-height: 28px;
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.functions-status {
+  flex: 1 1 auto;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+}
+
+/* A failure, drawn like the page's error banner. */
+.functions-message {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: 2px solid var(--danger);
+  color: var(--danger);
+  background: rgba(255, 107, 92, 0.07);
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
+.functions-list {
+  flex: 1 1 auto;
+  min-height: 6rem;
+  margin: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  border: 1px solid var(--border-weak);
+  border-radius: var(--radius-sm);
+}
+
+.functions-list:focus-visible {
+  outline: none;
+  box-shadow: var(--focus);
+}
+
+/* The scroll area: as high as the whole list; the rows in the document are
+   placed in it by app.js. */
+.functions-space {
+  position: relative;
+  width: 100%;
+}
+
+.functions-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: var(--functions-row);
+  padding: 0 8px;
+  border-left: 3px solid transparent;
+  overflow: hidden;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.functions-row:hover {
+  background: var(--interactive-softer);
+}
+
+.functions-row[aria-selected="true"] {
+  border-left-color: var(--highlight-edge);
+  background: var(--highlight);
+  font-weight: 600;
+}
+
+.functions-list:focus .functions-row[aria-selected="true"] {
+  box-shadow: inset 0 0 0 1px var(--interactive);
+}
+
+.functions-address {
+  flex: none;
+  min-width: 9ch;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
+.functions-name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-strong);
+  font-size: 0.85rem;
+  text-overflow: ellipsis;
+}
+
+/* A function without a name is in italics and the row says "(unnamed)". */
+.functions-name.is-unnamed {
+  font-style: italic;
+}
+
+/* A row whose page is on its way is a dotted line and an ellipsis. */
+.functions-row.is-pending {
+  cursor: default;
+  border-bottom: 1px dotted var(--border-weak);
+}
+
+.functions-row.is-pending .functions-name {
+  color: var(--text-dim);
+}
+
+@media (max-width: 80rem) {
+  .functions-pane {
+    position: static;
+    max-height: 75vh;
+    padding-bottom: 18px;
+    border-left: 0;
+    border-bottom: 1px solid var(--border-weak);
+  }
+
+  .functions-list {
+    max-height: 50vh;
+  }
+}
+
 /* Callers and callees of the function at the cursor: a tree in the side
    pane. Each level is indented; the depth is capped so a deep chain stays
    readable in the narrow pane. */

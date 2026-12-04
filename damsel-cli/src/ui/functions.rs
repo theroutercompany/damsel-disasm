@@ -38,6 +38,10 @@
 //!   list; it costs a scan of the index up to the row (about 10 ms for
 //!   half a million functions) where a key costs nothing. The page it
 //!   answers goes on by its `next`. Not with `after`.
+//! - `total`: `0` or `false` leaves `total` out of the answer, for a reader
+//!   that has the count already. Under a filter the count is the most of
+//!   what a page costs (tens of milliseconds for half a million functions);
+//!   `1` or `true`, the default, answers it.
 //! - `from` and `to`: the address window of the old route (the functions
 //!   that start in it and the one that starts at or before `from`), read
 //!   whole; not with `after`, `sort` or `offset`.
@@ -165,6 +169,8 @@ struct Request {
     limit: usize,
     start: Start,
     window: Option<RangeInclusive<u64>>,
+    /// Whether the answer counts the rows of the listing.
+    count: bool,
 }
 
 impl Request {
@@ -210,6 +216,13 @@ impl Request {
             },
             (None, None) => Start::First,
         };
+        let count = match query.get("total").map(String::as_str) {
+            None | Some("1" | "true") => true,
+            Some("0" | "false") => false,
+            Some(_) => {
+                return Err("invalid `total`: expected `0` or `1`".to_string());
+            }
+        };
         // `from` and `to` ask for the functions of an address window: those
         // that start in it, and the one that starts at or before `from`,
         // which is the function `from` itself is in.
@@ -238,13 +251,15 @@ impl Request {
             limit,
             start,
             window,
+            count,
         })
     }
 }
 
 /// `limit + 1` rows at most, so that the caller sees whether a page
-/// follows, and the number of rows of the whole listing.
-type Found = (Vec<Row>, u64);
+/// follows, and the number of rows of the whole listing (`None` when the
+/// request left it out).
+type Found = (Vec<Row>, Option<u64>);
 
 pub(super) async fn project_functions(
     State(_state): State<super::AppState>,
@@ -301,12 +316,14 @@ pub(super) async fn project_functions(
     let mut answer = json!({
         "functions": functions,
         "count": functions.len(),
-        "total": total,
         "sort": match request.order {
             FunctionOrder::Address => "address",
             FunctionOrder::Name => "name",
         },
     });
+    if let Some(total) = total {
+        answer["total"] = json!(total);
+    }
     if let Some(next) = next {
         answer["next"] = json!(next);
     }
@@ -333,7 +350,7 @@ fn windowed(
             seeds: row.seeds,
         })
         .collect();
-    let total = rows.len() as u64;
+    let total = request.count.then_some(rows.len() as u64);
     Ok((rows, total))
 }
 
@@ -379,12 +396,15 @@ fn indexed_page(nav: &Nav, request: &Request) -> Result<Found, damsel_project::S
     Ok((rows, total_of(nav, request)?))
 }
 
-fn total_of(nav: &Nav, request: &Request) -> Result<u64, damsel_project::StoreError> {
-    let filter = request.filter.as_deref();
-    match request.order {
-        FunctionOrder::Address => nav.function_count(filter),
-        FunctionOrder::Name => nav.named_function_count(filter),
+fn total_of(nav: &Nav, request: &Request) -> Result<Option<u64>, damsel_project::StoreError> {
+    if !request.count {
+        return Ok(None);
     }
+    let filter = request.filter.as_deref();
+    Ok(Some(match request.order {
+        FunctionOrder::Address => nav.function_count(filter)?,
+        FunctionOrder::Name => nav.named_function_count(filter)?,
+    }))
 }
 
 /// The same page from the facts: every function is read, kept, ordered and
@@ -411,7 +431,7 @@ fn scanned_page(
             (&a.name, a.address, a.source_id).cmp(&(&b.name, b.address, b.source_id))
         });
     }
-    let total = rows.len() as u64;
+    let total = request.count.then_some(rows.len() as u64);
     let from = match &request.start {
         Start::First => 0,
         Start::Offset(at) => usize::try_from(*at).map_or(rows.len(), |at| at.min(rows.len())),

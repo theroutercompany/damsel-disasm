@@ -153,18 +153,6 @@
             </section>
           </aside>
 
-          <section class="pane-section" id="project-functions-section" style="display:none">
-            <div class="section-head">
-              <h3>Project Functions</h3>
-            </div>
-            <div class="field-group">
-              <input type="text" id="function-filter" placeholder="Filter by name…" />
-            </div>
-            <div id="function-list" style="max-height:200px;overflow-y:auto;font-size:0.85em;">
-              <div class="hint">Run <code>damsel analyze</code> then open the project path here</div>
-            </div>
-          </section>
-
           <section class="pane canvas-pane" data-component="instruction-surface">
             <header class="pane-header">
               <div>
@@ -207,6 +195,15 @@
                 title="The strings of the project (s)"
                 hidden
               >Strings</button>
+              <button
+                class="tool-button"
+                id="functions-button"
+                type="button"
+                aria-pressed="false"
+                aria-controls="functions-pane"
+                title="The functions of the project (l)"
+                hidden
+              >Functions</button>
               <button
                 class="tool-button"
                 id="calls-button"
@@ -329,6 +326,40 @@
                 <button class="tool-button" id="strings-first" type="button" hidden>Back to the first</button>
                 <button class="tool-button" id="strings-more" type="button" hidden>Load more</button>
               </div>
+            </section>
+            <section class="functions-pane" id="functions-pane" aria-labelledby="functions-title" hidden>
+              <div class="section-head functions-head">
+                <p class="micro-label">Project</p>
+                <h2 id="functions-title">Functions</h2>
+                <button class="bookmark-remove functions-close" id="functions-close" type="button" title="Close the functions (Esc)" aria-label="Close the functions">×</button>
+              </div>
+              <div class="functions-tools">
+                <input
+                  id="functions-filter"
+                  type="search"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="Filter by name"
+                  title="The functions whose name contains this text, capital letters as typed. The server filters all the functions of the project."
+                  aria-label="Filter the functions by name; the server is asked again"
+                >
+                <select id="functions-sort" title="By name lists the functions that have a name; the others are in the order by address" aria-label="Order of the functions; the server is asked again">
+                  <option value="address">By address</option>
+                  <option value="name">By name</option>
+                </select>
+              </div>
+              <div class="functions-bar">
+                <p class="functions-status" id="functions-status" role="status" aria-live="polite"></p>
+                <button class="tool-button" id="functions-retry" type="button" hidden>Try again</button>
+              </div>
+              <p class="functions-message" id="functions-message" role="alert" hidden></p>
+              <div
+                class="functions-list"
+                id="functions-list"
+                role="listbox"
+                tabindex="0"
+                aria-labelledby="functions-title"
+              ><div class="functions-space" id="functions-space"></div></div>
             </section>
             <header class="pane-header">
               <div>
