@@ -4976,16 +4976,16 @@ extension WorkbenchStore {
 
     /// Starts the check of the panel against the selection. A newer
     /// call ends nothing: the check only asks when the function of the
-    /// selection is not the one that was asked for. The checks run one
-    /// after another, so the newest task ends only after every check
-    /// that started before it. Nothing runs while the panel is closed.
+    /// selection is not the one that was asked for. A check does not
+    /// wait for an older one: a new selection empties the lists and asks
+    /// at once, and the answer for the function that was left is
+    /// dropped. So the newest task is not always the one that loads.
+    /// Nothing runs while the panel is closed.
     fileprivate func scheduleCallsSync() {
         guard showsCallsPanel else {
             return
         }
-        let previous = callsSyncTask
         callsSyncTask = Task { [weak self] in
-            await previous?.value
             guard let self else {
                 return
             }
