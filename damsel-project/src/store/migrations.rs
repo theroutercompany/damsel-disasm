@@ -27,6 +27,9 @@ pub fn migrate(conn: &Connection, path: &Path) -> Result<i32, StoreError> {
     if found < 2 {
         v2(conn)?;
     }
+    if found < 3 {
+        v3(conn)?;
+    }
     Ok(crate::SCHEMA_VERSION)
 }
 
@@ -106,6 +109,50 @@ const V2_SQL: &str = r#"
         CREATE INDEX objects_kind_key ON objects (kind, key, source_id);
         CREATE INDEX events_kind_actor ON events (kind, actor);
         PRAGMA user_version = 2;
+        "#;
+
+/// v3: a lookup column on the audit log.
+///
+/// - From 2. Touches no annotation and no fact; it adds one nullable
+///   column to `events`, fills it for the annotation events already
+///   written, and adds an index on it. Reanalysis not required. Not
+///   reversible in place (a v2 damsel refuses the file).
+/// - `events.subject` is the object of an `annotation_added` event and the
+///   added seq (as text) of an `annotation_undone` event, so that
+///   retiring a replaced rename is an index search on `(kind, subject)`
+///   instead of a read of every annotation event. It is a plain column
+///   with a plain index: an index on a JSON expression is not used by
+///   the planner for every spelling of the query. Events of other kinds
+///   and events whose payload is not the expected JSON keep NULL.
+fn v3(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let step = || -> Result<(), StoreError> {
+        let found: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if found < 3 {
+            conn.execute_batch(V3_SQL)?;
+        }
+        conn.execute_batch("COMMIT")?;
+        Ok(())
+    };
+    let result = step();
+    if result.is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    result
+}
+
+const V3_SQL: &str = r#"
+        ALTER TABLE events ADD COLUMN subject TEXT;
+        UPDATE events SET subject = json_extract(payload, '$.object')
+            WHERE kind = 'annotation_added'
+              AND json_valid(payload)
+              AND json_type(payload, '$.object') = 'text';
+        UPDATE events SET subject = CAST(json_extract(payload, '$.added_seq') AS TEXT)
+            WHERE kind = 'annotation_undone'
+              AND json_valid(payload)
+              AND json_type(payload, '$.added_seq') = 'integer';
+        CREATE INDEX events_kind_subject ON events (kind, subject);
+        PRAGMA user_version = 3;
         "#;
 
 fn v1(conn: &Connection) -> Result<(), StoreError> {

@@ -454,8 +454,9 @@ impl SqliteStore {
         payload: &str,
     ) -> Result<i64, StoreError> {
         self.conn.execute(
-            "INSERT INTO events (actor, origin, kind, payload) VALUES (?1, 'annotation', ?2, ?3)",
-            rusqlite::params![actor, kind, payload],
+            "INSERT INTO events (actor, origin, kind, payload, subject)
+             VALUES (?1, 'annotation', ?2, ?3, ?4)",
+            rusqlite::params![actor, kind, payload, event_subject(kind, payload)],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -500,56 +501,48 @@ impl SqliteStore {
     }
 
     /// Retire every active `rename` annotation event for an object except
-    /// `except_seq` (replace-semantics on the audit log).
+    /// `except_seq` (replace-semantics on the audit log). Reads the
+    /// `annotation_added` events of that object through the
+    /// `events(kind, subject)` index and checks each for an
+    /// `annotation_undone` event the same way, so the cost follows the
+    /// object's own history, not the project's.
     pub(crate) fn retire_rename_events_for(
         &self,
         object_id: &ObjectId,
         except_seq: i64,
     ) -> Result<(), StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT seq, kind, payload FROM events
-             WHERE kind IN ('annotation_added', 'annotation_undone')
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, payload FROM events
+             WHERE kind = 'annotation_added' AND subject = ?1 AND seq <> ?2
              ORDER BY seq",
         )?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
+        let candidates = stmt
+            .query_map(rusqlite::params![object_id.as_str(), except_seq], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        let mut active: Vec<(i64, String)> = Vec::new();
-        let mut undone = std::collections::BTreeSet::new();
-        for (seq, kind, payload) in rows {
-            if kind == "annotation_added" {
-                active.push((seq, payload));
-            } else if let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) {
-                if let Some(seq) = value.get("added_seq").and_then(|v| v.as_i64()) {
-                    undone.insert(seq);
-                }
-            }
-        }
-        for (seq, payload) in active {
-            if seq == except_seq || undone.contains(&seq) {
-                continue;
-            }
-            let matches = serde_json::from_str::<serde_json::Value>(&payload)
+        let mut undone = self.conn.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM events
+                            WHERE kind = 'annotation_undone' AND subject = ?1)",
+        )?;
+        for (seq, payload) in candidates {
+            let is_rename = serde_json::from_str::<serde_json::Value>(&payload)
                 .ok()
-                .and_then(|value| {
-                    let object = value.get("object").and_then(|v| v.as_str());
-                    let kind = value.get("kind").and_then(|v| v.as_str());
-                    Some(object == Some(object_id.as_str()) && kind == Some("rename"))
-                })
-                .unwrap_or(false);
-            if !matches {
+                .is_some_and(|value| {
+                    value.get("object").and_then(|v| v.as_str()) == Some(object_id.as_str())
+                        && value.get("kind").and_then(|v| v.as_str()) == Some("rename")
+                });
+            if !is_rename {
                 continue;
             }
+            if undone.query_row([seq.to_string()], |r| r.get::<_, bool>(0))? {
+                continue;
+            }
+            let retired = serde_json::json!({ "added_seq": seq }).to_string();
             self.conn.execute(
-                "INSERT INTO events (actor, origin, kind, payload)
-                 VALUES ('damsel', 'annotation', 'annotation_undone', ?1)",
-                rusqlite::params![serde_json::json!({ "added_seq": seq }).to_string()],
+                "INSERT INTO events (actor, origin, kind, payload, subject)
+                 VALUES ('damsel', 'annotation', 'annotation_undone', ?1, ?2)",
+                rusqlite::params![retired, seq.to_string()],
             )?;
         }
         Ok(())
@@ -649,6 +642,18 @@ impl SqliteStore {
             rusqlite::params!["damsel", "api", kind, payload],
         )?;
         Ok(())
+    }
+}
+
+/// The lookup key of an annotation event (`events.subject`): the object
+/// of an `annotation_added` event, the added seq of an `annotation_undone`
+/// event. `None` for anything else.
+fn event_subject(kind: &str, payload: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+    match kind {
+        "annotation_added" => value.get("object")?.as_str().map(str::to_string),
+        "annotation_undone" => value.get("added_seq")?.as_i64().map(|seq| seq.to_string()),
+        _ => None,
     }
 }
 
