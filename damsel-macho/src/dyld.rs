@@ -975,12 +975,18 @@ fn pointer_width(pointer_format: u16) -> Option<usize> {
 /// it names no library.
 pub(crate) const FLAT_LOOKUP_DYLIB: &str = "flat-lookup";
 
+/// Library names of the special ordinals (0, -1, -2, -3), shared by the
+/// chained-fixups and the bind-opcode readers.
+pub(crate) const SELF_DYLIB: &str = "self";
+pub(crate) const MAIN_EXECUTABLE_DYLIB: &str = "main-executable";
+pub(crate) const WEAK_LOOKUP_DYLIB: &str = "weak-lookup";
+
 fn resolve_chained_dylib_name(libs: &[&str], ordinal: i32) -> String {
     match ordinal {
-        0 => "self".to_string(),
-        -1 => "main-executable".to_string(),
+        0 => SELF_DYLIB.to_string(),
+        -1 => MAIN_EXECUTABLE_DYLIB.to_string(),
         -2 => FLAT_LOOKUP_DYLIB.to_string(),
-        -3 => "weak-lookup".to_string(),
+        -3 => WEAK_LOOKUP_DYLIB.to_string(),
         value if value > 0 => libs
             .get(value as usize)
             .copied()

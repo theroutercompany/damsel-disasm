@@ -1157,11 +1157,8 @@ fn elf_project_function(
     selector: &str,
 ) -> Result<damsel_decomp::IrFunction, ApiError> {
     let store = project_store(project_id)?;
-    let functions = damsel_project::function_summaries(&store).map_err(store_failure)?;
-    let named = functions
-        .iter()
-        .find(|function| function.name.as_deref() == Some(selector))
-        .map(|function| function.address);
+    let lookup = damsel_project::FunctionLookup::open(&store).map_err(store_failure)?;
+    let named = lookup.first_named(selector).map_err(store_failure)?;
     let typed = || {
         selector
             .strip_prefix("0x")
@@ -1177,27 +1174,29 @@ fn elf_project_function(
     // starts are those of `decompile --all`: a function with a name or
     // with a stored bound.
     let bounds = stored_bounds(&store)?;
-    let bound = bound_and_next_start(&functions, &bounds, start);
+    let bound = bound_and_next_start(&lookup, &bounds, start)?;
     image::elf_function(image, start, bound).map_err(lift_failure)
 }
 
 /// The stored bound of the function at `start`, if it has one: its
 /// exclusive end, and the next function start above `start`, if any.
 fn bound_and_next_start(
-    functions: &[damsel_project::FunctionSummary],
+    lookup: &damsel_project::FunctionLookup,
     bounds: &std::collections::BTreeMap<u64, u64>,
     start: u64,
-) -> Option<(u64, Option<u64>)> {
-    bounds.get(&start).map(|end| {
-        let next = functions
-            .iter()
-            .filter(|function| function.name.is_some())
-            .map(|function| function.address)
-            .chain(bounds.keys().copied())
-            .filter(|address| *address > start)
-            .min();
-        (*end, next)
-    })
+) -> Result<Option<(u64, Option<u64>)>, ApiError> {
+    use std::ops::Bound;
+    let Some(end) = bounds.get(&start) else {
+        return Ok(None);
+    };
+    let named = lookup
+        .next_named_start_after(start)
+        .map_err(store_failure)?;
+    let bounded = bounds
+        .range((Bound::Excluded(start), Bound::Unbounded))
+        .next()
+        .map(|(address, _)| *address);
+    Ok(Some((*end, named.into_iter().chain(bounded).min())))
 }
 
 /// `bound_and_next_start` for the function at `start` of a project. The
@@ -1209,8 +1208,8 @@ fn project_bound(project_id: &str, start: u64) -> Result<Option<(u64, Option<u64
     if !bounds.contains_key(&start) {
         return Ok(None);
     }
-    let functions = damsel_project::function_summaries(&store).map_err(store_failure)?;
-    Ok(bound_and_next_start(&functions, &bounds, start))
+    let lookup = damsel_project::FunctionLookup::open(&store).map_err(store_failure)?;
+    bound_and_next_start(&lookup, &bounds, start)
 }
 
 /// The stored bounds of a project's functions: the exclusive end by start
@@ -2693,13 +2692,18 @@ const MAX_RESOLVE_EXPR_BYTES: usize = 1024;
 /// those members null. An address outside every segment and section of
 /// the image is a 404 `address_unmapped`: there is nothing to show at it.
 ///
-/// Cost: one read of the seed and annotation facts (the same read as the
-/// functions route), and the image for the segments and sections, which
-/// the store does not hold in a form that needs no scan of all facts. The
-/// bound project's image is already loaded; any other project's binary is
+/// Cost: the functions it needs come from the navigation index when the
+/// project has a fresh one (`FunctionLookup`: it is never built, written
+/// or waited for here), so a name and the function at an address cost a
+/// few index seeks. Without one the route reads the seed and annotation
+/// facts, once. A name that is no current function name, or an expression
+/// with an offset, is answered from the index too: the symbol names of
+/// the renamed functions are read from their own seed facts. The
+/// image is needed for the segments and sections, which the store does
+/// not hold in a form that needs no scan of all facts. The bound
+/// project's image is already loaded; any other project's binary is
 /// loaded once and kept while its file stays what it was, as for the
-/// pseudocode route (`project_image`). The route writes nothing and does
-/// not open the navigation index.
+/// pseudocode route (`project_image`). The route writes nothing.
 async fn project_resolve(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
@@ -2728,15 +2732,14 @@ async fn project_resolve(
     };
 
     let store = project_store(&project_id)?;
-    let mut functions = damsel_project::function_summaries(&store).map_err(store_failure)?;
-    // Sorted by address, then source: of two sources with a function at
-    // one address, the lowest source's function answers.
-    functions.dedup_by_key(|function| function.address);
+    // Of two sources with a function at one address, the lowest source's
+    // function answers.
+    let lookup = damsel_project::FunctionLookup::open(&store).map_err(store_failure)?;
     let image = resolve_image(&state, &project_id)?;
 
     let address = match (address, expr) {
         (Some(address), _) => address,
-        (None, Some(expr)) => resolve_expr(expr, &|name| resolve_name(&functions, &image, name))?,
+        (None, Some(expr)) => resolve_expr(expr, &|name| resolve_name(&lookup, &image, name))?,
         (None, None) => unreachable!("one of the two parameters is set"),
     };
 
@@ -2759,10 +2762,9 @@ async fn project_resolve(
     // comes first. The stored bounds (`function_bound`) are not used: a
     // bound ends at the first terminator, so the code of the function
     // after its first return lies past it.
-    let index = functions.partition_point(|function| function.address <= address);
-    let function = index
-        .checked_sub(1)
-        .map(|index| &functions[index])
+    let function = lookup
+        .at_or_before(address)
+        .map_err(store_failure)?
         .filter(|function| {
             let start = function.address;
             match image.symbol_size(start) {
@@ -2834,19 +2836,24 @@ fn resolve_image(state: &AppState, project_id: &str) -> Result<Arc<ServedImage>,
 /// that several addresses share in the first group that has it is refused
 /// (`ambiguous_function`) and not guessed.
 fn resolve_name(
-    functions: &[damsel_project::FunctionSummary],
+    lookup: &damsel_project::FunctionLookup,
     image: &ServedImage,
     name: &str,
 ) -> Result<Option<u64>, ApiError> {
-    if let Some(address) = function_named(functions, name)? {
+    let current = lookup.named_addresses(name).map_err(store_failure)?;
+    if let Some(address) = one_address(current)? {
+        return Ok(Some(address));
+    }
+    let symbol = lookup.symbol_named_addresses(name).map_err(store_failure)?;
+    if let Some(address) = one_address(symbol)? {
         return Ok(Some(address));
     }
     one_address(image.symbol_addresses(name))
 }
 
-/// The function a name stands for: the first two groups of
-/// [`resolve_name`], the current names of the functions, then the symbol
-/// names of renamed functions.
+/// The function a name stands for: the current names of the functions,
+/// then the symbol names of renamed functions (the first two groups of
+/// [`resolve_name`], here from summaries read whole).
 fn function_named(
     functions: &[damsel_project::FunctionSummary],
     name: &str,
@@ -3144,10 +3151,17 @@ async fn add_annotation(
     check_annotation_value(kind, &request.value)?;
     // An address must be a function the project knows: a note on any
     // other address would show nowhere.
-    let known = damsel_project::function_summaries(&store)
-        .map_err(store_failure)?
-        .iter()
-        .any(|function| format!("function:{:#x}", function.address) == object.as_str());
+    let known = match object
+        .key()
+        .strip_prefix("0x")
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .filter(|address| format!("{address:#x}") == object.key())
+    {
+        Some(address) => damsel_project::FunctionLookup::open(&store)
+            .and_then(|lookup| lookup.exists_at(address))
+            .map_err(store_failure)?,
+        None => false,
+    };
     if !known {
         return Err(ApiError::not_found(
             "function_not_found",
