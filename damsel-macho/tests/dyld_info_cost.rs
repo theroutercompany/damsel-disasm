@@ -50,7 +50,7 @@ const MIB: usize = 1 << 20;
 const GUARD: Duration = Duration::from_secs(60);
 /// A repeat count under the limit on binds, and as large as the limit
 /// allows to within a few slots.
-const BINDS: u64 = (1 << 20) - 16;
+const BINDS: u64 = (1 << 18) - 16;
 
 fn fixture() -> Vec<u8> {
     let path: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -170,6 +170,7 @@ fn measure(bytes: Vec<u8>) -> Option<Measured> {
 fn a_load_under_the_bind_limit_has_a_bounded_cost() {
     let cases: Vec<(&str, Vec<u8>, usize)> = vec![
         ("8-byte name", with_repeated_bind(BINDS, 8), 0),
+        ("100-byte name", with_repeated_bind(BINDS, 100), 0),
         ("1000-byte name", with_repeated_bind(BINDS, 1000), 0),
         (
             "8-byte name, 500 undefined symbols",
@@ -198,7 +199,7 @@ fn a_load_under_the_bind_limit_has_a_bounded_cost() {
         // The work is bounded by the limit on binds and by the symbol
         // table: the imports are one per slot and one per undefined symbol.
         if let Some(imports) = measured.imports {
-            if imports > (1 << 20) + undefined + 64 {
+            if imports > (1 << 18) + undefined + 64 {
                 failures.push(format!("{name}: {imports} imports"));
             }
         }

@@ -6,6 +6,7 @@
 //! indexes its library and segment tables with values from the stream and
 //! pushes one import per described bind without a limit.
 
+use crate::dyld::{FLAT_LOOKUP_DYLIB, MAIN_EXECUTABLE_DYLIB, SELF_DYLIB, WEAK_LOOKUP_DYLIB};
 use crate::errors::{MachoError, Result};
 use goblin::mach::load_command::{CommandVariant, DyldInfoCommand, LoadCommand};
 
@@ -14,6 +15,7 @@ const BIND_IMMEDIATE_MASK: u8 = 0x0f;
 const BIND_OPCODE_DONE: u8 = 0x00;
 const BIND_OPCODE_SET_DYLIB_ORDINAL_IMM: u8 = 0x10;
 const BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB: u8 = 0x20;
+const BIND_OPCODE_SET_DYLIB_SPECIAL_IMM: u8 = 0x30;
 const BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM: u8 = 0x40;
 const BIND_OPCODE_SET_ADDEND_SLEB: u8 = 0x60;
 const BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB: u8 = 0x70;
@@ -22,16 +24,27 @@ const BIND_OPCODE_DO_BIND: u8 = 0x90;
 const BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB: u8 = 0xa0;
 const BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED: u8 = 0xb0;
 const BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB: u8 = 0xc0;
+const BIND_OPCODE_THREADED: u8 = 0xd0;
+const BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB: u8 = 0x00;
 const BIND_SYMBOL_FLAGS_WEAK_IMPORT: u8 = 0x1;
 
 /// The most binds read from the bind and lazy bind streams of one file.
 ///
 /// A bind fills one pointer-sized slot of a data segment, and the largest
-/// real binaries have a few hundred thousand of them. A repeat opcode can
+/// real binaries have on the order of 10^5 of them. A repeat opcode can
 /// describe any number of binds in a few bytes, so the stream length does
-/// not bound the count; this limit does. 2^20 slots are 8 MiB of pointers
-/// and keep the imports built from them to a few hundred MiB.
-pub(crate) const MAX_BINDS: usize = 1 << 20;
+/// not bound the count; this limit does. The loader keeps one import
+/// (about 0.5 KiB with its two names, the bind record and the map entry
+/// it passes through) for each bind, so 2^18 binds cost about 130 MiB at
+/// the limit, and 2^20 would cost over 500 MiB.
+pub(crate) const MAX_BINDS: usize = 1 << 18;
+
+/// The most bytes of symbol and library names, counted once per bind, in
+/// the binds of one file. Each import owns a copy of its names, so a short
+/// stream that binds many slots of a very long name would otherwise cost
+/// the count times the name length. Real files stay far below this: 10^5
+/// binds with 40-byte names are 4 MB.
+pub(crate) const MAX_NAME_BYTES: usize = 32 << 20;
 
 /// One bind of the bind or lazy bind stream.
 #[derive(Debug)]
@@ -39,8 +52,10 @@ pub(crate) struct BindRecord<'a> {
     pub name: &'a str,
     pub dylib: &'a str,
     pub is_lazy: bool,
-    pub offset: u64,
-    pub address: u64,
+    /// File offset and address of the slot. A threaded bind has no slot of
+    /// its own, so both are `None`.
+    pub offset: Option<u64>,
+    pub address: Option<u64>,
     pub addend: i64,
     pub is_weak: bool,
     /// Offset in the stream of the `BIND_OPCODE_DONE` that ended the
@@ -57,16 +72,15 @@ fn dyld_info(commands: &[LoadCommand]) -> impl Iterator<Item = &DyldInfoCommand>
         })
 }
 
-/// Checks that each of the five ranges of every dyld info command
-/// (rebase, bind, weak bind, lazy bind, export) lies inside the file. A
-/// range of size 0 names nothing and is not checked.
+/// Checks that the bind, lazy bind and export ranges of every dyld info
+/// command lie inside the file. A range of size 0 names nothing and is not
+/// checked. The rebase and weak bind ranges are not read by anything, so a
+/// bad one does not stop the load.
 pub(crate) fn validate_dyld_info_ranges(bytes: &[u8], commands: &[LoadCommand]) -> Result<()> {
     let file_len = bytes.len() as u64;
     for info in dyld_info(commands) {
         let ranges = [
-            ("rebase", info.rebase_off, info.rebase_size),
             ("bind", info.bind_off, info.bind_size),
-            ("weak bind", info.weak_bind_off, info.weak_bind_size),
             ("lazy bind", info.lazy_bind_off, info.lazy_bind_size),
             ("export", info.export_off, info.export_size),
         ];
@@ -84,7 +98,7 @@ pub(crate) fn validate_dyld_info_ranges(bytes: &[u8], commands: &[LoadCommand]) 
 }
 
 fn malformed(stream: &str, what: &str) -> MachoError {
-    MachoError::MalformedDyldPayload(format!("{stream} bind stream: {what}"))
+    MachoError::MalformedDyldPayload(format!("{stream} stream: {what}"))
 }
 
 /// A cursor over one stream. Every read stays inside the stream.
@@ -164,6 +178,8 @@ struct State<'a> {
     segment: usize,
     segment_offset: u64,
     ordinal: usize,
+    /// The special ordinal (0, -1, -2, -3) set last, as its immediate.
+    special: Option<u8>,
     symbol: &'a str,
     flags: u8,
     addend: i64,
@@ -175,6 +191,7 @@ impl State<'_> {
             segment: 0,
             segment_offset: 0,
             ordinal: 0,
+            special: None,
             symbol: "",
             flags: 0,
             addend: 0,
@@ -187,16 +204,21 @@ struct Place<'a, 'b> {
     is_lazy: bool,
     name: &'static str,
     sequence: u64,
+    pointer_size: u64,
+    /// Bytes of names in the records so far.
+    name_bytes: usize,
     libs: &'b [&'a str],
     segments: &'b [goblin::mach::segment::Segment<'b>],
 }
 
 /// Adds the bind the state describes, within the limit and with its
-/// indexes and sums checked.
+/// indexes and sums checked. A threaded bind only names a symbol: the
+/// chains that give it slots are not walked, so it has no slot.
 fn push<'a>(
     records: &mut Vec<BindRecord<'a>>,
     state: &State<'a>,
-    place: &Place<'a, '_>,
+    place: &mut Place<'a, '_>,
+    threaded: bool,
 ) -> Result<()> {
     let name = place.name;
     if records.len() >= MAX_BINDS {
@@ -205,24 +227,54 @@ fn push<'a>(
             &format!("more than {MAX_BINDS} binds, which is more than a file holds"),
         ));
     }
-    let segment = place
-        .segments
-        .get(state.segment)
-        .ok_or_else(|| malformed(name, "a bind names a segment the file does not have"))?;
-    let dylib = place
-        .libs
-        .get(state.ordinal)
-        .ok_or_else(|| malformed(name, "a bind names a library the file does not have"))?;
-    let sum = |base: u64| {
-        base.checked_add(state.segment_offset)
-            .ok_or_else(|| malformed(name, "a bind address overflows"))
+    let dylib = match state.special {
+        Some(0x0) => SELF_DYLIB,
+        Some(0xf) => MAIN_EXECUTABLE_DYLIB,
+        Some(0xe) => FLAT_LOOKUP_DYLIB,
+        Some(0xd) => WEAK_LOOKUP_DYLIB,
+        Some(_) => return Err(malformed(name, "an unknown special library ordinal")),
+        None => place
+            .libs
+            .get(state.ordinal)
+            .copied()
+            .ok_or_else(|| malformed(name, "a bind names a library the file does not have"))?,
+    };
+    place.name_bytes = place
+        .name_bytes
+        .saturating_add(state.symbol.len() + dylib.len());
+    if place.name_bytes > MAX_NAME_BYTES {
+        return Err(malformed(
+            name,
+            &format!("the binds name more than {MAX_NAME_BYTES} bytes of symbols"),
+        ));
+    }
+    let (offset, address) = if threaded {
+        (None, None)
+    } else {
+        let segment = place
+            .segments
+            .get(state.segment)
+            .ok_or_else(|| malformed(name, "a bind names a segment the file does not have"))?;
+        // As in dyld, the slot lies inside its segment.
+        if state
+            .segment_offset
+            .checked_add(place.pointer_size)
+            .is_none_or(|end| end > segment.vmsize)
+        {
+            return Err(malformed(name, "a bind slot lies outside its segment"));
+        }
+        let sum = |base: u64| {
+            base.checked_add(state.segment_offset)
+                .ok_or_else(|| malformed(name, "a bind address overflows"))
+        };
+        (Some(sum(segment.fileoff)?), Some(sum(segment.vmaddr)?))
     };
     records.push(BindRecord {
         name: state.symbol,
         dylib,
         is_lazy: place.is_lazy,
-        offset: sum(segment.fileoff)?,
-        address: sum(segment.vmaddr)?,
+        offset,
+        address,
         addend: state.addend,
         is_weak: state.flags & BIND_SYMBOL_FLAGS_WEAK_IMPORT != 0,
         start_of_sequence_offset: place.sequence,
@@ -249,10 +301,14 @@ pub(crate) fn read_binds<'a>(
     let Some(info) = dyld_info(commands).last() else {
         return Ok(records);
     };
+    let mut name_bytes = 0;
     for (is_lazy, name, offset, size) in [
         (false, "bind", info.bind_off, info.bind_size),
         (true, "lazy bind", info.lazy_bind_off, info.lazy_bind_size),
     ] {
+        if size == 0 {
+            continue;
+        }
         let start = offset as usize;
         let stream = bytes
             .get(start..start.saturating_add(size as usize))
@@ -263,10 +319,13 @@ pub(crate) fn read_binds<'a>(
             name,
         };
         let mut state = State::new();
+        let mut threaded = false;
         let mut place = Place {
             is_lazy,
             name,
             sequence: 0,
+            pointer_size,
+            name_bytes,
             libs,
             segments,
         };
@@ -278,11 +337,17 @@ pub(crate) fn read_binds<'a>(
                     state = State::new();
                     place.sequence = cursor.position as u64;
                 }
-                BIND_OPCODE_SET_DYLIB_ORDINAL_IMM => state.ordinal = usize::from(immediate),
-                BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB => {
-                    // The parsing dependency keeps the low 8 bits.
-                    state.ordinal = usize::from(cursor.uleb()? as u8);
+                BIND_OPCODE_SET_DYLIB_ORDINAL_IMM => {
+                    state.ordinal = usize::from(immediate);
+                    state.special = None;
                 }
+                BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB => {
+                    // The whole value: one past the library list is an
+                    // error when a bind uses it.
+                    state.ordinal = usize::try_from(cursor.uleb()?).unwrap_or(usize::MAX);
+                    state.special = None;
+                }
+                BIND_OPCODE_SET_DYLIB_SPECIAL_IMM => state.special = Some(immediate),
                 BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM => {
                     state.flags = immediate;
                     state.symbol = cursor.symbol()?;
@@ -296,11 +361,11 @@ pub(crate) fn read_binds<'a>(
                     state.segment_offset = state.segment_offset.wrapping_add(cursor.uleb()?);
                 }
                 BIND_OPCODE_DO_BIND => {
-                    push(&mut records, &state, &place)?;
+                    push(&mut records, &state, &mut place, threaded)?;
                     state.segment_offset = state.segment_offset.wrapping_add(pointer_size);
                 }
                 BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB => {
-                    push(&mut records, &state, &place)?;
+                    push(&mut records, &state, &mut place, threaded)?;
                     let skip = cursor.uleb()?;
                     state.segment_offset = state
                         .segment_offset
@@ -308,11 +373,30 @@ pub(crate) fn read_binds<'a>(
                         .wrapping_add(pointer_size);
                 }
                 BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED => {
-                    push(&mut records, &state, &place)?;
+                    push(&mut records, &state, &mut place, threaded)?;
                     state.segment_offset = state
                         .segment_offset
                         .wrapping_add(u64::from(immediate) * pointer_size)
                         .wrapping_add(pointer_size);
+                }
+                BIND_OPCODE_THREADED => {
+                    // Sub-opcode 0 gives the size of the ordinal table and
+                    // turns threaded mode on: a bind then adds a name to
+                    // the table and has no slot. The chains that the apply
+                    // sub-opcode walks are not interpreted, so a threaded
+                    // bind lists its symbol and its slots stay unresolved.
+                    if immediate == BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB {
+                        let size = cursor.uleb()?;
+                        if size > MAX_BINDS as u64 {
+                            return Err(malformed(
+                                name,
+                                &format!(
+                                    "a threaded ordinal table of {size} entries is more than a file holds"
+                                ),
+                            ));
+                        }
+                        threaded = true;
+                    }
                 }
                 BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB => {
                     let count = cursor.uleb()?;
@@ -328,13 +412,14 @@ pub(crate) fn read_binds<'a>(
                         ));
                     }
                     for _ in 0..count {
-                        push(&mut records, &state, &place)?;
+                        push(&mut records, &state, &mut place, threaded)?;
                         state.segment_offset = state.segment_offset.wrapping_add(step);
                     }
                 }
                 _ => {}
             }
         }
+        name_bytes = place.name_bytes;
     }
     Ok(records)
 }

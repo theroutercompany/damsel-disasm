@@ -21,7 +21,8 @@ use object::{
     Object, ObjectSection, ObjectSegment, ObjectSymbol, RelocationTarget, SectionFlags,
     SymbolFlags, SymbolIndex,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -744,21 +745,29 @@ fn collect_imports<'a>(
     } else {
         macho.libs.iter().skip(1).next().copied().unwrap_or("")
     };
-    let mut imports = BTreeMap::<(String, String, Option<u64>), Import>::new();
+    // Keyed by (library, name, address). The keys of the binds borrow from
+    // the records, so a repeat that binds a million slots of one symbol
+    // copies the names once per import it keeps, not once more per key.
+    let mut imports = BTreeMap::<(Cow<str>, Cow<str>, Option<u64>), Import>::new();
+    // The (library, name) pairs that have a slot, built once.
+    let mut resolved = HashSet::<(&str, &str)>::new();
 
     for import in binds {
+        if import.address.is_some() {
+            resolved.insert((import.dylib, import.name));
+        }
         let key = (
-            import.dylib.to_string(),
-            import.name.to_string(),
-            Some(import.address),
+            Cow::Borrowed(import.dylib),
+            Cow::Borrowed(import.name),
+            import.address,
         );
         imports.insert(
             key,
             Import {
                 name: import.name.to_string(),
                 dylib: import.dylib.to_string(),
-                address: Some(import.address),
-                offset: Some(import.offset),
+                address: import.address,
+                offset: import.offset,
                 addend: import.addend,
                 is_lazy: import.is_lazy,
                 is_weak: import.is_weak,
@@ -770,41 +779,34 @@ fn collect_imports<'a>(
         MachoError::MalformedDyldPayload(format!("import table parse error: {error}"))
     })? {
         let dylib = if import.library().is_empty() {
-            dylib_fallback.to_string()
+            Cow::Borrowed(dylib_fallback)
         } else {
-            String::from_utf8_lossy(import.library()).into_owned()
+            String::from_utf8_lossy(import.library())
         };
-        let name = String::from_utf8_lossy(import.name()).into_owned();
-        let has_resolved =
-            imports
-                .keys()
-                .any(|(candidate_dylib, candidate_name, candidate_address)| {
-                    candidate_dylib == &dylib
-                        && candidate_name == &name
-                        && candidate_address.is_some()
-                });
-        if has_resolved {
+        let name = String::from_utf8_lossy(import.name());
+        if resolved.contains(&(dylib.as_ref(), name.as_ref())) {
             continue;
         }
-        let key = (dylib.clone(), name.clone(), None);
-        imports.entry(key).or_insert(Import {
-            name,
-            dylib,
-            address: None,
-            offset: None,
-            addend: 0,
-            is_lazy: false,
-            is_weak: false,
-        });
+        imports
+            .entry((dylib.clone(), name.clone(), None))
+            .or_insert_with(|| Import {
+                name: name.into_owned(),
+                dylib: dylib.into_owned(),
+                address: None,
+                offset: None,
+                addend: 0,
+                is_lazy: false,
+                is_weak: false,
+            });
     }
 
     let mut imports = imports.into_values().collect::<Vec<_>>();
-    imports.sort_by_key(|import| {
-        (
-            import.address.unwrap_or_default(),
-            import.dylib.clone(),
-            import.name.clone(),
-        )
+    imports.sort_by(|left, right| {
+        (left.address.unwrap_or_default(), &left.dylib, &left.name).cmp(&(
+            right.address.unwrap_or_default(),
+            &right.dylib,
+            &right.name,
+        ))
     });
     Ok(imports)
 }
@@ -843,21 +845,29 @@ fn merge_import_hints(imports: &mut Vec<Import>, dyld: &DyldAnalysis) {
         });
     }
 
-    let mut resolved_names = BTreeSet::new();
-    for import in imports.iter().filter(|import| import.address.is_some()) {
-        resolved_names.insert((import.dylib.clone(), import.name.clone()));
-    }
-    imports.retain(|import| {
-        import.address.is_some()
-            || !resolved_names.contains(&(import.dylib.clone(), import.name.clone()))
-    });
+    let keep = {
+        let resolved_names = imports
+            .iter()
+            .filter(|import| import.address.is_some())
+            .map(|import| (import.dylib.as_str(), import.name.as_str()))
+            .collect::<HashSet<_>>();
+        imports
+            .iter()
+            .map(|import| {
+                import.address.is_some()
+                    || !resolved_names.contains(&(import.dylib.as_str(), import.name.as_str()))
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut keep = keep.into_iter();
+    imports.retain(|_| keep.next().unwrap_or(true));
 
-    imports.sort_by_key(|import| {
-        (
-            import.address.unwrap_or_default(),
-            import.dylib.clone(),
-            import.name.clone(),
-        )
+    imports.sort_by(|left, right| {
+        (left.address.unwrap_or_default(), &left.dylib, &left.name).cmp(&(
+            right.address.unwrap_or_default(),
+            &right.dylib,
+            &right.name,
+        ))
     });
     imports.dedup_by(|left, right| {
         left.address == right.address && left.dylib == right.dylib && left.name == right.name
@@ -905,15 +915,15 @@ fn augment_dysymtab_bindings_and_stubs(
     let lazy_bindings_by_sequence = binds
         .iter()
         .filter(|import| import.is_lazy)
-        .map(|import| {
-            (
+        .filter_map(|import| {
+            Some((
                 u32::try_from(import.start_of_sequence_offset).unwrap_or(u32::MAX),
                 LazyBindMetadata {
-                    address: import.address,
-                    name: import.name.to_string(),
-                    dylib: import.dylib.to_string(),
+                    address: import.address?,
+                    name: import.name,
+                    dylib: import.dylib,
                 },
-            )
+            ))
         })
         .collect::<BTreeMap<_, _>>();
     let indirect_symbol_metadata = build_indirect_symbol_metadata(macho);
@@ -1161,7 +1171,7 @@ fn stub_kind_rank(kind: &StubKind) -> u8 {
 
 fn populate_stub_helpers(
     macho_file: &MachOFile64<'_, object::Endianness>,
-    lazy_bindings_by_sequence: &BTreeMap<u32, LazyBindMetadata>,
+    lazy_bindings_by_sequence: &BTreeMap<u32, LazyBindMetadata<'_>>,
     dyld: &mut DyldMetadata,
 ) -> Result<()> {
     let Some(helper_section) = macho_file
@@ -1230,8 +1240,8 @@ fn populate_stub_helpers(
             pointer_address: stub.pointer_address,
             pointer_section: stub.pointer_section.clone(),
             binding_ordinal: stub.binding_ordinal,
-            dylib: Some(lazy_binding.dylib.clone()),
-            name: Some(lazy_binding.name.clone()),
+            dylib: Some(lazy_binding.dylib.to_string()),
+            name: Some(lazy_binding.name.to_string()),
         });
     }
 
@@ -1360,10 +1370,10 @@ fn select_pointer_slot_for_stub<'a>(
 }
 
 #[derive(Debug, Clone)]
-struct LazyBindMetadata {
+struct LazyBindMetadata<'a> {
     address: u64,
-    name: String,
-    dylib: String,
+    name: &'a str,
+    dylib: &'a str,
 }
 
 #[derive(Debug, Clone, Copy)]

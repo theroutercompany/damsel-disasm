@@ -42,7 +42,7 @@ pub enum MachoError {
     CacheImageNotFound(String),
     #[error("cache image is ambiguous: {0}")]
     CacheImageAmbiguous(String),
-    #[error("malformed dyld chained-fixups payload: {0}")]
+    #[error("malformed dyld payload: {0}")]
     MalformedDyldPayload(String),
     #[error(
         "linkedit payload range is out of bounds (offset={offset:#x}, size={size:#x}, file_len={file_len:#x})"
