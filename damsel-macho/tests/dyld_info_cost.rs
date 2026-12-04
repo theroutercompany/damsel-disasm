@@ -137,6 +137,7 @@ fn with_undefined_symbols(mut bytes: Vec<u8>, extra: usize) -> Vec<u8> {
     bytes
 }
 
+#[derive(Debug)]
 struct Measured {
     imports: Option<usize>,
     error: Option<String>,
@@ -166,25 +167,43 @@ fn measure(bytes: Vec<u8>) -> Option<Measured> {
     })
 }
 
+/// How many binds a file of the fixture's size can hold: one pointer-sized
+/// slot each.
+fn slots_in_fixture() -> u64 {
+    fixture().len() as u64 / 8
+}
+
 #[test]
-fn a_load_under_the_bind_limit_has_a_bounded_cost() {
-    let cases: Vec<(&str, Vec<u8>, usize)> = vec![
-        ("8-byte name", with_repeated_bind(BINDS, 8), 0),
-        ("100-byte name", with_repeated_bind(BINDS, 100), 0),
-        ("1000-byte name", with_repeated_bind(BINDS, 1000), 0),
+fn a_load_has_a_cost_bounded_by_the_size_of_the_file() {
+    // (name, input, undefined symbols, whether the load is expected to work)
+    let cases: Vec<(&str, Vec<u8>, usize, bool)> = vec![
+        // More binds than the file has room for: refused, and quickly.
+        ("8-byte name", with_repeated_bind(BINDS, 8), 0, false),
+        ("100-byte name", with_repeated_bind(BINDS, 100), 0, false),
+        ("1000-byte name", with_repeated_bind(BINDS, 1000), 0, false),
         (
             "8-byte name, 500 undefined symbols",
             with_undefined_symbols(with_repeated_bind(BINDS, 8), 500),
             500,
+            false,
         ),
         (
             "8-byte name, 2000 undefined symbols",
             with_undefined_symbols(with_repeated_bind(BINDS, 8), 2000),
             2000,
+            false,
+        ),
+        // As many binds as the file has room for, less a margin for the
+        // appended stream: loads, with a cost that follows the file size.
+        (
+            "sized to the file",
+            with_repeated_bind(slots_in_fixture() - 64, 8),
+            0,
+            true,
         ),
     ];
     let mut failures = Vec::new();
-    for (name, bytes, undefined) in cases {
+    for (name, bytes, undefined, loads) in cases {
         let Some(measured) = measure(bytes) else {
             failures.push(format!("{name}: no result within {GUARD:?}"));
             break;
@@ -196,15 +215,21 @@ fn a_load_under_the_bind_limit_has_a_bounded_cost() {
             measured.elapsed,
             measured.peak / MIB
         );
-        // The work is bounded by the limit on binds and by the symbol
+        if measured.imports.is_some() != loads {
+            failures.push(format!("{name}: expected loads={loads}: {measured:?}"));
+        }
+        // The work is bounded by the size of the file and by the symbol
         // table: the imports are one per slot and one per undefined symbol.
-        if let Some(imports) = measured.imports.filter(|n| *n > (1 << 18) + undefined + 64) {
+        if let Some(imports) = measured
+            .imports
+            .filter(|n| *n > slots_in_fixture() as usize + undefined + 64)
+        {
             failures.push(format!("{name}: {imports} imports"));
         }
         if measured.peak > 200 * MIB {
             failures.push(format!("{name}: peak {} MiB", measured.peak / MIB));
         }
-        if measured.elapsed > Duration::from_secs(20) {
+        if measured.elapsed > Duration::from_secs(if loads { 20 } else { 1 }) {
             failures.push(format!("{name}: {:?}", measured.elapsed));
         }
     }
