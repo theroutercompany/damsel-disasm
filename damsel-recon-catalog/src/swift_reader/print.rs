@@ -5050,3 +5050,33 @@ fn chunk_index(kind: Kind) -> usize {
         _ => usize::MAX,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::swift_reader::DEFAULT_LIMITS;
+
+    /// The cap is checked before the text goes in, so a long piece never sits
+    /// in the buffer.
+    #[test]
+    fn w_refuses_text_that_would_pass_the_cap_before_it_appends() {
+        let tree = Tree::default();
+        let mut printer = Printer::new(&tree, Options::complete(), Meter::new(DEFAULT_LIMITS), 16);
+        assert_eq!(printer.w(&"a".repeat(100_000)), Err(Stop::Output));
+        assert!(printer.out.len() < 16);
+    }
+
+    /// A name nested in a node (a function specialization names a function by
+    /// its mangled name) is read only if it is within the input cap.
+    #[test]
+    fn a_nested_name_over_the_input_cap_is_refused() {
+        let tree = Tree::default();
+        let mut printer =
+            Printer::new(&tree, Options::complete(), Meter::new(DEFAULT_LIMITS), 4096);
+        let name = format!("$s{}", "!".repeat(4200));
+        assert_eq!(
+            printer.demangle_symbol_as_string(&name).err(),
+            Some(Stop::Output)
+        );
+    }
+}

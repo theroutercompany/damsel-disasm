@@ -594,3 +594,17 @@ impl Tree {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_payload_over_4096_bytes_is_refused_when_the_node_is_made() {
+        let mut tree = Tree::default();
+        let at_cap = tree.push(Kind::Identifier, Payload::Text("a".repeat(4096)));
+        assert!(at_cap.is_ok());
+        let over = tree.push(Kind::Identifier, Payload::Text("a".repeat(4097)));
+        assert_eq!(over.err(), Some(Stop::Output));
+    }
+}

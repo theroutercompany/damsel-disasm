@@ -3827,3 +3827,125 @@ fn is_macro_expansion_node_kind(kind: Kind) -> bool {
             | Kind::MacroExpansionLoc
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::swift_reader::DEFAULT_LIMITS;
+
+    fn demangler(limits: Limits) -> Demangler<'static> {
+        Demangler {
+            text: b"",
+            pos: 0,
+            tree: Tree::default(),
+            node_stack: Vec::new(),
+            substitutions: Vec::new(),
+            words: Vec::new(),
+            meter: Meter::new(limits),
+        }
+    }
+
+    /// Word substitutions repeat a word: the identifier they build must stay
+    /// under the text cap while it grows, not after.
+    #[test]
+    fn word_substitutions_cannot_grow_an_identifier_past_the_text_cap() {
+        let word = format!("H{}", "a".repeat(1999));
+        // The word, then an identifier of the word three times: 6,000 bytes.
+        let name = format!("$s2000{word}0aaA0");
+        assert_eq!(
+            demangle_symbol(name.as_bytes(), DEFAULT_LIMITS).err(),
+            Some(Stop::Output)
+        );
+    }
+
+    /// RFC 3492 encoder with the digits of the Swift variant (`a`-`z`, `A`-`J`),
+    /// for code points above 127 only. Test helper.
+    #[allow(clippy::arithmetic_side_effects)]
+    fn punycode_encode(code_points: &[u32]) -> String {
+        fn digit(d: u32) -> char {
+            let base = if d < 26 { b'a' } else { b'A' - 26 };
+            char::from(base.wrapping_add(u8::try_from(d).unwrap_or(0)))
+        }
+        fn adapt(delta: u32, points: u32, first: bool) -> u32 {
+            let mut delta = if first { delta / 700 } else { delta / 2 };
+            delta += delta / points;
+            let mut k = 0;
+            while delta > 455 {
+                delta /= 35;
+                k += 36;
+            }
+            k + 36 * delta / (delta + 38)
+        }
+        let (mut n, mut delta, mut bias, mut done) = (128u32, 0u32, 72u32, 0u32);
+        let mut out = String::new();
+        while usize::try_from(done).unwrap_or(usize::MAX) < code_points.len() {
+            let next = code_points
+                .iter()
+                .copied()
+                .filter(|&c| c >= n)
+                .min()
+                .unwrap_or(n);
+            delta += (next - n) * (done + 1);
+            n = next;
+            for &c in code_points {
+                if c < n {
+                    delta += 1;
+                }
+                if c == n {
+                    let (mut q, mut k) = (delta, 36u32);
+                    loop {
+                        let t = if k <= bias { 1 } else { (k - bias).min(26) };
+                        if q < t {
+                            break;
+                        }
+                        out.push(digit(t + (q - t) % (36 - t)));
+                        q = (q - t) / (36 - t);
+                        k += 36;
+                    }
+                    out.push(digit(q));
+                    bias = adapt(delta, done + 1, done == 0);
+                    delta = 0;
+                    done += 1;
+                }
+            }
+            delta += 1;
+            n += 1;
+        }
+        out
+    }
+
+    /// Punycode decoding inserts into the middle of a vector (the code points
+    /// here come in descending order, so every insert is at the front): it pays
+    /// for the elements it moves, so a small step limit ends it.
+    #[test]
+    fn punycode_decoding_is_charged_for_the_work_it_does() {
+        let code_points: Vec<u32> = (0..1500u32).map(|k| 0x80 + 1499 - k).collect();
+        let digits = punycode_encode(&code_points);
+        let name = format!("$s00{}{digits}", digits.len());
+        assert!(name.len() < 4096);
+        assert!(demangle_symbol(name.as_bytes(), DEFAULT_LIMITS).is_ok());
+        let small = Limits {
+            steps: 30_000,
+            ..DEFAULT_LIMITS
+        };
+        assert_eq!(
+            demangle_symbol(name.as_bytes(), small).err(),
+            Some(Stop::Steps)
+        );
+    }
+
+    /// `change_kind` copies the text of the node: it pays for it.
+    #[test]
+    fn change_kind_is_charged_for_the_text_it_copies() {
+        let limits = Limits {
+            steps: 300,
+            ..DEFAULT_LIMITS
+        };
+        let mut d = demangler(limits);
+        let text = "a".repeat(4096);
+        let made = d.create_node_text(Kind::Identifier, &text);
+        assert!(made.is_ok());
+        let node = made.ok();
+        assert_eq!(d.change_kind(node, Kind::Module), Err(Stop::Steps));
+    }
+}
