@@ -296,7 +296,10 @@ impl damsel_project::ProjectStore for FactView<'_> {
 /// seed, bound and annotation fact once. The index is only read: a project
 /// without a fresh one is never given one (`analyze --refresh` and `batch`
 /// refuse to delete a project that holds a `nav.db` they did not make).
-/// Both give the same answers; the lookups say what each one holds.
+/// Both give the same answers; the lookups say what each one holds. The
+/// one exception is a fact written straight to the store without an event
+/// after the index was built (no damsel command does this): the index stays
+/// fresh and does not see it until it is rebuilt.
 struct FunctionIndex<'a> {
     lookup: &'a damsel_project::FunctionLookup<'a>,
 }
