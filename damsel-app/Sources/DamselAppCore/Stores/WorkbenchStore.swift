@@ -3488,9 +3488,14 @@ public final class WorkbenchStore: ObservableObject {
         await loadHex()
     }
 
-    /// The byte count of an instruction: the distance to the next row,
-    /// or the fixed arm64 width for the last row of a listing.
+    /// The byte count of an instruction: its `size`. From a server that
+    /// sends none, the distance to the next row, or the fixed arm64 width
+    /// for the last row of a listing.
     private func byteLength(of instruction: InstructionRow) -> UInt64 {
+        // No arm64 or x86_64 instruction is longer than 15 bytes.
+        if let size = instruction.size, (1...15).contains(size) {
+            return size
+        }
         if let instructions = disassembly?.instructions,
            let index = instructions.firstIndex(where: { $0.address == instruction.address }),
            instructions.indices.contains(index + 1) {

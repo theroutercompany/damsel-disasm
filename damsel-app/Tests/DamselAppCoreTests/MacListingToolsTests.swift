@@ -41,8 +41,9 @@ final class MacListingToolsTests: XCTestCase {
         )
     }
 
-    /// An x86_64 row does not carry its bytes, so only the listing form
-    /// is offered there.
+    /// An x86_64 row without `bytes` (from a server that sends none) has
+    /// no instruction word to take them from, so only the listing form is
+    /// offered there.
     func testCopyAsBytesIsRefusedWhereBytesAreUnknown() throws {
         let rows = try sampleRows()
 
@@ -52,6 +53,27 @@ final class MacListingToolsTests: XCTestCase {
         }
         XCTAssertNotNil(CopyFormatter.text(.listing, rows: rows, architecture: "x86_64"))
         XCTAssertEqual(InstructionCopyFormat.allCases.map(\.title).count, Set(InstructionCopyFormat.allCases.map(\.title)).count)
+    }
+
+    /// An arm64 row shows its instruction word, also when the server sends
+    /// the row's bytes. A word of 0 (`udf #0`) stays `0x0`.
+    func testArm64RowKeepsItsWordBesideItsBytes() throws {
+        let json = """
+        [
+          {"address": 4294968496, "size": 4, "opcode": 3596551104, "bytes": "c0035fd6",
+           "mnemonic": "ret", "rendered": "ret"},
+          {"address": 4294968500, "size": 4, "opcode": 0, "bytes": "00000000",
+           "mnemonic": "udf", "rendered": "udf #0x0"}
+        ]
+        """
+        let rows = try JSONDecoder().decode([InstructionRow].self, from: Data(json.utf8))
+
+        XCTAssertEqual(rows.map(\.opcodeText), ["0xd65f03c0", "0x0"])
+        XCTAssertEqual(DamselFormat.instructionRow(rows[0]), "0x1000004b0  0xd65f03c0  ret")
+        XCTAssertEqual(
+            CopyFormatter.text(.hexBytes, rows: rows, architecture: "arm64"),
+            "c0 03 5f d6\n00 00 00 00"
+        )
     }
 
     // MARK: - Comment column (MAC-F15)

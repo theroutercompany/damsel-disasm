@@ -66,8 +66,7 @@ public enum DamselFormat {
     }
 
     public static func instructionRow(_ instruction: InstructionRow) -> String {
-        let opcode = address(instruction.opcode)
-        return "\(address(instruction.address))  \(opcode)  \(instruction.rendered)"
+        "\(address(instruction.address))  \(instruction.opcodeText)  \(instruction.rendered)"
     }
 
     public static func workbenchWindowTitle(fileName: String?, maxFileNameLength: Int = 36) -> String {
