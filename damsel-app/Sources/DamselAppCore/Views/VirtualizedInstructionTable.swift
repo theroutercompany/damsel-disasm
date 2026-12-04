@@ -85,7 +85,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         tableView.doubleAction = #selector(Coordinator.followClickedRow(_:))
 
         addColumn("address", title: "Address", width: 138, minWidth: 112, to: tableView)
-        addColumn("opcode", title: "Opcode", width: 124, minWidth: 104, to: tableView)
+        addColumn("opcode", title: "Opcode", width: CGFloat(OpcodeColumnWidth.baseWidth), minWidth: 104, to: tableView)
         addColumn("instruction", title: "Instruction", width: 520, minWidth: 260, to: tableView)
         addColumn("comment", title: "Comment", width: 280, minWidth: 80, to: tableView)
         // Only the Instruction column has the autoresizing mask, so it
@@ -197,6 +197,7 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         context.coordinator.tableView = tableView
         context.coordinator.setStyle(style)
         context.coordinator.setListing(instructions, showsLabels: showsLabels)
+        context.coordinator.fitOpcodeColumn()
         context.coordinator.selectedAddress = selectedAddress
         context.coordinator.revealRequest = revealRequest
         context.coordinator.architecture = architecture
@@ -244,6 +245,11 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
         context.coordinator.onToggleBookmark = onToggleBookmark
         context.coordinator.onRenameBookmark = onRenameBookmark
         context.coordinator.onShowReferences = onShowReferences
+
+        if rowsChanged || styleChanged {
+            // The Opcode column follows the longest opcode text.
+            context.coordinator.fitOpcodeColumn()
+        }
 
         if rowsChanged {
             // Every row has the height of the style (MAC-F21).
@@ -377,6 +383,29 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
                 (rowView as? ListingLabelRowView)?.setFont(self.labelFont)
             }
             reloadVisibleRows()
+        }
+
+        /// The width that `fitOpcodeColumn` last gave the Opcode column.
+        /// The column is set again only when this changes, so a width that
+        /// the user dragged stays until the listing needs another one.
+        private var opcodeColumnWidth = OpcodeColumnWidth.baseWidth
+
+        /// Gives the Opcode column the width for the opcode texts of the
+        /// instructions and the font of the column (issue 413).
+        func fitOpcodeColumn() {
+            guard let column = tableView?.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("opcode")) else {
+                return
+            }
+            let characterWidth = Double(("0" as NSString).size(withAttributes: [.font: headerFont]).width)
+            let width = OpcodeColumnWidth.width(
+                forTexts: instructions.map { $0.opcodeText },
+                characterWidth: characterWidth
+            )
+            guard width != opcodeColumnWidth else {
+                return
+            }
+            opcodeColumnWidth = width
+            column.width = CGFloat(width)
         }
 
         /// Takes the instructions to show and builds their layout.
@@ -852,9 +881,11 @@ struct VirtualizedInstructionTable: NSViewRepresentable {
                 textField.textColor = .secondaryLabelColor
                 textField.lineBreakMode = .byTruncatingMiddle
             case "opcode":
+                // A text longer than the column keeps its start and ends
+                // with an ellipsis. The tooltip below has all the bytes.
                 textField.stringValue = instruction.opcodeText
                 textField.textColor = .tertiaryLabelColor
-                textField.lineBreakMode = .byTruncatingMiddle
+                textField.lineBreakMode = .byTruncatingTail
             case "comment":
                 textField.stringValue = InstructionComment.text(for: instruction)
                 textField.textColor = .tertiaryLabelColor

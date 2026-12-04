@@ -10,6 +10,15 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- Itanium C++ names (`_Z…`, and `__Z…` on Mach-O) are shown in their
+  readable form in the `functions` table and as `display_name` in the
+  JSON of `functions`, `search` and `symbols`, as Swift names are. A
+  search matches the readable or the raw form. `--raw-names` keeps the
+  raw output byte for byte. A name the demangler does not read, or one
+  over 4096 bytes, keeps its raw name. Readable names in the navigation
+  index are tracked in #371. `inspect` shows the readable form of a C++
+  function name too: a `readable:` line in the text output, and
+  `display_name` in the JSON.
 - Pseudocode prints an Objective-C message send in bracket form:
   `[x0 title];`, `[x0 setName:x2 age:x3]; /* arguments as integer
   registers */`. It used to print the stub name with two fixed
@@ -17,6 +26,13 @@ GitHub prerelease conventions:
   and each colon of the selector takes the next integer register from
   `x2`; a floating-point or struct argument is passed elsewhere, so a
   send with arguments carries that comment. arm64 selector stubs only.
+- Readable Swift names in pseudocode: a call to a Swift function,
+  method, getter, setter or initializer prints its demangled name
+  (`Swift.print();`, `Swift.Array.count.getter();`, `main.Foo.init();`),
+  and so does the `fn` header line. JSON keeps the mangled name in
+  `name`. Names that are not a plain declaration in Swift's own reading
+  (thunks, specializations, value operations, metadata, closures, local
+  functions, members of extensions in another module) stay mangled.
 - ELF function recovery from the entry point: the entry point of an
   ELF file is a function seed (`entry_point`) when no symbol or
   `.eh_frame` entry names it, and the target of a direct call from a
@@ -137,6 +153,15 @@ GitHub prerelease conventions:
   cannot be read any more (changed or cut after analysis), `strings`
   now prints the values it finds through the program headers, where it
   printed rows without values before.
+- The Swift name reader (`swift_reader`) spends one step budget per call:
+  the parse and every print of `read` or `read_both` share
+  `Limits::steps`, which used to be given to each of the three phases
+  anew, so one `read_both` could spend three times the limit. The new
+  `read_with_usage` and `read_both_with_usage` return the steps and the
+  output bytes a call used, on success and on a stop, so a caller that
+  reads many names can keep a running total. No reading changes: the
+  corpus needs at most 628 steps for both styles, against a limit of
+  400,000.
 - `damsel decompile --all` follows `--format`: the default text format
   prints pseudocode, and JSON lines need `--format json` (before, stdout
   was always JSON lines). It covers functions without a name and ELF

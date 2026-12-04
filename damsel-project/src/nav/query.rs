@@ -182,11 +182,7 @@ fn function_row(row: &Row<'_>) -> rusqlite::Result<NavFunction> {
         address: address_of(row.get(0)?),
         source_id: row.get(7)?,
         name: row.get(1)?,
-        seeds: seeds
-            .split(',')
-            .filter(|seed| !seed.is_empty())
-            .map(str::to_string)
-            .collect(),
+        seeds: super::split_seeds(&seeds),
         bound: row.get(3)?,
         size: row.get::<_, Option<i64>>(4)?.map(|size| size as u64),
         callers: row.get::<_, i64>(5)? as u64,
