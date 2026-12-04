@@ -164,6 +164,10 @@ fn templates_and_substitutions() {
             "_Z3fooIiJcdEEvT_DpT0_",
             "void foo<int, char, double>(int, char, double)",
         ),
+        (
+            "_Z1fIJFvvEiEEvDpPT_",
+            "void f<void (), int>(void (*)(), int*)",
+        ),
         ("_Z3fooIDaEvv", "void foo<auto>()"),
         ("_Z3fooIDcEvv", "void foo<decltype(auto)>()"),
         ("_Z3fooIiEDav", "auto foo<int>()"),
@@ -276,6 +280,8 @@ fn lambdas_unnamed_types_and_local_names() {
         ),
         ("_ZZ3foovE1x", "foo()::x"),
         ("_ZZ3foovE1x_0", "foo()::x"),
+        ("_ZZ3foovE1x__10_", "foo()::x"),
+        ("_ZZ3foovE1x12", "foo()::x"),
         ("_ZZ3foovEs", "foo()::string literal"),
         ("_ZZ3foovEN5Local3runEv", "foo()::Local::run()"),
         (
@@ -342,6 +348,7 @@ fn types() {
         ("_Z3fooPFivE", "foo(int (*)())"),
         ("_Z3fooPFiPFvvEE", "foo(int (*)(void (*)()))"),
         ("_Z3fooPDoFvvE", "foo(void (*)() noexcept)"),
+        ("_Z1fPDwiEFvvE", "f(void (*)() throw(int))"),
         ("_Z3fooRA10_i", "foo(int (&) [10])"),
         ("_Z3fooPA3_A4_i", "foo(int (*) [3][4])"),
         ("_Z3fooMN2ns5KlassEi", "foo(int ns::Klass::*)"),
@@ -703,6 +710,134 @@ fn the_step_bound_is_enforced() {
     assert_eq!(demangle_with(ORDINARY, &none), Err(Stop::Steps));
 }
 
+/// What each of these names costs. The cost of a name decides whether a
+/// name near the step bound reads or stays raw, so it is part of the
+/// scheme: a change to a number here can change which names read, and
+/// then `VERSION` changes with it. Between them the names pass every
+/// loop of the parser and of the printer, so a loop or a call that stops
+/// charging changes a number here.
+const CHARGES: &[(&str, u32)] = &[
+    ("_Z3foov", 7),
+    ("_Z3fooPKc", 16),
+    ("_ZN2ns5KlassC1Ev", 19),
+    ("_ZN2ns5KlassD0Ev", 19),
+    ("_Z3getB5cxx11v", 10),
+    ("_Z4swapIiEvRT_S1_", 35),
+    ("_Z3fooIJidcEEvDpT_", 49),
+    ("_Z3fooIJEEvDpT_", 23),
+    ("_Z3fooIiJcdEEvT_DpT0_", 50),
+    ("_Z1fIJFvvEiEEvDpPT_", 61),
+    ("_ZZ4mainENKUliE0_clEi", 28),
+    ("_ZN2nsUt_C1Ev", 18),
+    ("_ZZ3foovE1x_0", 14),
+    ("_ZZ3foovE1x__10_", 16),
+    ("_ZZ3foovE1x12", 15),
+    ("_ZThn16_N2ns5KlassD1Ev", 25),
+    ("_ZTv0_n24_N2ns5KlassD0Ev", 26),
+    ("_ZGVZ3foovE1x", 16),
+    ("_ZTVN2ns5KlassE", 14),
+    ("_Z3fooRA10_i", 24),
+    ("_Z3fooPA3_A4_i", 23),
+    ("_Z3fooPFivE", 20),
+    ("_Z1fPDwiEFvvE", 25),
+    ("_ZNSt8functionIFivEEC1IZ4mainEUlvE_vEET_", 64),
+    (ORDINARY, 394),
+    // One short name of each synthetic family.
+    ("_ZN1a1a1a1a1a1a1a1aEv", 43),
+    ("_Z1fPPPPPPPPi", 27),
+    ("_Z1fRRRRRRRRi", 36),
+    ("_Z1f1TI1TI1TI1TI1TI1TI1TI1TIiEEEEEEEE", 99),
+    ("_Z1f1PIiiES_IS_S_ES_IS0_S0_ES_IS1_S1_ES_IS2_S2_E", 171),
+];
+
+#[test]
+fn the_charge_for_a_name_is_fixed() {
+    for (mangled, steps) in CHARGES {
+        let (result, stats) = demangle_with_stats(mangled, &DEFAULT_LIMITS);
+        assert!(result.is_ok(), "{mangled}: {result:?}");
+        assert_eq!(stats.steps, *steps, "{mangled}");
+        // The same steps are enough, one fewer is not.
+        let exact = Limits {
+            steps: *steps,
+            ..DEFAULT_LIMITS
+        };
+        assert_eq!(demangle_with(mangled, &exact), result, "{mangled}");
+        let one_short = Limits {
+            steps: *steps - 1,
+            ..DEFAULT_LIMITS
+        };
+        assert_eq!(
+            demangle_with(mangled, &one_short),
+            Err(Stop::Steps),
+            "{mangled}"
+        );
+    }
+}
+
+/// The steps charged after the first byte of text, and the text. With no
+/// output allowed the printer stops at its first byte, so the whole cost
+/// less that cost was charged while printing.
+fn steps_while_printing(mangled: &str) -> (usize, String) {
+    let (text, whole) = demangle_with_stats(mangled, &DEFAULT_LIMITS);
+    let none = Limits {
+        output_bytes: 0,
+        ..DEFAULT_LIMITS
+    };
+    let (stopped, before) = demangle_with_stats(mangled, &none);
+    assert_eq!(stopped, Err(Stop::Output), "{mangled}");
+    assert_eq!(before.bytes_written, 0, "{mangled}");
+    assert!(before.steps <= whole.steps, "{mangled}");
+    (
+        (whole.steps - before.steps) as usize,
+        text.unwrap_or_else(|stop| panic!("{mangled}: {stop:?}")),
+    )
+}
+
+/// The printer pays for what it visits, not only for the bytes it
+/// writes: a bound that charges the parser and the bytes alone fails
+/// here.
+#[test]
+fn the_printer_is_charged_for_what_it_visits() {
+    for count in [16, 64, 200] {
+        // Every pointer and the pointee are printed.
+        let (steps, text) = steps_while_printing(&format!("_Z1f{}i", "P".repeat(count)));
+        assert!(
+            steps >= count + 1 + text.len() / 32,
+            "pointer chain of {count}: {steps} steps for {} bytes",
+            text.len()
+        );
+        // Every component after the first is printed.
+        let (steps, text) = steps_while_printing(&format!("_ZN{}Ev", "1a".repeat(count)));
+        assert!(
+            steps >= count - 1 + text.len() / 32,
+            "flat nested name of {count}: {steps} steps for {} bytes",
+            text.len()
+        );
+        // One reference is printed, and the text has seven bytes, but
+        // the walk down the chain costs two steps for each reference.
+        let (steps, text) = steps_while_printing(&format!("_Z1f{}i", "R".repeat(count)));
+        assert_eq!(text, "f(int&)");
+        assert!(
+            steps >= 2 * count,
+            "reference chain of {count}: {steps} steps"
+        );
+    }
+    for count in [8, 32, 60] {
+        // Each level prints a template, its name, its argument list and
+        // one argument.
+        let (steps, text) = steps_while_printing(&format!(
+            "_Z1f{}i{}",
+            "1TI".repeat(count),
+            "E".repeat(count)
+        ));
+        assert!(
+            steps >= 4 * count + text.len() / 32,
+            "template nesting of {count}: {steps} steps for {} bytes",
+            text.len()
+        );
+    }
+}
+
 // ------------------------------------------------------------ 8: families
 
 /// Lengths, in bytes, of the synthetic names. The longest is the longest
@@ -908,6 +1043,75 @@ fn synthetic_families_stay_within_the_bounds() {
         depth: DEFAULT_LIMITS.depth,
         output_bytes: 1 << 20,
     });
+}
+
+/// The caller caps the length of a name; these names are far over that
+/// cap and are handed over as they are. The bounds do not depend on the
+/// length: each name stops at the bound its shape meets first.
+#[test]
+fn names_far_longer_than_the_callers_cap_stay_within_the_bounds() {
+    let stops = [
+        ("flat nested name", Stop::Steps),
+        ("pointer chain", Stop::Depth),
+        ("reference chain", Stop::Depth),
+        ("template nesting", Stop::Depth),
+        ("substitution doubling", Stop::Steps),
+    ];
+    let tight = Limits {
+        steps: 500,
+        depth: 24,
+        output_bytes: 200,
+    };
+    for len in [64 << 10, 1 << 20] {
+        for ((family, generate, _), (stop_family, stop)) in FAMILIES.iter().zip(stops) {
+            assert_eq!(*family, stop_family);
+            let synthetic = generate(len);
+            let what = format!("{family}, {len} bytes");
+            assert!(
+                synthetic.name.len() <= len && synthetic.name.len() + 32 > len,
+                "{what}: the name has {} bytes",
+                synthetic.name.len()
+            );
+            let (result, stats) = demangle_with_stats(&synthetic.name, &DEFAULT_LIMITS);
+            assert_within(&DEFAULT_LIMITS, &result, &stats, &what);
+            assert_eq!(result, Err(stop), "{what}");
+            assert!(stats.nodes <= stats.steps, "{what}: {stats:?}");
+            let (result, stats) = demangle_with_stats(&synthetic.name, &tight);
+            assert_within(&tight, &result, &stats, &what);
+            assert!(result.is_err(), "{what}");
+        }
+
+        // Runs of digits. Every digit that is read costs a step, so a
+        // run stops in the parser: at the step bound exactly, with
+        // nothing printed and next to no nodes.
+        let digits = "7".repeat(len);
+        let zeros = "0".repeat(len);
+        let runs = [
+            ("an array bound", format!("_Z1fA{digits}_i")),
+            ("a length of zeros", format!("_Z1fB{zeros}")),
+            ("digits after a local name", format!("_ZZ3foovE1x{digits}")),
+            (
+                "digits between underscores after a local name",
+                format!("_ZZ3foovE1x__{digits}_"),
+            ),
+        ];
+        for (what, name) in runs {
+            let what = format!("{what}, {len} digits");
+            let (result, stats) = demangle_with_stats(&name, &DEFAULT_LIMITS);
+            assert_within(&DEFAULT_LIMITS, &result, &stats, &what);
+            assert_eq!(result, Err(Stop::Steps), "{what}");
+            assert_eq!(stats.steps, DEFAULT_LIMITS.steps, "{what}");
+            assert_eq!(stats.bytes_written, 0, "{what}");
+            assert!(stats.nodes <= 8, "{what}: {} nodes", stats.nodes);
+        }
+
+        // A length no name can have is malformed after a few digits; the
+        // rest of the run is never looked at.
+        let (result, stats) =
+            demangle_with_stats(&format!("_Z{}", "9".repeat(len)), &DEFAULT_LIMITS);
+        assert_eq!(result, Err(Stop::Malformed), "{len} nines");
+        assert!(stats.steps <= 64, "{len} nines: {} steps", stats.steps);
+    }
 }
 
 // ------------------------------------------------------------ 9: depth

@@ -38,7 +38,12 @@ pub struct Limits {
     /// Work units for parse and print together. One per parser call, per
     /// loop iteration, per printed node, and per 32 bytes written.
     pub steps: u32,
-    /// Nesting depth of the parser and of the printer.
+    /// Nesting depth of the parser and of the printer. This is what
+    /// bounds the stack, and the stack a call needs grows in proportion
+    /// to it: at worst about 1.7 KiB for each level in an unoptimised
+    /// build and about 0.2 KiB in an optimised one. Nothing here looks at
+    /// the stack that is left, so a caller that raises the depth has to
+    /// run the call on a stack that is large enough for it.
     pub depth: u32,
     /// Bytes of readable text.
     pub output_bytes: usize,
@@ -47,8 +52,10 @@ pub struct Limits {
 /// The bounds [`demangle`] works within. The largest need measured on
 /// names of real libraries is about a tenth of the step bound; a name
 /// with a template nested forty levels deep needs half of the depth
-/// bound. At this depth the parser and the printer fit a thread with
-/// 1 MiB of stack in an unoptimised build.
+/// bound. The depth is chosen so that the parser and the printer fit a
+/// thread with 1 MiB of stack in an unoptimised build: the most measured
+/// at this depth is under 448 KiB there, and under 64 KiB in an optimised
+/// build.
 pub const DEFAULT_LIMITS: Limits = Limits {
     steps: 16_384,
     depth: 256,
@@ -95,6 +102,10 @@ pub fn demangle(mangled: &str) -> Option<String> {
 }
 
 /// `_Z…` or `__Z…` to readable text within `limits`.
+///
+/// The steps and the output bound the time and the memory for any input.
+/// The stack is bounded by `limits.depth` alone and grows with it; see
+/// [`Limits::depth`] before raising it above the default.
 pub fn demangle_with(mangled: &str, limits: &Limits) -> Result<String, Stop> {
     demangle_with_stats(mangled, limits).0
 }
@@ -2271,6 +2282,10 @@ impl<'a> Demangler<'a> {
     }
 
     fn right_array(&mut self, element: u32, bound: &[u8]) -> R<()> {
+        if self.out.is_empty() {
+            // No reference text exists for this form; it stays raw.
+            return Err(Stop::Unsupported);
+        }
         if self.out.last() != Some(&b']') {
             self.puts(" ")?;
         }
