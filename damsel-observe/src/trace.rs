@@ -2263,3 +2263,138 @@ fn record_uses(
         endpoints[at].failed += 1;
     }
 }
+
+#[cfg(test)]
+mod replay_pins {
+    use super::*;
+
+    const A: u64 = 0x7f00_0000_0000;
+    const PAGE_BYTES: u64 = 4096;
+
+    fn call(name: &str, arguments: &str, result: u64) -> Call {
+        Call {
+            name: name.to_string(),
+            arguments: arguments.to_string(),
+            result: CallResult::Value {
+                value: Some(result),
+                text: format!("{result:#x}"),
+                descriptor: None,
+                deleted: false,
+            },
+            duration_us: None,
+        }
+    }
+
+    fn map_pages(pages: u64, protection: &str, address: u64) -> Call {
+        call(
+            "mmap",
+            &format!(
+                "NULL, {}, {protection}, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0",
+                pages * PAGE_BYTES
+            ),
+            address,
+        )
+    }
+
+    fn protect(address: u64, pages: u64, protection: &str) -> Call {
+        call(
+            "mprotect",
+            &format!("{address:#x}, {}, {protection}", pages * PAGE_BYTES),
+            0,
+        )
+    }
+
+    fn held(replay: &Replay) -> usize {
+        replay.spaces.iter().map(|space| space.ranges.len()).sum()
+    }
+
+    #[test]
+    fn the_live_count_follows_the_ranges_held_through_splits_and_joins() {
+        let mut replay = Replay::new(0);
+        let mut alarms = Vec::new();
+        let rw = "PROT_READ|PROT_WRITE";
+        let steps = [
+            map_pages(3, rw, A),
+            // The middle page is cut out: three ranges.
+            protect(A + PAGE_BYTES, 1, "PROT_READ"),
+            // Set back, the three are one range again.
+            protect(A + PAGE_BYTES, 1, rw),
+        ];
+        let held_after = [1, 3, 1];
+        for (index, step) in steps.iter().enumerate() {
+            replay.apply(index, 100, None, step, &mut alarms);
+            assert_eq!(
+                held(&replay),
+                held_after[index],
+                "ranges after step {index}"
+            );
+            assert_eq!(
+                replay.budget.live, held_after[index],
+                "live count after step {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_cut_short_by_the_work_budget_keeps_none_of_its_alarms() {
+        // One page is written and mapped, then a call makes it and the
+        // page after it executable. The work runs out on the page after
+        // it, after the alarm of the first page was found.
+        let mut replay = Replay::new(0);
+        let mut alarms = Vec::new();
+        // The mapping costs 1, the cut of the second call 2.
+        replay.budget.work_left = 3;
+        let map = map_pages(1, "PROT_READ|PROT_WRITE", A);
+        replay.apply(0, 100, None, &map, &mut alarms);
+        let flip = protect(A, 2, "PROT_READ|PROT_EXEC");
+        let effect = replay.apply(1, 100, None, &flip, &mut alarms);
+        assert!(effect.is_none());
+        assert!(replay.budget.exhausted);
+        assert_eq!(replay.stopped_at, Some(1));
+        assert!(alarms.is_empty(), "{alarms:?}");
+    }
+
+    #[test]
+    fn a_fork_costs_one_unit_more_than_the_ranges_it_copies() {
+        let mut replay = Replay::new(0);
+        let mut alarms = Vec::new();
+        // Four ranges that stay apart: different protections.
+        for (index, protection) in ["PROT_READ", "PROT_NONE", "PROT_READ", "PROT_NONE"]
+            .iter()
+            .enumerate()
+        {
+            let map = map_pages(1, protection, A + index as u64 * PAGE_BYTES);
+            replay.apply(index, 100, None, &map, &mut alarms);
+        }
+        assert_eq!(held(&replay), 4);
+        let left = replay.budget.work_left;
+        replay.apply(4, 100, None, &call("fork", "", 101), &mut alarms);
+        assert_eq!(left - replay.budget.work_left, 5);
+    }
+
+    #[test]
+    fn frames_are_not_tied_to_a_mapping_once_the_replay_has_stopped() {
+        let mut replay = Replay::new(0);
+        let mut alarms = Vec::new();
+        let map = map_pages(1, "PROT_READ|PROT_WRITE", A);
+        replay.apply(0, 100, None, &map, &mut alarms);
+        assert!(replay.memory_at(100, A + 0x10).is_some());
+        replay.budget.work(u64::MAX);
+        assert!(replay.budget.exhausted);
+        assert!(replay.memory_at(100, A + 0x10).is_none());
+    }
+
+    #[test]
+    fn the_place_of_an_address_space_that_ended_is_used_again() {
+        // A thousand short-lived processes, one after the other, need
+        // one place between them.
+        let mut replay = Replay::new(0);
+        let mut alarms = Vec::new();
+        for tid in 1..=1_000u32 {
+            replay.apply(0, tid, None, &map_pages(1, "PROT_READ", A), &mut alarms);
+            replay.ended(tid);
+        }
+        assert_eq!(replay.spaces.len(), 1);
+        assert_eq!(replay.budget.live, 0);
+    }
+}
