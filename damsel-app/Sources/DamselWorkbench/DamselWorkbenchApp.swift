@@ -719,6 +719,8 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(commandMenuItem(.nextReference, action: #selector(nextReference(_:))))
         menu.addItem(commandMenuItem(.previousReference, action: #selector(previousReference(_:))))
         menu.addItem(commandMenuItem(.stringXrefs, action: #selector(showStringXrefs(_:))))
+        menu.addItem(commandMenuItem(.showCallers, action: #selector(showCalls(_:))))
+        menu.addItem(commandMenuItem(.showCallees, action: #selector(showCalls(_:))))
         menu.addItem(.separator())
         for commandID in [
             DamselCommandID.graphSuccessorBlock,
@@ -939,6 +941,24 @@ extension DamselWorkbenchApplication {
             return
         }
         Task { await store.showReferencesToSelectedString() }
+    }
+}
+
+// MARK: - Calls panel (issue 402)
+
+extension DamselWorkbenchApplication {
+    /// Show Callers and Show Callees: the menu item says which.
+    @objc private func showCalls(_ sender: NSMenuItem) {
+        guard let rawCommandID = sender.representedObject as? String,
+              let commandID = DamselCommandID(rawValue: rawCommandID),
+              let direction = CallDirection(command: commandID),
+              store.commandAvailability(for: commandID).isEnabled
+        else {
+            NSSound.beep()
+            return
+        }
+        openMainWindow()
+        Task { await store.showCalls(direction) }
     }
 }
 

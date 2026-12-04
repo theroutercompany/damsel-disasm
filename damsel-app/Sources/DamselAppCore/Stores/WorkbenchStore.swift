@@ -37,6 +37,7 @@ public final class WorkbenchStore: ObservableObject {
         didSet {
             refreshFindMatches()
             scheduleFollowSelection()
+            scheduleCallsSync()
         }
     }
     @Published public private(set) var pseudocode: PseudocodeResponse?
@@ -140,6 +141,7 @@ public final class WorkbenchStore: ObservableObject {
         didSet {
             if selectedInstructionAddress != oldValue {
                 scheduleFollowSelection()
+                scheduleCallsSync()
             }
         }
     }
@@ -155,7 +157,12 @@ public final class WorkbenchStore: ObservableObject {
     @Published public private(set) var project: ProjectSession?
     /// The rows of the Functions list of the open project: the pages
     /// the server was asked for so far, in address order.
-    @Published public private(set) var projectFunctions: [ProjectFunction] = []
+    @Published public private(set) var projectFunctions: [ProjectFunction] = [] {
+        didSet {
+            // The list can tell the function of the selection.
+            scheduleCallsSync()
+        }
+    }
     /// True when the server may have more functions than the list shows.
     @Published public private(set) var projectFunctionsHaveMore = false
     /// The text of the filter field of the Functions list. The server
@@ -188,6 +195,18 @@ public final class WorkbenchStore: ObservableObject {
     @Published public private(set) var projectStringClass: String?
     /// The string that was gone to or listed the references of last.
     @Published public private(set) var selectedProjectStringAddress: UInt64?
+    // MARK: Calls panel state (issue 402)
+    /// True while the Calls panel shows in the inspector.
+    @Published public private(set) var showsCallsPanel = false
+    /// The direction the panel shows.
+    @Published public private(set) var callsDirection: CallDirection = .callers
+    /// The start address of the function the lists belong to. Nil while
+    /// the panel is closed or the selection is in no known function.
+    @Published public private(set) var callsFunctionStart: UInt64?
+    /// The functions that call the function.
+    @Published public private(set) var callers = ProjectCalls()
+    /// The functions the function calls.
+    @Published public private(set) var callees = ProjectCalls()
     /// The renames and the comments of the open project, by the start
     /// address of their function (MAC-F14). They are read with the
     /// project and again after each edit.
@@ -218,6 +237,13 @@ public final class WorkbenchStore: ObservableObject {
     /// and projects that were shown. An answer for an older count is
     /// dropped (MAC-F27).
     private var projectStringsRequestID = 0
+    /// Counts the requests for the first page of each direction of the
+    /// Calls panel, and the functions, images and projects that were
+    /// shown. An answer for an older count is dropped (issue 402).
+    private var callsRequestIDs: [CallDirection: Int] = [:]
+    /// The check of the Calls panel against the selection, after the
+    /// newest change of the selection.
+    private(set) var callsSyncTask: Task<Void, Never>?
     /// Counts the project opens. A newer open ends an older one that
     /// still waits for its server.
     private var projectOpenID = 0
@@ -945,6 +971,8 @@ public final class WorkbenchStore: ObservableObject {
             return graphCommandAvailability(commandID)
         case .showStrings, .stringXrefs:
             return stringsCommandAvailability(commandID)
+        case .showCallers, .showCallees:
+            return callsCommandAvailability()
         }
     }
 
@@ -4194,6 +4222,8 @@ public final class WorkbenchStore: ObservableObject {
         askedFunctionsQuery = nil
         // The strings belong to the project that was shown.
         resetProjectStrings()
+        // The calls belong to the project that was shown.
+        resetProjectCalls()
         targetKind = .section
         selectedSection = upload.defaultSection ?? upload.sections.first?.name ?? ""
         symbolText = ""
@@ -4895,5 +4925,269 @@ extension WorkbenchStore {
         stringFilterText = ""
         projectStringClass = nil
         selectedProjectStringAddress = nil
+    }
+}
+
+// MARK: - Calls panel (issue 402)
+
+@MainActor
+extension WorkbenchStore {
+    /// The list of one direction.
+    public func calls(for direction: CallDirection) -> ProjectCalls {
+        switch direction {
+        case .callers:
+            return callers
+        case .callees:
+            return callees
+        }
+    }
+
+    private func setCalls(_ calls: ProjectCalls, for direction: CallDirection) {
+        switch direction {
+        case .callers:
+            callers = calls
+        case .callees:
+            callees = calls
+        }
+    }
+
+    /// Changes one list in place.
+    private func updateCalls(_ direction: CallDirection, _ change: (inout ProjectCalls) -> Void) {
+        var list = self.calls(for: direction)
+        change(&list)
+        setCalls(list, for: direction)
+    }
+
+    /// Shows the Calls panel with `direction`, and lists that direction
+    /// for the function of the selection when it was not listed yet.
+    public func showCalls(_ direction: CallDirection) async {
+        showsCallsPanel = true
+        callsDirection = direction
+        await syncCalls()
+    }
+
+    /// Closes the panel. An answer that is still on its way is dropped.
+    public func closeCalls() {
+        showsCallsPanel = false
+        callsSyncTask?.cancel()
+        callsSyncTask = nil
+        resetProjectCalls()
+    }
+
+    /// Starts the check of the panel against the selection. A newer
+    /// call ends nothing: the check only asks when the function of the
+    /// selection is not the one that was asked for. Nothing runs while
+    /// the panel is closed.
+    fileprivate func scheduleCallsSync() {
+        guard showsCallsPanel else {
+            return
+        }
+        callsSyncTask = Task { [weak self] in
+            guard let self else {
+                return
+            }
+            await self.syncCalls()
+        }
+    }
+
+    /// Makes the lists belong to the function of the selection. Another
+    /// function empties both lists and asks for the shown direction. The
+    /// same function asks for the shown direction when it was not asked
+    /// yet. Nothing is asked without an open project or a function.
+    public func syncCalls() async {
+        guard showsCallsPanel else {
+            return
+        }
+        guard project != nil, let start = selectionFunction?.start else {
+            if callsFunctionStart != nil {
+                resetProjectCalls()
+            }
+            return
+        }
+        if start != callsFunctionStart {
+            resetProjectCalls()
+            callsFunctionStart = start
+        }
+        await loadCallsIfNeeded(callsDirection)
+    }
+
+    /// Asks for the first page of `direction` when it was not asked
+    /// yet for the function of the panel.
+    private func loadCallsIfNeeded(_ direction: CallDirection) async {
+        guard calls(for: direction).load == .idle else {
+            return
+        }
+        await loadCalls(direction)
+    }
+
+    /// True while an answer of `requestID` for `function` of the project
+    /// `projectID` still belongs to the panel.
+    private func callsAnswerIsCurrent(
+        _ direction: CallDirection,
+        requestID: Int,
+        project projectID: String,
+        function: UInt64
+    ) -> Bool {
+        showsCallsPanel
+            && callsRequestIDs[direction] == requestID
+            && project?.id == projectID
+            && callsFunctionStart == function
+    }
+
+    /// Asks the server for the first page of `direction` of the
+    /// function of the panel, in place of the rows that were listed. An
+    /// answer that arrives after a newer request, or after another
+    /// function, project or binary was shown, is dropped. A refusal
+    /// shows the message of the server in the panel.
+    private func loadCalls(_ direction: CallDirection) async {
+        guard let opened = project, let function = callsFunctionStart else {
+            return
+        }
+        let requestID = (callsRequestIDs[direction] ?? 0) + 1
+        callsRequestIDs[direction] = requestID
+        var fresh = ProjectCalls()
+        fresh.load = .loading
+        setCalls(fresh, for: direction)
+        await bootstrap()
+        guard callsAnswerIsCurrent(direction, requestID: requestID, project: opened.id, function: function) else {
+            return
+        }
+        guard let client else {
+            updateCalls(direction) { $0.load = .failed(ProjectCallList.noServerMessage) }
+            return
+        }
+        let query = ProjectCallList.query(function: function, direction: direction)
+        do {
+            let answer = try await client.projectCallgraph(projectId: opened.id, query: query)
+            guard callsAnswerIsCurrent(direction, requestID: requestID, project: opened.id, function: function) else {
+                return
+            }
+            var loaded = ProjectCalls()
+            loaded.edges = ProjectCallList.page(answer.edges, after: nil)
+            loaded.total = answer.total
+            loaded.next = answer.next
+            loaded.unresolved = answer.unresolved
+            loaded.function = answer.function
+            loaded.load = .loaded
+            setCalls(loaded, for: direction)
+        } catch {
+            guard callsAnswerIsCurrent(direction, requestID: requestID, project: opened.id, function: function) else {
+                return
+            }
+            updateCalls(direction) { $0.load = .failed(error.localizedDescription) }
+        }
+    }
+
+    /// Adds the next page of `direction`: the edges after `next` of the
+    /// last answer. Nothing is asked on the last page, while the first
+    /// page loads, or while the same page is asked for already. A page
+    /// that arrives after the list started again is dropped. A refusal
+    /// keeps the rows.
+    public func loadMoreCalls(_ direction: CallDirection) async {
+        guard let opened = project,
+              let function = callsFunctionStart,
+              let client,
+              let after = calls(for: direction).next,
+              calls(for: direction).loadingMoreAfter != after
+        else {
+            return
+        }
+        switch calls(for: direction).load {
+        case .loaded:
+            break
+        case .failed:
+            // Try Again after a refused page.
+            guard !calls(for: direction).edges.isEmpty else {
+                return
+            }
+        case .idle, .loading:
+            return
+        }
+        let requestID = callsRequestIDs[direction] ?? 0
+        updateCalls(direction) {
+            $0.loadingMoreAfter = after
+            $0.load = .loaded
+        }
+        let query = ProjectCallList.query(function: function, direction: direction, after: after)
+        do {
+            let answer = try await client.projectCallgraph(projectId: opened.id, query: query)
+            guard callsAnswerIsCurrent(direction, requestID: requestID, project: opened.id, function: function),
+                  calls(for: direction).next == after
+            else {
+                return
+            }
+            updateCalls(direction) { list in
+                let more = ProjectCallList.page(answer.edges, after: list.edges.last?.address)
+                list.edges += more
+                list.total = answer.total
+                list.next = answer.next
+                list.unresolved = answer.unresolved
+                list.loadingMoreAfter = nil
+                list.load = .loaded
+            }
+        } catch {
+            guard callsAnswerIsCurrent(direction, requestID: requestID, project: opened.id, function: function),
+                  calls(for: direction).next == after
+            else {
+                return
+            }
+            updateCalls(direction) { list in
+                list.loadingMoreAfter = nil
+                list.load = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    /// Asks again for the page that was refused: the first page when no
+    /// row is listed, the next page otherwise.
+    public func retryCalls(_ direction: CallDirection) async {
+        if calls(for: direction).edges.isEmpty {
+            await loadCalls(direction)
+        } else {
+            await loadMoreCalls(direction)
+        }
+    }
+
+    /// What a click or Return on a row does: goes to the function of the
+    /// row on the jump path. A row of the listing is selected in place,
+    /// any other address is decoded, and the place it left becomes a Back
+    /// entry. Returns false when the jump did not happen.
+    @discardableResult
+    public func openCallEdge(_ edge: ProjectCallEdge) async -> Bool {
+        await jumpReportingResult(to: edge.address)
+    }
+
+    /// Go to Call Site: goes to the first instruction of the row that
+    /// makes the call, on the jump path. Returns false when the row has
+    /// no site or the jump did not happen.
+    @discardableResult
+    public func openCallSite(_ edge: ProjectCallEdge) async -> Bool {
+        guard let site = edge.sites.first else {
+            return false
+        }
+        return await jumpReportingResult(to: site)
+    }
+
+    /// Whether Show Callers and Show Callees can run, and why not.
+    fileprivate func callsCommandAvailability() -> DamselCommandAvailability {
+        guard project != nil else {
+            return .disabled(ProjectCallList.needsProjectReason)
+        }
+        guard selectionFunction != nil else {
+            return .disabled(ProjectCallList.noFunctionText)
+        }
+        return .enabled
+    }
+
+    /// Empties both lists for another function, image or project. An
+    /// answer that is still on its way is dropped. The panel stays as it
+    /// is.
+    fileprivate func resetProjectCalls() {
+        for direction in CallDirection.allCases {
+            callsRequestIDs[direction] = (callsRequestIDs[direction] ?? 0) + 1
+        }
+        callers = ProjectCalls()
+        callees = ProjectCalls()
+        callsFunctionStart = nil
     }
 }
