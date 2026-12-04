@@ -61,18 +61,20 @@ impl MarkSlot {
 pub struct XrefKind(&'static str);
 
 impl XrefKind {
-    /// Every reference kind.
+    /// Every reference kind: the kinds the analysis writes for references
+    /// (`classify_reference` in the Mach-O analysis and the reference
+    /// facts of the ELF analysis).
     pub const ALL: [&'static str; 10] = [
         "call",
-        "tail_call",
         "branch",
         "indirect_call",
         "indirect_branch",
         "data",
-        "stub",
         "import",
         "import_binding",
-        "string_ref",
+        "stub",
+        "stub_helper",
+        "relocation_evidence",
     ];
 
     /// The kind for `word`, or `None` when it is not one of [`Self::ALL`].
@@ -726,8 +728,8 @@ fn parse_kind(tail: &str) -> Parsed<XrefKind> {
         .ok_or_else(|| {
             ParseError::new(
                 "xrefs",
-                "kind= and one of call, tail_call, branch, indirect_call, indirect_branch, \
-                 data, stub, import, import_binding or string_ref",
+                "kind= and one of call, branch, indirect_call, indirect_branch, data, \
+                 import, import_binding, stub, stub_helper or relocation_evidence",
             )
         })
 }
