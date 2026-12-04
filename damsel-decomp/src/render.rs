@@ -418,15 +418,18 @@ pub fn render_pseudocode_with_loops(
     if !do_whiles.is_empty() {
         // Line of each `do {`, in rising order, with the instruction of
         // the branch that closes the loop.
-        let mut openings: Vec<(usize, Vec<u64>)> = Vec::with_capacity(do_whiles.len());
+        let mut openings: Vec<(usize, Vec<u64>, Option<u64>)> =
+            Vec::with_capacity(do_whiles.len());
         for (first_line, branch_line, condition) in do_whiles {
             pseudocode.lines[branch_line].text = format!("}} while ({condition});");
+            pseudocode.lines[branch_line].kind = "while".to_string();
             for line in &mut pseudocode.lines[first_line..branch_line] {
                 line.indent += 1;
             }
             openings.push((
                 first_line,
                 pseudocode.lines[branch_line].source_addresses.clone(),
+                pseudocode.lines[branch_line].block_address,
             ));
         }
         // One pass puts every `do {` line in.
@@ -434,11 +437,13 @@ pub fn render_pseudocode_with_loops(
         let mut lines = Vec::with_capacity(old_lines.len() + openings.len());
         let mut next_opening = openings.iter().peekable();
         for (index, line) in old_lines.into_iter().enumerate() {
-            if let Some((_, source)) = next_opening.next_if(|(at, _)| *at == index) {
+            if let Some((_, source, opening_block)) =
+                next_opening.next_if(|(at, _, _)| *at == index)
+            {
                 lines.push(PseudocodeLine {
                     id: String::new(),
-                    kind: String::new(),
-                    block_address: None,
+                    kind: "do".to_string(),
+                    block_address: *opening_block,
                     indent: 1,
                     text: "do {".to_string(),
                     source_addresses: source.clone(),
@@ -450,7 +455,7 @@ pub fn render_pseudocode_with_loops(
         pseudocode.lines = lines;
         // A block start moves down by the `do {` lines put in above it.
         for (_, line) in &mut block_starts {
-            *line += openings.partition_point(|(at, _)| *at < *line);
+            *line += openings.partition_point(|(at, _, _)| *at < *line);
         }
     }
     label_goto_targets(&mut pseudocode, &block_starts);
@@ -458,61 +463,39 @@ pub fn render_pseudocode_with_loops(
     pseudocode
 }
 
-/// The kind of a line, as far as an id is concerned: what the line is for,
-/// read from its text. Two lines of one kind that start at one address
-/// are told apart by their order.
-fn line_kind(text: &str) -> &'static str {
-    let text = text.trim();
-    if text == "}" {
-        "close"
-    } else if text == "} else {" {
-        "else"
-    } else if text.starts_with("} while") {
-        "while"
-    } else if text == "do {" {
-        "do"
-    } else if text.starts_with("if (") && text.ends_with('{') {
-        "if"
-    } else if text.starts_with("if (") {
-        "branch"
-    } else if text.starts_with("goto ") {
-        "goto"
-    } else if text == "return;" {
-        "return"
-    } else if text == "trap;" {
-        "trap"
-    } else if text.starts_with("/* terminator unknown") {
-        "unknown-end"
-    } else if text.starts_with("L_") && text.ends_with(':') {
-        "label"
-    } else {
-        "stmt"
+/// The kind of the line a block terminator prints as.
+fn terminator_kind(terminator: &IrTerminator) -> &'static str {
+    match terminator {
+        IrTerminator::Return => "return",
+        IrTerminator::Branch(_) => "goto",
+        IrTerminator::CondBranch { .. } => "branch",
+        IrTerminator::Trap => "trap",
+        IrTerminator::WindowEnd => "end-of-window",
+        IrTerminator::Unknown { .. } => "unknown-end",
     }
 }
 
 /// Give every line its id: `<entry>.<first address>.<kind>.<n>`, all hex
 /// but the kind, where `n` counts the lines of that kind that start at
-/// that address, in order. A line with no address (the closing brace of
-/// the function) has `n<index>` in place of the address. The id is made
-/// of the function and what the line stands for, so it stays the same
-/// across renders and when other lines come or go; it never depends on
-/// hashing, iteration order or the machine.
+/// that address, in order. The closing line of the function is
+/// `<entry>.end`, and any other line with no address has `n<index>` in
+/// place of the address. The kind is the one the line was built with. The
+/// id is made of the function and what the line stands for, so it stays
+/// the same across renders and when other lines come or go; it never
+/// depends on hashing, iteration order or the machine.
 fn assign_line_ids(lines: &mut [PseudocodeLine], entry: u64) {
-    let mut seen: std::collections::BTreeMap<(String, &'static str), usize> = Default::default();
+    let mut seen: std::collections::BTreeMap<(String, String), usize> = Default::default();
     for (index, line) in lines.iter_mut().enumerate() {
-        let kind = if index == 0 {
-            "signature"
-        } else if line.indent == 0 && line.text == "}" {
-            "end"
-        } else {
-            line_kind(&line.text)
-        };
+        if line.kind == "end" {
+            line.id = format!("{entry:x}.end");
+            continue;
+        }
         let anchor = match line.source_addresses.first() {
             Some(address) => format!("{address:x}"),
             None => format!("n{index}"),
         };
-        let count = seen.entry((anchor.clone(), kind)).or_insert(0);
-        line.id = format!("{entry:x}.{anchor}.{kind}.{count}");
+        let count = seen.entry((anchor.clone(), line.kind.clone())).or_insert(0);
+        line.id = format!("{entry:x}.{anchor}.{}.{count}", line.kind);
         *count += 1;
     }
 }
@@ -572,8 +555,8 @@ fn label_goto_targets(pseudocode: &mut Pseudocode, block_starts: &[(u64, usize)]
     inserts.sort_unstable();
     let label = |address: u64| PseudocodeLine {
         id: String::new(),
-        kind: String::new(),
-        block_address: None,
+        kind: "label".to_string(),
+        block_address: Some(address),
         indent: 0,
         text: format!("L_{address:x}:"),
         source_addresses: vec![address],
@@ -624,7 +607,7 @@ fn render_pseudocode_impl(
     let stale_at_entry = stale_arguments_at_entry(function);
     let mut lines = vec![PseudocodeLine {
         id: String::new(),
-        kind: String::new(),
+        kind: "signature".to_string(),
         block_address: None,
         indent: 0,
         text: format!(
@@ -666,8 +649,8 @@ fn render_pseudocode_impl(
                 let (text, warnings) = render_statement_at(statement, stale_before);
                 lines.push(PseudocodeLine {
                     id: String::new(),
-                    kind: String::new(),
-                    block_address: None,
+                    kind: "stmt".to_string(),
+                    block_address: Some(block.start_address),
                     indent: 1,
                     text,
                     source_addresses: statement_source(statement, block.start_address),
@@ -684,8 +667,8 @@ fn render_pseudocode_impl(
             };
             lines.push(PseudocodeLine {
                 id: String::new(),
-                kind: String::new(),
-                block_address: None,
+                kind: "if".to_string(),
+                block_address: Some(block.start_address),
                 indent: 1,
                 text: format!("if ({condition_text}) {{"),
                 source_addresses: terminator_source(block),
@@ -704,8 +687,8 @@ fn render_pseudocode_impl(
                 if is_else {
                     lines.push(PseudocodeLine {
                         id: String::new(),
-                        kind: String::new(),
-                        block_address: None,
+                        kind: "else".to_string(),
+                        block_address: Some(block.start_address),
                         indent: 1,
                         text: "} else {".to_string(),
                         source_addresses: arm_end(diamond.then_block),
@@ -724,8 +707,8 @@ fn render_pseudocode_impl(
                         let (text, warnings) = render_statement_at(statement, stale_before);
                         lines.push(PseudocodeLine {
                             id: String::new(),
-                            kind: String::new(),
-                            block_address: None,
+                            kind: "stmt".to_string(),
+                            block_address: Some(arm.start_address),
                             indent: 2,
                             text,
                             source_addresses: statement_source(statement, arm.start_address),
@@ -736,8 +719,8 @@ fn render_pseudocode_impl(
             }
             lines.push(PseudocodeLine {
                 id: String::new(),
-                kind: String::new(),
-                block_address: None,
+                kind: "close".to_string(),
+                block_address: Some(block.start_address),
                 indent: 1,
                 text: "}".to_string(),
                 source_addresses: arm_end(diamond.else_block),
@@ -753,8 +736,8 @@ fn render_pseudocode_impl(
             if next_in_listing != Some(diamond.merge_address) {
                 lines.push(PseudocodeLine {
                     id: String::new(),
-                    kind: String::new(),
-                    block_address: None,
+                    kind: "goto".to_string(),
+                    block_address: Some(block.start_address),
                     indent: 1,
                     text: format!("goto sub_{:x};", diamond.merge_address),
                     source_addresses: terminator_source(block),
@@ -777,8 +760,8 @@ fn render_pseudocode_impl(
             let (text, warnings) = render_statement_at(statement, stale_before);
             lines.push(PseudocodeLine {
                 id: String::new(),
-                kind: String::new(),
-                block_address: None,
+                kind: "stmt".to_string(),
+                block_address: Some(block.start_address),
                 indent: 1,
                 text,
                 source_addresses: statement_source(statement, block.start_address),
@@ -789,8 +772,8 @@ fn render_pseudocode_impl(
         if !text.is_empty() {
             lines.push(PseudocodeLine {
                 id: String::new(),
-                kind: String::new(),
-                block_address: None,
+                kind: terminator_kind(&block.terminator).to_string(),
+                block_address: Some(block.start_address),
                 indent: 1,
                 text,
                 source_addresses: terminator_source(block),
@@ -801,7 +784,7 @@ fn render_pseudocode_impl(
 
     lines.push(PseudocodeLine {
         id: String::new(),
-        kind: String::new(),
+        kind: "end".to_string(),
         block_address: None,
         indent: 0,
         text: "}".to_string(),

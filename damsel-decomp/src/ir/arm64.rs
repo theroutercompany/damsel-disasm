@@ -517,6 +517,10 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                         },
                         site,
                     });
+                } else {
+                    // The destination is no register: nothing is modelled,
+                    // and the instruction is listed as elided.
+                    statements.push(super::elided_marker(&lower, site));
                 }
             }
             "movi" => {
@@ -650,6 +654,13 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
         if !is_boundary {
             let first_statement = current.statements.len();
             statement_for(instruction, &mut current.statements, &mut unknown_count);
+            // An instruction that left no statement (no register to write,
+            // no register to store) is listed as elided, not dropped.
+            if current.statements.len() == first_statement {
+                current
+                    .statements
+                    .push(super::elided_marker(&lower, instruction.address));
+            }
             mark_unmodelled_effects(
                 instruction,
                 &lower,
