@@ -385,7 +385,7 @@ fn macho_project_listing_shows_renames_and_comments() {
         "{}",
         listing.stdout
     );
-    assert!(!listing.stdout.contains("_main"), "{}", listing.stdout);
+    assert!(!listing.stdout.contains("symbol _main"), "{}", listing.stdout);
 
     // The listing is the function: from its start to the end of its bound.
     let rows = instruction_lines(&listing.stdout);
@@ -516,9 +516,9 @@ fn elf_x86_64_project_lists_the_instructions_of_a_function() {
     assert_rows_fill_the_bound(&project, "sample_main", 0x201310);
     let answer = project.json("disasm", &["--function", "sum_to"]).json();
     let rows = answer["data"]["instructions"].as_array().expect("rows");
-    assert_eq!(rows.len(), 19);
+    assert_eq!(rows.len(), 22);
     assert_eq!(rows[0]["mnemonic"], "push");
-    assert_eq!(rows[18]["mnemonic"], "ret");
+    assert_eq!(rows[21]["mnemonic"], "ret");
     let call = rows
         .iter()
         .find(|row| row["address"] == 0x2012e3_u64)

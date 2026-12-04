@@ -1705,6 +1705,121 @@ pub(crate) fn write_disassembly(
     frame.write_footer(out)
 }
 
+/// `text` for one line of a terminal: the one-line rule of
+/// `damsel_core::escape_string_line`, and every other control character
+/// written as `\u{..}`. Names and comments of a binary or of a user go
+/// through it before they reach a line of text output.
+pub(crate) fn line_safe(text: &str) -> String {
+    let mut line = String::with_capacity(text.len());
+    for ch in damsel_core::escape_string_line(text).chars() {
+        if ch.is_control() {
+            line.push_str(&format!("\\u{{{:x}}}", ch as u32));
+        } else {
+            line.push(ch);
+        }
+    }
+    line
+}
+
+/// What a project adds to one row of a listing: the name of the function
+/// that starts at the row, and the user's comments at its address.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProjectRowNote {
+    pub label: Option<String>,
+    pub comments: Vec<String>,
+}
+
+/// A listing of a project. Text: the header line, then per row the label
+/// line (`name:`), a `; comment` line per comment, and the instruction
+/// line; every name and comment passes through [`line_safe`]. JSON: the
+/// answer of `write_disassembly` with `label` and `comment` added to each
+/// row, raw. `notes` has one entry per instruction.
+pub(crate) fn write_project_disassembly(
+    out: &mut impl io::Write,
+    view: &DisassemblyView<'_>,
+    notes: &[ProjectRowNote],
+    render_options: DisassemblyRenderOptions,
+    output: &OutputSettings,
+) -> io::Result<()> {
+    match output.format {
+        OutputFormat::Text => {
+            let mut safe_view = view.clone();
+            let target = line_safe(view.target);
+            safe_view.target = &target;
+            out.write_all(disassembly_header_text(&safe_view).as_bytes())?;
+            for (instruction, note) in view.instructions.iter().zip(notes) {
+                if let Some(label) = &note.label {
+                    writeln!(out, "{}:", line_safe(label))?;
+                }
+                for comment in &note.comments {
+                    writeln!(out, "; {}", line_safe(comment))?;
+                }
+                let mut line = Vec::new();
+                write_disassembly_lines_text(
+                    &mut line,
+                    std::slice::from_ref(instruction),
+                    render_options,
+                )?;
+                let line = String::from_utf8_lossy(&line);
+                out.write_all(line_safe(line.trim_end_matches('\n')).as_bytes())?;
+                out.write_all(b"\n")?;
+            }
+            Ok(())
+        }
+        OutputFormat::Json => {
+            let rows = view
+                .instructions
+                .iter()
+                .zip(notes)
+                .map(|(instruction, note)| {
+                    let JsonValue::Object(mut fields) =
+                        disassembly_instruction_json(instruction, render_options)
+                    else {
+                        unreachable!("a row is an object")
+                    };
+                    fields.push((
+                        "label".to_string(),
+                        note.label
+                            .clone()
+                            .map_or(JsonValue::Null, JsonValue::String),
+                    ));
+                    fields.push((
+                        "comment".to_string(),
+                        if note.comments.is_empty() {
+                            JsonValue::Null
+                        } else {
+                            JsonValue::String(note.comments.join("\n"))
+                        },
+                    ));
+                    JsonValue::Object(fields)
+                })
+                .collect();
+            let answer = JsonEnvelope {
+                command: "disasm",
+                data: &ProjectDisasmJsonDto {
+                    view,
+                    rows: JsonValue::Array(rows),
+                },
+            }
+            .to_json_value()
+            .render(output.pretty);
+            out.write_all(answer.as_bytes())?;
+            out.write_all(b"\n")
+        }
+    }
+}
+
+struct ProjectDisasmJsonDto<'a> {
+    view: &'a DisassemblyView<'a>,
+    rows: JsonValue,
+}
+
+impl JsonDto for ProjectDisasmJsonDto<'_> {
+    fn to_json_value(&self) -> JsonValue {
+        disassembly_json(self.view, self.rows.clone())
+    }
+}
+
 /// One disassembly answer in three parts: what comes before the instruction
 /// rows, the rows, and what comes after them. A caller that does not hold
 /// all rows at once writes the header, then the rows in as many steps as it

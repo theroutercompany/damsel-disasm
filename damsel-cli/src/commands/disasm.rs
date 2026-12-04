@@ -33,9 +33,20 @@ impl ObjcMethodKindArg {
 #[group(id = "Disasm")]
 #[command(group(
     ArgGroup::new("target")
-        .args(["symbol", "swift_symbol", "addr", "section", "objc_selector"])
+        .args([
+            "symbol",
+            "swift_symbol",
+            "addr",
+            "section",
+            "objc_selector",
+            "function",
+            "at"
+        ])
         .required(true)
 ))]
+#[command(
+    long_about = "Disassemble a binary file, or a function or an address of a project.\n\nOn a binary file the target is --symbol, --swift-symbol, --addr, --section or --objc-selector.\n\nOn a project (a project directory, or a binary that has been analyzed, with --function or --at) the target is --function <place> or --at <place>, where <place> is anything `damsel resolve` takes. The bytes are those of the analyzed binary as it is on disk now, decoded at the function's recorded start and length. A renamed function shows its new name as the label and as the target of calls and branches, and a comment on an address is printed before its instruction; --no-annotations gives the plain listing. ELF projects are decoded with the decoder of the file's machine.\n\nExamples:\n  damsel disasm app --symbol _main --count 20\n  damsel disasm app.damsel --function main_entry\n  damsel disasm app.damsel --at main_entry+0x10 --count 8"
+)]
 pub(crate) struct DisasmArgs {
     path: PathBuf,
     #[arg(long)]
@@ -52,6 +63,20 @@ pub(crate) struct DisasmArgs {
     objc_selector: Option<String>,
     #[arg(long = "objc-method-kind", value_enum, requires = "objc_selector")]
     objc_method_kind: Option<ObjcMethodKindArg>,
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        value_name = "PLACE",
+        help = "Project: the whole function that holds PLACE (e.g. --function main_entry)"
+    )]
+    function: Option<String>,
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        value_name = "PLACE",
+        help = "Project: instructions from PLACE, up to --count (e.g. --at 0x1f00 --count 8)"
+    )]
+    at: Option<String>,
     #[arg(long)]
     count: Option<usize>,
     #[arg(long)]
@@ -85,6 +110,8 @@ pub(crate) fn handle_disasm(
         objc_owner,
         objc_selector,
         objc_method_kind,
+        function,
+        at,
         count,
         limit,
         bytes,
@@ -95,6 +122,31 @@ pub(crate) fn handle_disasm(
         show_values,
         analysis,
     } = args;
+    let project_flags = function.is_some() || at.is_some();
+    if let Some(project_dir) = project::project_dir_for(&path, project_flags)? {
+        let file_flags = project::FileFlags {
+            symbol: symbol.is_some(),
+            swift_symbol: swift_symbol.is_some(),
+            addr: addr.is_some(),
+            section: section.is_some(),
+            objc: objc_selector.is_some(),
+            range: bytes.is_some() || from.is_some() || to.is_some(),
+            values: show_values || analysis,
+        };
+        return project::handle_project_disasm(
+            project::ProjectRequest {
+                project_dir,
+                function,
+                at,
+                count,
+                limit,
+                no_annotations,
+                show_references,
+                file_flags,
+            },
+            output_settings,
+        );
+    }
     let image = load_image(path)?;
     let request = DisasmRequest {
         target: DisasmFlagArgs {
@@ -141,6 +193,8 @@ pub(crate) fn handle_disasm(
     }
     Ok(())
 }
+
+pub(crate) mod project;
 
 /// One `disasm` request for a loaded image.
 struct DisasmRequest {
