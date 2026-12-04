@@ -1317,3 +1317,33 @@ fn symbol_import_needs_a_known_format_and_a_readable_file() {
     assert!(help.out.contains("4096"), "{}", help.out);
     assert!(help.out.contains("--max-changes"), "{}", help.out);
 }
+
+#[test]
+fn input_exactly_at_the_line_and_file_limits_is_accepted() {
+    let project = project("limits-exact");
+    let dir = project.parent().unwrap();
+    // A line of exactly 65536 bytes (JSON allows blanks after the object).
+    let mut line =
+        format!("{{\"address\":\"{MAIN}\",\"kind\":\"tag\",\"value\":\"t\",\"actor\":\"cli\"}}");
+    line.push_str(&" ".repeat(64 * 1024 - line.len()));
+    assert_eq!(line.len(), 64 * 1024);
+    let file = write_file(dir, "line.jsonl", format!("{line}\n").as_bytes());
+    let run = annotate(&project, &["--import", file.to_str().unwrap(), "--apply"]);
+    assert!(run.ok(), "{}", run.err);
+    assert_eq!(listed(&project).len(), 1);
+
+    // A file of exactly 64 MiB: blank lines of 64 KiB each.
+    let blank = format!("{}\n", " ".repeat(64 * 1024 - 1));
+    let exact = write_file(dir, "exact.jsonl", blank.repeat(1024).as_bytes());
+    assert_eq!(std::fs::metadata(&exact).unwrap().len(), 64 * 1024 * 1024);
+    let run = annotate(&project, &["--import", exact.to_str().unwrap()]);
+    assert!(run.ok(), "{}", run.err);
+    let over = write_file(
+        dir,
+        "over.jsonl",
+        format!("{}\n", blank.repeat(1024)).as_bytes(),
+    );
+    let run = annotate(&project, &["--import", over.to_str().unwrap()]);
+    assert_eq!(run.code, Some(1));
+    assert!(run.err.contains("limit_exceeded"), "{}", run.err);
+}
