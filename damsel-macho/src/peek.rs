@@ -33,6 +33,12 @@ pub fn looks_like_macho<P: AsRef<Path>>(path: P) -> std::io::Result<bool> {
     Ok(crate::loader::has_macho_magic(&magic[..read]))
 }
 
+/// True when `bytes` start with a Mach-O magic: the check of
+/// [`looks_like_macho`] on bytes already read.
+pub fn has_macho_magic(bytes: &[u8]) -> bool {
+    crate::loader::has_macho_magic(bytes)
+}
+
 /// True when the file starts with the dyld shared cache magic `dyld_v1`.
 /// Reads 7 bytes.
 pub fn looks_like_shared_cache<P: AsRef<Path>>(path: P) -> std::io::Result<bool> {

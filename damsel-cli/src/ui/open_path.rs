@@ -55,9 +55,9 @@
 //! The same path opened again, with the identity unchanged, answers the
 //! image already held: the file is not read a second time.
 
-use super::image::ServedImage;
+use super::image::{self, ServedImage};
 use super::{AppState, ImageStore, StoredImageHandle};
-use crate::output;
+use crate::{CliRunError, output};
 use axum::Json;
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
@@ -124,9 +124,10 @@ pub(super) struct Origin {
 impl Origin {
     /// Whether the file at the path is the file the image was read from.
     pub(super) fn check(&self) -> Result<(), ApiFailure> {
-        let still = open_regular(&self.path)
+        // `stat`, not `open`: a path that is a pipe or a device now is not
+        // opened by the check, and the stamp is all metadata.
+        let still = stat_regular(&self.path)
             .ok()
-            .and_then(|(_, metadata)| metadata)
             .map(|metadata| Stamp::of(&metadata));
         if still == Some(self.stamp) {
             Ok(())
@@ -150,11 +151,17 @@ enum OpenFailure {
     OutOfMemory,
     /// The file differs from what it was a moment ago.
     Changed,
+    /// The file reads shorter or longer than its size says, and it did not
+    /// change: a file of a virtual file system (`/proc`, `/sys`).
+    SizeMismatch,
+    /// The loader refuses the file's first bytes.
+    Format(CliRunError),
 }
 
 impl From<OpenFailure> for ApiFailure {
     fn from(failure: OpenFailure) -> Self {
         let (status, code, message) = match failure {
+            OpenFailure::Format(error) => return error.into(),
             OpenFailure::NotFound => (
                 StatusCode::NOT_FOUND,
                 "file_not_found",
@@ -190,6 +197,13 @@ impl From<OpenFailure> for ApiFailure {
                 "file_too_large",
                 "the server has no memory left to read the file".to_string(),
             ),
+            OpenFailure::SizeMismatch => (
+                StatusCode::BAD_REQUEST,
+                "file_not_regular",
+                "the file does not read as long as its size says (a file of a virtual file \
+                 system, such as under /proc or /sys); it is not opened"
+                    .to_string(),
+            ),
             OpenFailure::Changed => (
                 StatusCode::CONFLICT,
                 "file_changed",
@@ -216,15 +230,34 @@ fn invalid(message: &str) -> ApiFailure {
     refusal(StatusCode::BAD_REQUEST, "invalid_args", message.to_string())
 }
 
-/// Open `path` for reading without waiting, and take its metadata from
-/// the open handle. The metadata is `None` when the handle is not a
-/// regular file.
-fn open_regular(path: &Path) -> Result<(File, Option<Metadata>), OpenFailure> {
+/// The metadata of the file at `path` by `stat`, links followed, without
+/// opening it: a pipe, a socket or a device is refused here, so that
+/// nothing is done to it (the open of a pipe matches a writer that waits
+/// for it).
+fn stat_regular(path: &Path) -> Result<Metadata, OpenFailure> {
+    let metadata = std::fs::metadata(path).map_err(open_failure)?;
+    if metadata.is_file() {
+        Ok(metadata)
+    } else {
+        Err(OpenFailure::NotRegular)
+    }
+}
+
+/// Open the regular file at `path` for reading without waiting, and take
+/// its metadata from the open handle. The `stat` before the open is a
+/// filter; the decision is the handle's, so that a path swapped for a
+/// device or a directory in between is refused.
+fn open_regular(path: &Path) -> Result<(File, Metadata), OpenFailure> {
+    stat_regular(path)?;
     let file = open_nonblocking(path).map_err(open_failure)?;
     let metadata = file
         .metadata()
         .map_err(|error| OpenFailure::Unreadable(error.to_string()))?;
-    Ok((file, metadata.is_file().then_some(metadata)))
+    if metadata.is_file() {
+        Ok((file, metadata))
+    } else {
+        Err(OpenFailure::NotRegular)
+    }
 }
 
 fn open_nonblocking(path: &Path) -> io::Result<File> {
@@ -250,8 +283,9 @@ fn open_failure(error: io::Error) -> OpenFailure {
     #[cfg(unix)]
     if matches!(
         error.raw_os_error(),
-        // A socket, or a device with nothing behind it.
-        Some(libc::ENXIO | libc::ENODEV | libc::EISDIR)
+        // A socket (`ENXIO` on Linux, `EOPNOTSUPP` on macOS), or a device
+        // with nothing behind it.
+        Some(libc::ENXIO | libc::ENODEV | libc::EISDIR | libc::EOPNOTSUPP)
     ) {
         return OpenFailure::NotRegular;
     }
@@ -260,25 +294,60 @@ fn open_failure(error: io::Error) -> OpenFailure {
     OpenFailure::Unreadable(error.to_string())
 }
 
-/// The bytes of the regular file at `path`, and its stamp.
-fn read_file(path: &Path) -> Result<(Vec<u8>, Stamp), OpenFailure> {
+/// The first bytes a loader needs to tell a Mach-O (thin or fat) or an ELF
+/// from anything else: both are a magic of four bytes.
+const PREFIX_BYTES: usize = 4;
+
+/// Whether a loader knows the file that starts with `prefix`. For any
+/// other file the answer is the loader's own refusal, the one an upload of
+/// the same file gets, which does not depend on more than the magic.
+fn known_format(prefix: &[u8], name: &str) -> Result<(), OpenFailure> {
+    if image::is_elf(prefix) || damsel_macho::has_macho_magic(prefix) {
+        return Ok(());
+    }
+    match ServedImage::from_bytes(name.to_string(), prefix.to_vec()) {
+        Err(error) => Err(OpenFailure::Format(error)),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// The bytes of the regular file at `path`, and its stamp. `accept` is
+/// asked about the first bytes, before the rest is read.
+fn read_file(
+    path: &Path,
+    accept: impl FnOnce(&[u8]) -> Result<(), OpenFailure>,
+) -> Result<(Vec<u8>, Stamp), OpenFailure> {
     let (file, metadata) = open_regular(path)?;
-    let metadata = metadata.ok_or(OpenFailure::NotRegular)?;
     let stamp = Stamp::of(&metadata);
-    let bytes = read_whole(&file, stamp.len)?;
+    let after = |file: &File| {
+        file.metadata()
+            .map_err(|error| OpenFailure::Unreadable(error.to_string()))
+            .map(|metadata| Stamp::of(&metadata))
+    };
+    let bytes = match read_whole(&file, stamp.len, accept) {
+        // The file is not what it was said to be. If its stamp is still
+        // the one it had at the open, it did not change: its size is not
+        // its length.
+        Err(OpenFailure::Changed) if after(&file)? == stamp => {
+            return Err(OpenFailure::SizeMismatch);
+        }
+        read => read?,
+    };
     // Written to while it was read: the bytes may be of no state it had.
-    let after = file
-        .metadata()
-        .map_err(|error| OpenFailure::Unreadable(error.to_string()))?;
-    if Stamp::of(&after) != stamp {
+    if after(&file)? != stamp {
         return Err(OpenFailure::Changed);
     }
     Ok((bytes, stamp))
 }
 
-/// Exactly `len` bytes from the start of `file`: a file that turns out
-/// shorter or longer than it was said to be has changed.
-fn read_whole(file: &File, len: u64) -> Result<Vec<u8>, OpenFailure> {
+/// Exactly `len` bytes from the start of `reader`: a reader that turns out
+/// shorter or longer than it was said to be has changed. `accept` sees the
+/// first [`PREFIX_BYTES`] before anything else is read or allocated.
+fn read_whole<R: io::Read>(
+    mut reader: R,
+    len: u64,
+    accept: impl FnOnce(&[u8]) -> Result<(), OpenFailure>,
+) -> Result<Vec<u8>, OpenFailure> {
     if len == 0 {
         return Err(OpenFailure::Empty);
     }
@@ -286,15 +355,25 @@ fn read_whole(file: &File, len: u64) -> Result<Vec<u8>, OpenFailure> {
         return Err(OpenFailure::TooLarge);
     }
     let wanted = usize::try_from(len).map_err(|_| OpenFailure::TooLarge)?;
+    let unreadable = |error: io::Error| OpenFailure::Unreadable(error.to_string());
+    let mut prefix = [0_u8; PREFIX_BYTES];
+    let head = wanted.min(PREFIX_BYTES);
+    reader
+        .read_exact(&mut prefix[..head])
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::UnexpectedEof => OpenFailure::Changed,
+            _ => unreadable(error),
+        })?;
+    accept(&prefix[..head])?;
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(wanted)
         .map_err(|_| OpenFailure::OutOfMemory)?;
-    let mut reader = file;
+    bytes.extend_from_slice(&prefix[..head]);
     (&mut reader)
-        .take(len)
+        .take(len - head as u64)
         .read_to_end(&mut bytes)
-        .map_err(|error| OpenFailure::Unreadable(error.to_string()))?;
+        .map_err(unreadable)?;
     if bytes.len() != wanted {
         return Err(OpenFailure::Changed);
     }
@@ -302,7 +381,7 @@ fn read_whole(file: &File, len: u64) -> Result<Vec<u8>, OpenFailure> {
     match reader.read(&mut more) {
         Ok(0) => Ok(bytes),
         Ok(_) => Err(OpenFailure::Changed),
-        Err(error) => Err(OpenFailure::Unreadable(error.to_string())),
+        Err(error) => Err(unreadable(error)),
     }
 }
 
@@ -403,14 +482,12 @@ pub(super) async fn open_image(
     };
 
     // The same state of the same file is the image already held.
-    let (file, metadata) = open_regular(&path)?;
-    drop(file);
-    let metadata = metadata.ok_or(OpenFailure::NotRegular)?;
+    let metadata = stat_regular(&path)?;
     if let Some((id, held)) = state.store.find_opened(&path, Stamp::of(&metadata)) {
         return Ok(answer(&id, &held));
     }
 
-    let (bytes, stamp) = read_file(&path)?;
+    let (bytes, stamp) = read_file(&path, |prefix| known_format(prefix, &name))?;
     let len = bytes.len();
     let image = ServedImage::from_bytes(name.clone(), bytes)?;
     let origin = Arc::new(Origin {
@@ -451,6 +528,87 @@ mod tests {
         }
     }
 
+    /// Accepts any first bytes.
+    fn any(_: &[u8]) -> Result<(), OpenFailure> {
+        Ok(())
+    }
+
+    /// A reader of zeros that refuses to go on once `limit` bytes were
+    /// asked for in all.
+    struct Zeros {
+        limit: usize,
+        read: usize,
+    }
+
+    impl io::Read for Zeros {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.read += buffer.len();
+            if self.read > self.limit {
+                return Err(io::Error::other("read past the limit"));
+            }
+            buffer.fill(0);
+            Ok(buffer.len())
+        }
+    }
+
+    /// A gigabyte of a format no loader knows is refused from its first
+    /// four bytes: nothing past them is read, and nothing is allocated.
+    #[test]
+    fn an_unknown_format_is_refused_from_its_first_bytes() {
+        let mut reader = Zeros {
+            limit: PREFIX_BYTES,
+            read: 0,
+        };
+        let refused = read_whole(&mut reader, MAX_OPEN_BYTES, |prefix| {
+            known_format(prefix, "zeros")
+        });
+        match refused {
+            Err(OpenFailure::Format(error)) => assert_eq!(error.code, "unsupported_input"),
+            other => panic!("expected the loader's refusal, got {other:?}"),
+        }
+        assert_eq!(reader.read, PREFIX_BYTES);
+    }
+
+    #[test]
+    fn the_magic_of_a_binary_is_accepted_and_the_rest_is_read() {
+        let mut elf = b"\x7fELF".to_vec();
+        elf.resize(64, 1);
+        let bytes = read_whole(elf.as_slice(), 64, |prefix| known_format(prefix, "x"));
+        assert_eq!(bytes.expect("read"), elf);
+        for magic in [
+            [0xcf, 0xfa, 0xed, 0xfe],
+            [0xca, 0xfe, 0xba, 0xbe],
+            [0xfe, 0xed, 0xfa, 0xcf],
+        ] {
+            assert!(known_format(&magic, "x").is_ok(), "{magic:x?}");
+        }
+        for short in [&b""[..], b"\x7fE", b"MZ"] {
+            assert!(
+                matches!(known_format(short, "x"), Err(OpenFailure::Format(_))),
+                "{short:?}"
+            );
+        }
+        // A file of one to three bytes is refused with the same words.
+        assert!(matches!(
+            read_whole(&b"MZ"[..], 2, |prefix| known_format(prefix, "x")),
+            Err(OpenFailure::Format(_))
+        ));
+    }
+
+    /// A reader that ends before its size says is a changed file, which
+    /// `read_file` tells from a file of a virtual file system by its stamp.
+    #[test]
+    fn a_short_reader_is_changed() {
+        assert!(matches!(
+            read_whole(&b"ab"[..], 100, any),
+            Err(OpenFailure::Changed)
+        ));
+        assert!(matches!(
+            read_whole(&[1_u8; 50][..], 100, any),
+            Err(OpenFailure::Changed)
+        ));
+    }
+
     /// What `open(2)` says of a path that is not a regular file: a socket
     /// is `ENXIO` on Linux and `EOPNOTSUPP` on macOS.
     #[cfg(unix)]
@@ -472,7 +630,7 @@ mod tests {
     fn a_whole_file_is_read_with_its_stamp() {
         let files = Files::new("whole");
         let path = files.write("a", b"0123456789");
-        let (bytes, stamp) = read_file(&path).expect("read");
+        let (bytes, stamp) = read_file(&path, any).expect("read");
         assert_eq!(bytes, b"0123456789");
         assert_eq!(stamp.len, 10);
     }
@@ -481,10 +639,13 @@ mod tests {
     fn an_empty_file_and_a_directory_are_refused() {
         let files = Files::new("kinds");
         let empty = files.write("empty", b"");
-        assert!(matches!(read_file(&empty), Err(OpenFailure::Empty)));
-        assert!(matches!(read_file(&files.0), Err(OpenFailure::NotRegular)));
+        assert!(matches!(read_file(&empty, any), Err(OpenFailure::Empty)));
         assert!(matches!(
-            read_file(&files.0.join("missing")),
+            read_file(&files.0, any),
+            Err(OpenFailure::NotRegular)
+        ));
+        assert!(matches!(
+            read_file(&files.0.join("missing"), any),
             Err(OpenFailure::NotFound)
         ));
     }
@@ -504,7 +665,10 @@ mod tests {
             .expect("open for writing")
             .set_len(100)
             .expect("truncate");
-        assert!(matches!(read_whole(&file, said), Err(OpenFailure::Changed)));
+        assert!(matches!(
+            read_whole(&file, said, any),
+            Err(OpenFailure::Changed)
+        ));
 
         // The file grew after the length was taken.
         let path = files.write("b", &[7_u8; 100]);
@@ -515,7 +679,10 @@ mod tests {
             .open(&path)
             .expect("open for appending");
         more.write_all(&[8_u8; 50]).expect("append");
-        assert!(matches!(read_whole(&file, said), Err(OpenFailure::Changed)));
+        assert!(matches!(
+            read_whole(&file, said, any),
+            Err(OpenFailure::Changed)
+        ));
     }
 
     #[test]
@@ -525,14 +692,14 @@ mod tests {
         let file = File::create(&path).expect("create");
         // A hole: no disk is used.
         file.set_len(MAX_OPEN_BYTES + 1).expect("set length");
-        assert!(matches!(read_file(&path), Err(OpenFailure::TooLarge)));
+        assert!(matches!(read_file(&path, any), Err(OpenFailure::TooLarge)));
     }
 
     #[test]
     fn the_stamp_tells_a_rewritten_file_from_the_one_it_was() {
         let files = Files::new("stamp");
         let path = files.write("a", b"first");
-        let (_, before) = read_file(&path).expect("read");
+        let (_, before) = read_file(&path, any).expect("read");
         let origin = Origin {
             path: path.clone(),
             stamp: before,

@@ -391,7 +391,7 @@ impl ServedImage {
     }
 }
 
-fn is_elf(bytes: &[u8]) -> bool {
+pub(super) fn is_elf(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x7fELF")
 }
 

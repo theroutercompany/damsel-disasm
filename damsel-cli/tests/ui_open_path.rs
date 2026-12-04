@@ -1135,10 +1135,17 @@ fn open_by_path_does_not_call_a_virtual_file_changed() {
     }) else {
         return;
     };
-    let answer = assert_error(
-        open(&server, Path::new(path)),
-        StatusCode::BAD_REQUEST,
-        "file_not_regular",
+    // Its first bytes may already tell it is no binary; either way it is
+    // refused as what it is, not as a file that changed.
+    let response = open(&server, Path::new(path));
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let answer = json_body(response);
+    assert!(
+        matches!(
+            answer["code"].as_str(),
+            Some("file_not_regular" | "unsupported_input")
+        ),
+        "{answer}"
     );
     assert!(
         !answer["message"]
