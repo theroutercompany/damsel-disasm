@@ -289,6 +289,7 @@ function setWorkbenchPhase(phase) {
 // phase of each request that starts, and "idle" when the current one ends.
 function createRequestSlot(onPhase) {
   let current = null;
+  let currentPhase = null;
   return {
     // Run `work(request)` as the current request; `request` is its
     // AbortController. A request still in flight is aborted first, so
@@ -298,12 +299,14 @@ function createRequestSlot(onPhase) {
       current?.abort();
       const request = new AbortController();
       current = request;
+      currentPhase = phase;
       try {
         onPhase(phase);
         return await work(request);
       } finally {
         if (current === request) {
           current = null;
+          currentPhase = null;
           onPhase("idle");
         }
       }
@@ -311,6 +314,22 @@ function createRequestSlot(onPhase) {
     // The browser drops the request. The server is not told and may finish it.
     cancel() {
       current?.abort();
+    },
+    // The request in flight is dropped without a word when it is of `phase`
+    // (a decode that a place in the listing has superseded): it stops
+    // counting as the request the page waits for, so that nothing says it
+    // was cancelled, and the phase is "idle" at once. True if one was
+    // dropped.
+    drop(phase) {
+      if (current === null || currentPhase !== phase) {
+        return false;
+      }
+      const request = current;
+      current = null;
+      currentPhase = null;
+      request.abort();
+      onPhase("idle");
+      return true;
     },
     // False once a newer request has replaced `request`, or it has ended.
     isCurrent(request) {
@@ -1023,8 +1042,10 @@ async function runDisasm() {
     return false;
   }
 
-  const payload = await requests.run("decoding", (request) =>
-    exchange(
+  let sent = null;
+  const payload = await requests.run("decoding", (request) => {
+    sent = request;
+    return exchange(
       request,
       `/api/images/${state.imageId}/disasm`,
       {
@@ -1035,9 +1056,11 @@ async function runDisasm() {
         body: JSON.stringify(buildDisasmRequest()),
       },
       { action: "disasm", fileName: state.fileName },
-    ),
-  );
-  if (payload === null) {
+    );
+  });
+  // An answer that was dropped or replaced while it came (a row of the
+  // listing was chosen since) must not replace the listing.
+  if (payload === null || sent?.signal.aborted) {
     return false;
   }
 
@@ -3800,6 +3823,11 @@ function isTextEntry(target) {
 }
 
 function selectInstruction(index) {
+  // A row of the listing drawn now is the place asked for last: a decode
+  // still on its way (an earlier jump) must not replace the listing and
+  // the cursor afterwards. It ends without a banner; nothing was cancelled
+  // by the reader.
+  requests.drop("decoding");
   state.selectedInstructionIndex = index;
   renderDisasm();
   renderInspector();
@@ -8137,6 +8165,42 @@ function minimapAddressAt(layout, row, height) {
   return `0x${(layout.start + (BigInt(pixel) * size) / BigInt(height)).toString(16)}`;
 }
 
+// Where a click or a key on the strip lands. A pixel gives any byte of its
+// bucket, and a listing that starts in the middle of an instruction decodes
+// as data. So: the place of `known` ("0x..." addresses of rows of the
+// listing and starts of functions, whatever the page holds) nearest to the
+// address inside its bucket (the lower one on a tie); else, on arm64 and
+// arm64e, the address aligned down to 4 from the start of the section (never
+// below it); else, on x86_64 where any byte can start an instruction, and
+// when the architecture or the address is not known, the address as it came.
+function minimapSnap({ address, layout, architecture, known = [] }) {
+  const at = addressBigInt(address);
+  const index = minimapBucketOf(layout, address);
+  if (at === null || index === null) {
+    return address;
+  }
+  const low = minimapBucketStart(layout, index);
+  const high = minimapBucketEnd(layout, index);
+  let best = null;
+  for (const entry of Array.isArray(known) ? known : []) {
+    const place = addressBigInt(entry);
+    if (place === null || place < low || place >= high) {
+      continue;
+    }
+    const gap = place > at ? place - at : at - place;
+    if (best === null || gap < best.gap || (gap === best.gap && place < best.place)) {
+      best = { place, gap };
+    }
+  }
+  if (best !== null) {
+    return `0x${best.place.toString(16)}`;
+  }
+  if (architecture === "arm64" || architecture === "arm64e") {
+    return `0x${(at - ((at - layout.start) % 4n)).toString(16)}`;
+  }
+  return address;
+}
+
 // The first pixel row of a strip of `height` rows that is at or past
 // `address`; the end of the section is row `height`. Null outside.
 function minimapPixelOf(layout, address, height) {
@@ -9069,14 +9133,35 @@ function minimapBucketAt(event) {
   return { address, bucket: address === null ? null : minimapBucketOf(minimap.layout, address) };
 }
 
+// The place the page goes to for the address `pointed` on the strip: a row
+// of the listing or a function start inside its bucket, else an address the
+// architecture can start an instruction at; see `minimapSnap`.
+function minimapTarget(pointed) {
+  const known = (state.disasm?.instructions ?? []).map((instruction) =>
+    formatAddress(instruction?.address),
+  );
+  if (projectShown()) {
+    for (const entry of state.functions) {
+      known.push(entry.address);
+    }
+  }
+  return minimapSnap({
+    address: pointed,
+    layout: minimap.layout,
+    architecture: state.architecture,
+    known,
+  });
+}
+
 // A step of a drag, or a click: the first goes through the page's history
 // like any jump (Back returns to where the reader was); the rest of the
 // same drag take the entry that the first made.
-function minimapGo(address, drag) {
+function minimapGo(pointed, drag) {
   if (drag.dead || !projectShown()) {
     return;
   }
-  minimap.probe = minimapBucketOf(minimap.layout, address);
+  minimap.probe = minimapBucketOf(minimap.layout, pointed);
+  const address = minimapTarget(pointed);
   if (!drag.history.replacing()) {
     drag.awaiting = address;
     goWithHistory(address);
@@ -9231,7 +9316,7 @@ function installMinimapHandlers() {
     minimap.probe = step.index;
     if (step.go && !event.repeat) {
       const address = minimapBucketStart(layout, step.index);
-      goWithHistory(`0x${address.toString(16)}`);
+      goWithHistory(minimapTarget(`0x${address.toString(16)}`));
     }
     syncMinimap();
   });
@@ -9360,6 +9445,7 @@ export {
   minimapSectionAt,
   minimapSections,
   minimapShade,
+  minimapSnap,
   minimapUrl,
   minimapVisibleRange,
   minimapWords,
