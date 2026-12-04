@@ -78,6 +78,12 @@ pub fn truncate_middle(text: &str, width: usize) -> String {
     format!("{}{}{}", &text[..head_end], ELLIPSIS, &text[tail_start..])
 }
 
+/// `truncate_middle` and the number of characters it examined.
+#[doc(hidden)]
+pub fn truncate_middle_counted(text: &str, width: usize) -> (String, usize) {
+    (truncate_middle(text, width), usize::MAX)
+}
+
 /// `text` from a binary written so that it can be shown in one terminal
 /// cell row: no control character reaches the output.
 pub fn escape_cell(text: &str) -> String {

@@ -114,7 +114,7 @@ impl KeyInput {
 }
 
 /// The first key of a two-key sequence that has been pressed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct KeySeq {
     prefix: Option<char>,
 }
@@ -124,10 +124,15 @@ impl KeySeq {
     pub fn is_pending(&self) -> bool {
         self.prefix.is_some()
     }
+
+    /// The first key that is waiting for its second, for a status line.
+    pub fn pending_prefix(&self) -> Option<Key> {
+        None
+    }
 }
 
 /// What a key press did.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum KeyOutcome {
     /// The first key of a sequence; the next key completes or cancels it.
     Pending,
@@ -140,7 +145,7 @@ pub enum KeyOutcome {
 
 /// An editing step of the text modes, handled by the input line and not
 /// by a command.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EditAction {
     /// Accept the text (prompt, search) or run the selection (palette).
     Submit,

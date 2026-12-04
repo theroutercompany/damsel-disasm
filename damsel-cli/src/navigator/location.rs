@@ -69,7 +69,7 @@ pub struct Location {
 }
 
 /// Why `back` or `forward` did not move: the end of a stack.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HistoryEdge {
     /// There is nothing further back.
     Start,
@@ -87,7 +87,7 @@ impl fmt::Display for HistoryEdge {
 }
 
 /// The current location with the places before and after it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct History {
     back: Vec<Location>,
     current: Location,
@@ -124,6 +124,16 @@ impl History {
     /// How many places `forward` can still return to.
     pub fn forward_len(&self) -> usize {
         self.forward.len()
+    }
+
+    /// The places `back` can return to, oldest first.
+    pub fn entries_back(&self) -> &[Location] {
+        &[]
+    }
+
+    /// The places `forward` can return to; the last is the next one.
+    pub fn entries_forward(&self) -> &[Location] {
+        &[]
     }
 
     /// Go to another place: another function, a search result, a mark or

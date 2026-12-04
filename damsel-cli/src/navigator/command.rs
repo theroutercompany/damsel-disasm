@@ -39,7 +39,7 @@ use super::location::ViewKind;
 pub const MAX_LINE_BYTES: usize = 4_096;
 
 /// A mark slot: one letter from `a` to `z`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MarkSlot(char);
 
 impl MarkSlot {
@@ -56,7 +56,7 @@ impl MarkSlot {
 
 /// The kind of reference a `xrefs` query keeps: a non-empty word of ASCII
 /// letters, digits, `_` and `-`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct XrefKind(String);
 
 impl XrefKind {
@@ -73,7 +73,7 @@ impl XrefKind {
 
 /// The name of a pane for `focus <pane>`: a word that is not `next` or
 /// `prev`, made of ASCII letters, digits, `_` and `-`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PaneName(String);
 
 impl PaneName {
@@ -89,7 +89,7 @@ impl PaneName {
 }
 
 /// The target of `view`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ViewTarget {
     /// Show this view.
     Kind(ViewKind),
@@ -98,7 +98,7 @@ pub enum ViewTarget {
 }
 
 /// The direction of `xrefs`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum XrefDirection {
     /// References to the target.
     To,
@@ -107,7 +107,7 @@ pub enum XrefDirection {
 }
 
 /// The argument of `filter`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FilterArg {
     /// Keep rows that contain the text.
     Text(String),
@@ -118,7 +118,7 @@ pub enum FilterArg {
 }
 
 /// The column `sort` orders by.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SortKey {
     /// Address.
     Addr,
@@ -131,7 +131,7 @@ pub enum SortKey {
 }
 
 /// The argument of `search`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SearchArg {
     /// Open the search input; the text comes later.
     Prompt,
@@ -146,7 +146,7 @@ pub enum SearchArg {
 }
 
 /// The argument of `mark`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MarkArg {
     /// Save the current location in the slot.
     Set(MarkSlot),
@@ -159,7 +159,7 @@ pub enum MarkArg {
 }
 
 /// The direction of `page`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PageDirection {
     /// Towards higher rows.
     Down,
@@ -168,7 +168,7 @@ pub enum PageDirection {
 }
 
 /// The argument of `focus`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FocusArg {
     /// The next pane.
     Next,
@@ -179,7 +179,7 @@ pub enum FocusArg {
 }
 
 /// The value of `set color`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ColorMode {
     /// Color when the output is a terminal.
     Auto,
@@ -190,7 +190,7 @@ pub enum ColorMode {
 }
 
 /// The argument of `set`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Setting {
     /// When to use color.
     Color(ColorMode),
@@ -203,7 +203,7 @@ pub enum Setting {
 }
 
 /// One command of the navigator.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Command {
     /// Go to the place the expression names; the text is resolved later.
     Goto(String),

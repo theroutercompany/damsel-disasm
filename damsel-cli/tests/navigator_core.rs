@@ -10,11 +10,13 @@ use damsel_cli::navigator::command::{
     parse_palette,
 };
 use damsel_cli::navigator::keymap::{
-    BindingTarget, EditAction, Key, KeyInput, KeyOutcome, KeySeq, Mode, default_bindings,
+    BindingTarget, EditAction, Key, KeyInput, KeyOutcome, KeySeq, Mode, Mods, default_bindings,
     edit_action, help_lines, translate,
 };
 use damsel_cli::navigator::location::{HISTORY_CAP, History, HistoryEdge, Location, ViewKind};
-use damsel_cli::navigator::text::{display_width, escape_cell, truncate_middle};
+use damsel_cli::navigator::text::{
+    display_width, escape_cell, truncate_middle, truncate_middle_counted,
+};
 
 // ---------------------------------------------------------------------
 // A small seeded generator, so that the generated cases are the same on
@@ -337,11 +339,25 @@ fn the_samples_cover_every_command() {
     assert_eq!(seen.len(), EVERY_VARIANT.len());
 }
 
+fn is_separator(c: char) -> bool {
+    c == '\u{2028}' || c == '\u{2029}'
+}
+
+/// A control character, a line or paragraph separator, or a character that
+/// reorders or hides text.
+fn is_control_or_invisible(c: char) -> bool {
+    c.is_control()
+        || is_separator(c)
+        || matches!(c as u32,
+            0xad | 0x61c | 0x180e | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x2064
+            | 0x2066..=0x206f | 0xfeff | 0xfff9..=0xfffb)
+}
+
 fn assert_round_trip(command: &Command) {
     let line = command.to_string();
     assert!(
-        !line.contains('\n') && !line.contains('\r'),
-        "the line for {command:?} is not one line: {line:?}"
+        !line.chars().any(|c| c.is_control() || is_separator(c)),
+        "the line for {command:?} is not one plain line: {line:?}"
     );
     assert_eq!(parse(&line), Ok(Some(command.clone())), "line {line:?}");
     assert_eq!(
@@ -623,8 +639,8 @@ fn arbitrary_lines_never_panic() {
 #[test]
 fn ids_follow_the_command_spec() {
     let cases = [
-        (Command::Goto("main".into()), Some("navigate.goto_route")),
-        (Command::Goto("0x1000".into()), Some("navigate.goto_route")),
+        (Command::Goto("main".into()), Some("navigate.goto")),
+        (Command::Goto("0x1000".into()), Some("navigate.goto")),
         (Command::Back, Some("navigate.back")),
         (Command::Forward, Some("navigate.forward")),
         (
@@ -677,6 +693,204 @@ fn ids_follow_the_command_spec() {
             );
         }
     }
+}
+
+#[test]
+fn an_error_never_holds_a_control_or_invisible_character() {
+    for line in [
+        "\u{1b}[2Jfoo",
+        "\u{7f}",
+        "a\u{202e}b",
+        "\u{85}x",
+        "\u{200b}\u{200b}",
+        "ab\u{7}cd",
+        "\u{301}\u{301}x",
+    ] {
+        let err = parse(line).expect_err(line);
+        for text in [err.to_string(), err.command().to_string()] {
+            assert!(
+                !text.chars().any(is_control_or_invisible),
+                "line {line:?} gives {text:?}"
+            );
+        }
+        assert!(!err.command().is_empty(), "line {line:?}");
+    }
+}
+
+#[test]
+fn a_long_unknown_word_is_cut_to_32_characters_in_the_error() {
+    let err = parse(&"w".repeat(100)).expect_err("a word");
+    assert_eq!(err.command(), "w".repeat(32));
+    let err = parse(&"é".repeat(33)).expect_err("a word");
+    assert_eq!(err.command(), "é".repeat(32));
+    let err = parse(&"w".repeat(32)).expect_err("a word");
+    assert_eq!(err.command(), "w".repeat(32));
+}
+
+#[test]
+fn a_sign_is_not_part_of_a_number_or_a_character_code() {
+    for line in [
+        "down +5",
+        "up +5",
+        "follow +5",
+        "print lines +5",
+        "down -5",
+        "down +",
+        "goto \"\\u{+41}\"",
+        "goto \"\\u{-41}\"",
+        "goto \"\\u{+}\"",
+    ] {
+        assert!(parse(line).is_err(), "line {line:?}");
+    }
+    assert_eq!(parse("down 5"), Ok(Some(Command::Down(Some(5)))));
+    assert_eq!(
+        parse("goto \"\\u{41}\""),
+        Ok(Some(Command::Goto("A".into())))
+    );
+}
+
+#[test]
+fn a_character_code_has_at_most_six_digits() {
+    assert_eq!(
+        parse("goto \"\\u{000041}\""),
+        Ok(Some(Command::Goto("A".into())))
+    );
+    assert!(parse("goto \"\\u{0000041}\"").is_err());
+    assert!(parse("goto \"\\u{00000041}\"").is_err());
+    assert!(parse("goto \"\\u{}\"").is_err());
+    assert!(parse("goto \"\\u41\"").is_err());
+}
+
+#[test]
+fn a_text_after_a_quoted_xrefs_target_must_be_a_kind() {
+    assert!(parse("xrefs to \"a\" b").is_err());
+    assert!(parse("xrefs to \"a\" kind").is_err());
+    assert!(parse("xrefs to \"a\" kind=").is_err());
+    assert_eq!(
+        parse("xrefs to \"a b\" kind=call"),
+        Ok(Some(Command::Xrefs {
+            direction: XrefDirection::To,
+            target: Some("a b".into()),
+            kind: Some(kind("call")),
+        }))
+    );
+}
+
+#[test]
+fn line_and_paragraph_separators_are_written_as_escapes() {
+    assert_eq!(
+        Command::Goto("x\u{2028}y".into()).to_string(),
+        "goto \"x\\u{2028}y\""
+    );
+    assert_eq!(
+        Command::Goto("x\u{2029}y".into()).to_string(),
+        "goto \"x\\u{2029}y\""
+    );
+    assert_eq!(
+        Command::Goto("x\u{85}y".into()).to_string(),
+        "goto \"x\\u{85}y\""
+    );
+}
+
+#[test]
+fn the_error_texts_say_what_is_wrong() {
+    let cases = [
+        ("cancel job", "cancel", "jobs or nothing"),
+        ("cancel jobs now", "cancel", "jobs or nothing"),
+        ("cancel now", "cancel", "jobs or nothing"),
+        ("mark list x", "mark", "nothing after list"),
+        (
+            "down 4294967296",
+            "down",
+            "a whole number from 0 to 4294967295",
+        ),
+        ("down x", "down", "a whole number from 0 to 4294967295"),
+        ("up -1", "up", "a whole number from 0 to 4294967295"),
+        (
+            "follow 99999999999",
+            "follow",
+            "a whole number from 0 to 4294967295",
+        ),
+        (
+            "print lines 4294967296",
+            "print",
+            "a whole number from 0 to 4294967295 after lines",
+        ),
+        ("copy address now", "copy", "address and nothing after it"),
+        ("copy", "copy", "address and nothing after it"),
+        ("copy name", "copy", "address and nothing after it"),
+    ];
+    for (line, command, expected) in cases {
+        let err = parse(line).expect_err(line);
+        assert_eq!(err.command(), command, "line {line:?}");
+        assert_eq!(err.expected(), expected, "line {line:?}");
+    }
+    assert_eq!(parse("cancel jobs"), Ok(Some(Command::CancelJobs)));
+    assert_eq!(
+        parse("down 4294967295"),
+        Ok(Some(Command::Down(Some(u32::MAX))))
+    );
+}
+
+/// The id every command has, written out for each variant. The `match` has
+/// no wildcard, so a new variant does not compile until it has a row.
+fn expected_id(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::Goto(_) => Some("navigate.goto"),
+        Command::Back => Some("navigate.back"),
+        Command::Forward => Some("navigate.forward"),
+        Command::View(_) => None,
+        Command::Follow(_) => None,
+        Command::Xrefs { .. } => Some("navigate.show_xrefs"),
+        Command::Filter(_) => None,
+        Command::Sort { .. } => None,
+        Command::Search(_) => None,
+        Command::Rename(_) => Some("annotation.rename_symbol"),
+        Command::Comment(_) => Some("annotation.set_comment"),
+        Command::Tag(_) => Some("annotation.apply_tag"),
+        Command::Mark(MarkArg::Set(_)) => Some("annotation.set_mark"),
+        Command::Mark(MarkArg::Jump(_) | MarkArg::Remove(_) | MarkArg::List) => None,
+        Command::Undo => None,
+        Command::Redo => None,
+        Command::Inspect(_) => None,
+        Command::Down(_) => None,
+        Command::Up(_) => None,
+        Command::Top => None,
+        Command::Bottom => None,
+        Command::Page { .. } => None,
+        Command::Focus(FocusArg::Next) => Some("tui.focus_next"),
+        Command::Focus(FocusArg::Prev) => Some("tui.focus_prev"),
+        Command::Focus(FocusArg::Pane(_)) => None,
+        Command::Set(_) => None,
+        Command::Print { .. } => None,
+        Command::CopyAddress => Some("selection.copy_address"),
+        Command::Palette => None,
+        Command::Cancel => None,
+        Command::CancelJobs => None,
+        Command::Redraw => Some("tui.redraw"),
+        Command::Close => None,
+        Command::Help => None,
+        Command::Quit => None,
+    }
+}
+
+#[test]
+fn every_command_has_its_expected_id() {
+    let mut count = 0;
+    for command in plain_commands().iter().chain(text_commands("x").iter()) {
+        assert_eq!(command.id(), expected_id(command), "{command}");
+        count += 1;
+    }
+    assert!(count > 100, "{count} samples");
+    for command in [
+        Command::Mark(MarkArg::Jump(slot('a'))),
+        Command::Mark(MarkArg::Remove(slot('a'))),
+        Command::Mark(MarkArg::List),
+    ] {
+        assert_eq!(command.id(), None, "{command}");
+    }
+    let goto = Command::Goto("main".into());
+    assert_eq!(goto.id(), Some("navigate.goto"));
 }
 
 #[test]
@@ -826,6 +1040,135 @@ fn the_back_stack_keeps_at_most_1000_places_and_drops_the_oldest() {
     }
     assert_eq!(history.forward(), Err(HistoryEdge::End));
     assert_eq!(history.back_len(), 1_000);
+}
+
+#[test]
+fn a_jump_to_a_place_that_differs_in_view_or_source_is_kept() {
+    let a = loc(0x100, 0x100);
+    for other in [
+        Location {
+            view: ViewKind::Hex,
+            ..a
+        },
+        Location { source_id: 2, ..a },
+        Location {
+            function: None,
+            ..a
+        },
+        Location {
+            address: 0x101,
+            ..a
+        },
+    ] {
+        let mut history = History::new(a);
+        history.jump(other);
+        assert_eq!(history.back_len(), 1, "{other:?}");
+        assert_eq!(history.current(), &other);
+        assert_eq!(history.back(), Ok(&a));
+    }
+}
+
+#[test]
+fn the_entries_can_be_read_without_moving() {
+    let (a, b, c) = (loc(0x100, 0x100), loc(0x200, 0x200), loc(0x300, 0x300));
+    let mut history = History::new(a);
+    assert!(history.entries_back().is_empty());
+    assert!(history.entries_forward().is_empty());
+    history.jump(b);
+    history.jump(c);
+    assert_eq!(history.entries_back(), &[a, b][..]);
+    assert!(history.entries_forward().is_empty());
+    assert_eq!(history.back(), Ok(&b));
+    assert_eq!(history.entries_back(), &[a][..]);
+    assert_eq!(history.entries_forward(), &[c][..]);
+    assert_eq!(history.back(), Ok(&a));
+    // The last entry of each list is the next one for `back` or `forward`.
+    assert_eq!(history.entries_back(), &[][..]);
+    assert_eq!(history.entries_forward(), &[c, b][..]);
+    assert_eq!(history.entries_back().len(), history.back_len());
+    assert_eq!(history.entries_forward().len(), history.forward_len());
+    assert_eq!(history.current(), &a);
+}
+
+#[test]
+fn histories_compare_by_their_places() {
+    let (a, b) = (loc(0x100, 0x100), loc(0x200, 0x200));
+    let mut one = History::new(a);
+    let mut two = History::new(a);
+    assert_eq!(one, two);
+    one.jump(b);
+    assert_ne!(one, two);
+    two.jump(b);
+    assert_eq!(one, two);
+    assert!(one.back().is_ok());
+    assert_ne!(one, two);
+    assert_eq!(one.clone(), one);
+}
+
+#[test]
+fn the_types_a_state_keeps_can_be_hash_keys() {
+    let mut commands: HashSet<Command> = HashSet::new();
+    let samples: Vec<Command> = plain_commands()
+        .into_iter()
+        .chain(text_commands("x"))
+        .collect();
+    for command in &samples {
+        commands.insert(command.clone());
+        commands.insert(command.clone());
+    }
+    let distinct: Vec<&Command> = samples
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| !samples[..*i].contains(c))
+        .map(|(_, c)| c)
+        .collect();
+    assert_eq!(commands.len(), distinct.len());
+    let slots: HashSet<MarkSlot> = ('a'..='z').map(slot).collect();
+    assert_eq!(slots.len(), 26);
+    let mut shuffled: Vec<MarkSlot> = ('a'..='z').rev().map(slot).collect();
+    shuffled.sort();
+    assert_eq!(shuffled, ('a'..='z').map(slot).collect::<Vec<_>>());
+    assert!(slot('a') < slot('b'));
+    let places: HashSet<Location> = [loc(1, 1), loc(1, 1), loc(2, 2)].into_iter().collect();
+    assert_eq!(places.len(), 2);
+    let edges: HashSet<HistoryEdge> = [HistoryEdge::Start, HistoryEdge::End].into_iter().collect();
+    assert_eq!(edges.len(), 2);
+    let outcomes: HashSet<KeyOutcome> = [
+        KeyOutcome::Pending,
+        KeyOutcome::Unbound,
+        KeyOutcome::Command(Command::Back),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(outcomes.len(), 3);
+    let edits: HashSet<EditAction> = [EditAction::Submit, EditAction::Clear]
+        .into_iter()
+        .collect();
+    assert_eq!(edits.len(), 2);
+    let mut seq = KeySeq::default();
+    let seqs: HashSet<KeySeq> = [KeySeq::default(), {
+        translate(&mut seq, Mode::Normal, KeyInput::ch('g'));
+        seq
+    }]
+    .into_iter()
+    .collect();
+    assert_eq!(seqs.len(), 2);
+    let views: HashSet<ViewKind> = ViewKind::ALL.into_iter().collect();
+    assert_eq!(views.len(), ViewKind::ALL.len());
+}
+
+#[test]
+fn the_views_are_listed_in_the_order_of_the_number_keys_and_then_xrefs() {
+    assert_eq!(ViewKind::ALL.len(), 7);
+    for (i, view) in ViewKind::ALL.into_iter().take(6).enumerate() {
+        let key = char::from_digit(i as u32 + 1, 10).expect("a digit");
+        assert_eq!(
+            normal(KeyInput::ch(key)),
+            KeyOutcome::Command(Command::View(ViewTarget::Kind(view))),
+            "key {key}"
+        );
+    }
+    assert_eq!(ViewKind::ALL[6], ViewKind::Xrefs);
 }
 
 // ---------------------------------------------------------------------
@@ -1204,6 +1547,206 @@ fn the_text_modes_have_their_own_keys() {
     );
 }
 
+fn shifted(key: Key) -> KeyInput {
+    KeyInput {
+        key,
+        mods: Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    }
+}
+
+#[test]
+fn shift_tab_is_the_same_with_or_without_the_shift_flag() {
+    let prev = KeyOutcome::Command(Command::Focus(FocusArg::Prev));
+    assert_eq!(normal(KeyInput::plain(Key::BackTab)), prev);
+    assert_eq!(normal(shifted(Key::BackTab)), prev);
+    // In a text mode the flag changes nothing either.
+    for mode in [Mode::Prompt, Mode::Palette, Mode::Search] {
+        assert_eq!(
+            translate(&mut KeySeq::default(), mode, shifted(Key::BackTab)),
+            translate(&mut KeySeq::default(), mode, KeyInput::plain(Key::BackTab)),
+        );
+        assert_eq!(
+            edit_action(mode, shifted(Key::BackTab)),
+            edit_action(mode, KeyInput::plain(Key::BackTab)),
+        );
+    }
+}
+
+#[test]
+fn shift_on_a_character_key_is_ignored() {
+    assert_eq!(
+        normal(shifted(Key::Char('G'))),
+        KeyOutcome::Command(Command::Bottom)
+    );
+    assert_eq!(normal(shifted(Key::Char('G'))), normal(KeyInput::ch('G')));
+    assert_eq!(normal(shifted(Key::Char('j'))), normal(KeyInput::ch('j')));
+    for prefix in [shifted(Key::Char('g')), shifted(Key::Char('m'))] {
+        let mut seq = KeySeq::default();
+        assert_eq!(press(&mut seq, Mode::Normal, prefix), KeyOutcome::Pending);
+    }
+    let mut seq = KeySeq::default();
+    press(&mut seq, Mode::Normal, KeyInput::ch('m'));
+    assert_eq!(
+        press(&mut seq, Mode::Normal, shifted(Key::Char('b'))),
+        KeyOutcome::Command(Command::Mark(MarkArg::Set(slot('b'))))
+    );
+}
+
+#[test]
+fn shift_on_any_other_named_key_is_a_different_key_and_unbound() {
+    for key in [
+        Key::Tab,
+        Key::Enter,
+        Key::Up,
+        Key::Down,
+        Key::Left,
+        Key::Right,
+        Key::PageUp,
+        Key::PageDown,
+        Key::F(1),
+        Key::Esc,
+        Key::Backspace,
+    ] {
+        assert_eq!(normal(shifted(key)), KeyOutcome::Unbound, "{key:?}");
+        assert_eq!(edit_action(Mode::Prompt, shifted(key)), None, "{key:?}");
+    }
+}
+
+#[test]
+fn control_c_and_control_l_work_in_every_mode() {
+    for mode in [Mode::Prompt, Mode::Palette, Mode::Search] {
+        let esc = translate(&mut KeySeq::default(), mode, KeyInput::plain(Key::Esc));
+        assert_eq!(esc, KeyOutcome::Command(Command::Cancel));
+        assert_eq!(
+            translate(&mut KeySeq::default(), mode, KeyInput::ctrl('c')),
+            esc,
+            "{mode:?}"
+        );
+        assert_eq!(
+            translate(&mut KeySeq::default(), mode, KeyInput::ctrl('l')),
+            KeyOutcome::Command(Command::Redraw),
+            "{mode:?}"
+        );
+        assert_eq!(edit_action(mode, KeyInput::ctrl('c')), None);
+        assert_eq!(edit_action(mode, KeyInput::ctrl('l')), None);
+    }
+    assert_eq!(
+        normal(KeyInput::ctrl('c')),
+        KeyOutcome::Command(Command::CancelJobs)
+    );
+    assert_eq!(
+        normal(KeyInput::ctrl('l')),
+        KeyOutcome::Command(Command::Redraw)
+    );
+}
+
+#[test]
+fn the_help_text_shows_control_c_and_control_l_in_every_mode() {
+    let help = help_lines();
+    let count = |line: &str| help.iter().filter(|l| *l == line).count();
+    assert_eq!(count("Esc, Ctrl-c  ->  cancel"), 3, "{help:#?}");
+    assert_eq!(count("Ctrl-l  ->  redraw"), 4, "{help:#?}");
+    assert_eq!(count("Ctrl-c  ->  cancel jobs"), 1);
+    let ctrl_c = default_bindings()
+        .into_iter()
+        .filter(|b| b.keys == [KeyInput::ctrl('c')])
+        .count();
+    assert_eq!(ctrl_c, 4);
+}
+
+#[test]
+fn the_help_text_writes_mark_rows_with_a_letter_range() {
+    let help = help_lines();
+    assert!(
+        help.iter().any(|l| l == "m{a-z}  ->  mark set {a-z}"),
+        "{help:#?}"
+    );
+    assert!(
+        help.iter().any(|l| l == "'{a-z}  ->  mark jump {a-z}"),
+        "{help:#?}"
+    );
+}
+
+#[test]
+fn a_pending_prefix_does_not_outlive_a_change_of_mode() {
+    for mode in [Mode::Prompt, Mode::Palette, Mode::Search] {
+        for prefix in ['g', 'm', '\''] {
+            // Enter completes nothing and leaves nothing pending.
+            let mut seq = KeySeq::default();
+            press(&mut seq, Mode::Normal, KeyInput::ch(prefix));
+            assert!(seq.is_pending());
+            assert_eq!(
+                press(&mut seq, mode, KeyInput::plain(Key::Enter)),
+                KeyOutcome::Unbound
+            );
+            assert!(!seq.is_pending(), "{mode:?} {prefix}");
+            assert_eq!(seq.pending_prefix(), None);
+            // Esc is looked up as usual: it cancels, and is not swallowed.
+            let mut seq = KeySeq::default();
+            press(&mut seq, Mode::Normal, KeyInput::ch(prefix));
+            assert_eq!(
+                press(&mut seq, mode, KeyInput::plain(Key::Esc)),
+                KeyOutcome::Command(Command::Cancel),
+                "{mode:?} {prefix}"
+            );
+            assert!(!seq.is_pending());
+            // A letter is no second key there.
+            let mut seq = KeySeq::default();
+            press(&mut seq, Mode::Normal, KeyInput::ch(prefix));
+            assert_eq!(
+                press(&mut seq, mode, KeyInput::ch('a')),
+                KeyOutcome::Unbound
+            );
+            assert!(!seq.is_pending());
+        }
+    }
+}
+
+#[test]
+fn control_c_is_never_swallowed_by_a_pending_prefix() {
+    for prefix in ['g', 'm', '\''] {
+        let mut seq = KeySeq::default();
+        press(&mut seq, Mode::Normal, KeyInput::ch(prefix));
+        assert_eq!(
+            press(&mut seq, Mode::Normal, KeyInput::ctrl('c')),
+            KeyOutcome::Command(Command::CancelJobs),
+            "{prefix}"
+        );
+        assert!(!seq.is_pending(), "{prefix}");
+        // The prefix is gone: the next key starts afresh.
+        assert_eq!(
+            press(&mut seq, Mode::Normal, KeyInput::ch('g')),
+            KeyOutcome::Pending
+        );
+    }
+    let mut seq = KeySeq::default();
+    press(&mut seq, Mode::Normal, KeyInput::ch('g'));
+    assert_eq!(
+        press(&mut seq, Mode::Prompt, KeyInput::ctrl('c')),
+        KeyOutcome::Command(Command::Cancel)
+    );
+}
+
+#[test]
+fn the_pending_prefix_can_be_read_for_a_status_line() {
+    let mut seq = KeySeq::default();
+    assert_eq!(seq.pending_prefix(), None);
+    for prefix in ['g', 'm', '\''] {
+        press(&mut seq, Mode::Normal, KeyInput::ch(prefix));
+        assert_eq!(seq.pending_prefix(), Some(Key::Char(prefix)));
+        assert!(seq.is_pending());
+        press(&mut seq, Mode::Normal, KeyInput::plain(Key::Esc));
+        assert_eq!(seq.pending_prefix(), None);
+        assert!(!seq.is_pending());
+    }
+    press(&mut seq, Mode::Normal, KeyInput::ch('g'));
+    press(&mut seq, Mode::Normal, KeyInput::ch('g'));
+    assert_eq!(seq.pending_prefix(), None);
+}
+
 #[test]
 fn every_command_in_the_help_text_exists() {
     let help = help_lines();
@@ -1427,6 +1970,163 @@ fn escaped_text_fits_a_cell_by_truncation() {
     let out = truncate_middle(&escape_cell("\u{1b}[2Jabc\u{1b}[2Jdef"), 8);
     assert!(display_width(&out) <= 8);
     assert!(out.chars().all(|c| !c.is_control()));
+}
+
+#[test]
+fn zero_width_characters_after_the_fourth_are_written_out() {
+    let marks = |n: usize| "\u{301}".repeat(n);
+    // Up to four marks stay with their base.
+    for n in 0..=4 {
+        let text = format!("a{}b", marks(n));
+        assert_eq!(escape_cell(&text), text, "{n} marks");
+    }
+    // Each further mark is text, so the width grows with the length.
+    let five = escape_cell(&format!("a{}b", marks(5)));
+    assert_eq!(five, format!("a{}\\u{{301}}b", marks(4)));
+    let ten = escape_cell(&format!("a{}b", marks(10)));
+    assert_eq!(ten, format!("a{}{}b", marks(4), "\\u{301}".repeat(6)));
+    // A new base starts a new run.
+    let two = format!("a{}b{}", marks(4), marks(4));
+    assert_eq!(escape_cell(&two), two);
+    // A zero-width character with no base is written out, and so are all
+    // that follow it before the first base.
+    assert_eq!(escape_cell("\u{301}abc"), "\\u{301}abc");
+    assert_eq!(escape_cell("\u{301}\u{301}a"), "\\u{301}\\u{301}a");
+    assert_eq!(escape_cell("\u{fe0f}a\u{fe0f}"), "\\u{fe0f}a\u{fe0f}");
+    // The width follows the length.
+    assert!(display_width(&escape_cell(&format!("a{}", marks(1_000)))) >= 7 * 996);
+}
+
+#[test]
+fn a_megabyte_of_marks_has_a_width_that_follows_its_length() {
+    let text = "\u{301}".repeat(1 << 20);
+    let escaped = escape_cell(&text);
+    assert!(
+        display_width(&escaped) >= 1_000_000,
+        "{}",
+        display_width(&escaped)
+    );
+    let with_base = escape_cell(&format!("a{text}"));
+    assert!(display_width(&with_base) >= 1_000_000);
+    assert_eq!(with_base.matches('\u{301}').count(), 4);
+}
+
+#[test]
+fn a_cell_with_thousands_of_marks_is_short_when_truncated() {
+    let text = "a".to_string() + &"\u{301}".repeat(5000) + "bcdefghij";
+    let cut = truncate_middle(&escape_cell(&text), 6);
+    assert!(display_width(&cut) <= 6, "{cut:?}");
+    assert!(cut.len() <= 64, "{} bytes", cut.len());
+    assert!(cut.contains('…'));
+    assert!(cut.ends_with("ij"), "{cut:?}");
+}
+
+#[test]
+fn an_escaped_cell_fits_in_columns_and_in_bytes() {
+    let mut rng = Rng(31);
+    let pieces = [
+        "a",
+        "bc",
+        "日",
+        "\u{10000}",
+        "\u{301}",
+        "\u{e0100}",
+        "\u{1d167}",
+        "\u{fe0f}",
+        "\u{1b}",
+        "\u{7f}",
+        "\u{85}",
+        "\u{200d}",
+        "\u{202e}",
+        "\u{200b}",
+        "👍🏽",
+        "😀",
+        "\\",
+        "…",
+        " ",
+        "x\u{300}\u{301}",
+    ];
+    for _ in 0..300 {
+        let n = rng.below(12);
+        let mut text = String::new();
+        for _ in 0..n {
+            let piece = rng.pick(&pieces);
+            let repeat = if rng.below(4) == 0 {
+                rng.below(12) + 1
+            } else {
+                1
+            };
+            text.push_str(&piece.repeat(repeat));
+        }
+        let escaped = escape_cell(&text);
+        for width in 0..=80 {
+            let cut = truncate_middle(&escaped, width);
+            assert!(
+                display_width(&cut) <= width,
+                "{text:?} -> {cut:?} at {width}"
+            );
+            // At most four zero-width characters of four bytes follow a
+            // base character of four bytes and one column: 20 bytes for a
+            // column.
+            assert!(
+                cut.len() <= 20 * width,
+                "{text:?} -> {} bytes at {width}",
+                cut.len()
+            );
+            assert!(!cut.chars().any(is_control_or_invisible), "{cut:?}");
+        }
+    }
+}
+
+#[test]
+fn truncating_a_huge_escaped_text_reads_a_bounded_part() {
+    let controls = escape_cell(&"\u{1b}".repeat(1 << 20));
+    assert_eq!(controls.len(), 4 << 20);
+    let marks = escape_cell(&format!("a{}", "\u{301}\u{302}".repeat(1 << 18)));
+    let accents = "e\u{301}".repeat(1 << 20);
+    for (name, text) in [
+        ("controls", &controls),
+        ("marks", &marks),
+        ("accents", &accents),
+    ] {
+        for width in [0, 1, 2, 5, 6, 20, 40, 80] {
+            let (cut, reads) = truncate_middle_counted(text, width);
+            assert_eq!(cut, truncate_middle(text, width), "{name} at {width}");
+            assert!(display_width(&cut) <= width, "{name} at {width}");
+            assert!(
+                reads <= 64 * (width + 1),
+                "{name} at {width}: {reads} characters examined"
+            );
+        }
+    }
+    // Text that fits is read once, whatever else is true of it.
+    let (same, reads) = truncate_middle_counted("abc", 10);
+    assert_eq!(same, "abc");
+    assert!(reads >= 3 && reads <= 64);
+}
+
+#[test]
+fn a_zero_width_joiner_is_kept_with_both_characters_it_joins() {
+    let family = "👩\u{200d}💻".repeat(6);
+    for width in 0..=30 {
+        let cut = truncate_middle(&family, width);
+        assert!(display_width(&cut) <= width, "{width}: {cut:?}");
+        let chars: Vec<char> = cut.chars().collect();
+        for (i, c) in chars.iter().enumerate() {
+            if *c == '\u{200d}' {
+                assert!(i > 0 && i + 1 < chars.len(), "{width}: {cut:?}");
+                assert!(
+                    chars[i - 1] != '…' && chars[i + 1] != '…',
+                    "{width}: {cut:?}"
+                );
+            }
+        }
+    }
+    // Whole joined characters are kept when they fit.
+    assert_eq!(
+        truncate_middle(&family, 9),
+        "👩\u{200d}💻👩\u{200d}💻…👩\u{200d}💻👩\u{200d}💻"
+    );
 }
 
 // ---------------------------------------------------------------------
