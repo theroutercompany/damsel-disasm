@@ -46,9 +46,9 @@ pub use tools::{
 };
 pub use trace::{
     Alarm, AlarmKind, EndpointUse, EventReport, FileUse, FrameMemory, FramePlace, FrameUnresolved,
-    MemoryBacking, MemoryEffect, Protection, ThreadSummary, TraceFile, TraceFileLoader,
-    TraceFunction, TraceModule, TraceReport, build_trace_report, frame_names_left_out_note,
-    static_address_of_offset, trace_name_budget,
+    MAX_TRACE_FUNCTIONS, MemoryBacking, MemoryEffect, Protection, ThreadSummary, TraceFile,
+    TraceFileLoader, TraceFunction, TraceModule, TraceReport, build_trace_report,
+    frame_names_left_out_note, static_address_of_offset, trace_name_budget,
 };
 
 /// Read the memory map and the threads of process `pid` once.

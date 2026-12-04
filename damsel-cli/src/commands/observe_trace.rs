@@ -19,8 +19,8 @@ use damsel_observe::strace_run::{
     strace_version_text, thread_logs, trace_set,
 };
 use damsel_observe::{
-    EventReport, FramePlace, KernelSettings, NameSource, ProjectUse, TraceFunction, TraceModule,
-    TraceReport,
+    EventReport, FramePlace, KernelSettings, MAX_TRACE_FUNCTIONS, NameSource, ProjectUse,
+    TraceFunction, TraceModule, TraceReport,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -312,7 +312,7 @@ fn add_trace_project_names(
     }
 
     if !project_of.is_empty() {
-        name_frames(report, &mut opened, project_of);
+        name_frames(report, &mut opened, project_of, MAX_TRACE_FUNCTIONS);
     }
     Ok(given
         .iter()
@@ -340,10 +340,15 @@ fn add_trace_project_names(
 /// when no frame has it any more, before any name is read from a
 /// project: the names of one report are limited in all, and a report
 /// that came full has room for the names that take their place.
+///
+/// What is kept of a project's answers is one entry for an address, and
+/// a log chooses how many addresses it names: a project is asked about
+/// `addresses` different ones at most.
 fn name_frames<S: FunctionSource>(
     report: &mut TraceReport,
     opened: &mut [Result<OpenedProject<S>, String>],
     mut project_of: HashMap<String, (usize, usize)>,
+    addresses: usize,
 ) {
     let name_budget = report.name_budget;
     let held: u64 = report
@@ -378,6 +383,8 @@ fn name_frames<S: FunctionSource>(
     // (project, module, place in `functions`) of each function to name.
     let mut to_name: Vec<(usize, usize, u32)> = Vec::new();
     let mut frames_named: HashMap<usize, u64> = HashMap::new();
+    // Frames a project was not asked about, at its limit of addresses.
+    let mut not_asked = 0u64;
     let gave_up = |project: &mut ProjectUse, named: u64, error: &str| {
         project.used = named > 0;
         project.detail = Some(if named > 0 {
@@ -398,9 +405,13 @@ fn name_frames<S: FunctionSource>(
         let Ok(project) = &mut opened[index] else {
             continue;
         };
-        let start = match project.start_at(address) {
-            Ok(Some(start)) => start,
-            Ok(None) => continue,
+        let start = match project.start_at_within(address, addresses) {
+            Ok(Some(Some(start))) => start,
+            Ok(Some(None)) => continue,
+            Ok(None) => {
+                not_asked += 1;
+                continue;
+            }
             Err(error) => {
                 // The project is given up for this module from here.
                 project_of.remove(path);
@@ -475,6 +486,11 @@ fn name_frames<S: FunctionSource>(
     }
 
     report.drop_unused_functions();
+    if not_asked > 0 {
+        report.notes.push(format!(
+            "{not_asked} stack frames were not looked up in a project: a project is asked about {addresses} different addresses at most for one trace; those frames keep the names of the file's symbols"
+        ));
+    }
     let left_out = names_left_out(report);
     names.finish_with(&mut report.notes, left_out, |count| {
         damsel_observe::frame_names_left_out_note(count, name_budget)
@@ -1050,7 +1066,7 @@ mod tests {
     fn name(report: &mut TraceReport, project: Functions) {
         let mut opened = vec![Ok(OpenedProject::new(project))];
         let project_of = HashMap::from([("/opt/app".to_string(), (0, 0))]);
-        name_frames(report, &mut opened, project_of);
+        name_frames(report, &mut opened, project_of, usize::MAX);
     }
 
     fn held(report: &TraceReport) -> usize {
@@ -1123,6 +1139,48 @@ mod tests {
             !report.notes.iter().any(|note| note.contains("left out")),
             "{:?}",
             report.notes
+        );
+    }
+
+    #[test]
+    fn a_project_is_asked_about_a_limited_number_of_addresses() {
+        // 8 addresses in 4 functions, and a project that may be asked
+        // until it has 6 answers kept (an address and the start of its
+        // function are one each): the frames at the addresses after
+        // that keep the symbols of the file, and a note counts them.
+        let mut report = report(4, "from_the_file");
+        let project = Functions::named("from_the_project".to_string());
+        let starts_asked = project.starts_asked.clone();
+        let mut opened = vec![Ok(OpenedProject::new(project))];
+        let project_of = HashMap::from([("/opt/app".to_string(), (0, 0))]);
+        name_frames(&mut report, &mut opened, project_of, 6);
+        assert_eq!(starts_asked.get(), 3);
+        let sources: Vec<NameSource> = report
+            .events
+            .iter()
+            .flat_map(|event| event.frames.iter())
+            .map(|frame| report.function_of(frame).expect("a function").0.source)
+            .collect();
+        // Three addresses, each in two calls.
+        assert_eq!(
+            sources
+                .iter()
+                .filter(|source| **source == NameSource::Project)
+                .count(),
+            6
+        );
+        assert!(
+            report.notes.iter().any(|note| note.starts_with(
+                "10 stack frames were not looked up in a project: a project is asked about 6 different addresses at most for one trace"
+            )),
+            "{:?}",
+            report.notes
+        );
+        assert!(
+            report.modules[0]
+                .project
+                .as_ref()
+                .is_some_and(|project| project.used)
         );
     }
 

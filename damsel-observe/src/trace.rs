@@ -543,6 +543,13 @@ impl Serialize for FramePlace {
     }
 }
 
+/// Functions one trace holds from the symbols of its files, and as many
+/// again from projects. A trace of a real program is in far fewer; a
+/// file with a symbol for every frame of a log would cost an entry for
+/// each. A frame in a function past the limit shows its static address
+/// only.
+pub const MAX_TRACE_FUNCTIONS: usize = 1 << 20;
+
 /// A function that frames of the trace are in. Each is held once,
 /// however many frames are in it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1688,6 +1695,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
     let mut alarms = Vec::new();
     let mut loaded: HashMap<Arc<str>, Loaded> = HashMap::new();
     let mut functions: Vec<TraceFunction> = Vec::new();
+    let mut frames_past_function_limit = 0u64;
     let mut module_order: Vec<Arc<str>> = Vec::new();
     let mut ambiguous: HashMap<Arc<str>, u64> = HashMap::new();
     let mut ambiguous_order: Vec<Arc<str>> = Vec::new();
@@ -1827,6 +1835,10 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
                                     |(name, start, _)| {
                                         if let Some(held) = module.functions.get(&start) {
                                             return Some(*held);
+                                        }
+                                        if functions.len() >= MAX_TRACE_FUNCTIONS {
+                                            frames_past_function_limit += 1;
+                                            return None;
                                         }
                                         // The name is held once, and
                                         // counted once.
@@ -2051,6 +2063,11 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
     if frames_past_module_limit > 0 {
         notes.push(format!(
             "{frames_past_module_limit} stack frames are in files past the limit of {module_limit} files for one trace: their paths were not kept and they are not placed"
+        ));
+    }
+    if frames_past_function_limit > 0 {
+        notes.push(format!(
+            "{frames_past_function_limit} stack frames are in functions past the limit of {MAX_TRACE_FUNCTIONS} functions for one trace: they show the static address only"
         ));
     }
     if dropped_logs > 0 {

@@ -636,6 +636,22 @@ impl<S: FunctionSource> OpenedProject<S> {
         Ok(start)
     }
 
+    /// As `start_at`, for a caller that asks about addresses a log
+    /// names: once the project was asked about `limit` addresses, an
+    /// address it was not asked about before is not looked up
+    /// (`Ok(None)`), so that what is kept of its answers stays within
+    /// `limit` entries.
+    pub(crate) fn start_at_within(
+        &mut self,
+        address: u64,
+        limit: usize,
+    ) -> Result<Option<Option<u64>>, String> {
+        if !self.starts.contains_key(&address) && self.starts.len() >= limit {
+            return Ok(None);
+        }
+        self.start_at(address).map(Some)
+    }
+
     /// The function of this project that holds `address`, with a copy
     /// of its name while the budget lasts. `held` is the bytes of name
     /// the asker holds for that address now: they go back to the budget
