@@ -52,6 +52,15 @@ test("function_list_requests_ask_for_a_page_by_key_or_by_position", async () => 
     functionsRequest("p", { limit: 5000 }),
     "/api/projects/p/functions?limit=1000&sort=address",
   );
+  // A page whose reader has the count already does not ask for it again.
+  assert.equal(
+    functionsRequest("p", { sort: "name", after: "n.10.1.61", total: false }),
+    "/api/projects/p/functions?limit=100&sort=name&after=n.10.1.61&total=0",
+  );
+  assert.equal(
+    functionsRequest("p", { total: true }),
+    "/api/projects/p/functions?limit=100&sort=address",
+  );
 });
 
 test("function_list_page_is_the_answer_as_the_list_keeps_it", async () => {

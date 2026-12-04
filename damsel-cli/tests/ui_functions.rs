@@ -561,3 +561,46 @@ fn bad_values_are_refused() {
     // The largest page is allowed.
     assert_eq!(project.get("limit=1000&sort=address")["count"], 4);
 }
+
+/// `total=0` leaves the count out, for a page whose reader has it already
+/// (a count under a filter is the most of what a page costs); the rows and
+/// the key are the same, with or without an index.
+#[test]
+fn the_total_can_be_left_out() {
+    let project = Project::new("nototal", MANY);
+    for indexed in [true, false] {
+        if !indexed {
+            project.drop_index();
+        }
+        for query in [
+            "sort=address",
+            "sort=name&name=e",
+            "sort=name&offset=5",
+            "sort=address&name=-[&offset=2",
+        ] {
+            let with = project.get(&format!("{query}&limit=4"));
+            for spelling in ["total=0", "total=false"] {
+                let without = project.get(&format!("{query}&limit=4&{spelling}"));
+                assert!(with["total"].is_u64(), "{query}: {with}");
+                assert!(
+                    without.get("total").is_none(),
+                    "{query} {spelling}: {without}"
+                );
+                assert_eq!(without["functions"], with["functions"], "{query}");
+                assert_eq!(without["next"], with["next"], "{query}");
+                assert_eq!(without["count"], with["count"], "{query}");
+            }
+            for spelling in ["total=1", "total=true"] {
+                assert_eq!(project.get(&format!("{query}&limit=4&{spelling}")), with);
+            }
+        }
+    }
+    for bad in ["total=", "total=maybe", "total=2"] {
+        let (status, body) = project.ask(bad);
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        assert!(
+            body["message"].as_str().unwrap().contains("total"),
+            "{bad}: {body}"
+        );
+    }
+}
