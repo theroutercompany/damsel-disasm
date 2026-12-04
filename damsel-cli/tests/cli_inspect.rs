@@ -385,7 +385,11 @@ fn macho_project_listing_shows_renames_and_comments() {
         "{}",
         listing.stdout
     );
-    assert!(!listing.stdout.contains("symbol _main"), "{}", listing.stdout);
+    assert!(
+        !listing.stdout.contains("symbol _main"),
+        "{}",
+        listing.stdout
+    );
 
     // The listing is the function: from its start to the end of its bound.
     let rows = instruction_lines(&listing.stdout);

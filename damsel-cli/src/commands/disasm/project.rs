@@ -138,8 +138,8 @@ pub(crate) fn place_error(error: ResolveError, function: bool) -> CliRunError {
 
 /// The analyzed binary of a project.
 pub(crate) enum Target {
-    MachO(BinaryImage),
-    Elf(damsel_elf::ElfImage),
+    MachO(Box<BinaryImage>),
+    Elf(Box<damsel_elf::ElfImage>),
 }
 
 /// Loads the target of a project as it is on disk now.
@@ -148,10 +148,10 @@ pub(crate) fn load_target(project_dir: &Path) -> Result<Target, CliRunError> {
         && target_loader(&path) == TargetLoader::Elf
     {
         return damsel_elf::load(&path)
-            .map(Target::Elf)
+            .map(|image| Target::Elf(Box::new(image)))
             .map_err(|error| CliRunError::command("unsupported_input", error.to_string()));
     }
-    load_project_image(project_dir).map(Target::MachO)
+    load_project_image(project_dir).map(|image| Target::MachO(Box::new(image)))
 }
 
 /// The names of the functions of a project: the user's rename, else the
