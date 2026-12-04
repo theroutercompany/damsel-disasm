@@ -808,6 +808,87 @@ impl SqliteStore {
         )
     }
 
+    /// The lowest address in `range` where a `function:` object of any
+    /// source has a `function_bound` fact, whatever the fact says.
+    ///
+    /// Keys are read as `{:#x}` writes them: an address under another
+    /// spelling (padded, upper case) is not found, so a caller asks only
+    /// where the project has none. The keys of one length in digits order
+    /// like the addresses do, so each length is one range of the key
+    /// index, and only the keys that carry a bound are looked at.
+    pub fn first_function_bound_start(
+        &self,
+        range: std::ops::RangeInclusive<u64>,
+    ) -> Result<Option<u64>, StoreError> {
+        self.function_bound_start(range, false)
+    }
+
+    /// The highest address in `range` where a `function:` object of any
+    /// source has a `function_bound` fact; see
+    /// [`SqliteStore::first_function_bound_start`].
+    pub fn last_function_bound_start(
+        &self,
+        range: std::ops::RangeInclusive<u64>,
+    ) -> Result<Option<u64>, StoreError> {
+        self.function_bound_start(range, true)
+    }
+
+    fn function_bound_start(
+        &self,
+        range: std::ops::RangeInclusive<u64>,
+        last: bool,
+    ) -> Result<Option<u64>, StoreError> {
+        let (from, to) = (*range.start(), *range.end());
+        if from > to {
+            return Ok(None);
+        }
+        // Digits of `{:#x}`.
+        let digits = |address: u64| ((64 - address.leading_zeros()).div_ceil(4)).max(1);
+        let mut lengths: Vec<u32> = (digits(from)..=digits(to)).collect();
+        if last {
+            lengths.reverse();
+        }
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT o.key FROM objects o
+             WHERE o.kind = 'function' AND o.key BETWEEN ?1 AND ?2 AND length(o.key) = ?3
+               AND EXISTS (SELECT 1 FROM facts f
+                           WHERE f.source_id = o.source_id AND f.object_id = o.object_id
+                             AND f.kind = 'function_bound')
+             ORDER BY o.key {} LIMIT 1",
+            if last { "DESC" } else { "ASC" }
+        ))?;
+        for length in lengths {
+            let lowest = if length == 1 {
+                0
+            } else {
+                1u64 << (4 * (length - 1))
+            };
+            let highest = if length == 16 {
+                u64::MAX
+            } else {
+                (1u64 << (4 * length)) - 1
+            };
+            let (low, high) = (from.max(lowest), to.min(highest));
+            let key: Option<String> = statement
+                .query_row(
+                    rusqlite::params![
+                        format!("{low:#x}"),
+                        format!("{high:#x}"),
+                        i64::from(length) + 2
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(key) = key {
+                let digits = key.strip_prefix("0x").unwrap_or(&key);
+                if let Ok(address) = u64::from_str_radix(digits, 16) {
+                    return Ok(Some(address));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn add_source_rows(&mut self, record: &SourceRecord) -> Result<i64, StoreError> {
         self.conn.execute(
             "INSERT INTO sources (kind, label, content_hash, parent_source_id)

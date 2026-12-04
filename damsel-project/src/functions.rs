@@ -84,9 +84,16 @@ fn symbol_name(payload: &str) -> Option<&str> {
 /// address)`, sorted by address, then source.
 pub fn function_summaries(store: &impl ProjectStore) -> Result<Vec<FunctionSummary>, StoreError> {
     let facts = store.facts_of_kinds(&["seed", crate::annotations::ANNOTATION_FACT_KIND])?;
+    Ok(summaries_from_facts(&facts))
+}
+
+/// [`function_summaries`] of facts already read: the seed and annotation
+/// facts among `facts` in the store's order; facts of other kinds are
+/// ignored.
+fn summaries_from_facts(facts: &[AnalysisFact]) -> Vec<FunctionSummary> {
     let mut by_key: BTreeMap<(u64, i64), FunctionSummary> = BTreeMap::new();
 
-    for fact in &facts {
+    for fact in facts {
         if fact.kind.as_str() != "seed" {
             continue;
         }
@@ -139,7 +146,7 @@ pub fn function_summaries(store: &impl ProjectStore) -> Result<Vec<FunctionSumma
     // that address that has no rename of its own.
     let mut renamed: std::collections::BTreeSet<(u64, i64)> = Default::default();
     let mut elsewhere: BTreeMap<u64, &str> = BTreeMap::new();
-    for fact in &facts {
+    for fact in facts {
         if !crate::annotations::is_user_annotation(fact) {
             continue;
         }
@@ -171,7 +178,7 @@ pub fn function_summaries(store: &impl ProjectStore) -> Result<Vec<FunctionSumma
             }
         }
     }
-    Ok(by_key.into_values().collect())
+    by_key.into_values().collect()
 }
 
 /// The first `limit` functions whose name `keep` accepts, in the order
@@ -239,6 +246,111 @@ pub struct FunctionAt {
     pub symbol_name: Option<String>,
 }
 
+/// A function as the decompile window needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionEntry {
+    pub address: u64,
+    /// The current name; none for a start that only a stored bound names.
+    pub name: Option<String>,
+    /// The stored `function_bound` payload: the widest of the bounds of
+    /// the address, of every source.
+    pub bound: Option<String>,
+}
+
+/// `(start, end)` of a `function_bound` payload; an empty or reversed
+/// range is not a window.
+fn bound_range(payload: &str) -> Option<(u64, u64)> {
+    crate::FunctionBounds::parse_payload(payload).filter(|(start, end)| end > start)
+}
+
+/// Keep `payload` in `best` when its range is wider than the one there; a
+/// payload that is no range is as wide as an empty one. Of equal widths the
+/// first stays.
+fn widest_bound(best: &mut Option<(u64, String)>, payload: &str) {
+    let width = bound_range(payload).map_or(0, |(start, end)| end - start);
+    if best.as_ref().is_none_or(|(old, _)| width > *old) {
+        *best = Some((width, payload.to_string()));
+    }
+}
+
+/// The address a fact's `function:` object is named by, however it is
+/// spelled (`0x` is optional; a `+` sign and upper case digits pass).
+fn function_object_address(fact: &AnalysisFact) -> Option<u64> {
+    let object = fact.object_id.as_ref().filter(|o| o.kind() == "function")?;
+    let key = object.key();
+    u64::from_str_radix(key.strip_prefix("0x").unwrap_or(key), 16).ok()
+}
+
+/// The end of the code a seed records at `address`: the FDE range of an
+/// `eh_frame` seed that starts there, or the size of a `symbol_table`
+/// seed.
+pub fn seed_extent_end(address: u64, payload: &str) -> Option<u64> {
+    let (tag, rest) = payload.split_once('|')?;
+    match tag {
+        "eh_frame" => bound_range(rest)
+            .filter(|(start, _)| *start == address)
+            .map(|(_, end)| end),
+        SEED_SYMBOL_TABLE => rest
+            .split('|')
+            .find_map(|part| part.strip_prefix("size="))
+            .and_then(|size| size.parse::<u64>().ok())
+            .filter(|size| *size > 0)
+            .map(|size| address.saturating_add(size)),
+        _ => None,
+    }
+}
+
+/// What a read of the facts gives for the questions of a function window,
+/// from one read of the seed, annotation and bound facts.
+struct FactState {
+    summaries: Vec<FunctionSummary>,
+    /// The widest bound payload by function address, of every source.
+    bounds: BTreeMap<u64, String>,
+    /// The larger seed extent end by function address.
+    extents: BTreeMap<u64, u64>,
+    /// The annotation facts, for the type annotations.
+    annotations: Vec<AnalysisFact>,
+}
+
+impl FactState {
+    fn read(store: &impl ProjectStore) -> Result<Self, StoreError> {
+        let facts = store.facts_of_kinds(&[
+            "seed",
+            crate::annotations::ANNOTATION_FACT_KIND,
+            "function_bound",
+        ])?;
+        let mut widest: BTreeMap<u64, Option<(u64, String)>> = BTreeMap::new();
+        let mut extents: BTreeMap<u64, u64> = BTreeMap::new();
+        for fact in &facts {
+            let Some(address) = function_object_address(fact) else {
+                continue;
+            };
+            match fact.kind.as_str() {
+                "function_bound" => widest_bound(widest.entry(address).or_default(), &fact.payload),
+                "seed" => {
+                    if let Some(end) = seed_extent_end(address, &fact.payload) {
+                        let entry = extents.entry(address).or_insert(end);
+                        *entry = (*entry).max(end);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            summaries: summaries_from_facts(&facts),
+            bounds: widest
+                .into_iter()
+                .filter_map(|(address, best)| Some((address, best?.1)))
+                .collect(),
+            extents,
+            annotations: facts
+                .into_iter()
+                .filter(|fact| fact.kind.as_str() == crate::annotations::ANNOTATION_FACT_KIND)
+                .collect(),
+        })
+    }
+}
+
 /// Single-function questions about a project, each answered as one read
 /// of [`function_summaries`] would answer it, without that read where the
 /// navigation index can answer.
@@ -267,6 +379,12 @@ pub struct FunctionLookup<'a> {
     store: &'a crate::StoreHandle,
     nav: Option<crate::nav::Nav>,
     facts: std::cell::OnceCell<Vec<FunctionSummary>>,
+    /// What the questions of a function window read from the facts: the
+    /// summaries with the bounds, extents and annotations.
+    state: std::cell::OnceCell<FactState>,
+    /// Whether the index says the project has an address under another
+    /// spelling, once asked.
+    spellings: std::cell::Cell<Option<bool>>,
 }
 
 impl<'a> FunctionLookup<'a> {
@@ -275,6 +393,8 @@ impl<'a> FunctionLookup<'a> {
             store,
             nav: crate::nav::open_fresh(store)?.ok(),
             facts: std::cell::OnceCell::new(),
+            state: std::cell::OnceCell::new(),
+            spellings: std::cell::Cell::new(None),
         })
     }
 
@@ -287,12 +407,15 @@ impl<'a> FunctionLookup<'a> {
     /// that the index answers never does; tests observe that.
     #[doc(hidden)]
     pub fn loaded_summaries(&self) -> bool {
-        self.facts.get().is_some()
+        self.facts.get().is_some() || self.state.get().is_some()
     }
 
     /// The summaries in the order of [`function_summaries`], read on first
-    /// use.
+    /// use; from the facts of the window questions when those were read.
     fn summaries(&self) -> Result<&[FunctionSummary], StoreError> {
+        if let Some(state) = self.state.get() {
+            return Ok(&state.summaries);
+        }
         if self.facts.get().is_none() {
             let _ = self.facts.set(function_summaries(self.store)?);
         }
@@ -531,6 +654,261 @@ impl<'a> FunctionLookup<'a> {
             .filter(|function| function.name.is_some() && function.address > address)
             .map(|function| function.address)
             .min())
+    }
+
+    /// The facts of the window questions, read whole on first use, in one
+    /// read of the seed, annotation and bound facts.
+    fn state(&self) -> Result<&FactState, StoreError> {
+        if let Some(state) = self.state.get() {
+            return Ok(state);
+        }
+        let state = FactState::read(self.store)?;
+        Ok(self.state.get_or_init(|| state))
+    }
+
+    /// The index, when it can answer a question about the function at an
+    /// address by the key `{:#x}` writes: not when the project has an
+    /// address under another spelling, where those facts are read instead.
+    fn narrow(&self) -> Result<Option<&crate::nav::Nav>, StoreError> {
+        let Some(nav) = &self.nav else {
+            return Ok(None);
+        };
+        let spellings = match self.spellings.get() {
+            Some(spellings) => spellings,
+            None => {
+                let spellings = nav.other_spellings()?;
+                self.spellings.set(Some(spellings));
+                spellings
+            }
+        };
+        Ok((!spellings).then_some(nav))
+    }
+
+    /// The stored bound of the function at `address` read from the facts
+    /// of that object alone: the widest across sources, the first of equal
+    /// widths in the store's order (source, then payload). Some for any
+    /// bound fact, also one that is no range.
+    fn bound_of(&self, address: u64) -> Result<Option<String>, StoreError> {
+        let object = crate::ObjectId::new("function", format!("{address:#x}"));
+        let mut best = None;
+        for source in self.store.sources_for_object(&object)? {
+            for fact in self
+                .store
+                .facts_of_object(source, &object, "function_bound")?
+            {
+                widest_bound(&mut best, &fact.payload);
+            }
+        }
+        Ok(best.map(|(_, payload)| payload))
+    }
+
+    /// The function that starts at `address`: a function of any source, or
+    /// where none does, a stored bound that starts there. A function that
+    /// several sources have is the highest source's, as the reader of the
+    /// whole facts that preceded this lookup took it.
+    ///
+    /// The name is the function's current name; the bound is the widest of
+    /// those stored for the address, of every source, as
+    /// [`FunctionEntry::bound`] says, also where no source has the
+    /// function.
+    pub fn entry_at(&self, address: u64) -> Result<Option<FunctionEntry>, StoreError> {
+        let Some(nav) = self.narrow()? else {
+            let state = self.state()?;
+            let functions = &state.summaries;
+            let end = functions.partition_point(|function| function.address <= address);
+            let function = end
+                .checked_sub(1)
+                .map(|index| &functions[index])
+                .filter(|function| function.address == address);
+            let bound = state.bounds.get(&address).cloned();
+            return Ok(match function {
+                Some(function) => Some(FunctionEntry {
+                    address,
+                    name: function.name.clone(),
+                    bound,
+                }),
+                None => bound.map(|bound| FunctionEntry {
+                    address,
+                    name: None,
+                    bound: Some(bound),
+                }),
+            });
+        };
+        let rows = nav.scan_functions(address..=address, usize::MAX, |_| true)?;
+        let bound = self.bound_of(address)?;
+        Ok(match rows.last() {
+            Some(function) => Some(FunctionEntry {
+                address,
+                name: function.name.clone(),
+                bound,
+            }),
+            None => bound.map(|bound| FunctionEntry {
+                address,
+                name: None,
+                bound: Some(bound),
+            }),
+        })
+    }
+
+    /// The first `limit` functions, in the order of [`function_summaries`]
+    /// (address, then source), whose current name is `name`; one per
+    /// source where several sources have one at an address.
+    pub fn entries_named(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> Result<Vec<FunctionEntry>, StoreError> {
+        let Some(nav) = self.narrow()? else {
+            let state = self.state()?;
+            return Ok(state
+                .summaries
+                .iter()
+                .filter(|function| function.name.as_deref() == Some(name))
+                .take(limit)
+                .map(|function| FunctionEntry {
+                    address: function.address,
+                    name: function.name.clone(),
+                    bound: state.bounds.get(&function.address).cloned(),
+                })
+                .collect());
+        };
+        const PAGE: usize = 64;
+        let mut entries = Vec::new();
+        let mut cursor = crate::nav::FunctionCursor {
+            address: 0,
+            source_id: i64::MIN,
+        };
+        'pages: while entries.len() < limit {
+            let page = nav.functions_by_name(Some((name, cursor)), PAGE.min(limit))?;
+            for function in &page {
+                if function.name.as_deref() != Some(name) {
+                    break 'pages;
+                }
+                cursor = function.cursor();
+                entries.push(FunctionEntry {
+                    address: function.address,
+                    name: function.name.clone(),
+                    bound: self.bound_of(function.address)?,
+                });
+            }
+            if page.len() < PAGE.min(limit) {
+                break;
+            }
+        }
+        Ok(entries)
+    }
+
+    /// The lowest address above `address` where a function of any source
+    /// starts, or where a function bound is stored for the `function:`
+    /// object of that address, a bound that is no range too.
+    pub fn next_start_after(&self, address: u64) -> Result<Option<u64>, StoreError> {
+        let Some(from) = address.checked_add(1) else {
+            return Ok(None);
+        };
+        let Some(nav) = self.narrow()? else {
+            let state = self.state()?;
+            let functions = &state.summaries;
+            let index = functions.partition_point(|function| function.address <= address);
+            let function = functions.get(index).map(|function| function.address);
+            let bound = state.bounds.range(from..).next().map(|(start, _)| *start);
+            return Ok(function.into_iter().chain(bound).min());
+        };
+        let function = nav
+            .scan_functions(from..=u64::MAX, 1, |_| true)?
+            .first()
+            .map(|function| function.address);
+        // A bound start that a function does not claim lies below the
+        // next function: only that stretch is asked about.
+        let below = function.map_or(u64::MAX, |function| function - 1);
+        let bound = if from <= below {
+            self.store.first_function_bound_start(from..=below)?
+        } else {
+            None
+        };
+        Ok(function.into_iter().chain(bound).min())
+    }
+
+    /// The highest address at or below `address` where a function of any
+    /// source starts or a function bound is stored, as for
+    /// [`FunctionLookup::next_start_after`]: the nearest start whose window
+    /// can contain `address`.
+    pub fn containing_start(&self, address: u64) -> Result<Option<u64>, StoreError> {
+        let Some(nav) = self.narrow()? else {
+            let state = self.state()?;
+            let functions = &state.summaries;
+            let function = functions
+                .partition_point(|function| function.address <= address)
+                .checked_sub(1)
+                .map(|index| functions[index].address);
+            let bound = state
+                .bounds
+                .range(..=address)
+                .next_back()
+                .map(|(start, _)| *start);
+            return Ok(function.into_iter().chain(bound).max());
+        };
+        let function = nav.function_start_at_or_before(address)?;
+        // A bound start above that function is one no function claims.
+        let above = match function {
+            Some(function) => function.checked_add(1),
+            None => Some(0),
+        };
+        let bound = match above {
+            Some(above) if above <= address => {
+                self.store.last_function_bound_start(above..=address)?
+            }
+            _ => None,
+        };
+        Ok(function.into_iter().chain(bound).max())
+    }
+
+    /// The end of the code the seeds record at `address`: the larger of
+    /// the ends of the FDE ranges that start there and the sizes of the
+    /// symbols there, of every source ([`seed_extent_end`]).
+    pub fn seed_extent_end(&self, address: u64) -> Result<Option<u64>, StoreError> {
+        if self.narrow()?.is_none() {
+            return Ok(self.state()?.extents.get(&address).copied());
+        }
+        let object = crate::ObjectId::new("function", format!("{address:#x}"));
+        let mut end: Option<u64> = None;
+        for source in self.store.sources_for_object(&object)? {
+            for fact in self.store.facts_of_object(source, &object, "seed")? {
+                if let Some(found) = seed_extent_end(address, &fact.payload) {
+                    end = Some(end.map_or(found, |end| end.max(found)));
+                }
+            }
+        }
+        Ok(end)
+    }
+
+    /// The annotations of kind `tag`, in the order of [`list_annotations`]:
+    /// what the project's user types are declared by.
+    ///
+    /// A fresh index that holds no such annotation says there are none,
+    /// and the facts are not read. Otherwise the annotation facts are.
+    ///
+    /// [`list_annotations`]: crate::list_annotations
+    pub fn tag_annotations(&self) -> Result<Vec<crate::AnnotationRecord>, StoreError> {
+        use crate::AnnotationKind;
+        let tags = |facts: &[AnalysisFact]| -> Vec<crate::AnnotationRecord> {
+            crate::annotations::annotations_of_facts(facts)
+                .into_iter()
+                .filter(|annotation| annotation.kind == AnnotationKind::Tag)
+                .collect()
+        };
+        if let Some(nav) = &self.nav {
+            if !nav.has_annotation_of_kind(AnnotationKind::Tag)? {
+                return Ok(Vec::new());
+            }
+            if let Some(state) = self.state.get() {
+                return Ok(tags(&state.annotations));
+            }
+            let facts = self
+                .store
+                .facts_of_kinds(&[crate::annotations::ANNOTATION_FACT_KIND])?;
+            return Ok(tags(&facts));
+        }
+        Ok(tags(&self.state()?.annotations))
     }
 
     /// True when a function of any source starts at `address`.

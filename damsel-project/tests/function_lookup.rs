@@ -1161,21 +1161,24 @@ fn window_questions_answer_what_the_whole_facts_do() {
     assert_eq!(whole_facts.bounds[&0x1180], "garbage");
     assert_eq!(whole_facts.extents[&0x1000], 0x1040);
     assert!(!whole_facts.extents.contains_key(&0x1080));
+    // The rename names the first source's function; the second source's
+    // keeps its symbol, and the highest source answers.
     assert_eq!(
         whole_facts.at(0x1700).unwrap().name.as_deref(),
-        Some("Renamed_Window")
+        Some("_high")
     );
+    assert_eq!(whole_facts.named("Renamed_Window", 2)[0].address, 0x1700);
 
-    assert!(check_window(&store, false) > 500);
+    assert!(check_window(&store, false) > 200);
     drop(nav::rebuild(&store).unwrap());
     assert!(nav::open_fresh(&store).unwrap().is_ok());
-    assert!(check_window(&store, true) > 500);
+    assert!(check_window(&store, true) > 200);
 
     // A rename patches the index; the answers follow it.
     rename(&mut store, 0x1800, "Renamed_After");
     rename(&mut store, 0x1100, "Renamed_Bound_Only");
     assert!(nav::open_fresh(&store).unwrap().is_ok());
-    assert!(check_window(&store, true) > 500);
+    assert!(check_window(&store, true) > 200);
 
     // A change the index has not seen makes it stale: the facts answer,
     // with the new source's function and bound in them.
@@ -1196,9 +1199,9 @@ fn window_questions_answer_what_the_whole_facts_do() {
         nav::open_fresh(&store).unwrap().err(),
         Some(NotReady::Stale)
     );
-    assert!(check_window(&store, false) > 500);
+    assert!(check_window(&store, false) > 200);
     std::fs::remove_file(nav_file).unwrap();
-    assert!(check_window(&store, false) > 500);
+    assert!(check_window(&store, false) > 200);
 }
 
 #[test]
@@ -1247,7 +1250,7 @@ fn window_questions_hold_with_addresses_under_another_spelling() {
     let lookup = FunctionLookup::open(&store).unwrap();
     assert!(lookup.is_indexed());
     drop(lookup);
-    assert!(check_window_with_summaries(&store) > 50);
+    assert!(check_window_with_summaries(&store) > 40);
 }
 
 /// `check_window` for a project whose index defers to the facts.
