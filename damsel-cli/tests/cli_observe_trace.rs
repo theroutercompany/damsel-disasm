@@ -267,6 +267,39 @@ fn a_long_file_name_is_cut_on_the_line_of_each_frame_in_it() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn the_count_of_alarms_says_when_a_call_that_changes_memory_was_not_followed() {
+    // `shmat` attaches memory the replay does not follow: the count may
+    // not be whole, and the line that gives it says so, not only a note
+    // at the end.
+    let dir = work_dir("not-followed");
+    std::fs::write(
+        dir.join("trace.300"),
+        "1796134001.000000 shmat(3, NULL, SHM_EXEC) = 0x7f0000000000 <0.000001>\n\
+         1796134001.000001 +++ exited with 0 +++\n",
+    )
+    .expect("write log");
+    let output = damsel()
+        .args(["observe", "trace", "--import"])
+        .arg(dir.join("trace"))
+        .output()
+        .expect("run damsel-cli");
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).expect("utf-8 text");
+    assert!(
+        text.contains("\nalarms: 0 (may be incomplete: see the notes)\n"),
+        "{text}"
+    );
+    let report = json_of(
+        damsel()
+            .args(["observe", "trace", "--import"])
+            .arg(dir.join("trace"))
+            .args(["--format", "json"]),
+    );
+    assert_eq!(report["alarms_incomplete"], true, "{report:#}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn an_alarm_for_a_call_that_failed_part_way_says_that_it_failed() {
     // Two pages read-write, the second unmapped, one `mprotect` over
     // both: the kernel makes the first page executable and fails at the
@@ -289,6 +322,7 @@ fn an_alarm_for_a_call_that_failed_part_way_says_that_it_failed() {
     assert_eq!(report["alarms"][0]["call_failed"], "ENOMEM", "{report:#}");
     assert_eq!(report["alarms"][0]["length"], 4096);
     assert_eq!(report["replay_stopped_at"], Value::Null);
+    assert_eq!(report["alarms_incomplete"], false);
 
     let output = damsel()
         .args(["observe", "trace", "--import"])

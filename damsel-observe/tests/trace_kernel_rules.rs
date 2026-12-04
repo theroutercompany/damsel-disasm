@@ -476,6 +476,224 @@ fn a_second_mapping_of_pages_the_replay_does_not_know_is_not_known_either() {
     assert!(frame_memory(&report, probe).is_null());
 }
 
+// Shared memory has one history: what is done to it through one
+// mapping holds for every mapping of it.
+
+/// `pages` pages of the file `/tmp/f`, shared.
+fn shared_file(log: &mut Log, pages: u64, protection: &str, address: u64) -> usize {
+    log.call(&format!(
+        "mmap(NULL, {}, {protection}, MAP_SHARED, 3</tmp/f>, 0) = {address:#x}",
+        pages * 4096
+    ))
+}
+
+/// The one alarm of the report: its event, its kinds, and whether it is
+/// for what was done through another mapping.
+fn the_alarm(report: &Value) -> (u64, Vec<&str>, bool) {
+    let found = report["alarms"].as_array().expect("alarms");
+    assert_eq!(found.len(), 1, "{found:?}");
+    (
+        found[0]["event"].as_u64().expect("event"),
+        kinds(report).remove(0),
+        found[0]["shared_history"] == true,
+    )
+}
+
+#[test]
+fn executable_shared_pages_set_writable_through_a_second_mapping_raise_an_alarm() {
+    // The pages are executable through the first mapping while they are
+    // written through the second. Mapped executable:
+    let mut log = Log::new();
+    shared_file(&mut log, 2, RX, A);
+    second_mapping(&mut log, A, 8192, B);
+    let writable = log.protect(B, 8192, RW);
+    assert_eq!(
+        the_alarm(&log.report()),
+        (writable as u64, vec!["writable_and_executable"], true)
+    );
+
+    // Made executable before the second mapping:
+    let mut log = Log::new();
+    shared_file(&mut log, 2, R, A);
+    log.protect(A, 8192, RX);
+    second_mapping(&mut log, A, 8192, B);
+    let writable = log.protect(B, 8192, RW);
+    assert_eq!(
+        the_alarm(&log.report()),
+        (writable as u64, vec!["writable_and_executable"], true)
+    );
+
+    // Only the second page is executable, and the second mapping has
+    // the protection of the first:
+    let mut log = Log::new();
+    shared_file(&mut log, 2, R, A);
+    log.protect(A + 0x1000, 4096, RX);
+    second_mapping(&mut log, A, 8192, B);
+    let writable = log.protect(B + 0x1000, 4096, RW);
+    assert_eq!(
+        the_alarm(&log.report()),
+        (writable as u64, vec!["writable_and_executable"], true)
+    );
+}
+
+#[test]
+fn a_second_mapping_that_is_writable_over_executable_pages_raises_its_alarm_at_once() {
+    // The first page is writable and the second executable; the second
+    // mapping is writable for both, with no call after it.
+    let mut log = Log::new();
+    shared_file(&mut log, 2, RW, A);
+    log.protect(A + 0x1000, 4096, R);
+    let flip = log.protect(A + 0x1000, 4096, RX);
+    let second = second_mapping(&mut log, A, 8192, B);
+    let report = log.report();
+    let found = report["alarms"].as_array().expect("alarms");
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found[0]["event"], flip);
+    assert_eq!(found[1]["event"], second);
+    assert_eq!(found[1]["start"], "0x7f0000800000");
+    assert_eq!(found[1]["length"], 8192);
+    assert_eq!(found[1]["shared_history"], true);
+    assert_eq!(kinds(&report)[1], ["writable_and_executable"]);
+}
+
+#[test]
+fn the_pages_a_shared_mapping_grows_by_have_the_history_of_the_shared_memory() {
+    // The first page of two is moved and grown: the page it grows by is
+    // the second page of the file, still mapped at the old place. It is
+    // written there and made executable at the new place.
+    let mut log = Log::new();
+    shared_file(&mut log, 2, R, A);
+    log.call(&format!(
+        "mremap({A:#x}, 4096, 8192, MREMAP_MAYMOVE) = {B:#x}"
+    ));
+    log.protect(A + 0x1000, 4096, RW);
+    log.protect(A + 0x1000, 4096, R);
+    let flip = log.protect(B + 0x1000, 4096, RX);
+    assert_eq!(
+        the_alarm(&log.report()),
+        (flip as u64, vec!["writable_to_executable"], true)
+    );
+
+    // The second page is moved away and the first grown in place.
+    let away = A + 0x40_0000;
+    let mut log = Log::new();
+    shared_file(&mut log, 2, R, A);
+    log.call(&format!(
+        "mremap({:#x}, 4096, 4096, MREMAP_MAYMOVE|MREMAP_FIXED, {away:#x}) = {away:#x}",
+        A + 0x1000
+    ));
+    log.call(&format!("mremap({A:#x}, 4096, 8192, 0) = {A:#x}"));
+    log.protect(away, 4096, RW);
+    log.protect(away, 4096, R);
+    let flip = log.protect(A + 0x1000, 4096, RX);
+    assert_eq!(
+        the_alarm(&log.report()),
+        (flip as u64, vec!["writable_to_executable"], true)
+    );
+}
+
+#[test]
+fn one_file_mapped_shared_twice_has_one_history() {
+    // Writable in one mapping, then mapped executable in another.
+    let mut log = Log::new();
+    shared_file(&mut log, 1, RW, A);
+    let executable = shared_file(&mut log, 1, RX, B);
+    assert_eq!(
+        the_alarm(&log.report()),
+        (executable as u64, vec!["writable_to_executable"], true)
+    );
+
+    // Executable in one mapping, then mapped writable in another.
+    let mut log = Log::new();
+    shared_file(&mut log, 1, RX, A);
+    let writable = shared_file(&mut log, 1, RW, B);
+    assert_eq!(
+        the_alarm(&log.report()),
+        (writable as u64, vec!["writable_and_executable"], true)
+    );
+
+    // Written through one mapping and made executable in the other.
+    let mut log = Log::new();
+    shared_file(&mut log, 1, R, A);
+    shared_file(&mut log, 1, R, B);
+    log.protect(A, 4096, RW);
+    let flip = log.protect(B, 4096, RX);
+    let probe = log.probe(B + 0x10);
+    let report = log.report();
+    assert_eq!(
+        the_alarm(&report),
+        (flip as u64, vec!["writable_to_executable"], true)
+    );
+    assert_eq!(frame_memory(&report, probe)["were_writable"], true);
+}
+
+#[test]
+fn mappings_that_share_no_memory_have_their_own_history() {
+    // Another file, a private mapping of the same file, and another
+    // anonymous shared mapping: none of them is the memory written.
+    let mut log = Log::new();
+    shared_file(&mut log, 1, RW, A);
+    log.call(&format!(
+        "mmap(NULL, 4096, {RX}, MAP_SHARED, 4</tmp/g>, 0) = {:#x}",
+        A + 0x10_0000
+    ));
+    log.call(&format!(
+        "mmap(NULL, 4096, {RX}, MAP_PRIVATE, 3</tmp/f>, 0) = {:#x}",
+        A + 0x20_0000
+    ));
+    assert_eq!(kinds(&log.report()), Vec::<Vec<&str>>::new());
+
+    let mut log = Log::new();
+    log.call(&format!(
+        "mmap(NULL, 4096, {RW}, MAP_SHARED|MAP_ANONYMOUS, -1, 0) = {A:#x}"
+    ));
+    log.call(&format!(
+        "mmap(NULL, 4096, {R}, MAP_SHARED|MAP_ANONYMOUS, -1, 0) = {B:#x}"
+    ));
+    log.protect(B, 4096, RX);
+    let report = log.report();
+    assert_eq!(kinds(&report), [["executable_without_file"]]);
+    assert_eq!(report["alarms"][0].get("shared_history"), None);
+}
+
+#[test]
+fn shared_memory_a_forked_process_wrote_is_written_in_its_parent() {
+    // The parent maps shared memory and forks; the child makes it
+    // writable; the parent makes it executable.
+    let parent = format!(
+        "1796134001.000001 mmap(NULL, 4096, {R}, MAP_SHARED, 3</tmp/f>, 0) = {A:#x}\n\
+         1796134001.000002 fork() = 101\n\
+         1796134001.000004 mprotect({A:#x}, 4096, {RX}) = 0\n"
+    );
+    let child = format!("1796134001.000003 mprotect({A:#x}, 4096, {RW}) = 0\n");
+    let report = report(
+        read(&[(100, &parent), (101, &child)]),
+        &mut Files::default(),
+    );
+    let (event, kinds, shared) = the_alarm(&report);
+    assert_eq!(report["events"][event as usize]["tid"], 100);
+    assert_eq!((kinds, shared), (vec!["writable_to_executable"], true));
+}
+
+#[test]
+fn a_single_shared_mapping_set_writable_after_it_was_executable_raises_an_alarm_then_too() {
+    // Whether another mapping of the memory is executable at that time
+    // is not followed: that one was, at some time, is.
+    let mut log = Log::new();
+    shared_file(&mut log, 2, RX, A);
+    let writable = log.protect(A, 8192, RW);
+    let flip = log.protect(A, 8192, RX);
+    let report = log.report();
+    assert_eq!(
+        kinds(&report),
+        [["writable_and_executable"], ["writable_to_executable"]]
+    );
+    assert_eq!(report["alarms"][0]["event"], writable);
+    assert_eq!(report["alarms"][0]["shared_history"], true);
+    assert_eq!(report["alarms"][1]["event"], flip);
+    assert_eq!(report["alarms"][1].get("shared_history"), None);
+}
+
 // `mremap` that moves pages with different histories (`e6.c`).
 
 #[test]
@@ -606,6 +824,39 @@ fn a_frame_at_an_offset_in_no_segment_makes_every_frame_of_the_file_a_mismatch()
         );
     }
     assert_eq!(report["modules"][0]["state"], "mismatch");
+}
+
+#[test]
+fn a_frame_at_the_end_of_an_executable_segment_is_placed_and_the_file_is_not_doubted() {
+    // The address after the last instruction of a segment is the place
+    // a call made by that instruction returns to: a program written in
+    // assembly whose last instruction is `syscall` has a frame there.
+    // One byte further is in no segment.
+    let mut files = Files::default();
+    files.images.insert(
+        "/opt/app".to_string(),
+        (image(&[(0x1000, 0x100, "main")]), None),
+    );
+    let text = "1700000000.000000 getpid() = 100\n > /opt/app(main+0x5) [0x1005]\n\
+                1700000000.000001 getpid() = 100\n > /opt/app() [0x2000]\n";
+    let placed = report(read(&[(100, text)]), &mut files);
+    assert_eq!(
+        placed["modules"][0]["state"], "read",
+        "{:#}",
+        placed["modules"]
+    );
+    assert_eq!(placed["events"][0]["frames"][0]["static_address"], "0x1005");
+    assert_eq!(placed["events"][1]["frames"][0]["static_address"], "0x2000");
+    assert_eq!(placed["events"][1]["frames"][0]["unresolved"], Value::Null);
+
+    let mut files = Files::default();
+    files.images.insert(
+        "/opt/app".to_string(),
+        (image(&[(0x1000, 0x100, "main")]), None),
+    );
+    let text = "1700000000.000000 getpid() = 100\n > /opt/app() [0x2001]\n";
+    let past = report(read(&[(100, text)]), &mut files);
+    assert_eq!(past["modules"][0]["state"], "mismatch");
 }
 
 #[test]

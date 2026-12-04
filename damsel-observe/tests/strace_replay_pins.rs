@@ -545,10 +545,12 @@ fn only_so_many_ranges_are_tracked_at_one_time_all_processes_together() {
         "{notes}"
     );
     assert!(!notes.contains("no memory known"), "{notes}");
+    assert_eq!(report["alarms_incomplete"], true);
 
     // One address space fewer, and there is room for it.
     let (report, _, _, past) = ranges_after_forks(510);
     assert_eq!(frame_memory(&report, past)["protection"], "r--");
+    assert_eq!(report["alarms_incomplete"], false);
     assert!(
         !report["notes"].to_string().contains("not tracked"),
         "{}",
@@ -562,6 +564,9 @@ fn only_so_many_ranges_are_tracked_at_one_time_all_processes_together() {
         notes.contains("1 forked processes start with no memory known"),
         "{notes}"
     );
+    // What such a process does to memory it had from its parent raises
+    // no alarm: the count of alarms says that it may not be whole.
+    assert_eq!(report["alarms_incomplete"], true);
 }
 
 #[test]
