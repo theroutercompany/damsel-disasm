@@ -2131,7 +2131,8 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         .count();
 
     // The first timed line of each thread. A thread whose first line is before the call that
-    // made it has a clock that went back between the two logs.
+    // made it means the clocks of the logs disagree: the clock went back, the recording ran past
+    // midnight, or a log was changed.
     let mut first_time: HashMap<u32, u64> = HashMap::new();
     for event in &events {
         if let Some(time) = event.time_us {
@@ -2513,7 +2514,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
             "threads start before the calls that created them"
         };
         notes.push(format!(
-            "{started_before_creator} {threads}: the clock went back between a call that made a thread and the thread's first line, so the order of their events is not known. The count of alarms may be incomplete"
+            "{started_before_creator} {threads}: the clock went back, the recording ran past midnight, or the log was changed, so the order of their events is not known. The count of alarms may be incomplete"
         ));
     }
     if untimed_in_threads {

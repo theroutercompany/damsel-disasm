@@ -427,7 +427,7 @@ fn a_recording_in_times_of_day_or_with_a_clock_that_went_back_leaves_the_count_i
 #[test]
 fn a_thread_that_starts_before_the_call_that_made_it_leaves_the_count_incomplete() {
     // A thread is made by a call that comes before its first line. A first line before that call
-    // means the clock went back between the two logs, which neither log shows on its own.
+    // means the clocks of the two logs disagree, which neither log shows on its own.
     let dir = work_dir("made-before");
     let make = "1796134001.000100 clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD, child_tidptr=0x7f0000000000) = 301 <0.000050>";
     let exit = "1796134001.000300 +++ exited with 0 +++";
