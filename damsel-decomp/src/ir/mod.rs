@@ -426,15 +426,26 @@ impl IrTerminator {
 }
 
 impl IrFunction {
-    /// Every address that a branch of the function enters, or `None` when
-    /// some terminator has targets that are not listed (see
-    /// [`IrTerminator::branch_targets`]): then any instruction may be
-    /// entered. The start of a block is an entry as well, but is not
-    /// listed here unless a branch names it.
+    /// Every address that a branch or a direct call of the function goes
+    /// to, or `None` when some terminator has targets that are not listed
+    /// (see [`IrTerminator::branch_targets`]): then any instruction may be
+    /// entered. A direct call can name an instruction of the function
+    /// itself, inside a block (the lifter does not end a block at a
+    /// call). A call through a register or memory is taken to go to
+    /// another function, and is not listed. The start of a block is an
+    /// entry as well, but is not listed here unless a branch or a call
+    /// names it.
     pub fn branch_entries(&self) -> Option<std::collections::BTreeSet<u64>> {
         let mut entries = std::collections::BTreeSet::new();
         for block in &self.blocks {
             entries.extend(block.terminator.branch_targets()?);
+            entries.extend(block.statements.iter().filter_map(|statement| match statement {
+                IrStatement::Call {
+                    target: IrCallTarget::Function(address) | IrCallTarget::Named { address, .. },
+                    ..
+                } => Some(*address),
+                _ => None,
+            }));
         }
         Some(entries)
     }

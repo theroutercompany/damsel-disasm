@@ -522,6 +522,20 @@ GitHub prerelease conventions:
   exports that together are longer than 32 MiB or four times the size of
   the file, whichever is larger. Unknown flag bits are kept, as before.
   The exports of well-formed files are unchanged (#448).
+- Pseudocode no longer folds a value into an instruction that a direct
+  call of the same function goes to (arm64 `bl`, x86_64 `call`): the code
+  there runs with the registers as the caller left them, so it starts a
+  new run with nothing known, as a branch target does. At 0x1000,
+  `bl 0x1008; mov w0, #5; add w1, w0, #1` showed `w1 = 0x6;` for the
+  `add`; it shows `w1 = (w0 + 0x1);`. A call through a register or
+  memory is still taken to go to another function (#469).
+- x86_64 code in the upper half of the address space (a kernel image at
+  0xffffffff81000000, for example) keeps the target of each direct
+  `call`, `jmp` and conditional jump: the call names its callee, the
+  branch ends its block with its target, and the operand is shown as a
+  label, as on arm64. The decoder dropped every target at or above
+  0x8000000000000000, so such a call was an unlifted instruction and such
+  a branch an unknown terminator (#475).
 
 ## Beta and Nightly Notes Policy
 
