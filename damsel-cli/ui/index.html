@@ -432,6 +432,34 @@
             <span class="dropzone-command">$ load binary</span>
             <span class="dropzone-title">Drop Mach-O or ELF, or choose file</span>
           </label>
+
+          <form
+            class="open-path floating-widget"
+            id="open-path-form"
+            data-component="floating-open-path"
+            autocomplete="off"
+            novalidate
+          >
+            <label class="open-path-label" for="open-path-input">Open by path</label>
+            <div class="open-path-row">
+              <input
+                id="open-path-input"
+                name="path"
+                type="text"
+                spellcheck="false"
+                autocapitalize="off"
+                autocorrect="off"
+                placeholder="/path/to/binary"
+                aria-describedby="open-path-error"
+              >
+              <button id="open-path-button" type="submit">Open</button>
+            </div>
+            <p class="open-path-error" id="open-path-error" role="alert" hidden></p>
+            <details class="recent-files" id="recent-files" hidden>
+              <summary>Recent files</summary>
+              <ol class="recent-files-list" id="recent-files-list"></ol>
+            </details>
+          </form>
         </div>
       </div>
     </div>

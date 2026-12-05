@@ -25,6 +25,7 @@ mod annotation_index_tests;
 mod coverage;
 mod functions;
 mod image;
+mod open_path;
 #[cfg(test)]
 mod project_image_tests;
 mod project_images;
@@ -146,6 +147,9 @@ impl StoreInner {
 struct StoredImage {
     image: Arc<ServedImage>,
     labels: Arc<OnceLock<output::RowLabels>>,
+    /// The file the image was read from, for an image opened by path: its
+    /// requests check that it is still that file. `None` for an upload.
+    origin: Option<Arc<open_path::Origin>>,
     digest: u64,
     len: usize,
     last_used: u64,
@@ -155,6 +159,7 @@ struct StoredImage {
 struct StoredImageHandle {
     image: Arc<ServedImage>,
     labels: Arc<OnceLock<output::RowLabels>>,
+    origin: Option<Arc<open_path::Origin>>,
 }
 
 impl StoredImage {
@@ -162,6 +167,7 @@ impl StoredImage {
         StoredImageHandle {
             image: Arc::clone(&self.image),
             labels: Arc::clone(&self.labels),
+            origin: self.origin.clone(),
         }
     }
 }
@@ -323,7 +329,7 @@ fn scanned_xrefs_to(
             if object.kind() != "instruction" {
                 return None;
             }
-            let from = u64::from_str_radix(object.key().trim_start_matches("0x"), 16).ok()?;
+            let from = hex_address(object.key())?;
             let (_, target) = f.payload.split_once("|to=")?;
             let (_, addr) = target.split_once(':')?;
             let target_addr = u64::from_str_radix(addr.strip_prefix("0x")?, 16).ok()?;
@@ -525,7 +531,9 @@ impl ImageStore {
         inner.clock += 1;
         let now = inner.clock;
         let (image_id, stored) = inner.images.iter_mut().find(|(_, stored)| {
-            stored.digest == digest
+            // An image opened by path is of a file that can change.
+            stored.origin.is_none()
+                && stored.digest == digest
                 && stored.len == bytes.len()
                 && stored.image.file_bytes() == bytes
         })?;
@@ -534,6 +542,18 @@ impl ImageStore {
     }
 
     fn insert(&self, image: ServedImage, digest: u64, len: usize) -> (String, StoredImageHandle) {
+        self.insert_with(image, digest, len, None)
+    }
+
+    /// Store an image; `origin` is the file of an image opened by path.
+    /// The bounds count `len`, the bytes of the file, either way.
+    fn insert_with(
+        &self,
+        image: ServedImage,
+        digest: u64,
+        len: usize,
+        origin: Option<Arc<open_path::Origin>>,
+    ) -> (String, StoredImageHandle) {
         let image_id = format!("{:x}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let image = Arc::new(image);
         let mut inner = self.inner.lock().expect("image store lock");
@@ -543,6 +563,7 @@ impl ImageStore {
         let stored = StoredImage {
             image,
             labels: Arc::new(OnceLock::new()),
+            origin,
             digest,
             len,
             last_used: now,
@@ -726,6 +747,7 @@ async fn run_async(
         .route("/favicon.ico", get(favicon))
         .route("/api/session", get(session))
         .route("/api/images", post(upload_image))
+        .route("/api/images/open", post(open_path::open_image))
         .route("/api/images/{image_id}/symbols", get(symbol_suggestions))
         .route("/api/images/{image_id}/disasm", post(disassemble_image))
         .route("/api/images/{image_id}/decompile", post(decompile_image))
@@ -1283,6 +1305,11 @@ fn project_bound(project_id: &str, start: u64) -> Result<Option<(u64, Option<u64
     bound_and_next_start(&lookup, &bounds, start)
 }
 
+/// One leading `0x` and hex digits, as the navigation index reads an address.
+fn hex_address(text: &str) -> Option<u64> {
+    u64::from_str_radix(text.strip_prefix("0x").unwrap_or(text), 16).ok()
+}
+
 /// The stored bounds of a project's functions: the exclusive end by start
 /// (`0xSTART-0xEND|stop=..`). An empty or reversed range is no bound.
 /// Reads the `function_bound` facts only.
@@ -1291,7 +1318,7 @@ fn stored_bounds(
 ) -> Result<std::collections::BTreeMap<u64, u64>, ApiError> {
     let facts = damsel_project::ProjectStore::facts_of_kinds(store, &["function_bound"])
         .map_err(store_failure)?;
-    let hex = |text: &str| u64::from_str_radix(text.trim_start_matches("0x"), 16).ok();
+    let hex = hex_address;
     let mut bounds = std::collections::BTreeMap::new();
     for fact in &facts {
         let bound = || {
@@ -3818,9 +3845,15 @@ async fn disassemble_image(
 }
 
 fn lookup_image(state: &AppState, image_id: &str) -> Result<StoredImageHandle, ApiError> {
-    state.store.get(image_id).ok_or_else(|| {
+    let stored = state.store.get(image_id).ok_or_else(|| {
         ApiError::not_found("image_not_found", format!("image not found: {image_id}"))
-    })
+    })?;
+    // An image opened by path is served while its file is the one it was
+    // read from.
+    if let Some(origin) = &stored.origin {
+        origin.check()?;
+    }
+    Ok(stored)
 }
 
 fn choose_default_section(sections: &[Section]) -> Option<String> {
@@ -3899,5 +3932,17 @@ fn optional_u64_from_json(value: serde_json::Value) -> Result<Option<u64>, Strin
         other => Err(format!(
             "expected an unsigned integer or integer string, got {other}"
         )),
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::hex_address;
+
+    #[test]
+    fn one_leading_0x_only() {
+        assert_eq!(hex_address("0x1000"), Some(0x1000));
+        assert_eq!(hex_address("1000"), Some(0x1000));
+        assert_eq!(hex_address("0x0x1000"), None);
     }
 }
