@@ -356,9 +356,15 @@ pub fn remove_annotation(
 
 /// All annotations in canonical order (by object, kind, value).
 pub fn list_annotations(store: &impl ProjectStore) -> Result<Vec<AnnotationRecord>, StoreError> {
+    Ok(annotations_of_facts(&store.facts_of_kinds(&[ANNOTATION_FACT_KIND])?))
+}
+
+/// The annotations among `facts`, in the order of [`list_annotations`]:
+/// the facts of any other kind are left out.
+pub(crate) fn annotations_of_facts(facts: &[AnalysisFact]) -> Vec<AnnotationRecord> {
     let mut out = Vec::new();
-    for fact in store.facts_of_kinds(&[ANNOTATION_FACT_KIND])? {
-        if !is_user_annotation(&fact) {
+    for fact in facts {
+        if !is_user_annotation(fact) {
             continue;
         }
         let Some(object_id) = &fact.object_id else {
@@ -387,7 +393,7 @@ pub fn list_annotations(store: &impl ProjectStore) -> Result<Vec<AnnotationRecor
                 right.value.as_str(),
             ))
     });
-    Ok(out)
+    out
 }
 
 fn annotation_fact(
