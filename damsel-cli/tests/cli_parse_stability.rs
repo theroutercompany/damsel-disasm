@@ -507,7 +507,8 @@ search project query extra
 
 # annotate
 annotate project
-annotate project --function target --rename rename --comment comment --tag tag --list --undo
+annotate project --function target --rename rename --comment comment --tag tag --list
+annotate project --undo
 annotate project --at place --rename rename --comment comment --tag tag
 annotate project --list --kind rename --kind comment --kind tag --value text --actor actor --function target
 annotate project --rename-regex pattern --to template --apply --max-changes 7
@@ -522,6 +523,11 @@ annotate project --no-such-flag
 annotate project extra
 annotate project --at place --function target
 annotate project --at place --list
+annotate project --at place --undo
+annotate project --undo --function target
+annotate project --undo --rename rename
+annotate project --undo --comment comment
+annotate project --undo --tag tag
 annotate project --skip-duplicates
 annotate project --rename-regex pattern --to template --skip-duplicates
 annotate project --list --skip-duplicates

@@ -68,7 +68,11 @@ pub(crate) struct AnnotateArgs {
     pub(crate) tag: Option<String>,
     #[arg(long, help = "List all annotations")]
     pub(crate) list: bool,
-    #[arg(long, help = "Undo the newest annotation for the acting user")]
+    #[arg(
+        long,
+        conflicts_with_all = ["function", "rename", "comment", "tag"],
+        help = "Undo the newest annotation for the acting user"
+    )]
     pub(crate) undo: bool,
     #[arg(
         long,

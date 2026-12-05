@@ -4362,7 +4362,7 @@ Cli {
     },
 }
 
-$ damsel-cli annotate project --function target --rename rename --comment comment --tag tag --list --undo
+$ damsel-cli annotate project --function target --rename rename --comment comment --tag tag --list
 Cli {
     format: Text,
     pretty: false,
@@ -4382,6 +4382,32 @@ Cli {
             "tag",
         ),
         list: true,
+        undo: false,
+        kind: [],
+        value: None,
+        actor: None,
+        rename_regex: None,
+        to: None,
+        export: None,
+        import: None,
+        skip_duplicates: false,
+        apply: false,
+        max_changes: 10000,
+    },
+}
+
+$ damsel-cli annotate project --undo
+Cli {
+    format: Text,
+    pretty: false,
+    command: Annotate {
+        project: "project",
+        function: None,
+        at: None,
+        rename: None,
+        comment: None,
+        tag: None,
+        list: false,
         undo: true,
         kind: [],
         value: None,
@@ -4678,6 +4704,46 @@ ArgumentConflict, exit code 2
 error: the argument '--at <PLACE>' cannot be used with '--list'
 
 Usage: damsel-cli annotate --at <PLACE> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --at place --undo
+ArgumentConflict, exit code 2
+error: the argument '--at <PLACE>' cannot be used with '--undo'
+
+Usage: damsel-cli annotate --at <PLACE> <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --undo --function target
+ArgumentConflict, exit code 2
+error: the argument '--undo' cannot be used with '--function <TARGET>'
+
+Usage: damsel-cli annotate --undo <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --undo --rename rename
+ArgumentConflict, exit code 2
+error: the argument '--undo' cannot be used with '--rename <RENAME>'
+
+Usage: damsel-cli annotate --undo <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --undo --comment comment
+ArgumentConflict, exit code 2
+error: the argument '--undo' cannot be used with '--comment <COMMENT>'
+
+Usage: damsel-cli annotate --undo <PROJECT>
+
+For more information, try '--help'.
+
+$ damsel-cli annotate project --undo --tag tag
+ArgumentConflict, exit code 2
+error: the argument '--undo' cannot be used with '--tag <TAG>'
+
+Usage: damsel-cli annotate --undo <PROJECT>
 
 For more information, try '--help'.
 
