@@ -1,10 +1,12 @@
 //! Where a branch enters the middle of a lifted block, nothing the code
 //! above the entry did may be used below it. The repository's own
 //! fixtures hold six such places; each is pinned to the text the base
-//! renders (the value is read from a register, not a constant).
+//! renders (the value is read from a register, not a constant). A direct
+//! call into the function enters it the same way; no fixture holds one,
+//! so those cases are decoded from bytes.
 
 use damsel_core::{DisassemblyLimit, DisassemblyOptions, DisassemblyRequestV2, DisassemblyTarget};
-use damsel_decomp::{Pseudocode, lift_arm64, render_pseudocode};
+use damsel_decomp::{Pseudocode, lift_arm64, lift_x86_64, render_pseudocode};
 mod support;
 
 fn macho_function(fixture: &str, symbol: &str) -> Pseudocode {
@@ -99,4 +101,40 @@ fn a_swift_join_keeps_the_register_per_arm() {
 fn a_byte_store_after_a_join_keeps_the_register() {
     let pseudocode = macho_function("adversarial/swift-rich-arm64", "_$s10swift_rich4RectVwst");
     assert_line(&pseudocode, 0x1_0000_2200, "*(uint8_t *)(x0 + 0x10) = w8;");
+}
+
+/// Pseudocode of arm64 code decoded from `words` at `address`.
+fn arm64_code(words: &[u32], address: u64) -> Pseudocode {
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let instructions = damsel_core::decode_aarch64(&bytes, address, None).unwrap();
+    render_pseudocode(&lift_arm64(&instructions), Some("entered_by_call"))
+}
+
+#[test]
+fn an_arm64_call_into_the_function_keeps_the_register() {
+    let pseudocode = arm64_code(
+        &[
+            0x9400_0002, // 0x1000  bl 0x1008
+            0x5280_00a0, // 0x1004  mov w0, #0x5
+            0x1100_0401, // 0x1008  add w1, w0, #0x1
+            0xd65f_03c0, // 0x100c  ret
+        ],
+        0x1000,
+    );
+    // The call enters at 0x1008 with w0 as the caller left it; only the
+    // return from the call arrives with w0 = 5.
+    assert_line(&pseudocode, 0x1008, "w1 = (w0 + 0x1);");
+}
+
+#[test]
+fn an_x86_call_into_the_function_keeps_the_register() {
+    let code: Vec<u8> = vec![
+        0xe8, 0x05, 0x00, 0x00, 0x00, // 0x2000  call 0x200a
+        0xb8, 0x05, 0x00, 0x00, 0x00, // 0x2005  mov eax, 0x5
+        0x89, 0xc1, // 0x200a  mov ecx, eax
+        0xc3, // 0x200c  ret
+    ];
+    let instructions = damsel_core::decode_x86_64(&code, 0x2000, None).unwrap();
+    let pseudocode = render_pseudocode(&lift_x86_64(&instructions), Some("entered_by_call"));
+    assert_line(&pseudocode, 0x200a, "ecx = eax;");
 }
