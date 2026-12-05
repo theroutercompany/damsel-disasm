@@ -4,7 +4,9 @@
 //! through the regex engine for literals too, so the literal and the regex
 //! path fold case the same way (Unicode simple case folding).
 
+use super::annotate_bulk::escape_error;
 use super::common::CliRunError;
+use crate::output::OutputFormat;
 use regex::{Regex, RegexBuilder};
 
 /// How a pattern compares case.
@@ -159,6 +161,16 @@ impl NameMatcher {
                 }
             }
         }
+    }
+}
+
+/// The error of a bad pattern as `format` shows it. The text error holds
+/// the pattern and goes to a terminal, so its control characters are
+/// escaped; JSON carries the text as it is.
+pub(crate) fn pattern_error(format: OutputFormat) -> impl FnOnce(CliRunError) -> CliRunError {
+    move |error| match format {
+        OutputFormat::Text => escape_error(error),
+        OutputFormat::Json => error,
     }
 }
 

@@ -1,4 +1,3 @@
-use super::annotate_bulk::escape_error;
 use super::common::{
     AnalysisProjectMetaShim, CliRunError, StringValues, analyzer_version, map_store_error,
     parse_address, project_image_source, project_json, resolve_project_dir,
@@ -8,7 +7,7 @@ use super::listing_source::{
     FunctionQuery, IndexMode, ListingSource, SearchKinds, SearchQuery, StringQuery, StringRow,
     XrefQuery, target_looks_loadable,
 };
-use super::name_filter::{CaseMode, NameMatcher, split_kind_list};
+use super::name_filter::{CaseMode, NameMatcher, pattern_error, split_kind_list};
 use crate::output;
 use clap::Args;
 use std::path::PathBuf;
@@ -74,16 +73,12 @@ pub(crate) fn handle_search(
         raw_names,
     } = args;
     let query = query.as_str();
-    // The text error shows the pattern; JSON carries it as it is.
     let matcher = NameMatcher::ranking(
         query,
         regex,
         CaseMode::from_flags(ignore_case, smart_case, CaseMode::Sensitive),
     )
-    .map_err(|error| match output_settings.format {
-        output::OutputFormat::Text => escape_error(error),
-        output::OutputFormat::Json => error,
-    })?;
+    .map_err(pattern_error(output_settings.format))?;
     let mode = IndexMode::from_env()?;
     let kinds: Option<Vec<String>> = kind_filter.as_deref().map(split_kind_list);
     if let Some(kinds) = &kinds {
@@ -330,7 +325,8 @@ pub(crate) fn handle_strings(
                 CaseMode::from_flags(ignore_case, smart_case, CaseMode::Sensitive),
             )
         })
-        .transpose()?;
+        .transpose()
+        .map_err(pattern_error(output_settings.format))?;
     let mode = IndexMode::from_env()?;
 
     let project_dir = resolve_project_dir(&project)?;
@@ -556,7 +552,8 @@ pub(crate) fn handle_functions(
                 CaseMode::from_flags(ignore_case, smart_case, CaseMode::Sensitive),
             )
         })
-        .transpose()?;
+        .transpose()
+        .map_err(pattern_error(output_settings.format))?;
     // A non-empty, case-sensitive literal goes to the index as it is.
     let literal = name_filter
         .as_deref()
