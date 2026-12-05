@@ -34,7 +34,9 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
 
 /// The sample with the named section's `sh_offset` moved past the end of the file.
 fn sample_with_section_past_end(name: &str) -> Vec<u8> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(SAMPLE);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(SAMPLE);
     let mut bytes = std::fs::read(path).expect("read the ELF sample fixture");
     let shoff = u64_at(&bytes, 0x28) as usize;
     let shnum = u16_at(&bytes, 0x3c) as usize;

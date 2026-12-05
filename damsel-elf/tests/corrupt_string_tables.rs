@@ -59,3 +59,21 @@ fn section_name_table_past_the_end_still_loads() {
         panic!("the file should load without its section names: {error:?}");
     }
 }
+
+/// Moves the section-name table's index into section 0 and sets e_shstrndx to
+/// SHN_XINDEX, the form object reads when the index does not fit in the header.
+fn shstrndx_overflow(bytes: &mut [u8]) {
+    let shoff = u64_at(bytes, 0x28) as usize;
+    let names = u32::from(u16_at(bytes, 0x3e));
+    bytes[shoff + 0x28..shoff + 0x2c].copy_from_slice(&names.to_le_bytes());
+    bytes[0x3e..0x40].copy_from_slice(&0xffffu16.to_le_bytes());
+}
+
+#[test]
+fn section_name_table_past_the_end_still_loads_when_its_index_overflows() {
+    let mut bytes = sample_with_section_past_end(".shstrtab");
+    shstrndx_overflow(&mut bytes);
+    if let Err(error) = load_bytes(None, bytes) {
+        panic!("the file should load without its section names: {error:?}");
+    }
+}

@@ -90,7 +90,10 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
         return result;
     }
 
-    let file = ElfFile::<Header, _>::parse(bytes.as_slice())
+    // Object 0.41 reads string tables while it parses. The parser gets a copy in which
+    // a corrupt one keeps its names unreadable, as it did under object 0.39.
+    let tolerant = crate::string_tables::tolerate_string_tables(bytes.as_slice());
+    let file = ElfFile::<Header, _>::parse(tolerant.as_ref())
         .map_err(|e| ElfError::Malformed(e.to_string()))?;
 
     let mut problems = Vec::new();
@@ -225,7 +228,9 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
                 .any(|&(start, end)| start <= address && address < end);
             let version = if dynamic {
                 version_table.as_ref().and_then(|table| {
-                    let index = table.version_index(endian, object::SymbolIndex(symbol_index)).index();
+                    let index = table
+                        .version_index(endian, object::SymbolIndex(symbol_index))
+                        .index();
                     table
                         .version(index)
                         .ok()
@@ -513,7 +518,8 @@ fn map_architecture(machine: object::elf::Machine) -> Result<Architecture> {
         object::elf::EM_X86_64 => Ok(Architecture::X86_64),
         object::elf::EM_AARCH64 => Ok(Architecture::Arm64),
         other => Err(ElfError::UnsupportedLayout(format!(
-            "unsupported ELF machine type {}", other.0
+            "unsupported ELF machine type {}",
+            other.0
         ))),
     }
 }

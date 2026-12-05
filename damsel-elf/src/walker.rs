@@ -368,10 +368,18 @@ pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnly
         }
         let Some(text) = dynamic_budget.string_at(strtab, entry.value, 1) else { continue };
         match entry.tag {
-            t if t == object::elf::DT_NEEDED.0 as u64 => out_entries.push(ElfDynamicEntry::Needed(text)),
-            t if t == object::elf::DT_SONAME.0 as u64 => out_entries.push(ElfDynamicEntry::Soname(text)),
-            t if t == object::elf::DT_RPATH.0 as u64 => out_entries.push(ElfDynamicEntry::Rpath(text)),
-            t if t == object::elf::DT_RUNPATH.0 as u64 => out_entries.push(ElfDynamicEntry::Runpath(text)),
+            t if t == object::elf::DT_NEEDED.0 as u64 => {
+                out_entries.push(ElfDynamicEntry::Needed(text))
+            }
+            t if t == object::elf::DT_SONAME.0 as u64 => {
+                out_entries.push(ElfDynamicEntry::Soname(text))
+            }
+            t if t == object::elf::DT_RPATH.0 as u64 => {
+                out_entries.push(ElfDynamicEntry::Rpath(text))
+            }
+            t if t == object::elf::DT_RUNPATH.0 as u64 => {
+                out_entries.push(ElfDynamicEntry::Runpath(text))
+            }
             _ => {}
         }
     }
@@ -559,7 +567,10 @@ fn resolve_versions(
 
 /// Kind name of a dynamic relocation type. The type numbers belong to the
 /// machine: 7 is `R_X86_64_JUMP_SLOT` but `R_AARCH64_JUMP_SLOT` is 1026.
-fn relocation_kind(architecture: Architecture, r_type: object::elf::RelocationType) -> &'static str {
+fn relocation_kind(
+    architecture: Architecture,
+    r_type: object::elf::RelocationType,
+) -> &'static str {
     use object::elf::*;
     match architecture {
         Architecture::X86_64 => match r_type {
@@ -630,7 +641,8 @@ pub fn walk_relocations(
             let addend = read_u64(16) as i64;
             let r_type = (info & 0xffff_ffff) as u32;
             let sym_index = (info >> 32) as usize;
-            let kind = relocation_kind(architecture, object::elf::RelocationType(r_type)).to_string();
+            let kind =
+                relocation_kind(architecture, object::elf::RelocationType(r_type)).to_string();
             let named = (sym_index > 0)
                 .then(|| dynsym.get(sym_index))
                 .flatten()
