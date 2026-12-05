@@ -719,6 +719,15 @@ impl Nav {
         Ok(addresses.into_iter().collect())
     }
 
+    /// True when the index holds a user annotation of `kind`.
+    pub fn has_annotation_of_kind(&self, kind: AnnotationKind) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM nav_annotation WHERE kind = ?1)",
+            [kind.as_str()],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Every user annotation, ordered by object, kind, value.
     pub fn annotations(&self) -> Result<Vec<NavAnnotation>, StoreError> {
         let mut statement = self.conn.prepare_cached(

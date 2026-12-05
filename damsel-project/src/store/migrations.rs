@@ -25,7 +25,10 @@ pub fn migrate(conn: &Connection, path: &Path) -> Result<i32, StoreError> {
         v1(conn)?;
     }
     if found < 2 {
-        v2(conn)?;
+        v2(conn).map_err(older_project_hint)?;
+    }
+    if found < 3 {
+        v3(conn).map_err(older_project_hint)?;
     }
     Ok(crate::SCHEMA_VERSION)
 }
@@ -108,6 +111,78 @@ const V2_SQL: &str = r#"
         PRAGMA user_version = 2;
         "#;
 
+/// v3: a lookup column on the audit log.
+///
+/// - From 2. Touches no annotation and no fact; it adds one nullable
+///   column to `events`, fills it for the annotation events already
+///   written, and adds an index on it. Reanalysis not required. Not
+///   reversible in place (a v2 damsel refuses the file).
+/// - `events.subject` is the object of an `annotation_added` event and the
+///   added seq (as text) of an `annotation_undone` event, so that
+///   retiring a replaced rename is an index search on `(kind, subject)`
+///   instead of a read of every annotation event. It is a plain column
+///   with a plain index: an index on a JSON expression is not used by
+///   the planner for every spelling of the query. Events of other kinds
+///   and events whose payload is not the expected JSON keep NULL; the
+///   JSON check is a `CASE`, which SQLite evaluates in order, not an `AND`.
+/// - `facts_annotation` is a partial index on the user annotation facts,
+///   so that listing the annotations of a project searches them instead
+///   of visiting every fact. Only rows of kind `annotation` are indexed.
+fn v3(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let step = || -> Result<(), StoreError> {
+        let found: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if found < 3 {
+            conn.execute_batch(V3_SQL)?;
+        }
+        conn.execute_batch("COMMIT")?;
+        Ok(())
+    };
+    let result = step();
+    if result.is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    result
+}
+
+const V3_SQL: &str = r#"
+        ALTER TABLE events ADD COLUMN subject TEXT;
+        UPDATE events SET subject = CASE WHEN json_valid(payload) THEN
+                CASE WHEN json_type(payload, '$.object') = 'text'
+                     THEN json_extract(payload, '$.object') END
+            END
+            WHERE kind = 'annotation_added';
+        UPDATE events SET subject = CASE WHEN json_valid(payload) THEN
+                CASE WHEN json_type(payload, '$.added_seq') = 'integer'
+                     THEN CAST(json_extract(payload, '$.added_seq') AS TEXT) END
+            END
+            WHERE kind = 'annotation_undone';
+        CREATE INDEX events_kind_subject ON events (kind, subject);
+        CREATE INDEX facts_annotation ON facts (kind) WHERE kind = 'annotation';
+        PRAGMA user_version = 3;
+        "#;
+
+/// A project that cannot be migrated because its file is read-only was
+/// written by an older version: say how to get it upgraded. The error
+/// kind stays the store's SQLite error.
+fn older_project_hint(error: StoreError) -> StoreError {
+    match error {
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(code, message))
+            if code.code == rusqlite::ErrorCode::ReadOnly =>
+        {
+            let message = message.unwrap_or_else(|| "attempt to write a readonly database".into());
+            StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+                code,
+                Some(format!(
+                    "{message}; this project was written by an older version and has to be \
+                     opened once with write access to be upgraded"
+                )),
+            ))
+        }
+        other => other,
+    }
+}
+
 fn v1(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(
         r#"
@@ -163,4 +238,21 @@ fn v1(conn: &Connection) -> Result<(), StoreError> {
         "#,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_only_failure_gets_the_upgrade_hint() {
+        let failure = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY);
+        let error = StoreError::Sqlite(rusqlite::Error::SqliteFailure(failure, None));
+        let text = older_project_hint(error).to_string();
+        assert!(text.contains("written by an older version"), "{text}");
+        assert!(text.contains("opened once with write access"), "{text}");
+        let busy = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY);
+        let other = StoreError::Sqlite(rusqlite::Error::SqliteFailure(busy, None));
+        assert!(!older_project_hint(other).to_string().contains("older version"));
+    }
 }

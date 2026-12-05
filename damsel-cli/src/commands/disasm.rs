@@ -9,7 +9,8 @@ use damsel_core::{
     DisassemblyTarget, ObjcMethodRecord, Symbol, SymbolKind,
 };
 use damsel_macho::{
-    AnnotationIndex, analyze_disassembly_with_image, disassemble_v2, disassemble_v2_with_index,
+    AnnotationIndex, AnnotationTables, analyze_disassembly_with_image, disassemble_v2,
+    disassemble_v2_with_index, disassemble_v2_with_tables,
 };
 use std::collections::BTreeMap;
 use std::io;
@@ -279,7 +280,7 @@ fn write_disasm(
         return Ok(DisasmListing::Streamed);
     }
 
-    let execution = execute_plan(image, plan, include_annotations, include_value_flow)?;
+    let execution = execute_plan(image, None, plan, include_annotations, include_value_flow)?;
     let analysis = analysis.then(|| {
         analyze_disassembly_with_image(
             image,
@@ -1124,6 +1125,17 @@ pub(crate) fn plan_disassembly(
     image: &BinaryImage,
     args: DisasmFlagArgs,
 ) -> Result<DisasmPlan, CliRunError> {
+    plan_disassembly_with(image, None, args)
+}
+
+/// `plan_disassembly`, with the lookup tables of a server that keeps them
+/// with its image: a symbol is found in them, not by a scan of the symbol
+/// table.
+fn plan_disassembly_with(
+    image: &BinaryImage,
+    tables: Option<&AnnotationTables>,
+    args: DisasmFlagArgs,
+) -> Result<DisasmPlan, CliRunError> {
     let instruction_limit = normalize_instruction_limit(args.count, args.limit)?;
 
     if args.bytes.is_some() && instruction_limit.is_some() {
@@ -1150,9 +1162,11 @@ pub(crate) fn plan_disassembly(
     }
 
     let (base_target, base_start, display_target) = if let Some(symbol) = args.symbol {
-        let symbol_entry = image
-            .symbol_by_name(&symbol)
-            .ok_or_else(|| CliRunError::command("symbol_not_found", symbol.clone()))?;
+        let symbol_entry = match tables {
+            Some(tables) => tables.symbol_by_name(image, &symbol),
+            None => image.symbol_by_name(&symbol),
+        }
+        .ok_or_else(|| CliRunError::command("symbol_not_found", symbol.clone()))?;
         (
             DisassemblyTarget::Symbol(symbol),
             symbol_entry.address,
@@ -1286,12 +1300,40 @@ pub(crate) fn execute_disassembly(
     include_value_flow: bool,
 ) -> Result<DisassemblyExecution, CliRunError> {
     let disasm_plan = plan_disassembly(image, args)?;
-    execute_plan(image, disasm_plan, include_annotations, include_value_flow)
+    execute_plan(
+        image,
+        None,
+        disasm_plan,
+        include_annotations,
+        include_value_flow,
+    )
+}
+
+/// `execute_disassembly` for a server that keeps the lookup tables of its
+/// image (`tables` is built from `image`): neither the plan nor the decode
+/// builds them or scans the symbol table for a symbol. The execution is the
+/// same.
+pub(crate) fn execute_disassembly_with_tables(
+    image: &BinaryImage,
+    tables: &AnnotationTables,
+    args: DisasmFlagArgs,
+    include_annotations: bool,
+    include_value_flow: bool,
+) -> Result<DisassemblyExecution, CliRunError> {
+    let disasm_plan = plan_disassembly_with(image, Some(tables), args)?;
+    execute_plan(
+        image,
+        Some(tables),
+        disasm_plan,
+        include_annotations,
+        include_value_flow,
+    )
 }
 
 /// Decodes the window of `disasm_plan` as a whole.
 fn execute_plan(
     image: &BinaryImage,
+    tables: Option<&AnnotationTables>,
     disasm_plan: DisasmPlan,
     include_annotations: bool,
     include_value_flow: bool,
@@ -1305,18 +1347,19 @@ fn execute_plan(
     let request_range = disasm_plan
         .window_end
         .map(|end| disasm_plan.window_start..end);
-    let result = disassemble_v2(
-        image,
-        &DisassemblyRequestV2 {
-            target: disasm_plan.decode_target,
-            range: request_range,
-            limit: request_limit,
-            options: DisassemblyOptions {
-                include_annotations,
-                include_value_flow,
-            },
+    let request = DisassemblyRequestV2 {
+        target: disasm_plan.decode_target,
+        range: request_range,
+        limit: request_limit,
+        options: DisassemblyOptions {
+            include_annotations,
+            include_value_flow,
         },
-    )
+    };
+    let result = match tables {
+        Some(tables) => disassemble_v2_with_tables(image, tables, &request),
+        None => disassemble_v2(image, &request),
+    }
     .map_err(map_disasm_error)?;
 
     // Rows outside the requested window are dropped where they are; the

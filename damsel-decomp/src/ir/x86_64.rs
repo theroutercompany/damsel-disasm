@@ -414,6 +414,17 @@ fn lift_instruction(
             let dst = destination?;
             let address = match second? {
                 Operand::Memory { base, .. } if base == "fs" || base == "gs" => return None,
+                // A 32-bit (or 16-bit) address size, from the 0x67 prefix,
+                // wraps the sum at that width before the result is
+                // zero-extended; the 64-bit IR sum would not: not lifted.
+                Operand::Memory { base, index, .. }
+                    if [Some(base.as_str()), index.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .any(|name| register_width(name).is_some_and(|bits| bits < 64)) =>
+                {
+                    return None;
+                }
                 memory => memory_address(instruction, memory)?,
             };
             (vec![assign(&dst, address)], Flags::Unchanged)

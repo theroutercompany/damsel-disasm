@@ -55,37 +55,83 @@ impl MarkSlot {
     }
 }
 
-/// The kind of reference a `xrefs` query keeps: a non-empty word of ASCII
-/// letters, digits, `_` and `-`.
+/// The kind of reference a `xrefs` query keeps: one of the kinds the
+/// project's reference facts have ([`XrefKind::ALL`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct XrefKind(String);
+pub struct XrefKind(&'static str);
 
 impl XrefKind {
-    /// The kind for `word`, or `None` when it is not such a word.
+    /// Every reference kind: the kinds the analysis writes for references
+    /// (`classify_reference` in the Mach-O analysis and the reference
+    /// facts of the ELF analysis).
+    pub const ALL: [&'static str; 10] = [
+        "call",
+        "branch",
+        "indirect_call",
+        "indirect_branch",
+        "data",
+        "import",
+        "import_binding",
+        "stub",
+        "stub_helper",
+        "relocation_evidence",
+    ];
+
+    /// The kind for `word`, or `None` when it is not one of [`Self::ALL`].
     pub fn new(word: &str) -> Option<XrefKind> {
-        is_word(word).then(|| XrefKind(word.to_string()))
+        Self::ALL
+            .iter()
+            .find(|kind| **kind == word)
+            .map(|kind| XrefKind(kind))
     }
 
     /// The word.
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0
     }
 }
 
-/// The name of a pane for `focus <pane>`: a word that is not `next` or
-/// `prev`, made of ASCII letters, digits, `_` and `-`.
+/// The name of a pane for `focus <pane>`: one of [`PaneName::ALL`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct PaneName(String);
+pub struct PaneName(&'static str);
+
+impl Default for PaneName {
+    /// The first pane, the one the focus starts in.
+    fn default() -> PaneName {
+        PaneName(PaneName::ALL[0])
+    }
+}
 
 impl PaneName {
-    /// The pane for `word`, or `None` when it is not such a word.
+    /// Every pane, in the order `focus next` visits them.
+    pub const ALL: [&'static str; 3] = ["navigator", "main", "side"];
+
+    /// The pane for `word`, or `None` when it is not one of [`Self::ALL`].
     pub fn new(word: &str) -> Option<PaneName> {
-        (is_word(word) && word != "next" && word != "prev").then(|| PaneName(word.to_string()))
+        Self::ALL
+            .iter()
+            .find(|pane| **pane == word)
+            .map(|pane| PaneName(pane))
     }
 
     /// The word.
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0
+    }
+
+    /// The pane `focus next` goes to.
+    pub fn next(&self) -> PaneName {
+        self.step(1)
+    }
+
+    /// The pane `focus prev` goes to.
+    pub fn prev(&self) -> PaneName {
+        self.step(Self::ALL.len() - 1)
+    }
+
+    fn step(&self, by: usize) -> PaneName {
+        let at = Self::ALL.iter().position(|pane| *pane == self.0).unwrap_or(0);
+        PaneName(Self::ALL[(at + by) % Self::ALL.len()])
     }
 }
 
@@ -207,7 +253,8 @@ pub enum Setting {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Command {
     /// Go to the place the expression names; the text is resolved later.
-    Goto(String),
+    /// Without an expression, ask for one.
+    Goto(Option<String>),
     /// Return to the previous location.
     Back,
     /// Return to the location `back` came from.
@@ -292,9 +339,21 @@ pub enum Command {
     Quit,
 }
 
+/// The kind of a [`ParseError`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ParseErrorKind {
+    /// The first word is not a command.
+    UnknownCommand,
+    /// The command is known and its argument is wrong.
+    BadArgument,
+    /// The line is longer than [`MAX_LINE_BYTES`].
+    LineTooLong,
+}
+
 /// Why a line is not a command: the command, and what it expected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseError {
+    kind: ParseErrorKind,
     command: String,
     expected: String,
 }
@@ -304,11 +363,21 @@ impl ParseError {
     /// that the error never holds a control or invisible character, however
     /// the typed word looks.
     fn new(command: &str, expected: &str) -> ParseError {
+        ParseError::of_kind(ParseErrorKind::BadArgument, command, expected)
+    }
+
+    fn of_kind(kind: ParseErrorKind, command: &str, expected: &str) -> ParseError {
         let word: String = command.chars().take(32).collect();
         ParseError {
+            kind,
             command: escape_cell(&word),
             expected: expected.to_string(),
         }
+    }
+
+    /// Which kind of error it is.
+    pub fn kind(&self) -> ParseErrorKind {
+        self.kind
     }
 
     /// The command word the error is about.
@@ -329,13 +398,6 @@ impl fmt::Display for ParseError {
 }
 
 impl std::error::Error for ParseError {}
-
-fn is_word(word: &str) -> bool {
-    !word.is_empty()
-        && word
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-}
 
 impl Command {
     /// The namespaced id of the command (see the command ids of the
@@ -424,10 +486,7 @@ impl fmt::Display for Command {
     /// The canonical line of the command.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Command::Goto(text) => {
-                f.write_str("goto ")?;
-                write_text(f, text, false)
-            }
+            Command::Goto(text) => opt_text(f, "goto", text),
             Command::Back => f.write_str("back"),
             Command::Forward => f.write_str("forward"),
             Command::View(ViewTarget::Kind(view)) => write!(f, "view {}", view.name()),
@@ -585,8 +644,17 @@ fn read_quoted<'a>(command: &str, s: &'a str) -> Parsed<(String, &'a str)> {
     Err(bad("a closing quote"))
 }
 
-/// A text argument: the rest of the line, plain or quoted.
+/// A text argument: the rest of the line, plain or quoted. Quoted text
+/// with nothing in it is an error, as no command takes it (a comment,
+/// whose empty text removes the comment, uses [`text_arg_or_empty`]).
 fn text_arg(command: &str, rest: &str, what: &str) -> Parsed<String> {
+    match text_arg_or_empty(command, rest, what)? {
+        text if text.is_empty() => Err(ParseError::new(command, what)),
+        text => Ok(text),
+    }
+}
+
+fn text_arg_or_empty(command: &str, rest: &str, what: &str) -> Parsed<String> {
     if rest.is_empty() {
         return Err(ParseError::new(command, what));
     }
@@ -600,11 +668,15 @@ fn text_arg(command: &str, rest: &str, what: &str) -> Parsed<String> {
     }
 }
 
-fn opt_text_arg(command: &str, rest: &str) -> Parsed<Option<String>> {
-    match rest.is_empty() {
-        true => Ok(None),
-        false => text_arg(command, rest, "text").map(Some),
+fn opt_text_arg(command: &str, rest: &str, what: &str, empty_ok: bool) -> Parsed<Option<String>> {
+    if rest.is_empty() {
+        return Ok(None);
     }
+    match empty_ok {
+        true => text_arg_or_empty(command, rest, what),
+        false => text_arg(command, rest, what),
+    }
+    .map(Some)
 }
 
 fn no_args(command: &str, rest: &str, value: Command) -> Parsed<Command> {
@@ -614,14 +686,15 @@ fn no_args(command: &str, rest: &str, value: Command) -> Parsed<Command> {
     }
 }
 
-const COUNT_EXPECTED: &str = "a whole number from 0 to 4294967295";
+const COUNT_EXPECTED: &str = "a whole number from 1 to 4294967295";
 
-/// A count: ASCII digits only, so that no sign is read as part of it.
+/// A count: ASCII digits only, so that no sign is read as part of it. A
+/// count of zero means nothing and is refused.
 fn count(text: &str) -> Option<u32> {
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    text.parse().ok()
+    text.parse().ok().filter(|n| *n > 0)
 }
 
 fn count_arg(command: &str, rest: &str) -> Parsed<Option<u32>> {
@@ -652,7 +725,13 @@ fn choice<T: Copy>(command: &str, word: &str, table: &[(&str, T)], expected: &st
 fn parse_kind(tail: &str) -> Parsed<XrefKind> {
     let word = tail.strip_prefix("kind=");
     word.and_then(XrefKind::new)
-        .ok_or_else(|| ParseError::new("xrefs", "kind=word, with letters, digits, _ or -"))
+        .ok_or_else(|| {
+            ParseError::new(
+                "xrefs",
+                "kind= and one of call, branch, indirect_call, indirect_branch, data, \
+                 import, import_binding, stub, stub_helper or relocation_evidence",
+            )
+        })
 }
 
 fn parse_xrefs(rest: &str) -> Parsed<Command> {
@@ -667,6 +746,9 @@ fn parse_xrefs(rest: &str) -> Parsed<Command> {
         (None, None)
     } else if rest.starts_with('"') {
         let (text, tail) = read_quoted("xrefs", rest)?;
+        if text.is_empty() {
+            return Err(ParseError::new("xrefs", "a target that is not empty"));
+        }
         let tail = tail.trim();
         (
             Some(text),
@@ -832,7 +914,11 @@ fn parse_print(rest: &str) -> Parsed<Command> {
 
 fn parse_line(line: &str, palette: bool) -> Result<Option<Command>, ParseError> {
     if line.len() > MAX_LINE_BYTES {
-        return Err(ParseError::new("line", "at most 4096 bytes"));
+        return Err(ParseError::of_kind(
+            ParseErrorKind::LineTooLong,
+            "line",
+            "at most 4096 bytes",
+        ));
     }
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
@@ -844,7 +930,7 @@ fn parse_line(line: &str, palette: bool) -> Result<Option<Command>, ParseError> 
     }
     let none = |command| no_args(word, rest, command);
     let command = match word {
-        "goto" => Command::Goto(text_arg(word, rest, "an address or a name")?),
+        "goto" => Command::Goto(opt_text_arg(word, rest, "an address or a name", false)?),
         "back" => none(Command::Back)?,
         "forward" => none(Command::Forward)?,
         "view" => parse_view(rest)?,
@@ -853,13 +939,14 @@ fn parse_line(line: &str, palette: bool) -> Result<Option<Command>, ParseError> 
         "filter" => parse_filter(rest)?,
         "sort" => parse_sort(rest)?,
         "search" => parse_search(rest)?,
-        "rename" => Command::Rename(opt_text_arg(word, rest)?),
-        "comment" => Command::Comment(opt_text_arg(word, rest)?),
-        "tag" => Command::Tag(opt_text_arg(word, rest)?),
+        "rename" => Command::Rename(opt_text_arg(word, rest, "a name", false)?),
+        // An empty comment removes the comment.
+        "comment" => Command::Comment(opt_text_arg(word, rest, "text", true)?),
+        "tag" => Command::Tag(opt_text_arg(word, rest, "a tag", false)?),
         "mark" => parse_mark(rest)?,
         "undo" => none(Command::Undo)?,
         "redo" => none(Command::Redo)?,
-        "inspect" => Command::Inspect(opt_text_arg(word, rest)?),
+        "inspect" => Command::Inspect(opt_text_arg(word, rest, "an address or a name", false)?),
         "down" => Command::Down(count_arg(word, rest)?),
         "up" => Command::Up(count_arg(word, rest)?),
         "top" => none(Command::Top)?,
@@ -870,7 +957,12 @@ fn parse_line(line: &str, palette: bool) -> Result<Option<Command>, ParseError> 
             "prev" => Command::Focus(FocusArg::Prev),
             _ => match PaneName::new(rest) {
                 Some(pane) => Command::Focus(FocusArg::Pane(pane)),
-                None => return Err(ParseError::new(word, "next, prev or a pane name")),
+                None => {
+                    return Err(ParseError::new(
+                        word,
+                        "next, prev, navigator, main or side",
+                    ));
+                }
             },
         },
         "set" => parse_set(rest)?,
@@ -887,8 +979,14 @@ fn parse_line(line: &str, palette: bool) -> Result<Option<Command>, ParseError> 
         "close" => none(Command::Close)?,
         "help" => none(Command::Help)?,
         "quit" => none(Command::Quit)?,
-        _ if palette => Command::Goto(line.to_string()),
-        _ => return Err(ParseError::new(word, "a command; help lists them")),
+        _ if palette => Command::Goto(Some(line.to_string())),
+        _ => {
+            return Err(ParseError::of_kind(
+                ParseErrorKind::UnknownCommand,
+                word,
+                "a command; help lists them",
+            ));
+        }
     };
     Ok(Some(command))
 }

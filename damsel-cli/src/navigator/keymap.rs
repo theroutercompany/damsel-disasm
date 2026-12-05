@@ -52,6 +52,8 @@ pub enum Key {
     PageUp,
     /// Page Down.
     PageDown,
+    /// Delete.
+    Delete,
     /// A function key, from 1.
     F(u8),
 }
@@ -142,8 +144,9 @@ pub enum KeyOutcome {
     Pending,
     /// The key is bound to this command.
     Command(Command),
-    /// The key is not a command. In a text mode it may still be text or an
-    /// editing key (see [`edit_action`]).
+    /// The key is an editing step of the input line of a text mode.
+    Edit(EditAction),
+    /// The key is not bound. In a text mode a character key is text.
     Unbound,
 }
 
@@ -163,6 +166,10 @@ pub enum EditAction {
     CursorHome,
     /// Move the text cursor to the end.
     CursorEnd,
+    /// Delete the character before the text cursor.
+    DeleteBefore,
+    /// Delete the character at the text cursor.
+    DeleteAt,
     /// Select the previous palette entry.
     SelectPrev,
     /// Select the next palette entry.
@@ -231,6 +238,9 @@ pub fn translate(seq: &mut KeySeq, mode: Mode, key: KeyInput) -> KeyOutcome {
         match (row.input, &row.target) {
             (Input::Key(k, m), Target::Command(command)) if (k, m) == (key.key, key.mods) => {
                 return KeyOutcome::Command(command.clone());
+            }
+            (Input::Key(k, m), Target::Edit(action)) if (k, m) == (key.key, key.mods) => {
+                return KeyOutcome::Edit(*action);
             }
             (Input::Seq(first, _), _) if key == KeyInput::ch(first) => {
                 seq.prefix = Some(first);
@@ -310,6 +320,8 @@ impl EditAction {
             EditAction::CursorRight => "move the text cursor right",
             EditAction::CursorHome => "move the text cursor to the start",
             EditAction::CursorEnd => "move the text cursor to the end",
+            EditAction::DeleteBefore => "delete the character before the text cursor",
+            EditAction::DeleteAt => "delete the character at the text cursor",
             EditAction::SelectPrev => "select the previous entry",
             EditAction::SelectNext => "select the next entry",
             EditAction::NextCategory => "select the next category",
@@ -496,6 +508,8 @@ fn text_mode_keys(mode: Mode) -> Vec<Row> {
         edit(mode, Key::Right, "Right", EditAction::CursorRight),
         edit(mode, Key::Home, "Home", EditAction::CursorHome),
         edit(mode, Key::End, "End", EditAction::CursorEnd),
+        edit(mode, Key::Backspace, "Backspace", EditAction::DeleteBefore),
+        edit(mode, Key::Delete, "Delete", EditAction::DeleteAt),
     ]
 }
 
@@ -586,16 +600,8 @@ fn build_table() -> Vec<Row> {
         ch('q', "q", Command::Close),
     ];
     rows.extend(text_mode_keys(Mode::Prompt));
+    rows.extend(text_mode_keys(Mode::Palette));
     rows.extend([
-        row(
-            Mode::Palette,
-            Input::Key(Key::Esc, NONE),
-            "Esc",
-            Target::Command(Command::Cancel),
-        ),
-        ctrl_in(Mode::Palette, 'c', "Ctrl-c", Command::Cancel),
-        ctrl_in(Mode::Palette, 'l', "Ctrl-l", Command::Redraw),
-        edit(Mode::Palette, Key::Enter, "Enter", EditAction::Submit),
         edit(Mode::Palette, Key::Up, "Up", EditAction::SelectPrev),
         edit(Mode::Palette, Key::Down, "Down", EditAction::SelectNext),
         edit(Mode::Palette, Key::Tab, "Tab", EditAction::NextCategory),

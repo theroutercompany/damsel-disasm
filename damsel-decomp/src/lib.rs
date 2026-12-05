@@ -12,7 +12,9 @@ mod emulate;
 mod ir;
 mod pseudodiff;
 mod recon;
+mod registers;
 mod render;
+mod simplify;
 mod ssa;
 mod stack_frame;
 mod stats;
@@ -41,6 +43,7 @@ pub use render::{
     ElidedInstruction, Pseudocode, PseudocodeLine, StructFieldHint, TypeHints, render_pseudocode,
     render_pseudocode_with_types,
 };
+pub use simplify::{Simplified, simplify};
 pub use ssa::{
     AbiRegisterRole, AbiRole, PhiCandidate, PhiNode, RenamedBlock, RenamedFunction, SsaReport,
     arm64_abi_roles, build_phi_nodes, build_ssa, rename_registers, x86_64_abi_roles,

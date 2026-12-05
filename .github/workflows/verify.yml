@@ -242,6 +242,15 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
+      # The observe trace tests run real programs under strace and fail
+      # without it when CI is set. Ubuntu's x86_64 strace prints stacks
+      # (-k); its arm64 strace is built without that, so the tests of
+      # callers run on x86_64 only and say so when they skip.
+      - name: Install strace
+        run: |
+          command -v strace || { sudo apt-get update && sudo apt-get install -y strace; }
+          strace -V | head -n 1
+          strace -V | grep 'Optional features' || true
       - name: Run workspace tests
         run: |
           node --version
