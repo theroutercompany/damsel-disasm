@@ -39,8 +39,8 @@ const BUDGET_NOTE: &str =
 
 /// The stored readable form of a C++ name the budget left raw. It is empty,
 /// so it is not the form of any name, and a name with no form stays `NULL`.
-/// An index that stored such a name as `NULL` has an id without the
-/// `stop-marker` token of [`index_id`], so it is built again.
+/// An index built before the stop marker stored such a name as `NULL`. The
+/// `stop-marker` token of [`index_id`] names this form: change them together.
 const STOPPED_FORM: &str = "";
 
 fn note_budget_reached() {
@@ -142,9 +142,10 @@ pub(crate) fn report_listing_renders() {
 }
 
 /// The id of the renderer of the index: the scheme, its version, every bound
-/// and budget constant and the stored form of a stopped name, so that a
-/// change to any of them is a new id and the next command that builds an
-/// index builds it again.
+/// and budget constant and the stop marker, so that a change to any of them
+/// is a new id and the next command that builds an index builds it again.
+/// The token for the stop marker is written out in the format string below;
+/// change it together with [`STOPPED_FORM`].
 pub(crate) fn index_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| {

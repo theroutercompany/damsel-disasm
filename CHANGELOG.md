@@ -101,7 +101,7 @@ GitHub prerelease conventions:
   binaries stay far below it. Past the budget the remaining names have no
   readable form (they are shown and found raw), the command still
   succeeds, and it prints one line on stderr saying so. The index marks
-  each such name, so a later command that shows one of them prints the same
+  each such name, so a later search that shows one of them prints the same
   line once. The same budget applies to the listings with
   `DAMSEL_NAV_INDEX=off`.
 - Pseudocode prints an Objective-C message send in bracket form:

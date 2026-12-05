@@ -654,6 +654,8 @@ fn an_index_from_before_the_stop_marker_is_built_again() {
         "the index was not built again"
     );
     assert_eq!(stored_display(&project, last), Some(String::new()));
+    // The line comes from this rebuild, which hit the budget; the display
+    // path is checked by `a_later_read_says_when_the_budget_left_a_name_raw`.
     assert_eq!(stderr_lines(&out, BUDGET_LINE), 1, "{}", text_of(&out));
 }
 
