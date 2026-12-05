@@ -300,10 +300,7 @@ fn section_table(prefix: &[u8], slice_len: u64) -> Option<Vec<Section>> {
     }
     let header = MachHeader64::<Endianness>::parse(prefix, 0).ok()?;
     let endian = header.endian().ok()?;
-    crate::loader::map_selected_architecture(
-        header.cputype(endian).0,
-        header.cpusubtype(endian).0,
-    )
+    crate::loader::map_selected_architecture(header.cputype(endian).0, header.cpusubtype(endian).0)
         .ok()?;
     // The loader's own check of the entry point arithmetic, which refuses
     // the file before it parses it.
