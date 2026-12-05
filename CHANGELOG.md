@@ -29,8 +29,8 @@ GitHub prerelease conventions:
   `--import` adds what the project lacks and adds nothing the second time.
   Measured on a project of 13,146 functions (x86_64 Linux container,
   debug build): 1,000 renames applied in about 9 s and 10,000 in about
-  280 s, because each annotation is a transaction of its own; a batch
-  write in the project crate is a separate change.
+  280 s, because each annotation is a transaction of its own. The project
+  crate's batch write (`put_annotations`) is not used by these commands yet.
   After a bulk change no two functions have the same name, the functions
   the command leaves as they are included; the command is refused with the
   first 20 collisions listed, or with `--skip-duplicates` (`--import`,
@@ -44,6 +44,21 @@ GitHub prerelease conventions:
   it over the target. `import-symbols` says when no line was recognised
   (wrong `--from`). A bulk command counts the functions it leaves out
   because another source has a function at the same address.
+- The terminal navigator has a session state and an update function (no
+  command uses them yet).
+- `damsel_project::put_annotations` writes many annotations of one actor in
+  one transaction (all or none), with the same facts, audit events,
+  retirements and navigation index as the same annotations written one by
+  one; the index is patched once per batch. Replacing a rename no longer
+  reads every annotation event of the project: the audit log gains a
+  `subject` column and an index on `(kind, subject)` (project schema
+  version 3; existing projects are migrated on open, and older builds
+  refuse a migrated project). The same upgrade adds a partial index on
+  the annotation facts, so `list_annotations` (and so `annotate --list`)
+  finds them by that index and its cost no longer grows with the number of
+  other facts. After the upgrade the navigation index of each project is
+  rebuilt once, on its next use. A project whose file is read-only has to
+  be opened once with write access to be upgraded; the error says so.
 - `damsel disasm <project>` lists a function (`--function <place>`) or
   instructions from an address (`--at <place> --count N`) of a project,
   on Mach-O and on ELF (x86_64, arm64). A renamed function shows its new
@@ -173,6 +188,19 @@ GitHub prerelease conventions:
   `damsel observe check` reports the tracing tools on `PATH`, the kernel
   settings that limit an unprivileged user, and what they allow; inside a
   user namespace it counts capabilities for that namespace only.
+- Live observation over time (Linux): `damsel observe trace -- PROGRAM`
+  runs a program under `strace` (`--import PATH` reads saved logs) and
+  shows what it did in the terms of the static analysis: every stack
+  frame placed at a static address and named by the project or the
+  file's ELF symbols, the files opened and network endpoints, and the
+  memory changes replayed, with an alarm when memory the program wrote
+  is made executable (`writable_to_executable`), naming the function
+  that made the call. The traced program and its logs are treated as
+  hostile: what is read and replayed is bounded (256 MiB of logs, up to
+  about 2.1 GiB of memory for a trace at every limit, besides the names
+  of its functions and the symbol indexes of its files) and a note says when a bound was met; files are
+  taken by the path strace printed and marked `identity: unverified`;
+  `--help` lists what raises no alarm.
 - MCP server-side caches (stores, project images, shared-cache sessions)
   and in-process `damsel_decompile` that resolves project names — renames
   included — to addresses; repeated agent decompiles on a cache project
@@ -248,6 +276,47 @@ GitHub prerelease conventions:
 - Portable self-tests for the real-cache evidence packaging and audit gates.
 
 ### Changed
+- Pseudocode shows the value, not the machine's steps. Within a run of
+  instructions that no branch enters (the lifted blocks are cut at
+  branches, not at the places a branch goes to, so a branch target can
+  lie inside one), an expression of constants is folded, a register that
+  holds a constant (or a copy of another register) reads as that value,
+  and an assignment that the same run overwrites before anything reads
+  it is left out. Every place a branch of the function enters starts a
+  new run with nothing known; in a function with an indirect branch
+  (`br`, a jump through a register or memory, a jump table) any
+  instruction may be entered, so only the statements of one instruction
+  are folded together. `x9 = 0x100004000;` then `x9 = (x9 + 0x48);` is
+  one line, `x9 = 0x100004048;`, whose `source_addresses` list both
+  instructions; a line that took the value of an instruction without a
+  line of its own names that instruction too, and its `id` is made from
+  the first of the addresses, as for any line. The text of many lines
+  therefore changes (a constant address in a load or store, `wzr` and
+  `xzr` read as `0x0`, a `movz` and `movk` sequence as one constant), in
+  every consumer of the pseudocode: `decompile` (also `--all`), the
+  compare and the UI. A call, an unlifted instruction and a write of 16
+  or 8 bits end what is known about the registers they may change; the
+  flags statements, the conditions of `if` and `while`, loads and calls
+  are not rewritten or moved; a register that a type binding names is
+  not replaced in an address, and no constant or copy is put into the
+  operands of `asr` and `sdiv`, or into the register that a shift reads
+  its width from. Only the pseudocode lines come from the simplified
+  blocks: the lifted IR is what SSA, taint, trace, summary, the
+  control-flow views and the structure passes read.
+- `emulate` and `trace` model register aliasing and width: a write of
+  `w0` or `eax` clears the upper half of `x0` or `rax`, a write of `ax`,
+  `al` or `ah` keeps the rest, a result is cut to the width of its
+  destination, a `w` write is seen through `x` and the reverse, and
+  `xzr` and `wzr` read as zero; before, each name was a register of its
+  own. A run that used to stop on "uninitialized register" because only
+  the other name of the register was set now goes further, and a
+  trace step lists each name that holds the written register (for
+  example `w0=0x500, x0=0x100000500`).
+- A shift of a 32-bit register (arm64 `lsl`/`lsr` by a register on a `w`
+  register) takes its count modulo 32, in the emulator and in the
+  pseudocode, as the machine does; it took it modulo 64 before.
+- x86_64 `lea` with a 32-bit address size (the 0x67 prefix) is shown as an
+  unlifted instruction: the 64-bit sum was not what the machine computes.
 - `query --callers-of` prints function names for a line of text, as the
   other listings do: a control or invisible character or a backslash in
   a name is written as an escape (JSON keeps the name as it is).
@@ -447,6 +516,35 @@ GitHub prerelease conventions:
   still rejected, and a string of whitespace only is no longer listed.
   The minimum length counts characters in ELF files too, as in Mach-O,
   and the length of a UTF-16 string is in 16-bit units.
+- Loading a Mach-O file whose dyld info (`LC_DYLD_INFO`,
+  `LC_DYLD_INFO_ONLY`) is malformed no longer panics or runs for a very
+  long time or with a lot of memory. The loader checks the bind, lazy
+  bind and export ranges against the file (a range of size 0 is not
+  read, whatever its offset) and returns an error that names the range.
+  It reads the bind and lazy bind streams itself and returns an error
+  for a bind that names a library or segment the file does not have, for
+  a slot outside its segment, for an operand past the end of the
+  stream, for more binds than the file has pointer-sized slots for
+  (never more than 1,048,576), and for more names than 32 MiB or four
+  times the size of the file, whichever is larger. A
+  library ordinal keeps its full value, and the special ordinals (self, main
+  executable, flat lookup, weak lookup) name what they stand for, as in
+  chained fixups. Threaded binds (`BIND_OPCODE_THREADED`, older arm64e
+  files) list their symbol names as imports without a slot address; the
+  chains that give them slots are not walked. Imports of well-formed
+  files are unchanged (#436).
+- Loading a Mach-O file whose export trie is malformed no longer aborts
+  the process (a trie in which an edge leads back to a node on its own
+  path made the parsing dependency recurse until the stack overflowed)
+  or panics (a re-export that names a library past the list). The
+  loader reads the trie itself, inside the export range, with no
+  recursion, and returns an error for a node reached twice, a path of
+  more than 4,096 nodes, an edge or terminal information outside the
+  range, a label or re-export name that is not terminated or not UTF-8,
+  a re-export library ordinal past the library list, and names of the
+  exports that together are longer than 32 MiB or four times the size of
+  the file, whichever is larger. Unknown flag bits are kept, as before.
+  The exports of well-formed files are unchanged (#448).
 
 ## Beta and Nightly Notes Policy
 

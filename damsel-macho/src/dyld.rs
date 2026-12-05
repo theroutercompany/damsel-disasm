@@ -1,4 +1,5 @@
 use crate::errors::{MachoError, Result};
+use crate::export_trie;
 use damsel_core::{
     DyldMetadata, ExportFlags, ExportKind, ExportRecord, ImportBindingKind, ImportBindingRecord,
     ImportBindingSource, Segment, StubEntry, StubHelperEntry, StubKind,
@@ -76,9 +77,7 @@ pub(crate) fn collect_dyld_metadata(
         .unwrap_or_default();
     let function_starts = parse_function_starts(bytes, text_base, &macho.load_commands);
     validate_export_payload_ranges(bytes, &macho.load_commands)?;
-    let exported_symbols = macho
-        .exports()
-        .map_err(export_trie_parse_error)?
+    let exported_symbols = export_trie::exports(bytes, &macho.load_commands, &macho.libs)?
         .into_iter()
         .map(|export| build_export_record(export.name, export.offset, &export.info, image_base))
         .collect::<Vec<_>>();
@@ -166,12 +165,6 @@ pub(crate) fn collect_dyld_metadata(
         },
         import_hints,
     })
-}
-
-fn export_trie_parse_error(error: goblin::error::Error) -> MachoError {
-    MachoError::MalformedDyldPayload(format!(
-        "failed to parse export trie (invalid node or terminal payload): {error}"
-    ))
 }
 
 fn validate_export_payload_ranges(
@@ -975,12 +968,18 @@ fn pointer_width(pointer_format: u16) -> Option<usize> {
 /// it names no library.
 pub(crate) const FLAT_LOOKUP_DYLIB: &str = "flat-lookup";
 
+/// Library names of the special ordinals (0, -1, -2, -3), shared by the
+/// chained-fixups and the bind-opcode readers.
+pub(crate) const SELF_DYLIB: &str = "self";
+pub(crate) const MAIN_EXECUTABLE_DYLIB: &str = "main-executable";
+pub(crate) const WEAK_LOOKUP_DYLIB: &str = "weak-lookup";
+
 fn resolve_chained_dylib_name(libs: &[&str], ordinal: i32) -> String {
     match ordinal {
-        0 => "self".to_string(),
-        -1 => "main-executable".to_string(),
+        0 => SELF_DYLIB.to_string(),
+        -1 => MAIN_EXECUTABLE_DYLIB.to_string(),
         -2 => FLAT_LOOKUP_DYLIB.to_string(),
-        -3 => "weak-lookup".to_string(),
+        -3 => WEAK_LOOKUP_DYLIB.to_string(),
         value if value > 0 => libs
             .get(value as usize)
             .copied()

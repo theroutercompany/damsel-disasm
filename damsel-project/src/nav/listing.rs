@@ -29,6 +29,32 @@ impl Nav {
         Ok(start.map(address_of))
     }
 
+    /// The lowest (`last` false) or highest address in `range` where a
+    /// `function:` object of any source has a `function_bound` fact,
+    /// whatever the fact says. Addresses are the keys read as `{:#x}`
+    /// writes them: an address under another spelling is not found, so a
+    /// caller asks only where [`Nav::other_spellings`] is false.
+    pub fn bound_start_in(
+        &self,
+        range: RangeInclusive<u64>,
+        last: bool,
+    ) -> Result<Option<u64>, StoreError> {
+        let (from, to) = (*range.start(), *range.end());
+        if from > to {
+            return Ok(None);
+        }
+        let start: Option<i64> = self.conn.query_row(
+            if last {
+                "SELECT max(addr) FROM nav_bound_start WHERE addr BETWEEN ?1 AND ?2"
+            } else {
+                "SELECT min(addr) FROM nav_bound_start WHERE addr BETWEEN ?1 AND ?2"
+            },
+            [key_of(from), key_of(to)],
+            |row| row.get(0),
+        )?;
+        Ok(start.map(address_of))
+    }
+
     /// The first `limit` functions that start in `starts` and whose name
     /// `keep` accepts, in address order, then source. `keep` is asked
     /// once per function, in that order, until the limit is reached; an

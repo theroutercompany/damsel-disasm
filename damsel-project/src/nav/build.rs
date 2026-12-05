@@ -14,6 +14,7 @@ const SCHEMA: &str = r#"
     DROP TABLE IF EXISTS nav_kind;
     DROP TABLE IF EXISTS nav_function;
     DROP TABLE IF EXISTS nav_bound;
+    DROP TABLE IF EXISTS nav_bound_start;
     DROP TABLE IF EXISTS nav_xref;
     DROP TABLE IF EXISTS nav_string;
     DROP TABLE IF EXISTS nav_annotation;
@@ -50,6 +51,11 @@ const SCHEMA: &str = r#"
         start INTEGER PRIMARY KEY,
         stop  INTEGER NOT NULL,
         reach INTEGER NOT NULL
+    ) WITHOUT ROWID;
+    -- The address of every `function:` object, in the usual spelling, that
+    -- has a `function_bound` fact in any source, whatever the fact says.
+    CREATE TABLE nav_bound_start (
+        addr INTEGER PRIMARY KEY
     ) WITHOUT ROWID;
     -- `n` orders the references of one instruction by kind, then target.
     -- `dst` is set when the target key is an address; `dst_obj` holds a
@@ -213,6 +219,7 @@ pub(super) fn build(
     #[allow(clippy::type_complexity)]
     let mut renames: Vec<((u64, i64), (i64, String, String, String), String)> = Vec::new();
     let mut bounds: Vec<(u64, u64)> = Vec::new();
+    let mut bound_starts: std::collections::BTreeSet<u64> = Default::default();
     let mut bound_text: HashMap<(u64, i64), (u64, String)> = HashMap::new();
     let mut spellings = false;
     let mut strings: BTreeMap<u64, (String, u64)> = BTreeMap::new();
@@ -288,6 +295,9 @@ pub(super) fn build(
                 }
             }
             ("function_bound", _) => {
+                if object_kind == "function" && is_usual_spelling(object_key) {
+                    bound_starts.extend(parse_address(object_key));
+                }
                 if let Some(range) = bound_range(payload) {
                     bounds.push(range);
                 }
@@ -522,6 +532,10 @@ pub(super) fn build(
             nav.prepare("INSERT INTO nav_bound (start, stop, reach) VALUES (?1, ?2, ?3)")?;
         for (start, end, reach) in bounds.iter() {
             insert.execute(params![key_of(start), key_of(end), key_of(reach)])?;
+        }
+        let mut insert = nav.prepare("INSERT INTO nav_bound_start (addr) VALUES (?1)")?;
+        for address in &bound_starts {
+            insert.execute(params![key_of(*address)])?;
         }
         let mut insert = nav.prepare(
             "INSERT INTO nav_string (addr, encoding, len, class) VALUES (?1, ?2, ?3, ?4)",

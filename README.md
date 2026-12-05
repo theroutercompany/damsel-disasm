@@ -101,6 +101,9 @@ damsel observe snapshot <pid>     # Modules, threads and memory of a running
                                   #   a function (project names, else ELF symbols)
 damsel observe check              # Tracing tools installed, kernel settings,
                                   #   and what they allow this user to observe
+damsel observe trace -- <program> # Run under strace: calls with their calling
+                                  #   functions, files, endpoints, and alarms
+                                  #   when written memory is made executable
 ```
 
 ### Mach-O Specific

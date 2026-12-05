@@ -3,6 +3,7 @@
 //! is in the list.
 
 use super::{Nav, address_of, key_of};
+use crate::annotations::AnnotationKind;
 use crate::store::StoreError;
 use rusqlite::{OptionalExtension, Row, ToSql, params};
 
@@ -693,6 +694,38 @@ impl Nav {
             |r| r.get(0),
         )?;
         Ok(count as u64)
+    }
+
+    /// The addresses, ascending and each once, of the functions that a
+    /// rename annotation names by an object key of the usual spelling.
+    /// Reads the rename rows of function objects only, by a range of the
+    /// primary key of the annotation table.
+    pub fn renamed_function_addresses(&self) -> Result<Vec<u64>, StoreError> {
+        let mut statement = self.conn.prepare_cached(
+            "SELECT DISTINCT object FROM nav_annotation
+             WHERE object >= 'function:' AND object < 'function;' AND kind = ?1",
+        )?;
+        let rows =
+            statement.query_map([AnnotationKind::Rename.as_str()], |r| r.get::<_, String>(0))?;
+        let mut addresses = std::collections::BTreeSet::new();
+        for object in rows {
+            if let Some(address) = object?
+                .strip_prefix("function:")
+                .and_then(super::parse_address)
+            {
+                addresses.insert(address);
+            }
+        }
+        Ok(addresses.into_iter().collect())
+    }
+
+    /// True when the index holds a user annotation of `kind`.
+    pub fn has_annotation_of_kind(&self, kind: AnnotationKind) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM nav_annotation WHERE kind = ?1)",
+            [kind.as_str()],
+            |row| row.get(0),
+        )?)
     }
 
     /// Every user annotation, ordered by object, kind, value.

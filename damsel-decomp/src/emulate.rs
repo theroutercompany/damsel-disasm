@@ -9,7 +9,8 @@
 //! statements are reported as `Unsupported`, never skipped silently, and
 //! the emulator stops there — it does not fabricate control flow.
 
-use crate::ir::{IrBinOp, IrExpr, IrFunction, IrStatement, IrTerminator, IrValue};
+use crate::ir::{IrExpr, IrFunction, IrStatement, IrTerminator, IrValue};
+use crate::registers::{Register, View, classify};
 use damsel_core::BinaryImage;
 use std::collections::BTreeMap;
 
@@ -36,6 +37,8 @@ pub struct Memory {
     written: BTreeMap<u64, u8>,
     image_base: u64,
     image_bytes: Vec<u8>,
+    /// Every successful store, in order.
+    log: Vec<(u64, Vec<u8>)>,
 }
 
 impl Memory {
@@ -51,6 +54,16 @@ impl Memory {
             written: BTreeMap::new(),
             image_base: 0,
             image_bytes: slice,
+            log: Vec::new(),
+        }
+    }
+
+    /// Memory whose reads see `bytes` from address `base` on.
+    pub fn with_bytes(base: u64, bytes: Vec<u8>) -> Self {
+        Self {
+            image_base: base,
+            image_bytes: bytes,
+            ..Self::default()
         }
     }
 
@@ -94,7 +107,13 @@ impl Memory {
         for (i, byte) in bytes.iter().enumerate() {
             self.write_u8(address + i as u64, *byte);
         }
+        self.log.push((address, bytes.to_vec()));
         Ok(())
+    }
+
+    /// The stores that succeeded, in order: address and bytes.
+    pub fn write_log(&self) -> &[(u64, Vec<u8>)] {
+        &self.log
     }
 
     /// Written bytes (sorted) — the observable side effects.
@@ -138,7 +157,97 @@ impl Emulator {
     }
 
     pub fn set_register(&mut self, name: &str, value: u64) {
+        self.write_register(name, value);
+    }
+
+    /// The value a read of `name` sees. A view is taken from any name
+    /// that holds those bits (`al` from `eax`, `w0` from `x0`); a 32-bit
+    /// name also stands for the whole register, whose upper half the write
+    /// cleared. `None` when no name holds the bits.
+    pub fn register(&self, name: &str) -> Option<u64> {
+        match classify(name) {
+            Register::Zero => Some(0),
+            Register::Other => self.registers.get(name).copied(),
+            Register::View(view) => {
+                if let Some(value) = self.registers.get(name) {
+                    return Some(*value);
+                }
+                let (_, high) = view.read_range();
+                self.registers.iter().find_map(|(other, value)| {
+                    let Register::View(held) = classify(other) else {
+                        return None;
+                    };
+                    // Every held name starts at bit 0 but `ah`, which only
+                    // answers a read of itself above.
+                    let (held_low, held_high) = held.read_range();
+                    let holds = held.canonical == view.canonical
+                        && held_low == 0
+                        // A 32-bit write left zeros above itself.
+                        && (high <= held_high || held.zero_extends);
+                    holds.then(|| view.extract(*value))
+                })
+            }
+        }
+    }
+
+    /// Write `value` to `name`, cut to the width of the name. A 32-bit
+    /// name clears the rest of its register; a narrower one keeps it. Every
+    /// name of the same register that is held stays equal to its bits.
+    pub fn write_register(&mut self, name: &str, value: u64) {
+        let view = match classify(name) {
+            Register::Zero => return,
+            Register::Other => {
+                self.registers.insert(name.to_string(), value);
+                return;
+            }
+            Register::View(view) => view,
+        };
+        let value = value & view.mask();
+        let old_full = self.whole_register(&view.canonical);
+        let new_full = if view.zero_extends || view.bits == 64 {
+            Some(value)
+        } else {
+            old_full.map(|old| view.insert(old, value))
+        };
+        let held: Vec<(String, View)> = self
+            .registers
+            .keys()
+            .filter_map(|other| match classify(other) {
+                Register::View(held) if held.canonical == view.canonical => {
+                    Some((other.clone(), held))
+                }
+                _ => None,
+            })
+            .collect();
+        for (other, held) in held {
+            match new_full {
+                Some(full) => {
+                    self.registers.insert(other, held.extract(full));
+                }
+                None if view.write_touches(&held) => {
+                    self.registers.remove(&other);
+                }
+                None => {}
+            }
+        }
         self.registers.insert(name.to_string(), value);
+    }
+
+    /// The 64 bits of the register `canonical`, when a held name gives
+    /// them: a 64-bit name, else a 32-bit name, whose write left the upper
+    /// half zero.
+    fn whole_register(&self, canonical: &str) -> Option<u64> {
+        let held = |wanted: &dyn Fn(&View) -> bool| {
+            self.registers
+                .iter()
+                .find_map(|(name, value)| match classify(name) {
+                    Register::View(held) if held.canonical == canonical && wanted(&held) => {
+                        Some(*value)
+                    }
+                    _ => None,
+                })
+        };
+        held(&|held| held.bits == 64).or_else(|| held(&|held| held.zero_extends && held.shift == 0))
     }
 
     /// Run a lifted function to completion (or an honest stop).
@@ -243,7 +352,7 @@ impl Emulator {
         }
     }
 
-    fn exec_statement(&mut self, statement: &IrStatement) -> Result<(), String> {
+    pub(crate) fn exec_statement(&mut self, statement: &IrStatement) -> Result<(), String> {
         if crate::ir::elided_instruction(statement).is_some() {
             return Ok(());
         }
@@ -254,7 +363,7 @@ impl Emulator {
                 ..
             } => {
                 let value = self.eval_expr(expression)?;
-                self.registers.insert(destination.clone(), value);
+                self.write_register(destination, value);
                 Ok(())
             }
             IrStatement::Load {
@@ -272,7 +381,7 @@ impl Emulator {
                 let mut buffer = [0u8; 8];
                 buffer[..width].copy_from_slice(&bytes);
                 let value = access.extend(u64::from_le_bytes(buffer), destination);
-                self.registers.insert(destination.clone(), value);
+                self.write_register(destination, value);
                 Ok(())
             }
             IrStatement::Store {
@@ -295,33 +404,17 @@ impl Emulator {
         }
     }
 
-    fn eval_expr(&self, expression: &IrExpr) -> Result<u64, String> {
+    pub(crate) fn eval_expr(&self, expression: &IrExpr) -> Result<u64, String> {
         match expression {
             IrExpr::Value(IrValue::Const(value)) => Ok(*value),
             IrExpr::Value(IrValue::Register(register)) => self
-                .registers
-                .get(register)
-                .copied()
+                .register(register)
                 .ok_or_else(|| format!("uninitialized register: {register}")),
             IrExpr::Value(IrValue::Unknown(what)) => Err(format!("unknown value: {what}")),
             IrExpr::BinOp { op, lhs, rhs } => {
                 let left = self.eval_expr(lhs)?;
                 let right = self.eval_expr(rhs)?;
-                Ok(match op {
-                    IrBinOp::Add => left.wrapping_add(right),
-                    IrBinOp::Sub => left.wrapping_sub(right),
-                    IrBinOp::Mul => left.wrapping_mul(right),
-                    IrBinOp::And => left & right,
-                    IrBinOp::Or => left | right,
-                    IrBinOp::Xor => left ^ right,
-                    IrBinOp::Shl => left.wrapping_shl(right as u32),
-                    IrBinOp::Shr => left.wrapping_shr(right as u32),
-                    IrBinOp::Asr | IrBinOp::Sdiv => op.eval_signed(lhs, left, right),
-                    // arm64 `udiv` by zero gives zero.
-                    IrBinOp::Div => left.checked_div(right).unwrap_or(0),
-                    IrBinOp::CmpEq => u64::from(left == right),
-                    IrBinOp::CmpGt => u64::from(left > right),
-                })
+                Ok(op.eval(lhs, left, right))
             }
             IrExpr::Select { condition, .. } => {
                 // v1: conditions are not decoded; the emulator cannot
@@ -332,11 +425,9 @@ impl Emulator {
             }
             IrExpr::AddrOf { base, displacement } => {
                 let base_value = self
-                    .registers
-                    .get(base)
-                    .copied()
+                    .register(base)
                     .ok_or_else(|| format!("uninitialized base register: {base}"))?;
-                Ok(base_value.wrapping_add_signed(*displacement))
+                Ok(crate::ir::address_value(base_value, *displacement))
             }
             IrExpr::IndexedAddr {
                 base,
@@ -345,18 +436,17 @@ impl Emulator {
                 displacement,
             } => {
                 let base_value = self
-                    .registers
-                    .get(base)
-                    .copied()
+                    .register(base)
                     .ok_or_else(|| format!("uninitialized base register: {base}"))?;
                 let index_value = self
-                    .registers
-                    .get(index)
-                    .copied()
+                    .register(index)
                     .ok_or_else(|| format!("uninitialized index register: {index}"))?;
-                Ok(base_value
-                    .wrapping_add(index_value.wrapping_mul(*scale))
-                    .wrapping_add_signed(*displacement))
+                Ok(crate::ir::indexed_address_value(
+                    base_value,
+                    index_value,
+                    *scale,
+                    *displacement,
+                ))
             }
             IrExpr::SegmentAddr { segment, .. } => {
                 Err(format!("segment addressing not modeled: {segment}"))
@@ -368,7 +458,7 @@ impl Emulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{IrBlock, IrStatement};
+    use crate::ir::{IrBinOp, IrBlock, IrStatement};
 
     fn function_with(statements: Vec<IrStatement>, terminator: IrTerminator) -> IrFunction {
         let instruction_count = statements.len();
@@ -570,6 +660,17 @@ mod tests {
         // The four-byte store that ends exactly at the top still worked.
         assert_eq!(emulator.memory.read_bytes(top, 4), Some(vec![1, 2, 3, 4]));
         assert_eq!(emulator.memory.read_bytes(top, 8), None);
+    }
+
+    #[test]
+    fn stores_are_logged_in_order_and_refused_ones_are_not() {
+        let mut memory = Memory::with_bytes(0x100, vec![1, 2, 3, 4]);
+        assert_eq!(memory.read_bytes(0x101, 2), Some(vec![2, 3]));
+        assert_eq!(memory.read_bytes(0x103, 2), None);
+        memory.write_bytes(0x100, &[9]).unwrap();
+        memory.write_bytes(0x100, &[8, 7]).unwrap();
+        assert!(memory.write_bytes(u64::MAX, &[1, 2]).is_err());
+        assert_eq!(memory.write_log(), [(0x100, vec![9]), (0x100, vec![8, 7])]);
     }
 
     #[test]
