@@ -155,6 +155,13 @@ pub struct StraceLog {
     pub text_limit_reached: Option<u64>,
     /// Logs of threads past the limit on logs for one trace; not read.
     pub dropped_logs: u64,
+    /// Logs with times of day (`-tt`) rather than times since the epoch
+    /// (`-ttt`): a time of day does not tell one day from the next.
+    pub logs_of_day: u64,
+    /// Lines whose time is before the time of the line before them in
+    /// their log: the recording ran past midnight, the clock went back,
+    /// or the log was changed.
+    pub time_went_back: u64,
     /// Logs not opened, or not read to their end, because reading
     /// stopped at the limit on bytes of log; the log it stopped in counts.
     pub unread_logs: u64,
@@ -585,8 +592,9 @@ fn parse_body(text: &str) -> Option<Body> {
     parse_call(text)
 }
 
-/// A line split into the thread id of `-f`, the time, and the rest.
-fn split_line(line: &str) -> (Option<u32>, Option<u64>, &str) {
+/// A line split into the thread id of `-f`, the time with whether it is
+/// a time of day (`-tt`), and the rest.
+fn split_line(line: &str) -> (Option<u32>, Option<(u64, bool)>, &str) {
     let mut rest = line;
     let mut tid = None;
     if let Some((first, after)) = rest.split_once(' ')
@@ -601,7 +609,7 @@ fn split_line(line: &str) -> (Option<u32>, Option<u64>, &str) {
     if let Some((first, after)) = rest.split_once(' ')
         && let Some(micros) = time_us(first)
     {
-        time = Some(micros);
+        time = Some((micros, first.contains(':')));
         rest = after;
     }
     (tid, time, rest)
@@ -775,6 +783,8 @@ impl StraceReader {
         // that says so and until the line that ends the call.
         let mut superseded_by: Option<u32> = None;
         let mut stopped = false;
+        // Whether this file has times of day, counted once in the log.
+        let mut file_of_day = false;
         let mut buffer = Vec::new();
         self.file_time = 0;
         loop {
@@ -870,7 +880,8 @@ impl StraceReader {
                 continue;
             }
 
-            let (line_tid, time, text) = split_line(line);
+            let (line_tid, stamp, text) = split_line(line);
+            let time = stamp.map(|(micros, _)| micros);
             if let Some(line_tid) = line_tid {
                 match file_tid {
                     Some(known) if known != line_tid => {
@@ -882,8 +893,15 @@ impl StraceReader {
                     _ => file_tid = Some(line_tid),
                 }
             }
-            if let Some(time) = time {
-                self.file_time = time;
+            if let Some((micros, of_day)) = stamp {
+                if micros < self.file_time {
+                    self.log.time_went_back += 1;
+                }
+                if of_day && !file_of_day {
+                    file_of_day = true;
+                    self.log.logs_of_day += 1;
+                }
+                self.file_time = micros;
             }
             let order_time = self.file_time;
             let this_tid = file_tid.unwrap_or(0);

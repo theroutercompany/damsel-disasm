@@ -2091,6 +2091,8 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         bytes,
         text_limit_reached,
         dropped_logs,
+        logs_of_day,
+        time_went_back,
         unread_logs,
         unread_bytes,
         unknown_memory_lines,
@@ -2123,6 +2125,10 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
     // (a thread that ran `execve`, the thread it went on as)
     let mut became: Vec<(u32, u32)> = Vec::new();
     let started_us = events.iter().find_map(|event| event.time_us);
+    let untimed_events = events
+        .iter()
+        .filter(|event| event.time_us.is_none())
+        .count();
 
     let mut reports = Vec::with_capacity(events.len());
     for (index, event) in events.into_iter().enumerate() {
@@ -2460,6 +2466,8 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         });
     }
 
+    // Events with no time, in more than one thread: their order across the threads is not known.
+    let untimed_in_threads = untimed_events > 0 && threads.len() > 1;
     let mut notes = Vec::new();
     if started_us.is_some_and(|time| time < EPOCH_TIMES) || started_us.is_none() {
         notes.push(
@@ -2468,6 +2476,24 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
     }
     if page_size != PAGE {
         notes.push(format!("memory is followed in pages of {page_size} bytes"));
+    }
+    if logs_of_day > 0 {
+        let logs = if logs_of_day == 1 { "log" } else { "logs" };
+        notes.push(format!(
+            "{logs_of_day} {logs} with times of day (-tt): a time of day does not tell one day from the next, so events that ran past midnight, or past a day, may be out of order in the replay; record with -ttt for their order. The count of alarms may be incomplete"
+        ));
+    }
+    if time_went_back > 0 {
+        let lines = if time_went_back == 1 { "line" } else { "lines" };
+        notes.push(format!(
+            "{time_went_back} {lines} with a time before the line before them in their log: the recording ran past midnight, the clock went back, or the log was changed, so the order of the events after them is not known. The count of alarms may be incomplete"
+        ));
+    }
+    if untimed_in_threads {
+        notes.push(format!(
+            "events have no time in a trace of {} threads: the order of events across the threads is not known (record with -ttt). The count of alarms may be incomplete",
+            threads.len()
+        ));
     }
     if dropped_events > 0 {
         notes.push(format!(
@@ -2592,7 +2618,10 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
             || long_lines > 0
             || undecodable_lines > 0
             || text_limit_reached.is_some()
-            || dropped_logs > 0,
+            || dropped_logs > 0
+            || logs_of_day > 0
+            || time_went_back > 0
+            || untimed_in_threads,
         backings: replay.backings,
         functions,
         files,

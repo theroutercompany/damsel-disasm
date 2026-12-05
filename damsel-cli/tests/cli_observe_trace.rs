@@ -368,7 +368,11 @@ fn a_recording_in_times_of_day_or_with_a_clock_that_went_back_leaves_the_count_i
         )
     };
     let epoch = report_of("epoch");
-    assert_eq!(epoch["alarms"].as_array().map(Vec::len), Some(1), "{epoch:#}");
+    assert_eq!(
+        epoch["alarms"].as_array().map(Vec::len),
+        Some(1),
+        "{epoch:#}"
+    );
     assert!(
         epoch["alarms"][0]["kinds"]
             .to_string()
