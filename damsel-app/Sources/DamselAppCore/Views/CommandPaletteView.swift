@@ -24,6 +24,7 @@ struct CommandPaletteView: View {
             analysis: store.disassembly?.analysis,
             bookmarks: store.bookmarks.items,
             symbols: store.paletteSymbols(for: query),
+            goTo: store.paletteGoTo(for: query),
             commands: store.keymap.descriptors
         ) { commandID in
             store.commandAvailability(for: commandID)
@@ -84,6 +85,7 @@ struct CommandPaletteView: View {
             searchFocused = true
             installKeyMonitor()
             store.searchPaletteSymbols(query)
+            store.searchPaletteGoTo(query)
         }
         .onDisappear {
             removeKeyMonitor()
@@ -95,6 +97,8 @@ struct CommandPaletteView: View {
             // The symbols of the binary are asked for once the typing
             // pauses (MAC-F02).
             store.searchPaletteSymbols(newQuery)
+            // The same pause, for a name or an offset (issue 432).
+            store.searchPaletteGoTo(newQuery)
         }
         .onSubmit {
             let entries = self.entries
@@ -118,6 +122,8 @@ struct CommandPaletteView: View {
             CommandPaletteBookmarkRow(result: result) { run(entry) }
         case .recentRoute(let result):
             CommandPaletteRecentRouteRow(result: result) { run(entry) }
+        case .goTo(let result):
+            CommandPaletteGoToRow(result: result) { run(entry) }
         case .symbol(let result):
             CommandPaletteSymbolRow(result: result) { run(entry) }
         case .basicBlock(let result):
@@ -149,6 +155,10 @@ struct CommandPaletteView: View {
             jumpToAddress(result.bookmark.address)
         case .recentRoute(let result):
             jumpToAddress(result.address)
+        case .goTo(let result):
+            if let address = result.address {
+                jumpToAddress(address)
+            }
         case .symbol(let result):
             jumpToSymbol(result.name)
         case .basicBlock(let result):
@@ -352,6 +362,38 @@ private struct CommandPaletteBookmarkRow: View {
         }
         .buttonStyle(.plain)
         .help("Jump to \(DamselFormat.address(result.bookmark.address))")
+    }
+}
+
+private struct CommandPaletteGoToRow: View {
+    let result: DamselGoToPaletteResult
+    let perform: () -> Void
+
+    var body: some View {
+        Button(action: perform) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Image(systemName: result.address == nil ? "exclamationmark.triangle" : "arrow.right.circle")
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(result.title)
+                        .font(.system(.body, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(result.address == nil ? .secondary : .primary)
+                        .lineLimit(1)
+                    Text(result.subtitle)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(result.address == nil ? Color.orange : Color.secondary)
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 12)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(result.address == nil)
+        .help(result.subtitle)
     }
 }
 
