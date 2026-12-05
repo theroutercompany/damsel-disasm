@@ -6,6 +6,8 @@ public enum InstructionClipboardPayload: Sendable {
     case instruction
     case row
     case route
+    case bytes
+    case bytesAsCArray
 }
 
 @MainActor
@@ -899,6 +901,15 @@ public final class WorkbenchStore: ObservableObject {
         case .copySelectedAddress, .copySelectedInstruction, .copySelectedRow, .copySelectedRoute:
             guard canCopySelectedInstruction else {
                 return .disabled("Select an instruction first.")
+            }
+            return .enabled
+        case .copyBytes, .copyBytesAsCArray:
+            guard canCopySelectedInstruction else {
+                return .disabled("Select an instruction first.")
+            }
+            let payload: InstructionClipboardPayload = commandID == .copyBytes ? .bytes : .bytesAsCArray
+            guard selectedInstructionClipboardText(payload) != nil else {
+                return .disabled("The bytes of the selected instruction are not known.")
             }
             return .enabled
         case .followTarget:
@@ -3251,12 +3262,17 @@ public final class WorkbenchStore: ObservableObject {
     }
 
     /// Ends the wait and the request of the palette and forgets its
-    /// symbols, when the palette closes or another binary is loaded.
+    /// symbols and its go-to answer, when the palette closes or another
+    /// binary is loaded.
     public func endPaletteSymbolSearch() {
         paletteSymbolTask?.cancel()
         paletteSymbolTask = nil
         paletteSymbolGeneration += 1
         paletteSymbolAnswer = nil
+        paletteGoToTask?.cancel()
+        paletteGoToTask = nil
+        paletteGoToGeneration += 1
+        paletteGoToAnswer = nil
     }
 
     /// A refused or failed request lists no symbols and shows no
@@ -3282,6 +3298,100 @@ public final class WorkbenchStore: ObservableObject {
             return
         }
         paletteSymbolAnswer = PaletteSymbolAnswer(imageId: imageId, text: text, names: names)
+    }
+
+    // MARK: - Go to a name or an offset in the command palette (issue 432)
+
+    /// Waits for the typing in the palette to pause before the resolve
+    /// route is asked. A test puts a wait in its place that it ends
+    /// itself.
+    var paletteGoToDelay: @MainActor @Sendable () async -> Void = {
+        _ = try? await Task.sleep(nanoseconds: DamselCommandPalette.symbolSearchDelayNanoseconds)
+    }
+    /// The wait and the request for the newest palette text. A newer
+    /// text cancels it.
+    private(set) var paletteGoToTask: Task<Void, Never>?
+    /// The newest answer that the palette lists, for its own text and
+    /// project only.
+    @Published private var paletteGoToAnswer: PaletteGoToAnswer?
+    /// Counts the palette texts, so an answer for an older text is
+    /// dropped.
+    private var paletteGoToGeneration = 0
+
+    /// The row the resolve route answered for the palette text `query` of
+    /// the open project, nil before the answer and for any other text or
+    /// project.
+    public func paletteGoTo(for query: String) -> DamselGoToPaletteResult? {
+        guard let answer = paletteGoToAnswer,
+              let goTo = DamselCommandPalette.goToQuery(query),
+              answer.expression == goTo.expression,
+              answer.projectId == project?.id
+        else {
+            return nil
+        }
+        return DamselGoToPaletteResult(expression: answer.expression, outcome: answer.outcome)
+    }
+
+    /// Asks the resolve route for the palette text once the typing
+    /// pauses. A newer text cancels the wait and the request of the
+    /// older one. Nothing is asked without an open project and for a text
+    /// that `DamselCommandPalette.goToQuery` refuses.
+    public func searchPaletteGoTo(_ query: String) {
+        paletteGoToTask?.cancel()
+        paletteGoToTask = nil
+        paletteGoToGeneration += 1
+        let generation = paletteGoToGeneration
+        guard let goTo = DamselCommandPalette.goToQuery(query),
+              let projectId = project?.id,
+              client != nil
+        else {
+            return
+        }
+        if let answer = paletteGoToAnswer, answer.expression == goTo.expression, answer.projectId == projectId {
+            // The palette lists this answer already.
+            return
+        }
+        let delay = paletteGoToDelay
+        paletteGoToTask = Task { [weak self] in
+            guard !Task.isCancelled else {
+                return
+            }
+            await delay()
+            guard !Task.isCancelled, let self else {
+                return
+            }
+            await self.fetchPaletteGoTo(goTo, projectId: projectId, generation: generation)
+        }
+    }
+
+    /// An answer lists a row. A refusal lists a row only for a text with
+    /// an offset, because a plain word is mostly a search for a command. A
+    /// failed request lists nothing and shows no banner.
+    private func fetchPaletteGoTo(_ goTo: DamselGoToQuery, projectId: String, generation: Int) async {
+        guard let client, project?.id == projectId else {
+            return
+        }
+        var outcome: DamselGoToPaletteResult.Outcome?
+        do {
+            let resolution = try await client.projectResolve(projectId: projectId, expr: goTo.expression)
+            outcome = DamselGoToPaletteResult.Outcome.found(resolution)
+        } catch {
+            if goTo.hasOffset,
+               let clientError = error as? DamselClientError,
+               case let .httpStatus(status, answer) = clientError,
+               (400..<500).contains(status),
+               let message = answer?.message {
+                outcome = DamselGoToPaletteResult.Outcome.refused(message)
+            }
+        }
+        guard let outcome,
+              !Task.isCancelled,
+              generation == paletteGoToGeneration,
+              project?.id == projectId
+        else {
+            return
+        }
+        paletteGoToAnswer = PaletteGoToAnswer(projectId: projectId, expression: goTo.expression, outcome: outcome)
     }
 
     @discardableResult
@@ -3324,6 +3434,10 @@ public final class WorkbenchStore: ObservableObject {
             return DamselFormat.instructionRow(instruction)
         case .route:
             return selectedRouteClipboardText
+        case .bytes:
+            return CopyFormatter.text(.hexBytes, rows: [instruction], architecture: loadedImage?.architecture)
+        case .bytesAsCArray:
+            return CopyFormatter.text(.cArray, rows: [instruction], architecture: loadedImage?.architecture)
         }
     }
 

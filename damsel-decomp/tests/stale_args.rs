@@ -48,7 +48,7 @@ fn arm64_register_read_after_a_write_is_not_the_argument() {
     #[rustfmt::skip]
     let lines = arm64(&[
         0x91000422, // 1000: add x2, x1, #0x1
-        0xd28000a1, // 1004: mov x1, #0x5
+        0xf9400121, // 1004: ldr x1, [x9]
         0x91000423, // 1008: add x3, x1, #0x1
         0xd65f03c0, // 100c: ret
     ]);
@@ -61,7 +61,7 @@ fn arm64_register_read_after_a_write_is_not_the_argument() {
 fn arm64_write_of_the_32_bit_half_counts() {
     #[rustfmt::skip]
     let lines = arm64(&[
-        0x528000a1, // 1000: mov w1, #0x5
+        0xb9400121, // 1000: ldr w1, [x9]
         0x91000423, // 1004: add x3, x1, #0x1
         0xd65f03c0, // 1008: ret
     ]);
@@ -160,9 +160,9 @@ fn x86_64_register_read_after_a_write_is_not_the_argument() {
     #[rustfmt::skip]
     let lines = x86_64(&[
         0x48, 0x89, 0xf8,             // 1000: mov rax, rdi
-        0xbf, 0x05, 0x00, 0x00, 0x00, // 1003: mov edi, 0x5
-        0x48, 0x89, 0xfb,             // 1008: mov rbx, rdi
-        0xc3,                         // 100b: ret
+        0x8b, 0x3b,                   // 1003: mov edi, [rbx]
+        0x48, 0x89, 0xfb,             // 1005: mov rbx, rdi
+        0xc3,                         // 1008: ret
     ]);
     let listing = lines.join("\n");
     assert!(has(&lines, "rax = arg0;"), "{listing}");

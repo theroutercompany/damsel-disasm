@@ -5,7 +5,14 @@
 //! to. A statement line names the instruction its statement was lifted
 //! from (one instruction can give several lines); a line that ends a
 //! block (`goto`, `if (...) { goto ... }`, `return;`, `trap;`) names the
-//! instruction that ends it. IR stored before sites were recorded has no
+//! instruction that ends it. The statements are those of the simplified
+//! blocks (`simplify.rs`): a line whose statement took the value of
+//! instructions that no longer have a line of their own (a definition
+//! that a later one overwrote) names them too, so each source address
+//! list is the line's own instruction and those, in address order and
+//! without repeats. Its id is made from the first of them like any other
+//! line's: `x9 = 0x4048;` from `adrp` at 0x1000 and `add` at 0x1004 is
+//! `<entry>.1000.stmt.0`. IR stored before sites were recorded has no
 //! such addresses, and its lines name the block start. Structural lines
 //! follow one rule:
 //!
@@ -132,6 +139,11 @@ impl TypeHints {
         self.bindings.is_empty()
     }
 
+    /// The lowercase names the bindings are declared on.
+    pub(crate) fn bound_names(&self) -> std::collections::BTreeSet<String> {
+        self.bindings.keys().cloned().collect()
+    }
+
     /// Number of active bindings.
     pub fn len(&self) -> usize {
         self.bindings.len()
@@ -238,18 +250,16 @@ fn stale_arguments_at_entry(function: &IrFunction) -> std::collections::BTreeMap
         .iter()
         .enumerate()
         .map(|(index, block)| match &block.terminator {
-            IrTerminator::Return | IrTerminator::Trap => Vec::new(),
-            IrTerminator::Branch(target) => containing(target).into_iter().collect(),
-            IrTerminator::CondBranch {
-                taken, fallthrough, ..
-            } => containing(taken)
-                .into_iter()
-                .chain(containing(fallthrough))
-                .collect(),
             // No hard end: the code runs on into the next block.
             IrTerminator::WindowEnd | IrTerminator::Unknown { .. } => (index + 1 < count)
                 .then_some(index + 1)
                 .into_iter()
+                .collect(),
+            terminator => terminator
+                .branch_targets()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(containing)
                 .collect(),
         })
         .collect();
@@ -278,12 +288,13 @@ fn stale_arguments_at_entry(function: &IrFunction) -> std::collections::BTreeMap
     // not. Nothing is known about the registers in that block then.
     if let Some((last_start, last)) = index_at.iter().next_back() {
         let past_start = |target: &u64| target > last_start && *target < outside_from;
-        let unknown_entry = function.blocks.iter().any(|block| match &block.terminator {
-            IrTerminator::Branch(target) => past_start(target),
-            IrTerminator::CondBranch {
-                taken, fallthrough, ..
-            } => past_start(taken) || past_start(fallthrough),
-            _ => false,
+        let unknown_entry = function.blocks.iter().any(|block| {
+            block
+                .terminator
+                .branch_targets()
+                .unwrap_or_default()
+                .iter()
+                .any(past_start)
         });
         if unknown_entry {
             at_entry[*last] = u16::MAX;
@@ -622,6 +633,21 @@ fn render_pseudocode_impl(
     // (block address, index of the first line the block renders).
     let mut block_starts: Vec<(u64, usize)> = Vec::new();
     let stale_at_entry = stale_arguments_at_entry(function);
+    // The statements the body shows; the conditions, the diamonds and the
+    // argument registers come from the lifted function.
+    let bound = TYPE_HINTS.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(TypeHints::bound_names)
+            .unwrap_or_default()
+    });
+    let simplified = crate::simplify::simplify(function, &bound);
+    let position_of = |block: &crate::ir::IrBlock| {
+        function
+            .blocks
+            .iter()
+            .position(|candidate| std::ptr::eq(candidate, block))
+    };
     let mut lines = vec![PseudocodeLine {
         id: String::new(),
         kind: "signature".to_string(),
@@ -657,7 +683,11 @@ fn render_pseudocode_impl(
             // The block's own statements run before its branch, so
             // they come before the `if`.
             let mut stale = stale_at_entry.get(&block.id).copied().unwrap_or(0);
-            for statement in &block.statements {
+            for (index, statement) in simplified.function.blocks[position]
+                .statements
+                .iter()
+                .enumerate()
+            {
                 let stale_before = stale;
                 stale |= argument_registers_written(statement);
                 if crate::ir::elided_instruction(statement).is_some() {
@@ -670,7 +700,11 @@ fn render_pseudocode_impl(
                     block_address: Some(block.start_address),
                     indent: 1,
                     text,
-                    source_addresses: statement_source(statement, block.start_address),
+                    source_addresses: statement_source(
+                        statement,
+                        block.start_address,
+                        simplified.absorbed.get(&(position, index)),
+                    ),
                     warnings,
                 });
             }
@@ -720,7 +754,12 @@ fn render_pseudocode_impl(
                 if let Some(arm) = crate::structure::block_by_id(function, arm_id) {
                     block_starts.push((arm.start_address, lines.len()));
                     let mut stale = stale_at_entry.get(&arm.id).copied().unwrap_or(0);
-                    for statement in &arm.statements {
+                    let arm_position = position_of(arm).unwrap_or(position);
+                    for (index, statement) in simplified.function.blocks[arm_position]
+                        .statements
+                        .iter()
+                        .enumerate()
+                    {
                         let stale_before = stale;
                         stale |= argument_registers_written(statement);
                         if crate::ir::elided_instruction(statement).is_some() {
@@ -733,7 +772,11 @@ fn render_pseudocode_impl(
                             block_address: Some(arm.start_address),
                             indent: 2,
                             text,
-                            source_addresses: statement_source(statement, arm.start_address),
+                            source_addresses: statement_source(
+                                statement,
+                                arm.start_address,
+                                simplified.absorbed.get(&(arm_position, index)),
+                            ),
                             warnings,
                         });
                     }
@@ -773,7 +816,11 @@ fn render_pseudocode_impl(
         }
         block_starts.push((block.start_address, lines.len()));
         let mut stale = stale_at_entry.get(&block.id).copied().unwrap_or(0);
-        for statement in &block.statements {
+        for (index, statement) in simplified.function.blocks[position]
+            .statements
+            .iter()
+            .enumerate()
+        {
             let stale_before = stale;
             stale |= argument_registers_written(statement);
             if crate::ir::elided_instruction(statement).is_some() {
@@ -786,7 +833,11 @@ fn render_pseudocode_impl(
                 block_address: Some(block.start_address),
                 indent: 1,
                 text,
-                source_addresses: statement_source(statement, block.start_address),
+                source_addresses: statement_source(
+                    statement,
+                    block.start_address,
+                    simplified.absorbed.get(&(position, index)),
+                ),
                 warnings,
             });
         }
@@ -823,9 +874,15 @@ fn render_pseudocode_impl(
     (pseudocode, block_starts)
 }
 
-/// The instruction a statement was lifted from. IR stored before sites
-/// were recorded has 0 there; the line then names the block start.
-fn statement_source(statement: &IrStatement, block_start: u64) -> Vec<u64> {
+/// The instructions a statement line stands for: the one the statement
+/// was lifted from, and those the simplifier folded into it, in address
+/// order. IR stored before sites were recorded has 0 there; the line then
+/// names the block start.
+fn statement_source(
+    statement: &IrStatement,
+    block_start: u64,
+    absorbed: Option<&Vec<u64>>,
+) -> Vec<u64> {
     let site = match statement {
         IrStatement::Assign { site, .. }
         | IrStatement::Load { site, .. }
@@ -833,7 +890,11 @@ fn statement_source(statement: &IrStatement, block_start: u64) -> Vec<u64> {
         | IrStatement::Call { site, .. }
         | IrStatement::Unknown { site, .. } => *site,
     };
-    vec![if site == 0 { block_start } else { site }]
+    let mut sources = vec![if site == 0 { block_start } else { site }];
+    sources.extend(absorbed.into_iter().flatten().copied());
+    sources.sort_unstable();
+    sources.dedup();
+    sources
 }
 
 /// The instruction that ends a block, or the block start when the IR has
