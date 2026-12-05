@@ -354,7 +354,7 @@ fn a_recording_in_times_of_day_or_with_a_clock_that_went_back_leaves_the_count_i
         format!("23:59:59.000001 {map}\n00:00:00.000002 {protect}\n00:00:00.000003 {exit}\n"),
     )
     .expect("write log");
-    // Another thread of the same recording: two logs with times of day, not three lines.
+    // A second log of the same recording, with a time of day too: the note counts the two logs.
     std::fs::write(
         dir.join("night.301"),
         "23:59:59.000004 getpid() = 301 <0.000001>\n00:00:00.000005 +++ exited with 0 +++\n",

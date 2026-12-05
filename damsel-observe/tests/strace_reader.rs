@@ -719,6 +719,12 @@ fn two_lines_at_the_same_time_are_in_order_and_an_earlier_one_is_not() {
             .expect("log");
         reader.finish().time_went_back
     };
-    assert_eq!(went_back("1.000001 getpid() = 1\n1.000001 getpid() = 1\n"), 0);
-    assert_eq!(went_back("1.000001 getpid() = 1\n1.000000 getpid() = 1\n"), 1);
+    assert_eq!(
+        went_back("1.000001 getpid() = 1\n1.000001 getpid() = 1\n"),
+        0
+    );
+    assert_eq!(
+        went_back("1.000001 getpid() = 1\n1.000000 getpid() = 1\n"),
+        1
+    );
 }
