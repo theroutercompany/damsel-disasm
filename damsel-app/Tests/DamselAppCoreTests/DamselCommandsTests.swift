@@ -105,6 +105,33 @@ final class DamselCommandsTests: XCTestCase {
         )
     }
 
+    /// The two copy commands sit in the Edit menu without a shortcut, and
+    /// the palette finds them by the words of their titles.
+    func testCopyAsBytesCommandsAreRegisteredWithoutShortcuts() {
+        let hex = DamselCommandRegistry.descriptor(for: .copyBytes)
+        XCTAssertEqual(hex.title, "Copy as Hex Bytes")
+        XCTAssertEqual(hex.menuPath, ["Edit"])
+        XCTAssertNil(hex.shortcut)
+
+        let array = DamselCommandRegistry.descriptor(for: .copyBytesAsCArray)
+        XCTAssertEqual(array.title, "Copy as C Array")
+        XCTAssertEqual(array.menuPath, ["Edit"])
+        XCTAssertNil(array.shortcut)
+
+        let alwaysEnabled: (DamselCommandID) -> DamselCommandAvailability = { _ in .enabled }
+        XCTAssertEqual(
+            DamselCommandPalette.results(matching: "hex bytes", availability: alwaysEnabled).map(\.id),
+            [.copyBytes]
+        )
+        XCTAssertEqual(
+            DamselCommandPalette.results(matching: "c array", availability: alwaysEnabled).map(\.id),
+            [.copyBytesAsCArray]
+        )
+        // They sort after the commands that start with a capital letter.
+        let copy = DamselCommandPalette.results(matching: "copy", availability: alwaysEnabled).map(\.id)
+        XCTAssertEqual(Array(copy.suffix(2)), [.copyBytesAsCArray, .copyBytes])
+    }
+
     func testCommandPaletteDefaultExecutableResultSkipsDisabledMatches() {
         let result = DamselCommandPalette.defaultExecutableResult(matching: "copy") { commandID in
             switch commandID {
