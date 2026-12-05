@@ -234,6 +234,10 @@ mod tests {
     const SHSTRTAB: usize = 7;
     const STRTAB: usize = 8;
     const SHT_RELA: u32 = 4;
+    const SHT_NOBITS: u32 = 8;
+    const SHT_PROGBITS: u32 = 1;
+    // .bss, a NOBITS section in the sample. Object reads it as empty.
+    const BSS: usize = 4;
 
     fn header_of(bytes: &[u8], index: usize) -> usize {
         read_u64(bytes, E_SHOFF, false) as usize + index * SECTION_HEADER_LEN
@@ -321,25 +325,30 @@ mod tests {
     }
 
     #[test]
-    fn a_section_name_table_past_the_end_keeps_its_header_and_is_read_through_section_zero() {
+    fn a_section_name_table_past_the_end_keeps_its_header_and_is_read_from_a_nobits_section() {
         let bytes = with_section_past_the_end(SHSTRTAB);
         let shstrtab = header_of(&bytes, SHSTRTAB);
         let zero = header_of(&bytes, 0);
         let past_end = read_u64(&bytes, shstrtab + SH_OFFSET, false);
         let size = read_u64(&bytes, shstrtab + SH_SIZE, false);
+        assert_eq!(
+            read_u32(&bytes, header_of(&bytes, BSS) + SH_TYPE, false),
+            SHT_NOBITS
+        );
 
         let tolerant = tolerate_string_tables(&bytes);
 
         // The section keeps the offset and size that damsel reports.
         assert_eq!(read_u64(&tolerant, shstrtab + SH_OFFSET, false), past_end);
         assert_eq!(read_u64(&tolerant, shstrtab + SH_SIZE, false), size);
-        // Object reads the names through section 0, whose link is 0: an empty table.
-        assert_eq!(read_u16(&tolerant, E_SHSTRNDX, false), SHN_XINDEX);
+        // Object reads the names from .bss, which has no data in the file.
+        assert_eq!(read_u16(&tolerant, E_SHSTRNDX, false), BSS as u16);
+        // Section 0 is left as it was.
         assert_eq!(read_u32(&tolerant, zero + SH_LINK, false), 0);
     }
 
     #[test]
-    fn an_overflowing_name_table_index_is_read_through_section_zero() {
+    fn an_overflowing_name_table_index_is_replaced_by_a_nobits_section() {
         // e_shstrndx is SHN_XINDEX, and section 0's link holds the index, 7.
         let mut bytes = with_section_past_the_end(SHSTRTAB);
         let zero = header_of(&bytes, 0);
@@ -353,8 +362,8 @@ mod tests {
 
         assert_eq!(read_u64(&tolerant, shstrtab + SH_OFFSET, false), past_end);
         assert_eq!(read_u64(&tolerant, shstrtab + SH_SIZE, false), size);
-        assert_eq!(read_u16(&tolerant, E_SHSTRNDX, false), SHN_XINDEX);
-        assert_eq!(read_u32(&tolerant, zero + SH_LINK, false), 0);
+        assert_eq!(read_u16(&tolerant, E_SHSTRNDX, false), BSS as u16);
+        assert_eq!(read_u32(&tolerant, zero + SH_LINK, false), SHSTRTAB as u32);
     }
 
     #[test]
@@ -371,5 +380,70 @@ mod tests {
 
         assert!(matches!(&tolerant, Cow::Owned(_)));
         assert_eq!(read_u32(&tolerant, symtab + SH_LINK, false), 0);
+    }
+
+    #[test]
+    fn section_zero_with_data_does_not_supply_the_names() {
+        // Section 0 has data in the file, and object would read the names from it.
+        let mut bytes = with_section_past_the_end(SHSTRTAB);
+        let zero = header_of(&bytes, 0);
+        set_u64(&mut bytes, zero + SH_OFFSET, 0x40);
+        set_u64(&mut bytes, zero + SH_SIZE, 0x20);
+
+        let tolerant = tolerate_string_tables(&bytes);
+
+        assert_eq!(read_u16(&tolerant, E_SHSTRNDX, false), BSS as u16);
+        assert_eq!(read_u64(&tolerant, zero + SH_OFFSET, false), 0x40);
+        assert_eq!(read_u64(&tolerant, zero + SH_SIZE, false), 0x20);
+    }
+
+    #[test]
+    fn section_zero_past_the_end_does_not_supply_the_names() {
+        let mut bytes = with_section_past_the_end(SHSTRTAB);
+        let zero = header_of(&bytes, 0);
+        let past_end = bytes.len() as u64 + 0x2000;
+        set_u64(&mut bytes, zero + SH_OFFSET, past_end);
+        set_u64(&mut bytes, zero + SH_SIZE, 0x20);
+
+        let tolerant = tolerate_string_tables(&bytes);
+
+        assert_eq!(read_u16(&tolerant, E_SHSTRNDX, false), BSS as u16);
+    }
+
+    #[test]
+    fn without_a_nobits_section_section_zero_becomes_one_with_no_data() {
+        let mut bytes = with_section_past_the_end(SHSTRTAB);
+        let count = read_u16(&bytes, E_SHNUM, false) as usize;
+        for index in 0..count {
+            let header = header_of(&bytes, index);
+            if read_u32(&bytes, header + SH_TYPE, false) == SHT_NOBITS {
+                set_u32(&mut bytes, header + SH_TYPE, SHT_PROGBITS);
+            }
+        }
+        let zero = header_of(&bytes, 0);
+
+        let tolerant = tolerate_string_tables(&bytes);
+
+        assert_eq!(read_u16(&tolerant, E_SHSTRNDX, false), SHN_XINDEX);
+        assert_eq!(read_u32(&tolerant, zero + SH_LINK, false), 0);
+        assert_eq!(read_u32(&tolerant, zero + SH_TYPE, false), SHT_NOBITS);
+    }
+
+    #[test]
+    fn a_name_table_that_is_nobits_past_the_end_is_borrowed() {
+        let mut bytes = with_section_past_the_end(SHSTRTAB);
+        let shstrtab = header_of(&bytes, SHSTRTAB);
+        set_u32(&mut bytes, shstrtab + SH_TYPE, SHT_NOBITS);
+
+        assert!(matches!(tolerate_string_tables(&bytes), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_zero_name_table_index_is_left_alone() {
+        // With e_shstrndx 0 there is no name table, and object refuses the file as it is.
+        let mut bytes = with_section_past_the_end(0);
+        set_u16(&mut bytes, E_SHSTRNDX, 0);
+
+        assert!(matches!(tolerate_string_tables(&bytes), Cow::Borrowed(_)));
     }
 }

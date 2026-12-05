@@ -4,6 +4,7 @@
 //! parses the file, so the loader has to hide the bad header from it.
 
 use damsel_elf::{load_bytes, tolerate_string_tables};
+use object::{Object, ObjectSection};
 use std::path::PathBuf;
 
 const SAMPLE: &str = "fixtures/bin/elf-x86_64-sample";
@@ -109,5 +110,55 @@ fn section_count_in_section_zero_still_parses_for_the_observer() {
     let copy = tolerate_string_tables(&bytes);
     if let Err(error) = object::read::elf::ElfFile64::<object::Endianness>::parse(copy.as_ref()) {
         panic!("the observer should parse the copy: {error:?}");
+    }
+}
+
+#[test]
+fn section_zero_past_the_end_does_not_stop_the_load() {
+    // Object reads the section names from section 0 when e_shstrndx is SHN_XINDEX, so
+    // section 0 must not hold them where the file cannot supply them.
+    let mut bytes = sample_with_section_past_end(".shstrtab");
+    let shoff = u64_at(&bytes, 0x28) as usize;
+    let past_end = bytes.len() as u64 + 0x2000;
+    bytes[shoff + 0x18..shoff + 0x20].copy_from_slice(&past_end.to_le_bytes());
+    bytes[shoff + 0x20..shoff + 0x28].copy_from_slice(&0x20u64.to_le_bytes());
+    if let Err(error) = load_bytes(None, bytes) {
+        panic!("the file should load without its section names: {error:?}");
+    }
+}
+
+#[test]
+fn section_zero_with_data_gives_no_section_names_to_the_parser() {
+    // Section 0 has data in the file. Every section name must still fail to read.
+    let mut bytes = sample_with_section_past_end(".shstrtab");
+    let shoff = u64_at(&bytes, 0x28) as usize;
+    bytes[shoff + 0x18..shoff + 0x20].copy_from_slice(&0x40u64.to_le_bytes());
+    bytes[shoff + 0x20..shoff + 0x28].copy_from_slice(&0x20u64.to_le_bytes());
+    let copy = tolerate_string_tables(&bytes);
+    let file = object::read::elf::ElfFile64::<object::Endianness>::parse(copy.as_ref())
+        .expect("the copy should parse");
+    for section in file.sections() {
+        assert!(
+            section.name().is_err(),
+            "section {} has a readable name",
+            section.index().0
+        );
+    }
+}
+
+#[test]
+fn section_name_table_past_the_end_still_loads_without_a_nobits_section() {
+    // With no NOBITS section, tolerance turns section 0 into one. The file must load.
+    let mut bytes = sample_with_section_past_end(".shstrtab");
+    let shoff = u64_at(&bytes, 0x28) as usize;
+    let count = u16_at(&bytes, 0x3c) as usize;
+    for index in 0..count {
+        let kind = shoff + index * 64 + 0x04;
+        if u32_at(&bytes, kind) == 8 {
+            bytes[kind..kind + 4].copy_from_slice(&1u32.to_le_bytes());
+        }
+    }
+    if let Err(error) = load_bytes(None, bytes) {
+        panic!("the file should load without its section names: {error:?}");
     }
 }
