@@ -354,6 +354,12 @@ fn a_recording_in_times_of_day_or_with_a_clock_that_went_back_leaves_the_count_i
         format!("23:59:59.000001 {map}\n00:00:00.000002 {protect}\n00:00:00.000003 {exit}\n"),
     )
     .expect("write log");
+    // Another thread of the same recording: two logs with times of day, not three lines.
+    std::fs::write(
+        dir.join("night.301"),
+        "23:59:59.000004 getpid() = 301 <0.000001>\n00:00:00.000005 +++ exited with 0 +++\n",
+    )
+    .expect("write log");
     // A clock that went back between the two calls.
     std::fs::write(
         dir.join("back.300"),
@@ -386,6 +392,12 @@ fn a_recording_in_times_of_day_or_with_a_clock_that_went_back_leaves_the_count_i
         night["notes"].to_string().contains("record with -ttt"),
         "{night:#}"
     );
+    assert!(
+        night["notes"]
+            .to_string()
+            .contains("2 logs with times of day"),
+        "{night:#}"
+    );
     let back = report_of("back");
     assert_eq!(back["alarms_incomplete"], true, "{back:#}");
     assert!(
@@ -394,9 +406,15 @@ fn a_recording_in_times_of_day_or_with_a_clock_that_went_back_leaves_the_count_i
             .contains("before the line before them"),
         "{back:#}"
     );
-    // Two threads whose events have no time: their order across the threads is not known.
-    std::fs::write(dir.join("untimed.300"), "getpid() = 300 <0.000001>\n").expect("write log");
-    std::fs::write(dir.join("untimed.301"), "getpid() = 301 <0.000001>\n").expect("write log");
+    // Two threads whose events have no time, each with a timed end: the count is marked by the
+    // events with no time alone, not by a missing end.
+    for tid in [300, 301] {
+        std::fs::write(
+            dir.join(format!("untimed.{tid}")),
+            format!("getpid() = {tid} <0.000001>\n1796134001.000001 +++ exited with 0 +++\n"),
+        )
+        .expect("write log");
+    }
     let untimed = report_of("untimed");
     assert_eq!(untimed["alarms_incomplete"], true, "{untimed:#}");
     assert!(
