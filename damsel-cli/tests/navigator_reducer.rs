@@ -3338,3 +3338,79 @@ fn an_exact_worker_keeps_every_window_a_run_of_the_list_and_every_input_settles(
     println!("the longest exchange caused by one input: {longest} answers");
     assert!(longest <= SETTLE_BOUND);
 }
+
+#[test]
+fn switching_into_a_loaded_list_selects_the_row_of_the_place() {
+    let mut state = open_functions(0..10, true);
+    assert_eq!(selected(&state), Some(0));
+    run(&mut state, "view disasm");
+    let (generation, _) = only_request(&run(&mut state, "goto b"));
+    respond(
+        &mut state,
+        generation,
+        Response::Resolved(Place {
+            source_id: 1,
+            function: Some(5),
+            address: 5,
+        }),
+    );
+    // The list is still loaded: showing it again selects the row of the place.
+    run(&mut state, "view functions");
+    assert_eq!(state.history.current().address, 5);
+    assert_eq!(selected(&state), Some(5));
+}
+
+#[test]
+fn selecting_a_function_of_another_source_moves_the_place_to_its_source() {
+    let mut state = new_state(ViewKind::Functions);
+    let (generation, _) = only_request(&update(&mut state, Event::Resize(80, 24)));
+    let mut rows = funcs(0..2);
+    rows.push(NavFunction {
+        source_id: 2,
+        ..func(0x10)
+    });
+    respond(
+        &mut state,
+        generation,
+        Response::Functions(Page {
+            rows,
+            exhausted: true,
+        }),
+    );
+    assert_eq!(state.history.current().source_id, 1);
+    run(&mut state, "down 2");
+    assert_eq!(selected(&state), Some(0x10));
+    assert_eq!(state.history.current().address, 0x10);
+    assert_eq!(state.history.current().source_id, 2);
+}
+
+#[test]
+fn a_place_selects_the_row_of_its_own_source() {
+    let mut state = State::new(
+        Location {
+            source_id: 2,
+            view: ViewKind::Functions,
+            function: None,
+            address: 0x10,
+        },
+        (80, 24),
+    );
+    let (generation, _) = only_request(&update(&mut state, Event::Resize(80, 24)));
+    let mut second = func(0x10);
+    second.source_id = 2;
+    respond(
+        &mut state,
+        generation,
+        Response::Functions(Page {
+            rows: vec![func(0x10), second],
+            exhausted: true,
+        }),
+    );
+    assert_eq!(
+        state.functions.selected,
+        Some(FunctionCursor {
+            address: 0x10,
+            source_id: 2,
+        })
+    );
+}
