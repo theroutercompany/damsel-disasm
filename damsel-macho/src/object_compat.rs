@@ -9,7 +9,10 @@
 //! 0.41 rules changes output, and that belongs in a change of its own.
 
 use object::macho;
-use object::{Object, ObjectSection, ObjectSymbol, SymbolFlags, SymbolKind};
+use object::{
+    Architecture, Object, ObjectSection, ObjectSymbol, Relocation, RelocationEncoding,
+    RelocationFlags, RelocationKind, RelocationTarget, SectionIndex, SymbolFlags, SymbolKind,
+};
 
 /// A section's kind as object 0.39 named it. The variant names are the ones
 /// that `sections` prints, so they must not change.
@@ -115,5 +118,123 @@ where
             SymbolKind::Tls
         }
         SectionKind::Debug | SectionKind::Unknown => SymbolKind::Unknown,
+    }
+}
+
+/// The kind and encoding of a Mach-O relocation as object 0.39 gave them.
+/// Object 0.41 also names a PC-relative `ARM64_RELOC_POINTER_TO_GOT` in an
+/// arm64 file, which 0.39 left unknown.
+pub(crate) fn relocation_kind_and_encoding<'data, F: Object<'data>>(
+    file: &F,
+    relocation: &Relocation,
+) -> (RelocationKind, RelocationEncoding) {
+    let pointer_to_got = file.architecture() == Architecture::Aarch64
+        && matches!(
+            relocation.flags(),
+            RelocationFlags::MachO { r_type, r_pcrel: true, .. }
+                if r_type == macho::ARM64_RELOC_POINTER_TO_GOT
+        );
+    if pointer_to_got {
+        (RelocationKind::Unknown, RelocationEncoding::Unknown)
+    } else {
+        (relocation.kind(), relocation.encoding())
+    }
+}
+
+/// The target of a Mach-O relocation as object 0.39 gave it. Object 0.41 names
+/// a non-extern relocation whose symbol number is `R_ABS` (zero) absolute. 0.39
+/// named that section 0, and `relocs` prints the section index.
+pub(crate) fn relocation_target(relocation: &Relocation) -> RelocationTarget {
+    match relocation.target() {
+        RelocationTarget::Absolute => RelocationTarget::Section(SectionIndex(0)),
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object::read::macho::{MachHeader as _, Section as _, Segment as _};
+
+    /// A 64-bit arm64 relocatable object. Its first relocation entry is a
+    /// PC-relative `BRANCH26` with an extern symbol.
+    const OBJECT: &[u8] = include_bytes!("../../fixtures/bin/hello-dwarf.o");
+
+    /// The file offset of the first relocation entry in `bytes`, found through
+    /// the section headers, and the entry's second word (type and flag bits).
+    fn first_entry(bytes: &[u8]) -> (usize, u32) {
+        let object::File::MachO64(file) = object::File::parse(bytes).unwrap() else {
+            panic!("the fixture is a 64-bit Mach-O file");
+        };
+        let endian = file.endian();
+        let mut commands = file.macho_header().load_commands(endian, bytes, 0).unwrap();
+        while let Some(command) = commands.next().unwrap() {
+            if let Some((segment, data)) = command.segment_64().unwrap() {
+                for section in segment.sections(endian, data).unwrap() {
+                    if section.nreloc(endian) > 0 {
+                        let offset = section.reloff(endian) as usize;
+                        let word =
+                            u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap());
+                        return (offset, word);
+                    }
+                }
+            }
+        }
+        panic!("the fixture has no relocation entry");
+    }
+
+    /// The fixture with its first relocation entry's second word rewritten.
+    fn with_first_entry(edit: impl Fn(u32) -> u32) -> Vec<u8> {
+        let mut bytes = OBJECT.to_vec();
+        let (offset, word) = first_entry(OBJECT);
+        bytes[offset + 4..offset + 8].copy_from_slice(&edit(word).to_le_bytes());
+        bytes
+    }
+
+    /// The first relocation of the first section that has one.
+    fn first_relocation<'data, F: Object<'data>>(file: &F) -> Relocation {
+        file.sections()
+            .find_map(|section| {
+                section
+                    .relocations()
+                    .next()
+                    .map(|(_, relocation)| relocation)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn unchanged_entries_keep_their_kind_and_encoding() {
+        let file = object::File::parse(OBJECT).unwrap();
+        let relocation = first_relocation(&file);
+        assert_eq!(
+            relocation_kind_and_encoding(&file, &relocation),
+            (relocation.kind(), relocation.encoding())
+        );
+    }
+
+    #[test]
+    fn pointer_to_got_stays_unknown_as_in_object_0_39() {
+        // Type 7 is ARM64_RELOC_POINTER_TO_GOT. The entry keeps its PC-relative bit.
+        let bytes = with_first_entry(|word| (word & !(0xf << 28)) | (7 << 28));
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        let relocation = first_relocation(&file);
+        assert_eq!(
+            relocation_kind_and_encoding(&file, &relocation),
+            (RelocationKind::Unknown, RelocationEncoding::Unknown)
+        );
+    }
+
+    #[test]
+    fn non_extern_symbol_zero_stays_section_zero_as_in_object_0_39() {
+        // Clears the extern bit (27) and the symbol number (bits 0 to 23).
+        let bytes = with_first_entry(|word| word & !((1 << 24) - 1) & !(1 << 27));
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        let relocation = first_relocation(&file);
+        assert_eq!(relocation.target(), RelocationTarget::Absolute);
+        assert!(matches!(
+            relocation_target(&relocation),
+            RelocationTarget::Section(SectionIndex(0))
+        ));
     }
 }

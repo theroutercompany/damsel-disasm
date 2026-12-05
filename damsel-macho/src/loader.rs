@@ -1996,7 +1996,8 @@ fn collect_relocations<'a>(file: &object::File<'a, &'a [u8]>) -> Result<Vec<Relo
             section.name().unwrap_or_default()
         );
         for (offset, relocation) in section.relocations() {
-            let target = match relocation.target() {
+            let (kind, encoding) = object_compat::relocation_kind_and_encoding(file, &relocation);
+            let target = match object_compat::relocation_target(&relocation) {
                 RelocationTarget::Symbol(index) => file
                     .symbol_by_index(index)
                     .ok()
@@ -2015,8 +2016,8 @@ fn collect_relocations<'a>(file: &object::File<'a, &'a [u8]>) -> Result<Vec<Relo
                 section: section_name.clone(),
                 address: section.address().saturating_add(offset),
                 size: relocation.size(),
-                kind: format!("{:?}", relocation.kind()),
-                encoding: format!("{:?}", relocation.encoding()),
+                kind: format!("{kind:?}"),
+                encoding: format!("{encoding:?}"),
                 target,
                 addend: relocation.addend(),
             });
