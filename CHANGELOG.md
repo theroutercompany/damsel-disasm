@@ -11,7 +11,8 @@ GitHub prerelease conventions:
 
 ### Added
 - Annotations in bulk. `annotate <project> --at <place> --comment|--tag`
-  puts a comment or tag on any address the place resolver accepts
+  puts a comment or tag on any address inside the image that the place
+  resolver accepts
   (`_main+0x10`, `0x1f04`); `--rename` with `--at` needs the start of a
   function. `annotate --list` takes `--kind` (repeatable), `--value`,
   `--actor` and `--function` (annotations on addresses inside that
@@ -31,10 +32,11 @@ GitHub prerelease conventions:
   debug build): 1,000 renames applied in about 9 s and 10,000 in about
   280 s, because each annotation was a transaction of its own. The bulk
   commands now store each actor's annotations in one transaction through
-  `put_annotations`: on a project of 128,686 functions (debug build), 1,000
-  renames take about 3 s and 10,000 about 7 s.
-  After a bulk change no two functions have the same name, the functions
-  the command leaves as they are included; the command is refused with the
+  `put_annotations`. On a project of 128,686 functions (debug build), 1,000
+  renames took 9.9 s with one write at a time and 3.4 s with the batch;
+  10,000 took 6.7 s with the batch.
+  A bulk change never gives a name that another function holds, counting
+  the functions it leaves as they are; the command is refused with the
   first 20 collisions listed, or with `--skip-duplicates` (`--import`,
   `import-symbols`) the rows that collide are left out and counted. A
   `--to` template that names a group the pattern lacks is refused (write

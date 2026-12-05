@@ -282,18 +282,24 @@ pub(crate) fn write_batches(
     let mut done = 0;
     for (actor, batch) in batches_by_actor(items) {
         if let Err(error) = damsel_project::put_annotations(store, &batch, actor) {
-            return Err(CliRunError::command(
-                "write_failed",
-                format!(
-                    "wrote {done} of {} annotations before a write failed: {}",
-                    items.len(),
-                    line_text(&map_store_error(error).to_string())
-                ),
-            ));
+            let error = map_store_error(error).to_string();
+            return Err(partial_write(done, items.len(), &error));
         }
         done += batch.len();
     }
     Ok(done)
+}
+
+/// The error of a bulk write that failed: how many annotations were stored
+/// before it, and the failure, escaped for one line.
+pub(crate) fn partial_write(done: usize, total: usize, error: &str) -> CliRunError {
+    CliRunError::command(
+        "write_failed",
+        format!(
+            "wrote {done} of {total} annotations before a write failed: {}",
+            line_text(error)
+        ),
+    )
 }
 
 /// Read `path` line by line within the limits; `each` gets the 1-based line
@@ -553,6 +559,21 @@ pub(crate) fn handle_rename_regex(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_bulk_write_says_how_many_were_stored() {
+        let error = partial_write(2, 4, "disk full\u{7}");
+        assert_eq!(error.code, "write_failed");
+        assert!(
+            error
+                .message
+                .starts_with("wrote 2 of 4 annotations before a write failed:"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("disk full"), "{}", error.message);
+        assert!(!error.message.contains('\u{7}'), "{:?}", error.message);
+    }
 
     #[test]
     fn batches_keep_each_actors_order_and_first_appearance() {

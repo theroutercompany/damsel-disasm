@@ -981,11 +981,11 @@ Add, list, or undo user annotations.
 
 Annotations are user_asserted facts with a full audit trail and appear in canonical exports. Renames immediately replace the displayed function name in `functions`, `search`, and exports. Undo pops the newest annotation for the acting user (set DAMSEL_ACTOR to attribute writes).
 
-A comment or tag goes on any address: --function takes 0xADDR or a function name, --at takes anything `damsel resolve` accepts (0x1f00, _main+0x10, sub_1f00). A rename needs the start of a function.
+A comment or tag goes on any address inside the image: --function takes 0xADDR or a function name, --at takes any place inside the image that `damsel resolve` accepts (0x1f00, _main+0x10, sub_1f00). A rename needs the start of a function.
 
 --list prints every annotation; --kind (repeatable), --value (contains the text), --actor (is the name) and --function (addresses inside that function) narrow it.
 
-Bulk changes: --rename-regex PATTERN --to TEMPLATE renames every function whose current name matches the pattern (the regex of `search --regex`; the first match is replaced, and the template may use $1 or ${name}; a group number followed by a letter, a digit or an underscore needs braces, so write ${1}_x, not $1_x, which names the group `1_`; a template that names a group the pattern lacks is refused). --export FILE (`-` for stdout) writes every annotation as one JSON object per line: address, kind, value, actor, and source (the source number) when the project has more than one source. --import FILE reads that format and adds what the project does not hold yet; a rename replaces the function's rename. Names stay unique: after the change no two functions have the same name, the functions the command leaves as they are included; --import (and `import-symbols`) take --skip-duplicates to leave out the rows that would break that, count them and list the first 20, and write the rest. Rename by pattern and import write nothing unless --apply is passed; everything is read and checked before the first write, and a write that fails part way says how many were written. For names from another tool, see `import-symbols`.
+Bulk changes: --rename-regex PATTERN --to TEMPLATE renames every function whose current name matches the pattern (the regex of `search --regex`; the first match is replaced, and the template may use $1 or ${name}; a group number followed by a letter, a digit or an underscore needs braces, so write ${1}_x, not $1_x, which names the group `1_`; a template that names a group the pattern lacks is refused). --export FILE (`-` for stdout) writes every annotation as one JSON object per line: address, kind, value, actor, and source (the source number) when the project has more than one source. --import FILE reads that format and adds what the project does not hold yet; a rename replaces the function's rename. Names stay unique: no name the command writes is held by another function, counting the functions the command leaves as they are; --import (and `import-symbols`) take --skip-duplicates to leave out the rows that would break that, count them and list the first 20, and write the rest. Rename by pattern and import write nothing unless --apply is passed; everything is read and checked before the first write, and a write that fails part way says how many were written. For names from another tool, see `import-symbols`.
 
 Limits: an input file is at most 64 MiB, a line at most 64 KiB (65536 bytes), a name, comment, tag or actor at most 4096 bytes; a change set is at most --max-changes (default 10000, at most 1000000). Over a limit the command stops before it writes anything.
 
@@ -1004,7 +1004,7 @@ Options:
           Target function (0xADDR or current name); with --list, only annotations inside it
 
       --at <PLACE>
-          Target place: any address or name `resolve` accepts (a rename needs a function start)
+          Target place inside the image: an address or name that `resolve` accepts (a rename needs a function start)
 
       --pretty
           
