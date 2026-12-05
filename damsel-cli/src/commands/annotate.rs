@@ -70,7 +70,7 @@ pub(crate) struct AnnotateArgs {
     pub(crate) list: bool,
     #[arg(
         long,
-        conflicts_with_all = ["function", "rename", "comment", "tag"],
+        conflicts_with_all = ["function", "rename", "comment", "tag", "list"],
         help = "Undo the newest annotation for the acting user"
     )]
     pub(crate) undo: bool,
