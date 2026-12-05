@@ -967,9 +967,9 @@ fn decode_x86_instruction(
     for operand in &x86_operands {
         match operand.op_type {
             X86OperandType::Imm(value) if is_call || is_jump || is_conditional => {
-                if value >= 0 {
-                    direct_target = Some(value as u64);
-                }
+                // Capstone gives the target address as an i64: an address
+                // in the upper half of the address space is negative there.
+                direct_target = Some(value as u64);
             }
             X86OperandType::Reg(register)
                 if (is_call || is_jump) && direct_target.is_none() =>
@@ -1018,8 +1018,8 @@ fn decode_x86_instruction(
             X86OperandType::Reg(register) => Operand::Register(reg_name(register)),
             X86OperandType::Imm(value) => {
                 let is_control_target = (is_call || is_jump || is_conditional)
-                    && direct_target == Some(value.max(0) as u64);
-                if is_control_target && value >= 0 {
+                    && direct_target == Some(value as u64);
+                if is_control_target {
                     Operand::Label(value as u64)
                 } else if value < 0 {
                     Operand::ImmediateSigned(value)

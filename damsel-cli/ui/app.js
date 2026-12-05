@@ -100,6 +100,12 @@ const state = {
   lastRunClickCount: null,
   // The File behind `imageId`, kept so that it can be loaded again.
   file: null,
+  // The path the server opened `imageId` from, for an image opened by path
+  // (`openByPath`); null for an upload. The image is opened again from it.
+  openedPath: null,
+  // The files opened by path, newest first; see `recordRecentFile`. They
+  // belong to no file: `forgetImage` leaves them.
+  recentFiles: [],
   // The last places of this file, newest first.
   recent: [],
   // A place to open once an image is loaded, as `{ address, fileName }`:
@@ -121,6 +127,12 @@ const elements = !inPage ? {} : {
   body: document.body,
   dropzone: document.getElementById("dropzone"),
   fileInput: document.getElementById("file-input"),
+  openPathForm: document.getElementById("open-path-form"),
+  openPathInput: document.getElementById("open-path-input"),
+  openPathButton: document.getElementById("open-path-button"),
+  openPathError: document.getElementById("open-path-error"),
+  recentFiles: document.getElementById("recent-files"),
+  recentFilesList: document.getElementById("recent-files-list"),
   fileSummary: document.getElementById("file-summary"),
   banner: document.getElementById("banner"),
   sectionSelect: document.getElementById("section-select"),
@@ -265,6 +277,66 @@ function setBanner(message, tone = "error") {
   elements.banner.hidden = false;
   elements.banner.textContent = message;
   elements.banner.dataset.tone = tone;
+}
+
+// Tells why a path was not opened, next to the field; "" clears it.
+function showOpenError(text) {
+  elements.openPathError.textContent = text;
+  elements.openPathError.hidden = text === "";
+  if (text === "") {
+    elements.openPathInput.removeAttribute("aria-invalid");
+  } else {
+    elements.openPathInput.setAttribute("aria-invalid", "true");
+    // The dock floats at the end of the page; the user may have scrolled.
+    elements.openPathForm.scrollIntoView({ block: "nearest" });
+  }
+}
+
+// The files opened by path, to open again with a click. The text is set as
+// text: a path is the user's, and the page never builds markup from it.
+function renderRecentFiles() {
+  elements.recentFiles.hidden = state.recentFiles.length === 0;
+  elements.recentFilesList.replaceChildren(
+    ...state.recentFiles.map((file) => {
+      const open = document.createElement("button");
+      open.type = "button";
+      open.className = "recent-file-open";
+      open.title = file.path;
+      const name = document.createElement("span");
+      name.className = "recent-file-name mono";
+      name.textContent = file.name;
+      const folder = document.createElement("span");
+      folder.className = "recent-file-folder";
+      folder.textContent = file.path.slice(0, file.path.length - file.name.length);
+      open.append(name, folder);
+      open.addEventListener("click", () => {
+        elements.openPathInput.value = file.path;
+        openByPath(file.path);
+      });
+      const forget = document.createElement("button");
+      forget.type = "button";
+      forget.className = "recent-file-forget";
+      forget.textContent = "\u00d7";
+      forget.setAttribute("aria-label", `Forget ${file.name}`);
+      forget.title = "Forget this file";
+      forget.addEventListener("click", () => {
+        const index = state.recentFiles.findIndex((other) => other.path === file.path);
+        const next = focusAfterForget(state.recentFiles.length, index);
+        state.recentFiles = forgetRecentFile(state.recentFiles, file.path);
+        saveRecentFiles(pageStorage("localStorage"), state.recentFiles);
+        renderRecentFiles();
+        // The button that had the focus is gone: not the page's body.
+        if (next === null) {
+          elements.openPathInput.focus();
+        } else {
+          elements.recentFilesList.children[next]?.querySelector(".recent-file-open")?.focus();
+        }
+      });
+      const item = document.createElement("li");
+      item.append(open, forget);
+      return item;
+    }),
+  );
 }
 
 function syncWorkbenchState() {
@@ -638,9 +710,66 @@ async function loadImage(file) {
   if (payload === null) {
     return;
   }
+  const unusable = unusableAnswer(payload);
+  if (unusable !== null) {
+    showFailure({ ...unusable, recovery: null });
+    return;
+  }
+  await showLoadedImage(payload, file);
+}
 
+// Opens the file at `text` on the machine of the server, which reads it
+// itself: nothing is uploaded. The answer is the one of an upload, so the
+// image is taken the same way (`showLoadedImage`). A refusal is told next to
+// the field. True once the file is shown.
+async function openByPath(text) {
+  const checked = checkTypedPath(text);
+  if (checked.error !== undefined) {
+    showOpenError(checked.error);
+    elements.openPathInput.focus();
+    return false;
+  }
+  const { path } = checked;
+  showOpenError("");
+  const request = openRequest(path);
+  const payload = await requests.run("uploading", (slot) => {
+    pulseSurface(elements.controlsPane);
+    return exchange(slot, request.url, request.options, {
+      action: "open",
+      path,
+      fileName: pathFileName(path),
+      report: (failure) => showOpenError(openFailureText(failure)),
+    });
+  });
+  if (payload === null) {
+    return false;
+  }
+  // Nothing is recorded or shown for an answer that is no image.
+  const unusable = unusableAnswer(payload);
+  if (unusable !== null) {
+    showOpenError(openFailureText(unusable));
+    return false;
+  }
+  state.recentFiles = recordRecentFile(state.recentFiles, {
+    path: typeof payload.path === "string" ? payload.path : path,
+    time: Date.now(),
+  });
+  saveRecentFiles(pageStorage("localStorage"), state.recentFiles);
+  renderRecentFiles();
+  await showLoadedImage(payload, null);
+  return true;
+}
+
+// Takes the answer of an upload or of an open by path as the image the page
+// shows, and decodes the place that waits or the default section. `file` is
+// the File of an upload, null for a file opened by path.
+async function showLoadedImage(payload, file) {
   // Loading the same file again keeps the section that was selected.
-  const keptSection = file === state.file ? elements.sectionSelect.value : null;
+  const sameFile =
+    file !== null
+      ? file === state.file
+      : typeof payload.path === "string" && payload.path === state.openedPath;
+  const keptSection = sameFile ? elements.sectionSelect.value : null;
   const nameBefore = state.lastFileName;
   state.file = file;
   adoptImage(payload);
@@ -680,6 +809,9 @@ async function loadImage(file) {
 // Drops the loaded image, after the server behind the page changed.
 function forgetImage() {
   state.file = null;
+  state.openedPath = null;
+  showOpenError("");
+  elements.openPathInput.value = "";
   state.imageId = null;
   state.fileName = null;
   state.architecture = null;
@@ -715,6 +847,11 @@ function forgetImage() {
 // Takes an upload answer, or the same data restored after a reload, as the
 // loaded image.
 function adoptImage(image) {
+  // A file that came by path keeps its path; the field shows it, and an
+  // error told for the file before is gone.
+  state.openedPath = typeof image.path === "string" && image.path !== "" ? image.path : null;
+  elements.openPathInput.value = state.openedPath ?? "";
+  showOpenError("");
   state.imageId = image.imageId;
   state.fileName = image.fileName;
   state.lastFileName = image.fileName;
@@ -1087,7 +1224,7 @@ async function runDisasm() {
         },
         body: JSON.stringify(buildDisasmRequest()),
       },
-      { action: "disasm", fileName: state.fileName },
+      { action: "disasm", fileName: state.fileName, path: state.openedPath ?? undefined },
     );
   });
   // An answer that was dropped or replaced while it came (a row of the
@@ -1143,7 +1280,9 @@ async function exchange(request, url, options, context) {
         setBanner(
           context.action === "upload"
             ? "Upload cancelled."
-            : "Decode cancelled. The listing is unchanged.",
+            : context.action === "open"
+              ? "Open cancelled."
+              : "Decode cancelled. The listing is unchanged.",
           "info",
         );
       }
@@ -1152,7 +1291,7 @@ async function exchange(request, url, options, context) {
     // No response, or the connection closed before the response was
     // complete: `status` is still 0.
   }
-  showFailure(describeRequestFailure({ ...context, status, payload }));
+  (context.report ?? showFailure)(describeRequestFailure({ ...context, status, payload }));
   return null;
 }
 
@@ -1180,12 +1319,167 @@ function formatMiB(bytes) {
   return `${Math.ceil((bytes / (1024 * 1024)) * 10) / 10} MiB`;
 }
 
-// What to tell the user about a failed upload ("upload") or decode
-// ("disasm"): what failed, how to fix it, and which recovery to offer
-// ("reload-file", "choose-file" or null). `status` is the HTTP status, or 0
-// when no response arrived; `payload` is the server's error body or null.
-function describeRequestFailure({ action, status, payload = null, fileName, fileSize }) {
+// --- Opening a file by its path. The server reads the file itself, so the
+// page sends the path and no bytes (`POST /api/images/open`).
+
+// What a paste or a drag from a shell leaves around a path: spaces, a line
+// end, a pair of quotes. Quotes that do not make a pair may be in the name.
+function cleanTypedPath(text) {
+  if (typeof text !== "string") {
+    return "";
+  }
+  const path = text.trim();
+  const quote = path[0];
+  if (path.length >= 2 && (quote === '"' || quote === "'") && path.endsWith(quote)) {
+    return path.slice(1, -1);
+  }
+  return path;
+}
+
+// Whether `path` begins at a root: `/`, or a drive or a share on Windows.
+function isAbsolutePath(path) {
+  return typeof path === "string" && /^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(path);
+}
+
+// The text a typed path stands for, as `{ path }`, or the reason it cannot
+// be asked for, as `{ error }`, in words. The server checks the same and
+// more; this answers without a request.
+function checkTypedPath(text) {
+  const path = cleanTypedPath(text);
+  if (path === "") {
+    return { error: "Type or paste the full path of a file." };
+  }
+  if (path.includes("\0")) {
+    return { error: "The path has a NUL character, which no file name has." };
+  }
+  if (!isAbsolutePath(path)) {
+    return {
+      error:
+        "The path must be absolute and start with /. A path that starts with ~ or is relative is not expanded.",
+    };
+  }
+  return { path };
+}
+
+// The last part of a path: the name the file has in the page.
+function pathFileName(path) {
+  if (typeof path !== "string") {
+    return "";
+  }
+  const parts = path.split(/[\\/]/).filter((part) => part !== "");
+  return parts.length === 0 ? path.slice(0, 1) : parts[parts.length - 1];
+}
+
+// The request that opens `path`. It is JSON, which a page of another site
+// cannot send without the browser asking the server first.
+function openRequest(path) {
+  return {
+    url: "/api/images/open",
+    options: {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path }),
+    },
+  };
+}
+
+// The files opened by path: the most the page remembers, and where.
+const RECENT_FILES_LIMIT = 10;
+const RECENT_FILES_KEY = "damsel-recent-files";
+
+// A new list with `entry` (`{ path, time }`) first. A file already listed
+// moves to the front. What is no absolute path is not listed.
+function recordRecentFile(list, entry, cap = RECENT_FILES_LIMIT) {
+  const path = entry?.path;
+  if (!isAbsolutePath(path)) {
+    return list;
+  }
+  const file = {
+    path,
+    name: pathFileName(path),
+    time: Number.isFinite(entry.time) ? entry.time : Date.now(),
+  };
+  return [file, ...list.filter((other) => other.path !== path)].slice(0, cap);
+}
+
+function forgetRecentFile(list, path) {
+  const kept = list.filter((file) => file.path !== path);
+  return kept.length === list.length ? list : kept;
+}
+
+function loadRecentFiles(storage) {
+  const stored = readStored(storage, RECENT_FILES_KEY);
+  if (!Array.isArray(stored)) {
+    return [];
+  }
+  return stored
+    .filter(
+      (file) =>
+        file !== null &&
+        typeof file === "object" &&
+        isAbsolutePath(file.path) &&
+        typeof file.name === "string" &&
+        Number.isFinite(file.time),
+    )
+    .map(({ path, name, time }) => ({ path, name, time }))
+    .slice(0, RECENT_FILES_LIMIT);
+}
+
+function saveRecentFiles(storage, list) {
+  writeStored(storage, RECENT_FILES_KEY, list);
+}
+
+// The text of a refusal beside the field: what failed, then how to fix it.
+function openFailureText(failure) {
+  return failure.fix ? `${failure.message} ${failure.fix}` : failure.message;
+}
+
+// The reason an error answer gives, or "" when it gives none: a missing
+// message, or one that is not text, says nothing.
+function serverReason(payload) {
+  const message = payload?.message;
+  return typeof message === "string" ? message.trim() : "";
+}
+
+// Why the answer to a load (an upload or an open by path) cannot be taken
+// as an image, as `{ message, fix }`, or null when it can. A server of
+// another version, or something else on the port, may answer 200 with
+// anything.
+function unusableAnswer(answer) {
+  if (usableImage(answer)) {
+    return null;
+  }
+  return {
+    message: "The server's answer could not be used: it does not describe a loaded binary.",
+    fix: "Check that the page and `damsel ui` are of the same version, then try again.",
+  };
+}
+
+// Where the focus goes when the entry at `index` of a list of `length`
+// entries is forgotten: the entry that takes its place, else the one before
+// it, else (null) the field.
+function focusAfterForget(length, index) {
+  const left = length - 1;
+  return left <= 0 ? null : Math.min(index, left - 1);
+}
+
+// A server message as a sentence of the page.
+function sentence(text) {
+  return typeof text === "string" && text !== ""
+    ? `${text[0].toUpperCase()}${text.slice(1)}${/[.!?]$/.test(text) ? "" : "."}`
+    : "";
+}
+
+// What to tell the user about a failed upload ("upload"), open by path
+// ("open") or decode ("disasm"): what failed, how to fix it, and which
+// recovery to offer ("reload-file", "reopen-path", "choose-file" or null).
+// `status` is the HTTP status, or 0 when no response arrived; `payload` is
+// the server's error body or null; `path` is the path of a file that was
+// opened by path.
+function describeRequestFailure({ action, status, payload = null, fileName, fileSize, path }) {
   const code = payload?.code;
+  const reason = serverReason(payload);
+  const named = fileName || pathFileName(path);
   if (status === 401) {
     return {
       message: "This page has no valid session token for the server.",
@@ -1194,11 +1488,32 @@ function describeRequestFailure({ action, status, payload = null, fileName, file
     };
   }
   if (code === "image_not_found") {
+    if (path) {
+      return {
+        message: `The server no longer holds ${named}.`,
+        fix: "Open it again by its path.",
+        recovery: "reopen-path",
+      };
+    }
     return {
       message: `The server no longer holds ${fileName || "the loaded binary"}.`,
       fix: "Load the file again; the request is then repeated.",
       recovery: "reload-file",
     };
+  }
+  // A file opened by path that is not the file the server read.
+  if (code === "file_changed") {
+    return {
+      message: `${named || "The file"} changed on disk since it was opened.`,
+      fix: "Open it again.",
+      recovery: path ? "reopen-path" : "choose-file",
+    };
+  }
+  if (action === "open" && status !== 0 && status !== 401) {
+    const opened = describeOpenRefusal(code, reason, path, named);
+    if (opened !== null) {
+      return opened;
+    }
   }
   // The server answers an upload over its limit with a bare `upload_error`.
   // A browser can also see the connection close before any answer. Another
@@ -1233,7 +1548,9 @@ function describeRequestFailure({ action, status, payload = null, fileName, file
     // can load. The other codes carry their cause in the server's message
     // (another architecture, a damaged Mach-O or ELF, an empty file).
     return {
-      message: `Could not load ${fileName || "the file"}: ${payload.message}.`,
+      message: reason
+        ? `Could not load ${fileName || "the file"}: ${reason}.`
+        : `Could not load ${fileName || "the file"}.`,
       fix:
         code === "unsupported_input"
           ? "The web UI loads Mach-O binaries for arm64 or arm64e and ELF64 binaries for arm64 or x86_64. Choose another file."
@@ -1242,10 +1559,70 @@ function describeRequestFailure({ action, status, payload = null, fileName, file
     };
   }
   return {
-    message: code ? `${code}: ${payload.message}` : `Request failed with status ${status}.`,
+    message: code
+      ? reason
+        ? `${code}: ${reason}`
+        : `Request failed with status ${status} (${code}).`
+      : `Request failed with status ${status}.`,
     fix: null,
     recovery: null,
   };
+}
+
+// The words for a refused open by path, or null for a code with none of its
+// own. The refusal of the loader reads as for an upload; no button is
+// offered, as the field to type another path is next to the text.
+function describeOpenRefusal(code, reason, path, named) {
+  switch (code) {
+    case "file_not_found":
+      return {
+        message: `No file at ${path}.`,
+        fix: "Check the path: the server reads it on the machine that runs `damsel ui`.",
+        recovery: null,
+      };
+    case "file_not_regular":
+      return {
+        message: `${path} is not a regular file.`,
+        fix: "Name the binary itself, not a directory, a device or a pipe.",
+        recovery: null,
+      };
+    case "file_unreadable":
+      return {
+        message: `Could not read ${path}.`,
+        fix: reason ? `The server said: ${sentence(reason)}` : "The server gave no reason.",
+        recovery: null,
+      };
+    case "empty_file":
+      return { message: `${path} is empty.`, fix: "Name a file with content.", recovery: null };
+    case "file_too_large":
+      return {
+        message: `${named || "The file"} is too large to open by path.`,
+        fix: sentence(reason) || "Use the command line for a file this large.",
+        recovery: null,
+      };
+    case "invalid_args":
+      return {
+        message: sentence(reason) || "The server did not accept the path.",
+        fix: null,
+        recovery: null,
+      };
+    case "load_error":
+    case "malformed_input":
+    case "unsupported_architecture":
+    case "unsupported_input":
+      return {
+        message: reason
+          ? `Could not load ${named || "the file"}: ${reason}.`
+          : `Could not load ${named || "the file"}.`,
+        fix:
+          code === "unsupported_input"
+            ? "The web UI loads Mach-O binaries for arm64 or arm64e and ELF64 binaries for arm64 or x86_64. Name another file."
+            : "Name another file.",
+        recovery: null,
+      };
+    default:
+      return null;
+  }
 }
 
 // Show a failure in the banner: the message, the fix, and a button for the
@@ -1260,12 +1637,19 @@ function showFailure(failure) {
   }
   if (failure.recovery) {
     const file = failure.recovery === "reload-file" ? state.file : null;
+    const path = failure.recovery === "reopen-path" ? state.openedPath : null;
     const button = document.createElement("button");
     button.type = "button";
     button.className = "banner-action";
-    button.textContent = file ? `Load ${file.name} again` : "Choose file";
+    button.textContent = path
+      ? `Open ${pathFileName(path)} again`
+      : file
+        ? `Load ${file.name} again`
+        : "Choose file";
     button.addEventListener("click", () => {
-      if (file) {
+      if (path) {
+        openByPath(path);
+      } else if (file) {
         loadImage(file);
       } else {
         elements.fileInput.click();
@@ -4361,12 +4745,30 @@ function usableImage(image) {
     image.imageId !== "" &&
     typeof image.fileName === "string" &&
     typeof image.architecture === "string" &&
+    (image.path === undefined || typeof image.path === "string") &&
     Array.isArray(image.sections) &&
     image.sections.every(
       (section) =>
         section !== null && typeof section === "object" && typeof section.name === "string",
     )
   );
+}
+
+// What a tab keeps of its image for a reload: the answer of the server, and
+// the path of a file that was opened by path.
+function sessionImage(source) {
+  const image = {
+    imageId: source.imageId,
+    fileName: source.fileName,
+    architecture: source.architecture,
+    entryPoint: source.entryPoint,
+    sections: source.sections,
+    defaultSection: source.defaultSection,
+  };
+  if (typeof source.openedPath === "string" && source.openedPath !== "") {
+    image.path = source.openedPath;
+  }
+  return image;
 }
 
 // The image this tab had loaded and the place it was at, for a reload.
@@ -4941,8 +5343,18 @@ function installUploadHandlers() {
   });
 }
 
+function installOpenPathHandlers() {
+  elements.openPathForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    openByPath(elements.openPathInput.value);
+  });
+  // An error stays until the text it is about changes.
+  elements.openPathInput.addEventListener("input", () => showOpenError(""));
+}
+
 function installEventHandlers() {
   installUploadHandlers();
+  installOpenPathHandlers();
   document.querySelectorAll('input[name="target-kind"]').forEach((input) => {
     input.addEventListener("change", updateTargetControls);
   });
@@ -10750,14 +11162,7 @@ function persistSession() {
     return;
   }
   saveSession(pageStorage("sessionStorage"), sessionToken, {
-    image: {
-      imageId: state.imageId,
-      fileName: state.fileName,
-      architecture: state.architecture,
-      entryPoint: state.entryPoint,
-      sections: state.sections,
-      defaultSection: state.defaultSection,
-    },
+    image: sessionImage(state),
     location: places.current(),
   });
 }
@@ -12517,6 +12922,8 @@ const places = inPage ? createNavigator(window, openLocation) : null;
 
 if (inPage) {
   installEventHandlers();
+  state.recentFiles = loadRecentFiles(pageStorage("localStorage"));
+  renderRecentFiles();
   applySettings(loadSettings(pageStorage("localStorage")));
   updateTargetControls();
   updateFileSummary();
@@ -12638,6 +13045,19 @@ export {
   bytesFromHexRows,
   targetKindAfterLoad,
   fileReplaced,
+  RECENT_FILES_LIMIT,
+  checkTypedPath,
+  focusAfterForget,
+  openFailureText,
+  unusableAnswer,
+  cleanTypedPath,
+  forgetRecentFile,
+  loadRecentFiles,
+  openRequest,
+  pathFileName,
+  recordRecentFile,
+  saveRecentFiles,
+  sessionImage,
   expandHex,
   copyText,
   createNavigator,

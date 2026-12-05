@@ -28,8 +28,9 @@ unicode-width.workspace = true
 webbrowser.workspace = true
 
 # `lgetxattr`, to tell a directory with an ACL (`observe`): std has no
-# call for extended attributes, and libc is already in the lock file.
-[target.'cfg(target_os = "linux")'.dependencies]
+# call for extended attributes. `O_NONBLOCK`, to open a file by its path
+# without waiting on a pipe (`ui`). libc is already in the lock file.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]

@@ -792,6 +792,149 @@ code,
   line-height: 1.35;
 }
 
+/* The path field next to the file picker (open by path). */
+.open-path.floating-widget {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border-color: var(--border-weak);
+}
+
+.open-path-label {
+  color: var(--text-muted);
+  font-size: 0.64rem;
+  font-weight: 600;
+  letter-spacing: 0.11em;
+}
+
+.open-path-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
+}
+
+.open-path-row input {
+  min-width: 0;
+  min-height: 32px;
+  padding: 0 8px;
+  font-size: 0.8rem;
+}
+
+.open-path-row button {
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-strong);
+  cursor: pointer;
+}
+
+.open-path-row button:hover {
+  background: var(--hover-strong);
+}
+
+.open-path-row button:focus-visible {
+  outline: none;
+  box-shadow: var(--focus);
+}
+
+.open-path-row input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.open-path-error {
+  margin: 0;
+  color: var(--danger);
+  font-size: 0.76rem;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.recent-files summary {
+  color: var(--text-muted);
+  font-size: 0.64rem;
+  font-weight: 600;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.recent-files summary:focus-visible {
+  outline: none;
+  box-shadow: var(--focus);
+}
+
+.recent-files-list {
+  display: grid;
+  gap: 2px;
+  max-height: 9rem;
+  margin: 6px 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.recent-files-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px;
+}
+
+.recent-file-open,
+.recent-file-forget {
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  text-transform: none;
+  letter-spacing: 0;
+  cursor: pointer;
+}
+
+.recent-file-open {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  min-width: 0;
+  padding: 4px 6px;
+  text-align: left;
+  font-size: 0.78rem;
+}
+
+.recent-file-name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-strong);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recent-file-folder {
+  flex: 0 1000 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recent-file-forget {
+  padding: 0 8px;
+  color: var(--text-muted);
+}
+
+.recent-file-open:hover,
+.recent-file-forget:hover {
+  background: var(--interactive-softer);
+}
+
+.recent-file-open:focus-visible,
+.recent-file-forget:focus-visible {
+  outline: none;
+  box-shadow: var(--focus);
+}
+
 .floating-dock .dropzone-copy {
   font-size: 0.76rem;
   color: var(--text-muted);

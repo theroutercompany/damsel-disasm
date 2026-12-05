@@ -4,14 +4,18 @@
 //! One segment at a time, forward, with what is known about the registers
 //! at each point: a register holds a constant, or holds a copy of another
 //! register as it was. A segment is a maximal run of the instructions of a
-//! lifted block that no branch enters: the lifter closes a block only at a
-//! terminator, so a branch target can lie inside one, and what the code
-//! above such a target did does not hold when the branch arrives.
+//! lifted block that no branch or call enters: the lifter closes a block
+//! only at a terminator, so a branch or call target can lie inside one,
+//! and what the code above such a target did does not hold when the
+//! branch or call arrives.
 //!
-//! An entry is the first instruction of a block and every instruction that
+//! An entry is the first instruction of a block, every instruction that
 //! is the target of a terminator of the function (both arms of a
-//! conditional branch). At an entry everything is dropped: no constant,
-//! no copy, no pending removal and no provenance crosses it. When some
+//! conditional branch) and every instruction that a direct call of the
+//! function names (the code there runs with the registers as the caller
+//! left them; a call through a register or memory is taken to go to
+//! another function). At an entry everything is dropped: no constant, no
+//! copy, no pending removal and no provenance crosses it. When some
 //! terminator of the function has targets that are not listed (an
 //! indirect branch: arm64 `br`, x86 `jmp` through a register or memory, a
 //! jump table, or any other `Unknown` terminator) any instruction may be
@@ -198,9 +202,9 @@ fn simplify_block(
     for statement in &block.statements {
         let index = entries.len();
         let mut used = Vec::new();
-        // The first statement of an instruction that a branch enters (or of
-        // any instruction, when the branches are not all listed) starts a
-        // segment; so does the first of the block. A statement with no site
+        // The first statement of an instruction that a branch or a direct
+        // call enters (or of any instruction, when the branches are not all
+        // listed) starts a segment; so does the first of the block. A statement with no site
         // cannot be told from its neighbours: it is an entry itself.
         let site = site_of(statement);
         let starts_segment = (index == 0
