@@ -258,6 +258,41 @@ fn f04_invalid_regex_error_escapes_control_characters_in_text() {
     assert!(message.contains('\u{1b}'), "{message:?}");
 }
 
+#[test]
+fn f04_invalid_name_regex_error_escapes_control_characters_in_text() {
+    let target = analyzed_fixture("f04-invalid-name-hostile");
+    let project = target.to_str().unwrap();
+    let binary = fixture_binary();
+    let pattern = "(\u{1b}x";
+
+    for (command, input) in [
+        ("functions", project),
+        ("strings", project),
+        ("symbols", binary.as_str()),
+    ] {
+        let text = run(&[command, input, "--name", pattern, "--regex"]);
+        assert_eq!(text.status.code(), Some(1), "{command}");
+        let err = String::from_utf8_lossy(&text.stderr);
+        assert!(!err.contains('\u{1b}'), "{command}: {err:?}");
+        assert!(
+            err.contains("invalid regular expression"),
+            "{command}: {err:?}"
+        );
+        assert!(err.contains("\\u{1b}x"), "{command}: {err:?}");
+        assert!(err.contains("unclosed group"), "{command}: {err:?}");
+
+        // JSON carries the text as it is.
+        let json = run(&[
+            "--format", "json", command, input, "--name", pattern, "--regex",
+        ]);
+        assert_eq!(json.status.code(), Some(1), "{command}");
+        assert!(!json.stderr.contains(&0x1b), "{command}: JSON escapes it");
+        let body: Value = serde_json::from_slice(&json.stderr).expect("JSON error");
+        let message = body["data"]["message"].as_str().unwrap();
+        assert!(message.contains('\u{1b}'), "{command}: {message:?}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CLI-F05: -i/--ignore-case and -S/--smart-case
 // ---------------------------------------------------------------------------

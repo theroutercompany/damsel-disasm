@@ -1459,6 +1459,15 @@ fn undo_does_not_combine_with_a_target_or_a_value() {
 }
 
 #[test]
+fn undo_does_not_combine_with_list() {
+    let project = project("undo-list");
+    assert!(annotate(&project, &["--function", MAIN, "--comment", "kept"]).ok());
+    let run = annotate(&project, &["--undo", "--list"]);
+    assert_eq!(run.code, Some(2), "{}", run.err);
+    assert_eq!(listed(&project).len(), 1, "nothing was undone");
+}
+
+#[test]
 fn import_leaves_out_a_rename_to_the_name_the_function_has() {
     let project = project("import-same-name");
     let file = import_file(
