@@ -7,6 +7,9 @@
 //! file loaded. damsel keeps that behaviour. The parser sees a copy in which those
 //! names fail to read: the section-name table is read from a NOBITS section, which
 //! object reads as empty, and each symbol or dynamic section gets link 0 instead.
+//! A reserved e_shstrndx, other than SHN_XINDEX, names a section that object 0.39
+//! read, but object 0.41 refuses it. The copy moves that index into section 0's
+//! link, where object reads an index that does not fit in the header.
 //! The file on disk, and every section offset and size that damsel reports, stay
 //! as they are.
 
@@ -206,8 +209,25 @@ fn unreadable_string_tables(bytes: &[u8]) -> Vec<Edit> {
                 edits.push(Edit::u32(table.entry(0) + SH_TYPE, SHT_NOBITS, big_endian));
             }
         }
+    } else if let Some(index) = reserved_name_index(bytes, &table) {
+        // Object 0.41 refuses a reserved e_shstrndx other than SHN_XINDEX. Object 0.39
+        // read the section at that index, so the index moves into section 0's link,
+        // which object reads for SHN_XINDEX without a range check.
+        edits.push(Edit::u16(E_SHSTRNDX, SHN_XINDEX, big_endian));
+        edits.push(Edit::u32(
+            table.entry(0) + SH_LINK,
+            u32::from(index),
+            big_endian,
+        ));
     }
     edits
+}
+
+/// The reserved index in e_shstrndx, when it is not SHN_XINDEX and a section lies at it.
+fn reserved_name_index(bytes: &[u8], table: &Table) -> Option<u16> {
+    let index = read_u16(bytes, E_SHSTRNDX, table.big_endian);
+    let reserved = u64::from(index) >= SHN_LORESERVE && index != SHN_XINDEX;
+    (reserved && u64::from(index) < table.count).then_some(index)
 }
 
 /// The first NOBITS section, whose data object reads as empty.
@@ -466,6 +486,32 @@ mod tests {
         // With e_shstrndx 0 there is no name table, and object refuses the file as it is.
         let mut bytes = with_section_past_the_end(0);
         set_u16(&mut bytes, E_SHSTRNDX, 0);
+
+        assert!(matches!(tolerate_string_tables(&bytes), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_reserved_name_table_index_moves_into_section_zeros_link() {
+        // 0xff10 headers, so that 0xff05 names a section, empty as it is.
+        let mut bytes = SAMPLE.to_vec();
+        let shoff = read_u64(&bytes, E_SHOFF, false) as usize;
+        bytes.resize(shoff + 0xff10 * SECTION_HEADER_LEN, 0);
+        set_u16(&mut bytes, E_SHNUM, 0xff10);
+        set_u16(&mut bytes, E_SHSTRNDX, 0xff05);
+        let zero = header_of(&bytes, 0);
+
+        let tolerant = tolerate_string_tables(&bytes);
+
+        assert!(matches!(&tolerant, Cow::Owned(_)));
+        assert_eq!(read_u16(&tolerant, E_SHSTRNDX, false), SHN_XINDEX);
+        assert_eq!(read_u32(&tolerant, zero + SH_LINK, false), 0xff05);
+    }
+
+    #[test]
+    fn a_reserved_name_table_index_past_the_last_section_is_left_alone() {
+        // Object refuses this index, as object 0.39 did, because no section lies at it.
+        let mut bytes = SAMPLE.to_vec();
+        set_u16(&mut bytes, E_SHSTRNDX, 0xff05);
 
         assert!(matches!(tolerate_string_tables(&bytes), Cow::Borrowed(_)));
     }
