@@ -21,12 +21,17 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
 }
 
-/// The sample with the named section's `sh_offset` moved past the end of the file.
-fn sample_with_section_past_end(name: &str) -> Vec<u8> {
+/// The sample file, as it is on disk.
+fn read_sample() -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join(SAMPLE);
-    let mut bytes = std::fs::read(path).expect("read the ELF sample fixture");
+    std::fs::read(path).expect("read the ELF sample fixture")
+}
+
+/// The sample with the named section's `sh_offset` moved past the end of the file.
+fn sample_with_section_past_end(name: &str) -> Vec<u8> {
+    let mut bytes = read_sample();
     let shoff = u64_at(&bytes, 0x28) as usize;
     let shnum = u16_at(&bytes, 0x3c) as usize;
     let shstrndx = u16_at(&bytes, 0x3e) as usize;
@@ -161,4 +166,53 @@ fn section_name_table_past_the_end_still_loads_without_a_nobits_section() {
     if let Err(error) = load_bytes(None, bytes) {
         panic!("the file should load without its section names: {error:?}");
     }
+}
+
+/// The sample with its section table extended to 0xff10 headers, the added ones empty.
+fn sample_with_wide_section_table() -> Vec<u8> {
+    let mut bytes = read_sample();
+    let shoff = u64_at(&bytes, 0x28) as usize;
+    bytes.resize(shoff + 0xff10 * 64, 0);
+    bytes[0x3c..0x3e].copy_from_slice(&0xff10u16.to_le_bytes());
+    bytes
+}
+
+/// The name of each section of an ELF file in index order, or None where it fails to read.
+fn section_names(bytes: &[u8]) -> Vec<Option<String>> {
+    let file = object::read::elf::ElfFile64::<object::Endianness>::parse(bytes)
+        .expect("the file should parse");
+    file.sections()
+        .map(|section| section.name().ok().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn a_reserved_name_table_index_reads_the_names_of_the_section_it_names() {
+    // Object 0.39 read the names from the section at e_shstrndx, even when the index is
+    // reserved. Section 0xff05 gets the header of the sample's .shstrtab, so it names
+    // the same bytes, and every name must match the sample's.
+    let mut bytes = sample_with_wide_section_table();
+    let shoff = u64_at(&bytes, 0x28) as usize;
+    let names = u16_at(&bytes, 0x3e) as usize;
+    bytes.copy_within(
+        shoff + names * 64..shoff + (names + 1) * 64,
+        shoff + 0xff05 * 64,
+    );
+    bytes[0x3e..0x40].copy_from_slice(&0xff05u16.to_le_bytes());
+    let expected = section_names(&read_sample());
+
+    if let Err(error) = load_bytes(None, bytes.clone()) {
+        panic!("the file should load: {error:?}");
+    }
+    let copy = tolerate_string_tables(&bytes);
+    let got = section_names(copy.as_ref());
+    assert_eq!(&got[..expected.len()], expected.as_slice());
+}
+
+#[test]
+fn a_reserved_name_table_index_past_the_last_section_is_refused_as_before() {
+    // Object 0.39 refused an index that names no section, and the copy must too.
+    let mut bytes = read_sample();
+    bytes[0x3e..0x40].copy_from_slice(&0xff05u16.to_le_bytes());
+    assert!(load_bytes(None, bytes).is_err());
 }
