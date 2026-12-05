@@ -177,20 +177,23 @@ fn sample_with_wide_section_table() -> Vec<u8> {
     bytes
 }
 
-/// The name of each section of an ELF file in index order, or None where it fails to read.
-fn section_names(bytes: &[u8]) -> Vec<Option<String>> {
-    let file = object::read::elf::ElfFile64::<object::Endianness>::parse(bytes)
-        .expect("the file should parse");
-    file.sections()
-        .map(|section| section.name().ok().map(str::to_owned))
-        .collect()
+/// The names of the sections that the loader kept, in index order.
+fn loaded_section_names(bytes: Vec<u8>) -> Vec<String> {
+    match load_bytes(None, bytes) {
+        Ok(image) => image
+            .sections
+            .into_iter()
+            .map(|section| section.name)
+            .collect(),
+        Err(error) => panic!("the file should load: {error:?}"),
+    }
 }
 
 #[test]
 fn a_reserved_name_table_index_reads_the_names_of_the_section_it_names() {
     // Object 0.39 read the names from the section at e_shstrndx, even when the index is
     // reserved. Section 0xff05 gets the header of the sample's .shstrtab, so it names
-    // the same bytes, and every name must match the sample's.
+    // the same bytes, and the loader must keep the sample's names.
     let mut bytes = sample_with_wide_section_table();
     let shoff = u64_at(&bytes, 0x28) as usize;
     let names = u16_at(&bytes, 0x3e) as usize;
@@ -199,20 +202,35 @@ fn a_reserved_name_table_index_reads_the_names_of_the_section_it_names() {
         shoff + 0xff05 * 64,
     );
     bytes[0x3e..0x40].copy_from_slice(&0xff05u16.to_le_bytes());
-    let expected = section_names(&read_sample());
 
-    if let Err(error) = load_bytes(None, bytes.clone()) {
-        panic!("the file should load: {error:?}");
-    }
-    let copy = tolerate_string_tables(&bytes);
-    let got = section_names(copy.as_ref());
+    let expected = loaded_section_names(read_sample());
+    let got = loaded_section_names(bytes);
+
     assert_eq!(&got[..expected.len()], expected.as_slice());
+}
+
+/// Asserts that the loader refuses `bytes`, with an error that holds `message`.
+fn assert_refused_with(bytes: Vec<u8>, message: &str) {
+    match load_bytes(None, bytes) {
+        Ok(_) => panic!("the file should be refused"),
+        Err(error) => assert!(format!("{error:?}").contains(message), "{error:?}"),
+    }
 }
 
 #[test]
 fn a_reserved_name_table_index_past_the_last_section_is_refused_as_before() {
-    // Object 0.39 refused an index that names no section, and the copy must too.
+    // Object 0.39 refused an index that names no section, with this message.
     let mut bytes = read_sample();
     bytes[0x3e..0x40].copy_from_slice(&0xff05u16.to_le_bytes());
-    assert!(load_bytes(None, bytes).is_err());
+    assert_refused_with(bytes, "Invalid ELF e_shstrndx");
+}
+
+#[test]
+fn an_overflowing_name_table_index_of_zero_is_refused_as_before() {
+    // SHN_XINDEX with section 0's link at 0 names no section. Object 0.39 refused it.
+    let mut bytes = read_sample();
+    let shoff = u64_at(&bytes, 0x28) as usize;
+    bytes[0x3e..0x40].copy_from_slice(&0xffffu16.to_le_bytes());
+    bytes[shoff + 0x28..shoff + 0x2c].copy_from_slice(&0u32.to_le_bytes());
+    assert_refused_with(bytes, "Missing ELF e_shstrndx");
 }
