@@ -21,6 +21,7 @@ use damsel_project::{
     ProjectId, ProjectStore, TypedStore, open_store,
 };
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn repo_root() -> PathBuf {
@@ -42,16 +43,23 @@ impl Drop for Scratch {
     }
 }
 
+/// Tests of one process run in parallel. On the macOS runners the clock has
+/// microsecond resolution, so two tests that start in the same microsecond
+/// with the same fixture would get the same directory; the counter keeps
+/// the names apart.
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn scratch_dir(name: &str) -> Scratch {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
+    let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "damsel-cli-decompile-lookup-{name}-{}-{nanos}",
+        "damsel-cli-decompile-lookup-{name}-{}-{nanos}-{seq}",
         std::process::id()
     ));
-    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    std::fs::create_dir(&dir).expect("create scratch dir");
     Scratch { dir }
 }
 
