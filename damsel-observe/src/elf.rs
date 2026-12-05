@@ -72,8 +72,10 @@ const MAX_CODE_SECTIONS: usize = 4096;
 ///
 /// A file without section headers gives its segments and no symbols.
 pub(crate) fn read_module(bytes: &[u8], index_budget: u64) -> Result<ModuleParts, String> {
-    // Object 0.41 reads string tables while it parses. The parser gets a copy in which
-    // a corrupt one keeps its names unreadable, as it did under object 0.39.
+    // Object 0.41 reads the section names and the symbol tables' names while it
+    // parses, and a dynamic section's names when that section is read. The parser gets
+    // a copy in which a string table past the end of the file keeps its names
+    // unreadable, as it did under object 0.39.
     let tolerant = damsel_elf::tolerate_string_tables(bytes);
     let file =
         ElfFile64::<Endianness>::parse(tolerant.as_ref()).map_err(|error| error.to_string())?;

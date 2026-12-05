@@ -90,8 +90,10 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
         return result;
     }
 
-    // Object 0.41 reads string tables while it parses. The parser gets a copy in which
-    // a corrupt one keeps its names unreadable, as it did under object 0.39.
+    // Object 0.41 reads the section names and the symbol tables' names while it
+    // parses, and a dynamic section's names when that section is read. The parser gets
+    // a copy in which a string table past the end of the file keeps its names
+    // unreadable, as it did under object 0.39.
     let tolerant = crate::string_tables::tolerate_string_tables(bytes.as_slice());
     let file = ElfFile::<Header, _>::parse(tolerant.as_ref())
         .map_err(|e| ElfError::Malformed(e.to_string()))?;

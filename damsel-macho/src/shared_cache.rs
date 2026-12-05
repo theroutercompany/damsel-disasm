@@ -800,7 +800,7 @@ impl SharedCacheSession {
                 let mut seen_edges = BTreeMap::<String, ()>::new();
 
                 for import in crate::dysymtab_symbols::imports_of_file(&object_file)
-                    .map_err(|error| MachoError::MalformedSharedCache(error))?
+                    .map_err(MachoError::MalformedSharedCache)?
                 {
                     let dylib_name = String::from_utf8_lossy(import.library()).into_owned();
                     let symbol_name = String::from_utf8_lossy(import.name()).into_owned();
@@ -911,7 +911,7 @@ impl SharedCacheSession {
             })?;
             let mut dependency_counts = BTreeMap::<String, usize>::new();
             for import in crate::dysymtab_symbols::imports_of_file(&object_file)
-                .map_err(|error| MachoError::MalformedSharedCache(error))?
+                .map_err(MachoError::MalformedSharedCache)?
             {
                 let dylib_name = String::from_utf8_lossy(import.library()).into_owned();
                 *dependency_counts.entry(dylib_name).or_insert(0) += 1;
@@ -962,7 +962,7 @@ impl SharedCacheSession {
                     MachoError::MalformedSharedCache(error.to_string())
                 })?;
                 for export in crate::dysymtab_symbols::exports_of_file(&object_file)
-                    .map_err(|error| MachoError::MalformedSharedCache(error))?
+                    .map_err(MachoError::MalformedSharedCache)?
                 {
                     if String::from_utf8_lossy(export.name()).as_ref() != symbol_name {
                         continue;

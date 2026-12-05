@@ -1,23 +1,36 @@
 //! ELF files whose string tables run past the end of the file.
 //!
-//! Object 0.41 reads two kinds of string table while it parses an ELF file: the
-//! section-name table, and the string table that a symbol table or a dynamic
-//! section links to. Object 0.39 read them lazily, so a table that ran past the
-//! end of the file made only its names unreadable, and the rest of the file
-//! loaded. damsel keeps that behaviour. The parser sees a copy in which those
-//! names fail to read. The file on disk, and every section offset and size that
-//! damsel reports, stay as they are.
+//! Object 0.41 reads the section-name table, and the string tables of symbol
+//! tables, while it parses an ELF file. It reads a dynamic section's string table
+//! when that section is read. Object 0.39 read names lazily, so a table that ran
+//! past the end of the file made only its names unreadable, and the rest of the
+//! file loaded. damsel keeps that behaviour. The parser sees a copy in which those
+//! names fail to read: the section-name table is read through section 0, which is
+//! normally empty, and each symbol or dynamic section links to section 0 instead.
+//! The file on disk, and every section offset and size that damsel reports, stay
+//! as they are.
 
 use std::borrow::Cow;
 
 const ELF64_HEADER_LEN: usize = 0x40;
 const SECTION_HEADER_LEN: usize = 0x40;
-const SHT_STRTAB: u32 = 3;
+const E_SHOFF: usize = 0x28;
+const E_SHENTSIZE: usize = 0x3a;
+const E_SHNUM: usize = 0x3c;
+const E_SHSTRNDX: usize = 0x3e;
 const SH_TYPE: usize = 0x04;
 const SH_OFFSET: usize = 0x18;
 const SH_SIZE: usize = 0x20;
 const SH_LINK: usize = 0x28;
-const SHN_XINDEX: u64 = 0xffff;
+const SHT_SYMTAB: u32 = 2;
+const SHT_STRTAB: u32 = 3;
+const SHT_DYNAMIC: u32 = 6;
+const SHT_DYNSYM: u32 = 11;
+const SHN_XINDEX: u16 = 0xffff;
+
+/// The section types whose link names the string table that object reads their
+/// names from. A relocation section's link is a symbol table, so it is not one.
+const NAME_READERS: [u32; 3] = [SHT_SYMTAB, SHT_DYNSYM, SHT_DYNAMIC];
 
 /// Returns `bytes`, or a copy of them in which the names of each string table past
 /// the end of the file fail to read. A copy is made only when a table needs one,
@@ -41,7 +54,7 @@ struct Edit {
 }
 
 impl Edit {
-    fn u32(at: usize, value: u32, big_endian: bool) -> Edit {
+    fn u16(at: usize, value: u16, big_endian: bool) -> Edit {
         let bytes = if big_endian {
             value.to_be_bytes()
         } else {
@@ -53,7 +66,7 @@ impl Edit {
         }
     }
 
-    fn u64(at: usize, value: u64, big_endian: bool) -> Edit {
+    fn u32(at: usize, value: u32, big_endian: bool) -> Edit {
         let bytes = if big_endian {
             value.to_be_bytes()
         } else {
@@ -85,11 +98,22 @@ impl Table {
             2 => true,
             _ => return None,
         };
-        let entry_len = read_u16(bytes, 0x3a, big_endian);
+        let offset = read_u64(bytes, E_SHOFF, big_endian);
+        let mut count = u64::from(read_u16(bytes, E_SHNUM, big_endian));
+        if count == 0 && offset != 0 {
+            // e_shnum is 0 when the count does not fit in it. Object then takes the
+            // count from the size of section 0, so the table is read the same way.
+            let zero_end = offset.checked_add(SECTION_HEADER_LEN as u64)?;
+            if zero_end > bytes.len() as u64 {
+                return None;
+            }
+            count = read_u64(bytes, offset as usize + SH_SIZE, big_endian);
+        }
+        let entry_len = read_u16(bytes, E_SHENTSIZE, big_endian);
         let mut table = Table {
-            offset: read_u64(bytes, 0x28, big_endian),
-            count: u64::from(read_u16(bytes, 0x3c, big_endian)),
-            name_index: u64::from(read_u16(bytes, 0x3e, big_endian)),
+            offset,
+            count,
+            name_index: u64::from(read_u16(bytes, E_SHSTRNDX, big_endian)),
             big_endian,
         };
         let length = table.count.checked_mul(SECTION_HEADER_LEN as u64)?;
@@ -100,7 +124,7 @@ impl Table {
         {
             return None;
         }
-        if table.name_index == SHN_XINDEX {
+        if table.name_index == u64::from(SHN_XINDEX) {
             // The index overflows e_shstrndx. Object reads it from section 0's link.
             table.name_index = u64::from(read_u32(bytes, table.entry(0) + SH_LINK, big_endian));
         }
@@ -123,7 +147,8 @@ fn unreadable_string_tables(bytes: &[u8]) -> Vec<Edit> {
     let len = bytes.len() as u64;
     let big_endian = table.big_endian;
     let mut edits = Vec::new();
-    let mut symbol_strtabs = Vec::new();
+    let mut unreadable_strtabs = Vec::new();
+    let mut name_table_past_end = false;
     for index in 0..table.count {
         let header = table.entry(index);
         let offset = read_u64(bytes, header + SH_OFFSET, big_endian);
@@ -136,27 +161,35 @@ fn unreadable_string_tables(bytes: &[u8]) -> Vec<Edit> {
             continue;
         }
         if index == table.name_index {
-            // Object reads the section-name table through its offset and size, so
-            // the table moves to an empty range at the end of the file. Every name
-            // then fails to read, as it did under object 0.39.
-            edits.push(Edit::u64(header + SH_OFFSET, len, big_endian));
-            edits.push(Edit::u64(header + SH_SIZE, 0, big_endian));
-        } else if read_u32(bytes, header + SH_TYPE, big_endian) == SHT_STRTAB {
-            symbol_strtabs.push(index);
+            name_table_past_end = true;
+        }
+        if read_u32(bytes, header + SH_TYPE, big_endian) == SHT_STRTAB {
+            unreadable_strtabs.push(index);
         }
     }
-    // Object reads a symbol table's names through the table's link, and an error
-    // in that link fails the whole symbol table. Link 0 gives an empty string table
-    // instead, so the names fail to read and the symbols still load. The section
-    // keeps the offset and size that damsel reports.
-    if !symbol_strtabs.is_empty() {
+    // Object reads a symbol or dynamic table's names through its link, and an error
+    // in that link fails the whole table. Link 0 gives an empty string table instead,
+    // so the names fail to read and the table still loads. Other sections keep their
+    // links, because object reads a relocation section's link as a symbol table index.
+    if !unreadable_strtabs.is_empty() {
         for index in 0..table.count {
             let header = table.entry(index);
+            if !NAME_READERS.contains(&read_u32(bytes, header + SH_TYPE, big_endian)) {
+                continue;
+            }
             let link = u64::from(read_u32(bytes, header + SH_LINK, big_endian));
-            if symbol_strtabs.contains(&link) {
+            if unreadable_strtabs.contains(&link) {
                 edits.push(Edit::u32(header + SH_LINK, 0, big_endian));
             }
         }
+    }
+    // Object reads the section-name table at e_shstrndx, or at section 0's link when
+    // e_shstrndx is SHN_XINDEX. Point it at section 0 with link 0, so the names come
+    // from section 0, which is normally empty. The name table keeps its offset and
+    // size, so its section keeps the executable range that damsel reports.
+    if name_table_past_end {
+        edits.push(Edit::u16(E_SHSTRNDX, SHN_XINDEX, big_endian));
+        edits.push(Edit::u32(table.entry(0) + SH_LINK, 0, big_endian));
     }
     edits
 }
@@ -200,16 +233,10 @@ mod tests {
     const SYMTAB: usize = 6;
     const SHSTRTAB: usize = 7;
     const STRTAB: usize = 8;
-    // Header fields and section types that the tests change.
-    const E_SHNUM: usize = 0x3c;
-    const E_SHSTRNDX: usize = 0x3e;
-    const SHT_SYMTAB: u32 = 2;
     const SHT_RELA: u32 = 4;
-    const SHT_DYNAMIC: u32 = 6;
-    const SHT_DYNSYM: u32 = 11;
 
     fn header_of(bytes: &[u8], index: usize) -> usize {
-        read_u64(bytes, 0x28, false) as usize + index * SECTION_HEADER_LEN
+        read_u64(bytes, E_SHOFF, false) as usize + index * SECTION_HEADER_LEN
     }
 
     fn set_u16(bytes: &mut [u8], at: usize, value: u16) {
@@ -307,7 +334,7 @@ mod tests {
         assert_eq!(read_u64(&tolerant, shstrtab + SH_OFFSET, false), past_end);
         assert_eq!(read_u64(&tolerant, shstrtab + SH_SIZE, false), size);
         // Object reads the names through section 0, whose link is 0: an empty table.
-        assert_eq!(read_u16(&tolerant, E_SHSTRNDX, false), SHN_XINDEX as u16);
+        assert_eq!(read_u16(&tolerant, E_SHSTRNDX, false), SHN_XINDEX);
         assert_eq!(read_u32(&tolerant, zero + SH_LINK, false), 0);
     }
 
@@ -318,7 +345,7 @@ mod tests {
         let zero = header_of(&bytes, 0);
         let shstrtab = header_of(&bytes, SHSTRTAB);
         set_u32(&mut bytes, zero + SH_LINK, SHSTRTAB as u32);
-        set_u16(&mut bytes, E_SHSTRNDX, 0xffff);
+        set_u16(&mut bytes, E_SHSTRNDX, SHN_XINDEX);
         let past_end = read_u64(&bytes, shstrtab + SH_OFFSET, false);
         let size = read_u64(&bytes, shstrtab + SH_SIZE, false);
 
@@ -326,7 +353,7 @@ mod tests {
 
         assert_eq!(read_u64(&tolerant, shstrtab + SH_OFFSET, false), past_end);
         assert_eq!(read_u64(&tolerant, shstrtab + SH_SIZE, false), size);
-        assert_eq!(read_u16(&tolerant, E_SHSTRNDX, false), 0xffff);
+        assert_eq!(read_u16(&tolerant, E_SHSTRNDX, false), SHN_XINDEX);
         assert_eq!(read_u32(&tolerant, zero + SH_LINK, false), 0);
     }
 
