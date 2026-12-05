@@ -6,6 +6,7 @@ public enum DamselPaletteEntry: Equatable, Identifiable, Sendable {
     case workbenchRoute(DamselWorkbenchRoutePaletteResult)
     case bookmark(DamselBookmarkPaletteResult)
     case recentRoute(DamselRecentRoutePaletteResult)
+    case goTo(DamselGoToPaletteResult)
     case symbol(DamselSymbolPaletteResult)
     case basicBlock(DamselBasicBlockPaletteResult)
     case analysisFact(DamselAnalysisFactPaletteResult)
@@ -24,6 +25,8 @@ public enum DamselPaletteEntry: Equatable, Identifiable, Sendable {
             return "bookmark:\(DamselFormat.address(result.id))"
         case .recentRoute(let result):
             return "recent:\(result.id)"
+        case .goTo(let result):
+            return "goto:\(result.id)"
         case .symbol(let result):
             return "symbol:\(result.id)"
         case .basicBlock(let result):
@@ -39,9 +42,12 @@ public enum DamselPaletteEntry: Equatable, Identifiable, Sendable {
         }
     }
 
-    /// False for a disabled command and for a block without an address.
+    /// False for a disabled command, for a block without an address and
+    /// for a go-to row that shows a refusal.
     public var canRun: Bool {
         switch self {
+        case .goTo(let result):
+            return result.address != nil
         case .basicBlock(let result):
             return result.route != nil
         case .command(let result):
@@ -86,11 +92,12 @@ public struct DamselBookmarkPaletteResult: Equatable, Identifiable, Sendable {
 
 public extension DamselCommandPalette {
     /// Every palette row for the query, in the order the palette shows
-    /// them: address, route, bookmarks, recent routes, symbols, blocks,
+    /// them: address, route, bookmarks, recent routes, go to, symbols, blocks,
     /// analysis facts, instructions, sections, commands.
     ///
     /// A query that starts with `:bm` lists bookmarks only. `symbols`
     /// are the names the server answered for the query (MAC-F02).
+    /// `goTo` is the answer of the resolve route for the query (issue 432).
     /// `commands` are the commands with the shortcuts of the keymap
     /// (MAC-F22).
     static func entries(
@@ -102,6 +109,7 @@ public extension DamselCommandPalette {
         basicBlocks: [BasicBlockSummary]? = nil,
         bookmarks: [Bookmark] = [],
         symbols: [String] = [],
+        goTo: DamselGoToPaletteResult? = nil,
         commands: [DamselCommandDescriptor] = DamselCommandRegistry.all,
         availability: (DamselCommandID) -> DamselCommandAvailability
     ) -> [DamselPaletteEntry] {
@@ -117,6 +125,9 @@ public extension DamselCommandPalette {
         }
         entries += bookmarkResults(matching: query, bookmarks: bookmarks).map(DamselPaletteEntry.bookmark)
         entries += recentRouteResults(matching: query, routes: recentRoutes).map(DamselPaletteEntry.recentRoute)
+        if let goTo {
+            entries.append(.goTo(goTo))
+        }
         entries += symbolResults(matching: query, symbols: symbols).map(DamselPaletteEntry.symbol)
         entries += basicBlockResults(matching: query, blocks: basicBlocks ?? analysis?.basicBlocks ?? [])
             .map(DamselPaletteEntry.basicBlock)
