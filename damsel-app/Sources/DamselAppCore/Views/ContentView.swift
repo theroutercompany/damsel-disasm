@@ -228,6 +228,10 @@ public struct ContentView: View {
             copySelectedInstruction(.row)
         case .copySelectedRoute:
             copySelectedInstruction(.route)
+        case .copyBytes:
+            copySelectedInstruction(.bytes)
+        case .copyBytesAsCArray:
+            copySelectedInstruction(.bytesAsCArray)
         case .copyDiagnostics:
             copyToPasteboard(store.diagnosticsReport)
         case .followTarget:

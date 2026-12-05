@@ -487,6 +487,14 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         copySelectedInstruction(.route)
     }
 
+    @objc private func copySelectedBytes(_ sender: Any?) {
+        copySelectedInstruction(.bytes)
+    }
+
+    @objc private func copySelectedBytesAsCArray(_ sender: Any?) {
+        copySelectedInstruction(.bytesAsCArray)
+    }
+
     @objc private func showAboutPanel(_ sender: Any?) {
         NSApp.orderFrontStandardAboutPanel(sender)
     }
@@ -667,6 +675,8 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(commandMenuItem(.copySelectedInstruction, action: #selector(copySelectedInstructionText(_:))))
         menu.addItem(commandMenuItem(.copySelectedRow, action: #selector(copySelectedInstructionRow(_:))))
         menu.addItem(commandMenuItem(.copySelectedRoute, action: #selector(copySelectedRoute(_:))))
+        menu.addItem(commandMenuItem(.copyBytes, action: #selector(copySelectedBytes(_:))))
+        menu.addItem(commandMenuItem(.copyBytesAsCArray, action: #selector(copySelectedBytesAsCArray(_:))))
         menu.addItem(.separator())
         menu.addItem(commandMenuItem(.renameFunction, action: #selector(renameFunction(_:))))
         menu.addItem(commandMenuItem(.editFunctionComment, action: #selector(editFunctionComment(_:))))

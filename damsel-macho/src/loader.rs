@@ -1,3 +1,4 @@
+use crate::bind::{BindRecord, read_binds, validate_dyld_info_ranges};
 use crate::dyld::{DyldAnalysis, FLAT_LOOKUP_DYLIB, collect_dyld_metadata, detect_platform};
 use crate::errors::{MachoError, Result};
 use crate::objc::collect_objc_metadata;
@@ -20,7 +21,8 @@ use object::{
     Object, ObjectSection, ObjectSegment, ObjectSymbol, RelocationTarget, SectionFlags,
     SymbolFlags, SymbolIndex,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -92,11 +94,27 @@ fn load_from_source(
     let segments = collect_segments(&object_file, slice_len);
     let sections = collect_sections(&object_file, slice_len, &segments);
     let symbols = collect_symbols(&object_file);
-    let mut imports = collect_imports(&object_file, &goblin_mach)?;
+    // The dyld info ranges are checked before anything reads them, and the
+    // bind streams are read once, here, with their own bounds.
+    validate_dyld_info_ranges(slice_bytes, &goblin_mach.load_commands)?;
+    let binds = read_binds(
+        slice_bytes,
+        &goblin_mach.load_commands,
+        &goblin_mach.libs,
+        &goblin_mach.segments,
+        if goblin_mach.is_64 { 8 } else { 4 },
+    )?;
+    let mut imports = collect_imports(&object_file, &goblin_mach, &binds)?;
     let relocations = collect_relocations(&object_file)?;
     let objc = collect_objc_metadata(slice_bytes, &sections, &symbols);
     let mut dyld = collect_dyld_metadata(&goblin_mach, slice_bytes, &segments)?;
-    augment_dysymtab_bindings_and_stubs(slice_bytes, &goblin_mach, &imports, &mut dyld.metadata)?;
+    augment_dysymtab_bindings_and_stubs(
+        slice_bytes,
+        &goblin_mach,
+        &binds,
+        &imports,
+        &mut dyld.metadata,
+    )?;
     merge_import_hints(&mut imports, &dyld);
     let platform = detect_platform(&goblin_mach.load_commands)
         .as_deref()
@@ -730,6 +748,7 @@ fn map_symbol_kind(kind: object::SymbolKind) -> SymbolKind {
 fn collect_imports<'a>(
     file: &object::File<'a, &'a [u8]>,
     macho: &goblin::mach::MachO<'_>,
+    binds: &[BindRecord<'_>],
 ) -> Result<Vec<Import>> {
     // An import without a library ordinal: in a linked flat-namespace
     // image (`MH_DYLDLINK` without `MH_TWOLEVEL`) it names no library, so
@@ -743,23 +762,29 @@ fn collect_imports<'a>(
     } else {
         macho.libs.iter().skip(1).next().copied().unwrap_or("")
     };
-    let mut imports = BTreeMap::<(String, String, Option<u64>), Import>::new();
+    // Keyed by (library, name, address). The keys of the binds borrow from
+    // the records, so a repeat that binds a million slots of one symbol
+    // copies the names once per import it keeps, not once more per key.
+    let mut imports = BTreeMap::<(Cow<str>, Cow<str>, Option<u64>), Import>::new();
+    // The (library, name) pairs that have a slot, built once.
+    let mut resolved = HashSet::<(&str, &str)>::new();
 
-    for import in macho.imports().map_err(|error| {
-        MachoError::MalformedDyldPayload(format!("import table parse error: {error}"))
-    })? {
+    for import in binds {
+        if import.address.is_some() {
+            resolved.insert((import.dylib, import.name));
+        }
         let key = (
-            import.dylib.to_string(),
-            import.name.to_string(),
-            Some(import.address),
+            Cow::Borrowed(import.dylib),
+            Cow::Borrowed(import.name),
+            import.address,
         );
         imports.insert(
             key,
             Import {
                 name: import.name.to_string(),
                 dylib: import.dylib.to_string(),
-                address: Some(import.address),
-                offset: Some(import.offset as u64),
+                address: import.address,
+                offset: import.offset,
                 addend: import.addend,
                 is_lazy: import.is_lazy,
                 is_weak: import.is_weak,
@@ -771,41 +796,34 @@ fn collect_imports<'a>(
         MachoError::MalformedDyldPayload(format!("import table parse error: {error}"))
     })? {
         let dylib = if import.library().is_empty() {
-            dylib_fallback.to_string()
+            Cow::Borrowed(dylib_fallback)
         } else {
-            String::from_utf8_lossy(import.library()).into_owned()
+            String::from_utf8_lossy(import.library())
         };
-        let name = String::from_utf8_lossy(import.name()).into_owned();
-        let has_resolved =
-            imports
-                .keys()
-                .any(|(candidate_dylib, candidate_name, candidate_address)| {
-                    candidate_dylib == &dylib
-                        && candidate_name == &name
-                        && candidate_address.is_some()
-                });
-        if has_resolved {
+        let name = String::from_utf8_lossy(import.name());
+        if resolved.contains(&(dylib.as_ref(), name.as_ref())) {
             continue;
         }
-        let key = (dylib.clone(), name.clone(), None);
-        imports.entry(key).or_insert(Import {
-            name,
-            dylib,
-            address: None,
-            offset: None,
-            addend: 0,
-            is_lazy: false,
-            is_weak: false,
-        });
+        imports
+            .entry((dylib.clone(), name.clone(), None))
+            .or_insert_with(|| Import {
+                name: name.into_owned(),
+                dylib: dylib.into_owned(),
+                address: None,
+                offset: None,
+                addend: 0,
+                is_lazy: false,
+                is_weak: false,
+            });
     }
 
     let mut imports = imports.into_values().collect::<Vec<_>>();
-    imports.sort_by_key(|import| {
-        (
-            import.address.unwrap_or_default(),
-            import.dylib.clone(),
-            import.name.clone(),
-        )
+    imports.sort_by(|left, right| {
+        (left.address.unwrap_or_default(), &left.dylib, &left.name).cmp(&(
+            right.address.unwrap_or_default(),
+            &right.dylib,
+            &right.name,
+        ))
     });
     Ok(imports)
 }
@@ -844,21 +862,29 @@ fn merge_import_hints(imports: &mut Vec<Import>, dyld: &DyldAnalysis) {
         });
     }
 
-    let mut resolved_names = BTreeSet::new();
-    for import in imports.iter().filter(|import| import.address.is_some()) {
-        resolved_names.insert((import.dylib.clone(), import.name.clone()));
-    }
-    imports.retain(|import| {
-        import.address.is_some()
-            || !resolved_names.contains(&(import.dylib.clone(), import.name.clone()))
-    });
+    let keep = {
+        let resolved_names = imports
+            .iter()
+            .filter(|import| import.address.is_some())
+            .map(|import| (import.dylib.as_str(), import.name.as_str()))
+            .collect::<HashSet<_>>();
+        imports
+            .iter()
+            .map(|import| {
+                import.address.is_some()
+                    || !resolved_names.contains(&(import.dylib.as_str(), import.name.as_str()))
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut keep = keep.into_iter();
+    imports.retain(|_| keep.next().unwrap_or(true));
 
-    imports.sort_by_key(|import| {
-        (
-            import.address.unwrap_or_default(),
-            import.dylib.clone(),
-            import.name.clone(),
-        )
+    imports.sort_by(|left, right| {
+        (left.address.unwrap_or_default(), &left.dylib, &left.name).cmp(&(
+            right.address.unwrap_or_default(),
+            &right.dylib,
+            &right.name,
+        ))
     });
     imports.dedup_by(|left, right| {
         left.address == right.address && left.dylib == right.dylib && left.name == right.name
@@ -868,6 +894,7 @@ fn merge_import_hints(imports: &mut Vec<Import>, dyld: &DyldAnalysis) {
 fn augment_dysymtab_bindings_and_stubs(
     bytes: &[u8],
     macho: &goblin::mach::MachO<'_>,
+    binds: &[BindRecord<'_>],
     imports: &[Import],
     dyld: &mut DyldMetadata,
 ) -> Result<()> {
@@ -902,22 +929,18 @@ fn augment_dysymtab_bindings_and_stubs(
             acc
         },
     );
-    let lazy_bindings_by_sequence = macho
-        .imports()
-        .map_err(|error| {
-            MachoError::MalformedDyldPayload(format!("import table parse error: {error}"))
-        })?
-        .into_iter()
+    let lazy_bindings_by_sequence = binds
+        .iter()
         .filter(|import| import.is_lazy)
-        .map(|import| {
-            (
+        .filter_map(|import| {
+            Some((
                 u32::try_from(import.start_of_sequence_offset).unwrap_or(u32::MAX),
                 LazyBindMetadata {
-                    address: import.address,
-                    name: import.name.to_string(),
-                    dylib: import.dylib.to_string(),
+                    address: import.address?,
+                    name: import.name,
+                    dylib: import.dylib,
                 },
-            )
+            ))
         })
         .collect::<BTreeMap<_, _>>();
     let indirect_symbol_metadata = build_indirect_symbol_metadata(macho);
@@ -1165,7 +1188,7 @@ fn stub_kind_rank(kind: &StubKind) -> u8 {
 
 fn populate_stub_helpers(
     macho_file: &MachOFile64<'_, object::Endianness>,
-    lazy_bindings_by_sequence: &BTreeMap<u32, LazyBindMetadata>,
+    lazy_bindings_by_sequence: &BTreeMap<u32, LazyBindMetadata<'_>>,
     dyld: &mut DyldMetadata,
 ) -> Result<()> {
     let Some(helper_section) = macho_file
@@ -1234,8 +1257,8 @@ fn populate_stub_helpers(
             pointer_address: stub.pointer_address,
             pointer_section: stub.pointer_section.clone(),
             binding_ordinal: stub.binding_ordinal,
-            dylib: Some(lazy_binding.dylib.clone()),
-            name: Some(lazy_binding.name.clone()),
+            dylib: Some(lazy_binding.dylib.to_string()),
+            name: Some(lazy_binding.name.to_string()),
         });
     }
 
@@ -1364,10 +1387,10 @@ fn select_pointer_slot_for_stub<'a>(
 }
 
 #[derive(Debug, Clone)]
-struct LazyBindMetadata {
+struct LazyBindMetadata<'a> {
     address: u64,
-    name: String,
-    dylib: String,
+    name: &'a str,
+    dylib: &'a str,
 }
 
 #[derive(Debug, Clone, Copy)]
