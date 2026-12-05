@@ -3,7 +3,7 @@
 //! lost and the rest of the file loaded. Object 0.41 reads them while it
 //! parses the file, so the loader has to hide the bad header from it.
 
-use damsel_elf::load_bytes;
+use damsel_elf::{load_bytes, tolerate_string_tables};
 use std::path::PathBuf;
 
 const SAMPLE: &str = "fixtures/bin/elf-x86_64-sample";
@@ -75,5 +75,39 @@ fn section_name_table_past_the_end_still_loads_when_its_index_overflows() {
     shstrndx_overflow(&mut bytes);
     if let Err(error) = load_bytes(None, bytes) {
         panic!("the file should load without its section names: {error:?}");
+    }
+}
+
+#[test]
+fn relocation_section_linked_to_a_string_table_past_the_end_still_loads() {
+    // With no symbol table, object checks a relocation section's sh_info only when
+    // its link matches the symbol table's index (0 here). The link to .strtab (8)
+    // must stay as it is.
+    let mut bytes = sample_with_section_past_end(".strtab");
+    let shoff = u64_at(&bytes, 0x28) as usize;
+    let header = |index: usize| shoff + index * 64;
+    // .symtab (6) becomes a PROGBITS section.
+    bytes[header(6) + 0x04..header(6) + 0x08].copy_from_slice(&1u32.to_le_bytes());
+    // .comment (5) becomes a RELA section linked to .strtab, with sh_info 200.
+    bytes[header(5) + 0x04..header(5) + 0x08].copy_from_slice(&4u32.to_le_bytes());
+    bytes[header(5) + 0x28..header(5) + 0x2c].copy_from_slice(&8u32.to_le_bytes());
+    bytes[header(5) + 0x2c..header(5) + 0x30].copy_from_slice(&200u32.to_le_bytes());
+    if let Err(error) = load_bytes(None, bytes) {
+        panic!("the file should load without its names: {error:?}");
+    }
+}
+
+#[test]
+fn section_count_in_section_zero_still_parses_for_the_observer() {
+    // The observer parses the file itself. With e_shnum 0, object reads the section
+    // count from section 0's size, so the copy must keep that count readable.
+    let mut bytes = sample_with_section_past_end(".strtab");
+    let shoff = u64_at(&bytes, 0x28) as usize;
+    let count = u64::from(u16_at(&bytes, 0x3c));
+    bytes[shoff + 0x20..shoff + 0x28].copy_from_slice(&count.to_le_bytes());
+    bytes[0x3c..0x3e].copy_from_slice(&0u16.to_le_bytes());
+    let copy = tolerate_string_tables(&bytes);
+    if let Err(error) = object::read::elf::ElfFile64::<object::Endianness>::parse(copy.as_ref()) {
+        panic!("the observer should parse the copy: {error:?}");
     }
 }

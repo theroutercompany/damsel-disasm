@@ -200,9 +200,37 @@ mod tests {
     const SYMTAB: usize = 6;
     const SHSTRTAB: usize = 7;
     const STRTAB: usize = 8;
+    // Header fields and section types that the tests change.
+    const E_SHNUM: usize = 0x3c;
+    const E_SHSTRNDX: usize = 0x3e;
+    const SHT_SYMTAB: u32 = 2;
+    const SHT_RELA: u32 = 4;
+    const SHT_DYNAMIC: u32 = 6;
+    const SHT_DYNSYM: u32 = 11;
 
     fn header_of(bytes: &[u8], index: usize) -> usize {
         read_u64(bytes, 0x28, false) as usize + index * SECTION_HEADER_LEN
+    }
+
+    fn set_u16(bytes: &mut [u8], at: usize, value: u16) {
+        bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn set_u32(bytes: &mut [u8], at: usize, value: u32) {
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn set_u64(bytes: &mut [u8], at: usize, value: u64) {
+        bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// The sample with the section at `index` moved so that its data runs past the end.
+    fn with_section_past_the_end(index: usize) -> Vec<u8> {
+        let mut bytes = SAMPLE.to_vec();
+        let past_end = bytes.len() as u64 + 0x1000;
+        let header = header_of(&bytes, index);
+        set_u64(&mut bytes, header + SH_OFFSET, past_end);
+        bytes
     }
 
     #[test]
@@ -212,14 +240,13 @@ mod tests {
 
     #[test]
     fn a_symbol_string_table_past_the_end_keeps_its_header_and_cuts_its_link() {
-        let mut bytes = SAMPLE.to_vec();
-        let past_end = bytes.len() as u64 + 0x1000;
+        let bytes = with_section_past_the_end(STRTAB);
+        let symtab = header_of(&bytes, SYMTAB);
         let strtab = header_of(&bytes, STRTAB);
-        bytes[strtab + SH_OFFSET..strtab + SH_OFFSET + 8].copy_from_slice(&past_end.to_le_bytes());
+        let past_end = read_u64(&bytes, strtab + SH_OFFSET, false);
 
         let tolerant = tolerate_string_tables(&bytes);
 
-        let symtab = header_of(&bytes, SYMTAB);
         assert!(matches!(&tolerant, Cow::Owned(_)));
         assert_eq!(read_u32(&tolerant, symtab + SH_LINK, false), 0);
         assert_eq!(read_u32(&tolerant, strtab + SH_TYPE, false), SHT_STRTAB);
@@ -227,41 +254,95 @@ mod tests {
     }
 
     #[test]
-    fn a_section_name_table_past_the_end_moves_to_an_empty_range_at_the_end() {
-        let mut bytes = SAMPLE.to_vec();
-        let past_end = bytes.len() as u64 + 0x1000;
-        let shstrtab = header_of(&bytes, SHSTRTAB);
-        bytes[shstrtab + SH_OFFSET..shstrtab + SH_OFFSET + 8]
-            .copy_from_slice(&past_end.to_le_bytes());
+    fn every_table_that_reads_names_through_its_link_loses_the_link() {
+        for section_type in [SHT_SYMTAB, SHT_DYNAMIC, SHT_DYNSYM] {
+            let mut bytes = with_section_past_the_end(STRTAB);
+            let symtab = header_of(&bytes, SYMTAB);
+            set_u32(&mut bytes, symtab + SH_TYPE, section_type);
 
-        let tolerant = tolerate_string_tables(&bytes);
+            let tolerant = tolerate_string_tables(&bytes);
 
-        assert_eq!(
-            read_u64(&tolerant, shstrtab + SH_OFFSET, false),
-            bytes.len() as u64
-        );
-        assert_eq!(read_u64(&tolerant, shstrtab + SH_SIZE, false), 0);
+            assert_eq!(
+                read_u32(&tolerant, symtab + SH_LINK, false),
+                0,
+                "section type {section_type}"
+            );
+        }
     }
 
     #[test]
-    fn a_section_name_table_whose_index_overflows_moves_to_an_empty_range() {
-        // e_shstrndx is SHN_XINDEX, and section 0 holds the index, 7.
-        let mut bytes = SAMPLE.to_vec();
-        let past_end = bytes.len() as u64 + 0x1000;
-        let shstrtab = header_of(&bytes, SHSTRTAB);
-        bytes[shstrtab + SH_OFFSET..shstrtab + SH_OFFSET + 8]
-            .copy_from_slice(&past_end.to_le_bytes());
-        let zero = header_of(&bytes, 0);
-        bytes[zero + SH_LINK..zero + SH_LINK + 4].copy_from_slice(&7u32.to_le_bytes());
-        bytes[0x3e..0x40].copy_from_slice(&0xffffu16.to_le_bytes());
+    fn a_relocation_section_keeps_its_link_to_a_string_table_past_the_end() {
+        let mut bytes = with_section_past_the_end(STRTAB);
+        let symtab = header_of(&bytes, SYMTAB);
+        set_u32(&mut bytes, symtab + SH_TYPE, SHT_RELA);
 
         let tolerant = tolerate_string_tables(&bytes);
 
-        assert_eq!(
-            read_u64(&tolerant, shstrtab + SH_OFFSET, false),
-            bytes.len() as u64
-        );
-        assert_eq!(read_u64(&tolerant, shstrtab + SH_SIZE, false), 0);
-        assert_eq!(read_u32(&tolerant, zero + SH_LINK, false), 7);
+        // Object reads a relocation section's link as a symbol table index, not as names.
+        assert_eq!(read_u32(&tolerant, symtab + SH_LINK, false), STRTAB as u32);
+    }
+
+    #[test]
+    fn a_symbol_table_linked_to_a_name_table_past_the_end_loses_the_link() {
+        let mut bytes = with_section_past_the_end(SHSTRTAB);
+        let symtab = header_of(&bytes, SYMTAB);
+        set_u32(&mut bytes, symtab + SH_LINK, SHSTRTAB as u32);
+
+        let tolerant = tolerate_string_tables(&bytes);
+
+        assert_eq!(read_u32(&tolerant, symtab + SH_LINK, false), 0);
+    }
+
+    #[test]
+    fn a_section_name_table_past_the_end_keeps_its_header_and_is_read_through_section_zero() {
+        let bytes = with_section_past_the_end(SHSTRTAB);
+        let shstrtab = header_of(&bytes, SHSTRTAB);
+        let zero = header_of(&bytes, 0);
+        let past_end = read_u64(&bytes, shstrtab + SH_OFFSET, false);
+        let size = read_u64(&bytes, shstrtab + SH_SIZE, false);
+
+        let tolerant = tolerate_string_tables(&bytes);
+
+        // The section keeps the offset and size that damsel reports.
+        assert_eq!(read_u64(&tolerant, shstrtab + SH_OFFSET, false), past_end);
+        assert_eq!(read_u64(&tolerant, shstrtab + SH_SIZE, false), size);
+        // Object reads the names through section 0, whose link is 0: an empty table.
+        assert_eq!(read_u16(&tolerant, E_SHSTRNDX, false), SHN_XINDEX as u16);
+        assert_eq!(read_u32(&tolerant, zero + SH_LINK, false), 0);
+    }
+
+    #[test]
+    fn an_overflowing_name_table_index_is_read_through_section_zero() {
+        // e_shstrndx is SHN_XINDEX, and section 0's link holds the index, 7.
+        let mut bytes = with_section_past_the_end(SHSTRTAB);
+        let zero = header_of(&bytes, 0);
+        let shstrtab = header_of(&bytes, SHSTRTAB);
+        set_u32(&mut bytes, zero + SH_LINK, SHSTRTAB as u32);
+        set_u16(&mut bytes, E_SHSTRNDX, 0xffff);
+        let past_end = read_u64(&bytes, shstrtab + SH_OFFSET, false);
+        let size = read_u64(&bytes, shstrtab + SH_SIZE, false);
+
+        let tolerant = tolerate_string_tables(&bytes);
+
+        assert_eq!(read_u64(&tolerant, shstrtab + SH_OFFSET, false), past_end);
+        assert_eq!(read_u64(&tolerant, shstrtab + SH_SIZE, false), size);
+        assert_eq!(read_u16(&tolerant, E_SHSTRNDX, false), 0xffff);
+        assert_eq!(read_u32(&tolerant, zero + SH_LINK, false), 0);
+    }
+
+    #[test]
+    fn a_section_count_held_in_section_zero_still_cuts_the_symbol_link() {
+        // e_shnum is 0, and section 0's size holds the count, as object reads it.
+        let mut bytes = with_section_past_the_end(STRTAB);
+        let zero = header_of(&bytes, 0);
+        let count = u64::from(read_u16(&bytes, E_SHNUM, false));
+        set_u64(&mut bytes, zero + SH_SIZE, count);
+        set_u16(&mut bytes, E_SHNUM, 0);
+        let symtab = header_of(&bytes, SYMTAB);
+
+        let tolerant = tolerate_string_tables(&bytes);
+
+        assert!(matches!(&tolerant, Cow::Owned(_)));
+        assert_eq!(read_u32(&tolerant, symtab + SH_LINK, false), 0);
     }
 }
