@@ -42,7 +42,7 @@ GitHub prerelease conventions:
   `--to` template that names a group the pattern lacks is refused (write
   `${1}_x`, not `$1_x`). `--at` refuses an address that no section holds,
   and conflicts with `--list`. `--undo` conflicts with `--at`, `--function`,
-  `--rename`, `--comment` and `--tag`, which it ignored before. An
+  `--rename`, `--comment`, `--tag` and `--list`, which it ignored before. An
   `--import` dry run shows `old -> new` for renames (JSON rows carry
   `previous`); of several renames for one address the last counts; a rename
   to the name the function has is already present and not written; a byte
