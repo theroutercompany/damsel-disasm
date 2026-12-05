@@ -204,12 +204,14 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_entries_keep_their_kind_and_encoding() {
+    fn branch26_keeps_object_0_39_kind_and_encoding() {
+        // The fixture's first entry is a PC-relative BRANCH26. Object 0.39 gave it
+        // a PLT-relative kind with the AArch64 call encoding, and so does this path.
         let file = object::File::parse(OBJECT).unwrap();
         let relocation = first_relocation(&file);
         assert_eq!(
             relocation_kind_and_encoding(&file, &relocation),
-            (relocation.kind(), relocation.encoding())
+            (RelocationKind::PltRelative, RelocationEncoding::AArch64Call)
         );
     }
 
@@ -236,5 +238,49 @@ mod tests {
             relocation_target(&relocation),
             RelocationTarget::Section(SectionIndex(0))
         ));
+    }
+
+    /// The fixture with the value of its first undefined external symbol set to
+    /// `value`. Object 0.41 reads such a symbol as a common symbol, whose value is
+    /// its size. Returns the bytes and the symbol's index.
+    fn with_common_symbol(value: u64) -> (Vec<u8>, usize) {
+        let file = object::File::parse(OBJECT).unwrap();
+        let index = file
+            .symbols()
+            .find(|symbol| symbol.is_undefined() && symbol.is_global())
+            .unwrap()
+            .index()
+            .0;
+        let object::File::MachO64(macho) = &file else {
+            panic!("the fixture is a 64-bit Mach-O file");
+        };
+        let endian = macho.endian();
+        let mut commands = macho
+            .macho_header()
+            .load_commands(endian, OBJECT, 0)
+            .unwrap();
+        let symtab = loop {
+            let command = commands.next().unwrap().expect("the fixture has LC_SYMTAB");
+            if let Some(symtab) = command.symtab().unwrap() {
+                break symtab;
+            }
+        };
+        // A 64-bit symbol table entry is 16 bytes, and its value is at offset 8.
+        let at = symtab.symoff.get(endian) as usize + index * 16 + 8;
+        let mut bytes = OBJECT.to_vec();
+        bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        (bytes, index)
+    }
+
+    #[test]
+    fn common_symbol_keeps_object_0_39_address_undefined_and_global() {
+        let (bytes, index) = with_common_symbol(0x10);
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        let symbol = file.symbol_by_index(object::SymbolIndex(index)).unwrap();
+        // Object 0.41 reports the common symbol at address 0, with its value as size.
+        assert_eq!(symbol.address(), 0);
+        assert_eq!(address(&symbol), 0x10);
+        assert!(is_undefined(&symbol));
+        assert!(is_global(&symbol));
     }
 }
