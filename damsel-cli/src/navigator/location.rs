@@ -165,6 +165,14 @@ impl History {
         self.current.address = address;
     }
 
+    /// Show a row of a list view: its source, the start of its function and
+    /// its address. Nothing is kept for `back`.
+    pub fn show_row(&mut self, source_id: i64, function: Option<u64>, address: u64) {
+        self.current.source_id = source_id;
+        self.current.function = function;
+        self.current.address = address;
+    }
+
     /// Show the current address in another view; nothing is kept for
     /// `back`.
     pub fn switch_view(&mut self, view: ViewKind) {

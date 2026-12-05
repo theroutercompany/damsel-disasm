@@ -408,12 +408,13 @@ fn received<R: ListRow>(
 /// Select the row the place is at, if the window holds it.
 fn select_place_row(state: &mut State, list: ListKind) {
     let address = state.history.current().address;
+    let source_id = state.history.current().source_id;
     match list {
         ListKind::Functions => {
             let key = state
                 .functions
                 .rows()
-                .find(|row| row.address == address)
+                .find(|row| row.address == address && row.source_id == source_id)
                 .map(|row| row.key());
             if key.is_some() {
                 state.functions.selected = key;
@@ -437,8 +438,12 @@ fn select_place_row(state: &mut State, list: ListKind) {
 fn sync_place(state: &mut State, list: ListKind) {
     match list {
         ListKind::Functions => {
-            if let Some(address) = state.functions.selected_row().map(|row| row.address) {
-                state.history.replace_current(Some(address), address);
+            if let Some((source_id, address)) = state
+                .functions
+                .selected_row()
+                .map(|row| (row.source_id, row.address))
+            {
+                state.history.show_row(source_id, Some(address), address);
             }
         }
         ListKind::Strings => {
@@ -725,6 +730,10 @@ fn switch_view(state: &mut State, fx: &mut Vec<Effect>, target: ViewTarget) {
         },
     };
     state.history.switch_view(view);
+    // A list that is still loaded shows the row of the place, as a step back does.
+    if let Some(list) = list_of(view) {
+        select_place_row(state, list);
+    }
     ensure(state, fx);
 }
 
