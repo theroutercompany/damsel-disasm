@@ -25,7 +25,7 @@ pub struct CallGraph {
 
 /// Parse `0x…` keys (hex by contract — fact object keys are hex).
 fn parse_address(key: &str) -> Option<u64> {
-    u64::from_str_radix(key.trim_start_matches("0x"), 16).ok()
+    u64::from_str_radix(key.strip_prefix("0x").unwrap_or(key), 16).ok()
 }
 
 /// Recovered function bounds, for the function that contains an address.
@@ -300,5 +300,17 @@ mod tests {
         let graph = CallGraph::from_facts(&[]);
         assert!(graph.nodes().is_empty());
         assert_eq!(graph.path(1, 2), None);
+    }
+}
+
+#[cfg(test)]
+mod leading_0x_tests {
+    use super::parse_address;
+
+    #[test]
+    fn one_leading_0x_only() {
+        assert_eq!(parse_address("0x1000"), Some(0x1000));
+        assert_eq!(parse_address("1000"), Some(0x1000));
+        assert_eq!(parse_address("0x0x1000"), None);
     }
 }
