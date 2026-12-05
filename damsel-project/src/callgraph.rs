@@ -302,3 +302,15 @@ mod tests {
         assert_eq!(graph.path(1, 2), None);
     }
 }
+
+#[cfg(test)]
+mod leading_0x_tests {
+    use super::parse_address;
+
+    #[test]
+    fn one_leading_0x_only() {
+        assert_eq!(parse_address("0x1000"), Some(0x1000));
+        assert_eq!(parse_address("1000"), Some(0x1000));
+        assert_eq!(parse_address("0x0x1000"), None);
+    }
+}

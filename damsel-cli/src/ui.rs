@@ -323,7 +323,7 @@ fn scanned_xrefs_to(
             if object.kind() != "instruction" {
                 return None;
             }
-            let from = u64::from_str_radix(object.key().trim_start_matches("0x"), 16).ok()?;
+            let from = hex_address(object.key())?;
             let (_, target) = f.payload.split_once("|to=")?;
             let (_, addr) = target.split_once(':')?;
             let target_addr = u64::from_str_radix(addr.strip_prefix("0x")?, 16).ok()?;
@@ -1283,6 +1283,11 @@ fn project_bound(project_id: &str, start: u64) -> Result<Option<(u64, Option<u64
     bound_and_next_start(&lookup, &bounds, start)
 }
 
+/// One leading `0x` and hex digits, as the navigation index reads an address.
+fn hex_address(text: &str) -> Option<u64> {
+    u64::from_str_radix(text.trim_start_matches("0x"), 16).ok()
+}
+
 /// The stored bounds of a project's functions: the exclusive end by start
 /// (`0xSTART-0xEND|stop=..`). An empty or reversed range is no bound.
 /// Reads the `function_bound` facts only.
@@ -1291,7 +1296,7 @@ fn stored_bounds(
 ) -> Result<std::collections::BTreeMap<u64, u64>, ApiError> {
     let facts = damsel_project::ProjectStore::facts_of_kinds(store, &["function_bound"])
         .map_err(store_failure)?;
-    let hex = |text: &str| u64::from_str_radix(text.trim_start_matches("0x"), 16).ok();
+    let hex = hex_address;
     let mut bounds = std::collections::BTreeMap::new();
     for fact in &facts {
         let bound = || {
@@ -3899,5 +3904,17 @@ fn optional_u64_from_json(value: serde_json::Value) -> Result<Option<u64>, Strin
         other => Err(format!(
             "expected an unsigned integer or integer string, got {other}"
         )),
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::hex_address;
+
+    #[test]
+    fn one_leading_0x_only() {
+        assert_eq!(hex_address("0x1000"), Some(0x1000));
+        assert_eq!(hex_address("1000"), Some(0x1000));
+        assert_eq!(hex_address("0x0x1000"), None);
     }
 }

@@ -46,14 +46,14 @@ pub fn lifted_functions(
         let Some(object) = &fact.object_id else {
             continue;
         };
-        let Ok(address) = u64::from_str_radix(object.key().trim_start_matches("0x"), 16) else {
+        let Some(address) = hex_address(object.key()) else {
             continue;
         };
         let Some(start) = fact
             .payload
             .split('-')
             .next()
-            .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+            .and_then(hex_address)
         else {
             continue;
         };
@@ -62,7 +62,7 @@ pub fn lifted_functions(
             .split('-')
             .nth(1)
             .map(|r| r.split('|').next().unwrap_or(""))
-            .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+            .and_then(hex_address)
         else {
             continue;
         };
@@ -114,4 +114,21 @@ pub fn lifted_functions(
 pub fn engine_for(project_dir: &Path) -> Result<TaintEngine, String> {
     let (functions, names) = lifted_functions(project_dir)?;
     Ok(TaintEngine::new(&functions, names))
+}
+
+/// One leading `0x` and hex digits, as the navigation index reads an address.
+fn hex_address(text: &str) -> Option<u64> {
+    u64::from_str_radix(text.trim_start_matches("0x"), 16).ok()
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::hex_address;
+
+    #[test]
+    fn one_leading_0x_only() {
+        assert_eq!(hex_address("0x1000"), Some(0x1000));
+        assert_eq!(hex_address("1000"), Some(0x1000));
+        assert_eq!(hex_address("0x0x1000"), None);
+    }
 }
