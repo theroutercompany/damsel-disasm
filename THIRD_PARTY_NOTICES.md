@@ -15,7 +15,7 @@ This file credits third-party material included in this repository and lists the
 | `punycode.rs` | `lib/Demangling/Punycode.cpp` |
 | `node.rs` | `include/swift/Demangling/DemangleNodes.def`, `include/swift/Demangling/Demangle.h` |
 
-**Upstream project:** the Swift project, https://swift.org
+**Upstream project:** the Swift project, https://swift.org. The snapshot that the port was taken from is the one in `symbolic-demangle` 12.18.3 (see the module docs in `damsel-recon-catalog/src/swift_reader/mod.rs`). The copyright years below are the ones stated in the ported files' headers. They were not checked against that snapshot.
 
 **Copyright:** as stated in the headers of the ported files:
 
