@@ -7,6 +7,21 @@ use crate::annotations::AnnotationKind;
 use crate::store::StoreError;
 use rusqlite::{OptionalExtension, Row, ToSql, params};
 
+/// The condition of a Swift name row: its name starts with `$s` or `_$s`.
+/// The index `nav_name_swift` has this condition, word for word, so that
+/// the planner takes it for a query with the same condition.
+pub(super) const SWIFT_NAME: &str = "(substr(name, 1, 2) = '$s' OR substr(name, 1, 3) = '_$s')";
+
+/// The statement of [`Nav::swift_names`].
+pub(super) fn swift_names_sql() -> String {
+    format!(
+        "SELECT CASE WHEN name = '$s' THEN 0 WHEN substr(name, 1, 2) = '$s' THEN 1 ELSE 2 END
+                AS rank, kind, name, addr, display
+         FROM nav_name WHERE {SWIFT_NAME}
+         ORDER BY rank, kind, name, addr"
+    )
+}
+
 /// One function of the project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NavFunction {
@@ -805,6 +820,26 @@ impl Nav {
         limit: usize,
     ) -> Result<Vec<NameHit>, StoreError> {
         self.search(query, kind, limit, false)
+    }
+
+    /// Every name that starts with `$s` or `_$s` (a Swift name), of every
+    /// kind, ranked against `$s` and ordered as
+    /// [`Nav::search_names_raw`]`("$s", None, ..)` orders them. Reads these
+    /// rows only, by their own index, so the cost follows the number of
+    /// Swift names and not of all names. An index built before that index
+    /// gives the same rows from a scan of the table.
+    pub fn swift_names(&self) -> Result<Vec<NameHit>, StoreError> {
+        let mut statement = self.conn.prepare_cached(&swift_names_sql())?;
+        let rows = statement.query_map([], |r| {
+            Ok(NameHit {
+                rank: r.get::<_, i64>(0)? as u8,
+                kind: NameKind::from_code(r.get(1)?),
+                name: r.get(2)?,
+                address: r.get::<_, Option<i64>>(3)?.map(address_of),
+                display: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     fn search(

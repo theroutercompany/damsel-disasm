@@ -127,10 +127,29 @@ GitHub prerelease conventions:
   JSON of `functions`, `search` and `symbols`, as Swift names are. A
   search matches the readable or the raw form. `--raw-names` keeps the
   raw output byte for byte. A name the demangler does not read, or one
-  over 4096 bytes, keeps its raw name. Readable names in the navigation
-  index are tracked in #371. `inspect` shows the readable form of a C++
-  function name too: a `readable:` line in the text output, and
+  over 4096 bytes, keeps its raw name. `inspect` shows the readable form
+  of a C++ function name too: a `readable:` line in the text output, and
   `display_name` in the JSON.
+- The navigation index stores the readable form of C++ names, made when
+  the index is built (`index`, the rebuild after `analyze`, and the
+  listings, `callgraph` and `observe` when they build it). `search` matches
+  and shows the stored form and makes no C++ name readable per search, so
+  a default `search` costs about what `--raw-names` costs and a query with
+  no match pays nothing for readable names. An index built before this
+  change, or by another version of the C++ reader, is built again by the
+  next command that builds one; the commands that only read it (`resolve`,
+  `at`, `inspect`, `hexdump`, `explain`, `disasm` on a project) leave it as
+  it is. The output of every listing is unchanged.
+- One index build, and one listing command, spend a bounded amount on
+  readable C++ names in all: 1 MiB of text and 1,048,576 steps, plus 1,536
+  bytes and 1,024 steps for every C++ name offered so far. A system LLVM
+  library of 49,626 names needs 6.3 MB and 3.6 million steps, so real
+  binaries stay far below it. Past the budget the remaining names have no
+  readable form (they are shown and found raw), the command still
+  succeeds, and it prints one line on stderr saying so. The index marks
+  each such name, so a later search that shows one of them prints the same
+  line once. The same budget applies to the listings with
+  `DAMSEL_NAV_INDEX=off`.
 - Pseudocode prints an Objective-C message send in bracket form:
   `[x0 title];`, `[x0 setName:x2 age:x3]; /* arguments as integer
   registers */`. It used to print the stub name with two fixed
