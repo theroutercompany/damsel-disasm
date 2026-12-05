@@ -39,6 +39,8 @@ const BUDGET_NOTE: &str =
 
 /// The stored readable form of a C++ name the budget left raw. It is empty,
 /// so it is not the form of any name, and a name with no form stays `NULL`.
+/// An index that stored such a name as `NULL` has an id without the
+/// `stop-marker` token of [`index_id`], so it is built again.
 const STOPPED_FORM: &str = "";
 
 fn note_budget_reached() {
@@ -139,16 +141,18 @@ pub(crate) fn report_listing_renders() {
     }
 }
 
-/// The id of the renderer of the index: the scheme, its version and every
-/// bound and budget constant, so that a change to any of them is a new id
-/// and the next command that builds an index builds it again.
+/// The id of the renderer of the index: the scheme, its version, every bound
+/// and budget constant and the stored form of a stopped name, so that a
+/// change to any of them is a new id and the next command that builds an
+/// index builds it again.
 pub(crate) fn index_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| {
         format!(
             "cpp-readable;scheme=itanium;version={};steps={};depth={};output={};input={};\
              budget-base-steps={BUDGET_BASE_STEPS};budget-steps-per-name={BUDGET_STEPS_PER_NAME};\
-             budget-base-bytes={BUDGET_BASE_BYTES};budget-bytes-per-name={BUDGET_BYTES_PER_NAME}",
+             budget-base-bytes={BUDGET_BASE_BYTES};budget-bytes-per-name={BUDGET_BYTES_PER_NAME};\
+             stop-marker=empty-text",
             itanium::VERSION,
             DEFAULT_LIMITS.steps,
             DEFAULT_LIMITS.depth,
