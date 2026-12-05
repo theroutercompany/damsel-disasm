@@ -1,3 +1,15 @@
+// This source file is part of the Swift.org open source project
+//
+// Copyright (c) 2014 - 2017 Apple Inc. and the Swift project authors
+// Licensed under Apache License v2.0 with Runtime Library Exception
+//
+// See https://swift.org/LICENSE.txt for license information
+// See https://swift.org/CONTRIBUTORS.txt for the list of Swift project authors
+//
+// This file is a Rust port of an upstream file. It is changed from upstream
+// for damsel-disasm. See THIRD_PARTY_NOTICES.md at the repository root and
+// LICENSE-SWIFT.txt in this directory.
+
 //! Port of the Swift demangler's `Demangler.cpp` for the `$s` mangling.
 //!
 //! Derived from the Swift project's demangler (lib/Demangling), Apache License 2.0 with

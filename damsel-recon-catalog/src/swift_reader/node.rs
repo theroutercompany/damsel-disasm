@@ -1,3 +1,16 @@
+// This source file is part of the Swift.org open source project
+//
+// Copyright (c) 2014 - 2017 Apple Inc. and the Swift project authors (DemangleNodes.def)
+// Copyright (c) 2014 - 2019 Apple Inc. and the Swift project authors (Demangle.h)
+// Licensed under Apache License v2.0 with Runtime Library Exception
+//
+// See https://swift.org/LICENSE.txt for license information
+// See https://swift.org/CONTRIBUTORS.txt for the list of Swift project authors
+//
+// This file is a Rust port of upstream files. It is changed from upstream
+// for damsel-disasm. See THIRD_PARTY_NOTICES.md at the repository root and
+// LICENSE-SWIFT.txt in this directory.
+
 //! Node kinds and the arena tree (port of `Node` in the Swift demangler).
 //!
 //! Derived from the Swift project's demangler (lib/Demangling, include/swift/Demangling),

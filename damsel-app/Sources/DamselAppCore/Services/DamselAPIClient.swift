@@ -36,6 +36,10 @@ protocol WorkbenchAPIClient: AnyObject {
     func projectStrings(projectId: String, query: ProjectStringsQuery) async throws -> ProjectStringsResponse
     /// One page of the callers or the callees of a function (issue 402).
     func projectCallgraph(projectId: String, query: ProjectCallsQuery) async throws -> ProjectCallsResponse
+    /// Where an expression is: the address of a name, an address, or either
+    /// with an offset, and the function, segment and section that hold it
+    /// (issue 432).
+    func projectResolve(projectId: String, expr: String) async throws -> ProjectResolution
 }
 
 extension WorkbenchAPIClient {
@@ -108,6 +112,16 @@ extension WorkbenchAPIClient {
     /// A client that knows no callgraph route refuses, as for the
     /// strings route above.
     func projectCallgraph(projectId: String, query: ProjectCallsQuery) async throws -> ProjectCallsResponse {
+        throw DamselClientError.invalidResponse
+    }
+}
+
+// MARK: - Go to a name or an offset (issue 432)
+
+extension WorkbenchAPIClient {
+    /// A client that knows no resolve route refuses, as for the calls
+    /// route above.
+    func projectResolve(projectId: String, expr: String) async throws -> ProjectResolution {
         throw DamselClientError.invalidResponse
     }
 }
@@ -338,6 +352,24 @@ public final class DamselAPIClient {
             throw DamselClientError.invalidURL("project id")
         }
         return "api/projects/\(project)/xrefs?to=\(AddressValue(address).requestString)"
+    }
+
+    public func projectResolve(projectId: String, expr: String) async throws -> ProjectResolution {
+        let url = try apiURL(Self.projectResolvePath(projectId: projectId, expr: expr))
+        return try await send(URLRequest(url: url), as: ProjectResolution.self)
+    }
+
+    /// The path and the query of the resolve route, relative to the server
+    /// URL. The project id is one path segment, as on the functions route.
+    /// The expression is encoded in full: a `+` becomes `%2B`, so the
+    /// server does not read it as a space, and a name can hold spaces and
+    /// brackets.
+    static func projectResolvePath(projectId: String, expr: String) throws -> String {
+        let project = uriComponent(projectId)
+        guard !project.isEmpty else {
+            throw DamselClientError.invalidURL("project id")
+        }
+        return "api/projects/\(project)/resolve?expr=\(uriComponent(expr))"
     }
 
     /// Percent-encodes a value the way `encodeURIComponent` does in the
