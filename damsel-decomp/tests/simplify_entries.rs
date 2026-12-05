@@ -138,3 +138,19 @@ fn an_x86_call_into_the_function_keeps_the_register() {
     let pseudocode = render_pseudocode(&lift_x86_64(&instructions), Some("entered_by_call"));
     assert_line(&pseudocode, 0x200a, "ecx = eax;");
 }
+
+#[test]
+fn an_x86_call_into_an_upper_half_function_keeps_the_register() {
+    // The same code linked in the upper half of the address space, where
+    // a kernel image runs.
+    let start = 0xffff_ffff_8100_0000;
+    let code: Vec<u8> = vec![
+        0xe8, 0x05, 0x00, 0x00, 0x00, // +0x0  call +0xa
+        0xb8, 0x05, 0x00, 0x00, 0x00, // +0x5  mov eax, 0x5
+        0x89, 0xc1, // +0xa  mov ecx, eax
+        0xc3, // +0xc  ret
+    ];
+    let instructions = damsel_core::decode_x86_64(&code, start, None).unwrap();
+    let pseudocode = render_pseudocode(&lift_x86_64(&instructions), Some("entered_by_call"));
+    assert_line(&pseudocode, start + 0xa, "ecx = eax;");
+}

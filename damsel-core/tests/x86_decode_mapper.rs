@@ -97,3 +97,41 @@ fn limit_and_garbage_are_typed() {
         assert_eq!(entry.mnemonic, ".byte");
     }
 }
+
+#[test]
+fn upper_half_direct_targets_are_kept() {
+    // Code linked in the upper half of the address space (a kernel image):
+    // every target below is 0xffffffff8100000a, negative as an i64.
+    let start = 0xffff_ffff_8100_0000u64;
+    let target = start + 0xa;
+    let code: Vec<u8> = vec![
+        0xe8, 0x05, 0x00, 0x00, 0x00, // +0x0  call +0xa
+        0xeb, 0x03, // +0x5  jmp +0xa
+        0x74, 0x01, // +0x7  je +0xa
+        0x90, // +0x9  nop
+        0xc3, // +0xa  ret
+    ];
+    let instructions = decode_x86_64(&code, start, None).expect("decode upper-half code");
+    assert_eq!(instructions.len(), 5);
+    for (index, expected) in [
+        (0, Reference::Call { target }),
+        (1, Reference::Branch { target }),
+        (2, Reference::Branch { target }),
+    ] {
+        let instruction = &instructions[index];
+        assert!(
+            instruction.references.contains(&expected),
+            "{} at {:#x}: expected {expected:?} (target {target:#x}), got {:?}",
+            instruction.mnemonic,
+            instruction.address,
+            instruction.references
+        );
+        assert_eq!(
+            instruction.operands.first(),
+            Some(&Operand::Label(target)),
+            "{} at {:#x}: the target is a label",
+            instruction.mnemonic,
+            instruction.address
+        );
+    }
+}
