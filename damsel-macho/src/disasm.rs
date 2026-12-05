@@ -756,8 +756,8 @@ fn disassemble_impl(
     image: &BinaryImage,
     request: &DisassemblyRequestV2,
 ) -> Result<DisassemblyComputation> {
-    let index = AnnotationIndex::build(image);
-    disassemble_impl_with_index(image, &index, request)
+    let tables = AnnotationTables::build(image);
+    disassemble_impl_with_tables(image, &tables, request)
 }
 
 /// Disassemble with a prebuilt annotation index. A caller that disassembles
@@ -775,7 +775,26 @@ pub fn disassemble_v2_with_index(
     if !std::ptr::eq(index.image, image) {
         return disassemble_v2(image, request);
     }
-    Ok(disassemble_impl_with_index(image, index, request)?.into_v2())
+    Ok(disassemble_impl_with_tables(image, &index.tables, request)?.into_v2())
+}
+
+/// Disassemble with tables kept apart from the image they were built from
+/// ([`AnnotationTables::build`]). The result is the same as
+/// [`disassemble_v2`] gives for the request; the tables also take the place
+/// of the scans of the symbol table that a symbol target makes.
+///
+/// `tables` must come from `image`. Tables that cannot have been built from
+/// it ([`AnnotationTables::is_for`]) are not used: the call then builds its
+/// own, as [`disassemble_v2`] does.
+pub fn disassemble_v2_with_tables(
+    image: &BinaryImage,
+    tables: &AnnotationTables,
+    request: &DisassemblyRequestV2,
+) -> Result<DisassemblyResultV2> {
+    if !tables.is_for(image) {
+        return disassemble_v2(image, request);
+    }
+    Ok(disassemble_impl_with_tables(image, tables, request)?.into_v2())
 }
 
 /// The bytes a disassembly of `request` decodes, and the address of the
@@ -784,16 +803,16 @@ pub(crate) fn request_bytes<'a>(
     image: &'a BinaryImage,
     request: &DisassemblyRequestV2,
 ) -> Result<(u64, &'a [u8])> {
-    let window = resolve_disassembly_target_v2(image, request)?;
+    let window = resolve_disassembly_target_v2(image, None, request)?;
     Ok((window.start_address, window.bytes))
 }
 
-fn disassemble_impl_with_index(
+fn disassemble_impl_with_tables(
     image: &BinaryImage,
-    index: &AnnotationIndex<'_>,
+    tables: &AnnotationTables,
     request: &DisassemblyRequestV2,
 ) -> Result<DisassemblyComputation> {
-    let window = resolve_disassembly_target_v2(image, request)?;
+    let window = resolve_disassembly_target_v2(image, Some(tables), request)?;
     let mut instructions = damsel_core::decode_aarch64(
         window.bytes,
         window.start_address,
@@ -814,12 +833,12 @@ fn disassemble_impl_with_index(
     if include_value_flow {
         synthesize_analysis_references_indexed(
             image,
-            index.value_classes(),
+            tables.value_classes(image),
             &mut instructions,
             include_annotations,
         );
     }
-    annotate_instructions(index, image, &mut instructions, include_annotations);
+    annotate_instructions(tables, image, &mut instructions, include_annotations);
     let decoded_bytes = instructions
         .last()
         .map(|instruction| {
@@ -899,6 +918,7 @@ struct TargetWindow<'a> {
 
 fn resolve_disassembly_target_v2<'a>(
     image: &'a BinaryImage,
+    tables: Option<&AnnotationTables>,
     request: &DisassemblyRequestV2,
 ) -> Result<TargetWindow<'a>> {
     let window = match &request.target {
@@ -943,9 +963,11 @@ fn resolve_disassembly_target_v2<'a>(
             }
         }
         DisassemblyTarget::Symbol(symbol_name) => {
-            let symbol = image
-                .symbol_by_name(symbol_name)
-                .ok_or_else(|| MachoError::SymbolNotFound(symbol_name.clone()))?;
+            let symbol = match tables {
+                Some(tables) => tables.symbol_by_name(image, symbol_name),
+                None => image.symbol_by_name(symbol_name),
+            }
+            .ok_or_else(|| MachoError::SymbolNotFound(symbol_name.clone()))?;
             let section = image
                 .containing_section(symbol.address)
                 .ok_or(MachoError::AddressNotMapped(symbol.address))?;
@@ -956,9 +978,12 @@ fn resolve_disassembly_target_v2<'a>(
             let inferred_size = if symbol.size > 0 {
                 symbol.size
             } else {
-                next_symbol_boundary(image, symbol, section)
-                    .unwrap_or(section.address.saturating_add(section.size))
-                    .saturating_sub(symbol.address)
+                match tables {
+                    Some(tables) => tables.next_symbol_boundary(image, symbol, section),
+                    None => next_symbol_boundary(image, symbol, section),
+                }
+                .unwrap_or(section.address.saturating_add(section.size))
+                .saturating_sub(symbol.address)
             };
             let size = match request.limit {
                 DisassemblyLimit::Instructions(count) => (count.saturating_mul(4)) as u64,
@@ -1630,44 +1655,133 @@ fn non_default_return_register(instruction: &DecodedInstruction) -> Option<Strin
 /// windows over one image build this once instead of per window.
 pub struct AnnotationIndex<'a> {
     image: &'a BinaryImage,
-    /// Built by the first window that asks for value flow.
-    value_classes: OnceLock<ValueClassIndex>,
-    symbols_by_address: BTreeMap<u64, Vec<&'a Symbol>>,
-    imports_by_address: BTreeMap<u64, Vec<&'a Import>>,
-    imports_by_name: BTreeMap<String, Vec<&'a Import>>,
-    stubs_by_address: BTreeMap<u64, &'a StubEntry>,
-    helpers_by_address: BTreeMap<u64, &'a StubHelperEntry>,
-    bindings_by_address: BTreeMap<u64, Vec<&'a ImportBindingRecord>>,
+    tables: AnnotationTables,
+}
+
+thread_local! {
+    /// How many annotation indexes this thread has built.
+    static INDEX_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times the calling thread has built the tables of an annotation
+/// index, by [`AnnotationIndex::build`], by [`AnnotationTables::build`] or by
+/// a disassembly that is not given any. A server that keeps the tables with
+/// its image reads this to check that a request on a warm image builds none;
+/// a difference of two reads is the number of builds in between.
+pub fn annotation_index_builds() -> u64 {
+    INDEX_BUILDS.with(std::cell::Cell::get)
 }
 
 impl<'a> AnnotationIndex<'a> {
     /// Builds the index for `image`. Pass it, with the same image, to
     /// [`disassemble_v2_with_index`].
     pub fn build(image: &'a BinaryImage) -> Self {
-        let symbols_by_address = image
+        Self {
+            image,
+            tables: AnnotationTables::build(image),
+        }
+    }
+}
+
+/// The lookup tables of an [`AnnotationIndex`], without a borrow of the
+/// image: a record is named by its position in the image's own list. A
+/// caller that keeps an image for many requests keeps the tables beside
+/// it, builds them once with [`AnnotationTables::build`], and passes them
+/// with the same image to [`disassemble_v2_with_tables`], for any number of
+/// requests and threads.
+///
+/// The tables also answer where a symbol is by name, which symbols start at
+/// an address, and where the next symbol of a section starts, as the
+/// disassembler does for a symbol target, without a scan of the symbol
+/// table.
+pub struct AnnotationTables {
+    /// The sizes of the lists the tables were built from; see
+    /// [`AnnotationTables::is_for`].
+    shape: TablesShape,
+    /// Built by the first window that asks for value flow.
+    value_classes: OnceLock<ValueClassIndex>,
+    /// The defined symbols as (address, position in `image.symbols()`),
+    /// by address and, at one address, in symbol table order.
+    defined_symbols: Vec<(u64, u32)>,
+    /// All symbols as (hash of the name, position), by hash and position.
+    symbol_names: Vec<(u64, u32)>,
+    imports_by_address: BTreeMap<u64, Vec<u32>>,
+    imports_by_name: BTreeMap<String, Vec<u32>>,
+    stubs_by_address: BTreeMap<u64, u32>,
+    helpers_by_address: BTreeMap<u64, u32>,
+    bindings_by_address: BTreeMap<u64, Vec<u32>>,
+}
+
+/// The lengths of the lists of an image that its tables name by position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TablesShape {
+    symbols: usize,
+    imports: usize,
+    stubs: usize,
+    helpers: usize,
+    bindings: usize,
+}
+
+impl TablesShape {
+    fn of(image: &BinaryImage) -> Self {
+        Self {
+            symbols: image.symbols().len(),
+            imports: image.imports().len(),
+            stubs: image.dyld().stubs.len(),
+            helpers: image.dyld().stub_helpers.len(),
+            bindings: image.dyld().import_bindings.len(),
+        }
+    }
+}
+
+/// A position in one of the image's lists, as the tables keep it.
+fn position(index: usize) -> u32 {
+    u32::try_from(index).expect("an image list has fewer than 2^32 records")
+}
+
+/// The hash of a symbol name for `AnnotationTables::symbol_names`. The
+/// hasher is fixed, so a table and its lookups agree.
+fn name_hash(name: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    name.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl AnnotationTables {
+    /// Builds the tables for `image`.
+    pub fn build(image: &BinaryImage) -> Self {
+        INDEX_BUILDS.with(|builds| builds.set(builds.get() + 1));
+        let mut defined_symbols = image
             .symbols()
             .iter()
-            .filter(|symbol| symbol.defined && symbol.address != 0)
-            .fold(BTreeMap::<u64, Vec<&Symbol>>::new(), |mut acc, symbol| {
-                acc.entry(symbol.address).or_default().push(symbol);
+            .enumerate()
+            .filter(|(_, symbol)| symbol.defined)
+            .map(|(at, symbol)| (symbol.address, position(at)))
+            .collect::<Vec<_>>();
+        defined_symbols.sort_unstable();
+        let mut symbol_names = image
+            .symbols()
+            .iter()
+            .enumerate()
+            .map(|(at, symbol)| (name_hash(&symbol.name), position(at)))
+            .collect::<Vec<_>>();
+        symbol_names.sort_unstable();
+        let imports_by_address = image.imports().iter().enumerate().fold(
+            BTreeMap::<u64, Vec<u32>>::new(),
+            |mut acc, (at, import)| {
+                if let Some(address) = import.address {
+                    acc.entry(address).or_default().push(position(at));
+                }
                 acc
-            });
-        let imports_by_address =
-            image
-                .imports()
-                .iter()
-                .fold(BTreeMap::<u64, Vec<&Import>>::new(), |mut acc, import| {
-                    if let Some(address) = import.address {
-                        acc.entry(address).or_default().push(import);
-                    }
-                    acc
-                });
-        let imports_by_name = image.imports().iter().fold(
-            BTreeMap::<String, Vec<&Import>>::new(),
-            |mut acc, import| {
+            },
+        );
+        let imports_by_name = image.imports().iter().enumerate().fold(
+            BTreeMap::<String, Vec<u32>>::new(),
+            |mut acc, (at, import)| {
                 acc.entry(normalize_import_name(&import.name))
                     .or_default()
-                    .push(import);
+                    .push(position(at));
                 acc
             },
         );
@@ -1675,27 +1789,30 @@ impl<'a> AnnotationIndex<'a> {
             .dyld()
             .stubs
             .iter()
-            .map(|stub| (stub.stub_address, stub))
+            .enumerate()
+            .map(|(at, stub)| (stub.stub_address, position(at)))
             .collect();
         let helpers_by_address = image
             .dyld()
             .stub_helpers
             .iter()
-            .map(|helper| (helper.helper_address, helper))
+            .enumerate()
+            .map(|(at, helper)| (helper.helper_address, position(at)))
             .collect();
-        let bindings_by_address = image.dyld().import_bindings.iter().fold(
-            BTreeMap::<u64, Vec<&ImportBindingRecord>>::new(),
-            |mut acc, binding| {
+        let bindings_by_address = image.dyld().import_bindings.iter().enumerate().fold(
+            BTreeMap::<u64, Vec<u32>>::new(),
+            |mut acc, (at, binding)| {
                 if let Some(address) = binding.address {
-                    acc.entry(address).or_default().push(binding);
+                    acc.entry(address).or_default().push(position(at));
                 }
                 acc
             },
         );
         Self {
-            image,
+            shape: TablesShape::of(image),
             value_classes: OnceLock::new(),
-            symbols_by_address,
+            defined_symbols,
+            symbol_names,
             imports_by_address,
             imports_by_name,
             stubs_by_address,
@@ -1704,9 +1821,178 @@ impl<'a> AnnotationIndex<'a> {
         }
     }
 
-    fn value_classes(&self) -> &ValueClassIndex {
+    /// Whether these tables can have been built from `image`: its lists
+    /// have the lengths the tables were built from. A cheap guard against
+    /// a pair of unrelated image and tables, not a proof that they belong
+    /// together; the caller keeps them together.
+    pub fn is_for(&self, image: &BinaryImage) -> bool {
+        self.shape == TablesShape::of(image)
+    }
+
+    /// The bytes the tables hold on the heap now, estimated from the
+    /// capacity of each table (a map entry is counted at its key, its
+    /// value and one allocation of a list; a tree node is not walked).
+    /// The value-flow table is counted once it is built.
+    pub fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        // The allocator's header and rounding for a small allocation.
+        const SMALL_ALLOCATION: usize = 32;
+        // A B-tree node holds its entries about two thirds full.
+        let tree = |entries: usize, entry: usize| entries * entry * 3 / 2;
+        let listed = |map: &BTreeMap<u64, Vec<u32>>| {
+            tree(map.len(), size_of::<u64>() + size_of::<Vec<u32>>())
+                + map
+                    .values()
+                    .map(|list| (list.capacity() * size_of::<u32>()).max(SMALL_ALLOCATION))
+                    .sum::<usize>()
+        };
+        let names = tree(
+            self.imports_by_name.len(),
+            size_of::<String>() + size_of::<Vec<u32>>(),
+        ) + self
+            .imports_by_name
+            .iter()
+            .map(|(name, list)| {
+                name.capacity().max(SMALL_ALLOCATION)
+                    + (list.capacity() * size_of::<u32>()).max(SMALL_ALLOCATION)
+            })
+            .sum::<usize>();
+        self.defined_symbols.capacity() * size_of::<(u64, u32)>()
+            + self.symbol_names.capacity() * size_of::<(u64, u32)>()
+            + listed(&self.imports_by_address)
+            + names
+            + tree(
+                self.stubs_by_address.len(),
+                size_of::<u64>() + size_of::<u32>(),
+            )
+            + tree(
+                self.helpers_by_address.len(),
+                size_of::<u64>() + size_of::<u32>(),
+            )
+            + listed(&self.bindings_by_address)
+            + self
+                .value_classes
+                .get()
+                .map_or(0, ValueClassIndex::heap_bytes)
+    }
+
+    /// The first symbol of `image` with this exact name, as
+    /// [`BinaryImage::symbol_by_name`] finds it.
+    pub fn symbol_by_name<'i>(&self, image: &'i BinaryImage, name: &str) -> Option<&'i Symbol> {
+        let hash = name_hash(name);
+        let from = self
+            .symbol_names
+            .partition_point(|(other, _)| *other < hash);
+        self.symbol_names[from..]
+            .iter()
+            .take_while(|(other, _)| *other == hash)
+            .filter_map(|(_, at)| image.symbols().get(*at as usize))
+            .find(|symbol| symbol.name == name)
+    }
+
+    /// The defined symbols at `address`, in symbol table order.
+    pub fn defined_symbols_at<'i, 't>(
+        &'t self,
+        image: &'i BinaryImage,
+        address: u64,
+    ) -> impl Iterator<Item = &'i Symbol> + use<'i, 't> {
+        let from = self
+            .defined_symbols
+            .partition_point(|(other, _)| *other < address);
+        self.defined_symbols[from..]
+            .iter()
+            .take_while(move |(other, _)| *other == address)
+            .filter_map(|(_, at)| image.symbols().get(*at as usize))
+    }
+
+    /// The symbols the annotations of an instruction at `address` name:
+    /// the defined symbols there, none at address 0.
+    fn annotation_symbols<'i, 't>(
+        &'t self,
+        image: &'i BinaryImage,
+        address: u64,
+    ) -> impl Iterator<Item = &'i Symbol> + use<'i, 't> {
+        let address = if address == 0 { None } else { Some(address) };
+        address
+            .into_iter()
+            .flat_map(move |address| self.defined_symbols_at(image, address))
+    }
+
+    /// The lowest address above `symbol` where another defined symbol of
+    /// the same section starts, as the disassembler bounds a symbol that
+    /// has no size.
+    pub fn next_symbol_boundary(
+        &self,
+        image: &BinaryImage,
+        symbol: &Symbol,
+        section: &Section,
+    ) -> Option<u64> {
+        let section_name = section.full_name();
+        let from = self
+            .defined_symbols
+            .partition_point(|(other, _)| *other <= symbol.address);
+        self.defined_symbols[from..]
+            .iter()
+            .find(|(address, _)| {
+                image
+                    .containing_section(*address)
+                    .is_some_and(|candidate| candidate.full_name() == section_name)
+            })
+            .map(|(address, _)| *address)
+    }
+
+    fn value_classes(&self, image: &BinaryImage) -> &ValueClassIndex {
         self.value_classes
-            .get_or_init(|| ValueClassIndex::build(self.image))
+            .get_or_init(|| ValueClassIndex::build(image))
+    }
+
+    fn stub<'i>(&self, image: &'i BinaryImage, address: u64) -> Option<&'i StubEntry> {
+        let at = *self.stubs_by_address.get(&address)?;
+        image.dyld().stubs.get(at as usize)
+    }
+
+    fn helper<'i>(&self, image: &'i BinaryImage, address: u64) -> Option<&'i StubHelperEntry> {
+        let at = *self.helpers_by_address.get(&address)?;
+        image.dyld().stub_helpers.get(at as usize)
+    }
+
+    fn bindings_at<'i, 't>(
+        &'t self,
+        image: &'i BinaryImage,
+        address: u64,
+    ) -> impl Iterator<Item = &'i ImportBindingRecord> + use<'i, 't> {
+        self.bindings_by_address
+            .get(&address)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|at| image.dyld().import_bindings.get(*at as usize))
+    }
+
+    fn imports_at<'i, 't>(
+        &'t self,
+        image: &'i BinaryImage,
+        address: u64,
+    ) -> impl Iterator<Item = &'i Import> + use<'i, 't> {
+        self.imports_by_address
+            .get(&address)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|at| image.imports().get(*at as usize))
+    }
+
+    /// The imports whose normalized name is `name`; `None` where there is
+    /// none, as a map lookup would say.
+    fn imports_named<'i, 't>(
+        &'t self,
+        image: &'i BinaryImage,
+        name: &str,
+    ) -> Option<impl Iterator<Item = &'i Import> + use<'i, 't>> {
+        self.imports_by_name.get(name).map(|list| {
+            list.iter()
+                .filter_map(|at| image.imports().get(*at as usize))
+        })
     }
 }
 
@@ -1885,6 +2171,14 @@ impl ValueClassIndex {
         self.facts_by_address.get(&address).copied().unwrap_or(0)
     }
 
+    /// The bytes the table holds on the heap, estimated from capacity: a
+    /// hash map slot is its entry and a control byte, at 7/8 load.
+    fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.facts_by_address.capacity() * 8 / 7 * (size_of::<(u64, u16)>() + 1)
+            + self.section_ranges.capacity() * size_of::<(u64, u64)>()
+    }
+
     /// `BinaryImage::containing_section` finds a section.
     fn in_section(&self, address: u64) -> bool {
         let after = self
@@ -1902,7 +2196,7 @@ impl ValueClassIndex {
 }
 
 fn annotate_instructions(
-    index: &AnnotationIndex<'_>,
+    tables: &AnnotationTables,
     image: &BinaryImage,
     instructions: &mut [DecodedInstruction],
     include_annotations: bool,
@@ -1913,14 +2207,13 @@ fn annotate_instructions(
         if include_annotations {
             push_instruction_address_annotations(
                 &mut derived,
-                &index.symbols_by_address,
-                instruction.address,
+                tables.annotation_symbols(image, instruction.address),
             );
         }
         let mut import_already_tagged = false;
         let mut synthesized_import_refs = Vec::<Reference>::new();
 
-        if let Some(helper) = index.helpers_by_address.get(&instruction.address) {
+        if let Some(helper) = tables.helper(image, instruction.address) {
             import_already_tagged |= push_helper_context(
                 include_annotations.then_some(&mut derived),
                 image,
@@ -1929,7 +2222,7 @@ fn annotate_instructions(
             );
         }
 
-        if let Some(stub) = index.stubs_by_address.get(&instruction.address) {
+        if let Some(stub) = tables.stub(image, instruction.address) {
             push_reference_if_missing(
                 &mut instruction.references,
                 Reference::Stub {
@@ -1983,9 +2276,7 @@ fn annotate_instructions(
                 | Reference::Data { target } => {
                     import_already_tagged |= push_reference_target_annotations(
                         include_annotations.then_some(&mut derived),
-                        &index.symbols_by_address,
-                        &index.imports_by_address,
-                        &index.imports_by_name,
+                        tables,
                         image,
                         &mut synthesized_import_refs,
                         target,
@@ -1993,7 +2284,7 @@ fn annotate_instructions(
                     import_already_tagged |= push_dyld_target_hooks(
                         include_annotations.then_some(&mut derived),
                         image,
-                        index,
+                        tables,
                         &mut instruction.references,
                         target,
                     );
@@ -2175,9 +2466,8 @@ fn annotate_instructions(
                 );
             }
 
-            if let Some(imports) = index
-                .imports_by_name
-                .get(&normalize_import_name(&relocation.target))
+            if let Some(imports) =
+                tables.imports_named(image, &normalize_import_name(&relocation.target))
             {
                 for import in imports {
                     push_reference_if_missing(
@@ -5630,32 +5920,27 @@ fn push_reference_if_missing(target: &mut Vec<Reference>, reference: Reference) 
     }
 }
 
-fn push_instruction_address_annotations(
+fn push_instruction_address_annotations<'a>(
     out: &mut Vec<DerivedAnnotation>,
-    symbol_map: &BTreeMap<u64, Vec<&Symbol>>,
-    address: u64,
+    symbols: impl Iterator<Item = &'a Symbol>,
 ) {
-    if let Some(symbols) = symbol_map.get(&address) {
-        for symbol in symbols {
-            push_derived(out, DerivedAnnotation::Symbol(symbol.name.clone()));
-        }
+    for symbol in symbols {
+        push_derived(out, DerivedAnnotation::Symbol(symbol.name.clone()));
     }
 }
 
 fn push_reference_target_annotations(
     mut out: Option<&mut Vec<DerivedAnnotation>>,
-    symbol_map: &BTreeMap<u64, Vec<&Symbol>>,
-    import_map: &BTreeMap<u64, Vec<&Import>>,
-    import_name_map: &BTreeMap<String, Vec<&Import>>,
-    _image: &BinaryImage,
+    tables: &AnnotationTables,
+    image: &BinaryImage,
     synthesized_import_refs: &mut Vec<Reference>,
     target: u64,
 ) -> bool {
     let mut import_added = false;
 
-    if let Some(symbols) = symbol_map.get(&target) {
+    {
         if let Some(out) = out.as_mut() {
-            for symbol in symbols {
+            for symbol in tables.annotation_symbols(image, target) {
                 push_derived(
                     out,
                     DerivedAnnotation::TargetSymbol {
@@ -5666,9 +5951,9 @@ fn push_reference_target_annotations(
             }
         }
 
-        for symbol in symbols {
+        for symbol in tables.annotation_symbols(image, target) {
             let normalized = normalize_import_name(&symbol.name);
-            if let Some(imports) = import_name_map.get(&normalized) {
+            if let Some(imports) = tables.imports_named(image, &normalized) {
                 for import in imports {
                     push_reference_if_missing(
                         synthesized_import_refs,
@@ -5693,8 +5978,8 @@ fn push_reference_target_annotations(
         }
     }
 
-    if let Some(imports) = import_map.get(&target) {
-        for import in imports {
+    {
+        for import in tables.imports_at(image, target) {
             push_reference_if_missing(
                 synthesized_import_refs,
                 Reference::Import {
@@ -5721,22 +6006,17 @@ fn push_reference_target_annotations(
 fn push_dyld_target_hooks(
     mut out: Option<&mut Vec<DerivedAnnotation>>,
     image: &BinaryImage,
-    index: &AnnotationIndex<'_>,
+    tables: &AnnotationTables,
     instruction_references: &mut Vec<Reference>,
     target: u64,
 ) -> bool {
     let mut import_added = false;
 
-    if let Some(helper) = index.helpers_by_address.get(&target) {
+    if let Some(helper) = tables.helper(image, target) {
         import_added |= push_helper_context(out.take(), image, instruction_references, helper);
     }
 
-    for binding in index
-        .bindings_by_address
-        .get(&target)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-    {
+    for binding in tables.bindings_at(image, target) {
         push_reference_if_missing(
             instruction_references,
             Reference::ImportBinding {
@@ -5775,7 +6055,7 @@ fn push_dyld_target_hooks(
         import_added = true;
     }
 
-    if let Some(stub) = index.stubs_by_address.get(&target) {
+    if let Some(stub) = tables.stub(image, target) {
         push_reference_if_missing(
             instruction_references,
             Reference::Stub {

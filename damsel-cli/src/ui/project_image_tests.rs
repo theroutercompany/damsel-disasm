@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime};
 /// binary as soon as they wrote it, so this server keeps the image of a
 /// file that changed just now; `project_images` tests that a server does
 /// not.
-fn unbound_state() -> AppState {
+pub(super) fn unbound_state() -> AppState {
     AppState {
         store: Arc::new(ImageStore::new()),
         project: Arc::new(serde_json::Value::Null),
@@ -34,7 +34,7 @@ fn loads() -> u64 {
     PROJECT_LOADS.with(std::cell::Cell::get)
 }
 
-fn fixture(name: &str) -> Vec<u8> {
+pub(super) fn fixture(name: &str) -> Vec<u8> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("workspace root")
@@ -45,14 +45,14 @@ fn fixture(name: &str) -> Vec<u8> {
 
 /// A binary and the project `analyze` made of it, in a scratch directory
 /// that is removed when the test ends.
-struct Project {
+pub(super) struct Project {
     root: PathBuf,
     target: PathBuf,
-    id: String,
+    pub(super) id: String,
 }
 
 impl Project {
-    fn new(tag: &str, name: &str, bytes: &[u8]) -> Self {
+    pub(super) fn new(tag: &str, name: &str, bytes: &[u8]) -> Self {
         let root = std::env::temp_dir().join(format!(
             "damsel-ui-project-images-{tag}-{}",
             std::process::id()
@@ -96,9 +96,9 @@ fn set_modified(path: &std::path::Path, time: SystemTime) {
 }
 
 /// The status and the raw body of a route's answer.
-type Answer = (StatusCode, Vec<u8>);
+pub(super) type Answer = (StatusCode, Vec<u8>);
 
-fn answer<R: IntoResponse>(route: impl Future<Output = R>) -> Answer {
+pub(super) fn answer<R: IntoResponse>(route: impl Future<Output = R>) -> Answer {
     tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("runtime")
@@ -143,7 +143,7 @@ fn cfg(state: &AppState, project: &Project, function: &str) -> Answer {
     ))
 }
 
-fn text(answer: &Answer) -> &str {
+pub(super) fn text(answer: &Answer) -> &str {
     std::str::from_utf8(&answer.1).expect("utf8 body")
 }
 
