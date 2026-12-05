@@ -432,8 +432,11 @@ fn a_thread_that_starts_before_the_call_that_made_it_leaves_the_count_incomplete
     let make = "1796134001.000100 clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD, child_tidptr=0x7f0000000000) = 301 <0.000050>";
     let exit = "1796134001.000300 +++ exited with 0 +++";
     for prefix in ["ok", "wrong"] {
-        std::fs::write(dir.join(format!("{prefix}.300")), format!("{make}\n{exit}\n"))
-            .expect("write log");
+        std::fs::write(
+            dir.join(format!("{prefix}.300")),
+            format!("{make}\n{exit}\n"),
+        )
+        .expect("write log");
     }
     // The first line of the thread comes after the call that made it.
     std::fs::write(
@@ -459,7 +462,9 @@ fn a_thread_that_starts_before_the_call_that_made_it_leaves_the_count_incomplete
     let wrong = report_of("wrong");
     assert_eq!(wrong["alarms_incomplete"], true, "{wrong:#}");
     assert!(
-        wrong["notes"].to_string().contains("before the call that created"),
+        wrong["notes"]
+            .to_string()
+            .contains("before the call that created"),
         "{wrong:#}"
     );
 }
@@ -472,9 +477,11 @@ fn a_thread_that_went_on_by_execve_does_not_leave_the_count_of_alarms_incomplete
     let dir = work_dir("exec-thread");
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../damsel-observe/tests/fixtures/strace-6.8/exec-thread");
+    // The thread's own call comes after the clone3 that made it (.038189) and before its execve
+    // (.038463): a thread makes no call before it exists.
     for (name, before) in [
         ("t.32684", ""),
-        ("t.32685", "1796155309.038000 getpid() = 32684 <0.000001>\n"),
+        ("t.32685", "1796155309.038200 getpid() = 32684 <0.000001>\n"),
     ] {
         let recorded = std::fs::read_to_string(fixture.join(name)).expect("fixture");
         std::fs::write(dir.join(name), format!("{before}{recorded}")).expect("write log");

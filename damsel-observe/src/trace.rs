@@ -2130,6 +2130,16 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         .filter(|event| event.time_us.is_none())
         .count();
 
+    // The first timed line of each thread. A thread whose first line is before the call that
+    // made it has a clock that went back between the two logs.
+    let mut first_time: HashMap<u32, u64> = HashMap::new();
+    for event in &events {
+        if let Some(time) = event.time_us {
+            let first = first_time.entry(event.tid).or_insert(time);
+            *first = (*first).min(time);
+        }
+    }
+    let mut started_before_creator = 0u64;
     let mut reports = Vec::with_capacity(events.len());
     for (index, event) in events.into_iter().enumerate() {
         let TraceEvent {
@@ -2302,6 +2312,13 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
             EventKind::Superseded { by } => replay.superseded(tid, *by),
             EventKind::Exited { .. } | EventKind::Killed { .. } => replay.ended(tid),
             EventKind::Call(call) => {
+                if matches!(call.name.as_str(), "clone" | "clone3" | "fork" | "vfork")
+                    && let (Some(made_at), Some(child)) = (time_us, returned(call))
+                    && let Ok(child) = u32::try_from(child)
+                    && first_time.get(&child).is_some_and(|first| *first < made_at)
+                {
+                    started_before_creator += 1;
+                }
                 memory = replay.apply(index, tid, time_us, call, &mut alarms);
                 record_uses(
                     index,
@@ -2489,6 +2506,16 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
             "{time_went_back} {lines} with a time before the line before them in their log: the recording ran past midnight, the clock went back, or the log was changed, so the order of the events after them is not known. The count of alarms may be incomplete"
         ));
     }
+    if started_before_creator > 0 {
+        let threads = if started_before_creator == 1 {
+            "thread starts before the call that created it"
+        } else {
+            "threads start before the calls that created them"
+        };
+        notes.push(format!(
+            "{started_before_creator} {threads}: the clock went back between a call that made a thread and the thread's first line, so the order of their events is not known. The count of alarms may be incomplete"
+        ));
+    }
     if untimed_in_threads {
         notes.push(format!(
             "events have no time in a trace of {} threads: the order of events across the threads is not known (record with -ttt). The count of alarms may be incomplete",
@@ -2621,6 +2648,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
             || dropped_logs > 0
             || logs_of_day > 0
             || time_went_back > 0
+            || started_before_creator > 0
             || untimed_in_threads,
         backings: replay.backings,
         functions,
