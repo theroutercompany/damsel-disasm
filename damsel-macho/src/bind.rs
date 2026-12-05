@@ -59,7 +59,7 @@ pub(crate) const MAX_NAME_BYTES: usize = 32 << 20;
 /// would refuse a large real file (300,000 binds of 100-byte names are
 /// over 32 MiB), so above the floor the budget follows the size of the
 /// file, as the bind limit does.
-fn name_limit(slice_len: usize) -> usize {
+pub(crate) fn name_limit(slice_len: usize) -> usize {
     MAX_NAME_BYTES.max(slice_len.saturating_mul(4))
 }
 
@@ -114,19 +114,19 @@ pub(crate) fn validate_dyld_info_ranges(bytes: &[u8], commands: &[LoadCommand]) 
     Ok(())
 }
 
-fn malformed(stream: &str, what: &str) -> MachoError {
+pub(crate) fn malformed(stream: &str, what: &str) -> MachoError {
     MachoError::MalformedDyldPayload(format!("{stream} stream: {what}"))
 }
 
 /// A cursor over one stream. Every read stays inside the stream.
-struct Cursor<'a> {
-    stream: &'a [u8],
-    position: usize,
-    name: &'static str,
+pub(crate) struct Cursor<'a> {
+    pub(crate) stream: &'a [u8],
+    pub(crate) position: usize,
+    pub(crate) name: &'static str,
 }
 
 impl<'a> Cursor<'a> {
-    fn byte(&mut self) -> Result<u8> {
+    pub(crate) fn byte(&mut self) -> Result<u8> {
         let byte = *self
             .stream
             .get(self.position)
@@ -135,7 +135,7 @@ impl<'a> Cursor<'a> {
         Ok(byte)
     }
 
-    fn uleb(&mut self) -> Result<u64> {
+    pub(crate) fn uleb(&mut self) -> Result<u64> {
         let mut value = 0u64;
         let mut shift = 0u32;
         loop {
@@ -177,7 +177,7 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn symbol(&mut self) -> Result<&'a str> {
+    pub(crate) fn symbol(&mut self) -> Result<&'a str> {
         let rest = &self.stream[self.position.min(self.stream.len())..];
         let length = rest
             .iter()

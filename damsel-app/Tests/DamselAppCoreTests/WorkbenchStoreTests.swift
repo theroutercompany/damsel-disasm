@@ -122,6 +122,72 @@ final class WorkbenchStoreTests: XCTestCase {
         XCTAssertEqual(store.selectedInstructionClipboardText(.route), "address:0x1000004b0")
     }
 
+    /// The sample image is arm64 and its row carries only the word
+    /// 0x91000000. Both commands copy what Copy As gives for that row.
+    @MainActor
+    func testCopyAsBytesCommandsUseTheCopyAsText() async throws {
+        let client = SuggestionClient(response: [], disassemblyResponse: try Self.sampleDisassembly())
+        let store = WorkbenchStore(client: client, loadedImage: Self.sampleImage())
+
+        XCTAssertNil(store.selectedInstructionClipboardText(.bytes))
+        XCTAssertNil(store.selectedInstructionClipboardText(.bytesAsCArray))
+        try await store.runDisassembly()
+
+        guard let instruction = store.selectedInstruction else {
+            return XCTFail("Expected disassembly to select the first instruction.")
+        }
+        XCTAssertEqual(store.commandAvailability(for: .copyBytes), .enabled)
+        XCTAssertEqual(store.commandAvailability(for: .copyBytesAsCArray), .enabled)
+        XCTAssertEqual(
+            store.selectedInstructionClipboardText(.bytes),
+            CopyFormatter.text(.hexBytes, rows: [instruction], architecture: "arm64")
+        )
+        XCTAssertEqual(
+            store.selectedInstructionClipboardText(.bytesAsCArray),
+            CopyFormatter.text(.cArray, rows: [instruction], architecture: "arm64")
+        )
+        XCTAssertEqual(store.selectedInstructionClipboardText(.bytes), "00 00 00 91")
+        XCTAssertEqual(
+            store.selectedInstructionClipboardText(.bytesAsCArray),
+            "const unsigned char bytes[] = {\n    0x00, 0x00, 0x00, 0x91,\n};"
+        )
+    }
+
+    /// An x86_64 row without `bytes` has nothing to copy.
+    @MainActor
+    func testCopyAsBytesCommandsAreDisabledWithoutKnownBytes() async throws {
+        let image = ImageUploadResponse(
+            imageId: "fixture",
+            fileName: "semantic-switch",
+            architecture: "x86_64",
+            entryPoint: 0x1000004b0,
+            sections: [
+                SectionSummary(
+                    name: "__TEXT:__text",
+                    shortName: "__text",
+                    segmentName: "__TEXT",
+                    address: 0x1000004b0,
+                    size: 256,
+                    executable: true
+                ),
+            ],
+            defaultSection: "__TEXT:__text"
+        )
+        let client = SuggestionClient(response: [], disassemblyResponse: try Self.sampleDisassembly())
+        let store = WorkbenchStore(client: client, loadedImage: image)
+        try await store.runDisassembly()
+
+        XCTAssertNotNil(store.selectedInstruction)
+        for command in [DamselCommandID.copyBytes, .copyBytesAsCArray] {
+            XCTAssertEqual(
+                store.commandAvailability(for: command),
+                .disabled("The bytes of the selected instruction are not known.")
+            )
+        }
+        XCTAssertNil(store.selectedInstructionClipboardText(.bytes))
+        XCTAssertNil(store.selectedInstructionClipboardText(.bytesAsCArray))
+    }
+
     @MainActor
     func testSelectedRouteUsesContainingBasicBlockWhenAnalysisIsAvailable() async throws {
         let client = SuggestionClient(response: [], disassemblyResponse: try Self.sampleDisassemblyWithBasicBlock())
@@ -365,6 +431,12 @@ final class WorkbenchStoreTests: XCTestCase {
             unloadedStore.commandAvailability(for: .copySelectedRow),
             .disabled("Select an instruction first.")
         )
+        for command in [DamselCommandID.copyBytes, .copyBytesAsCArray] {
+            XCTAssertEqual(
+                unloadedStore.commandAvailability(for: command),
+                .disabled("Select an instruction first.")
+            )
+        }
         XCTAssertEqual(
             unloadedStore.commandAvailability(for: .copySelectedRoute),
             .disabled("Select an instruction first.")

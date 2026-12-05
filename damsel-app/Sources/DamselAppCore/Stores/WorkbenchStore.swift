@@ -6,6 +6,8 @@ public enum InstructionClipboardPayload: Sendable {
     case instruction
     case row
     case route
+    case bytes
+    case bytesAsCArray
 }
 
 @MainActor
@@ -899,6 +901,15 @@ public final class WorkbenchStore: ObservableObject {
         case .copySelectedAddress, .copySelectedInstruction, .copySelectedRow, .copySelectedRoute:
             guard canCopySelectedInstruction else {
                 return .disabled("Select an instruction first.")
+            }
+            return .enabled
+        case .copyBytes, .copyBytesAsCArray:
+            guard canCopySelectedInstruction else {
+                return .disabled("Select an instruction first.")
+            }
+            let payload: InstructionClipboardPayload = commandID == .copyBytes ? .bytes : .bytesAsCArray
+            guard selectedInstructionClipboardText(payload) != nil else {
+                return .disabled("The bytes of the selected instruction are not known.")
             }
             return .enabled
         case .followTarget:
@@ -3324,6 +3335,10 @@ public final class WorkbenchStore: ObservableObject {
             return DamselFormat.instructionRow(instruction)
         case .route:
             return selectedRouteClipboardText
+        case .bytes:
+            return CopyFormatter.text(.hexBytes, rows: [instruction], architecture: loadedImage?.architecture)
+        case .bytesAsCArray:
+            return CopyFormatter.text(.cArray, rows: [instruction], architecture: loadedImage?.architecture)
         }
     }
 

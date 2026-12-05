@@ -6,6 +6,7 @@ mod disasm;
 mod dwarf;
 mod dyld;
 mod errors;
+mod export_trie;
 mod kernelcache;
 mod loader;
 mod objc;
