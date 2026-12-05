@@ -377,8 +377,12 @@ fn make_root_with_symbols(root_uuid: [u8; 16], symbols_uuid: [u8; 16]) -> Vec<u8
     bytes
 }
 
+/// A member must hold a whole dyld cache header. Object 0.41 reads the full
+/// header struct (about 0x224 bytes), which is longer than 0x200.
+const MEMBER_LEN: usize = 0x400;
+
 fn make_subcache_member_bytes(uuid: [u8; 16]) -> Vec<u8> {
-    let mut bytes = vec![0u8; 0x200];
+    let mut bytes = vec![0u8; MEMBER_LEN];
     write_header(
         &mut bytes,
         MAGIC_ARM64E,
@@ -397,7 +401,7 @@ fn make_subcache_member_bytes(uuid: [u8; 16]) -> Vec<u8> {
 }
 
 fn make_symbols_member_bytes(uuid: [u8; 16]) -> Vec<u8> {
-    let mut bytes = vec![0u8; 0x200];
+    let mut bytes = vec![0u8; MEMBER_LEN];
     write_header(
         &mut bytes,
         MAGIC_ARM64,
