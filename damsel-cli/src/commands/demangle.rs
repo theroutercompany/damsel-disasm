@@ -391,6 +391,7 @@ mod tests {
             format!("budget-steps-per-name={BUDGET_STEPS_PER_NAME}"),
             format!("budget-base-bytes={BUDGET_BASE_BYTES}"),
             format!("budget-bytes-per-name={BUDGET_BYTES_PER_NAME}"),
+            "stop-marker=empty-text".to_string(),
         ] {
             assert!(id.contains(&part), "{id} lacks {part}");
         }

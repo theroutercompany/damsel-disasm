@@ -614,6 +614,49 @@ fn a_later_read_says_when_the_budget_left_a_name_raw() {
     assert_eq!(stderr_lines(&out, BUDGET_LINE), 1, "{}", text_of(&out));
 }
 
+/// An index that the renderer before the stop marker built: a name past the
+/// budget stored as NULL, under the id of that renderer. The id of this
+/// renderer is the same text with the stop-marker token.
+#[test]
+fn an_index_from_before_the_stop_marker_is_built_again() {
+    let dir = scratch_dir("before-marker");
+    let names = doubling_names(LONG_NAMES);
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let target = dir.join("names");
+    std::fs::write(&target, macho_with_names(&refs)).unwrap();
+    let out = damsel().arg("analyze").arg(&target).output().unwrap();
+    assert!(out.status.success(), "{}", text_of(&out));
+    let project = target.display().to_string();
+    let id = meta(&project, "display");
+    let last = names.last().unwrap();
+    assert_eq!(stored_display(&project, last), Some(String::new()));
+    // The earlier renderer stored such a name as NULL and wrote its own id.
+    let earlier = id.replace(";stop-marker=empty-text", "");
+    nav_write(&project)
+        .execute("UPDATE nav_name SET display = NULL WHERE display = ''", [])
+        .expect("clear the markers");
+    nav_write(&project)
+        .execute(
+            "UPDATE nav_meta SET value = ?1 WHERE key = 'display'",
+            [&earlier],
+        )
+        .expect("set the earlier id");
+    assert_eq!(stored_display(&project, last), None);
+    // The next command that reads the index builds it again, and says so.
+    let out = damsel()
+        .args(["search", &project, "m002999"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text_of(&out));
+    assert_eq!(
+        meta(&project, "display"),
+        id,
+        "the index was not built again"
+    );
+    assert_eq!(stored_display(&project, last), Some(String::new()));
+    assert_eq!(stderr_lines(&out, BUDGET_LINE), 1, "{}", text_of(&out));
+}
+
 #[test]
 fn an_index_built_twice_holds_the_same_readable_column() {
     let dir = scratch_dir("twice");
