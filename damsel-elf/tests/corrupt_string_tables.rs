@@ -234,3 +234,48 @@ fn an_overflowing_name_table_index_of_zero_is_refused_as_before() {
     bytes[shoff + 0x28..shoff + 0x2c].copy_from_slice(&0u32.to_le_bytes());
     assert_refused_with(bytes, "Missing ELF e_shstrndx");
 }
+
+#[test]
+fn a_section_table_at_offset_zero_is_not_edited() {
+    // With e_shoff 0 there is no section table, and object reads no sections. The copy must
+    // not write into the ELF header, which the reserved index and section 0's link reach.
+    // The parser reads the file as one without sections, as object 0.39 did.
+    let mut bytes = sample_with_wide_section_table();
+    bytes[0x28..0x30].copy_from_slice(&0u64.to_le_bytes());
+    bytes[0x3e..0x40].copy_from_slice(&0xff05u16.to_le_bytes());
+
+    let copy = tolerate_string_tables(&bytes);
+
+    assert!(matches!(copy, std::borrow::Cow::Borrowed(_)));
+    object::read::elf::ElfFile64::<object::Endianness>::parse(copy.as_ref())
+        .expect("the parser should read the file as one without sections");
+}
+
+#[test]
+fn a_section_table_inside_the_elf_header_is_not_edited() {
+    // The table starts at 0x10, inside the ELF header. Its entries are the header's bytes,
+    // so an edit to them would change the header that object and damsel both read.
+    let mut bytes = sample_with_wide_section_table();
+    bytes[0x28..0x30].copy_from_slice(&0x10u64.to_le_bytes());
+    bytes[0x3e..0x40].copy_from_slice(&0xff05u16.to_le_bytes());
+
+    assert!(matches!(
+        tolerate_string_tables(&bytes),
+        std::borrow::Cow::Borrowed(_)
+    ));
+}
+
+#[test]
+fn a_section_table_over_the_program_headers_is_not_edited() {
+    // The table starts where the program headers are. Its entries are the segments' bytes,
+    // which object reads for the segments as well.
+    let mut bytes = sample_with_wide_section_table();
+    let phoff = u64_at(&bytes, 0x20);
+    bytes[0x28..0x30].copy_from_slice(&phoff.to_le_bytes());
+    bytes[0x3e..0x40].copy_from_slice(&0xff05u16.to_le_bytes());
+
+    assert!(matches!(
+        tolerate_string_tables(&bytes),
+        std::borrow::Cow::Borrowed(_)
+    ));
+}
