@@ -335,6 +335,74 @@ fn imported_logs_of_a_thread_with_no_end_leave_the_count_of_alarms_incomplete() 
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_recording_in_times_of_day_or_with_a_clock_that_went_back_leaves_the_count_incomplete() {
+    // A time of day does not tell one day from the next, so a recording that ran past midnight
+    // is replayed out of order. A line whose time is before the one before it says the same.
+    let dir = work_dir("clock");
+    let map = "mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f0000001000 <0.000001>";
+    let protect = "mprotect(0x7f0000001000, 4096, PROT_READ|PROT_EXEC) = 0 <0.000001>";
+    let exit = "+++ exited with 0 +++";
+    // Times since the epoch: the calls are in order and the alarm is raised.
+    std::fs::write(
+        dir.join("epoch.300"),
+        format!("1796134001.000001 {map}\n1796134001.000002 {protect}\n1796134001.000003 {exit}\n"),
+    )
+    .expect("write log");
+    // A recording that ran past midnight.
+    std::fs::write(
+        dir.join("night.300"),
+        format!("23:59:59.000001 {map}\n00:00:00.000002 {protect}\n00:00:00.000003 {exit}\n"),
+    )
+    .expect("write log");
+    // A clock that went back between the two calls.
+    std::fs::write(
+        dir.join("back.300"),
+        format!("1796134001.000002 {map}\n1796134001.000001 {protect}\n1796134001.000003 {exit}\n"),
+    )
+    .expect("write log");
+    let report_of = |prefix: &str| {
+        json_of(
+            damsel()
+                .args(["observe", "trace", "--format", "json", "--import"])
+                .arg(dir.join(prefix)),
+        )
+    };
+    let epoch = report_of("epoch");
+    assert_eq!(epoch["alarms"].as_array().map(Vec::len), Some(1), "{epoch:#}");
+    assert!(
+        epoch["alarms"][0]["kinds"]
+            .to_string()
+            .contains("writable_to_executable"),
+        "{epoch:#}"
+    );
+    assert_eq!(epoch["alarms_incomplete"], false, "{epoch:#}");
+    let night = report_of("night");
+    assert_eq!(night["alarms_incomplete"], true, "{night:#}");
+    assert!(
+        night["notes"].to_string().contains("record with -ttt"),
+        "{night:#}"
+    );
+    let back = report_of("back");
+    assert_eq!(back["alarms_incomplete"], true, "{back:#}");
+    assert!(
+        back["notes"]
+            .to_string()
+            .contains("before the line before them"),
+        "{back:#}"
+    );
+    // Two threads whose events have no time: their order across the threads is not known.
+    std::fs::write(dir.join("untimed.300"), "getpid() = 300 <0.000001>\n").expect("write log");
+    std::fs::write(dir.join("untimed.301"), "getpid() = 301 <0.000001>\n").expect("write log");
+    let untimed = report_of("untimed");
+    assert_eq!(untimed["alarms_incomplete"], true, "{untimed:#}");
+    assert!(
+        untimed["notes"].to_string().contains("have no time"),
+        "{untimed:#}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_thread_that_went_on_by_execve_does_not_leave_the_count_of_alarms_incomplete() {
     // A thread that is not the first ran `execve`: its log has no line
     // for an exit, and nothing is missing.
