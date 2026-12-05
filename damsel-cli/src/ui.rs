@@ -1285,7 +1285,7 @@ fn project_bound(project_id: &str, start: u64) -> Result<Option<(u64, Option<u64
 
 /// One leading `0x` and hex digits, as the navigation index reads an address.
 fn hex_address(text: &str) -> Option<u64> {
-    u64::from_str_radix(text.trim_start_matches("0x"), 16).ok()
+    u64::from_str_radix(text.strip_prefix("0x").unwrap_or(text), 16).ok()
 }
 
 /// The stored bounds of a project's functions: the exclusive end by start

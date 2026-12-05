@@ -25,7 +25,7 @@ pub struct CallGraph {
 
 /// Parse `0x…` keys (hex by contract — fact object keys are hex).
 fn parse_address(key: &str) -> Option<u64> {
-    u64::from_str_radix(key.trim_start_matches("0x"), 16).ok()
+    u64::from_str_radix(key.strip_prefix("0x").unwrap_or(key), 16).ok()
 }
 
 /// Recovered function bounds, for the function that contains an address.
