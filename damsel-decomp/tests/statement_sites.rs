@@ -420,7 +420,7 @@ fn arm64_statement_lines_name_their_instructions() {
     // sample_main (0x210344): a load, a store and two calls.
     let pseudocode = render(&elf_function("elf-aarch64-sample", "sample_main"));
     assert_eq!(
-        only_line(&pseudocode, "w8 = *(uint32_t *)(x19 + 0x43c);"),
+        only_line(&pseudocode, "w8 = *(uint32_t *)(0x22043c);"),
         [0x210354]
     );
     assert_eq!(
