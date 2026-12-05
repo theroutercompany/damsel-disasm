@@ -76,6 +76,14 @@ pub(crate) fn escape_controls(text: &str) -> String {
     out
 }
 
+/// `error` with its message and details escaped by [`escape_controls`]:
+/// for an error whose text holds what the user typed.
+pub(crate) fn escape_error(mut error: CliRunError) -> CliRunError {
+    error.message = escape_controls(&error.message);
+    error.details = error.details.map(|details| escape_controls(&details));
+    error
+}
+
 /// One function per address, the first source that has it, and how many
 /// functions that leaves out: the bulk commands name a function by its
 /// address, and a project of several sources can hold two at one address.
@@ -376,11 +384,7 @@ struct Row {
 /// The regex of `search --regex`, case-sensitive, with its errors escaped
 /// for a terminal.
 fn build_regex(pattern: &str) -> Result<Regex, CliRunError> {
-    compile_regex(pattern, pattern, false).map_err(|mut error| {
-        error.message = escape_controls(&error.message);
-        error.details = error.details.map(|details| escape_controls(&details));
-        error
-    })
+    compile_regex(pattern, pattern, false).map_err(escape_error)
 }
 
 /// The groups that `template` names, by the rules of the regex crate:

@@ -1,3 +1,4 @@
+use super::annotate_bulk::escape_error;
 use super::common::{
     AnalysisProjectMetaShim, CliRunError, StringValues, analyzer_version, map_store_error,
     parse_address, project_image_source, project_json, resolve_project_dir,
@@ -73,11 +74,16 @@ pub(crate) fn handle_search(
         raw_names,
     } = args;
     let query = query.as_str();
+    // The text error shows the pattern; JSON carries it as it is.
     let matcher = NameMatcher::ranking(
         query,
         regex,
         CaseMode::from_flags(ignore_case, smart_case, CaseMode::Sensitive),
-    )?;
+    )
+    .map_err(|error| match output_settings.format {
+        output::OutputFormat::Text => escape_error(error),
+        output::OutputFormat::Json => error,
+    })?;
     let mode = IndexMode::from_env()?;
     let kinds: Option<Vec<String>> = kind_filter.as_deref().map(split_kind_list);
     if let Some(kinds) = &kinds {
