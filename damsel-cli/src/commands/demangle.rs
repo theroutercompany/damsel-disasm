@@ -145,7 +145,10 @@ pub(crate) fn report_listing_renders() {
 /// and budget constant and the stop marker, so that a change to any of them
 /// is a new id and the next command that builds an index builds it again.
 /// The token for the stop marker is written out in the format string below;
-/// change it together with [`STOPPED_FORM`].
+/// change it together with [`STOPPED_FORM`]. The last token names the index
+/// of Swift names that `search` reads (`Nav::swift_names`): an index built
+/// before it has none, and is built again by the next command that builds
+/// one, `search` among them.
 pub(crate) fn index_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| {
@@ -153,7 +156,7 @@ pub(crate) fn index_id() -> &'static str {
             "cpp-readable;scheme=itanium;version={};steps={};depth={};output={};input={};\
              budget-base-steps={BUDGET_BASE_STEPS};budget-steps-per-name={BUDGET_STEPS_PER_NAME};\
              budget-base-bytes={BUDGET_BASE_BYTES};budget-bytes-per-name={BUDGET_BYTES_PER_NAME};\
-             stop-marker=empty-text",
+             stop-marker=empty-text;layout=swift-name-lookup",
             itanium::VERSION,
             DEFAULT_LIMITS.steps,
             DEFAULT_LIMITS.depth,

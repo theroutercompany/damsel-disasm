@@ -804,6 +804,69 @@ mod tests {
         }
     }
 
+    /// `swift_names` gives the rows the scan for `$s` gave, kept to those
+    /// that start with `$s` or `_$s`, in its order, and reads them by the
+    /// index of Swift names, not by a scan of the name table.
+    #[test]
+    fn swift_names_are_the_scan_rows_read_by_their_own_index() {
+        use crate::{AnalysisProjectMeta, Create, ProjectId, open_store};
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p.damsel");
+        std::fs::create_dir(&dir).unwrap();
+        let meta = AnalysisProjectMeta {
+            project_id: ProjectId::new("p"),
+            name: "p".to_string(),
+            analyzer_version: "test".to_string(),
+        };
+        let store = open_store(&dir.join("project.db"), Create::New, &meta).unwrap();
+        let nav = rebuild(&store).unwrap();
+        let rows: [(i64, &str, Option<i64>, Option<&str>); 12] = [
+            (0, "_Z3fooi", Some(1), Some("foo(int)")),
+            (0, "$s4main3fooyyF", Some(2), None),
+            (1, "$s4main3fooyyF", None, None),
+            (0, "_$s4main3baryyF", Some(3), None),
+            (2, "_$s4main3bazyyF", None, None),
+            (3, "$s4main3sectyyF", None, None),
+            (0, "$s", Some(4), None),
+            (0, "_$s", Some(5), None),
+            (0, "x$s4main3fooyyF", Some(6), None),
+            (0, "_Z1a$s", Some(7), None),
+            (0, "$S4main3fooyyF", Some(8), None),
+            (0, "$s4main3fooyyF", Some(1), None),
+        ];
+        for (kind, name, addr, display) in rows {
+            nav.conn
+                .execute(
+                    "INSERT INTO nav_name (kind, name, addr, display) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![kind, name, addr, display],
+                )
+                .unwrap();
+        }
+        let scan: Vec<NameHit> = nav
+            .search_names_raw("$s", None, usize::MAX)
+            .unwrap()
+            .into_iter()
+            .filter(|hit| hit.name.starts_with("$s") || hit.name.starts_with("_$s"))
+            .collect();
+        assert_eq!(scan.len(), 8);
+        assert_eq!(nav.swift_names().unwrap(), scan);
+
+        let plan: Vec<String> = nav
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", query::swift_names_sql()))
+            .unwrap()
+            .query_map([], |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("USING COVERING INDEX nav_name_swift")),
+            "{plan:?}"
+        );
+    }
+
     #[test]
     fn parses_object_key_addresses() {
         assert_eq!(parse_address("0x1000"), Some(0x1000));

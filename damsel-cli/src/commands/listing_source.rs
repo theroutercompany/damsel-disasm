@@ -700,31 +700,17 @@ fn annotation_candidate(
     })
 }
 
-/// One scan of the name table for names whose readable form may differ:
-/// those that contain `contains`, kept when they start with one of
-/// `starts`. The two scans take disjoint names.
-struct ReadableScan {
-    contains: &'static str,
-    starts: &'static [&'static str],
-}
+/// The starts of a Swift name. The index stores the readable form of C++
+/// names, so a search matches those through the index; a Swift name is
+/// made readable when it is shown, and comes from the index's lookup of
+/// Swift names ([`Nav::swift_names`]), which reads those rows only.
+const SWIFT_STARTS: [&str; 2] = ["$s", "_$s"];
 
-/// Swift only: the index stores the readable form of C++ names, so a
-/// search matches those through the index; a Swift name is made readable
-/// when it is shown, and is found by this scan.
-const READABLE_SCANS: [ReadableScan; 1] = [ReadableScan {
-    contains: "$s",
-    starts: &["$s", "_$s"],
-}];
-
-/// The scans a literal search makes for readable-form matches the index
-/// does not hold: none with `--raw-names`, or when no wanted kind has a
-/// readable form.
-fn readable_scans(raw_names: bool, wanted: bool) -> &'static [ReadableScan] {
-    if raw_names || !wanted {
-        &[]
-    } else {
-        &READABLE_SCANS
-    }
+/// Whether a literal search takes the Swift names for readable-form
+/// matches the index does not hold: not with `--raw-names`, nor when no
+/// wanted kind has a readable form.
+fn takes_swift_names(raw_names: bool, wanted: bool) -> bool {
+    !raw_names && wanted
 }
 
 fn search_from_index(index: &Nav, query: &SearchQuery<'_>) -> Result<Vec<Candidate>, StoreError> {
@@ -767,14 +753,14 @@ fn search_from_index(index: &Nav, query: &SearchQuery<'_>) -> Result<Vec<Candida
             // The index stores no readable form for a Swift name (`$s` or
             // `_$s` first), so these are all the names that can match by
             // their readable form alone.
-            // One scan of the name table for all kinds.
+            // One lookup of the Swift names for all kinds.
             let readable = |kind: NameKind| kind != NameKind::Section && name_kinds.contains(&kind);
             let wanted = name_kinds.iter().any(|kind| readable(*kind));
-            for scan in readable_scans(query.raw_names, wanted) {
-                for hit in index.search_names_raw(scan.contains, None, usize::MAX)? {
+            if takes_swift_names(query.raw_names, wanted) {
+                for hit in index.swift_names()? {
                     if readable(hit.kind)
                         && !hit.name.contains(literal)
-                        && scan.starts.iter().any(|start| hit.name.starts_with(start))
+                        && SWIFT_STARTS.iter().any(|start| hit.name.starts_with(start))
                     {
                         candidates.push(name_candidate(
                             hit.kind,
@@ -988,13 +974,9 @@ mod readable_scan_tests {
 
     #[test]
     fn raw_names_makes_no_readable_scan() {
-        assert!(readable_scans(true, true).is_empty());
-        assert!(readable_scans(false, false).is_empty());
-        let contains: Vec<_> = readable_scans(false, true)
-            .iter()
-            .map(|scan| scan.contains)
-            .collect();
-        assert_eq!(contains, ["$s"]);
+        assert!(!takes_swift_names(true, true));
+        assert!(!takes_swift_names(false, false));
+        assert!(takes_swift_names(false, true));
     }
 
     #[test]
@@ -1006,9 +988,7 @@ mod readable_scan_tests {
             ("__Z3fooi", false),
             ("_Z1a$s", false),
         ] {
-            let scanned = READABLE_SCANS
-                .iter()
-                .any(|scan| scan.starts.iter().any(|start| name.starts_with(start)));
+            let scanned = SWIFT_STARTS.iter().any(|start| name.starts_with(start));
             assert_eq!(scanned, taken, "{name}");
         }
     }
