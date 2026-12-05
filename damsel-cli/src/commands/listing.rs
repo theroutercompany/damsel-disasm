@@ -7,7 +7,7 @@ use super::listing_source::{
     FunctionQuery, IndexMode, ListingSource, Readable, SearchKinds, SearchQuery, StringQuery,
     StringRow, XrefQuery, target_looks_loadable,
 };
-use super::name_filter::{CaseMode, NameMatcher, split_kind_list};
+use super::name_filter::{CaseMode, NameMatcher, pattern_error, split_kind_list};
 use crate::output;
 use clap::Args;
 use std::path::PathBuf;
@@ -77,7 +77,8 @@ pub(crate) fn handle_search(
         query,
         regex,
         CaseMode::from_flags(ignore_case, smart_case, CaseMode::Sensitive),
-    )?;
+    )
+    .map_err(pattern_error(output_settings.format))?;
     let mode = IndexMode::from_env()?;
     let kinds: Option<Vec<String>> = kind_filter.as_deref().map(split_kind_list);
     if let Some(kinds) = &kinds {
@@ -331,7 +332,8 @@ pub(crate) fn handle_strings(
                 CaseMode::from_flags(ignore_case, smart_case, CaseMode::Sensitive),
             )
         })
-        .transpose()?;
+        .transpose()
+        .map_err(pattern_error(output_settings.format))?;
     let mode = IndexMode::from_env()?;
 
     let project_dir = resolve_project_dir(&project)?;
@@ -557,7 +559,8 @@ pub(crate) fn handle_functions(
                 CaseMode::from_flags(ignore_case, smart_case, CaseMode::Sensitive),
             )
         })
-        .transpose()?;
+        .transpose()
+        .map_err(pattern_error(output_settings.format))?;
     // A non-empty, case-sensitive literal goes to the index as it is.
     let literal = name_filter
         .as_deref()
