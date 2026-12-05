@@ -10,6 +10,8 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- The terminal navigator has a session state and an update function (no
+  command uses them yet).
 - `damsel_project::put_annotations` writes many annotations of one actor in
   one transaction (all or none), with the same facts, audit events,
   retirements and navigation index as the same annotations written one by
