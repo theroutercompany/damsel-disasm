@@ -15,6 +15,7 @@ use crate::elf::read_module;
 use crate::report::{
     FileState, ModuleFile, ModuleImage, ModuleLoader, ProcessReport, build_report,
 };
+use crate::trace::{TraceFile, TraceFileLoader};
 use std::io::ErrorKind;
 
 /// `ESRCH`: the task went away between opening and reading its file.
@@ -217,7 +218,7 @@ const PATH_ONLY: i32 = 0o10000000;
 const NO_TERMINAL: i32 = 0o400;
 
 /// What [`open_regular`] found at a path.
-enum Opened {
+pub(crate) enum Opened {
     /// A regular file, open for reading, and its metadata.
     File(std::fs::File, std::fs::Metadata),
     /// Something else: a directory, a device, a pipe, a socket.
@@ -233,7 +234,7 @@ enum Opened {
 /// effects. So the path is resolved once, into a handle that opens
 /// nothing (`O_PATH`); the handle is looked at, and only a regular file
 /// is opened for reading, through the handle itself.
-fn open_regular(path: &str) -> std::io::Result<Opened> {
+pub(crate) fn open_regular(path: &str) -> std::io::Result<Opened> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let handle = std::fs::OpenOptions::new()
@@ -404,6 +405,73 @@ impl ModuleLoader for ProcessFiles {
                 detail: failure.or_else(|| Some("no path to look the file up under".to_string())),
                 image: None,
             },
+        }
+    }
+}
+
+/// Opens the files that the frames of a trace are in, by their plain
+/// path, with the read limits of a snapshot.
+///
+/// The traced process may be gone, so its files cannot be compared
+/// with what it mapped. The loader gives the time the file's inode last
+/// changed (written, renamed into place, its rights changed): the
+/// kernel sets it itself and no user can set it back, so a frame of a
+/// call made before that time is not placed in the file. The names
+/// strace printed are checked against the file as well (see
+/// `build_trace_report`).
+pub(crate) struct TraceFiles {
+    files: ProcessFiles,
+}
+
+impl TraceFiles {
+    pub(crate) fn new() -> Self {
+        Self {
+            files: ProcessFiles::under(vec![String::new()]),
+        }
+    }
+}
+
+/// Change time of a file, in microseconds since the epoch, rounded up.
+fn changed_us(metadata: &std::fs::Metadata) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let seconds = u64::try_from(metadata.ctime()).ok()?;
+    let nanos = u64::try_from(metadata.ctime_nsec()).ok()?;
+    seconds
+        .checked_mul(1_000_000)?
+        .checked_add(nanos.div_ceil(1000))
+}
+
+impl TraceFileLoader for TraceFiles {
+    fn load(&mut self, path: &str) -> TraceFile {
+        let failed = |state: &'static str, detail: String| TraceFile {
+            state,
+            detail: Some(detail),
+            image: None,
+            changed_us: None,
+        };
+        // One lookup: the path is resolved once into a handle, and only a
+        // regular file is opened through it, so the path cannot be swapped
+        // for a device or a pipe in between.
+        let (file, metadata) = match open_regular(path) {
+            Ok(Opened::File(file, metadata)) => (file, metadata),
+            Ok(Opened::Other(_)) => {
+                return failed("not_an_image", format!("{path} is not a regular file"));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return failed("deleted", format!("{path} is not there any more"));
+            }
+            Err(error) => return failed("unreadable", format!("cannot open {path}: {error}")),
+        };
+        let changed_us = changed_us(&metadata);
+        match self.files.read_image(file, metadata.len()) {
+            Ok((image, note)) => TraceFile {
+                state: "read",
+                detail: note,
+                image: Some(image),
+                changed_us,
+            },
+            Err(NoImage::Not(detail)) => failed("not_an_image", detail),
+            Err(NoImage::OverLimit(detail)) => failed("over_limit", detail),
         }
     }
 }

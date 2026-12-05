@@ -1,0 +1,24 @@
+1796155292.249699 mmap(NULL, 4096, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANONYMOUS|21<<MAP_HUGE_SHIFT, -1, 0) = 0x7fcbd4f54000 <0.000048>
+ > /usr/lib/x86_64-linux-gnu/libc.so.6(__mmap+0x2c) [0x1255ac]
+ > /work/e1bin(main+0x2f) [0x1218]
+ > /usr/lib/x86_64-linux-gnu/libc.so.6(__libc_init_first+0x8a) [0x2a1ca]
+1796155292.258743 mmap(NULL, 4096, PROT_READ|PROT_WRITE|PROT_EXEC|0x100, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7fcbd4f53000 <0.000107>
+ > /usr/lib/x86_64-linux-gnu/libc.so.6(__mmap+0x2c) [0x1255ac]
+ > /work/e1bin(main+0xac) [0x1295]
+ > /usr/lib/x86_64-linux-gnu/libc.so.6(__libc_init_first+0x8a) [0x2a1ca]
+1796155292.259697 openat(AT_FDCWD</work>, "/work/lib-", O_RDWR|O_CREAT|O_TRUNC, 0700) = 3</work/lib-> <0.000084>
+ > /usr/lib/x86_64-linux-gnu/libc.so.6(__open64+0x55) [0x11b405]
+ > /work/e1bin(main+0x11f) [0x1308]
+ > /usr/lib/x86_64-linux-gnu/libc.so.6(__libc_init_first+0x8a) [0x2a1ca]
+ > /usr/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b) [0x2a28b]
+ > /work/e1bin(_start+0x25) [0x1125]
+1796155292.260456 ftruncate(3</work/lib->, 4096) = 0 <0.000061>
+ > /usr/lib/x86_64-linux-gnu/libc.so.6(ftruncate+0xb) [0x11f0fb]
+ > /work/e1bin(main+0x12d) [0x1316]
+ > /usr/lib/x86_64-linux-gnu/libc.so.6(__libc_init_first+0x8a) [0x2a1ca]
+ > /usr/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b) [0x2a28b]
+ > /work/e1bin(_start+0x25) [0x1125]
+1796155292.261014 mmap(NULL, 4096, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE, 3</work/lib->, 0) = 0x7fcbd4f52000 <0.000055>
+ > /usr/lib/x86_64-linux-gnu/libc.so.6(__mmap+0x2c) [0x1255ac]
+ > /work/e1bin(main+0x14f) [0x1338]
+ > /usr/lib/x86_64-linux-gnu/libc.so.6(__libc_init_first+0x8a) [0x2a1ca]

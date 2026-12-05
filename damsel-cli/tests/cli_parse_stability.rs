@@ -838,6 +838,32 @@ observe check
 observe check --no-such-flag
 observe check extra
 
+# observe trace
+observe trace -- /bin/true
+observe trace --syscalls memory,files -- /bin/true arg
+observe trace --syscalls memory --syscalls network -- /bin/true
+observe trace --project project --project other -- /bin/true
+observe trace --keep logs -- /bin/true
+observe trace --timeline 0 -- /bin/true
+observe trace --import logs/trace
+observe trace --import logs/trace --project project --timeline 5
+observe trace --import logs/trace --page-size 4096
+observe trace --import logs/trace --page-size 16384
+observe trace --import logs/trace --page-size 65536
+# rejected
+observe trace
+observe trace /bin/true
+observe trace --import logs/trace -- /bin/true
+observe trace --import logs/trace --keep logs
+observe trace --import logs/trace --syscalls memory
+observe trace --timeline -1 -- /bin/true
+observe trace --timeline nope -- /bin/true
+observe trace --keep -- /bin/true
+observe trace --import logs/trace --page-size 5000
+observe trace --page-size 4096
+observe trace --page-size 4096 -- /bin/true
+observe trace --no-such-flag -- /bin/true
+
 # resolve
 resolve project expr
 resolve project -[Speaker-init]
