@@ -5,6 +5,7 @@ mod codesign;
 mod disasm;
 mod dwarf;
 mod dyld;
+mod dysymtab_symbols;
 mod errors;
 mod export_trie;
 mod kernelcache;

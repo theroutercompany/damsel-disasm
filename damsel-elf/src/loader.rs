@@ -119,11 +119,11 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
         }
         let Some(name) = section_budget.text(name_bytes, 1) else { continue };
         let sh_flags = match section.flags() {
-            object::SectionFlags::Elf { sh_flags } => sh_flags,
+            object::SectionFlags::Elf { sh_flags, .. } => sh_flags.0,
             _ => 0,
         };
-        let executable = sh_flags & u64::from(object::elf::SHF_EXECINSTR) != 0;
-        let allocated = sh_flags & u64::from(object::elf::SHF_ALLOC) != 0;
+        let executable = sh_flags & object::elf::SHF_EXECINSTR.0 != 0;
+        let allocated = sh_flags & object::elf::SHF_ALLOC.0 != 0;
         let kind = match section.kind() {
             object::SectionKind::Text => "text",
             object::SectionKind::Data => "data",
@@ -147,8 +147,8 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
     let exec_ranges: Vec<(u64, u64)> = file
         .sections()
         .filter(|s| match s.flags() {
-            object::SectionFlags::Elf { sh_flags } => {
-                sh_flags & u64::from(object::elf::SHF_EXECINSTR) != 0
+            object::SectionFlags::Elf { sh_flags, .. } => {
+                sh_flags.0 & object::elf::SHF_EXECINSTR.0 != 0
             }
             _ => false,
         })
@@ -225,7 +225,7 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
                 .any(|&(start, end)| start <= address && address < end);
             let version = if dynamic {
                 version_table.as_ref().and_then(|table| {
-                    let index = table.version_index(endian, object::SymbolIndex(symbol_index));
+                    let index = table.version_index(endian, object::SymbolIndex(symbol_index)).index();
                     table
                         .version(index)
                         .ok()
@@ -326,7 +326,7 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
         .iter()
         .map(|ph| crate::walker::RawSegment {
             p_type: ph.p_type(endian),
-            p_flags: ph.p_flags(endian),
+            p_flags: ph.p_flags(endian).0,
             p_offset: ph.p_offset(endian),
             p_vaddr: ph.p_vaddr(endian),
             p_filesz: ph.p_filesz(endian),
@@ -508,12 +508,12 @@ fn is_marker_symbol(name: &str) -> bool {
     mapping("$x") || mapping("$d")
 }
 
-fn map_architecture(machine: u16) -> Result<Architecture> {
+fn map_architecture(machine: object::elf::Machine) -> Result<Architecture> {
     match machine {
         object::elf::EM_X86_64 => Ok(Architecture::X86_64),
         object::elf::EM_AARCH64 => Ok(Architecture::Arm64),
         other => Err(ElfError::UnsupportedLayout(format!(
-            "unsupported ELF machine type {other}"
+            "unsupported ELF machine type {}", other.0
         ))),
     }
 }

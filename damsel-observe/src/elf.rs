@@ -91,7 +91,7 @@ pub(crate) fn read_module(bytes: &[u8], index_budget: u64) -> Result<ModuleParts
                 address: segment.p_vaddr(endian),
                 file_offset: segment.p_offset(endian),
                 file_size: segment.p_filesz(endian),
-                executable: segment.p_flags(endian) & elf::PF_X != 0,
+                executable: segment.p_flags(endian).0 & elf::PF_X.0 != 0,
             })
             .collect(),
     };
@@ -165,10 +165,10 @@ fn code_symbols(
 ) -> Result<(SymbolIndex, u64), String> {
     let mut code_ranges = Vec::new();
     for section in file.sections() {
-        let SectionFlags::Elf { sh_flags } = section.flags() else {
+        let SectionFlags::Elf { sh_flags, .. } = section.flags() else {
             continue;
         };
-        if sh_flags & u64::from(elf::SHF_EXECINSTR) == 0 {
+        if sh_flags.0 & elf::SHF_EXECINSTR.0 == 0 {
             continue;
         }
         if code_ranges.len() == MAX_CODE_SECTIONS {

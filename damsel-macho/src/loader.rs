@@ -264,7 +264,7 @@ pub(crate) fn arm64_candidates<Fat: FatArch>(arches: &[Fat]) -> Vec<(u8, usize, 
         .enumerate()
         .filter(|(_, arch)| arch.architecture() == object::Architecture::Aarch64)
         .map(|(index, arch)| {
-            let subtype = arch.cpusubtype() & !CPU_SUBTYPE_MASK;
+            let subtype = arch.cpusubtype().0 & !CPU_SUBTYPE_MASK;
             (
                 arm64_subtype_rank(subtype),
                 index,
@@ -489,7 +489,7 @@ fn checked_range(offset: u64, size: u64, file_len: u64) -> Result<std::ops::Rang
 }
 
 fn arm64_subtype_rank(subtype: u32) -> u8 {
-    match subtype {
+    match object::macho::CpuSubtypeId(subtype) {
         CPU_SUBTYPE_ARM64E => 2,
         CPU_SUBTYPE_ARM64_ALL => 1,
         _ => 0,
@@ -498,7 +498,7 @@ fn arm64_subtype_rank(subtype: u32) -> u8 {
 
 pub(crate) fn map_selected_architecture(cputype: u32, cpusubtype: u32) -> Result<Architecture> {
     let subtype = cpusubtype & !CPU_SUBTYPE_MASK;
-    match (cputype, subtype) {
+    match (object::macho::CpuType(cputype), object::macho::CpuSubtypeId(subtype)) {
         (object::macho::CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E) => Ok(Architecture::Arm64e),
         (object::macho::CPU_TYPE_ARM64, _) => Ok(Architecture::Arm64),
         _ => Err(MachoError::UnsupportedThinArchitecture {
@@ -511,7 +511,7 @@ pub(crate) fn map_selected_architecture(cputype: u32, cpusubtype: u32) -> Result
 fn map_slice_architecture(kind: object::Architecture, cpusubtype: u32) -> Option<Architecture> {
     let subtype = cpusubtype & !CPU_SUBTYPE_MASK;
     match kind {
-        object::Architecture::Aarch64 => Some(if subtype == CPU_SUBTYPE_ARM64E {
+        object::Architecture::Aarch64 => Some(if subtype == CPU_SUBTYPE_ARM64E.0 {
             Architecture::Arm64e
         } else {
             Architecture::Arm64
@@ -529,7 +529,7 @@ fn collect_fat_slice_descriptors<Fat: FatArch>(
     let mut descriptors = arches
         .iter()
         .filter_map(|arch| {
-            let architecture = map_slice_architecture(arch.architecture(), arch.cpusubtype())?;
+            let architecture = map_slice_architecture(arch.architecture(), arch.cpusubtype().0)?;
             let (offset, size) = arch.file_range();
             if checked_range(offset, size, file_len).is_err() {
                 return None;
@@ -538,14 +538,14 @@ fn collect_fat_slice_descriptors<Fat: FatArch>(
                 offset,
                 size,
                 is_universal: true,
-                cpu_subtype: arch.cpusubtype() & !CPU_SUBTYPE_MASK,
+                cpu_subtype: arch.cpusubtype().0 & !CPU_SUBTYPE_MASK,
                 architecture,
                 // Only an arm64 entry can be the selection; an entry of
                 // another CPU type may name the same range and subtype.
                 selected: arch.architecture() == object::Architecture::Aarch64
                     && offset == selected.offset
                     && size == selected.size
-                    && (arch.cpusubtype() & !CPU_SUBTYPE_MASK) == selected.cpu_subtype,
+                    && (arch.cpusubtype().0 & !CPU_SUBTYPE_MASK) == selected.cpu_subtype,
             })
         })
         .collect::<Vec<_>>();
@@ -636,8 +636,8 @@ fn collect_sections<'a>(
                 && (section.kind() == object::SectionKind::Text
                     || matches!(
                         section.flags(),
-                        SectionFlags::MachO { flags }
-                            if flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS) != 0
+                        SectionFlags::MachO { flags, .. }
+                            if flags.0 & (S_ATTR_PURE_INSTRUCTIONS.0 | S_ATTR_SOME_INSTRUCTIONS.0) != 0
                     ));
 
             Section {
@@ -725,7 +725,7 @@ fn collect_symbols<'a>(file: &object::File<'a, &'a [u8]>) -> Vec<Symbol> {
             defined: !symbol.is_undefined(),
             global: symbol.is_global(),
             weak: symbol.is_weak()
-                || matches!(symbol.flags(), SymbolFlags::MachO { n_desc } if n_desc & 0x40 != 0),
+                || matches!(symbol.flags(), SymbolFlags::MachO { n_desc, .. } if n_desc.0 & 0x40 != 0),
             section,
         });
     }
@@ -792,7 +792,7 @@ fn collect_imports<'a>(
         );
     }
 
-    for import in file.imports().map_err(|error| {
+    for import in crate::dysymtab_symbols::imports_of_file(file).map_err(|error| {
         MachoError::MalformedDyldPayload(format!("import table parse error: {error}"))
     })? {
         let dylib = if import.library().is_empty() {
@@ -971,7 +971,7 @@ fn augment_dysymtab_bindings_and_stubs(
         let entries = raw.indirect_symbols(endian, indirect_symbols)?;
         let (file_offset, _) = section.file_range().unwrap_or((0, 0));
         for (index, raw_symbol) in entries.iter().enumerate() {
-            let symbol_index = raw_symbol.get(endian);
+            let symbol_index = raw_symbol.get(endian).0;
             if is_special_indirect_symbol(symbol_index) {
                 continue;
             }
@@ -1048,7 +1048,7 @@ fn augment_dysymtab_bindings_and_stubs(
         }
         let entries = raw.indirect_symbols(endian, indirect_symbols)?;
         for (index, raw_symbol) in entries.iter().enumerate() {
-            let symbol_index = raw_symbol.get(endian);
+            let symbol_index = raw_symbol.get(endian).0;
             if is_special_indirect_symbol(symbol_index) {
                 continue;
             }
@@ -1166,8 +1166,8 @@ fn augment_dysymtab_bindings_and_stubs(
 }
 
 fn is_special_indirect_symbol(symbol_index: u32) -> bool {
-    symbol_index == INDIRECT_SYMBOL_LOCAL
-        || symbol_index == (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)
+    symbol_index == INDIRECT_SYMBOL_LOCAL.0
+        || symbol_index == (INDIRECT_SYMBOL_LOCAL.0 | INDIRECT_SYMBOL_ABS.0)
 }
 
 fn binding_source_rank(source: ImportBindingSource) -> u8 {
