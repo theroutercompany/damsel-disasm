@@ -17,7 +17,7 @@ use crate::image::{ElfDynamicEntry, ElfExternal, ElfImage, ElfSection, ElfSegmen
 use crate::object_file::ObjectLayout;
 use damsel_core::Architecture;
 use object::elf::FileHeader64;
-use object::read::elf::{ElfFile, FileHeader, ProgramHeader};
+use object::read::elf::{ElfFile, FileHeader, ProgramHeader, Sym as _};
 use object::{Endianness, Object, ObjectSection, ObjectSymbol};
 use std::path::Path;
 use thiserror::Error;
@@ -191,9 +191,11 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
             // A symbol of an object file with no place in the layout has
             // address 0: one in a section that is not laid out, and an
             // absolute symbol, whose value is a number and no address.
+            // A linked file's symbol keeps its value. Object gives 0 for SHN_COMMON, whose
+            // value an object file reads as an alignment, so the raw value is read here.
             let address = match &layout {
                 Some(layout) => layout.symbol_address(&symbol, !dynamic).unwrap_or(0),
-                None => symbol.address(),
+                None => symbol.elf_symbol().st_value(endian),
             };
             // An undefined symbol of an object file with a slot is an
             // import of the file.

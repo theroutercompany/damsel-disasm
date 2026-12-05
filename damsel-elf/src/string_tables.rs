@@ -5,8 +5,8 @@
 //! when that section is read. Object 0.39 read names lazily, so a table that ran
 //! past the end of the file made only its names unreadable, and the rest of the
 //! file loaded. damsel keeps that behaviour. The parser sees a copy in which those
-//! names fail to read: the section-name table is read through section 0, which is
-//! normally empty, and each symbol or dynamic section links to section 0 instead.
+//! names fail to read: the section-name table is read from a NOBITS section, which
+//! object reads as empty, and each symbol or dynamic section gets link 0 instead.
 //! The file on disk, and every section offset and size that damsel reports, stay
 //! as they are.
 
@@ -25,8 +25,11 @@ const SH_LINK: usize = 0x28;
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
 const SHT_DYNAMIC: u32 = 6;
+const SHT_NOBITS: u32 = 8;
 const SHT_DYNSYM: u32 = 11;
 const SHN_XINDEX: u16 = 0xffff;
+/// The first reserved section index. A section index below it fits in e_shstrndx.
+const SHN_LORESERVE: u64 = 0xff00;
 
 /// The section types whose link names the string table that object reads their
 /// names from. A relocation section's link is a symbol table, so it is not one.
@@ -151,6 +154,10 @@ fn unreadable_string_tables(bytes: &[u8]) -> Vec<Edit> {
     let mut name_table_past_end = false;
     for index in 0..table.count {
         let header = table.entry(index);
+        // Object reads no data for a NOBITS section, so its offset and size never matter.
+        if read_u32(bytes, header + SH_TYPE, big_endian) == SHT_NOBITS {
+            continue;
+        }
         let offset = read_u64(bytes, header + SH_OFFSET, big_endian);
         let size = read_u64(bytes, header + SH_SIZE, big_endian);
         // An offset and size that overflow fail in object 0.39 too, so they stay.
@@ -184,14 +191,31 @@ fn unreadable_string_tables(bytes: &[u8]) -> Vec<Edit> {
         }
     }
     // Object reads the section-name table at e_shstrndx, or at section 0's link when
-    // e_shstrndx is SHN_XINDEX. Point it at section 0 with link 0, so the names come
-    // from section 0, which is normally empty. The name table keeps its offset and
-    // size, so its section keeps the executable range that damsel reports.
-    if name_table_past_end {
-        edits.push(Edit::u16(E_SHSTRNDX, SHN_XINDEX, big_endian));
-        edits.push(Edit::u32(table.entry(0) + SH_LINK, 0, big_endian));
+    // e_shstrndx is SHN_XINDEX. A name table past the end is read from a NOBITS
+    // section instead, which object reads as empty whatever its offset and size, so
+    // no section's data is read as names. The name table keeps its offset and size,
+    // so its section keeps the executable range that damsel reports. A file with no
+    // name table, e_shstrndx 0, is left as it is.
+    if name_table_past_end && table.name_index != 0 {
+        match empty_section(bytes, &table) {
+            Some(index) => edits.push(Edit::u16(E_SHSTRNDX, index as u16, big_endian)),
+            None => {
+                // With no NOBITS section, section 0 becomes one, and holds no data.
+                edits.push(Edit::u16(E_SHSTRNDX, SHN_XINDEX, big_endian));
+                edits.push(Edit::u32(table.entry(0) + SH_LINK, 0, big_endian));
+                edits.push(Edit::u32(table.entry(0) + SH_TYPE, SHT_NOBITS, big_endian));
+            }
+        }
     }
     edits
+}
+
+/// The first NOBITS section, whose data object reads as empty.
+fn empty_section(bytes: &[u8], table: &Table) -> Option<u64> {
+    let end = table.count.min(SHN_LORESERVE);
+    (1..end).find(|&index| {
+        read_u32(bytes, table.entry(index) + SH_TYPE, table.big_endian) == SHT_NOBITS
+    })
 }
 
 fn read_u16(bytes: &[u8], at: usize, big_endian: bool) -> u16 {
@@ -234,7 +258,6 @@ mod tests {
     const SHSTRTAB: usize = 7;
     const STRTAB: usize = 8;
     const SHT_RELA: u32 = 4;
-    const SHT_NOBITS: u32 = 8;
     const SHT_PROGBITS: u32 = 1;
     // .bss, a NOBITS section in the sample. Object reads it as empty.
     const BSS: usize = 4;

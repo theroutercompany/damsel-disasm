@@ -4,7 +4,9 @@
 
 use crate::resolve::{LoadSegment, ModuleLayout};
 use damsel_elf::ElfImage;
-use object::read::elf::{ElfFile64, FileHeader, NoteIterator, ProgramHeader, SectionHeader};
+use object::read::elf::{
+    ElfFile64, FileHeader, NoteIterator, ProgramHeader, SectionHeader, Sym as _,
+};
 use object::{Endianness, Object, ObjectSection, ObjectSymbol, SectionFlags, elf};
 use serde::Serialize;
 
@@ -212,7 +214,8 @@ fn code_symbols(
         if scanned > file_size {
             return Err("its symbol names are longer together than the file".to_string());
         }
-        let address = symbol.address();
+        // A linked file's symbol keeps its value, as object 0.39 gave it, even for SHN_COMMON.
+        let address = symbol.elf_symbol().st_value(file.endian());
         if name.is_empty() || symbol.is_undefined() || !in_code(address) {
             continue;
         }

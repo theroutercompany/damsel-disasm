@@ -15,6 +15,7 @@ mod object_compat;
 mod peek;
 mod shared_cache;
 mod shared_cache_query;
+mod symbol_strings;
 
 pub use analysis::{
     CodePassError, FunctionBound, IngestError, IngestOptions, IngestOutcome, RecoveryError,

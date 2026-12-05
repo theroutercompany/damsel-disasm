@@ -50,7 +50,11 @@ fn load_from_source(
     let (slice, mut available_slices) = select_slice(bytes)?;
     let slice_range = checked_range(slice.offset, slice.size, bytes.len() as u64)?;
     let slice_bytes = &bytes[slice_range];
-    let object_file = object::File::parse(slice_bytes).map_err(|error| {
+    // Object 0.41 reads a symbol table's strings while it parses the slice, so a table past
+    // the end fails the parse. The parser gets a copy in which such a table is empty, which
+    // keeps its names unreadable as object 0.39 did.
+    let symbol_strings = crate::symbol_strings::tolerate_symbol_strings(slice_bytes);
+    let object_file = object::File::parse(symbol_strings.as_ref()).map_err(|error| {
         if slice.is_universal {
             MachoError::MalformedFatBinary(format!(
                 "selected arm64 slice object parse error: {error}"
@@ -109,8 +113,9 @@ fn load_from_source(
     let relocations = collect_relocations(&object_file)?;
     let objc = collect_objc_metadata(slice_bytes, &sections, &symbols);
     let mut dyld = collect_dyld_metadata(&goblin_mach, slice_bytes, &segments)?;
+    // This reads object's view of the slice, so it takes the same copy as the parse above.
     augment_dysymtab_bindings_and_stubs(
-        slice_bytes,
+        symbol_strings.as_ref(),
         &goblin_mach,
         &binds,
         &imports,
