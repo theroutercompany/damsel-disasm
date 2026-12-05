@@ -943,7 +943,7 @@ fn rejects_malformed_bind_offsets_without_leaking_raw_parse_errors() {
     let _ = fs::remove_file(malformed);
     match error {
         MachoError::MalformedDyldPayload(message) => {
-            assert!(message.contains("import table parse error"));
+            assert!(message.contains("bind range is outside the file"), "{message}");
         }
         other => panic!("unexpected error kind: {other}"),
     }

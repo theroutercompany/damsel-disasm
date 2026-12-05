@@ -91,6 +91,14 @@ pub struct Nav {
 }
 
 impl Nav {
+    /// True when the project has a function under a spelling of its
+    /// address other than `{:#x}`. A reader that looks one function up by
+    /// the object key as every producer writes it does not see that
+    /// spelling.
+    pub fn other_spellings(&self) -> Result<bool, StoreError> {
+        Ok(!patches(&self.conn)?)
+    }
+
     /// A key of what this index holds: the project state it was built
     /// from or last patched to, and which build it is. Two reads that see
     /// the same key saw the same rows under the same ids; a rebuild
