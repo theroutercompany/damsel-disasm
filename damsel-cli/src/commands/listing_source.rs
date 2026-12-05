@@ -1112,4 +1112,114 @@ mod readable_scan_tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The bytes this thread has read from files so far (`rchar`): every
+    /// page SQLite reads from the index is a read call on this thread.
+    #[cfg(target_os = "linux")]
+    fn bytes_read_by_this_thread() -> u64 {
+        let io = std::fs::read_to_string("/proc/thread-self/io").expect("read the thread's io");
+        io.lines()
+            .find_map(|line| line.strip_prefix("rchar:"))
+            .and_then(|value| value.trim().parse().ok())
+            .expect("rchar in the thread's io")
+    }
+
+    /// The Swift names of a search come from a lookup of those names, not
+    /// from a read of the whole name table: a search whose query matches
+    /// no name reads less than a quarter of the bytes of the names. The
+    /// count of bytes read stands in for the rows visited, which decide
+    /// the time.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_search_finds_the_swift_names_without_reading_every_name() {
+        use damsel_project::{
+            AddressSpaceId, AnalysisFact, AnalysisProjectMeta, AnalysisSourceKind, Confidence,
+            Create, FactKind, FactProvenance, ObjectId, ProjectId, SourceRecord, TypedStore,
+            open_store,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "damsel-swift-lookup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        ));
+        let meta = AnalysisProjectMeta {
+            project_id: ProjectId::new("01a183ce-ed53-743d-bec2-6451f8ed4bca"),
+            name: "swift-lookup".to_string(),
+            analyzer_version: "0.1.0".to_string(),
+        };
+        let mut store = open_store(&dir.join("p.damsel").join("project.db"), Create::New, &meta)
+            .expect("open store");
+        let source = store
+            .add_source(SourceRecord {
+                source_id: 0,
+                kind: AnalysisSourceKind::MachOImage,
+                label: Some("names".to_string()),
+                content_hash: Some("names".to_string()),
+                parent_source_id: None,
+                address_spaces: vec![AddressSpaceId::new(damsel_project::names::IMAGE_VMADDR)],
+            })
+            .expect("add source");
+        // Many long C++ names and two Swift names.
+        let nest = "12abcdefghijkl".repeat(10);
+        let mut names: Vec<String> = (0..3000)
+            .map(|n| format!("_ZN{nest}5n{n:04}3fooEi"))
+            .collect();
+        let swift = ["$s4main3fooyyF", "_$s4main3baryyF"];
+        names.extend(swift.iter().map(|name| name.to_string()));
+        let name_bytes: usize = names.iter().map(String::len).sum();
+        store.begin_batch().expect("begin");
+        for (index, name) in names.iter().enumerate() {
+            let object = format!("function:{:#x}", 0x1000 + index * 0x100);
+            for payload in [
+                "function_starts".to_string(),
+                format!("symbol_table|name={name}|size=0"),
+            ] {
+                store
+                    .put_fact(AnalysisFact {
+                        source_id: source,
+                        object_id: Some(ObjectId::parse(&object).expect("object")),
+                        kind: FactKind::new("seed"),
+                        payload,
+                        confidence: Confidence::Exact,
+                        provenance: FactProvenance::analyzer("ingest_v1", "0.1.0"),
+                    })
+                    .expect("put fact");
+            }
+        }
+        store.commit_batch().expect("commit");
+
+        // The first open builds the index; the second opens it afresh, with
+        // no page of it in memory.
+        drop(ListingSource::open(&store, IndexMode::Require).expect("build the index"));
+        let source = ListingSource::open(&store, IndexMode::Require).expect("open the index");
+        let before = bytes_read_by_this_thread();
+        let found = source
+            .search(&SearchQuery {
+                literal: Some("zzzz"),
+                raw_names: false,
+                kinds: SearchKinds {
+                    function: true,
+                    symbol: false,
+                    import: false,
+                    section: false,
+                    string: false,
+                    comment: false,
+                    tag: false,
+                },
+                strings: None,
+            })
+            .expect("search");
+        let read = bytes_read_by_this_thread() - before;
+        let mut found: Vec<String> = found.into_iter().map(|c| c.name).collect();
+        found.sort();
+        assert_eq!(found, ["$s4main3fooyyF", "_$s4main3baryyF"]);
+        assert!(
+            read * 4 < name_bytes as u64,
+            "the search read {read} bytes of the index; the names hold {name_bytes}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

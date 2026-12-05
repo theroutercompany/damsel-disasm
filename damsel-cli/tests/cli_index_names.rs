@@ -659,6 +659,67 @@ fn an_index_from_before_the_stop_marker_is_built_again() {
     assert_eq!(stderr_lines(&out, BUDGET_LINE), 1, "{}", text_of(&out));
 }
 
+/// The indexes of the name table, by name.
+fn name_table_indexes(project: &str) -> Vec<String> {
+    let conn = nav_read(project);
+    let mut statement = conn
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'nav_name'
+             ORDER BY name",
+        )
+        .unwrap();
+    statement
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// The token of the id that names the lookup of Swift names.
+const SWIFT_LOOKUP_TOKEN: &str = ";layout=swift-name-lookup";
+
+/// A search finds Swift names by a lookup of those names in the index. An
+/// index built before that lookup, under the earlier id, is built again by
+/// the next search, which then finds a Swift name by its readable form.
+#[test]
+fn an_index_from_before_the_swift_lookup_is_built_again() {
+    let dir = scratch_dir("swift-lookup");
+    let project = project_with_all_names(&dir);
+    assert_eq!(
+        name_table_indexes(&project),
+        ["nav_name_swift"],
+        "the index has no lookup of the Swift names"
+    );
+    let id = meta(&project, "display");
+    assert!(id.ends_with(SWIFT_LOOKUP_TOKEN), "{id}");
+    let earlier = id.replace(SWIFT_LOOKUP_TOKEN, "");
+    nav_write(&project)
+        .execute_batch("DROP INDEX nav_name_swift")
+        .expect("drop the lookup");
+    nav_write(&project)
+        .execute(
+            "UPDATE nav_meta SET value = ?1 WHERE key = 'display'",
+            [&earlier],
+        )
+        .expect("set the earlier id");
+    let out = damsel()
+        .args(["search", &project, "Sample.public"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text_of(&out));
+    assert!(
+        text_of(&out).contains("_$s17DamselSwiftSample9publicAddyS2iF"),
+        "{}",
+        text_of(&out)
+    );
+    assert_eq!(
+        meta(&project, "display"),
+        id,
+        "the index was not built again"
+    );
+    assert_eq!(name_table_indexes(&project), ["nav_name_swift"]);
+}
+
 #[test]
 fn an_index_built_twice_holds_the_same_readable_column() {
     let dir = scratch_dir("twice");
