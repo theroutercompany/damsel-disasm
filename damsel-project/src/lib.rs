@@ -30,17 +30,24 @@ mod target;
 pub use address::AddressSpaceId;
 pub use address::names;
 pub use annotations::{
-    ANNOTATION_FACT_KIND, ANNOTATION_PASS, AnnotationKind, AnnotationRecord, StoredAnnotation,
-    list_annotations, put_annotation, remove_annotation, undo_last_annotation,
+    ANNOTATION_FACT_KIND, ANNOTATION_PASS, AnnotationKind, AnnotationRecord, NewAnnotation, StoredAnnotation,
+    list_annotations, put_annotation, put_annotations, remove_annotation, undo_last_annotation,
 };
 pub use callgraph::{CallGraph, FunctionBounds};
 pub use facts::{AnalysisFact, Confidence, FactKind, FactProvenance};
-pub use functions::{FunctionSummary, function_summaries, list_functions};
+pub use functions::{
+    FunctionAt, FunctionLookup, FunctionSummary, function_summaries, list_functions,
+};
 pub use identity::{SHA256_PREFIX, content_identity};
 pub use object::ObjectId;
 pub use project::{AnalysisProjectMeta, ProjectId, SCHEMA_VERSION};
 pub use snapshot::canonical_export;
 pub use source::AnalysisSourceKind;
+#[doc(hidden)]
+pub use store::sqlite::{
+    RETIRE_ADDED_NULL_SQL, RETIRE_ADDED_SQL, RETIRE_UNDONE_NULL_SQL, RETIRE_UNDONE_SQL,
+    annotation_facts_sql,
+};
 pub use store::{
     Create, ProjectStore, SourceRecord, StoreError, StoreHandle, TypedStore, is_project_store,
     open_store,
