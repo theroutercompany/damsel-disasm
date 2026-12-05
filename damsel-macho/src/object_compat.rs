@@ -96,15 +96,13 @@ where
     // The label heuristic that object 0.39 applied before the section kind:
     // LLVM's local section labels are "ltmp" and digits, at the section's
     // address.
-    if let Ok(name) = symbol.name_bytes() {
-        if symbol.is_local()
-            && name.len() > 4
+    let label = symbol.name_bytes().is_ok_and(|name| {
+        name.len() > 4
             && name.starts_with(b"ltmp")
             && name[4..].iter().all(|byte| byte.is_ascii_digit())
-            && symbol.address() == section.address()
-        {
-            return SymbolKind::Section;
-        }
+    });
+    if label && symbol.is_local() && symbol.address() == section.address() {
+        return SymbolKind::Section;
     }
     match section_kind(&section) {
         SectionKind::Text => SymbolKind::Text,

@@ -86,14 +86,17 @@ where
         if let Some(command) = command.dysymtab().map_err(|error| error.to_string())? {
             dysymtab = Some(command);
         }
-        if twolevel {
-            if let Some(dylib) = command.dylib().map_err(|error| error.to_string())? {
-                libraries.push(
-                    command
-                        .string(endian, dylib.dylib.name)
-                        .map_err(|error| error.to_string())?,
-                );
-            }
+        let dylib = if twolevel {
+            command.dylib().map_err(|error| error.to_string())?
+        } else {
+            None
+        };
+        if let Some(dylib) = dylib {
+            libraries.push(
+                command
+                    .string(endian, dylib.dylib.name)
+                    .map_err(|error| error.to_string())?,
+            );
         }
     }
 
