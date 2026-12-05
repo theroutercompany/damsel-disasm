@@ -54,11 +54,11 @@ pub(crate) fn handle_index(
     let started = Instant::now();
     let (index, mut status) = if force {
         (
-            nav::rebuild(&store).map_err(map_store_error)?,
+            super::demangle::rebuild_index(&store).map_err(map_store_error)?,
             NavStatus::Rebuilt,
         )
     } else {
-        nav::open(&store).map_err(map_store_error)?
+        super::demangle::open_index(&store).map_err(map_store_error)?
     };
     // Freshness is read from the index's meta table only. An index that
     // opens as fresh but cannot be read is damaged: build it once more.
@@ -66,7 +66,7 @@ pub(crate) fn handle_index(
         Ok(values) => values,
         Err(_) if status == NavStatus::Fresh => {
             drop(index);
-            let index = nav::rebuild(&store).map_err(map_store_error)?;
+            let index = super::demangle::rebuild_index(&store).map_err(map_store_error)?;
             status = NavStatus::Rebuilt;
             counts(&index).map_err(map_store_error)?
         }

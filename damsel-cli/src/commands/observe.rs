@@ -507,7 +507,7 @@ pub(crate) fn open_project(project_dir: &Path) -> Result<OpenedProject<damsel_pr
     let meta = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
     let store = open_store(&project_dir.join("project.db"), Create::Existing, &meta)
         .map_err(|error| error.to_string())?;
-    let (nav, _) = damsel_project::nav::open(&store).map_err(|error| error.to_string())?;
+    let (nav, _) = super::demangle::open_index(&store).map_err(|error| error.to_string())?;
     Ok(OpenedProject::new(nav))
 }
 
