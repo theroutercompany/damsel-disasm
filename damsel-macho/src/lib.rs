@@ -1,4 +1,5 @@
 mod analysis;
+mod bind;
 mod cache_index;
 mod codesign;
 mod disasm;
