@@ -123,7 +123,7 @@ pub(crate) struct AnnotateArgs {
         long,
         value_name = "FILE",
         conflicts_with_all = ["function", "at", "rename", "comment", "tag", "list", "undo", "export"],
-        help = "Add the annotations of an --export file that the project lacks (dry run unless --apply)"
+        help = "Add the annotations of an --export file that the project lacks, each under the actor of its own line, not the acting user (dry run unless --apply)"
     )]
     pub(crate) import: Option<PathBuf>,
     #[arg(

@@ -46,10 +46,14 @@ GitHub prerelease conventions:
   `--import` dry run shows `old -> new` for renames (JSON rows carry
   `previous`); of several renames for one address the last counts; a rename
   to the name the function has is already present and not written; a byte
-  order mark is accepted; rows at an address no section holds are skipped. `--export` writes a temporary file and renames
+  order mark is accepted; rows at an address no section holds are skipped.
+  `--export` writes a temporary file and renames
   it over the target. `import-symbols` says when no line was recognised
   (wrong `--from`). A bulk command counts the functions it leaves out
   because another source has a function at the same address.
+  `search --regex` and the name filters (`--name --regex`) of `functions`,
+  `strings` and `symbols` escape control characters in the text error of a
+  bad pattern.
 - The terminal navigator has a session state and an update function (no
   command uses them yet).
 - `damsel_project::put_annotations` writes many annotations of one actor in

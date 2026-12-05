@@ -1045,7 +1045,7 @@ Options:
           Write every annotation as one JSON object per line (`-` for stdout)
 
       --import <FILE>
-          Add the annotations of an --export file that the project lacks (dry run unless --apply)
+          Add the annotations of an --export file that the project lacks, each under the actor of its own line, not the acting user (dry run unless --apply)
 
       --skip-duplicates
           With --import: leave out the renames whose new name another function has, instead of refusing
