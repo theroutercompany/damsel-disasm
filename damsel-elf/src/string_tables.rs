@@ -14,6 +14,11 @@
 //! direct 0 instead, which object 0.41 refuses with the same message.
 //! The file on disk, and every section offset and size that damsel reports, stay
 //! as they are.
+//! A section table that starts inside the ELF header, or lies over the program
+//! headers, is edited where it lies. Those edits can change header or program
+//! header bytes that object reads too, so such a file can load with a changed
+//! header or segment, or be refused where base loaded it. A valid file takes no
+//! edit, so it is unaffected.
 
 use std::borrow::Cow;
 
