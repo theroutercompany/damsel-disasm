@@ -11,6 +11,7 @@ mod export_trie;
 mod kernelcache;
 mod loader;
 mod objc;
+mod object_compat;
 mod peek;
 mod shared_cache;
 mod shared_cache_query;

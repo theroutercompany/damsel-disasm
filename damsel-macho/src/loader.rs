@@ -2,6 +2,7 @@ use crate::bind::{BindRecord, read_binds, validate_dyld_info_ranges};
 use crate::dyld::{DyldAnalysis, FLAT_LOOKUP_DYLIB, collect_dyld_metadata, detect_platform};
 use crate::errors::{MachoError, Result};
 use crate::objc::collect_objc_metadata;
+use crate::object_compat;
 use damsel_core::{
     Architecture, BinaryFormat, BinaryImage, BinarySource, DyldMetadata, Endianness, Import,
     ImportBindingKind, ImportBindingRecord, ImportBindingSource, Platform, Relocation, Section,
@@ -498,7 +499,10 @@ fn arm64_subtype_rank(subtype: u32) -> u8 {
 
 pub(crate) fn map_selected_architecture(cputype: u32, cpusubtype: u32) -> Result<Architecture> {
     let subtype = cpusubtype & !CPU_SUBTYPE_MASK;
-    match (object::macho::CpuType(cputype), object::macho::CpuSubtypeId(subtype)) {
+    match (
+        object::macho::CpuType(cputype),
+        object::macho::CpuSubtypeId(subtype),
+    ) {
         (object::macho::CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E) => Ok(Architecture::Arm64e),
         (object::macho::CPU_TYPE_ARM64, _) => Ok(Architecture::Arm64),
         _ => Err(MachoError::UnsupportedThinArchitecture {
@@ -632,8 +636,9 @@ fn collect_sections<'a>(
             // has no file bytes. It is never code, whatever its attribute
             // bits say.
             let zerofill = file_range.is_none();
+            let section_kind = object_compat::section_kind(&section);
             let executable = !zerofill
-                && (section.kind() == object::SectionKind::Text
+                && (section_kind == object_compat::SectionKind::Text
                     || matches!(
                         section.flags(),
                         SectionFlags::MachO { flags, .. }
@@ -654,7 +659,7 @@ fn collect_sections<'a>(
                 },
                 file_offset,
                 file_size,
-                kind: format!("{:?}", section.kind()),
+                kind: format!("{:?}", section_kind),
                 executable,
             }
         })
@@ -712,18 +717,22 @@ fn collect_symbols<'a>(file: &object::File<'a, &'a [u8]>) -> Vec<Symbol> {
             .section_index()
             .and_then(|index| file.section_by_index(index).ok())
             .and_then(|section| section.name().ok().map(str::to_string));
-        let fingerprint = (name.clone(), symbol.address(), symbol.is_undefined());
+        // Address, definition and scope follow object 0.39 (see `object_compat`).
+        let address = object_compat::address(&symbol);
+        let undefined = object_compat::is_undefined(&symbol);
+        let fingerprint = (name.clone(), address, undefined);
         if !seen.insert(fingerprint) {
             continue;
         }
 
         collected.push(Symbol {
             name,
-            address: symbol.address(),
-            size: symbol.size(),
-            kind: map_symbol_kind(symbol.kind()),
-            defined: !symbol.is_undefined(),
-            global: symbol.is_global(),
+            address,
+            // object 0.39 gave a Mach-O symbol no size.
+            size: 0,
+            kind: map_symbol_kind(object_compat::symbol_kind(file, &symbol)),
+            defined: !undefined,
+            global: object_compat::is_global(&symbol),
             weak: symbol.is_weak()
                 || matches!(symbol.flags(), SymbolFlags::MachO { n_desc, .. } if n_desc.0 & 0x40 != 0),
             section,

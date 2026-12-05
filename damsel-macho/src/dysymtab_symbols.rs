@@ -79,7 +79,9 @@ where
         libraries.push(&[]);
     }
     let mut dysymtab = None;
-    let mut commands = file.macho_load_commands().map_err(|error| error.to_string())?;
+    let mut commands = file
+        .macho_load_commands()
+        .map_err(|error| error.to_string())?;
     while let Some(command) = commands.next().map_err(|error| error.to_string())? {
         if let Some(command) = command.dysymtab().map_err(|error| error.to_string())? {
             dysymtab = Some(command);
@@ -131,7 +133,9 @@ where
 {
     let endian = file.endian();
     let mut dysymtab = None;
-    let mut commands = file.macho_load_commands().map_err(|error| error.to_string())?;
+    let mut commands = file
+        .macho_load_commands()
+        .map_err(|error| error.to_string())?;
     while let Some(command) = commands.next().map_err(|error| error.to_string())? {
         if let Some(command) = command.dysymtab().map_err(|error| error.to_string())? {
             dysymtab = Some(command);
