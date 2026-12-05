@@ -471,6 +471,18 @@ GitHub prerelease conventions:
   files) list their symbol names as imports without a slot address; the
   chains that give them slots are not walked. Imports of well-formed
   files are unchanged (#436).
+- Loading a Mach-O file whose export trie is malformed no longer aborts
+  the process (a trie in which an edge leads back to a node on its own
+  path made the parsing dependency recurse until the stack overflowed)
+  or panics (a re-export that names a library past the list). The
+  loader reads the trie itself, inside the export range, with no
+  recursion, and returns an error for a node reached twice, a path of
+  more than 4,096 nodes, an edge or terminal information outside the
+  range, a label or re-export name that is not terminated or not UTF-8,
+  a re-export library ordinal past the library list, and names of the
+  exports that together are longer than 32 MiB or four times the size of
+  the file, whichever is larger. Unknown flag bits are kept, as before.
+  The exports of well-formed files are unchanged (#448).
 
 ## Beta and Nightly Notes Policy
 

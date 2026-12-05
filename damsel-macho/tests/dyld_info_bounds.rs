@@ -460,12 +460,9 @@ fn seeded_mutations_of_the_dyld_info_and_the_bind_streams_always_return() {
         let description;
         match rng.below(3) {
             0 => {
-                // The export range (fields 8 and 9) is not mutated, and nor
-                // are the bytes of the export trie: the dependency's walk
-                // of a trie that loops back on itself can abort the
-                // process, which is a separate defect from the bind
-                // streams tested here.
-                let index = rng.below(8) as usize;
+                // All five ranges, the export range (fields 8 and 9)
+                // included. The bytes of the export trie are mutated below.
+                let index = rng.below(10) as usize;
                 let interesting = [
                     1,
                     len - 1,
@@ -483,7 +480,7 @@ fn seeded_mutations_of_the_dyld_info_and_the_bind_streams_always_return() {
                 description = format!("field {index} = {value:#x}");
             }
             1 => {
-                let (_, index) = RANGES[rng.below(4) as usize];
+                let (_, index) = RANGES[rng.below(5) as usize];
                 let offset = rng.below(len as u64 + 64) as u32;
                 let size = rng.below(0x3000) as u32;
                 // A bind stream that starts at the very top of the file
@@ -498,7 +495,7 @@ fn seeded_mutations_of_the_dyld_info_and_the_bind_streams_always_return() {
                 description = format!("range {index}: {offset:#x}+{size:#x}");
             }
             _ => {
-                let (_, index) = RANGES[if rng.below(2) == 0 { 1 } else { 3 }];
+                let (_, index) = RANGES[[1, 3, 4][rng.below(3) as usize]];
                 let start = u32_at(&bytes, field(command, index)) as usize;
                 let size = u32_at(&bytes, field(command, index + 1)) as usize;
                 let stream_end = (start + size).min(bytes.len());
