@@ -1,4 +1,4 @@
-use crate::{CliRunError, DisasmFlagArgs, execute_disassembly, output, parse_address};
+use crate::{CliRunError, DisasmFlagArgs, execute_disassembly_with_tables, output, parse_address};
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, RawQuery, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// the server stops anyway.
 const SHUTDOWN_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
+#[cfg(test)]
+mod annotation_index_tests;
 mod coverage;
 mod functions;
 mod image;
@@ -34,8 +36,9 @@ const MAX_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
 /// Most uploaded images the server keeps. The least recently used one is
 /// dropped first; a request that already holds it finishes normally.
 const MAX_STORED_IMAGES: usize = 8;
-/// Most uploaded bytes the server keeps across all images. The newest
-/// image always stays, even when it alone passes the budget.
+/// Most uploaded bytes the server keeps across all images: their files and
+/// the lookup tables of their disassemblers (`ServedImage::index_bytes`).
+/// The newest image always stays, even when it alone passes the budget.
 const MAX_STORED_IMAGE_BYTES: usize = 4 * MAX_UPLOAD_BYTES;
 /// With this variable set to `1`, the server exits when its stdin reaches
 /// end of file. A launching app passes a pipe, so the server ends with the
@@ -67,6 +70,27 @@ struct AppState {
     project_images: Arc<project_images::ProjectImages>,
 }
 
+impl AppState {
+    /// The id, in the image store, of the image of the project the server
+    /// is bound to, if `project_id` is that project.
+    fn bound_image_id(&self, project_id: &str) -> Option<&str> {
+        if self.project["id"].as_str() != Some(project_id) {
+            return None;
+        }
+        self.project["image"]["imageId"].as_str()
+    }
+
+    /// Bring the caches that hold the image of a project back inside their
+    /// byte bounds after a request on it: the request may have built the
+    /// lookup tables of the image, which count with its bytes.
+    fn settle_project(&self, project_id: &str) {
+        match self.bound_image_id(project_id) {
+            Some(image_id) => self.store.settle(image_id),
+            None => self.project_images.settle(),
+        }
+    }
+}
+
 /// Uploaded images, bounded by count and bytes (WEB-D17). The same bytes
 /// uploaded again map to the image already stored.
 struct ImageStore {
@@ -82,6 +106,41 @@ struct StoreInner {
     total_bytes: usize,
     /// The bound project's image: never evicted.
     pinned: Option<String>,
+}
+
+impl StoreInner {
+    /// The bytes the stored images hold: their files, which are counted
+    /// as they are stored, and the lookup tables built since.
+    fn counted_bytes(&self) -> usize {
+        self.total_bytes
+            + self
+                .images
+                .values()
+                .map(|stored| stored.image.index_bytes())
+                .sum::<usize>()
+    }
+
+    /// Drop the least recently used images, never `keep` and never the
+    /// pinned one, while there are more than `MAX_STORED_IMAGES` or more
+    /// than `max_bytes` bytes.
+    fn evict_over_bounds(&mut self, keep: &str, max_bytes: usize) {
+        while self.images.len() > MAX_STORED_IMAGES
+            || (self.counted_bytes() > max_bytes && self.images.len() > 1)
+        {
+            let Some(oldest) = self
+                .images
+                .iter()
+                .filter(|(id, _)| **id != keep && self.pinned.as_ref() != Some(*id))
+                .min_by_key(|(_, stored)| stored.last_used)
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = self.images.remove(&oldest) {
+                self.total_bytes -= evicted.len;
+            }
+        }
+    }
 }
 
 struct StoredImage {
@@ -490,23 +549,19 @@ impl ImageStore {
         };
         let handle = stored.handle();
         inner.images.insert(image_id.clone(), stored);
-        while inner.images.len() > MAX_STORED_IMAGES
-            || (inner.total_bytes > MAX_STORED_IMAGE_BYTES && inner.images.len() > 1)
-        {
-            let Some(oldest) = inner
-                .images
-                .iter()
-                .filter(|(id, _)| **id != image_id && inner.pinned.as_ref() != Some(*id))
-                .min_by_key(|(_, stored)| stored.last_used)
-                .map(|(id, _)| id.clone())
-            else {
-                break;
-            };
-            if let Some(evicted) = inner.images.remove(&oldest) {
-                inner.total_bytes -= evicted.len;
-            }
-        }
+        inner.evict_over_bounds(&image_id, MAX_STORED_IMAGE_BYTES);
         (image_id, handle)
+    }
+
+    /// Bring the stored images back inside the bounds after a request on
+    /// `image_id` that may have built the lookup tables of its image: the
+    /// tables count with the image's bytes. The least recently used images
+    /// go first; `image_id` stays, as the newest image of an upload does.
+    fn settle(&self, image_id: &str) {
+        self.inner
+            .lock()
+            .expect("image store lock")
+            .evict_over_bounds(image_id, MAX_STORED_IMAGE_BYTES);
     }
 
     /// Store the image of the project the server is bound to. It stays
@@ -1070,9 +1125,34 @@ async fn project_pseudocode(
             .into_response());
         }
     };
-    let sized = MachoFunction::new(image, project_function_target(&function), Some(&project_id))?;
-    let sized = fit_macho_function(image, sized)?;
-    let decompiled = sized.decompile(image, &function).map_err(|error| {
+    let answer = project_macho_pseudocode(image, &project_id, &function);
+    state.settle_project(&project_id);
+    let decompiled = answer?;
+    Ok(Json(json!({
+        "function": function,
+        "unknown_count": decompiled.unknown_count,
+        "lines": pseudocode_lines(&decompiled.pseudocode),
+    }))
+    .into_response())
+}
+
+/// The pseudocode of a function of a Mach-O project route.
+///
+/// The function is decoded twice: once for the size check, without
+/// annotations, and once for the pseudocode, with them. The second pass
+/// adds the annotations the lift names calls by, and the check's lift of
+/// the plain instructions can differ from the lift of the annotated ones
+/// (an object file's unapplied relocation changes what is a branch), so
+/// the check's decode does not stand in for it. Both read the tables of the
+/// image, which the first request on it builds.
+fn project_macho_pseudocode(
+    image: &image::MachoImage,
+    project_id: &str,
+    function: &str,
+) -> Result<crate::commands::decompile::DecompiledFunction, ApiError> {
+    let sized = MachoFunction::new(image, project_function_target(function), Some(project_id))?;
+    let (sized, _) = fit_macho_function(image, sized)?;
+    sized.decompile(image, function).map_err(|error| {
         let status = if matches!(error.code, "function_not_found" | "symbol_not_found") {
             StatusCode::NOT_FOUND
         } else {
@@ -1082,13 +1162,7 @@ async fn project_pseudocode(
             status,
             error: error.to_error_response(),
         }
-    })?;
-    Ok(Json(json!({
-        "function": function,
-        "unknown_count": decompiled.unknown_count,
-        "lines": pseudocode_lines(&decompiled.pseudocode),
-    }))
-    .into_response())
+    })
 }
 
 /// The lines of a pseudocode answer: the id, the start of the block, the text
@@ -1136,10 +1210,7 @@ fn project_image(state: &AppState, project_id: &str) -> Result<Arc<ServedImage>,
 /// The image of the project the server is bound to, if `project_id` is
 /// that project.
 fn bound_image(state: &AppState, project_id: &str) -> Option<Arc<ServedImage>> {
-    if state.project["id"].as_str() != Some(project_id) {
-        return None;
-    }
-    let image_id = state.project["image"]["imageId"].as_str()?;
+    let image_id = state.bound_image_id(project_id)?;
     state.store.get(image_id).map(|stored| stored.image)
 }
 
@@ -1252,16 +1323,30 @@ async fn project_cfg(
             return Ok(Json(cfg_payload(&function, &lifted)).into_response());
         }
     };
-    let sized = MachoFunction::new(image, project_function_target(&function), Some(&project_id))?;
-    let sized = fit_macho_function(image, sized)?;
-    let result = damsel_macho::disassemble_v2(image, &sized.request(None))
-        .map_err(|_| ApiError::not_found("function_not_found", function.clone()))?;
-    if result.instructions.is_empty() {
-        return Err(ApiError::not_found("function_not_found", function));
-    }
-    let lifted = damsel_decomp::lift_arm64(&result.instructions);
+    let lifted = project_macho_cfg(image, &project_id, &function);
+    state.settle_project(&project_id);
+    Ok(Json(cfg_payload(&function, &lifted?)).into_response())
+}
 
-    Ok(Json(cfg_payload(&function, &lifted)).into_response())
+/// The lifted function of a Mach-O project's cfg route.
+fn project_macho_cfg(
+    image: &image::MachoImage,
+    project_id: &str,
+    function: &str,
+) -> Result<damsel_decomp::IrFunction, ApiError> {
+    let sized = MachoFunction::new(image, project_function_target(function), Some(project_id))?;
+    let (sized, checked) = fit_macho_function(image, sized)?;
+    // A function that decoded inside the limits was decoded for the check
+    // as this route decodes it: the same window, so the same instructions.
+    if let Some(checked) = checked {
+        return Ok(checked.into_arm64(image.architecture()));
+    }
+    let not_found = || ApiError::not_found("function_not_found", function.to_string());
+    let result = decode_macho_function(image, &sized).map_err(|_| not_found())?;
+    if result.instructions.is_empty() {
+        return Err(not_found());
+    }
+    Ok(damsel_decomp::lift_arm64(&result.instructions))
 }
 
 /// What a project route's `{function}` names in a Mach-O image: `0x` and
@@ -1307,7 +1392,7 @@ struct MachoFunction {
 impl MachoFunction {
     /// The function `target` names; `project_id` for a project route.
     fn new(
-        image: &BinaryImage,
+        image: &image::MachoImage,
         target: damsel_core::DisassemblyTarget,
         project_id: Option<&str>,
     ) -> Result<Self, ApiError> {
@@ -1360,17 +1445,18 @@ impl MachoFunction {
     /// checked against the limits.
     fn decompile(
         &self,
-        image: &BinaryImage,
+        image: &image::MachoImage,
         selector: &str,
     ) -> Result<crate::commands::decompile::DecompiledFunction, CliRunError> {
         match self.window() {
-            Some((start, length)) => crate::decompile_project_window(
+            Some((start, length)) => crate::decompile_project_window_with(
                 image,
+                Some(image.tables()),
                 start,
                 length,
                 self.symbol.as_deref().unwrap_or(selector),
             ),
-            None => crate::decompile_project_function(image, selector),
+            None => crate::decompile_project_function_with(image, Some(image.tables()), selector),
         }
     }
 
@@ -1407,14 +1493,14 @@ impl MachoFunction {
 /// symbol table with a size, else the first. `None` where no defined
 /// symbol starts at `start`.
 fn macho_symbol_window<'a>(
-    image: &'a BinaryImage,
+    image: &'a image::MachoImage,
     section: &damsel_core::Section,
     start: u64,
 ) -> Option<(&'a damsel_core::Symbol, u64)> {
-    let mut at_start = image
-        .symbols()
-        .iter()
-        .filter(|symbol| symbol.defined && symbol.address == start);
+    // The symbols and the next start come from the tables of the image,
+    // not from scans of its symbol table.
+    let tables = image.tables();
+    let mut at_start = tables.defined_symbols_at(image, start);
     let first = at_start.next()?;
     let symbol = match first.size {
         0 => at_start.find(|symbol| symbol.size > 0).unwrap_or(first),
@@ -1422,61 +1508,99 @@ fn macho_symbol_window<'a>(
     };
     let section_end = section.address.saturating_add(section.size);
     let end = match symbol.size {
-        0 => {
-            let section_name = section.full_name();
-            let mut next = section_end;
-            for candidate in image.symbols() {
-                if candidate.defined
-                    && candidate.address > start
-                    && candidate.address < next
-                    && image
-                        .containing_section(candidate.address)
-                        .is_some_and(|section| section.full_name() == section_name)
-                {
-                    next = candidate.address;
-                }
-            }
-            next
-        }
+        0 => tables
+            .next_symbol_boundary(image, symbol, section)
+            .filter(|next| *next < section_end)
+            .unwrap_or(section_end),
         size => start.saturating_add(size).min(section_end),
     };
     Some((symbol, end.saturating_sub(start)))
 }
 
+/// The engine's decode of a Mach-O function, as the routes that lift it
+/// decode it, without annotations and without a cap on the instructions;
+/// the engine's tables are those of `image`.
+fn decode_macho_function(
+    image: &image::MachoImage,
+    function: &MachoFunction,
+) -> damsel_macho::Result<damsel_core::DisassemblyResultV2> {
+    damsel_macho::disassemble_v2_with_tables(image, image.tables(), &function.request(None))
+}
+
+/// A Mach-O function that decodes and is inside the limits: the decode of
+/// the size check and what the check lifted from it.
+///
+/// The check decodes at most one instruction past the limit. The decoder
+/// does not stop at a word it cannot decode (it records the word and goes
+/// on), so it returns fewer instructions than the cap only where the
+/// function's window ends. A decode inside the limits is therefore the
+/// decode of the whole window: the instructions the routes decode without a
+/// cap, from the same bytes. A route that lifts a function without
+/// annotations reads them here and does not decode and lift the function a
+/// second time.
+struct CheckedFunction {
+    instructions: Vec<damsel_core::DecodedInstruction>,
+    /// The lift of `instructions` for the architecture of the image, as
+    /// `image::lift_within_limits` gives it.
+    lifted: damsel_decomp::IrFunction,
+}
+
+impl CheckedFunction {
+    /// The lift of the instructions as an arm64 function, where a route
+    /// lifts the instructions of any Mach-O image as arm64: the check's own
+    /// lift when the image is an arm64 image.
+    fn into_arm64(self, architecture: damsel_core::Architecture) -> damsel_decomp::IrFunction {
+        match architecture {
+            damsel_core::Architecture::Arm64 | damsel_core::Architecture::Arm64e => self.lifted,
+            damsel_core::Architecture::X86_64 => damsel_decomp::lift_arm64(&self.instructions),
+        }
+    }
+}
+
 /// Refuse a Mach-O function over the limits of `image::lift_within_limits`
 /// with `function_too_large`, before a route lifts and renders it (#277).
-/// The decode stops one instruction past the limit. `Ok(true)` is a
-/// function that decodes and is inside the limits. A target that does
-/// not decode is `Ok(false)`: the route answers its own error for it.
-fn check_macho_function(image: &BinaryImage, function: &MachoFunction) -> Result<bool, ApiError> {
+/// The decode stops one instruction past the limit. `Ok(Some(..))` is a
+/// function that decodes and is inside the limits, with its decode and its
+/// lift. A target that does not decode is `Ok(None)`: the route answers its
+/// own error for it.
+fn check_macho_function(
+    image: &image::MachoImage,
+    function: &MachoFunction,
+) -> Result<Option<CheckedFunction>, ApiError> {
     let request = function.request(Some(image::MAX_FUNCTION_INSTRUCTIONS + 1));
-    match damsel_macho::disassemble_v2(image, &request) {
+    match damsel_macho::disassemble_v2_with_tables(image, image.tables(), &request) {
         Ok(result) => image::lift_within_limits(image.architecture(), &result.instructions)
-            .map(|_| !result.instructions.is_empty())
+            .map(|lifted| {
+                (!result.instructions.is_empty()).then_some(CheckedFunction {
+                    instructions: result.instructions,
+                    lifted,
+                })
+            })
             .map_err(lift_failure),
-        Err(_) => Ok(false),
+        Err(_) => Ok(None),
     }
 }
 
 /// `check_macho_function` for a function that is cut at the end of its
 /// stored bound where it is over the limits and the bound ends earlier,
 /// as on ELF: a function that may be cut is better than none. Returns the
-/// function as the route decodes it. A function that does not decode is
-/// returned too: the route answers its own error for it.
+/// function as the route decodes it, and the check of that function. A
+/// function that does not decode is returned too: the route answers its
+/// own error for it.
 fn fit_macho_function(
-    image: &BinaryImage,
+    image: &image::MachoImage,
     mut function: MachoFunction,
-) -> Result<MachoFunction, ApiError> {
+) -> Result<(MachoFunction, Option<CheckedFunction>), ApiError> {
     match check_macho_function(image, &function) {
         Err(error) if error.error.code == "function_too_large" => {
             let Some(bound_length) = function.bound_length.take() else {
                 return Err(error);
             };
             function.length = Some(bound_length);
-            check_macho_function(image, &function)?;
-            Ok(function)
+            let checked = check_macho_function(image, &function)?;
+            Ok((function, checked))
         }
-        checked => checked.map(|_| function),
+        checked => checked.map(|checked| (function, checked)),
     }
 }
 
@@ -3470,17 +3594,17 @@ fn lift_image_function(
         Some(target) => Some(MachoFunction::new(image, target, None)?),
         None => None,
     };
-    let decodes = match &checked {
+    let check = match &checked {
         Some(checked) => check_macho_function(image, checked)?,
-        None => false,
+        None => None,
     };
-    if !decodes {
+    if check.is_none() {
         // The error of the decompile command for this selector. For a
         // function that decodes inside the limits the command would only
         // render pseudocode that both routes drop.
         match &checked {
             Some(checked) => checked.decompile(image, &selector),
-            None => crate::decompile_project_function(image, &selector),
+            None => crate::decompile_project_function_with(image, Some(image.tables()), &selector),
         }
         .map_err(lift_failure)?;
     }
@@ -3491,11 +3615,16 @@ fn lift_image_function(
         ),
         _ => damsel_core::DisassemblyTarget::Symbol(request.target.value.clone()),
     };
-    let sized = match checked {
-        Some(checked) if checked.target == target => checked,
-        _ => MachoFunction::new(image, target, None)?,
+    let (sized, check) = match checked {
+        Some(checked) if checked.target == target => (checked, check),
+        _ => (MachoFunction::new(image, target, None)?, None),
     };
-    let result = damsel_macho::disassemble_v2(image, &sized.request(None))
+    // The check decoded this function and lifted it, inside the limits: the
+    // same decode and the same lift as below, so a second one adds nothing.
+    if let Some(check) = check {
+        return Ok((check.lifted, sized.symbol));
+    }
+    let result = decode_macho_function(image, &sized)
         .map_err(|_| ApiError::not_found("function_not_found", request.target.value.clone()))?;
     if result.instructions.is_empty() {
         return Err(ApiError::not_found(
@@ -3517,7 +3646,9 @@ async fn decompile_image(
 ) -> Result<Response, ApiError> {
     let stored = lookup_image(&state, &image_id)?;
     let selector = request.target.value.clone();
-    let (lifted, symbol) = lift_image_function(&stored, &request)?;
+    let lifted = lift_image_function(&stored, &request);
+    state.store.settle(&image_id);
+    let (lifted, symbol) = lifted?;
     let name = symbol.as_deref().unwrap_or(&selector);
     let pseudocode = damsel_decomp::render_pseudocode(&lifted, Some(name));
     Ok(Json(json!({
@@ -3537,7 +3668,9 @@ async fn cfg_image(
 ) -> Result<Response, ApiError> {
     let stored = lookup_image(&state, &image_id)?;
     let selector = request.target.value.clone();
-    let (lifted, _) = lift_image_function(&stored, &request)?;
+    let lifted = lift_image_function(&stored, &request);
+    state.store.settle(&image_id);
+    let (lifted, _) = lifted?;
     Ok(Json(cfg_payload(&selector, &lifted)).into_response())
 }
 
@@ -3572,9 +3705,11 @@ async fn disassemble_image(
             TargetKind::Section => window
                 .from
                 .or_else(|| stored.image.section_address(&request.target.value)),
-            TargetKind::Symbol => window
-                .from
-                .or_else(|| stored.image.symbol_address(&request.target.value)),
+            TargetKind::Symbol => window.from.or_else(|| {
+                stored
+                    .image
+                    .symbol_address_for_disassembly(&request.target.value)
+            }),
         };
         if let Some(start) = start {
             window.to = Some(to.min(start.saturating_add(MAX_DISASM_WINDOW_BYTES as u64)));
@@ -3640,12 +3775,16 @@ async fn disassemble_image(
         },
     };
 
-    let execution = execute_disassembly(
+    let execution = execute_disassembly_with_tables(
         image,
+        image.tables(),
         args,
         request.options.include_annotations,
         request.options.include_value_flow || request.options.include_analysis,
-    )?;
+    );
+    // The request built the tables of the image if it was the first.
+    state.store.settle(&image_id);
+    let execution = execution?;
     let base_view = execution.view();
     let analysis = request.options.include_analysis.then(|| {
         analyze_disassembly_with_image(

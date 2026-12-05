@@ -10,6 +10,8 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- The terminal navigator has a session state and an update function (no
+  command uses them yet).
 - `damsel_project::put_annotations` writes many annotations of one actor in
   one transaction (all or none), with the same facts, audit events,
   retirements and navigation index as the same annotations written one by
@@ -171,6 +173,19 @@ GitHub prerelease conventions:
   `damsel observe check` reports the tracing tools on `PATH`, the kernel
   settings that limit an unprivileged user, and what they allow; inside a
   user namespace it counts capabilities for that namespace only.
+- Live observation over time (Linux): `damsel observe trace -- PROGRAM`
+  runs a program under `strace` (`--import PATH` reads saved logs) and
+  shows what it did in the terms of the static analysis: every stack
+  frame placed at a static address and named by the project or the
+  file's ELF symbols, the files opened and network endpoints, and the
+  memory changes replayed, with an alarm when memory the program wrote
+  is made executable (`writable_to_executable`), naming the function
+  that made the call. The traced program and its logs are treated as
+  hostile: what is read and replayed is bounded (256 MiB of logs, up to
+  about 2.1 GiB of memory for a trace at every limit, besides the names
+  of its functions and the symbol indexes of its files) and a note says when a bound was met; files are
+  taken by the path strace printed and marked `identity: unverified`;
+  `--help` lists what raises no alarm.
 - MCP server-side caches (stores, project images, shared-cache sessions)
   and in-process `damsel_decompile` that resolves project names — renames
   included — to addresses; repeated agent decompiles on a cache project
@@ -246,6 +261,17 @@ GitHub prerelease conventions:
 - Portable self-tests for the real-cache evidence packaging and audit gates.
 
 ### Changed
+- The server builds the lookup tables of a Mach-O image (its symbols,
+  imports and stubs) once for each image it holds, on the first request
+  that disassembles a function, and not on every request. The tables are
+  counted with the image against the cache's byte bound, and are dropped
+  with it. A request on a function of a synthetic 79 MB arm64 image of one
+  million symbols went from about 1 s to about 1.3 ms for the pseudocode and
+  the control-flow graph of a project function, and from 0.3 to 1 s to
+  about 1 ms or less for an uploaded image's disassembly, decompilation
+  and control-flow graph (median of five requests after the first). The
+  first request on an image pays for the tables, about 0.1 s here. The
+  tables of that image take about 32 MB. No response changes.
 - Pseudocode shows the value, not the machine's steps. Within a run of
   instructions that no branch enters (the lifted blocks are cut at
   branches, not at the places a branch goes to, so a branch target can

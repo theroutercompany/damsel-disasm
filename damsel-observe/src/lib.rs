@@ -19,7 +19,10 @@ mod model;
 pub mod procfs;
 mod report;
 mod resolve;
+pub mod strace;
+pub mod strace_run;
 mod tools;
+mod trace;
 
 pub use elf::{SymbolHit, SymbolIndex, module_layout};
 pub use error::ObserveError;
@@ -40,6 +43,12 @@ pub use resolve::{
 pub use tools::{
     Ability, Access, KernelSettings, Tier, ToolReport, ToolState, access, check_tools,
     parse_tool_version, tool_names,
+};
+pub use trace::{
+    Alarm, AlarmKind, EndpointUse, EventReport, FileUse, FrameMemory, FramePlace, FrameUnresolved,
+    MAX_TRACE_FUNCTIONS, MemoryBacking, MemoryEffect, Protection, ThreadSummary, TraceFile,
+    TraceFileLoader, TraceFunction, TraceModule, TraceReport, build_trace_report,
+    frame_names_left_out_note, static_address_of_offset, trace_name_budget,
 };
 
 /// Read the memory map and the threads of process `pid` once.
@@ -75,5 +84,35 @@ pub fn report(pid: u32) -> Result<ProcessReport, ObserveError> {
     {
         let _ = pid;
         Err(ObserveError::UnsupportedPlatform)
+    }
+}
+
+/// The size of a page of memory in the kernel this process runs on, in
+/// bytes; `None` where it cannot be read.
+pub fn kernel_page_size() -> Option<u64> {
+    // The kernel hands the size to every process in its auxiliary
+    // vector: pairs of words, the size under the key `AT_PAGESZ`.
+    const AT_PAGESZ: u64 = 6;
+    let vector = std::fs::read("/proc/self/auxv").ok()?;
+    vector.chunks_exact(16).find_map(|pair| {
+        let key = u64::from_ne_bytes(pair[..8].try_into().ok()?);
+        let value = u64::from_ne_bytes(pair[8..].try_into().ok()?);
+        (key == AT_PAGESZ).then_some(value)
+    })
+}
+
+/// Place a parsed trace: memory replayed, alarms raised, every stack
+/// frame placed in its file and named from its symbol table. The files
+/// are opened by their plain path, and a frame is not placed in a file
+/// that changed after the call was made.
+pub fn trace_report(log: strace::StraceLog) -> Result<TraceReport, strace_run::TraceError> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(build_trace_report(log, &mut linux::TraceFiles::new()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = log;
+        Err(strace_run::TraceError::UnsupportedPlatform)
     }
 }
