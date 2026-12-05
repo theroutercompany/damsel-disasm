@@ -707,3 +707,18 @@ fn none_is_not_a_system_call_to_trace() {
         Some("%memory,nonexistent_call".to_string())
     );
 }
+
+#[test]
+fn two_lines_at_the_same_time_are_in_order_and_an_earlier_one_is_not() {
+    // Only a time before the one before it is a clock that went back: two lines at the same
+    // microsecond are in order.
+    let went_back = |text: &str| {
+        let mut reader = StraceReader::new(ParseLimits::default());
+        reader
+            .read_thread_log(Some(1), text.as_bytes())
+            .expect("log");
+        reader.finish().time_went_back
+    };
+    assert_eq!(went_back("1.000001 getpid() = 1\n1.000001 getpid() = 1\n"), 0);
+    assert_eq!(went_back("1.000001 getpid() = 1\n1.000000 getpid() = 1\n"), 1);
+}
