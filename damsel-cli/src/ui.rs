@@ -25,6 +25,7 @@ mod annotation_index_tests;
 mod coverage;
 mod functions;
 mod image;
+mod open_path;
 #[cfg(test)]
 mod project_image_tests;
 mod project_images;
@@ -146,6 +147,9 @@ impl StoreInner {
 struct StoredImage {
     image: Arc<ServedImage>,
     labels: Arc<OnceLock<output::RowLabels>>,
+    /// The file the image was read from, for an image opened by path: its
+    /// requests check that it is still that file. `None` for an upload.
+    origin: Option<Arc<open_path::Origin>>,
     digest: u64,
     len: usize,
     last_used: u64,
@@ -155,6 +159,7 @@ struct StoredImage {
 struct StoredImageHandle {
     image: Arc<ServedImage>,
     labels: Arc<OnceLock<output::RowLabels>>,
+    origin: Option<Arc<open_path::Origin>>,
 }
 
 impl StoredImage {
@@ -162,6 +167,7 @@ impl StoredImage {
         StoredImageHandle {
             image: Arc::clone(&self.image),
             labels: Arc::clone(&self.labels),
+            origin: self.origin.clone(),
         }
     }
 }
@@ -525,7 +531,9 @@ impl ImageStore {
         inner.clock += 1;
         let now = inner.clock;
         let (image_id, stored) = inner.images.iter_mut().find(|(_, stored)| {
-            stored.digest == digest
+            // An image opened by path is of a file that can change.
+            stored.origin.is_none()
+                && stored.digest == digest
                 && stored.len == bytes.len()
                 && stored.image.file_bytes() == bytes
         })?;
@@ -534,6 +542,18 @@ impl ImageStore {
     }
 
     fn insert(&self, image: ServedImage, digest: u64, len: usize) -> (String, StoredImageHandle) {
+        self.insert_with(image, digest, len, None)
+    }
+
+    /// Store an image; `origin` is the file of an image opened by path.
+    /// The bounds count `len`, the bytes of the file, either way.
+    fn insert_with(
+        &self,
+        image: ServedImage,
+        digest: u64,
+        len: usize,
+        origin: Option<Arc<open_path::Origin>>,
+    ) -> (String, StoredImageHandle) {
         let image_id = format!("{:x}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let image = Arc::new(image);
         let mut inner = self.inner.lock().expect("image store lock");
@@ -543,6 +563,7 @@ impl ImageStore {
         let stored = StoredImage {
             image,
             labels: Arc::new(OnceLock::new()),
+            origin,
             digest,
             len,
             last_used: now,
@@ -726,6 +747,7 @@ async fn run_async(
         .route("/favicon.ico", get(favicon))
         .route("/api/session", get(session))
         .route("/api/images", post(upload_image))
+        .route("/api/images/open", post(open_path::open_image))
         .route("/api/images/{image_id}/symbols", get(symbol_suggestions))
         .route("/api/images/{image_id}/disasm", post(disassemble_image))
         .route("/api/images/{image_id}/decompile", post(decompile_image))
@@ -3818,9 +3840,15 @@ async fn disassemble_image(
 }
 
 fn lookup_image(state: &AppState, image_id: &str) -> Result<StoredImageHandle, ApiError> {
-    state.store.get(image_id).ok_or_else(|| {
+    let stored = state.store.get(image_id).ok_or_else(|| {
         ApiError::not_found("image_not_found", format!("image not found: {image_id}"))
-    })
+    })?;
+    // An image opened by path is served while its file is the one it was
+    // read from.
+    if let Some(origin) = &stored.origin {
+        origin.check()?;
+    }
+    Ok(stored)
 }
 
 fn choose_default_section(sections: &[Section]) -> Option<String> {
