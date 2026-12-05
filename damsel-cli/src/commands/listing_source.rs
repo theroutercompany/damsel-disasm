@@ -14,9 +14,10 @@
 //! The entry point takes an open project store and gives typed rows, so the
 //! UI server and the MCP tools can use it as well.
 
-use super::common::{CliRunError, ProjectImageSource, map_store_error, project_image_source};
+use super::common::{
+    CliRunError, ProjectImageSource, StringValues, map_store_error, project_image_source,
+};
 use super::name_filter::NameMatcher;
-use damsel_core::BinaryImage;
 use damsel_project::nav::{self, NameKind, Nav, NavFunction, NavXref, XrefTarget};
 use damsel_project::{ProjectStore, StoreError, StoreHandle, function_summaries};
 use std::collections::{BTreeMap, BTreeSet};
@@ -619,8 +620,9 @@ pub(crate) struct SearchQuery<'a> {
     pub(crate) literal: Option<&'a str>,
     pub(crate) raw_names: bool,
     pub(crate) kinds: SearchKinds,
-    /// The target image, for string values; `None` searches no strings.
-    pub(crate) image: Option<&'a BinaryImage>,
+    /// The target's string values; `None` searches no strings. The target
+    /// is opened by the first value read.
+    pub(crate) strings: Option<&'a StringValues>,
 }
 
 /// One named object a search may list.
@@ -771,13 +773,11 @@ fn search_from_index(index: &Nav, query: &SearchQuery<'_>) -> Result<Vec<Candida
         }
     }
     if kinds.string
-        && let Some(image) = query.image
+        && let Some(values) = query.strings
     {
         for string in index.strings(None, None, usize::MAX)? {
             let len = string.len as usize;
-            if let Some(value) =
-                image.read_c_string_at_address(string.address, len.saturating_add(1))
-            {
+            if let Some(value) = values.value(string.address, len) {
                 candidates.push(Candidate {
                     kind_priority: 4,
                     kind: "string",
@@ -858,7 +858,7 @@ fn search_from_facts(
         }
     }
     // Strings (4): searchable by value when the target image is resolvable.
-    if let Some(image) = query.image {
+    if let Some(values) = query.strings {
         for fact in &facts {
             if fact.kind.as_str() != "string" {
                 continue;
@@ -871,7 +871,7 @@ fn search_from_facts(
             };
             let (_, len_part) = fact.payload.split_once("|len=").unwrap_or(("utf8", "0"));
             let len: usize = len_part.parse().unwrap_or(0);
-            if let Some(value) = image.read_c_string_at_address(address, len.saturating_add(1)) {
+            if let Some(value) = values.value(address, len) {
                 push(
                     4,
                     "string",
@@ -1042,7 +1042,7 @@ mod readable_scan_tests {
                     comment: false,
                     tag: false,
                 },
-                image: None,
+                strings: None,
             })
             .expect("search");
         let mut found: Vec<&str> = found.iter().map(|c| c.name.as_str()).collect();

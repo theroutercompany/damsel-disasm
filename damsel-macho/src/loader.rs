@@ -1,3 +1,4 @@
+use crate::bind::{BindRecord, read_binds, validate_dyld_info_ranges};
 use crate::dyld::{DyldAnalysis, FLAT_LOOKUP_DYLIB, collect_dyld_metadata, detect_platform};
 use crate::errors::{MachoError, Result};
 use crate::objc::collect_objc_metadata;
@@ -20,7 +21,8 @@ use object::{
     Object, ObjectSection, ObjectSegment, ObjectSymbol, RelocationTarget, SectionFlags,
     SymbolFlags, SymbolIndex,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -92,11 +94,27 @@ fn load_from_source(
     let segments = collect_segments(&object_file, slice_len);
     let sections = collect_sections(&object_file, slice_len, &segments);
     let symbols = collect_symbols(&object_file);
-    let mut imports = collect_imports(&object_file, &goblin_mach)?;
+    // The dyld info ranges are checked before anything reads them, and the
+    // bind streams are read once, here, with their own bounds.
+    validate_dyld_info_ranges(slice_bytes, &goblin_mach.load_commands)?;
+    let binds = read_binds(
+        slice_bytes,
+        &goblin_mach.load_commands,
+        &goblin_mach.libs,
+        &goblin_mach.segments,
+        if goblin_mach.is_64 { 8 } else { 4 },
+    )?;
+    let mut imports = collect_imports(&object_file, &goblin_mach, &binds)?;
     let relocations = collect_relocations(&object_file)?;
     let objc = collect_objc_metadata(slice_bytes, &sections, &symbols);
     let mut dyld = collect_dyld_metadata(&goblin_mach, slice_bytes, &segments)?;
-    augment_dysymtab_bindings_and_stubs(slice_bytes, &goblin_mach, &imports, &mut dyld.metadata)?;
+    augment_dysymtab_bindings_and_stubs(
+        slice_bytes,
+        &goblin_mach,
+        &binds,
+        &imports,
+        &mut dyld.metadata,
+    )?;
     merge_import_hints(&mut imports, &dyld);
     let platform = detect_platform(&goblin_mach.load_commands)
         .as_deref()
@@ -237,6 +255,28 @@ fn has_fat_magic(bytes: &[u8]) -> bool {
     )
 }
 
+/// The arm64 entries of a fat table in preference order: higher subtype
+/// rank first, then table order, as `(rank, index, subtype, (offset,
+/// size))`.
+pub(crate) fn arm64_candidates<Fat: FatArch>(arches: &[Fat]) -> Vec<(u8, usize, u32, (u64, u64))> {
+    let mut candidates = arches
+        .iter()
+        .enumerate()
+        .filter(|(_, arch)| arch.architecture() == object::Architecture::Aarch64)
+        .map(|(index, arch)| {
+            let subtype = arch.cpusubtype() & !CPU_SUBTYPE_MASK;
+            (
+                arm64_subtype_rank(subtype),
+                index,
+                subtype,
+                arch.file_range(),
+            )
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|(rank, index, _, _)| (std::cmp::Reverse(*rank), *index));
+    candidates
+}
+
 fn choose_fat_arch<Fat: FatArch>(arches: &[Fat], bytes: &[u8]) -> Result<SliceInfo> {
     let file_len = bytes.len() as u64;
     if arches.is_empty() {
@@ -245,23 +285,14 @@ fn choose_fat_arch<Fat: FatArch>(arches: &[Fat], bytes: &[u8]) -> Result<SliceIn
         ));
     }
 
-    // Candidates in preference order: higher subtype rank first, then
-    // table order. The first candidate that validates is the selection,
-    // and a (offset, size) range that failed is not parsed again, so the
-    // full check runs at most once for each distinct slice.
-    let mut candidates = arches
-        .iter()
-        .enumerate()
-        .filter(|(_, arch)| arch.architecture() == object::Architecture::Aarch64)
-        .map(|(index, arch)| {
-            let subtype = arch.cpusubtype() & !CPU_SUBTYPE_MASK;
-            (arm64_subtype_rank(subtype), index, subtype, arch.file_range())
-        })
-        .collect::<Vec<_>>();
+    let candidates = arm64_candidates(arches);
     if candidates.is_empty() {
         return Err(MachoError::MissingArm64SliceInUniversal);
     }
-    candidates.sort_by_key(|(rank, index, _, _)| (std::cmp::Reverse(*rank), *index));
+
+    // The first candidate that validates is the selection, and a (offset,
+    // size) range that failed is not parsed again, so the full check runs
+    // at most once for each distinct slice.
 
     let mut first_error: Option<MachoError> = None;
     let mut rejected_ranges = BTreeSet::<(u64, u64)>::new();
@@ -335,7 +366,7 @@ fn parse_mach(bytes: &[u8]) -> std::result::Result<Mach<'_>, String> {
 /// Walks the load commands the way goblin does (first `__TEXT` segment,
 /// first `LC_MAIN`). Anything goblin itself rejects before the entry
 /// computation is left for goblin to report.
-fn check_entry_point_arithmetic(bytes: &[u8]) -> std::result::Result<(), String> {
+pub(crate) fn check_entry_point_arithmetic(bytes: &[u8]) -> std::result::Result<(), String> {
     const LC_SEGMENT: u32 = 0x1;
     const LC_SEGMENT_64: u32 = 0x19;
     const LC_MAIN: u32 = 0x8000_0028;
@@ -405,7 +436,7 @@ fn check_entry_point_arithmetic(bytes: &[u8]) -> std::result::Result<(), String>
         })
 }
 
-fn validate_fat_slice_range(offset: u64, size: u64, file_len: u64) -> Result<()> {
+pub(crate) fn validate_fat_slice_range(offset: u64, size: u64, file_len: u64) -> Result<()> {
     if size == 0 {
         return Err(MachoError::MalformedFatBinary(
             "selected arm64 slice has zero size".to_string(),
@@ -465,7 +496,7 @@ fn arm64_subtype_rank(subtype: u32) -> u8 {
     }
 }
 
-fn map_selected_architecture(cputype: u32, cpusubtype: u32) -> Result<Architecture> {
+pub(crate) fn map_selected_architecture(cputype: u32, cpusubtype: u32) -> Result<Architecture> {
     let subtype = cpusubtype & !CPU_SUBTYPE_MASK;
     match (cputype, subtype) {
         (object::macho::CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E) => Ok(Architecture::Arm64e),
@@ -633,7 +664,11 @@ fn collect_sections<'a>(
 /// True when the segment named `segment_name` that holds `address` has
 /// no file bytes. A section whose segment is not found (an object file's
 /// one unnamed segment) is not judged here.
-fn segment_without_file_bytes(segment_name: &str, address: u64, segments: &[Segment]) -> bool {
+pub(crate) fn segment_without_file_bytes(
+    segment_name: &str,
+    address: u64,
+    segments: &[Segment],
+) -> bool {
     segments.iter().any(|segment| {
         segment.name == segment_name
             && segment.file_size == 0
@@ -646,7 +681,7 @@ fn segment_without_file_bytes(segment_name: &str, address: u64, segments: &[Segm
 /// VM size of a zerofill section at `address`: its declared size, cut at
 /// the end of the segment that holds `address`, and 0 outside every
 /// segment.
-fn zerofill_size(address: u64, size: u64, segments: &[Segment]) -> u64 {
+pub(crate) fn zerofill_size(address: u64, size: u64, segments: &[Segment]) -> u64 {
     segments
         .iter()
         .filter_map(|segment| {
@@ -659,7 +694,7 @@ fn zerofill_size(address: u64, size: u64, segments: &[Segment]) -> u64 {
         .unwrap_or(0)
 }
 
-fn clamped_file_size(file_offset: u64, file_size: u64, file_len: u64) -> u64 {
+pub(crate) fn clamped_file_size(file_offset: u64, file_size: u64, file_len: u64) -> u64 {
     if file_offset >= file_len {
         return 0;
     }
@@ -713,6 +748,7 @@ fn map_symbol_kind(kind: object::SymbolKind) -> SymbolKind {
 fn collect_imports<'a>(
     file: &object::File<'a, &'a [u8]>,
     macho: &goblin::mach::MachO<'_>,
+    binds: &[BindRecord<'_>],
 ) -> Result<Vec<Import>> {
     // An import without a library ordinal: in a linked flat-namespace
     // image (`MH_DYLDLINK` without `MH_TWOLEVEL`) it names no library, so
@@ -726,23 +762,29 @@ fn collect_imports<'a>(
     } else {
         macho.libs.iter().skip(1).next().copied().unwrap_or("")
     };
-    let mut imports = BTreeMap::<(String, String, Option<u64>), Import>::new();
+    // Keyed by (library, name, address). The keys of the binds borrow from
+    // the records, so a repeat that binds a million slots of one symbol
+    // copies the names once per import it keeps, not once more per key.
+    let mut imports = BTreeMap::<(Cow<str>, Cow<str>, Option<u64>), Import>::new();
+    // The (library, name) pairs that have a slot, built once.
+    let mut resolved = HashSet::<(&str, &str)>::new();
 
-    for import in macho.imports().map_err(|error| {
-        MachoError::MalformedDyldPayload(format!("import table parse error: {error}"))
-    })? {
+    for import in binds {
+        if import.address.is_some() {
+            resolved.insert((import.dylib, import.name));
+        }
         let key = (
-            import.dylib.to_string(),
-            import.name.to_string(),
-            Some(import.address),
+            Cow::Borrowed(import.dylib),
+            Cow::Borrowed(import.name),
+            import.address,
         );
         imports.insert(
             key,
             Import {
                 name: import.name.to_string(),
                 dylib: import.dylib.to_string(),
-                address: Some(import.address),
-                offset: Some(import.offset as u64),
+                address: import.address,
+                offset: import.offset,
                 addend: import.addend,
                 is_lazy: import.is_lazy,
                 is_weak: import.is_weak,
@@ -754,41 +796,34 @@ fn collect_imports<'a>(
         MachoError::MalformedDyldPayload(format!("import table parse error: {error}"))
     })? {
         let dylib = if import.library().is_empty() {
-            dylib_fallback.to_string()
+            Cow::Borrowed(dylib_fallback)
         } else {
-            String::from_utf8_lossy(import.library()).into_owned()
+            String::from_utf8_lossy(import.library())
         };
-        let name = String::from_utf8_lossy(import.name()).into_owned();
-        let has_resolved =
-            imports
-                .keys()
-                .any(|(candidate_dylib, candidate_name, candidate_address)| {
-                    candidate_dylib == &dylib
-                        && candidate_name == &name
-                        && candidate_address.is_some()
-                });
-        if has_resolved {
+        let name = String::from_utf8_lossy(import.name());
+        if resolved.contains(&(dylib.as_ref(), name.as_ref())) {
             continue;
         }
-        let key = (dylib.clone(), name.clone(), None);
-        imports.entry(key).or_insert(Import {
-            name,
-            dylib,
-            address: None,
-            offset: None,
-            addend: 0,
-            is_lazy: false,
-            is_weak: false,
-        });
+        imports
+            .entry((dylib.clone(), name.clone(), None))
+            .or_insert_with(|| Import {
+                name: name.into_owned(),
+                dylib: dylib.into_owned(),
+                address: None,
+                offset: None,
+                addend: 0,
+                is_lazy: false,
+                is_weak: false,
+            });
     }
 
     let mut imports = imports.into_values().collect::<Vec<_>>();
-    imports.sort_by_key(|import| {
-        (
-            import.address.unwrap_or_default(),
-            import.dylib.clone(),
-            import.name.clone(),
-        )
+    imports.sort_by(|left, right| {
+        (left.address.unwrap_or_default(), &left.dylib, &left.name).cmp(&(
+            right.address.unwrap_or_default(),
+            &right.dylib,
+            &right.name,
+        ))
     });
     Ok(imports)
 }
@@ -827,21 +862,29 @@ fn merge_import_hints(imports: &mut Vec<Import>, dyld: &DyldAnalysis) {
         });
     }
 
-    let mut resolved_names = BTreeSet::new();
-    for import in imports.iter().filter(|import| import.address.is_some()) {
-        resolved_names.insert((import.dylib.clone(), import.name.clone()));
-    }
-    imports.retain(|import| {
-        import.address.is_some()
-            || !resolved_names.contains(&(import.dylib.clone(), import.name.clone()))
-    });
+    let keep = {
+        let resolved_names = imports
+            .iter()
+            .filter(|import| import.address.is_some())
+            .map(|import| (import.dylib.as_str(), import.name.as_str()))
+            .collect::<HashSet<_>>();
+        imports
+            .iter()
+            .map(|import| {
+                import.address.is_some()
+                    || !resolved_names.contains(&(import.dylib.as_str(), import.name.as_str()))
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut keep = keep.into_iter();
+    imports.retain(|_| keep.next().unwrap_or(true));
 
-    imports.sort_by_key(|import| {
-        (
-            import.address.unwrap_or_default(),
-            import.dylib.clone(),
-            import.name.clone(),
-        )
+    imports.sort_by(|left, right| {
+        (left.address.unwrap_or_default(), &left.dylib, &left.name).cmp(&(
+            right.address.unwrap_or_default(),
+            &right.dylib,
+            &right.name,
+        ))
     });
     imports.dedup_by(|left, right| {
         left.address == right.address && left.dylib == right.dylib && left.name == right.name
@@ -851,6 +894,7 @@ fn merge_import_hints(imports: &mut Vec<Import>, dyld: &DyldAnalysis) {
 fn augment_dysymtab_bindings_and_stubs(
     bytes: &[u8],
     macho: &goblin::mach::MachO<'_>,
+    binds: &[BindRecord<'_>],
     imports: &[Import],
     dyld: &mut DyldMetadata,
 ) -> Result<()> {
@@ -885,22 +929,18 @@ fn augment_dysymtab_bindings_and_stubs(
             acc
         },
     );
-    let lazy_bindings_by_sequence = macho
-        .imports()
-        .map_err(|error| {
-            MachoError::MalformedDyldPayload(format!("import table parse error: {error}"))
-        })?
-        .into_iter()
+    let lazy_bindings_by_sequence = binds
+        .iter()
         .filter(|import| import.is_lazy)
-        .map(|import| {
-            (
+        .filter_map(|import| {
+            Some((
                 u32::try_from(import.start_of_sequence_offset).unwrap_or(u32::MAX),
                 LazyBindMetadata {
-                    address: import.address,
-                    name: import.name.to_string(),
-                    dylib: import.dylib.to_string(),
+                    address: import.address?,
+                    name: import.name,
+                    dylib: import.dylib,
                 },
-            )
+            ))
         })
         .collect::<BTreeMap<_, _>>();
     let indirect_symbol_metadata = build_indirect_symbol_metadata(macho);
@@ -1148,7 +1188,7 @@ fn stub_kind_rank(kind: &StubKind) -> u8 {
 
 fn populate_stub_helpers(
     macho_file: &MachOFile64<'_, object::Endianness>,
-    lazy_bindings_by_sequence: &BTreeMap<u32, LazyBindMetadata>,
+    lazy_bindings_by_sequence: &BTreeMap<u32, LazyBindMetadata<'_>>,
     dyld: &mut DyldMetadata,
 ) -> Result<()> {
     let Some(helper_section) = macho_file
@@ -1217,8 +1257,8 @@ fn populate_stub_helpers(
             pointer_address: stub.pointer_address,
             pointer_section: stub.pointer_section.clone(),
             binding_ordinal: stub.binding_ordinal,
-            dylib: Some(lazy_binding.dylib.clone()),
-            name: Some(lazy_binding.name.clone()),
+            dylib: Some(lazy_binding.dylib.to_string()),
+            name: Some(lazy_binding.name.to_string()),
         });
     }
 
@@ -1347,10 +1387,10 @@ fn select_pointer_slot_for_stub<'a>(
 }
 
 #[derive(Debug, Clone)]
-struct LazyBindMetadata {
+struct LazyBindMetadata<'a> {
     address: u64,
-    name: String,
-    dylib: String,
+    name: &'a str,
+    dylib: &'a str,
 }
 
 #[derive(Debug, Clone, Copy)]
