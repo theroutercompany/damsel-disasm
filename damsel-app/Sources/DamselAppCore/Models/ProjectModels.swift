@@ -66,6 +66,28 @@ public struct ProjectFunctionsQuery: Equatable, Sendable {
     }
 }
 
+/// The function that holds an address, in the answer of
+/// `GET /api/projects/{id}/resolve`. `name` is the symbol table's name and
+/// `rename` the project's rename, each null when there is none. `offset`
+/// is the distance of the address from `address`, the start of the
+/// function.
+public struct ProjectResolveFunction: Decodable, Equatable, Sendable {
+    public let address: UInt64
+    public let name: String?
+    public let rename: String?
+    public let offset: UInt64
+}
+
+/// The answer of `GET /api/projects/{id}/resolve?expr=<expression>`: the
+/// address the expression stands for, and where it is. `function`,
+/// `segment` and `section` are null where the address is in none.
+public struct ProjectResolution: Decodable, Equatable, Sendable {
+    public let address: UInt64
+    public let function: ProjectResolveFunction?
+    public let segment: String?
+    public let section: String?
+}
+
 /// One reference of a project, as `GET /api/projects/{id}/xrefs` lists
 /// it. `from` is the address of the instruction that refers, an exact
 /// hex string on the wire. `kind` is the kind of the reference, for

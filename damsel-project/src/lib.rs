@@ -36,7 +36,8 @@ pub use annotations::{
 pub use callgraph::{CallGraph, FunctionBounds};
 pub use facts::{AnalysisFact, Confidence, FactKind, FactProvenance};
 pub use functions::{
-    FunctionAt, FunctionLookup, FunctionSummary, function_summaries, list_functions,
+    FunctionAt, FunctionEntry, FunctionLookup, FunctionSummary, function_summaries, list_functions,
+    seed_extent_end,
 };
 pub use identity::{SHA256_PREFIX, content_identity};
 pub use object::ObjectId;
