@@ -9,7 +9,9 @@
 //! object reads as empty, and each symbol or dynamic section gets link 0 instead.
 //! A reserved e_shstrndx, other than SHN_XINDEX, names a section that object 0.39
 //! read, but object 0.41 refuses it. The copy moves that index into section 0's
-//! link, where object reads an index that does not fit in the header.
+//! link, where object reads an index that does not fit in the header. An overflowing
+//! index of 0 names no section, and object 0.39 refused that file. The copy holds a
+//! direct 0 instead, which object 0.41 refuses with the same message.
 //! The file on disk, and every section offset and size that damsel reports, stay
 //! as they are.
 
@@ -212,13 +214,19 @@ fn unreadable_string_tables(bytes: &[u8]) -> Vec<Edit> {
     } else if let Some(index) = reserved_name_index(bytes, &table) {
         // Object 0.41 refuses a reserved e_shstrndx other than SHN_XINDEX. Object 0.39
         // read the section at that index, so the index moves into section 0's link,
-        // which object reads for SHN_XINDEX without a range check.
+        // which object reads for SHN_XINDEX without the reserved-range check that a direct
+        // index gets. A section lies at the index, so the lookup succeeds.
         edits.push(Edit::u16(E_SHSTRNDX, SHN_XINDEX, big_endian));
         edits.push(Edit::u32(
             table.entry(0) + SH_LINK,
             u32::from(index),
             big_endian,
         ));
+    } else if table.name_index == 0 && read_u16(bytes, E_SHSTRNDX, big_endian) == SHN_XINDEX {
+        // Section 0's link is 0, so the index names no section. Object 0.39 refused the
+        // file with "Missing ELF e_shstrndx". Object 0.41 would read section 0 as the name
+        // table, so the copy holds a direct 0, which object refuses with the same message.
+        edits.push(Edit::u16(E_SHSTRNDX, 0, big_endian));
     }
     edits
 }
@@ -514,5 +522,72 @@ mod tests {
         set_u16(&mut bytes, E_SHSTRNDX, 0xff05);
 
         assert!(matches!(tolerate_string_tables(&bytes), Cow::Borrowed(_)));
+    }
+
+    /// The sample with `count` section headers, the added ones empty, and e_shstrndx `index`.
+    fn with_section_count(count: u16, index: u16) -> Vec<u8> {
+        let mut bytes = SAMPLE.to_vec();
+        let shoff = read_u64(&bytes, E_SHOFF, false) as usize;
+        bytes.resize(shoff + usize::from(count) * SECTION_HEADER_LEN, 0);
+        set_u16(&mut bytes, E_SHNUM, count);
+        set_u16(&mut bytes, E_SHSTRNDX, index);
+        bytes
+    }
+
+    #[test]
+    fn the_first_reserved_index_is_moved_into_section_zero_when_a_section_lies_there() {
+        // With 0xff01 sections, 0xff00 names the last one.
+        let bytes = with_section_count(0xff01, 0xff00);
+        let zero = header_of(&bytes, 0);
+
+        let tolerant = tolerate_string_tables(&bytes);
+
+        assert_eq!(read_u16(&tolerant, E_SHSTRNDX, false), SHN_XINDEX);
+        assert_eq!(read_u32(&tolerant, zero + SH_LINK, false), 0xff00);
+    }
+
+    #[test]
+    fn a_reserved_index_equal_to_the_section_count_is_left_alone() {
+        // With 0xff00 sections, index 0xff00 names no section.
+        let bytes = with_section_count(0xff00, 0xff00);
+
+        assert!(matches!(tolerate_string_tables(&bytes), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn the_highest_reserved_index_is_moved_into_section_zero_when_a_section_lies_there() {
+        let bytes = with_section_count(0xffff, 0xfffe);
+        let zero = header_of(&bytes, 0);
+
+        let tolerant = tolerate_string_tables(&bytes);
+
+        assert_eq!(read_u16(&tolerant, E_SHSTRNDX, false), SHN_XINDEX);
+        assert_eq!(read_u32(&tolerant, zero + SH_LINK, false), 0xfffe);
+    }
+
+    #[test]
+    fn a_shn_xindex_whose_link_names_a_section_is_left_alone() {
+        // Object reads SHN_XINDEX's link without the reserved-range check, so a link that
+        // names a section needs no edit.
+        let mut bytes = SAMPLE.to_vec();
+        let zero = header_of(&bytes, 0);
+        set_u16(&mut bytes, E_SHSTRNDX, SHN_XINDEX);
+        set_u32(&mut bytes, zero + SH_LINK, SHSTRTAB as u32);
+
+        assert!(matches!(tolerate_string_tables(&bytes), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn an_overflowing_name_table_index_of_zero_is_written_as_zero() {
+        // Section 0's link is 0, so SHN_XINDEX names no section. Object 0.39 refused it.
+        let mut bytes = SAMPLE.to_vec();
+        let zero = header_of(&bytes, 0);
+        set_u16(&mut bytes, E_SHSTRNDX, SHN_XINDEX);
+        set_u32(&mut bytes, zero + SH_LINK, 0);
+
+        let tolerant = tolerate_string_tables(&bytes);
+
+        assert!(matches!(&tolerant, Cow::Owned(_)));
+        assert_eq!(read_u16(&tolerant, E_SHSTRNDX, false), 0);
     }
 }
