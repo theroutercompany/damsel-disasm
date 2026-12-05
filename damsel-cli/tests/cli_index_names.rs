@@ -548,15 +548,16 @@ fn many_long_names_stay_within_the_build_budget() {
     // Without a budget they would hold about 16 KB each.
     assert!(stored * 4 < seen * OUTPUT_BOUND, "stored {stored}");
     assert!(stored > 0, "the first names still get a readable form");
-    // Names past the budget stay as they are: no readable form, found raw.
-    let rows: i64 = nav_read(&project)
+    // Names past the budget are found raw and carry the stop marker: an
+    // empty stored form, which is not the same as no form.
+    let stopped: i64 = nav_read(&project)
         .query_row(
-            "SELECT COUNT(*) FROM nav_name WHERE display IS NULL",
+            "SELECT COUNT(*) FROM nav_name WHERE display = ''",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert!(rows > 0);
+    assert!(stopped > 0);
     assert!(elapsed < std::time::Duration::from_secs(120), "{elapsed:?}");
 
     // Reading commands that build nothing print no such line.
@@ -587,6 +588,30 @@ fn many_long_names_stay_within_the_build_budget() {
         .output()
         .unwrap();
     assert!(out.status.success());
+}
+
+#[test]
+fn a_later_read_says_when_the_budget_left_a_name_raw() {
+    let dir = scratch_dir("stopped-later-read");
+    let names = doubling_names(LONG_NAMES);
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let target = dir.join("names");
+    std::fs::write(&target, macho_with_names(&refs)).unwrap();
+    let out = damsel().arg("analyze").arg(&target).output().unwrap();
+    assert!(out.status.success(), "{}", text_of(&out));
+    let project = target.display().to_string();
+    // The last name comes after the budget: its stored form is the marker.
+    assert_eq!(
+        stored_display(&project, names.last().unwrap()),
+        Some(String::new())
+    );
+    // A later read, by a command that builds nothing, says so once.
+    let out = damsel()
+        .args(["search", &project, "m002999"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text_of(&out));
+    assert_eq!(stderr_lines(&out, BUDGET_LINE), 1, "{}", text_of(&out));
 }
 
 #[test]
