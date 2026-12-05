@@ -45,7 +45,10 @@ pub use kernelcache::{
     is_kernelcache_bytes, project_entry, resolve_entry,
 };
 pub use loader::{load, load_bytes};
-pub use peek::{MAX_HEADER_PREFIX, MachoStringReader, looks_like_macho, looks_like_shared_cache};
+pub use peek::{
+    MAX_HEADER_PREFIX, MachoStringReader, has_macho_magic, looks_like_macho,
+    looks_like_shared_cache,
+};
 pub use shared_cache::{
     SharedCacheExportRecord, SharedCacheSession, inspect_shared_cache, load_shared_cache,
 };
