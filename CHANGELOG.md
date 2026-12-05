@@ -41,10 +41,12 @@ GitHub prerelease conventions:
   `import-symbols`) the rows that collide are left out and counted. A
   `--to` template that names a group the pattern lacks is refused (write
   `${1}_x`, not `$1_x`). `--at` refuses an address that no section holds,
-  and conflicts with `--list`. An `--import` dry run shows `old -> new` for
-  renames (JSON rows carry `previous`); of several renames for one address
-  the last counts; a byte order mark is accepted; rows at an address no
-  section holds are skipped. `--export` writes a temporary file and renames
+  and conflicts with `--list`. `--undo` conflicts with `--at`, `--function`,
+  `--rename`, `--comment` and `--tag`, which it ignored before. An
+  `--import` dry run shows `old -> new` for renames (JSON rows carry
+  `previous`); of several renames for one address the last counts; a rename
+  to the name the function has is already present and not written; a byte
+  order mark is accepted; rows at an address no section holds are skipped. `--export` writes a temporary file and renames
   it over the target. `import-symbols` says when no line was recognised
   (wrong `--from`). A bulk command counts the functions it leaves out
   because another source has a function at the same address.
