@@ -10,7 +10,7 @@ use super::callgraph::line_text;
 use super::common::{CliRunError, map_store_error, project_json};
 use super::name_filter::compile_regex;
 use crate::output;
-use damsel_project::{AnnotationKind, FunctionSummary, ObjectId, StoreHandle};
+use damsel_project::{AnnotationKind, FunctionSummary, NewAnnotation, ObjectId, StoreHandle};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -255,25 +255,45 @@ pub(crate) fn check_change_count(count: usize, max: usize) -> Result<(), CliRunE
     Ok(())
 }
 
-/// Write `items` one by one. A failure part way says how many were
-/// written before it.
-pub(crate) fn write_all<T>(
-    items: &[T],
-    mut write: impl FnMut(&T) -> Result<(), String>,
+/// The annotations of `items` in batches: one batch for each actor, in the
+/// order each actor first appears, each batch in input order.
+pub(crate) fn batches_by_actor(
+    items: &[(String, NewAnnotation)],
+) -> Vec<(&str, Vec<NewAnnotation>)> {
+    let mut batches: Vec<(&str, Vec<NewAnnotation>)> = Vec::new();
+    for (actor, item) in items {
+        let actor = actor.as_str();
+        if let Some(batch) = batches.iter_mut().find(|batch| batch.0 == actor) {
+            batch.1.push(item.clone());
+        } else {
+            batches.push((actor, vec![item.clone()]));
+        }
+    }
+    batches
+}
+
+/// Stores `items`, one batch per actor: the batch write of the project crate,
+/// all of a batch or none. Returns how many were stored. A failure says how
+/// many were stored before the batch that failed.
+pub(crate) fn write_batches(
+    store: &mut StoreHandle,
+    items: &[(String, NewAnnotation)],
 ) -> Result<usize, CliRunError> {
-    for (done, item) in items.iter().enumerate() {
-        if let Err(error) = write(item) {
+    let mut done = 0;
+    for (actor, batch) in batches_by_actor(items) {
+        if let Err(error) = damsel_project::put_annotations(store, &batch, actor) {
             return Err(CliRunError::command(
                 "write_failed",
                 format!(
                     "wrote {done} of {} annotations before a write failed: {}",
                     items.len(),
-                    line_text(&error)
+                    line_text(&map_store_error(error).to_string())
                 ),
             ));
         }
+        done += batch.len();
     }
-    Ok(items.len())
+    Ok(done)
 }
 
 /// Read `path` line by line within the limits; `each` gets the 1-based line
@@ -474,17 +494,18 @@ pub(crate) fn handle_rename_regex(
 
     let actor = annotation_actor();
     let written = if args.apply {
-        write_all(&rows, |row| {
-            damsel_project::put_annotation(
-                store,
-                &function_object(row.address),
-                AnnotationKind::Rename,
-                &row.new,
-                &actor,
-            )
-            .map(|_| ())
-            .map_err(|error| map_store_error(error).to_string())
-        })?
+        let items: Vec<(String, NewAnnotation)> = rows
+            .iter()
+            .map(|row| {
+                let item = NewAnnotation {
+                    object_id: function_object(row.address),
+                    kind: AnnotationKind::Rename,
+                    value: row.new.clone(),
+                };
+                (actor.clone(), item)
+            })
+            .collect();
+        write_batches(store, &items)?
     } else {
         0
     };
@@ -534,23 +555,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_write_that_stops_says_how_many_were_written() {
-        let items = [1, 2, 3, 4];
-        let mut seen = Vec::new();
-        let error = write_all(&items, |item| {
-            if *item == 3 {
-                return Err("disk full".to_string());
-            }
-            seen.push(*item);
-            Ok(())
-        })
-        .unwrap_err();
-        assert_eq!(seen, vec![1, 2]);
-        assert_eq!(error.code, "write_failed");
-        assert!(error.message.contains("wrote 2 of 4"), "{}", error.message);
-        assert!(error.message.contains("disk full"));
-        assert_eq!(write_all(&items, |_| Ok(())).unwrap(), 4);
-        assert_eq!(write_all::<u8>(&[], |_| Ok(())).unwrap(), 0);
+    fn batches_keep_each_actors_order_and_first_appearance() {
+        let item = |actor: &str, value: &str| {
+            (
+                actor.to_string(),
+                NewAnnotation {
+                    object_id: function_object(0x1000),
+                    kind: AnnotationKind::Rename,
+                    value: value.to_string(),
+                },
+            )
+        };
+        let items = [item("b", "1"), item("a", "2"), item("b", "3")];
+        let shape: Vec<(String, Vec<String>)> = batches_by_actor(&items)
+            .into_iter()
+            .map(|(actor, batch)| {
+                (
+                    actor.to_string(),
+                    batch.into_iter().map(|item| item.value).collect(),
+                )
+            })
+            .collect();
+        let expect = vec![
+            ("b".to_string(), vec!["1".to_string(), "3".to_string()]),
+            ("a".to_string(), vec!["2".to_string()]),
+        ];
+        assert_eq!(shape, expect);
+        assert!(batches_by_actor(&[]).is_empty());
     }
 
     #[test]

@@ -13,14 +13,14 @@ use super::annotate_bulk::{
     DEFAULT_MAX_CHANGES, DuplicateRow, MAX_SKIPPED_SHOWN, MAX_VALUE_BYTES, check_change_count,
     dry_run_line, duplicates_json, first_per_address, for_each_line, function_object, hex,
     left_out_note, limit_error, name_problem, parse_max_changes, print_duplicates, settle_names,
-    write_all,
+    write_batches,
 };
 use super::callgraph::line_text;
 use super::common::{CliRunError, map_store_error, project_json};
 use crate::output;
 use clap::{Args, ValueEnum};
 use damsel_project::nav::resolve::{Kind, Resolver};
-use damsel_project::{AnnotationKind, ProjectStore, StoreHandle};
+use damsel_project::{AnnotationKind, NewAnnotation, ProjectStore, StoreHandle};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
@@ -409,17 +409,18 @@ pub(crate) fn handle_import(
     check_change_count(to_add.len(), max_changes)?;
 
     let written = if apply {
-        write_all(&to_add, |entry| {
-            damsel_project::put_annotation(
-                store,
-                &function_object(entry.address),
-                entry.kind,
-                &entry.value,
-                &entry.actor,
-            )
-            .map(|_| ())
-            .map_err(|error| map_store_error(error).to_string())
-        })?
+        let items: Vec<(String, NewAnnotation)> = to_add
+            .iter()
+            .map(|entry| {
+                let item = NewAnnotation {
+                    object_id: function_object(entry.address),
+                    kind: entry.kind,
+                    value: entry.value.clone(),
+                };
+                (entry.actor.clone(), item)
+            })
+            .collect();
+        write_batches(store, &items)?
     } else {
         0
     };
@@ -829,17 +830,18 @@ pub(crate) fn handle_import_symbols(
 
     let actor = annotation_actor();
     let written = if args.apply {
-        write_all(&renames, |rename| {
-            damsel_project::put_annotation(
-                &mut store,
-                &function_object(rename.address),
-                AnnotationKind::Rename,
-                &rename.new,
-                &actor,
-            )
-            .map(|_| ())
-            .map_err(|error| map_store_error(error).to_string())
-        })?
+        let items: Vec<(String, NewAnnotation)> = renames
+            .iter()
+            .map(|rename| {
+                let item = NewAnnotation {
+                    object_id: function_object(rename.address),
+                    kind: AnnotationKind::Rename,
+                    value: rename.new.clone(),
+                };
+                (actor.clone(), item)
+            })
+            .collect();
+        write_batches(&mut store, &items)?
     } else {
         0
     };
