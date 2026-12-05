@@ -1434,6 +1434,13 @@ fn at_does_not_combine_with_list() {
 }
 
 #[test]
+fn at_does_not_combine_with_undo() {
+    let project = project("at-undo");
+    let run = annotate(&project, &["--undo", "--at", MAIN, "--comment", "y"]);
+    assert_eq!(run.code, Some(2), "{}", run.err);
+}
+
+#[test]
 fn the_error_texts_name_at() {
     let project = project("at-texts");
     let none = annotate(&project, &["--comment", "x"]);
