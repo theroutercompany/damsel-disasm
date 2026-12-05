@@ -29,8 +29,10 @@ GitHub prerelease conventions:
   `--import` adds what the project lacks and adds nothing the second time.
   Measured on a project of 13,146 functions (x86_64 Linux container,
   debug build): 1,000 renames applied in about 9 s and 10,000 in about
-  280 s, because each annotation is a transaction of its own. The project
-  crate's batch write (`put_annotations`) is not used by these commands yet.
+  280 s, because each annotation was a transaction of its own. The bulk
+  commands now store each actor's annotations in one transaction through
+  `put_annotations`: on a project of 128,686 functions (debug build), 1,000
+  renames take about 3 s and 10,000 about 7 s.
   After a bulk change no two functions have the same name, the functions
   the command leaves as they are included; the command is refused with the
   first 20 collisions listed, or with `--skip-duplicates` (`--import`,
