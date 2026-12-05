@@ -132,6 +132,11 @@ impl Table {
         {
             return None;
         }
+        // An e_shoff of 0 means there is no section table, and object reads no sections.
+        // Its entries would be the ELF header itself, so the copy is left as the file has it.
+        if table.offset == 0 {
+            return None;
+        }
         if table.name_index == u64::from(SHN_XINDEX) {
             // The index overflows e_shstrndx. Object reads it from section 0's link.
             table.name_index = u64::from(read_u32(bytes, table.entry(0) + SH_LINK, big_endian));
