@@ -235,6 +235,29 @@ fn f04_invalid_regex_is_a_typed_invalid_args_error() {
     }
 }
 
+#[test]
+fn f04_invalid_regex_error_escapes_control_characters_in_text() {
+    let target = analyzed_fixture("f04-invalid-hostile");
+    let project = target.to_str().unwrap();
+    let pattern = "(\u{1b}x";
+
+    let text = run(&["search", project, pattern, "--regex"]);
+    assert_eq!(text.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&text.stderr);
+    assert!(!err.contains('\u{1b}'), "{err:?}");
+    assert!(err.contains("invalid regular expression"), "{err:?}");
+    assert!(err.contains("\\u{1b}x"), "{err:?}");
+    assert!(err.contains("unclosed group"), "{err:?}");
+
+    // JSON carries the text as it is.
+    let json = run(&["--format", "json", "search", project, pattern, "--regex"]);
+    assert_eq!(json.status.code(), Some(1));
+    assert!(!json.stderr.contains(&0x1b), "JSON escapes it itself");
+    let body: Value = serde_json::from_slice(&json.stderr).expect("JSON error");
+    let message = body["data"]["message"].as_str().unwrap();
+    assert!(message.contains('\u{1b}'), "{message:?}");
+}
+
 // ---------------------------------------------------------------------------
 // CLI-F05: -i/--ignore-case and -S/--smart-case
 // ---------------------------------------------------------------------------

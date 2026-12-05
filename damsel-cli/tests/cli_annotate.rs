@@ -1441,6 +1441,47 @@ fn at_does_not_combine_with_undo() {
 }
 
 #[test]
+fn undo_does_not_combine_with_a_target_or_a_value() {
+    let project = project("undo-flags");
+    assert!(annotate(&project, &["--function", MAIN, "--comment", "kept"]).ok());
+    for extra in [
+        ["--rename", "x"],
+        ["--comment", "x"],
+        ["--tag", "x"],
+        ["--function", MAIN],
+    ] {
+        let mut args = vec!["--undo"];
+        args.extend_from_slice(&extra);
+        let run = annotate(&project, &args);
+        assert_eq!(run.code, Some(2), "{args:?}: {}", run.err);
+    }
+    assert_eq!(listed(&project).len(), 1, "nothing was undone");
+}
+
+#[test]
+fn import_leaves_out_a_rename_to_the_name_the_function_has() {
+    let project = project("import-same-name");
+    let file = import_file(
+        &project,
+        "in.jsonl",
+        &[entry(HELPER, "rename", "_helper", "bob")],
+    );
+    let path = file.to_str().unwrap();
+    let dry = annotate(&project, &["--import", path, "--format", "json"]).json();
+    assert_eq!(dry["to_add"], 0, "{dry}");
+    assert_eq!(dry["already_present"], 1, "{dry}");
+    let applied = annotate(&project, &["--import", path, "--apply", "--format", "json"]).json();
+    assert_eq!(applied["written"], 0, "{applied}");
+    assert!(listed(&project).is_empty());
+
+    // Back to the symbol name from a rename is a change.
+    assert!(annotate(&project, &["--function", "_helper", "--rename", "mine"]).ok());
+    let dry = annotate(&project, &["--import", path, "--format", "json"]).json();
+    assert_eq!(dry["to_add"], 1, "{dry}");
+    assert_eq!(dry["rows"][0]["previous"], "mine");
+}
+
+#[test]
 fn the_error_texts_name_at() {
     let project = project("at-texts");
     let none = annotate(&project, &["--comment", "x"]);
