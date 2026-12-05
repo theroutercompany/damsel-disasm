@@ -351,7 +351,10 @@ pub(crate) fn handle_import(
                     address: entry.address,
                     reason: format!("{} is not the start of a function", hex(entry.address)),
                 });
-            } else if renames.get(&entry.address) == Some(&entry.value) {
+            } else if renames.get(&entry.address) == Some(&entry.value)
+                || functions[&entry.address].name.as_deref() == Some(entry.value.as_str())
+            {
+                // The function has the name: a rename would change nothing.
                 already += 1;
             } else {
                 entry.previous = functions[&entry.address].name.clone();
