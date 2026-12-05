@@ -37,6 +37,10 @@ pub(crate) const BUDGET_BYTES_PER_NAME: u64 = 1_536;
 const BUDGET_NOTE: &str =
     "note: some names are shown raw because the name budget for this project was reached";
 
+/// The stored readable form of a C++ name the budget left raw. It is empty,
+/// so it is not the form of any name, and a name with no form stays `NULL`.
+const STOPPED_FORM: &str = "";
+
 fn note_budget_reached() {
     static NOTED: AtomicBool = AtomicBool::new(false);
     if !NOTED.swap(true, Ordering::Relaxed) {
@@ -77,7 +81,6 @@ impl NameBudget {
     }
 
     /// True once the budget was reached: every later name has no form.
-    #[cfg(test)]
     pub(crate) fn reached(&self) -> bool {
         self.lock().reached
     }
@@ -168,11 +171,17 @@ impl IndexNames {
         }
     }
 
+    /// The stored form of a C++ name: its readable text, the stop marker when
+    /// the budget left it raw, or `None` when it has no readable form.
     pub(crate) fn render(&self, name: &str) -> Option<String> {
         if name.len() > MAX_RENDER_NAME_BYTES || !is_cpp(name) {
             return None;
         }
-        self.budget.cpp(name).filter(|text| text != name)
+        match self.budget.cpp(name) {
+            Some(text) => (text != name).then_some(text),
+            None if self.budget.reached() => Some(STOPPED_FORM.to_string()),
+            None => None,
+        }
     }
 }
 
@@ -211,9 +220,14 @@ pub(crate) fn rebuild_index(store: &damsel_project::StoreHandle) -> StoreResult<
 
 /// The text to show for a name whose index row says `stored`: the stored
 /// readable C++ form; for a Swift name, which the index does not store, the
-/// form made now; else the name.
+/// form made now; else the name. The stop marker shows the name raw and says
+/// on every read that the budget left it so.
 pub(crate) fn display_from_index(name: &str, stored: Option<String>) -> String {
     match stored {
+        Some(text) if text == STOPPED_FORM => {
+            note_budget_reached();
+            name.to_string()
+        }
         Some(text) => text,
         None if is_swift(name) => display_name(name),
         None => name.to_string(),
