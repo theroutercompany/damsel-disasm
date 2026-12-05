@@ -11,7 +11,7 @@
 //! plan identifies as the biggest 2026 gap on Apple Silicon.
 
 use crate::emulate::{EmulationOutcome, Emulator};
-use crate::ir::{IrExpr, IrFunction, IrStatement, IrValue};
+use crate::ir::{IrFunction, IrStatement};
 use std::collections::BTreeMap;
 
 /// One recorded step.
@@ -200,8 +200,8 @@ pub fn record_trace(
             } = statement
             {
                 if let (Ok(address_value), Ok(stored_value)) = (
-                    eval_simple(&replay_emulator, address),
-                    eval_simple(&replay_emulator, value),
+                    replay_emulator.eval_expr(address),
+                    replay_emulator.eval_expr(value),
                 ) {
                     pending_write = Some((
                         address_value,
@@ -260,126 +260,16 @@ pub fn record_trace(
     (trace, outcome)
 }
 
+/// One statement on the emulator's own interpreter, so the trace and a run
+/// cannot disagree.
 fn exec_one_step(emulator: &mut Emulator, statement: &IrStatement) -> Result<(), String> {
-    match statement {
-        IrStatement::Assign {
-            destination,
-            expression,
-            ..
-        } => {
-            let value = eval_simple(emulator, expression)?;
-            emulator.set_register(destination, value);
-            Ok(())
-        }
-        IrStatement::Load {
-            destination,
-            address,
-            access,
-            ..
-        } => {
-            let address_value = eval_simple(emulator, address)?;
-            let width = access.emulated_bytes();
-            let bytes = emulator
-                .memory
-                .read_bytes(address_value, width)
-                .ok_or_else(|| format!("unmapped load at {address_value:#x}"))?;
-            let mut buffer = [0u8; 8];
-            buffer[..width].copy_from_slice(&bytes);
-            emulator.set_register(
-                destination,
-                access.extend(u64::from_le_bytes(buffer), destination),
-            );
-            Ok(())
-        }
-        IrStatement::Store {
-            address,
-            value,
-            access,
-            ..
-        } => {
-            let address_value = eval_simple(emulator, address)?;
-            let value = eval_simple(emulator, value)?;
-            emulator.memory.write_bytes(
-                address_value,
-                &value.to_le_bytes()[..access.emulated_bytes()],
-            )
-        }
-        IrStatement::Call { .. } => Err("call not modeled".to_string()),
-        IrStatement::Unknown { mnemonic, .. } => Err(format!("unsupported: {mnemonic}")),
-    }
-}
-
-fn eval_simple(emulator: &Emulator, expression: &IrExpr) -> Result<u64, String> {
-    match expression {
-        IrExpr::Value(IrValue::Const(value)) => Ok(*value),
-        IrExpr::Value(IrValue::Register(register)) => emulator
-            .registers
-            .get(register)
-            .copied()
-            .ok_or_else(|| format!("uninitialized register: {register}")),
-        IrExpr::Value(IrValue::Unknown(what)) => Err(format!("unknown: {what}")),
-        _ => {
-            // Complex expressions: evaluate through the emulator's
-            // existing eval (public surface via a fresh run is not
-            // available; approximate with a mini-eval for BinOp).
-            if let IrExpr::BinOp { op, lhs, rhs } = expression {
-                let left = eval_simple(emulator, lhs)?;
-                let right = eval_simple(emulator, rhs)?;
-                use crate::ir::IrBinOp;
-                return Ok(match op {
-                    IrBinOp::Add => left.wrapping_add(right),
-                    IrBinOp::Sub => left.wrapping_sub(right),
-                    IrBinOp::Mul => left.wrapping_mul(right),
-                    IrBinOp::And => left & right,
-                    IrBinOp::Or => left | right,
-                    IrBinOp::Xor => left ^ right,
-                    IrBinOp::Shl => left.wrapping_shl(right as u32),
-                    IrBinOp::Shr => left.wrapping_shr(right as u32),
-                    IrBinOp::Asr | IrBinOp::Sdiv => op.eval_signed(lhs, left, right),
-                    // arm64 `udiv` by zero gives zero.
-                    IrBinOp::Div => left.checked_div(right).unwrap_or(0),
-                    IrBinOp::CmpEq => u64::from(left == right),
-                    IrBinOp::CmpGt => u64::from(left > right),
-                });
-            }
-            if let IrExpr::AddrOf { base, displacement } = expression {
-                let base_value = emulator
-                    .registers
-                    .get(base)
-                    .copied()
-                    .ok_or_else(|| format!("uninitialized base: {base}"))?;
-                return Ok(base_value.wrapping_add_signed(*displacement));
-            }
-            if let IrExpr::IndexedAddr {
-                base,
-                index,
-                scale,
-                displacement,
-            } = expression
-            {
-                let register = |name: &String| {
-                    emulator
-                        .registers
-                        .get(name)
-                        .copied()
-                        .ok_or_else(|| format!("uninitialized register: {name}"))
-                };
-                return Ok(register(base)?
-                    .wrapping_add(register(index)?.wrapping_mul(*scale))
-                    .wrapping_add_signed(*displacement));
-            }
-            if let IrExpr::Select { condition, .. } = expression {
-                return Err(format!("select with unresolved condition ({condition})"));
-            }
-            Err("unsupported expression".to_string())
-        }
-    }
+    emulator.exec_statement(statement)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{IrBinOp, IrBlock, IrTerminator};
+    use crate::ir::{IrBinOp, IrBlock, IrExpr, IrTerminator, IrValue};
 
     fn traced_function() -> IrFunction {
         IrFunction {
