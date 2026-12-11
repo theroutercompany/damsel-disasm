@@ -708,7 +708,12 @@ fn two_signals_after_strace_ended_leave_no_log_directory() {
         std::thread::sleep(Duration::from_millis(100));
     }
     let status = end_of(&mut child, Duration::from_secs(60)).expect("damsel ended");
-    let _ = status.signal();
+    // The test says nothing if the report was written before the
+    // signals came: damsel must have been ended by them.
+    assert!(
+        status.signal() == Some(libc::SIGINT) || status.code() == Some(1),
+        "damsel did not end by the signals: {status:?}"
+    );
     assert!(logs_left(&tmp).is_empty(), "left: {:?}", logs_left(&tmp));
 }
 
@@ -833,5 +838,242 @@ fn a_signal_from_the_terminal_reaches_the_program_once() {
     assert_eq!(
         times, 1,
         "the program got the signal {times} times ({status:?})"
+    );
+    // The terminal passed it on, not this command: the note says so.
+    let out = std::fs::read_to_string(work.join("out")).unwrap_or_default();
+    let report: Value = serde_json::from_str(&out).expect("a report on stdout");
+    let notes = report["notes"].to_string();
+    assert!(notes.contains("signal"), "no note of the signal: {notes}");
+    assert!(
+        !notes.contains("passed on to the program"),
+        "the note says this command passed it on: {notes}"
+    );
+}
+
+// ---- second review of #497 (findings A to C, E) ----
+
+#[test]
+fn keep_takes_a_new_directory_under_a_sticky_one() {
+    let _alone = alone();
+    if !strace_present() {
+        return;
+    }
+    // Like `--keep /tmp/new`: the nearest directory that exists is sticky
+    // and open to others, which is fine on the way to the directory made.
+    let work = work_dir("keep-sticky");
+    let sticky = work.join("sticky");
+    std::fs::create_dir(&sticky).expect("sticky");
+    set_mode(&sticky, 0o1777);
+    for name in ["new", "new2/a/b"] {
+        let logs = sticky.join(name);
+        let output = damsel()
+            .args(["observe", "trace", "--format", "json", "--keep"])
+            .arg(&logs)
+            .args(["--", "/bin/true"])
+            .output()
+            .expect("run damsel-cli");
+        let text = shown(&output);
+        assert!(output.status.success(), "{name}: {text}");
+        assert!(
+            std::fs::read_dir(&logs)
+                .expect("logs")
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with("trace.")),
+            "{name}: no logs kept"
+        );
+    }
+    // The directory itself stays closed to others.
+    let mode = std::fs::metadata(sticky.join("new"))
+        .expect("new")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o077, 0, "{mode:o}");
+    // A sticky directory that is the one named is still refused.
+    let refused = damsel()
+        .args(["observe", "trace", "--format", "json", "--keep"])
+        .arg(&sticky)
+        .args(["--", "/bin/true"])
+        .output()
+        .expect("run damsel-cli");
+    assert_eq!(refused.status.code(), Some(1), "{}", shown(&refused));
+}
+
+#[test]
+fn a_signal_while_the_directory_is_removed_leaves_nothing() {
+    use std::os::unix::process::ExitStatusExt;
+    let _alone = alone();
+    if !strace_present() {
+        return;
+    }
+    let work = work_dir("removal");
+    let tmp = work.join("tmp");
+    std::fs::create_dir(&tmp).expect("tmp");
+    let done = work.join("done");
+    // damsel runs under another strace that holds every `unlinkat` for
+    // three seconds, which widens the time the directory takes to remove.
+    // It does not follow children, so the strace of the run is its own.
+    let mut outer = std::process::Command::new("strace")
+        .args([
+            "-o",
+            work.join("outer").to_str().expect("path"),
+            "-e",
+            "trace=unlinkat",
+            "-e",
+            "inject=unlinkat:delay_enter=3s",
+            "--",
+        ])
+        .arg(assert_cmd::cargo::cargo_bin("damsel-cli"))
+        .args([
+            "observe", "trace", "--format", "json", "--", "/bin/sh", "-c",
+        ])
+        .arg("echo $$ > \"$1\"")
+        .arg("sh")
+        .arg(&done)
+        .env("TMPDIR", &tmp)
+        .stdout(std::fs::File::create(work.join("out")).expect("out"))
+        .stderr(std::fs::File::create(work.join("err")).expect("err"))
+        .spawn()
+        .expect("start strace");
+    wait_for("the program", Duration::from_secs(30), || {
+        number_in(&done).is_some()
+    });
+    // The analysis takes well under a second; the removal then waits.
+    std::thread::sleep(Duration::from_millis(1800));
+    let outer_id = outer.id();
+    let damsel_id: i32 =
+        std::fs::read_to_string(format!("/proc/{outer_id}/task/{outer_id}/children"))
+            .unwrap_or_default()
+            .split_whitespace()
+            .next()
+            .and_then(|id| id.parse().ok())
+            .expect("the id of damsel");
+    kill(damsel_id, libc::SIGINT);
+    let status = end_of(&mut outer, Duration::from_secs(60)).expect("ended");
+    let err = std::fs::read_to_string(work.join("err")).unwrap_or_default();
+    // strace ends with the status of damsel: 1 for `interrupted`.
+    assert_eq!(status.signal(), None, "{status:?} {err:.300}");
+    assert_eq!(status.code(), Some(1), "{err:.300}");
+    assert!(err.contains("interrupted"), "{err:.300}");
+    assert!(logs_left(&tmp).is_empty(), "left: {:?}", logs_left(&tmp));
+}
+
+/// A `strace` that is a script and does not `exec` the real one: no
+/// process names the script as its tracer.
+fn wrapper_strace(dir: &Path) -> PathBuf {
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let real = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
+        .map(|dir| dir.join("strace"))
+        .find(|path| path.is_file())
+        .expect("strace");
+    let script = bin.join("strace");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\n{} \"$@\"\nexit $?\n", real.display()),
+    )
+    .expect("script");
+    set_mode(&script, 0o755);
+    bin
+}
+
+#[test]
+fn a_strace_that_names_no_tracee_is_ended_as_an_interrupt() {
+    let _alone = alone();
+    if !strace_present() {
+        return;
+    }
+    let work = work_dir("wrapper");
+    let tmp = work.join("tmp");
+    std::fs::create_dir(&tmp).expect("tmp");
+    let bin = wrapper_strace(&work);
+    let ready = work.join("ready");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("damsel-cli"))
+        .env("TMPDIR", &tmp)
+        .env("PATH", path)
+        .args([
+            "observe", "trace", "--format", "json", "--", "/bin/sh", "-c",
+        ])
+        .arg("echo $$ > \"$1\"; exec sleep 60")
+        .arg("sh")
+        .arg(&ready)
+        .stdout(std::fs::File::create(work.join("out")).expect("out"))
+        .stderr(std::fs::File::create(work.join("err")).expect("err"))
+        .spawn()
+        .expect("start damsel-cli");
+    wait_for("the program", Duration::from_secs(20), || {
+        number_in(&ready).is_some()
+    });
+    let program = number_in(&ready).expect("pid");
+    std::thread::sleep(Duration::from_millis(300));
+    kill(child.id() as i32, libc::SIGTERM);
+    let ended = end_of(&mut child, Duration::from_secs(15));
+    kill(program, libc::SIGKILL);
+    let status = ended.expect("damsel ended");
+    let out = std::fs::read_to_string(work.join("out")).unwrap_or_default();
+    let err = std::fs::read_to_string(work.join("err")).unwrap_or_default();
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "stdout {out:.200} stderr {err:.300}"
+    );
+    assert!(err.contains("interrupted"), "{err:.300}");
+    assert!(logs_left(&tmp).is_empty(), "left: {:?}", logs_left(&tmp));
+}
+
+#[test]
+fn the_libdw_hint_is_for_saved_logs_not_for_a_run() {
+    let _alone = alone();
+    // A log with a frame at an offset in no segment of its file, from a
+    // strace that says it unwinds with libunwind.
+    let work = work_dir("hint");
+    let bin = work.join("bin");
+    std::fs::create_dir(&bin).expect("bin");
+    let log = "1900000000.000100 getpid() = 4242 <0.000010>\n > /bin/sh() [0x7ffff000]\n";
+    std::fs::write(bin.join("fake.log"), log).expect("log to copy");
+    let script = bin.join("strace");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in -V) echo 'strace -- version 6.8'; echo 'Optional features enabled: stack-trace=libunwind'; exit 0;; esac\nwhile [ $# -gt 0 ]; do if [ \"$1\" = -o ]; then prefix=\"$2\"; break; fi; shift; done\ncp {}/fake.log \"$prefix.4242\"\n",
+            bin.display()
+        ),
+    )
+    .expect("script");
+    set_mode(&script, 0o755);
+    std::fs::write(work.join("t.4242"), log).expect("saved log");
+    let hint = "--unwinder libdw";
+    let modules_of = |output: &std::process::Output| -> String {
+        assert!(output.status.success(), "{}", shown(output));
+        let report: Value = serde_json::from_slice(&output.stdout).expect("JSON on stdout");
+        report["modules"].to_string()
+    };
+    let saved = damsel()
+        .args(["observe", "trace", "--format", "json", "--import"])
+        .arg(work.join("t"))
+        .output()
+        .expect("run damsel-cli");
+    let saved = modules_of(&saved);
+    assert!(saved.contains("no loadable segment"), "{saved}");
+    assert!(saved.contains(hint), "the saved log has no hint: {saved}");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = damsel()
+        .env("PATH", path)
+        .args(["observe", "trace", "--format", "json", "--", "/bin/true"])
+        .output()
+        .expect("run damsel-cli");
+    let run = modules_of(&run);
+    assert!(run.contains("no loadable segment"), "{run}");
+    assert!(
+        !run.contains(hint),
+        "the run has a hint it cannot follow: {run}"
     );
 }
