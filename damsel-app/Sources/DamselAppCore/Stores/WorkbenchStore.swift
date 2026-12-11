@@ -2777,8 +2777,8 @@ public final class WorkbenchStore: ObservableObject {
             }
         }
 
-        // The key describes the file that is uploaded, so it is read
-        // before the upload starts.
+        // The key describes the file that is opened, so it is read
+        // before the request starts.
         var loadedBookmarkKey: BookmarkFileKey?
         if bookmarkStore != nil {
             loadedBookmarkKey = await Self.readBookmarkFileKey(for: url)
@@ -4715,9 +4715,9 @@ private final class ServerExitFlag {
     var exited = false
 }
 
-/// The checks on a file the user chose, before it is uploaded. They read
-/// the disk, so they are not tied to the main actor and `loadFile` awaits
-/// them on another thread (MAC-D24).
+/// The checks on a file the user chose, before it is opened or uploaded.
+/// They read the disk, so they are not tied to the main actor and
+/// `loadFile` awaits them on another thread (MAC-D24).
 enum LocalFileValidator {
     /// The server refuses a request body above this size
     /// (`MAX_UPLOAD_BYTES` in the server).
@@ -4725,7 +4725,7 @@ enum LocalFileValidator {
 
     /// The largest file the app sends (MAC-D08). The limit applies to the
     /// whole request, so room is left for the multipart framing around
-    /// the file. A larger file is refused before it is read.
+    /// the file. A larger file is refused before it is uploaded.
     static let maxFileBytes: UInt64 = maxUploadBytes - 64 * 1024
 
     /// The reason the file cannot be loaded, nil when it can. The upload

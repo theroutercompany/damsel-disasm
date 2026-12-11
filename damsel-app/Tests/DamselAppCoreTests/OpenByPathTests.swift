@@ -66,25 +66,27 @@ final class OpenByPathTests: XCTestCase {
     }
 
     /// A server without the route answers 404 with no error body (or one
-    /// that is not `file_not_found`), or 405. Those are the only answers
-    /// that mean the route is missing.
+    /// that is not `file_not_found`), or 405. A server that cannot read a
+    /// file the app can answers 400 `file_unreadable`. Those are the only
+    /// answers that fall back to the upload.
     func testRouteMissingIsToldFromFileNotFound() {
         func error(_ status: Int, code: String? = nil) -> DamselClientError {
             .httpStatus(status, code.map { DamselAPIErrorResponse(code: $0, message: "m", details: nil) })
         }
-        XCTAssertTrue(error(404).isMissingOpenRoute)
-        XCTAssertTrue(error(405).isMissingOpenRoute)
-        XCTAssertTrue(error(404, code: "not_found").isMissingOpenRoute)
-        XCTAssertTrue(error(405, code: "method_not_allowed").isMissingOpenRoute)
+        XCTAssertTrue(error(404).fallsBackToUpload)
+        XCTAssertTrue(error(405).fallsBackToUpload)
+        XCTAssertTrue(error(404, code: "not_found").fallsBackToUpload)
+        XCTAssertTrue(error(405, code: "method_not_allowed").fallsBackToUpload)
+        XCTAssertTrue(error(400, code: "file_unreadable").fallsBackToUpload)
 
-        XCTAssertFalse(error(404, code: "file_not_found").isMissingOpenRoute)
-        XCTAssertFalse(error(400, code: "file_not_regular").isMissingOpenRoute)
-        XCTAssertFalse(error(400, code: "empty_file").isMissingOpenRoute)
-        XCTAssertFalse(error(409, code: "file_changed").isMissingOpenRoute)
-        XCTAssertFalse(error(413, code: "file_too_large").isMissingOpenRoute)
-        XCTAssertFalse(error(401).isMissingOpenRoute)
-        XCTAssertFalse(error(500).isMissingOpenRoute)
-        XCTAssertFalse(DamselClientError.invalidResponse.isMissingOpenRoute)
+        XCTAssertFalse(error(404, code: "file_not_found").fallsBackToUpload)
+        XCTAssertFalse(error(400, code: "file_not_regular").fallsBackToUpload)
+        XCTAssertFalse(error(400, code: "empty_file").fallsBackToUpload)
+        XCTAssertFalse(error(409, code: "file_changed").fallsBackToUpload)
+        XCTAssertFalse(error(413, code: "file_too_large").fallsBackToUpload)
+        XCTAssertFalse(error(401).fallsBackToUpload)
+        XCTAssertFalse(error(500).fallsBackToUpload)
+        XCTAssertFalse(DamselClientError.invalidResponse.fallsBackToUpload)
     }
 
     // MARK: - The choice
@@ -131,6 +133,28 @@ final class OpenByPathTests: XCTestCase {
         let opened = await client.openedPaths
         let uploads = await client.uploadCount
         XCTAssertEqual(opened, ["/tmp/some-binary"], "the route is tried first")
+        XCTAssertEqual(uploads, 1)
+        XCTAssertEqual(store.loadedImage?.imageId, "uploaded")
+        XCTAssertNil(store.bannerMessage)
+    }
+
+    /// The server cannot read a file the app can (a privacy-protected
+    /// folder): the app uploads it instead of showing the refusal.
+    @MainActor
+    func testStoreFallsBackToTheUploadWhenTheServerCannotReadTheFile() async throws {
+        let failure = DamselAPIErrorResponse(
+            code: "file_unreadable",
+            message: "the file cannot be read: Operation not permitted",
+            details: nil
+        )
+        let client = OpenPathClient(openError: .httpStatus(400, failure))
+        let store = WorkbenchStore(client: client)
+
+        await store.loadFile(URL(fileURLWithPath: "/tmp/some-binary"))
+
+        let opened = await client.openedPaths
+        let uploads = await client.uploadCount
+        XCTAssertEqual(opened, ["/tmp/some-binary"])
         XCTAssertEqual(uploads, 1)
         XCTAssertEqual(store.loadedImage?.imageId, "uploaded")
         XCTAssertNil(store.bannerMessage)

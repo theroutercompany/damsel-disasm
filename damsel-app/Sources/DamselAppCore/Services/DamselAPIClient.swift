@@ -143,10 +143,11 @@ struct OpenImageByPathRequest: Encodable, Equatable {
 }
 
 extension DamselClientError {
-    /// Whether the server answered as one without the open-by-path route:
-    /// 405, or 404 with no error body or one that is not `file_not_found`
-    /// (the route's own answer for a path with no file).
-    var isMissingOpenRoute: Bool {
+    /// Whether opening by path failed in a way the upload can still cure:
+    /// the server has no open route (405, or 404 with no error body or one
+    /// that is not `file_not_found`, the route's own answer for a path with
+    /// no file), or it cannot read a file the app can (400 `file_unreadable`).
+    var fallsBackToUpload: Bool {
         guard case let .httpStatus(status, error) = self else {
             return false
         }
@@ -155,6 +156,8 @@ extension DamselClientError {
             return true
         case 404:
             return error?.code != "file_not_found"
+        case 400:
+            return error?.code == "file_unreadable"
         default:
             return false
         }
@@ -163,8 +166,8 @@ extension DamselClientError {
 
 extension WorkbenchAPIClient {
     /// Opens `url` by its path when it is a local file, and uploads it
-    /// when it is not or when the server has no open route (an older
-    /// server). Every other error is the caller's. `beforeUpload` runs
+    /// when it is not, when the server has no open route (an older
+    /// server), or when the server cannot read the file. Every other error is the caller's. `beforeUpload` runs
     /// before an upload starts and may throw to refuse it.
     func openLocalFile(
         _ url: URL,
@@ -174,7 +177,7 @@ extension WorkbenchAPIClient {
         if url.isFileURL {
             do {
                 return try await openImageByPath(fileURL: url)
-            } catch let error as DamselClientError where error.isMissingOpenRoute {
+            } catch let error as DamselClientError where error.fallsBackToUpload {
                 // Fall through to the upload.
             }
         }
