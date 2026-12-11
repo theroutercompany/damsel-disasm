@@ -83,7 +83,7 @@ fn fixture() -> &'static Path {
         let program = dir.join("flip");
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/observe/flip.c");
         let output = std::process::Command::new("cc")
-            .args(["-O0", "-g0", "-o"])
+            .args(["-O0", "-g0", "-pthread", "-o"])
             .arg(&program)
             .arg(source)
             .output()
@@ -445,4 +445,559 @@ fn off_linux_the_command_answers_with_a_typed_error() {
     let text = String::from_utf8_lossy(&output.stdout).into_owned()
         + &String::from_utf8_lossy(&output.stderr);
     assert!(text.contains("unsupported_platform"), "{text}");
+}
+
+// ---- Review fixes (issue #520, PR #522) ----
+
+/// The real gdb, for the shims below.
+#[cfg(target_os = "linux")]
+fn real_gdb() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
+        .map(|dir| dir.join("gdb"))
+        .find(|path| path.is_file())
+        .expect("gdb on PATH")
+}
+
+/// A directory with an executable `name` that holds `body`, put in
+/// front of PATH for one run.
+#[cfg(target_os = "linux")]
+fn shim_dir(name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = work_dir("shim");
+    let path = dir.join(name);
+    std::fs::write(&path, body).expect("write shim");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    dir
+}
+
+#[cfg(target_os = "linux")]
+fn path_with(front: &Path) -> std::ffi::OsString {
+    let mut paths = vec![front.to_path_buf()];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").expect("PATH"),
+    ));
+    std::env::join_paths(paths).expect("join PATH")
+}
+
+/// Whether process `pid` is running (a zombie does not count).
+#[cfg(target_os = "linux")]
+fn alive(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => {
+            let after = &stat[stat.rfind(')').expect("stat") + 1..];
+            !matches!(after.trim_start().chars().next(), Some('Z' | 'X'))
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parent_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = &stat[stat.rfind(')')? + 1..];
+    after.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn wait_until(seconds: u64, mut done: impl FnMut() -> bool) -> bool {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    while std::time::Instant::now() < until {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    done()
+}
+
+#[cfg(target_os = "linux")]
+fn kill_all(pids: &[u32]) {
+    for pid in pids {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn catching_is_by_system_call_number_so_a_gdb_without_the_names_still_works() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    // gdb 15.1 on arm64 has no `pkey_mprotect` in its table and refuses the
+    // name. This gdb refuses every name in `catch syscall`.
+    let dir = work_dir("shim-py");
+    let python = dir.join("names.py");
+    std::fs::write(
+        &python,
+        "import gdb\n_real = gdb.execute\ndef execute(command, *rest, **more):\n    parts = command.split()\n    if parts[:2] == ['catch', 'syscall'] and any(not part.isdigit() for part in parts[2:]):\n        raise gdb.error(\"Unknown syscall name '%s'.\" % parts[2])\n    return _real(command, *rest, **more)\ngdb.execute = execute\n",
+    )
+    .expect("write");
+    let shim = shim_dir(
+        "gdb",
+        &format!(
+            "#!/bin/sh\nexec {} -iex \"python exec(open('{}').read())\" \"$@\"\n",
+            real_gdb().display(),
+            python.display()
+        ),
+    );
+    let out = work_dir("by-number").join("out");
+    let report = json_of(
+        damsel()
+            .env("PATH", path_with(&shim))
+            .args(["observe", "capture", "--format", "json", "--out"])
+            .arg(&out)
+            .arg("--")
+            .arg(fixture())
+            .arg("flip"),
+    );
+    assert_eq!(
+        report["captures"].as_array().expect("captures").len(),
+        1,
+        "{report:#}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_child_of_the_program_is_followed_and_its_flip_is_captured() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let (report, _) = capture("forkflip", &[], &["forkflip"]);
+    assert_eq!(
+        report["captures"].as_array().expect("captures").len(),
+        1,
+        "{report:#}"
+    );
+    assert_eq!(report["exit_status"], 0);
+    assert_eq!(report["ended"], "exited");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn at_the_time_limit_a_child_of_the_program_is_ended_too() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let dir = work_dir("forkhang-time");
+    let pidfile = dir.join("child.pid");
+    // Files and not pipes: a child that holds a pipe open would hold up
+    // the read of the output.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+        .args([
+            "observe",
+            "capture",
+            "--format",
+            "json",
+            "--timeout",
+            "3",
+            "--out",
+        ])
+        .arg(dir.join("out"))
+        .arg("--")
+        .arg(fixture())
+        .arg("forkhang")
+        .arg(&pidfile)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::fs::File::create(dir.join("stdout")).expect("file"))
+        .stderr(std::fs::File::create(dir.join("stderr")).expect("file"))
+        .status()
+        .expect("run damsel-cli");
+    assert!(output.success(), "{output:?}");
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("stdout")).expect("stdout")).expect("JSON");
+    assert_eq!(report["ended"], "timeout");
+    let child: u32 = std::fs::read_to_string(&pidfile)
+        .expect("child pid")
+        .trim()
+        .parse()
+        .expect("pid");
+    let gone = wait_until(5, || !alive(child));
+    kill_all(&[child]);
+    assert!(gone, "child {child} is still running");
+}
+
+/// Run `forkhang` under `damsel`, send `signal` to `damsel`, and check
+/// that neither gdb, the program nor its child is left.
+#[cfg(target_os = "linux")]
+fn nothing_is_left_after(signal: &str) {
+    let dir = work_dir("signal");
+    let out = dir.join("out");
+    let pidfile = dir.join("child.pid");
+    let mut run = std::process::Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+        .args([
+            "observe",
+            "capture",
+            "--format",
+            "json",
+            "--timeout",
+            "100",
+            "--out",
+        ])
+        .arg(&out)
+        .arg("--")
+        .arg(fixture())
+        .arg("forkhang")
+        .arg(&pidfile)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn damsel-cli");
+    let log = out.join("capture.jsonl");
+    let ready = wait_until(30, || {
+        std::fs::read_to_string(&log).is_ok_and(|text| text.contains("\"event\":\"capture\""))
+            && pidfile.is_file()
+    });
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    let program = text
+        .lines()
+        .find(|line| line.contains("\"event\":\"running\""))
+        .and_then(|line| serde_json::from_str::<Value>(line).ok())
+        .and_then(|event| event["pid"].as_u64())
+        .map(|pid| pid as u32);
+    let (Some(program), true) = (program, ready) else {
+        let _ = run.kill();
+        panic!("the program did not get as far as its flip: {text}");
+    };
+    let gdb = parent_of(program).expect("gdb");
+    let child: u32 = std::fs::read_to_string(&pidfile)
+        .expect("child pid")
+        .trim()
+        .parse()
+        .expect("pid");
+    std::process::Command::new("kill")
+        .args([&format!("-{signal}"), &run.id().to_string()])
+        .status()
+        .expect("kill");
+    let ended = wait_until(20, || matches!(run.try_wait(), Ok(Some(_))));
+    let gone = wait_until(10, || ![program, child, gdb].iter().any(|pid| alive(*pid)));
+    let left: Vec<u32> = [program, child, gdb]
+        .into_iter()
+        .filter(|pid| alive(*pid))
+        .collect();
+    kill_all(&[program, child, gdb]);
+    let _ = run.kill();
+    assert!(ended, "damsel-cli did not end after {signal}");
+    assert!(
+        gone,
+        "still running after {signal}: {left:?} (program {program}, child {child}, gdb {gdb})"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sigterm_to_damsel_ends_the_run_and_leaves_no_process() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    nothing_is_left_after("TERM");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sigint_to_damsel_ends_the_run_and_leaves_no_process() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    nothing_is_left_after("INT");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn killing_damsel_still_leaves_no_process() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    nothing_is_left_after("KILL");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_flip_in_two_steps_is_captured() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    for (mode, old) in [("twostep", "r--"), ("nonerwx", "---")] {
+        let (report, out) = capture(mode, &[], &[mode]);
+        let captures = report["captures"].as_array().expect("captures");
+        assert_eq!(captures.len(), 1, "{mode}: {report:#}");
+        assert_eq!(captures[0]["kind"], "writable_to_executable", "{mode}");
+        assert_eq!(captures[0]["old_prot"], old, "{mode}");
+        let bytes = std::fs::read(out.join("capture-0001.bin")).expect("bytes");
+        assert_eq!(&bytes[..written_code().len()], written_code(), "{mode}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unreadable_page_does_not_drop_the_readable_ones() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let (report, out) = capture("shortfile", &[], &["shortfile"]);
+    let captures = report["captures"].as_array().expect("captures");
+    assert_eq!(captures.len(), 1, "{report:#}");
+    assert_eq!(captures[0]["size"], 4096, "{report:#}");
+    let bytes = std::fs::read(out.join("capture-0001.bin")).expect("bytes");
+    assert_eq!(&bytes[..written_code().len()], written_code());
+    assert!(
+        report["notes"].to_string().contains("unreadable"),
+        "{report:#}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_saved_bytes_are_the_bytes_that_the_page_holds_once_it_is_executable() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let rounds = 200;
+    let counters = work_dir("race").join("counters.txt");
+    let (report, out) = capture(
+        "race",
+        &["--max-captures", "400"],
+        &["race", &rounds.to_string(), &counters.display().to_string()],
+    );
+    let captures = report["captures"].as_array().expect("captures");
+    assert_eq!(captures.len(), rounds, "{}", report["notes"]);
+    let text = std::fs::read_to_string(&counters).expect("counters");
+    let finals: Vec<u64> = text
+        .lines()
+        .map(|line| line.parse().expect("number"))
+        .collect();
+    assert_eq!(finals.len(), rounds);
+    for (index, final_value) in finals.iter().enumerate() {
+        let bytes =
+            std::fs::read(out.join(format!("capture-{:04}.bin", index + 1))).expect("bytes");
+        let saved = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
+        assert_eq!(
+            saved,
+            *final_value,
+            "capture {} differs from what the page holds",
+            index + 1
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_call_that_failed_is_marked_and_a_real_flip_is_not() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let (report, _) = capture("badcall", &[], &["badcall"]);
+    let captures = report["captures"].as_array().expect("captures");
+    let flag = |capture: &Value| {
+        capture["call_failed"]
+            .as_bool()
+            .expect("call_failed is a bool")
+    };
+    assert_eq!(captures.iter().filter(|c| flag(c)).count(), 1, "{report:#}");
+    assert_eq!(
+        captures.iter().filter(|c| !flag(c)).count(),
+        1,
+        "{report:#}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_mapped_writable_and_executable_is_saved_with_its_code() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let (report, out) = capture("wxfile", &[], &["wxfile"]);
+    let captures = report["captures"].as_array().expect("captures");
+    assert_eq!(captures.len(), 1, "{report:#}");
+    assert_eq!(captures[0]["syscall"], "mmap");
+    assert_eq!(captures[0]["kind"], "writable_and_executable");
+    let bytes = std::fs::read(out.join("capture-0001.bin")).expect("bytes");
+    assert_eq!(&bytes[..written_code().len()], written_code());
+    assert!(
+        !report["notes"].to_string().contains("holds no code"),
+        "{report:#}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shared_writable_mapping_of_a_memory_file_is_noted() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let (report, _) = capture("memfd", &[], &["memfd"]);
+    let notes = report["notes"].as_array().expect("notes");
+    assert!(
+        notes
+            .iter()
+            .any(|note| note["kind"] == "memfd_shared_writable"),
+        "{notes:?}"
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn read_implies_exec_is_noted() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let (report, _) = capture("rie", &[], &["rie"]);
+    let notes = report["notes"].as_array().expect("notes");
+    assert!(
+        notes.iter().any(|note| note["kind"] == "read_implies_exec"),
+        "{notes:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn error_text(arguments: &[&str], program: &Path) -> (Option<i32>, String, PathBuf) {
+    let out = work_dir("program-error").join("out");
+    let output = damsel()
+        .args(["observe", "capture", "--format", "json", "--out"])
+        .arg(&out)
+        .arg("--")
+        .arg(program)
+        .args(arguments)
+        .output()
+        .expect("run damsel-cli");
+    let text = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    (output.status.code(), text, out)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_missing_program_a_script_and_a_32_bit_program_each_get_their_own_error() {
+    let dir = work_dir("programs");
+    let (code, text, out) = error_text(&[], &dir.join("nope"));
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("program_not_found"), "{text}");
+    assert!(
+        !out.exists(),
+        "the output directory was made for a program that is not there"
+    );
+
+    let script = dir.join("run.sh");
+    std::fs::write(&script, "#!/bin/sh\necho hi\n").expect("write");
+    let (code, text, _) = error_text(&[], &script);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("program_not_elf64") && text.contains("script"),
+        "{text}"
+    );
+
+    let small = dir.join("small");
+    let mut header = vec![0x7f, b'E', b'L', b'F', 1, 1, 1, 0];
+    header.resize(64, 0);
+    header[18] = 3; // EM_386
+    std::fs::write(&small, header).expect("write");
+    let (code, text, _) = error_text(&[], &small);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("unsupported_architecture") && text.contains("32-bit"),
+        "{text}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_log_over_the_limit_gives_a_partial_result_with_a_note() {
+    if !on_path("gdb") {
+        return;
+    }
+    let _guard = alone();
+    // A gdb that answers the probes like gdb and writes a log of about
+    // 70 MiB when it is asked to run the script.
+    let shim = shim_dir(
+        "gdb",
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in *--version*|*\"python print\"*) exec {} \"$@\";; esac\nlog=\"$DAMSEL_CAPTURE_DIR/capture.jsonl\"\nprintf '%s\\n' '{{\"event\":\"start\",\"script_version\":1,\"gdb_version\":\"15.1\",\"arch\":\"i386:x86-64\"}}' '{{\"event\":\"running\",\"pid\":1}}' > \"$log\"\nyes '{{\"event\":\"note\",\"kind\":\"padding\",\"why\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}' | head -n 700000 >> \"$log\"\nexit 0\n",
+            real_gdb().display()
+        ),
+    );
+    let out = work_dir("biglog").join("out");
+    let report = json_of(
+        damsel()
+            .env("PATH", path_with(&shim))
+            .args(["observe", "capture", "--format", "json", "--out"])
+            .arg(&out)
+            .args(["--", "/bin/true"]),
+    );
+    let notes = report["notes"].to_string();
+    assert!(notes.contains("log_cut"), "{notes}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gdb_does_not_start_the_program_through_a_shell() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let dir = work_dir("shell");
+    let marker = dir.join("shell-ran");
+    let shell = shim_dir(
+        "myshell",
+        &format!(
+            "#!/bin/sh\ntouch {}\nexec /bin/sh \"$@\"\n",
+            marker.display()
+        ),
+    );
+    let out = dir.join("out");
+    let report = json_of(
+        damsel()
+            .env("SHELL", shell.join("myshell"))
+            .args(["observe", "capture", "--format", "json", "--out"])
+            .arg(&out)
+            .arg("--")
+            .arg(fixture())
+            .arg("none"),
+    );
+    assert_eq!(report["exit_status"], 0, "{report:#}");
+    assert!(!marker.exists(), "the program was started through $SHELL");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_the_known_setting_names_are_removed_from_the_programs_environment() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let dir = work_dir("envname");
+    let marker = dir.join("injected");
+    let out = dir.join("out");
+    // A name from the caller's environment that is also a gdb command.
+    let name = format!("DAMSEL_CAPTURE_X\nshell touch {}", marker.display());
+    let output = damsel()
+        .env(&name, "1")
+        .args(["observe", "capture", "--format", "json", "--out"])
+        .arg(&out)
+        .arg("--")
+        .arg(fixture())
+        .arg("none")
+        .output()
+        .expect("run damsel-cli");
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        !marker.exists(),
+        "a command in an environment name ran in gdb"
+    );
 }

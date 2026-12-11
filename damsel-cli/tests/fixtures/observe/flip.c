@@ -12,8 +12,31 @@
  *   env                   print how many variables of its environment start
  *                         with DAMSEL_CAPTURE_ (the settings of the capture
  *                         script, which the program must not see)
+ *   forkhang FILE         fork a child that sleeps for 30 seconds (its pid is
+ *                         written to FILE), flip once in the parent, then
+ *                         sleep for a minute
+ *   forkflip              the child flips, the parent waits for it
+ *   twostep               RW -> R -> RX
+ *   nonerwx               RW -> NONE -> RWX
+ *   shortfile             a one-page file mapped for two pages, code in the
+ *                         first, both pages made RX (the second is unreadable)
+ *   race ROUNDS FILE      a second thread counts in the page while the main
+ *                         thread flips it; the value the page holds after
+ *                         each flip is written to FILE, one per line
+ *   badcall               an mprotect that fails, then a real flip
+ *   memfd                 two mappings of one memory file, RW and RX
+ *   rie                   personality(READ_IMPLIES_EXEC)
+ *   wxfile                a file with code mapped RWX
  *   none                  do nothing out of the ordinary
  */
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <sys/personality.h>
+#include <sys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,6 +81,104 @@ static int write_and_run(void) {
 }
 
 
+static long page_size(void) { return sysconf(_SC_PAGESIZE); }
+
+static void *rw_page(long pages) {
+    void *region = mmap(NULL, page_size() * pages, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (region == MAP_FAILED) exit(1);
+    memcpy(region, CODE, sizeof CODE);
+    return region;
+}
+
+static int two_step(int middle, int last) {
+    void *region = rw_page(1);
+    if (mprotect(region, page_size(), middle) != 0) return 2;
+    if (mprotect(region, page_size(), last) != 0) return 3;
+    return call(region);
+}
+
+static int file_with_code(long length) {
+    char name[] = "/tmp/damsel-flip-XXXXXX";
+    int fd = mkstemp(name);
+    if (fd < 0) exit(1);
+    unlink(name);
+    if (ftruncate(fd, length) != 0) exit(1);
+    if (pwrite(fd, CODE, sizeof CODE, 0) != (ssize_t)sizeof CODE) exit(1);
+    return fd;
+}
+
+static int short_file(void) {
+    long size = page_size();
+    int fd = file_with_code(size);
+    void *region = mmap(NULL, 2 * size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (region == MAP_FAILED) return 1;
+    memcpy(region, CODE, sizeof CODE);
+    if (mprotect(region, 2 * size, PROT_READ | PROT_EXEC) != 0) return 2;
+    return call(region);
+}
+
+static int wx_file(void) {
+    long size = page_size();
+    int fd = file_with_code(size);
+    void *region = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE, fd, 0);
+    if (region == MAP_FAILED) return 1;
+    return call(region);
+}
+
+static int memory_file(void) {
+    long size = page_size();
+    int fd = memfd_create("damsel-flip", 0);
+    if (fd < 0 || ftruncate(fd, size) != 0) return 1;
+    void *rw = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void *rx = mmap(NULL, size, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+    if (rw == MAP_FAILED || rx == MAP_FAILED) return 2;
+    memcpy(rw, CODE, sizeof CODE);
+    return call(rx);
+}
+
+static int failing_call(void) {
+    void *region = rw_page(1);
+    /* A protection bit the kernel does not know: fails with EINVAL and
+     * changes nothing. */
+    if (mprotect(region, page_size(), PROT_READ | PROT_EXEC | 0x40000000) == 0) return 1;
+    return unpack_and_run(1);
+}
+
+static __thread sigjmp_buf writer_escape;
+static void writer_fault(int signal) { (void)signal; siglongjmp(writer_escape, 1); }
+static volatile uint64_t *counted;
+
+static void *count_in_page(void *unused) {
+    (void)unused;
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = writer_fault;
+    sigaction(SIGSEGV, &action, NULL);
+    if (sigsetjmp(writer_escape, 1) == 0)
+        for (;;) (*counted)++;
+    return NULL;
+}
+
+#define WRITERS 4
+
+static int race(int rounds, const char *file) {
+    FILE *out = fopen(file, "w");
+    if (!out) return 1;
+    for (int i = 0; i < rounds; i++) {
+        void *region = rw_page(1);
+        counted = (volatile uint64_t *)region;
+        pthread_t writers[WRITERS];
+        for (int w = 0; w < WRITERS; w++)
+            if (pthread_create(&writers[w], NULL, count_in_page, NULL) != 0) return 2;
+        if (mprotect(region, page_size(), PROT_READ | PROT_EXEC) != 0) return 3;
+        for (int w = 0; w < WRITERS; w++) pthread_join(writers[w], NULL);
+        fprintf(out, "%llu\n", (unsigned long long)*counted);
+        munmap(region, page_size());
+    }
+    fclose(out);
+    return 0;
+}
 
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "flip";
@@ -74,6 +195,40 @@ int main(int argc, char **argv) {
     }
     if (strcmp(mode, "wx") == 0) {
         printf("wx: code returned %d\n", write_and_run());
+        return 0;
+    }
+    if (strcmp(mode, "forkhang") == 0 && argc > 2) {
+        pid_t child = fork();
+        if (child == 0) {
+            sleep(30);
+            _exit(0);
+        }
+        FILE *file = fopen(argv[2], "w");
+        if (file) {
+            fprintf(file, "%d\n", (int)child);
+            fclose(file);
+        }
+        unpack_and_run(1);
+        sleep(60);
+        return 0;
+    }
+    if (strcmp(mode, "forkflip") == 0) {
+        pid_t child = fork();
+        if (child == 0) _exit(unpack_and_run(1) == 42 ? 0 : 1);
+        int status = 0;
+        waitpid(child, &status, 0);
+        return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    }
+    if (strcmp(mode, "twostep") == 0) return two_step(PROT_READ, PROT_READ | PROT_EXEC) == 42 ? 0 : 1;
+    if (strcmp(mode, "nonerwx") == 0)
+        return two_step(PROT_NONE, PROT_READ | PROT_WRITE | PROT_EXEC) == 42 ? 0 : 1;
+    if (strcmp(mode, "shortfile") == 0) return short_file() == 42 ? 0 : 1;
+    if (strcmp(mode, "wxfile") == 0) return wx_file() == 42 ? 0 : 1;
+    if (strcmp(mode, "memfd") == 0) return memory_file() == 42 ? 0 : 1;
+    if (strcmp(mode, "badcall") == 0) return failing_call() == 42 ? 0 : 1;
+    if (strcmp(mode, "race") == 0 && argc > 3) return race(atoi(argv[2]), argv[3]);
+    if (strcmp(mode, "rie") == 0) {
+        personality(READ_IMPLIES_EXEC);
         return 0;
     }
     if (strcmp(mode, "env") == 0) {

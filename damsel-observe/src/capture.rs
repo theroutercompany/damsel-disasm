@@ -938,6 +938,16 @@ mod tests {
     }
 
     #[test]
+    fn the_script_turns_debuginfod_off_and_catches_by_number() {
+        assert!(script_text().contains("set debuginfod enabled off"));
+        assert!(script_text().contains("set startup-with-shell off"));
+        assert!(
+            !script_text().contains("\"catch syscall \" + _name"),
+            "the script catches calls by name"
+        );
+    }
+
+    #[test]
     fn a_region_image_loads_as_one_executable_segment_at_the_captured_address() {
         let code = [0xb8, 0x2a, 0, 0, 0, 0xc3];
         let mut page = code.to_vec();
