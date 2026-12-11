@@ -182,3 +182,79 @@ fn a_call_by_address_or_through_a_register_falls_through() {
     ));
     assert_eq!(function.blocks.len(), 1);
 }
+
+/// A function defined in the image: the disassembly names its address
+/// with a target-symbol annotation and there is no stub reference.
+#[test]
+fn a_defined_function_named_like_a_noreturn_one_falls_through() {
+    for callee in ["err", "errx", "abort", "exit", "_abort", "__stack_chk_fail"] {
+        for function in [
+            arm64(callee, Naming::Symbol),
+            x86_64(callee, Naming::Symbol),
+        ] {
+            assert_eq!(function.blocks.len(), 1, "{callee}: {function:#?}");
+            assert_eq!(
+                function.blocks[0].terminator,
+                IrTerminator::Return,
+                "{callee}: {function:#?}"
+            );
+            let listing = lines(&function);
+            assert!(!listing.contains(&"trap;".to_string()), "{listing:#?}");
+        }
+    }
+}
+
+/// An import the user renamed to a table name is a name the user chose,
+/// not the import: the call is an ordinary one.
+#[test]
+fn a_user_rename_to_a_noreturn_name_falls_through() {
+    for build in [arm64_renamed, x86_64_renamed] {
+        let function = build("_printf", "abort");
+        assert_eq!(function.blocks.len(), 1, "{function:#?}");
+        assert_eq!(function.blocks[0].terminator, IrTerminator::Return);
+        let listing = lines(&function);
+        assert!(!listing.contains(&"trap;".to_string()), "{listing:#?}");
+    }
+}
+
+fn renamed(call: &mut damsel_core::DecodedInstruction, import: &str, new_name: &str) {
+    name_callee(call, import, Naming::MachOStub);
+    // What `apply_names` does with a project name for the target.
+    for annotation in &mut call.annotations {
+        if let damsel_core::Annotation::TargetSymbol { name, .. } = annotation {
+            *name = new_name.to_string();
+        }
+    }
+    let target = call
+        .references
+        .iter()
+        .find_map(|r| match r {
+            damsel_core::Reference::Call { target } => Some(*target),
+            _ => None,
+        })
+        .unwrap();
+    if !call
+        .annotations
+        .iter()
+        .any(|a| matches!(a, damsel_core::Annotation::TargetSymbol { .. }))
+    {
+        call.annotations
+            .push(damsel_core::Annotation::TargetSymbol {
+                address: target,
+                name: new_name.to_string(),
+            });
+    }
+}
+
+fn arm64_renamed(import: &str, new_name: &str) -> IrFunction {
+    let bytes: Vec<u8> = ARM64.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let mut instructions = damsel_core::decode_aarch64(&bytes, 0x1000, None).unwrap();
+    renamed(&mut instructions[0], import, new_name);
+    lift_arm64(&instructions)
+}
+
+fn x86_64_renamed(import: &str, new_name: &str) -> IrFunction {
+    let mut instructions = damsel_core::decode_x86_64(&X86_64, 0x1000, None).unwrap();
+    renamed(&mut instructions[0], import, new_name);
+    lift_x86_64(&instructions)
+}
