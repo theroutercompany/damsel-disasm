@@ -757,6 +757,36 @@ mod tests {
     }
 
     #[test]
+    fn a_build_leaves_name_merging_on() {
+        use crate::{AnalysisProjectMeta, Create, ProjectId, open_store};
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p.damsel");
+        std::fs::create_dir(&dir).unwrap();
+        let meta = AnalysisProjectMeta {
+            project_id: ProjectId::new("p"),
+            name: "p".to_string(),
+            analyzer_version: "test".to_string(),
+        };
+        let store = open_store(&dir.join("project.db"), Create::New, &meta).unwrap();
+        // The name index merges its segments on later writes (patches) as
+        // FTS5 does by default, after a first build and after a rebuild.
+        for _ in 0..2 {
+            let nav = rebuild(&store).unwrap();
+            let automerge: Option<i64> = nav
+                .conn
+                .query_row(
+                    "SELECT v FROM name_fts_config WHERE k = 'automerge'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            assert!(matches!(automerge, None | Some(4)), "{automerge:?}");
+        }
+    }
+
+    #[test]
     fn file_kind_tells_an_index_from_other_files() {
         use crate::{AnalysisProjectMeta, Create, ProjectId, open_store};
 
