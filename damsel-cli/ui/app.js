@@ -11948,11 +11948,13 @@ async function renderData(instruction) {
   drawData();
   const imageId = state.imageId;
   let bytes = null;
+  let status = null;
   try {
     const response = await apiFetch(
       `/api/images/${imageId}/hex?address=${request.address}&length=${request.length}`,
       { signal: controller.signal },
     );
+    status = response.status;
     bytes = response.ok ? dataBytes(await response.json()) : null;
   } catch (error) {
     bytes = null;
@@ -11961,9 +11963,21 @@ async function renderData(instruction) {
     return;
   }
   dataBox.controller = null;
+  if (!dataReadIsFinal(status)) {
+    // Selecting the row again reads it again.
+    dataBox.key = null;
+  }
   dataBox.bytes = bytes;
   dataBox.status = bytes === null ? "The bytes could not be read." : bytes.length === 0 ? "The file holds no bytes here." : "";
   drawData();
+}
+
+// Whether the answer of a read of the inspector's bytes stands for the
+// row: an answer, or a refusal (4xx). No answer (`null`, the request
+// failed) or a server error may pass, so the row is read again when it is
+// selected again.
+export function dataReadIsFinal(status) {
+  return Number.isInteger(status) && status < 500;
 }
 
 // --- Hover preview.
