@@ -80,9 +80,10 @@ fn assert_coverage(rendered: &Rendered) {
         .pseudocode
         .lines
         .iter()
-        // The signature names the entry for navigation; it stands for no
-        // instruction of its own.
-        .filter(|line| line.kind != "signature")
+        // The signature names the entry for navigation, and the fold line
+        // names the folded instructions (every line has a source
+        // address); neither is a body line of its own.
+        .filter(|line| line.kind != "signature" && line.kind != "elided")
         .flat_map(|line| line.source_addresses.iter().copied())
         .collect();
     let in_elided: std::collections::BTreeSet<u64> =
@@ -97,6 +98,23 @@ fn assert_coverage(rendered: &Rendered) {
     for address in in_lines.iter().chain(&in_elided) {
         assert!(rendered.addresses.contains(address), "{address:#x}");
     }
+    // The fold line names exactly the instructions it folds, in address
+    // order.
+    let frame: Vec<u64> = rendered
+        .pseudocode
+        .elided
+        .iter()
+        .filter(|entry| entry.reason.contains("frame") || entry.reason.contains("callee-saved"))
+        .map(|entry| entry.address)
+        .collect();
+    let named: Vec<u64> = rendered
+        .pseudocode
+        .lines
+        .iter()
+        .filter(|line| line.kind == "elided")
+        .flat_map(|line| line.source_addresses.iter().copied())
+        .collect();
+    assert_eq!(named, frame);
 }
 
 const RET: [u8; 4] = [0xc0, 0x03, 0x5f, 0xd6]; // ret
@@ -128,7 +146,7 @@ fn arm64_non_leaf_prologue_and_epilogue_fold_into_one_line() {
     );
     // What stays is the body: the copy of the argument, the call, the sum
     // and the return.
-    assert!(lines.contains(&"x19 = x0;"), "{lines:#?}");
+    assert!(lines.contains(&"x19 = arg0;"), "{lines:#?}");
     assert!(lines.contains(&"return;"), "{lines:#?}");
     for line in &lines[2..] {
         assert!(

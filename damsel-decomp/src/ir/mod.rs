@@ -481,7 +481,7 @@ const ELIDED_PREFIX: &str = "_elided:";
 /// instruction's address to a name no register has. Passes treat it as a
 /// write to an unused name; the renderer leaves it out of the body and
 /// lists the instruction as elided.
-fn elided_marker(mnemonic: &str, site: u64) -> IrStatement {
+pub(crate) fn elided_marker(mnemonic: &str, site: u64) -> IrStatement {
     IrStatement::Assign {
         destination: format!("{ELIDED_PREFIX}{mnemonic}"),
         expression: IrExpr::Value(IrValue::Const(site)),

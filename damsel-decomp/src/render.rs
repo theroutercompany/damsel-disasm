@@ -28,7 +28,10 @@
 //!   the conditional branch;
 //! - `do {`: the branch of the `} while (...);` that closes the loop.
 //!
-//! Instructions without a line are listed in `Pseudocode::elided`. Control
+//! Instructions without a line are listed in `Pseudocode::elided`. The
+//! exact callee-saved save/restore pairs and the frame setup and teardown
+//! around them (`frame_elision.rs`) are among them; one `// elided: ...`
+//! line under the signature stands for those and names their addresses. Control
 //! flow renders in honest goto form until D4 structuring lands; `Unknown`
 //! statements render as visible comments, never fabricated arithmetic.
 
@@ -42,7 +45,7 @@ pub struct PseudocodeLine {
     pub id: String,
     /// What the line is: `signature`, `stmt`, `branch`, `if`, `else`,
     /// `close`, `do`, `while`, `goto`, `return`, `trap`, `unknown-end`,
-    /// `label` or `end` (`end-of-window` is never printed).
+    /// `elided` (the fold line of the frame boilerplate), `label` or `end` (`end-of-window` is never printed).
     #[serde(default)]
     pub kind: String,
     /// Start of the block the line belongs to; `None` for the signature
@@ -74,11 +77,18 @@ pub struct ElidedInstruction {
     pub address: u64,
     pub mnemonic: String,
     /// Why it has no line: `pointer authentication`, `branch target
-    /// marker`, `no operation` or `no modelled effect`.
+    /// marker`, `no operation`, `no modelled effect`, or for the frame
+    /// boilerplate that the fold line stands for (DEC-F08) `callee-saved
+    /// register save`, `callee-saved register restore`, `stack frame
+    /// setup`, `stack frame teardown` and `frame pointer setup`, joined
+    /// with ` and ` when one instruction is several.
     pub reason: String,
 }
 
-fn elided_instructions(function: &IrFunction) -> Vec<ElidedInstruction> {
+fn elided_instructions(
+    function: &IrFunction,
+    frame: &[crate::frame_elision::FrameElision],
+) -> Vec<ElidedInstruction> {
     let mut elided: Vec<ElidedInstruction> = function
         .blocks
         .iter()
@@ -87,13 +97,16 @@ fn elided_instructions(function: &IrFunction) -> Vec<ElidedInstruction> {
         .map(|(mnemonic, address)| ElidedInstruction {
             address,
             mnemonic: mnemonic.to_string(),
-            reason: match mnemonic {
-                "bti" | "endbr64" => "branch target marker",
-                "nop" => "no operation",
-                m if m.starts_with("pac") || m.starts_with("aut") => "pointer authentication",
-                _ => "no modelled effect",
-            }
-            .to_string(),
+            reason: match frame.iter().find(|entry| entry.site == address) {
+                Some(entry) => entry.reason.clone(),
+                None => match mnemonic {
+                    "bti" | "endbr64" => "branch target marker",
+                    "nop" => "no operation",
+                    m if m.starts_with("pac") || m.starts_with("aut") => "pointer authentication",
+                    _ => "no modelled effect",
+                }
+                .to_string(),
+            },
         })
         .collect();
     elided.sort_by_key(|entry| entry.address);
@@ -630,6 +643,16 @@ fn render_pseudocode_impl(
     name: Option<&str>,
     diamonds: &[crate::structure::Diamond],
 ) -> (Pseudocode, Vec<(u64, usize)>) {
+    // The exact save and restore pairs and the frame setup and teardown
+    // around them leave the body (DEC-F08); the fold line stands for them.
+    let frame_plan = crate::frame_elision::plan(function);
+    let framed;
+    let function = if frame_plan.is_empty() {
+        function
+    } else {
+        framed = crate::frame_elision::apply(function, &frame_plan);
+        &framed
+    };
     // (block address, index of the first line the block renders).
     let mut block_starts: Vec<(u64, usize)> = Vec::new();
     let stale_at_entry = stale_arguments_at_entry(function);
@@ -661,6 +684,40 @@ fn render_pseudocode_impl(
         source_addresses: vec![function.entry_address],
         warnings: Vec::new(),
     }];
+    if !frame_plan.is_empty() {
+        // One line for all the folded instructions. It names them, so
+        // that every line has a source address (the provenance rule);
+        // they are also listed in `elided`, which is where the
+        // instructions without a body line are counted.
+        let mut reasons: Vec<&str> = Vec::new();
+        if frame_plan.iter().any(|entry| entry.save_restore) {
+            reasons.push("callee-saved register save/restore");
+        }
+        if frame_plan.iter().any(|entry| entry.frame) {
+            reasons.push("stack frame setup/teardown");
+        }
+        if frame_plan.iter().any(|entry| entry.frame_pointer) {
+            reasons.push("frame pointer setup");
+        }
+        let count = frame_plan.len();
+        lines.push(PseudocodeLine {
+            id: String::new(),
+            kind: "elided".to_string(),
+            block_address: None,
+            indent: 1,
+            text: format!(
+                "// elided: {} ({count} instruction{})",
+                reasons.join(", "),
+                if count == 1 { "" } else { "s" }
+            ),
+            source_addresses: {
+                let mut sites: Vec<u64> = frame_plan.iter().map(|entry| entry.site).collect();
+                sites.sort_unstable();
+                sites
+            },
+            warnings: Vec::new(),
+        });
+    }
 
     let mut rendered_blocks: std::collections::BTreeSet<usize> = Default::default();
     // Diamond arms render inside their cond block; skip standalone.
@@ -869,7 +926,7 @@ fn render_pseudocode_impl(
         function: format!("{:#x}", function.entry_address),
         name: name.map(str::to_string),
         lines,
-        elided: elided_instructions(function),
+        elided: elided_instructions(function, &frame_plan),
     };
     (pseudocode, block_starts)
 }

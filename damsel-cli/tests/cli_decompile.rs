@@ -1123,3 +1123,48 @@ fn an_index_reads_the_facts_of_the_function_asked_about_only() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(!out.stdout.is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// DEC-F08: the real prologue and epilogue fold into one line
+// ---------------------------------------------------------------------------
+
+#[test]
+fn exported_sum_prologue_and_epilogue_fold_into_one_line() {
+    // `_exported_sum` at 0x100000460: sub sp, sp, #0x20; stp x29, x30,
+    // [sp, #0x10]; add x29, sp, #0x10; ... ldp x29, x30, [sp, #0x10];
+    // add sp, sp, #0x20; ret.
+    let target = analyzed_fixture("arm64-symbolized", "prologue-fold");
+    let body = decompile_json(&target, &["--function", "_exported_sum"]);
+    let texts: Vec<&str> = lines(&body)
+        .iter()
+        .map(|line| line["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts[0], "fn _exported_sum() {");
+    assert_eq!(
+        texts[1],
+        "// elided: callee-saved register save/restore, stack frame setup/teardown, \
+         frame pointer setup (5 instructions)"
+    );
+    assert!(
+        texts.iter().all(|t| !t.contains("sp = (sp") && !t.contains("= fp;")),
+        "{texts:#?}"
+    );
+    // The spills and the call stay.
+    assert!(texts.contains(&"_helper();"), "{texts:#?}");
+    let elided: Vec<(u64, &str)> = body["pseudocode"]["elided"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["address"].as_u64().unwrap(), e["mnemonic"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        elided,
+        [
+            (0x100000460, "sub"),
+            (0x100000464, "stp"),
+            (0x100000468, "add"),
+            (0x100000494, "ldp"),
+            (0x100000498, "add"),
+        ]
+    );
+}
