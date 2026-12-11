@@ -28,7 +28,7 @@
 //! store by object key. The binary is never read: names and segments that
 //! only the binary has are not known here.
 
-use super::{FunctionCursor, NameKind, Nav, NavString, open_fresh};
+use super::{FunctionCursor, NameKind, Nav, NavString, NotReady, open_fresh};
 use crate::functions::{FunctionSummary, SEED_SYMBOL_TABLE, function_summaries};
 use crate::store::sqlite::SqliteStore;
 use crate::store::{ProjectStore, StoreError};
@@ -40,8 +40,12 @@ pub const MAX_EXPR_BYTES: usize = 1024;
 pub const MAX_CANDIDATES: usize = 64;
 /// How many names a not-found error suggests.
 pub const MAX_SUGGESTIONS: usize = 5;
-/// The most names one suggestion pass looks at.
-const MAX_SUGGESTION_NAMES: usize = 1_000_000;
+/// The most candidates one suggestion pass reads and examines, over all
+/// the groups of names together. The bound is on the reading as well as
+/// on the comparing: a pass over a project with more names than this
+/// answers from the first of them, and a query that cannot be answered
+/// reads none.
+const MAX_SUGGESTION_NAMES: usize = 10_000;
 /// The longest query, in bytes, a suggestion pass runs for; names longer
 /// than this many characters are not compared either.
 const MAX_SUGGESTION_TEXT: usize = 256;
@@ -470,25 +474,57 @@ pub fn evaluate(expr: &str, lookup: &dyn Lookup) -> Result<Target, ResolveError>
 
 /// The optimal-string-alignment distance of two texts when it is at most
 /// `limit` (insert, delete, replace, or swap two neighbours).
+///
+/// A common start and a common end do not change the distance and are
+/// dropped, and only the cells within `limit` of the diagonal are
+/// computed, so the work is `O(limit * length)` and, for names that share
+/// a long prefix, about that of the part where they differ.
 fn distance_within(left: &[char], right: &[char], limit: usize) -> Option<usize> {
     if left.len().abs_diff(right.len()) > limit {
         return None;
     }
-    let width = right.len() + 1;
-    let mut before = vec![0usize; width];
-    let mut last: Vec<usize> = (0..width).collect();
-    let mut row = vec![0usize; width];
-    for i in 1..=left.len() {
-        row[0] = i;
-        let mut least = row[0];
-        for j in 1..=right.len() {
+    let head = left.iter().zip(right).take_while(|(a, b)| a == b).count();
+    let (left, right) = (&left[head..], &right[head..]);
+    let tail = left
+        .iter()
+        .rev()
+        .zip(right.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (left, right) = (&left[..left.len() - tail], &right[..right.len() - tail]);
+    let (n, m) = (left.len(), right.len());
+    if n == 0 || m == 0 {
+        return Some(n.max(m)).filter(|distance| *distance <= limit);
+    }
+    // Outside the band every cell is more than `limit`.
+    let far = limit + 1;
+    let width = m + 1;
+    let mut before = vec![far; width];
+    let mut last = vec![far; width];
+    for (j, cell) in last.iter_mut().enumerate().take(limit.min(m) + 1) {
+        *cell = j;
+    }
+    let mut row = vec![far; width];
+    for i in 1..=n {
+        let low = i.saturating_sub(limit).max(1);
+        let high = (i + limit).min(m);
+        if low > high {
+            return None;
+        }
+        row[low - 1] = if low == 1 { i.min(far) } else { far };
+        let mut least = row[low - 1];
+        for j in low..=high {
             let replace = usize::from(left[i - 1] != right[j - 1]);
             let mut cost = (last[j] + 1).min(row[j - 1] + 1).min(last[j - 1] + replace);
             if i > 1 && j > 1 && left[i - 1] == right[j - 2] && left[i - 2] == right[j - 1] {
                 cost = cost.min(before[j - 2] + 1);
             }
+            let cost = cost.min(far);
             row[j] = cost;
             least = least.min(cost);
+        }
+        if high < m {
+            row[high + 1] = far;
         }
         if least > limit {
             return None;
@@ -496,7 +532,12 @@ fn distance_within(left: &[char], right: &[char], limit: usize) -> Option<usize>
         std::mem::swap(&mut before, &mut last);
         std::mem::swap(&mut last, &mut row);
     }
-    (last[right.len()] <= limit).then_some(last[right.len()])
+    Some(last[m]).filter(|distance| *distance <= limit)
+}
+
+/// Whether a suggestion pass runs for `query` at all.
+fn suggestible(query: &str) -> bool {
+    !query.is_empty() && query.len() <= MAX_SUGGESTION_TEXT
 }
 
 /// The names nearest to `query`, at most [`MAX_SUGGESTIONS`], best first.
@@ -506,14 +547,17 @@ fn distance_within(left: &[char], right: &[char], limit: usize) -> Option<usize>
 /// case, one within a small edit distance (1 for a query of up to 5
 /// characters, 2 up to 12, 3 above), and one that contains a query of 4
 /// characters or more. They rank in that order, then by distance or
-/// length, group and name. The work is bounded: at most 1,000,000
-/// candidates are looked at, none for a query over 256 bytes, and a text
-/// over 256 characters is skipped.
+/// length, group and name. The work is bounded: a query over 256 bytes is
+/// answered before the first candidate is read, at most
+/// [`MAX_SUGGESTION_NAMES`] candidates are pulled from `candidates` (the
+/// pass stops pulling at the bound, or earlier once five texts equal the
+/// query ignoring case, which nothing can outrank), and a text over 256
+/// characters is skipped.
 pub fn suggest<I>(query: &str, candidates: I) -> Vec<String>
 where
     I: IntoIterator<Item = (u8, String, String)>,
 {
-    if query.is_empty() || query.len() > MAX_SUGGESTION_TEXT {
+    if !suggestible(query) {
         return Vec::new();
     }
     let wanted: Vec<char> = query.chars().collect();
@@ -562,6 +606,11 @@ where
         }
         best.sort();
         best.truncate(MAX_SUGGESTIONS);
+        // Five answers of the best class and distance: nothing improves
+        // them.
+        if best.len() == MAX_SUGGESTIONS && best.iter().all(|kept| (kept.0, kept.1) == (0, 0)) {
+            break;
+        }
     }
     best.into_iter().map(|entry| entry.3).collect()
 }
@@ -669,6 +718,17 @@ impl<'a> Resolver<'a> {
         Self::over(store, index)
     }
 
+    /// Open the resolver on the navigation index only: the reason when
+    /// there is no fresh index that can be read. Never builds one.
+    pub fn open_indexed(store: &'a SqliteStore) -> Result<Result<Self, NotReady>, StoreError> {
+        Ok(match open_fresh(store)? {
+            Ok(nav) if nav.function_count(None).is_ok() => Ok(Self::over(store, Some(nav))?),
+            // An index that opens but cannot be read is damaged.
+            Ok(_) => Err(NotReady::Stale),
+            Err(reason) => Err(reason),
+        })
+    }
+
     /// Open the resolver on the facts, whatever the state of the index.
     pub fn open_on_facts(store: &'a SqliteStore) -> Result<Self, StoreError> {
         Self::over(store, None)
@@ -748,14 +808,11 @@ impl<'a> Resolver<'a> {
     }
 
     /// The keys of the objects of one kind, in order, once each.
-    fn object_keys(&self, kind: &str) -> Result<Vec<String>, StoreError> {
+    fn object_keys(&self, kind: &str, limit: usize) -> Result<Vec<String>, StoreError> {
         let mut statement = self.store.connection().prepare_cached(
             "SELECT DISTINCT key FROM objects WHERE kind = ?1 ORDER BY key LIMIT ?2",
         )?;
-        let rows = statement.query_map(
-            rusqlite::params![kind, MAX_SUGGESTION_NAMES as i64],
-            |row| row.get(0),
-        )?;
+        let rows = statement.query_map(rusqlite::params![kind, limit as i64], |row| row.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -1080,19 +1137,20 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// The names of the functions, for suggestions.
-    fn function_names(&self) -> Result<Vec<String>, StoreError> {
+    /// At most `limit` names of the functions, for suggestions.
+    fn function_names(&self, limit: usize) -> Result<Vec<String>, StoreError> {
         match &self.functions {
             Functions::Facts(functions) => Ok(functions
                 .iter()
-                .take(MAX_SUGGESTION_NAMES)
                 .filter_map(|function| function.name.clone())
+                .take(limit)
                 .collect()),
             Functions::Index(nav) => {
                 let mut names = Vec::new();
                 let mut after = None;
-                while names.len() < MAX_SUGGESTION_NAMES {
-                    let page = nav.names(Some(NameKind::Function), after, 4096)?;
+                while names.len() < limit {
+                    let want = (limit - names.len()).min(4096);
+                    let page = nav.names(Some(NameKind::Function), after, want)?;
                     let Some(last) = page.last() else {
                         break;
                     };
@@ -1101,6 +1159,26 @@ impl<'a> Resolver<'a> {
                 }
                 Ok(names)
             }
+        }
+    }
+
+    /// The first of `suggestions` that the resolver takes in the form it
+    /// is printed in, or as an import, or as the start of a section.
+    fn accepted(&self, suggestion: String) -> Option<String> {
+        let takes = |expr: &str| match evaluate(expr, self) {
+            Ok(_) | Err(ResolveError::Ambiguous { .. }) => true,
+            Err(_) => false,
+        };
+        let import = format!("import:{suggestion}");
+        let section = format!("{suggestion}:0x0");
+        if takes(&suggestion) {
+            Some(suggestion)
+        } else if takes(&import) {
+            Some(import)
+        } else if takes(&section) {
+            Some(section)
+        } else {
+            None
         }
     }
 
@@ -1113,27 +1191,47 @@ impl<'a> Resolver<'a> {
         };
         match error {
             ResolveError::UnknownName { name, .. } => {
-                let mut candidates: Vec<(u8, String, String)> =
-                    plain(0, self.function_names().unwrap_or_default()).collect();
-                if space == NameSpace::All {
-                    for (group, kind) in [(1, "symbol"), (2, "import")] {
-                        candidates.extend(plain(group, self.object_keys(kind).unwrap_or_default()));
+                // The query is checked before any name is read, and every
+                // group reads what is left of one budget of candidates.
+                let mut candidates: Vec<(u8, String, String)> = Vec::new();
+                if suggestible(&name) {
+                    let mut left = MAX_SUGGESTION_NAMES;
+                    if space == NameSpace::All {
+                        let sections = self.sections.iter().take(left);
+                        candidates.extend(plain(3, sections.map(|s| s.key.clone()).collect()));
+                        left -= candidates.len();
                     }
-                    candidates.extend(plain(
-                        3,
-                        self.sections.iter().map(|s| s.key.clone()).collect(),
-                    ));
+                    candidates.extend(plain(0, self.function_names(left).unwrap_or_default()));
+                    if space == NameSpace::All {
+                        for (group, kind) in [(1, "symbol"), (2, "import")] {
+                            left = MAX_SUGGESTION_NAMES.saturating_sub(candidates.len());
+                            candidates.extend(plain(
+                                group,
+                                self.object_keys(kind, left).unwrap_or_default(),
+                            ));
+                        }
+                    }
                 }
-                let suggestions = suggest(&name, candidates);
+                // Only a name the resolver takes is suggested.
+                let suggestions = suggest(&name, candidates)
+                    .into_iter()
+                    .filter_map(|suggestion| self.accepted(suggestion))
+                    .collect();
                 ResolveError::UnknownName { name, suggestions }
             }
             ResolveError::UnknownImport { name, .. } => {
                 let suggestions = match space {
-                    NameSpace::All => suggest(
-                        &name,
-                        plain(0, self.object_keys("import").unwrap_or_default()),
-                    ),
-                    NameSpace::Functions => Vec::new(),
+                    NameSpace::All if suggestible(&name) => {
+                        let keys = self.object_keys("import", MAX_SUGGESTION_NAMES);
+                        suggest(
+                            &name,
+                            keys.unwrap_or_default().into_iter().map(|key| {
+                                let shown = format!("import:{key}");
+                                (0, key, shown)
+                            }),
+                        )
+                    }
+                    _ => Vec::new(),
                 };
                 ResolveError::UnknownImport { name, suggestions }
             }
@@ -1580,11 +1678,11 @@ mod tests {
         fn full(left: &[char], right: &[char]) -> usize {
             let (n, m) = (left.len(), right.len());
             let mut d = vec![vec![0usize; m + 1]; n + 1];
-            for i in 0..=n {
-                d[i][0] = i;
+            for (i, row) in d.iter_mut().enumerate() {
+                row[0] = i;
             }
-            for j in 0..=m {
-                d[0][j] = j;
+            for (j, cell) in d[0].iter_mut().enumerate() {
+                *cell = j;
             }
             for i in 1..=n {
                 for j in 1..=m {
@@ -1592,7 +1690,8 @@ mod tests {
                     d[i][j] = (d[i - 1][j] + 1)
                         .min(d[i][j - 1] + 1)
                         .min(d[i - 1][j - 1] + replace);
-                    if i > 1 && j > 1 && left[i - 1] == right[j - 2] && left[i - 2] == right[j - 1] {
+                    if i > 1 && j > 1 && left[i - 1] == right[j - 2] && left[i - 2] == right[j - 1]
+                    {
                         d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
                     }
                 }

@@ -12,6 +12,7 @@ use super::common::{
     map_store_error, project_image_source, project_json, resolve_project_dir,
 };
 use super::demangle::display_name;
+use super::listing_source::IndexMode;
 use crate::output;
 use clap::Args;
 use damsel_project::nav::resolve::{
@@ -83,7 +84,17 @@ fn open(project: &Path) -> Result<(PathBuf, StoreHandle), CliRunError> {
 /// The typed error of a failed resolution. `function` is true where the
 /// expression selects a function: a name that is not found is then
 /// `function_not_found`, as for every `--function` flag.
-fn resolve_error(error: ResolveError, function: bool) -> CliRunError {
+fn resolve_error(error: ResolveError, function: bool, expr: &str) -> CliRunError {
+    // A base that is not found inside `base+offset` names the whole
+    // expression too.
+    let expr = expr.trim();
+    let within = |name: &str| {
+        if name == expr {
+            String::new()
+        } else {
+            format!(", in `{expr}`")
+        }
+    };
     match error {
         ResolveError::Invalid(message) => CliRunError::invalid_args(message),
         ResolveError::UnknownName { name, suggestions } => CliRunError {
@@ -93,9 +104,9 @@ fn resolve_error(error: ResolveError, function: bool) -> CliRunError {
                 "symbol_not_found"
             },
             message: if function {
-                format!("no function named `{name}`")
+                format!("no function named `{name}`{}", within(&name))
             } else {
-                format!("no name `{name}` in the project")
+                format!("no name `{name}` in the project{}", within(&name))
             },
             details: suggestions_text(&suggestions),
         },
@@ -131,6 +142,25 @@ fn resolve_error(error: ResolveError, function: bool) -> CliRunError {
             details: Some(candidates.join(", ")),
         },
         ResolveError::Store(error) => map_store_error(error),
+    }
+}
+
+/// The resolver of a project as `DAMSEL_NAV_INDEX` says, as for the
+/// listings: `auto` reads the index when a fresh one exists and the facts
+/// otherwise, `off` the facts, `require` the index only. The three
+/// commands never build an index, so `require` without a fresh one is a
+/// `store_error`.
+fn open_resolver(store: &StoreHandle, mode: IndexMode) -> Result<Resolver<'_>, CliRunError> {
+    match mode {
+        IndexMode::Auto => Resolver::open(store).map_err(map_store_error),
+        IndexMode::Off => Resolver::open_on_facts(store).map_err(map_store_error),
+        IndexMode::Require => Resolver::open_indexed(store)
+            .map_err(map_store_error)?
+            .map_err(|reason| CliRunError {
+                code: "store_error",
+                message: format!("the navigation index is not ready ({reason:?})"),
+                details: None,
+            }),
     }
 }
 
@@ -221,11 +251,12 @@ pub(crate) fn handle_resolve(
     args: ResolveArgs,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
+    let mode = IndexMode::from_env()?;
     let (_, store) = open(&args.project)?;
-    let resolver = Resolver::open(&store).map_err(map_store_error)?;
+    let resolver = open_resolver(&store, mode)?;
     let resolved = resolver
         .resolve(&args.expr, NameSpace::All)
-        .map_err(|error| resolve_error(error, false))?;
+        .map_err(|error| resolve_error(error, false, &args.expr))?;
     let kind = resolved.kind.as_str();
     if output_settings.format == output::OutputFormat::Json {
         println!(
@@ -275,11 +306,12 @@ pub(crate) fn handle_at(
     args: AtArgs,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
+    let mode = IndexMode::from_env()?;
     let (project_dir, store) = open(&args.project)?;
-    let resolver = Resolver::open(&store).map_err(map_store_error)?;
+    let resolver = open_resolver(&store, mode)?;
     let resolved = resolver
         .resolve(&args.expr, NameSpace::All)
-        .map_err(|error| resolve_error(error, false))?;
+        .map_err(|error| resolve_error(error, false, &args.expr))?;
     let Some(address) = resolved.address else {
         return Err(CliRunError::invalid_args(
             "an import has no address; `damsel resolve` describes it",
@@ -440,11 +472,12 @@ pub(crate) fn handle_inspect(
     args: InspectArgs,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
+    let mode = IndexMode::from_env()?;
     let (project_dir, store) = open(&args.project)?;
-    let resolver = Resolver::open(&store).map_err(map_store_error)?;
+    let resolver = open_resolver(&store, mode)?;
     let resolved = resolver
         .resolve(&args.target, NameSpace::Functions)
-        .map_err(|error| resolve_error(error, true))?;
+        .map_err(|error| resolve_error(error, true, &args.target))?;
     let Some(function) = &resolved.function else {
         let message = match (resolved.kind, resolved.address) {
             (Kind::Import, _) | (_, None) => "an import is not a function of the project".into(),

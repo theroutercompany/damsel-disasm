@@ -1244,13 +1244,14 @@ fn did_you_mean() {
         assert_eq!(error["details"], "did you mean: _helper", "{error}");
         // `resolve` knows imports and sections; a function selector
         // suggests functions only.
+        // An import is named as the resolver takes it.
         let error = project.json("resolve", &["_putz"]).error();
-        assert_eq!(error["details"], "did you mean: _puts", "{error}");
+        assert_eq!(error["details"], "did you mean: import:_puts", "{error}");
         let error = project.json("inspect", &["_putz"]).error();
         assert!(error["details"].is_null(), "{error}");
         let error = project.json("resolve", &["import:_putz"]).error();
         assert_eq!(error["code"], "symbol_not_found", "{error}");
-        assert_eq!(error["details"], "did you mean: _puts", "{error}");
+        assert_eq!(error["details"], "did you mean: import:_puts", "{error}");
         let error = project.json("resolve", &["__txt:4"]).error();
         assert_eq!(error["code"], "section_not_found", "{error}");
         assert_eq!(error["details"], "did you mean: __TEXT,__text", "{error}");
@@ -1951,7 +1952,11 @@ fn suggestions_are_accepted_by_the_resolver() {
     // A section name is still the section part of an expression.
     let details = miss_details(&project, "__txt:4").expect("details");
     assert_eq!(details, "did you mean: __TEXT,__text");
-    let done = run(&["resolve", &project, &format!("{}:4", &suggested(&details)[0])]);
+    let done = run(&[
+        "resolve",
+        &project,
+        &format!("{}:4", suggested(&details)[0]),
+    ]);
     assert_eq!(done.code, Some(0), "{done:?}");
 }
 
@@ -1974,7 +1979,10 @@ fn unknown_base_error_shows_the_expression() {
     }
     // A plain name keeps its message.
     let error = run(&["--format", "json", "resolve", &project, "_mian"]).error();
-    assert_eq!(error["message"], "no name `_mian` in the project", "{error}");
+    assert_eq!(
+        error["message"], "no name `_mian` in the project",
+        "{error}"
+    );
 }
 
 fn run_with_index(mode: &str, args: &[&str]) -> Run {
@@ -2031,10 +2039,7 @@ fn nav_index_mode_is_honoured() {
             missing.stderr.contains("store_error"),
             "{command:?}: {missing:?}"
         );
-        assert!(
-            !project.index_file().exists(),
-            "{command:?} built an index"
-        );
+        assert!(!project.index_file().exists(), "{command:?} built an index");
         for mode in ["off", "auto"] {
             let done = run_with_index(mode, &args);
             assert_eq!(done.code, Some(0), "{command:?} with {mode}: {done:?}");
