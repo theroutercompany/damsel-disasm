@@ -20,6 +20,7 @@ if (inPage) {
       forgetStrings();
       forgetFunctions();
       forgetCalls();
+      forgetFindBytes();
       forgetImage();
       restorePlace().catch(() => forgetImage());
     }
@@ -225,6 +226,17 @@ const elements = !inPage ? {} : {
   stringsList: document.getElementById("strings-list"),
   stringsMore: document.getElementById("strings-more"),
   stringsFirst: document.getElementById("strings-first"),
+  findBytesButton: document.getElementById("find-bytes-button"),
+  findBytesPane: document.getElementById("find-bytes-pane"),
+  findBytesClose: document.getElementById("find-bytes-close"),
+  findBytesForm: document.getElementById("find-bytes-form"),
+  findBytesPattern: document.getElementById("find-bytes-pattern"),
+  findBytesSection: document.getElementById("find-bytes-section"),
+  findBytesHint: document.getElementById("find-bytes-hint"),
+  findBytesStatus: document.getElementById("find-bytes-status"),
+  findBytesMessage: document.getElementById("find-bytes-message"),
+  findBytesList: document.getElementById("find-bytes-list"),
+  findBytesMore: document.getElementById("find-bytes-more"),
   functionsButton: document.getElementById("functions-button"),
   functionsPane: document.getElementById("functions-pane"),
   functionsClose: document.getElementById("functions-close"),
@@ -830,6 +842,7 @@ function forgetImage() {
   closeXrefs();
   forgetFunctions();
   forgetCalls();
+  forgetFindBytes();
   forgetGraph();
   previews.clear();
   hidePreview();
@@ -869,6 +882,7 @@ function adoptImage(image) {
   closeXrefs();
   forgetFunctions();
   forgetCalls();
+  forgetFindBytes();
   forgetGraph();
   previews.clear();
   forgetMinimap();
@@ -4948,6 +4962,15 @@ const SHORTCUTS = [
     run: () => openXrefs(),
   },
   {
+    action: "find-bytes",
+    match: [{ key: "b" }],
+    title: "Find bytes in the image",
+    description:
+      "Show or hide the byte search: a hex pattern with ?? for any byte; in the list, Enter goes to a match",
+    available: needsImage,
+    run: () => toggleFindBytes(),
+  },
+  {
     action: "strings",
     match: [{ key: "s" }],
     title: "Show or hide the strings",
@@ -5498,6 +5521,7 @@ function installEventHandlers() {
   installNoteHandlers();
   installXrefHandlers();
   installStringsHandlers();
+  installFindBytesHandlers();
   installFunctionsHandlers();
   installCallsHandlers();
   installPaletteHandlers();
@@ -6896,6 +6920,7 @@ function toggleStrings() {
   }
   // One panel at a time over the inspector column.
   closeFunctions();
+  closeFindBytes();
   stringsBox.opener = document.activeElement;
   elements.stringsPane.hidden = false;
   elements.stringsButton.setAttribute("aria-pressed", "true");
@@ -7076,6 +7101,491 @@ function installStringsHandlers() {
   );
   window.addEventListener("resize", placeStrings);
   document.addEventListener("scroll", placeStrings, { capture: true, passive: true });
+}
+
+// --- Find bytes: a byte pattern with wildcards in the image (#494).
+
+// The matches asked of the server at a time; the route cuts a page at 1000.
+const FIND_BYTES_PAGE = 100;
+// The most bytes a pattern may have: the route's limit.
+const FIND_BYTES_MAX = 256;
+
+// Checks a pattern the way the route does, so that a typo is told before a
+// request: hex digit pairs and `??` (any byte), with whitespace between
+// bytes. `{ bytes, error }`: the count of bytes, and what is wrong with the
+// pattern or null. An empty pattern has no bytes and no error: there is
+// nothing to ask yet.
+function parseBytePattern(text) {
+  const groups = typeof text === "string" ? text.split(/\s+/).filter((group) => group !== "") : [];
+  let bytes = 0;
+  let fixed = 0;
+  const bad = (error) => ({ bytes: 0, error });
+  for (const group of groups) {
+    if (group.length % 2 !== 0) {
+      return bad(`"${group}" has an odd number of digits; write each byte as two hex digits or ??.`);
+    }
+    for (let at = 0; at < group.length; at += 2) {
+      const pair = group.slice(at, at + 2);
+      if (pair === "??") {
+        bytes += 1;
+      } else if (/^[0-9a-f]{2}$/i.test(pair)) {
+        bytes += 1;
+        fixed += 1;
+      } else {
+        return bad(`"${pair}" is no byte; write two hex digits or ??.`);
+      }
+    }
+  }
+  if (bytes > FIND_BYTES_MAX) {
+    return bad(`The pattern has ${bytes} bytes; at most ${FIND_BYTES_MAX} are allowed.`);
+  }
+  if (bytes > 0 && fixed === 0) {
+    return bad("The pattern has no fixed byte; every byte is ??.");
+  }
+  return { bytes, error: null };
+}
+
+// The URL of one page of matches of `pattern` in the image: after the
+// address `after` (the `next` of the page before, or null for the first
+// page), in the section `section` (all sections when ""). What is no
+// address is not sent.
+function findBytesRequest(
+  imageId,
+  { pattern, section = "", after = null, limit = FIND_BYTES_PAGE },
+) {
+  const query = new URLSearchParams({ pattern: String(pattern), limit: String(limit) });
+  if (typeof section === "string" && section !== "") {
+    query.set("section", section);
+  }
+  const from = after === null ? null : normalAddress(after);
+  if (from !== null) {
+    query.set("after", from);
+  }
+  return `/api/images/${encodeURIComponent(imageId)}/find-bytes?${query}`;
+}
+
+// A page of the find-bytes route as the panel keeps it: `{ matches,
+// truncated, next, scanned, stopped }`, each match `{ address, section,
+// function }` with the address as "0x..." in lower case and `function` null
+// or `{ name, address }`. A page that says it goes on but names no place to
+// continue from is taken as the last one. Entries the page cannot use are
+// left out; an answer of another form is null.
+function findBytesPage(answer) {
+  if (answer === null || typeof answer !== "object" || !Array.isArray(answer.matches)) {
+    return null;
+  }
+  const matches = [];
+  for (const entry of answer.matches) {
+    const address = normalAddress(entry?.address);
+    if (address === null) {
+      continue;
+    }
+    const start = normalAddress(entry.function?.address);
+    const name = entry.function?.name;
+    matches.push({
+      address,
+      section: typeof entry.section === "string" ? entry.section : "",
+      function:
+        start !== null && typeof name === "string" && name !== "" ? { name, address: start } : null,
+    });
+  }
+  const next = answer.truncated === true ? normalAddress(answer.next) : null;
+  return {
+    matches,
+    truncated: next !== null,
+    next,
+    scanned: Number.isSafeInteger(answer.scanned) ? answer.scanned : null,
+    stopped: typeof answer.stopped === "string" ? answer.stopped : null,
+  };
+}
+
+// Where a match is, as the function it is in and the offset in it
+// (`_main+0x14`), or "" where the image knows no function there.
+function findBytesWhere(match) {
+  const found = match?.function;
+  if (!found) {
+    return "";
+  }
+  const offset = BigInt(match.address) - BigInt(found.address);
+  return offset > 0n ? `${found.name}+0x${offset.toString(16)}` : found.name;
+}
+
+// The line over the list. A search the server cut short because it had
+// looked at as much as one request may is not an answer that there is no
+// more, and the line says so.
+function findBytesStatus({ shown, truncated, stopped }) {
+  const matches = `${shown} ${shown === 1 ? "match" : "matches"}`;
+  if (!truncated) {
+    return shown === 0 ? "No match." : `${matches}.`;
+  }
+  if (stopped === "scan_limit") {
+    return shown === 0
+      ? "No match in the part searched. The server stops a search after a set number of bytes; More goes on."
+      : `${matches} in the part searched. More may follow.`;
+  }
+  return `${matches} so far. More may follow.`;
+}
+
+// The panel as the page has it. `rows` are the matches held; `query` the
+// search they answer (a later edit of the text box is a new search only
+// when Find runs), `next` the address the next page starts after, null on
+// the last page. `controller` is the request in flight, aborted when a new
+// search starts or the panel closes, because the server answers one request
+// at a time.
+const findBytesBox = {
+  controller: null,
+  loading: false,
+  image: null,
+  query: null,
+  rows: [],
+  next: null,
+  truncated: false,
+  stopped: null,
+  selected: null,
+  message: "",
+  opener: null,
+};
+
+function findBytesOpen() {
+  return !elements.findBytesPane.hidden;
+}
+
+function findBytesRows() {
+  return [...elements.findBytesList.querySelectorAll(".find-row")];
+}
+
+function selectedFindIndex() {
+  return findBytesBox.rows.findIndex((row) => row.address === findBytesBox.selected);
+}
+
+// The sections of the loaded image in the picker, the choice kept when the
+// section is still there.
+function populateFindBytesSections() {
+  const chosen = elements.findBytesSection.value;
+  const options = [new Option("All sections", "")];
+  for (const section of state.sections) {
+    options.push(new Option(section.name, section.name));
+  }
+  elements.findBytesSection.replaceChildren(...options);
+  elements.findBytesSection.value = state.sections.some((section) => section.name === chosen)
+    ? chosen
+    : "";
+}
+
+// The status line, the message, the button and the list again. The rows
+// are the binary's: written as text, never as markup.
+function renderFindBytes() {
+  elements.findBytesStatus.textContent = findBytesBox.loading
+    ? "Searching…"
+    : findBytesBox.query === null
+      ? ""
+      : findBytesStatus({
+          shown: findBytesBox.rows.length,
+          truncated: findBytesBox.truncated,
+          stopped: findBytesBox.stopped,
+        });
+  elements.findBytesMessage.textContent = findBytesBox.message;
+  elements.findBytesMessage.hidden = findBytesBox.message === "";
+  elements.findBytesMore.hidden = !findBytesBox.truncated;
+  elements.findBytesMore.disabled = findBytesBox.loading;
+  elements.findBytesList.replaceChildren(
+    ...findBytesBox.rows.map((match) => {
+      const row = document.createElement("li");
+      row.className = "find-row";
+      row.id = `find-${match.address}`;
+      row.dataset.address = match.address;
+      row.setAttribute("role", "option");
+      row.setAttribute("aria-selected", String(match.address === findBytesBox.selected));
+      const address = document.createElement("span");
+      address.className = "mono find-address";
+      address.textContent = shownAddress(match.address);
+      const where = document.createElement("span");
+      where.className = "mono find-where";
+      where.textContent = findBytesWhere(match);
+      const section = document.createElement("span");
+      section.className = "find-section";
+      section.textContent = match.section;
+      row.append(address, where, section);
+      return row;
+    }),
+  );
+  if (selectedFindIndex() >= 0) {
+    elements.findBytesList.setAttribute("aria-activedescendant", `find-${findBytesBox.selected}`);
+  } else {
+    elements.findBytesList.removeAttribute("aria-activedescendant");
+  }
+}
+
+// Stops the request in flight, if any. The browser drops it; the server may
+// finish it, but a stale search holds nothing else up.
+function abortFindBytes() {
+  findBytesBox.controller?.abort();
+  findBytesBox.controller = null;
+  findBytesBox.loading = false;
+}
+
+// A search: `fresh` starts one from the text box and the section picker,
+// else the next page of the one held. A search that starts aborts the one
+// before; an answer that is not of the newest search is dropped.
+async function runFindBytes({ fresh = false } = {}) {
+  if (!state.imageId) {
+    return;
+  }
+  if (!fresh && (findBytesBox.loading || !findBytesBox.truncated || findBytesBox.query === null)) {
+    return;
+  }
+  let query = findBytesBox.query;
+  if (fresh) {
+    const pattern = elements.findBytesPattern.value.trim();
+    const checked = parseBytePattern(pattern);
+    abortFindBytes();
+    if (checked.error !== null || checked.bytes === 0) {
+      Object.assign(findBytesBox, {
+        query: null,
+        rows: [],
+        next: null,
+        truncated: false,
+        stopped: null,
+        selected: null,
+        message: checked.error ?? "Type a pattern: hex bytes, with ?? for any byte.",
+      });
+      renderFindBytes();
+      return;
+    }
+    query = { pattern, section: elements.findBytesSection.value };
+    Object.assign(findBytesBox, {
+      image: state.imageId,
+      query,
+      rows: [],
+      next: null,
+      truncated: false,
+      stopped: null,
+      selected: null,
+    });
+    elements.findBytesList.scrollTop = 0;
+  }
+  const image = state.imageId;
+  const controller = new AbortController();
+  findBytesBox.controller?.abort();
+  findBytesBox.controller = controller;
+  findBytesBox.loading = true;
+  findBytesBox.message = "";
+  renderFindBytes();
+  let page = null;
+  let failure = "The server could not be reached.";
+  try {
+    const response = await apiFetch(
+      findBytesRequest(image, { ...query, after: fresh ? null : findBytesBox.next }),
+      { signal: controller.signal },
+    );
+    if (response.ok) {
+      page = findBytesPage(await response.json());
+      failure = "The server did not answer with matches.";
+    } else {
+      failure = await refusal(response);
+    }
+  } catch (error) {
+    if (controller.signal.aborted) {
+      return;
+    }
+  }
+  if (findBytesBox.controller !== controller || findBytesBox.image !== image) {
+    return;
+  }
+  findBytesBox.controller = null;
+  findBytesBox.loading = false;
+  if (page === null) {
+    findBytesBox.message = `The search failed. ${failure}`;
+    renderFindBytes();
+    return;
+  }
+  findBytesBox.rows = [...findBytesBox.rows, ...page.matches];
+  findBytesBox.next = page.next;
+  findBytesBox.truncated = page.truncated;
+  findBytesBox.stopped = page.stopped;
+  renderFindBytes();
+  if (fresh && findBytesBox.rows.length > 0) {
+    selectFind(0, { scroll: false });
+  }
+}
+
+// Chooses held row `index`: marks it and brings it into view.
+function selectFind(index, { scroll = true } = {}) {
+  const match = findBytesBox.rows[index];
+  if (!match) {
+    return;
+  }
+  findBytesBox.selected = match.address;
+  for (const row of findBytesRows()) {
+    row.setAttribute("aria-selected", String(row.dataset.address === match.address));
+  }
+  elements.findBytesList.setAttribute("aria-activedescendant", `find-${match.address}`);
+  const row = document.getElementById(`find-${match.address}`);
+  if (row && scroll) {
+    revealInList(elements.findBytesList, row);
+  }
+}
+
+// Enter or a click: the listing goes to the match.
+function openFind(index) {
+  const match = findBytesBox.rows[index];
+  if (!match || !state.imageId) {
+    return;
+  }
+  selectFind(index);
+  showAddress(match.address);
+}
+
+function placeFindBytes() {
+  placeOverInspector(elements.findBytesPane);
+}
+
+// `b` or the Find bytes button: shows the panel, or hides it.
+function toggleFindBytes() {
+  if (findBytesOpen()) {
+    closeFindBytes();
+    return;
+  }
+  if (!state.imageId) {
+    setBanner("Load a binary to search its bytes.", "info");
+    return;
+  }
+  // One panel at a time over the inspector column.
+  closeStrings();
+  closeFunctions();
+  findBytesBox.opener = document.activeElement;
+  elements.findBytesPane.hidden = false;
+  elements.findBytesButton.setAttribute("aria-pressed", "true");
+  elements.body.dataset.findBytes = "on";
+  populateFindBytesSections();
+  placeFindBytes();
+  renderFindBytes();
+  elements.findBytesPattern.focus({ preventScroll: true });
+  if (window.matchMedia("(max-width: 80rem)").matches) {
+    // On a narrow window the panel is in the page flow, below the listing.
+    elements.findBytesPane.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function closeFindBytes() {
+  // A search still on its way is for a panel that is gone.
+  abortFindBytes();
+  if (!findBytesOpen()) {
+    return;
+  }
+  const inside = elements.findBytesPane.contains(document.activeElement);
+  elements.findBytesPane.hidden = true;
+  elements.findBytesButton.setAttribute("aria-pressed", "false");
+  delete elements.body.dataset.findBytes;
+  const opener = findBytesBox.opener;
+  findBytesBox.opener = null;
+  if (!inside) {
+    return;
+  }
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus({ preventScroll: true });
+  } else {
+    document.activeElement.blur();
+  }
+}
+
+// What Escape does with the focus in the panel: closes it. Returns false
+// when the focus is elsewhere.
+function escapeInFindBytes() {
+  if (!findBytesOpen() || !elements.findBytesPane.contains(document.activeElement)) {
+    return false;
+  }
+  closeFindBytes();
+  return true;
+}
+
+// The image the page shows changed: what the panel holds is of another.
+function forgetFindBytes() {
+  closeFindBytes();
+  Object.assign(findBytesBox, {
+    image: null,
+    query: null,
+    rows: [],
+    next: null,
+    truncated: false,
+    stopped: null,
+    selected: null,
+    message: "",
+  });
+  elements.findBytesPattern.value = "";
+  populateFindBytesSections();
+  renderFindBytes();
+}
+
+function installFindBytesHandlers() {
+  elements.findBytesButton.addEventListener("click", toggleFindBytes);
+  elements.findBytesClose.addEventListener("click", closeFindBytes);
+  elements.findBytesForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    runFindBytes({ fresh: true });
+  });
+  elements.findBytesPattern.addEventListener("input", () => {
+    // A typo is told while typing; a pattern that is fine says nothing.
+    const checked = parseBytePattern(elements.findBytesPattern.value);
+    elements.findBytesHint.textContent =
+      checked.error ??
+      (checked.bytes > 0
+        ? `${checked.bytes} ${checked.bytes === 1 ? "byte" : "bytes"}.`
+        : "Hex bytes, ?? matches any byte.");
+  });
+  elements.findBytesPattern.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" && findBytesBox.rows.length > 0) {
+      event.preventDefault();
+      if (selectedFindIndex() < 0) {
+        selectFind(0);
+      }
+      elements.findBytesList.focus();
+    }
+  });
+  elements.findBytesMore.addEventListener("click", () => runFindBytes());
+  elements.findBytesList.addEventListener("click", (event) => {
+    const row = event.target.closest(".find-row");
+    const index = row
+      ? findBytesBox.rows.findIndex((match) => match.address === row.dataset.address)
+      : -1;
+    if (index >= 0) {
+      openFind(index);
+    }
+  });
+  elements.findBytesList.addEventListener("keydown", (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+    const at = selectedFindIndex();
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (at >= 0) {
+        openFind(at);
+      }
+      return;
+    }
+    if (event.key === " ") {
+      // Space is the list's: it never toggles the listing's bookmark.
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (event.key === "/") {
+      event.preventDefault();
+      event.stopPropagation();
+      elements.findBytesPattern.focus();
+      elements.findBytesPattern.select();
+      return;
+    }
+    const step = stringsStep(findBytesBox.rows.length, at, event.key, 10);
+    if (step === null) {
+      return;
+    }
+    event.preventDefault();
+    selectFind(step);
+  });
+  window.addEventListener("resize", placeFindBytes);
+  document.addEventListener("scroll", placeFindBytes, { capture: true, passive: true });
 }
 
 // --- The functions of the bound project (WEB-F06).
@@ -7989,6 +8499,7 @@ function toggleFunctions() {
   }
   // One panel at a time over the inspector column.
   closeStrings();
+  closeFindBytes();
   functionsBox.opener = document.activeElement;
   elements.functionsPane.hidden = false;
   elements.functionsButton.setAttribute("aria-pressed", "true");
@@ -11357,10 +11868,13 @@ function cancelLayers() {
   const strings = escapeClosesReferences(busy) && escapeInStrings();
   // The same for the calls panel; else the references close first, then
   // the calls.
-  const functions = !strings && escapeClosesReferences(busy) && escapeInFunctions();
-  const calls = !strings && !functions && escapeClosesReferences(busy) && escapeInCalls();
+  const found = !strings && escapeClosesReferences(busy) && escapeInFindBytes();
+  const functions = !strings && !found && escapeClosesReferences(busy) && escapeInFunctions();
+  const calls =
+    !strings && !found && !functions && escapeClosesReferences(busy) && escapeInCalls();
   const alone =
     !strings &&
+    !found &&
     !functions &&
     !calls &&
     escapeClosesReferences({ ...busy, typing: isTextEntry(document.activeElement) });
@@ -11506,6 +12020,7 @@ async function restorePlace() {
     if (launch === sessionToken) {
       state.project = project;
       forgetFunctions();
+      forgetFindBytes();
       updateFileSummary();
       refreshNotes();
       resetPalette();
@@ -11514,6 +12029,7 @@ async function restorePlace() {
   }
   state.project = project;
   forgetFunctions();
+  forgetFindBytes();
   resetPalette();
   state.notes = new Map();
   // The notes arrive on their own; the listing is drawn again with them.
@@ -13111,6 +13627,13 @@ export {
   filterStrings,
   stringDisplay,
   stringsHeld,
+  FIND_BYTES_PAGE,
+  FIND_BYTES_MAX,
+  parseBytePattern,
+  findBytesRequest,
+  findBytesPage,
+  findBytesStatus,
+  findBytesWhere,
   stringsPage,
   stringsRequest,
   stringsStatus,

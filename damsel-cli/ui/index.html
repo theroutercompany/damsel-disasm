@@ -188,6 +188,14 @@
               >Graph</button>
               <button
                 class="tool-button"
+                id="find-bytes-button"
+                type="button"
+                aria-pressed="false"
+                aria-controls="find-bytes-pane"
+                title="Find a byte pattern in the image (b)"
+              >Find bytes</button>
+              <button
+                class="tool-button"
                 id="strings-button"
                 type="button"
                 aria-pressed="false"
@@ -328,6 +336,43 @@
               <p class="micro-label" id="pseudo-title">Pseudocode</p>
               <p class="pseudo-message" id="pseudo-message" hidden></p>
               <ol class="pseudo-lines" id="pseudo-lines"></ol>
+            </section>
+            <section class="find-pane" id="find-bytes-pane" aria-labelledby="find-bytes-title" hidden>
+              <div class="section-head find-head">
+                <p class="micro-label">Image</p>
+                <h2 id="find-bytes-title">Find bytes</h2>
+                <button class="bookmark-remove find-close" id="find-bytes-close" type="button" title="Close the search (Esc)" aria-label="Close the byte search">×</button>
+              </div>
+              <form class="find-tools" id="find-bytes-form" autocomplete="off">
+                <input
+                  id="find-bytes-pattern"
+                  class="mono"
+                  type="text"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="48 8b ?? 24 ?? c3"
+                  title="Hex bytes, with ?? for any byte: 1 to 256 bytes, at least one fixed"
+                  aria-label="Byte pattern: hex bytes, with ?? for any byte"
+                  aria-describedby="find-bytes-hint"
+                >
+                <select id="find-bytes-section" aria-label="Section to search">
+                  <option value="">All sections</option>
+                </select>
+                <button class="tool-button" id="find-bytes-run" type="submit">Find</button>
+              </form>
+              <p class="find-hint" id="find-bytes-hint">Hex bytes, <code>??</code> matches any byte.</p>
+              <p class="find-status" id="find-bytes-status" role="status" aria-live="polite"></p>
+              <p class="find-message" id="find-bytes-message" role="alert" hidden></p>
+              <ol
+                class="find-list"
+                id="find-bytes-list"
+                role="listbox"
+                tabindex="0"
+                aria-labelledby="find-bytes-title"
+              ></ol>
+              <div class="find-paging">
+                <button class="tool-button" id="find-bytes-more" type="button" hidden>More</button>
+              </div>
             </section>
             <section class="strings-pane" id="strings-pane" aria-labelledby="strings-title" hidden>
               <div class="section-head strings-head">
