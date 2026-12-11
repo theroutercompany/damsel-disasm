@@ -1573,6 +1573,93 @@ mod tests {
         assert_eq!(distance("abc", "abc", 0), Some(0));
     }
 
+    /// The banded distance agrees with the plain one on small alphabets,
+    /// where swaps and shared starts and ends are common.
+    #[test]
+    fn banded_distance_matches_the_full_table() {
+        fn full(left: &[char], right: &[char]) -> usize {
+            let (n, m) = (left.len(), right.len());
+            let mut d = vec![vec![0usize; m + 1]; n + 1];
+            for i in 0..=n {
+                d[i][0] = i;
+            }
+            for j in 0..=m {
+                d[0][j] = j;
+            }
+            for i in 1..=n {
+                for j in 1..=m {
+                    let replace = usize::from(left[i - 1] != right[j - 1]);
+                    d[i][j] = (d[i - 1][j] + 1)
+                        .min(d[i][j - 1] + 1)
+                        .min(d[i - 1][j - 1] + replace);
+                    if i > 1 && j > 1 && left[i - 1] == right[j - 2] && left[i - 2] == right[j - 1] {
+                        d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+                    }
+                }
+            }
+            d[n][m]
+        }
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        for _ in 0..20_000 {
+            let (a, b) = (next(12), next(12));
+            let mut make = |len: u64| -> Vec<char> {
+                (0..len).map(|_| (b'a' + next(3) as u8) as char).collect()
+            };
+            let left = make(a);
+            let mut right = make(b);
+            if next(3) == 0 {
+                right = left.clone();
+                let at = next(right.len() as u64 + 1) as usize;
+                right.insert(at, 'b');
+                if next(2) == 0 && right.len() > 1 {
+                    right.swap(0, 1);
+                }
+            }
+            let expected = full(&left, &right);
+            for limit in 0..=4 {
+                assert_eq!(
+                    distance_within(&left, &right, limit),
+                    (expected <= limit).then_some(expected),
+                    "{left:?} {right:?} within {limit}"
+                );
+            }
+        }
+    }
+
+    /// A pass pulls at most `MAX_SUGGESTION_NAMES` candidates, and none
+    /// for a query it does not answer.
+    #[test]
+    fn a_suggestion_pass_reads_a_bounded_number_of_candidates() {
+        use std::cell::Cell;
+        let pulled = Cell::new(0usize);
+        let endless = || {
+            std::iter::from_fn(|| {
+                pulled.set(pulled.get() + 1);
+                Some((0u8, "zzzzzz".to_string(), "zzzzzz".to_string()))
+            })
+        };
+        assert!(suggest("abcdef", endless()).is_empty());
+        assert_eq!(pulled.get(), MAX_SUGGESTION_NAMES);
+        pulled.set(0);
+        assert!(suggest(&"a".repeat(MAX_SUGGESTION_TEXT + 1), endless()).is_empty());
+        assert!(suggest("", endless()).is_empty());
+        assert_eq!(pulled.get(), 0);
+        // Five answers nothing outranks end the pass early.
+        pulled.set(0);
+        let same = std::iter::from_fn(|| {
+            pulled.set(pulled.get() + 1);
+            Some((0u8, "ABCDEF".to_string(), format!("X{}", pulled.get() % 10)))
+        });
+        assert_eq!(suggest("abcdef", same).len(), MAX_SUGGESTIONS);
+        assert!(pulled.get() < 100, "{}", pulled.get());
+    }
+
     #[test]
     fn candidate_and_suggestion_lines() {
         let candidates: Vec<Candidate> = (0..70)

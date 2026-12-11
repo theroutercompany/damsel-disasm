@@ -1714,3 +1714,335 @@ fn resolve_matches_the_server_route() {
     let error = alias.json("resolve", &["main_func"]).error();
     assert_eq!(error["code"], "symbol_not_found", "{error}");
 }
+
+// ---------------------------------------------------------------------
+// The miss path: the limits of the suggestion pass, the forms it prints,
+// the error of `base+offset`, and `DAMSEL_NAV_INDEX`.
+
+/// A project written through the store, with no binary: the given
+/// sections (`key`, `START-END`), functions (address, name) and imports.
+fn named_project(
+    scratch: &Scratch,
+    sections: &[(&str, &str)],
+    functions: &[(u64, String)],
+    imports: &[&str],
+) -> String {
+    let dir = scratch.0.join("named.damsel");
+    std::fs::create_dir_all(&dir).expect("project dir");
+    let meta = AnalysisProjectMeta {
+        project_id: ProjectId::new("01a183ce-ed53-743d-bec2-6451f8ed4bc9"),
+        name: "named".to_string(),
+        analyzer_version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    let mut store = open_store(&dir.join("project.db"), Create::New, &meta).expect("store");
+    let source = store
+        .add_source(SourceRecord {
+            source_id: 0,
+            kind: AnalysisSourceKind::MachOImage,
+            label: Some("named".to_string()),
+            content_hash: Some("abc".to_string()),
+            parent_source_id: None,
+            address_spaces: vec![AddressSpaceId::new(damsel_project::names::IMAGE_VMADDR)],
+        })
+        .expect("source");
+    store.begin_batch().expect("batch");
+    for (key, range) in sections {
+        put(
+            &mut store,
+            source,
+            &format!("section:{key}"),
+            "byte_class",
+            &format!("Text|{range}|exec=1"),
+        );
+    }
+    for (start, name) in functions {
+        let object = format!("function:{start:#x}");
+        put(&mut store, source, &object, "seed", "function_starts");
+        put(
+            &mut store,
+            source,
+            &object,
+            "seed",
+            &format!("symbol_table|name={name}|size=0"),
+        );
+        put(
+            &mut store,
+            source,
+            &object,
+            "function_bound",
+            &format!("{start:#x}-{:#x}|stop=return", start + 0x10),
+        );
+    }
+    for name in imports {
+        put(
+            &mut store,
+            source,
+            &format!("import:{name}"),
+            "import",
+            "dylib=/usr/lib/libSystem.B.dylib|lazy=0|weak=0",
+        );
+    }
+    store.commit_batch().expect("commit");
+    dir.display().to_string()
+}
+
+/// The details of the failed `resolve` of `expr`, `None` without any.
+fn miss_details(project: &str, expr: &str) -> Option<String> {
+    let error = run(&["--format", "json", "resolve", project, expr]).error();
+    error["details"].as_str().map(str::to_string)
+}
+
+/// The names of a `did you mean: a, b` line.
+fn suggested(details: &str) -> Vec<&str> {
+    details
+        .strip_prefix("did you mean: ")
+        .expect("a suggestion line")
+        .split(", ")
+        .collect()
+}
+
+/// A query of 256 bytes is answered and one of 257 is not; a name of 256
+/// characters is compared and one of 257 is not. Both with the index and
+/// without it.
+#[test]
+fn suggestion_text_limit_is_inclusive() {
+    let scratch = Scratch::new("limit");
+    let name256 = "a".repeat(256);
+    let name257 = "b".repeat(257);
+    let project = named_project(
+        &scratch,
+        &[],
+        &[(0x1000, name256.clone()), (0x2000, name257.clone())],
+        &[],
+    );
+    // One character off a name of 256, and off a name of 257.
+    let query256 = format!("{}x", "a".repeat(255));
+    let query257 = format!("{}x", "b".repeat(256));
+    let query256_of_257 = format!("{}x", "b".repeat(255));
+    for mode in ["off", "auto"] {
+        let ask = |query: &str| {
+            let output = Command::new(BIN)
+                .args(["--format", "json", "resolve", &project, query])
+                .env("DAMSEL_NAV_INDEX", mode)
+                .env_remove("DAMSEL_ACTOR")
+                .output()
+                .expect("run");
+            let error: Value =
+                serde_json::from_slice(&output.stderr).expect("error envelope on stderr");
+            assert_eq!(output.status.code(), Some(1), "{mode}");
+            error["data"]["details"].as_str().map(str::to_string)
+        };
+        assert_eq!(
+            ask(&query256),
+            Some(format!("did you mean: {name256}")),
+            "{mode}: a query of 256 bytes"
+        );
+        assert_eq!(ask(&query257), None, "{mode}: a query of 257 bytes");
+        assert_eq!(
+            ask(&query256_of_257),
+            None,
+            "{mode}: a name of 257 characters is not compared"
+        );
+    }
+}
+
+/// A section of size zero is no section: it is not found and not
+/// suggested, and a section next to it is.
+#[test]
+fn a_section_of_size_zero_is_not_a_section() {
+    let scratch = Scratch::new("empty");
+    let project = named_project(
+        &scratch,
+        &[
+            ("__TEXT,__text", "0x1000-0x2000"),
+            ("__TEXT,__emptied", "0x3000-0x3000"),
+        ],
+        &[(0x1000, "_main".to_string())],
+        &[],
+    );
+    let error = run(&["--format", "json", "resolve", &project, "__emptied:0"]).error();
+    assert_eq!(error["code"], "section_not_found", "{error}");
+    assert!(error["details"].is_null(), "{error}");
+    // Nothing near it is offered either.
+    let error = run(&["--format", "json", "resolve", &project, "__emptid:0"]).error();
+    assert_eq!(error["code"], "section_not_found", "{error}");
+    assert!(error["details"].is_null(), "{error}");
+    // `at` agrees.
+    let error = run(&["--format", "json", "at", &project, "__TEXT,__emptied:0"]).error();
+    assert_eq!(error["code"], "section_not_found", "{error}");
+    // A section with bytes still resolves.
+    let done = run(&["--format", "json", "resolve", &project, "__text:0x10"]).json();
+    assert_eq!(done["address"], "0x1010", "{done}");
+}
+
+/// The edit limit is 1 up to 5 characters, 2 from 6 to 12 and 3 from 13.
+#[test]
+fn edit_limit_by_query_length() {
+    let scratch = Scratch::new("edits");
+    // Each pair shares no letters with the others, so only its own
+    // query can match it.
+    let functions: Vec<(u64, String)> = [
+        "bcdef",         // 5: one edit from `bcdez`
+        "ghijklm",       // 7: two edits from `ghijkxy`
+        "nopqrs",        // 6: two edits from `nopqxy`
+        "tuvwxyabcdef",  // 12: two edits from `tuvwxyabcdxy`
+        "ghmnopqrstuvw", // 13: three edits from `ghmnopqrstxyz`
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, name)| (0x1000 + i as u64 * 0x100, (*name).to_string()))
+    .collect();
+    let project = named_project(&scratch, &[], &functions, &[]);
+    let near = |query: &str| miss_details(&project, query);
+    // 5 characters: one edit, not two.
+    assert_eq!(near("bcdez").as_deref(), Some("did you mean: bcdef"));
+    assert_eq!(near("bcxyf"), None);
+    // 6 characters: two edits, not three.
+    assert_eq!(near("nopqxy").as_deref(), Some("did you mean: nopqrs"));
+    assert_eq!(near("nopxyz"), None);
+    // 7 characters.
+    assert_eq!(near("ghijkxy").as_deref(), Some("did you mean: ghijklm"));
+    assert_eq!(near("ghijxyz"), None);
+    // 12 characters: two edits, not three.
+    assert_eq!(
+        near("tuvwxyabcdxy").as_deref(),
+        Some("did you mean: tuvwxyabcdef")
+    );
+    assert_eq!(near("tuvwxyabcxyz"), None);
+    // 13 characters: three edits.
+    assert_eq!(
+        near("ghmnopqrstxyz").as_deref(),
+        Some("did you mean: ghmnopqrstuvw")
+    );
+}
+
+/// What a not-found error suggests resolves, or is the section part of
+/// an expression.
+#[test]
+fn suggestions_are_accepted_by_the_resolver() {
+    let scratch = Scratch::new("forms");
+    let project = named_project(
+        &scratch,
+        &[("__TEXT,__text", "0x1000-0x2000")],
+        &[(0x1000, "_main".to_string())],
+        &["_puts"],
+    );
+    for query in ["__text", "import:puts", "_putz", "import:_putz", "_mian+4"] {
+        let details = miss_details(&project, query)
+            .unwrap_or_else(|| panic!("`{query}` should have a suggestion"));
+        for suggestion in suggested(&details) {
+            let done = run(&["--format", "json", "resolve", &project, suggestion]);
+            assert_eq!(
+                done.code,
+                Some(0),
+                "`{query}` suggests `{suggestion}`: {done:?}"
+            );
+        }
+    }
+    // The two that were refused.
+    assert_eq!(
+        miss_details(&project, "import:puts").as_deref(),
+        Some("did you mean: import:_puts")
+    );
+    assert_eq!(
+        miss_details(&project, "__text").as_deref(),
+        Some("did you mean: __TEXT,__text:0x0")
+    );
+    // A section name is still the section part of an expression.
+    let details = miss_details(&project, "__txt:4").expect("details");
+    assert_eq!(details, "did you mean: __TEXT,__text");
+    let done = run(&["resolve", &project, &format!("{}:4", &suggested(&details)[0])]);
+    assert_eq!(done.code, Some(0), "{done:?}");
+}
+
+/// The error of `base+offset` with an unknown base shows the whole
+/// expression.
+#[test]
+fn unknown_base_error_shows_the_expression() {
+    let scratch = Scratch::new("base");
+    let project = named_project(&scratch, &[], &[(0x1000, "_main".to_string())], &[]);
+    for (command, expr) in [
+        ("resolve", "_mian+0x10"),
+        ("at", "_mian-4"),
+        ("inspect", "_mian+8"),
+    ] {
+        let error = run(&["--format", "json", command, &project, expr]).error();
+        let message = error["message"].as_str().expect("message");
+        assert!(message.contains(expr), "{command} {expr}: {error}");
+        assert!(message.contains("_mian"), "{command} {expr}: {error}");
+        assert_eq!(error["details"], "did you mean: _main", "{error}");
+    }
+    // A plain name keeps its message.
+    let error = run(&["--format", "json", "resolve", &project, "_mian"]).error();
+    assert_eq!(error["message"], "no name `_mian` in the project", "{error}");
+}
+
+fn run_with_index(mode: &str, args: &[&str]) -> Run {
+    let output = Command::new(BIN)
+        .args(args)
+        .env("DAMSEL_NAV_INDEX", mode)
+        .env_remove("DAMSEL_ACTOR")
+        .output()
+        .expect("run damsel-cli");
+    Run {
+        code: output.status.code(),
+        stdout: String::from_utf8(output.stdout).expect("stdout is UTF-8"),
+        stderr: String::from_utf8(output.stderr).expect("stderr is UTF-8"),
+    }
+}
+
+/// `resolve`, `at` and `inspect` read `DAMSEL_NAV_INDEX` as the listings
+/// do.
+#[test]
+fn nav_index_mode_is_honoured() {
+    let project = Project::fixture("arm64-symbolized");
+    let commands: [&[&str]; 3] = [
+        &["resolve", "_main"],
+        &["at", "0x1000004b8"],
+        &["inspect", "_main"],
+    ];
+    // The listings build the index; the three commands only read it.
+    assert_eq!(project.text("functions", &[]).code, Some(0));
+    assert!(project.index_file().exists());
+    for command in commands {
+        let mut args = vec![command[0], project.arg.as_str()];
+        args.extend_from_slice(&command[1..]);
+        let reference = run_with_index("auto", &args);
+        assert_eq!(reference.code, Some(0), "{command:?}: {reference:?}");
+        // An unknown value is an invalid argument, as for the listings.
+        let bogus = run_with_index("sometimes", &args);
+        assert_eq!(bogus.code, Some(1), "{command:?}: {bogus:?}");
+        assert!(bogus.stderr.contains("DAMSEL_NAV_INDEX"), "{bogus:?}");
+        // `off` and `require` with a fresh index: the same bytes.
+        for mode in ["off", "require", ""] {
+            let same = run_with_index(mode, &args);
+            assert_eq!(same, reference, "{command:?} with {mode:?}");
+        }
+    }
+    // `require` without a usable index is a store error, `off` and
+    // `auto` read the facts.
+    project.remove_index();
+    for command in commands {
+        let mut args = vec![command[0], project.arg.as_str()];
+        args.extend_from_slice(&command[1..]);
+        let missing = run_with_index("require", &args);
+        assert_eq!(missing.code, Some(1), "{command:?}: {missing:?}");
+        assert!(
+            missing.stderr.contains("store_error"),
+            "{command:?}: {missing:?}"
+        );
+        assert!(
+            !project.index_file().exists(),
+            "{command:?} built an index"
+        );
+        for mode in ["off", "auto"] {
+            let done = run_with_index(mode, &args);
+            assert_eq!(done.code, Some(0), "{command:?} with {mode}: {done:?}");
+        }
+    }
+    std::fs::write(project.index_file(), b"not a database").expect("write");
+    let broken = run_with_index("require", &["resolve", &project.arg, "_main"]);
+    assert_eq!(broken.code, Some(1), "{broken:?}");
+    let off = run_with_index("off", &["resolve", &project.arg, "_main"]);
+    assert_eq!(off.code, Some(0), "{off:?}");
+}
