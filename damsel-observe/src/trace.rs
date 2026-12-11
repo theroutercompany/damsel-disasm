@@ -1242,6 +1242,19 @@ fn mapping(
     arguments: &[&str],
     page: u64,
 ) -> Option<(u64, u64, Protection, MemoryBacking)> {
+    mapping_sized(call, arguments, page, true)
+}
+
+/// `mapping`, with or without the rounding to the huge page the flags
+/// name. Without it the length is the one the call gave: for a call the
+/// replay does not follow, which still raises the alarm its own
+/// arguments tell.
+fn mapping_sized(
+    call: &Call,
+    arguments: &[&str],
+    page: u64,
+    huge_pages: bool,
+) -> Option<(u64, u64, Protection, MemoryBacking)> {
     let start = returned(call)?;
     let mut length = number(arguments.get(1)?)?;
     let protection = Protection::parse(arguments.get(2)?)?;
@@ -1255,7 +1268,7 @@ fn mapping(
             .unwrap_or(MemoryBacking::Unknown)
     };
     // Huge pages are mapped whole: a call for 4,096 bytes maps one.
-    if let Some(huge) = huge_page_size(flags, page)? {
+    if huge_pages && let Some(huge) = huge_page_size(flags, page)? {
         length = round_up(length, huge)?;
     }
     let (first, end) = pages(start, length, page)?;
@@ -1671,6 +1684,12 @@ impl Replay {
             None => {
                 self.not_followed += 1;
                 self.first_not_followed.get_or_insert(index);
+                // A `mmap` that returned and was not followed (a huge
+                // page size no kernel has) still tells by its own
+                // arguments that it maps write and execute at once.
+                if failed.is_none() && matches!(call.name.as_str(), "mmap" | "mmap2") {
+                    self.alarms_without_history(index, tid, time_us, call, failed, alarms);
+                }
                 None
             }
         }
@@ -1694,7 +1713,8 @@ impl Replay {
         let mut kinds = Vec::new();
         let (first, end, protection, backing, mapped_by) = match call.name.as_str() {
             "mmap" | "mmap2" => {
-                let Some((first, end, protection, backing)) = mapping(call, &arguments, self.page)
+                let Some((first, end, protection, backing)) =
+                    mapping_sized(call, &arguments, self.page, false)
                 else {
                     return;
                 };
@@ -1891,15 +1911,22 @@ impl Replay {
                 // over the areas in order: the areas before that one
                 // are changed, that one and those after it are as they
                 // were. The last range that can have been the one
-                // refused at (shared, of a file or a memory file, never
-                // made writable by a call that succeeded) is the place
-                // from where nothing is known to have changed. Pages no
-                // traced call mapped, or a range with something behind
-                // it the replay does not know, can be the place too:
-                // then every range may have changed. With execute in
-                // the request the kernel also refuses at private
-                // mappings (a file on a `noexec` mount, a security
-                // module), which are not candidates: the same.
+                // refused at (of a file or a memory file, never made
+                // writable by a call that succeeded) is the place from
+                // where nothing is known to have changed. Shared or
+                // private does not matter: a driver can take the right
+                // to write away from a private mapping too (the BTF
+                // file of the kernel), and a private mapping of an
+                // ordinary file can always be written, so taking it
+                // for the place can only pick one later than the real
+                // one. Pages no traced call mapped, or a range with
+                // something behind it the replay does not know, can be
+                // the place too: then every range may have changed.
+                // With execute in the request the kernel also refuses
+                // at mappings of a file on a `noexec` mount, or for a
+                // security module: the same. A security module can
+                // also refuse at a mapping a successful call made
+                // writable; no log shows that.
                 let refused_from =
                     (failed == Some("EACCES") && protection.write && !protection.execute)
                         .then(|| {
@@ -1921,9 +1948,7 @@ impl Replay {
                             }
                             keys.iter().copied().rev().find(|key| {
                                 ranges.get(key).is_some_and(|range| {
-                                    range.shared.is_some()
-                                        && !range.private
-                                        && !range.ever_written
+                                    !range.ever_written
                                         && matches!(
                                             self.backings.get(range.backing as usize),
                                             Some(
@@ -3112,7 +3137,7 @@ fn build_report(
     }
     if replay.not_followed > 0 {
         notes.push(format!(
-            "{} calls that change memory were not followed (the first is event {}): `shmat`, `remap_file_pages`, a `mmap` with `MAP_GROWSDOWN` below the pages it maps, a `mprotect` with `PROT_GROWSDOWN` or `PROT_GROWSUP` beyond the pages it names, or arguments that were not understood; the alarms may be incomplete",
+            "{} calls that change memory were not followed (the first is event {}): `shmat`, `remap_file_pages`, a `mmap` with `MAP_GROWSDOWN` below the pages it maps, a `mmap` with a huge page size no kernel has, a `mprotect` with `PROT_GROWSDOWN` or `PROT_GROWSUP` beyond the pages it names, or arguments that were not understood; the alarms may be incomplete",
             replay.not_followed,
             replay.first_not_followed.unwrap_or(0)
         ));

@@ -685,6 +685,22 @@ fn a_huge_page_size_the_log_does_not_give_as_strace_prints_it_is_a_call_not_foll
             report["notes"]
         );
         assert_eq!(report["alarms_incomplete"], true, "{operand}");
+        // The note names the huge size among the calls not followed.
+        assert!(
+            notes(&report)
+                .iter()
+                .any(|note| note.contains("a `mmap` with a huge page size no kernel has")),
+            "{operand}: {:?}",
+            report["notes"]
+        );
+        // The call returned and asks for write and execute: its own
+        // alarm stays, as the call tells it by its arguments.
+        assert_eq!(
+            kinds(&report),
+            [vec!["writable_and_executable"]],
+            "{operand}: {:?}",
+            report["alarms"]
+        );
     }
     // The largest size is followed.
     let report = report(read(&[(100, &line("34<<MAP_HUGE_SHIFT"))]));
