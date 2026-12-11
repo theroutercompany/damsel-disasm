@@ -2810,6 +2810,7 @@ html.graph-open {
   background: none;
   color: inherit;
   text-decoration: underline;
+  text-transform: none;
 }
 
 .data-copy {
