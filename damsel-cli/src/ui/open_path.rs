@@ -571,6 +571,137 @@ mod tests {
         assert_eq!(reader.read, PREFIX_BYTES);
     }
 
+    /// A reader that serves `head`, then zeros, and refuses to go on once
+    /// `limit` bytes were asked for in all.
+    struct Headed {
+        head: Vec<u8>,
+        limit: usize,
+        read: usize,
+    }
+
+    impl io::Read for Headed {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let start = self.read;
+            self.read += buffer.len();
+            if self.read > self.limit {
+                return Err(io::Error::other("read past the limit"));
+            }
+            for (at, byte) in buffer.iter_mut().enumerate() {
+                *byte = self.head.get(start + at).copied().unwrap_or(0);
+            }
+            Ok(buffer.len())
+        }
+    }
+
+    /// An ELF64 header with the given class, byte order, type and machine.
+    fn elf_header(class: u8, order: u8, kind: u16, machine: u16) -> Vec<u8> {
+        let mut header = vec![0_u8; 64];
+        header[..4].copy_from_slice(b"\x7fELF");
+        header[4] = class;
+        header[5] = order;
+        header[6] = 1;
+        header[0x10..0x12].copy_from_slice(&kind.to_le_bytes());
+        header[0x12..0x14].copy_from_slice(&machine.to_le_bytes());
+        header
+    }
+
+    /// A thin 64-bit Mach-O header, little-endian, with no load commands.
+    fn macho_header(cputype: u32, cpusubtype: u32) -> Vec<u8> {
+        let mut header = Vec::new();
+        for word in [0xfeed_facf_u32, cputype, cpusubtype, 2, 0, 0, 0, 0] {
+            header.extend_from_slice(&word.to_le_bytes());
+        }
+        header
+    }
+
+    /// A universal header (big-endian) with one entry per CPU type.
+    fn fat_header(cputypes: &[u32]) -> Vec<u8> {
+        let mut header = Vec::new();
+        header.extend_from_slice(&0xcafe_babe_u32.to_be_bytes());
+        header.extend_from_slice(&(cputypes.len() as u32).to_be_bytes());
+        for (index, cputype) in cputypes.iter().enumerate() {
+            let offset = 0x1000 * (index as u32 + 1);
+            for word in [*cputype, 3, offset, 0x1000, 12] {
+                header.extend_from_slice(&word.to_be_bytes());
+            }
+        }
+        header
+    }
+
+    /// A file whose magic a loader knows but whose header it refuses is
+    /// refused from its first bytes, with the words an upload of the whole
+    /// file gets: nothing past the first bytes is read or allocated.
+    #[test]
+    fn a_known_magic_with_a_refused_header_is_refused_from_its_first_bytes() {
+        const EM_X86_64: u16 = 62;
+        const EM_ARM: u16 = 40;
+        const ET_EXEC: u16 = 2;
+        const ET_REL: u16 = 1;
+        const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+        let mut macho32 = Vec::new();
+        for word in [0xfeed_face_u32, 7, 3, 2, 0, 0, 0] {
+            macho32.extend_from_slice(&word.to_le_bytes());
+        }
+        let cases = [
+            ("ELF32", elf_header(1, 1, ET_EXEC, EM_X86_64)),
+            ("big-endian ELF64", elf_header(2, 2, ET_EXEC, EM_X86_64)),
+            (
+                "ELF64 for another machine",
+                elf_header(2, 1, ET_EXEC, EM_ARM),
+            ),
+            ("ELF64 object file", elf_header(2, 1, ET_REL, EM_X86_64)),
+            ("32-bit Mach-O", macho32),
+            ("x86_64 Mach-O", macho_header(CPU_TYPE_X86_64, 3)),
+            (
+                "universal file with no arm64",
+                fat_header(&[CPU_TYPE_X86_64]),
+            ),
+            ("universal file with no entries", fat_header(&[])),
+        ];
+        for (kind, head) in cases {
+            let mut whole = head.clone();
+            whole.resize(1 << 20, 0);
+            let upload = ServedImage::from_bytes("x".to_string(), whole)
+                .err()
+                .unwrap_or_else(|| panic!("{kind}: an upload of it is refused"));
+            let mut reader = Headed {
+                head,
+                limit: PREFIX_BYTES,
+                read: 0,
+            };
+            match read_whole(&mut reader, MAX_OPEN_BYTES, |prefix| {
+                known_format(prefix, "x")
+            }) {
+                Err(OpenFailure::Format(error)) => {
+                    assert_eq!(error.code, upload.code, "{kind}");
+                    assert_eq!(error.message, upload.message, "{kind}");
+                }
+                other => panic!("{kind}: expected the loader's refusal, got {other:?}"),
+            }
+            assert_eq!(reader.read, PREFIX_BYTES, "{kind}");
+        }
+    }
+
+    /// A header the loader takes is not refused early: the rest is read.
+    #[test]
+    fn a_header_the_loader_takes_is_read_whole() {
+        const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+        let cases = [
+            elf_header(2, 1, 3, 62),
+            elf_header(2, 1, 2, 183),
+            macho_header(CPU_TYPE_ARM64, 0),
+            macho_header(CPU_TYPE_ARM64, 2),
+            fat_header(&[0x0100_0007, CPU_TYPE_ARM64]),
+        ];
+        for head in cases {
+            let mut whole = head.clone();
+            whole.resize(1 << 16, 0);
+            let len = whole.len() as u64;
+            let bytes = read_whole(whole.as_slice(), len, |prefix| known_format(prefix, "x"));
+            assert_eq!(bytes.expect("read"), whole, "{:x?}", &head[..8]);
+        }
+    }
+
     #[test]
     fn the_magic_of_a_binary_is_accepted_and_the_rest_is_read() {
         let mut elf = b"\x7fELF".to_vec();
