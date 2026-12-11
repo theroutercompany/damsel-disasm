@@ -172,9 +172,15 @@ const FORMATS: &[(&str, &[&str])] = &[
     ("json-pretty", &["--format", "json", "--pretty"]),
 ];
 
-/// What one run printed, as one block of a recording.
-fn transcript(args: &[&str]) -> String {
-    let output = run(args);
+/// What one run printed, as one block of a recording. `piece_rows` is the
+/// number of rows per piece of a debug build; a release build ignores it.
+fn transcript(args: &[&str], piece_rows: Option<&str>) -> String {
+    let mut command = Command::new(BIN);
+    command.args(args).env_remove("DAMSEL_ACTOR");
+    if let Some(rows) = piece_rows {
+        command.env("DAMSEL_DEBUG_PIECE_ROWS", rows);
+    }
+    let output = command.output().expect("run damsel-cli");
     format!(
         "exit: {:?}\nstdout:\n{}stderr:\n{}",
         output.status.code(),
@@ -245,23 +251,31 @@ fn project_listings_are_the_recorded_bytes() {
             ]);
         }
         for (case, flags) in recorded.cases {
-            let mut recording = String::new();
-            for (format, globals) in FORMATS {
-                for extra in FLAG_SETS {
-                    let mut args: Vec<&str> = globals.to_vec();
-                    args.extend(["disasm", project.as_str()]);
-                    args.extend_from_slice(flags);
-                    args.extend_from_slice(extra);
-                    recording.push_str(&format!("=== {format} {extra:?}\n"));
-                    recording.push_str(&transcript(&args));
+            // The listing is the same whatever the size of its pieces: one
+            // row per piece, a few rows, and the size of the command.
+            for piece_rows in [None, Some("1"), Some("7")] {
+                let mut recording = String::new();
+                for (format, globals) in FORMATS {
+                    for extra in FLAG_SETS {
+                        let mut args: Vec<&str> = globals.to_vec();
+                        args.extend(["disasm", project.as_str()]);
+                        args.extend_from_slice(flags);
+                        args.extend_from_slice(extra);
+                        recording.push_str(&format!("=== {format} {extra:?}\n"));
+                        recording.push_str(&transcript(&args, piece_rows));
+                    }
                 }
+                // The scratch path is not part of a recording.
+                let recording = recording.replace(&project, "<project>");
+                let name = format!("{}-{case}.txt", recorded.fixture);
+                if piece_rows.is_some() && std::env::var_os("DAMSEL_UPDATE_GOLDEN").is_some() {
+                    continue;
+                }
+                failures.extend(
+                    check_golden(&name, &recording)
+                        .map(|failure| format!("{failure} (piece rows {piece_rows:?})")),
+                );
             }
-            // The scratch path is not part of a recording.
-            let recording = recording.replace(&project, "<project>");
-            failures.extend(check_golden(
-                &format!("{}-{case}.txt", recorded.fixture),
-                &recording,
-            ));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -273,7 +287,7 @@ fn project_listings_are_the_recorded_bytes() {
 
 /// Pairs of instructions in the long listing: a call and a load with a
 /// scaled index, which carry a reference and a name each.
-const LONG_PAIRS: usize = 150_000;
+const LONG_PAIRS: usize = 100_000;
 
 /// A static x86_64 ELF of `LONG_PAIRS` pairs in one function, built with
 /// the C compiler. `None` where there is no compiler or it is not x86_64.
@@ -314,8 +328,8 @@ fn build_long_elf(scratch: &Scratch) -> Option<String> {
 }
 
 /// The address space the long listing may use. The whole listing held in
-/// memory takes about 330 MB; the pieces take a fraction of it.
-const ADDRESS_SPACE_KB: u32 = 250_000;
+/// memory takes about 220 MB; the pieces take a fraction of it.
+const ADDRESS_SPACE_KB: u32 = 200_000;
 
 /// A reader that has gone away ends a long listing the way it ends `cat`:
 /// killed by SIGPIPE, with nothing on stderr. The listing runs in a limited

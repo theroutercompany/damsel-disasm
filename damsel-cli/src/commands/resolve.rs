@@ -68,7 +68,7 @@ pub(crate) struct InspectArgs {
     pub(crate) limit: usize,
 }
 
-fn open(project: &Path) -> Result<(PathBuf, StoreHandle), CliRunError> {
+pub(crate) fn open(project: &Path) -> Result<(PathBuf, StoreHandle), CliRunError> {
     let project_dir = resolve_project_dir(project)?;
     let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
     let store = damsel_project::open_store(
@@ -83,7 +83,7 @@ fn open(project: &Path) -> Result<(PathBuf, StoreHandle), CliRunError> {
 /// The typed error of a failed resolution. `function` is true where the
 /// expression selects a function: a name that is not found is then
 /// `function_not_found`, as for every `--function` flag.
-fn resolve_error(error: ResolveError, function: bool) -> CliRunError {
+pub(crate) fn resolve_error(error: ResolveError, function: bool) -> CliRunError {
     match error {
         ResolveError::Invalid(message) => CliRunError::invalid_args(message),
         ResolveError::UnknownName { name, suggestions } => CliRunError {
