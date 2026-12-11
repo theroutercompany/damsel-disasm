@@ -102,6 +102,87 @@ fn another_loading_command_reports_the_skipped_table_on_stderr() {
     assert_eq!(err, "");
 }
 
+/// The run of a command that is expected to fail: stdout and stderr.
+fn run_failing(args: &[&str]) -> (String, String) {
+    let output = Command::cargo_bin("damsel-cli")
+        .expect("binary")
+        .args(args)
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    (
+        String::from_utf8(output.stdout).expect("utf8"),
+        String::from_utf8(output.stderr).expect("utf8"),
+    )
+}
+
+#[test]
+fn json_stderr_of_a_failing_command_is_one_json_value_with_the_diagnostics() {
+    let dir = tempfile_dir("json-error");
+    let path = with_broken_bind_stream(&dir);
+    let (_, err) = run_failing(&[
+        "--format",
+        "json",
+        "disasm",
+        path.to_str().unwrap(),
+        "--symbol",
+        "no_such_symbol_here",
+    ]);
+    let json: Value = serde_json::from_str(err.trim())
+        .unwrap_or_else(|e| panic!("stderr is not one JSON value ({e}): {err:?}"));
+    assert_eq!(json["command"], "error");
+    assert_eq!(json["data"]["code"], "symbol_not_found");
+    assert_eq!(json["data"]["diagnostics"][0]["table"], "bind");
+}
+
+#[test]
+fn json_stderr_of_a_succeeding_command_is_one_json_value_with_the_diagnostics() {
+    let dir = tempfile_dir("json-ok");
+    let path = with_broken_bind_stream(&dir);
+    let (_, err) = run(&["--format", "json", "sections", path.to_str().unwrap()]);
+    let json: Value = serde_json::from_str(err.trim())
+        .unwrap_or_else(|e| panic!("stderr is not one JSON value ({e}): {err:?}"));
+    assert_eq!(json["command"], "load_diagnostics");
+    assert_eq!(json["data"]["diagnostics"][0]["table"], "bind");
+}
+
+#[test]
+fn text_stderr_of_a_failing_command_has_the_warning_then_the_error() {
+    let dir = tempfile_dir("text-error");
+    let path = with_broken_bind_stream(&dir);
+    let (_, err) = run_failing(&[
+        "disasm",
+        path.to_str().unwrap(),
+        "--symbol",
+        "no_such_symbol_here",
+    ]);
+    let warning = err.find("warning: bind:").expect("warning line");
+    let error = err.find("error [symbol_not_found]").expect("error line");
+    assert!(warning < error, "{err:?}");
+}
+
+#[test]
+fn batch_reports_the_skipped_table_in_its_results() {
+    let dir = tempfile_dir("batch");
+    let path = with_broken_bind_stream(&dir);
+    let list = dir.join("list.txt");
+    std::fs::write(&list, format!("{}\n", path.display())).expect("list");
+    let out = dir.join("out");
+    Command::cargo_bin("damsel-cli")
+        .expect("binary")
+        .args(["batch", "--inputs"])
+        .arg(&list)
+        .arg("--out")
+        .arg(&out)
+        .assert()
+        .success();
+    let jsonl = std::fs::read_to_string(out.join("batch.jsonl")).expect("results");
+    let entry: Value = serde_json::from_str(jsonl.lines().next().expect("a line")).expect("json");
+    assert_eq!(entry["status"], "ok");
+    assert_eq!(entry["diagnostics"][0]["table"], "bind");
+}
+
 fn tempfile_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("damsel-load-diag-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
