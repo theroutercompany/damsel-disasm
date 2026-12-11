@@ -108,42 +108,80 @@ fn snapshot_of_this_process_lists_its_regions_and_a_parked_thread() {
     parked.join().expect("thread ends");
 }
 
+/// Threads that map and unmap memory in this process until the guard
+/// goes: stopped and joined when it drops, so that they end even when
+/// the test that holds it panics.
+struct MapChangers {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl MapChangers {
+    fn start(count: u64) -> Self {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        let stop = Arc::new(AtomicBool::new(false));
+        let threads = (0..count)
+            .map(|seed| {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    // Reservations over the largest size at which the
+                    // allocator keeps memory: each one is a mapping made
+                    // and each drop a mapping removed. The pages are
+                    // never touched. Where the address space is limited
+                    // or overcommit is strict a reservation can fail:
+                    // it is skipped, and the thread maps and unmaps
+                    // stacks only.
+                    let mut held: Vec<Vec<u8>> = Vec::new();
+                    let mut state = seed + 1;
+                    while !stop.load(Ordering::Relaxed) {
+                        state = state
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        let size = (33 << 20) + ((state >> 33) as usize % (16 << 20));
+                        let mut reservation = Vec::new();
+                        if reservation.try_reserve_exact(size).is_ok() {
+                            held.push(reservation);
+                        }
+                        if held.len() > 2 {
+                            let at = (state >> 20) as usize % held.len();
+                            held.swap_remove(at);
+                        }
+                        // A thread: a stack mapped, guarded and unmapped.
+                        let _ = std::thread::spawn(|| {}).join();
+                    }
+                })
+            })
+            .collect();
+        Self { stop, threads }
+    }
+}
+
+impl Drop for MapChangers {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for thread in self.threads.drain(..) {
+            // A changer that panicked is not worth a second panic here.
+            let _ = thread.join();
+        }
+    }
+}
+
 /// The kernel hands `/proc/<pid>/maps` out in pieces, and a process that
 /// maps and unmaps between two of them can print a line that begins
 /// inside the mapping printed before it. Threads of this process do that
 /// here while its map is read. The regions must still come out in order
 /// and apart: the address lookup searches them by start.
+///
+/// This test does not assert that the map changed under a read: that
+/// depends on timing and cannot be made to happen on demand. What
+/// guarantees the handling of such a map are the parser tests in
+/// `procfs_parsing.rs`, which feed `read_maps` the lines such a read
+/// gives. This one shows that real snapshots of a changing process keep
+/// the order.
 #[test]
 fn a_map_that_changes_while_it_is_read_stays_in_order() {
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let changers: Vec<_> = (0..4u64)
-        .map(|seed| {
-            let stop = Arc::clone(&stop);
-            std::thread::spawn(move || {
-                // Reservations too large for the allocator to keep: each
-                // one is a mapping made and each drop a mapping removed.
-                // The pages are never touched.
-                let mut held: Vec<Vec<u8>> = Vec::new();
-                let mut state = seed + 1;
-                while !stop.load(Ordering::Relaxed) {
-                    state = state
-                        .wrapping_mul(6364136223846793005)
-                        .wrapping_add(1442695040888963407);
-                    let size = (40 << 20) + ((state >> 33) as usize % (64 << 20));
-                    held.push(Vec::with_capacity(size));
-                    if held.len() > 4 {
-                        let at = (state >> 20) as usize % held.len();
-                        held.swap_remove(at);
-                    }
-                    // A thread: a stack mapped, guarded and unmapped.
-                    let _ = std::thread::spawn(|| {}).join();
-                }
-            })
-        })
-        .collect();
+    let changers = MapChangers::start(4);
 
     let pid = std::process::id();
     let mut out_of_order = Vec::new();
@@ -160,15 +198,32 @@ fn a_map_that_changes_while_it_is_read_stays_in_order() {
             ));
         }
     }
-    stop.store(true, Ordering::Relaxed);
-    for changer in changers {
-        changer.join().expect("changer ends");
-    }
+    drop(changers);
     assert!(
         out_of_order.is_empty(),
         "{} of 3000 snapshots had regions out of order, the first: {}",
         out_of_order.len(),
         out_of_order[0]
+    );
+}
+
+/// The changers end when the guard goes, which is also what a panic of
+/// the test that holds it does (the unwind drops it). A panic is not
+/// raised here: where address space is limited, the unwinder can fail
+/// to start while other tests hold it.
+#[test]
+fn the_map_changers_end_when_their_guard_is_dropped() {
+    let changers = MapChangers::start(2);
+    let stop = std::sync::Arc::clone(&changers.stop);
+    assert!(!stop.load(Ordering::Relaxed));
+    // The two threads and this clone hold the flag.
+    assert_eq!(std::sync::Arc::strong_count(&stop), 4);
+    drop(changers);
+    assert!(stop.load(Ordering::Relaxed));
+    assert_eq!(
+        std::sync::Arc::strong_count(&stop),
+        1,
+        "a changer still runs"
     );
 }
 
