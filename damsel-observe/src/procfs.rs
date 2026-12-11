@@ -217,21 +217,8 @@ pub fn read_maps(
         } else {
             parse_maps_line(text).map_err(|reason| error("maps", number, reason))?
         };
-        let mut took = Taken {
-            path_bytes: 0,
-            long,
-            over_budget: false,
-        };
-        if let Backing::File(path) = &region.backing {
-            took.path_bytes = path.len() as u64;
-            path_bytes = path_bytes.saturating_add(took.path_bytes);
-            if path_bytes > limits.path_bytes {
-                took.over_budget = true;
-                over_budget += 1;
-                region.backing = Backing::Named(PATH_LEFT_OUT.to_string());
-                region.deleted = false;
-            }
-        }
+        // What the line replaces gives back what it took first, so that
+        // the line is judged by the budget as it is then.
         if regions
             .last()
             .is_some_and(|last: &MemoryRegion| region.start < last.end)
@@ -252,6 +239,21 @@ pub fn read_maps(
             }
             if let Some(last) = regions.last_mut() {
                 last.end = last.end.min(region.start);
+            }
+        }
+        let mut took = Taken {
+            path_bytes: 0,
+            long,
+            over_budget: false,
+        };
+        if let Backing::File(path) = &region.backing {
+            took.path_bytes = path.len() as u64;
+            path_bytes = path_bytes.saturating_add(took.path_bytes);
+            if path_bytes > limits.path_bytes {
+                took.over_budget = true;
+                over_budget += 1;
+                region.backing = Backing::Named(PATH_LEFT_OUT.to_string());
+                region.deleted = false;
             }
         }
         regions.push(region);
