@@ -203,7 +203,7 @@ final class ReopenFileTests: XCTestCase {
     }
 
     @MainActor
-    func testReloadFileNeedsALocalFileAndNoRunningOperation() async throws {
+    func testReloadFileNeedsALocalFile() async throws {
         let client = ChangedFileClient()
         let store = WorkbenchStore(client: client)
         XCTAssertEqual(store.commandAvailability(for: .reloadFile).isEnabled, false)

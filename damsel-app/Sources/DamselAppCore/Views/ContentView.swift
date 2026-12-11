@@ -30,7 +30,8 @@ public struct ContentView: View {
             if let banner = store.bannerMessage {
                 BannerView(
                     message: banner,
-                    reopen: store.bannerOffersReopen ? reopenFile : nil
+                    reopen: store.bannerOffersReopen ? reopenFile : nil,
+                    reopenEnabled: !store.isBusy
                 ) {
                     store.clearBanner()
                 }
@@ -454,6 +455,8 @@ private struct BannerView: View {
     let message: String
     /// Opens the file again; set when the banner says the file changed.
     let reopen: (() -> Void)?
+    /// False while a Damsel operation runs, as for the Reload File command.
+    let reopenEnabled: Bool
     let dismiss: () -> Void
 
     var body: some View {
@@ -466,6 +469,7 @@ private struct BannerView: View {
             Spacer(minLength: 16)
             if let reopen {
                 Button("Reopen", action: reopen)
+                    .disabled(!reopenEnabled)
                     .help("Open the file again")
             }
             Button(action: dismiss) {

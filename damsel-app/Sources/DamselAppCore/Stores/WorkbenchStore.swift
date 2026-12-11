@@ -57,7 +57,9 @@ public final class WorkbenchStore: ObservableObject {
     @Published public private(set) var bannerMessage: String? {
         didSet {
             // The offer belongs to the message that was set with it.
-            bannerOffersReopen = false
+            if bannerOffersReopen {
+                bannerOffersReopen = false
+            }
         }
     }
     /// True while the banner says that the file changed on disk and
@@ -3340,8 +3342,9 @@ public final class WorkbenchStore: ObservableObject {
             toText: route.window.to ?? "",
             bytesText: route.window.bytes ?? ""
         )
-        if !decoded, disassemblyRequestID == decodesBefore + 1 {
+        if !decoded, disassemblyRequestID == decodesBefore + 1, !bannerOffersReopen {
             // The place is not in the new file: its first listing stays.
+            // A file_changed answer keeps its banner and offer.
             bannerMessage = nil
             statusText = resultSubtitle
         }
