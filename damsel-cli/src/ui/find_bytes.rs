@@ -247,9 +247,13 @@ pub(super) fn find(
         let first = match after {
             None => 0,
             Some(after) if after < section.address => 0,
-            Some(after) => match usize::try_from(after - section.address + 1) {
-                Ok(first) => first,
-                Err(_) => continue,
+            // Nothing follows the last address.
+            Some(after) => match (after - section.address)
+                .checked_add(1)
+                .and_then(|first| usize::try_from(first).ok())
+            {
+                Some(first) => first,
+                None => continue,
             },
         };
         let starts = (section.bytes.len() + 1).saturating_sub(pattern.len());
