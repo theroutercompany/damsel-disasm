@@ -6,6 +6,9 @@ typealias UploadProgressHandler = @Sendable (Int64, Int64) -> Void
 protocol WorkbenchAPIClient: AnyObject {
     func uploadImage(fileURL: URL) async throws -> ImageUploadResponse
     func uploadImage(fileURL: URL, onProgress: @escaping UploadProgressHandler) async throws -> ImageUploadResponse
+    /// Opens a local file by its path (`POST /api/images/open`, #482): the
+    /// server reads the file itself, so nothing is sent but the path.
+    func openImageByPath(fileURL: URL) async throws -> ImageUploadResponse
     func symbolSuggestions(imageId: String, query: String, limit: Int) async throws -> [String]
     func disassemble(imageId: String, request payload: DisasmAPIRequest) async throws -> DisassemblyResponse
     func decompile(imageId: String, request payload: DisasmAPIRequest) async throws -> PseudocodeResponse
@@ -46,6 +49,12 @@ extension WorkbenchAPIClient {
     /// A client that cannot report progress uploads without it.
     func uploadImage(fileURL: URL, onProgress: @escaping UploadProgressHandler) async throws -> ImageUploadResponse {
         try await uploadImage(fileURL: fileURL)
+    }
+
+    /// A client that cannot open by path answers as a server without the
+    /// route does, so `openLocalFile` falls back to the upload.
+    func openImageByPath(fileURL: URL) async throws -> ImageUploadResponse {
+        throw DamselClientError.httpStatus(404, nil)
     }
 
     /// Surface routes (plan feature 20b/c): test doubles and minimal
@@ -123,6 +132,54 @@ extension WorkbenchAPIClient {
     /// route above.
     func projectResolve(projectId: String, expr: String) async throws -> ProjectResolution {
         throw DamselClientError.invalidResponse
+    }
+}
+
+// MARK: - Open by path (#482)
+
+/// The body of `POST /api/images/open`.
+struct OpenImageByPathRequest: Encodable, Equatable {
+    let path: String
+}
+
+extension DamselClientError {
+    /// Whether the server answered as one without the open-by-path route:
+    /// 405, or 404 with no error body or one that is not `file_not_found`
+    /// (the route's own answer for a path with no file).
+    var isMissingOpenRoute: Bool {
+        guard case let .httpStatus(status, error) = self else {
+            return false
+        }
+        switch status {
+        case 405:
+            return true
+        case 404:
+            return error?.code != "file_not_found"
+        default:
+            return false
+        }
+    }
+}
+
+extension WorkbenchAPIClient {
+    /// Opens `url` by its path when it is a local file, and uploads it
+    /// when it is not or when the server has no open route (an older
+    /// server). Every other error is the caller's. `beforeUpload` runs
+    /// before an upload starts and may throw to refuse it.
+    func openLocalFile(
+        _ url: URL,
+        onProgress: @escaping UploadProgressHandler,
+        beforeUpload: @Sendable () async throws -> Void = {}
+    ) async throws -> ImageUploadResponse {
+        if url.isFileURL {
+            do {
+                return try await openImageByPath(fileURL: url)
+            } catch let error as DamselClientError where error.isMissingOpenRoute {
+                // Fall through to the upload.
+            }
+        }
+        try await beforeUpload()
+        return try await uploadImage(fileURL: url, onProgress: onProgress)
     }
 }
 
@@ -224,6 +281,16 @@ public final class DamselAPIClient {
             delegate: UploadProgressDelegate(onProgress: onProgress)
         )
         return try decodeResponse(data, response, as: ImageUploadResponse.self)
+    }
+
+    /// Posts the path of `fileURL` to the open route. The server is the
+    /// one the app started on this machine, so it can read the path.
+    public func openImageByPath(fileURL: URL) async throws -> ImageUploadResponse {
+        try await postJSON(
+            apiURL("api/images/open"),
+            body: OpenImageByPathRequest(path: fileURL.path),
+            as: ImageUploadResponse.self
+        )
     }
 
     public func decompile(

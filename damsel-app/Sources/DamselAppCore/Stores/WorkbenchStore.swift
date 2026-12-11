@@ -2764,7 +2764,7 @@ public final class WorkbenchStore: ObservableObject {
             // The checks read the disk, so they run off the main actor
             // (MAC-D24).
             let validationMessage = await Task.detached(priority: .userInitiated) {
-                LocalFileValidator.message(for: url)
+                LocalFileValidator.message(for: url, enforcesUploadLimit: false)
             }.value
             guard requestID == loadRequestID else {
                 // A newer load replaced this one while the checks ran.
@@ -2835,8 +2835,21 @@ public final class WorkbenchStore: ObservableObject {
                     self?.noteUploadProgress(operationID: busyID, sent: sent, total: total)
                 }
             }
+            // A local file is opened by its path, so the upload limit
+            // applies only when the file has to be uploaded (#482).
+            let checksUploadLimit = validatesLocalFiles
             let upload = try await cancellableRequest(busyID) {
-                try await uploadClient.uploadImage(fileURL: url, onProgress: onProgress)
+                try await uploadClient.openLocalFile(url, onProgress: onProgress) {
+                    guard checksUploadLimit else {
+                        return
+                    }
+                    let message = await Task.detached(priority: .userInitiated) {
+                        LocalFileValidator.uploadLimitMessage(for: url)
+                    }.value
+                    if let message {
+                        throw WorkbenchValidationError(message)
+                    }
+                }
             }
             guard requestID == loadRequestID else {
                 return
@@ -4715,8 +4728,10 @@ enum LocalFileValidator {
     /// the file. A larger file is refused before it is read.
     static let maxFileBytes: UInt64 = maxUploadBytes - 64 * 1024
 
-    /// The reason the file cannot be loaded, nil when it can.
-    static func message(for url: URL) -> String? {
+    /// The reason the file cannot be loaded, nil when it can. The upload
+    /// limit is left out when the file is opened by its path, which has
+    /// no such limit (#482); `uploadLimitMessage` checks it for an upload.
+    static func message(for url: URL, enforcesUploadLimit: Bool = true) -> String? {
         let path = url.path
         let fileManager = FileManager.default
         var isDirectory: ObjCBool = false
@@ -4734,9 +4749,8 @@ enum LocalFileValidator {
             if size.uint64Value == 0 {
                 return "Selected file is empty: \(url.lastPathComponent)"
             }
-            if size.uint64Value > maxFileBytes {
-                let limit = maxUploadBytes / (1024 * 1024)
-                return "Selected file is too large for the \(limit) MiB upload limit: \(url.lastPathComponent)"
+            if enforcesUploadLimit, let message = uploadLimitMessage(forSize: size.uint64Value, of: url) {
+                return message
             }
         }
         switch headerKind(of: url) {
@@ -4747,6 +4761,24 @@ enum LocalFileValidator {
         case .unsupported:
             return "Selected file is not a Mach-O, universal or ELF64 binary: \(url.lastPathComponent)"
         }
+    }
+
+    /// The reason the file is too large to upload, nil when it fits.
+    static func uploadLimitMessage(for url: URL) -> String? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attributes[.size] as? NSNumber
+        else {
+            return nil
+        }
+        return uploadLimitMessage(forSize: size.uint64Value, of: url)
+    }
+
+    private static func uploadLimitMessage(forSize size: UInt64, of url: URL) -> String? {
+        guard size > maxFileBytes else {
+            return nil
+        }
+        let limit = maxUploadBytes / (1024 * 1024)
+        return "Selected file is too large for the \(limit) MiB upload limit: \(url.lastPathComponent)"
     }
 
     /// The format the first bytes of the file name; `.unsupported` when
