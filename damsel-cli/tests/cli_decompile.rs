@@ -675,6 +675,53 @@ fn duplicate_elf_names_take_the_lowest_address() {
     assert_eq!(body_lines(&by_name), body_lines(&by_address));
 }
 
+// A defined ELF symbol may carry `|` in its name; the exact name selects it.
+#[test]
+fn elf_symbol_name_with_pipe_selects_the_function() {
+    let Some(binary) = build_pipe_named_elf() else {
+        eprintln!("skipping: no C compiler for an x86_64 ELF");
+        return;
+    };
+    let target = scratch_dir("pipe-name").file("pipe-named");
+    std::fs::copy(&binary, &target).expect("copy built ELF");
+    damsel().arg("analyze").arg(&target).assert().success();
+
+    let by_name = decompile_json(&target, &["--function", "weird|name"]);
+    let by_address = decompile_json(&target, &["--function", &format!("{PIPE_FN_ADDRESS:#x}")]);
+    assert!(!lines(&by_name).is_empty());
+    assert_eq!(body_lines(&by_name), body_lines(&by_address));
+}
+
+const PIPE_FN_ADDRESS: u64 = 0x401010;
+
+/// A static x86_64 ELF with `_start` at 0x401000 and a function
+/// symbol `weird|name` at `PIPE_FN_ADDRESS`; `None` without a C compiler.
+fn build_pipe_named_elf() -> Option<PathBuf> {
+    let dir = scratch_dir("pipe-build");
+    let asm = dir.join("pipe.s");
+    std::fs::write(
+        &asm,
+        ".text\n.globl _start\n.type _start,@function\n_start:\n\tret\n\t.size _start, .-_start\n\
+         .p2align 4\n.globl \"weird|name\"\n.type \"weird|name\",@function\n\"weird|name\":\n\
+         \tmov $7, %eax\n\tadd $5, %eax\n\tret\n\t.size \"weird|name\", .-\"weird|name\"\n",
+    )
+    .expect("write asm");
+    let out = dir.join("pipe-named");
+    let status = std::process::Command::new("cc")
+        .args(["-nostdlib", "-static", "-no-pie", "-Wl,-Ttext=0x401000", "-o"])
+        .arg(&out)
+        .arg(&asm)
+        .status()
+        .ok()?;
+    if !status.success() {
+        return None;
+    }
+    // Keep the built file past the scratch guard of this helper.
+    let kept = std::env::temp_dir().join(format!("damsel-pipe-named-{}", std::process::id()));
+    std::fs::copy(&out, &kept).ok()?;
+    Some(kept)
+}
+
 // ---------------------------------------------------------------------------
 // CLI-D46 (ELF): the window covers code after the first return
 // ---------------------------------------------------------------------------
