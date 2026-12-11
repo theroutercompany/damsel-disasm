@@ -20,6 +20,7 @@ if (inPage) {
       forgetStrings();
       forgetFunctions();
       forgetCalls();
+      forgetFindBytes();
       forgetImage();
       restorePlace().catch(() => forgetImage());
     }
@@ -225,6 +226,17 @@ const elements = !inPage ? {} : {
   stringsList: document.getElementById("strings-list"),
   stringsMore: document.getElementById("strings-more"),
   stringsFirst: document.getElementById("strings-first"),
+  findBytesButton: document.getElementById("find-bytes-button"),
+  findBytesPane: document.getElementById("find-bytes-pane"),
+  findBytesClose: document.getElementById("find-bytes-close"),
+  findBytesForm: document.getElementById("find-bytes-form"),
+  findBytesPattern: document.getElementById("find-bytes-pattern"),
+  findBytesSection: document.getElementById("find-bytes-section"),
+  findBytesHint: document.getElementById("find-bytes-hint"),
+  findBytesStatus: document.getElementById("find-bytes-status"),
+  findBytesMessage: document.getElementById("find-bytes-message"),
+  findBytesList: document.getElementById("find-bytes-list"),
+  findBytesMore: document.getElementById("find-bytes-more"),
   functionsButton: document.getElementById("functions-button"),
   functionsPane: document.getElementById("functions-pane"),
   functionsClose: document.getElementById("functions-close"),
@@ -235,6 +247,15 @@ const elements = !inPage ? {} : {
   functionsRetry: document.getElementById("functions-retry"),
   functionsList: document.getElementById("functions-list"),
   functionsSpace: document.getElementById("functions-space"),
+  importsButton: document.getElementById("imports-button"),
+  importsPane: document.getElementById("imports-pane"),
+  importsClose: document.getElementById("imports-close"),
+  importsFilter: document.getElementById("imports-filter"),
+  importsStatus: document.getElementById("imports-status"),
+  importsMessage: document.getElementById("imports-message"),
+  importsRetry: document.getElementById("imports-retry"),
+  importsList: document.getElementById("imports-list"),
+  importsSpace: document.getElementById("imports-space"),
   callsButton: document.getElementById("calls-button"),
   callsSection: document.getElementById("calls-section"),
   callsClose: document.getElementById("calls-close"),
@@ -461,6 +482,7 @@ function updateFileSummary() {
   elements.stringsButton.hidden = state.project === null;
   elements.functionsButton.hidden = state.project === null;
   elements.callsButton.hidden = state.project === null;
+  elements.importsButton.hidden = !state.imageId;
   syncMinimap();
   const label = elements.fileSummary.querySelector(".summary-label");
   const value = elements.fileSummary.querySelector(".summary-value");
@@ -829,7 +851,9 @@ function forgetImage() {
   resetPalette();
   closeXrefs();
   forgetFunctions();
+  forgetImports();
   forgetCalls();
+  forgetFindBytes();
   forgetGraph();
   previews.clear();
   hidePreview();
@@ -868,7 +892,9 @@ function adoptImage(image) {
   resetPalette();
   closeXrefs();
   forgetFunctions();
+  forgetImports();
   forgetCalls();
+  forgetFindBytes();
   forgetGraph();
   previews.clear();
   forgetMinimap();
@@ -4948,6 +4974,15 @@ const SHORTCUTS = [
     run: () => openXrefs(),
   },
   {
+    action: "find-bytes",
+    match: [{ key: "b" }],
+    title: "Find bytes in the image",
+    description:
+      "Show or hide the byte search: a hex pattern with ?? for any byte; in the list, Enter goes to a match",
+    available: needsImage,
+    run: () => toggleFindBytes(),
+  },
+  {
     action: "strings",
     match: [{ key: "s" }],
     title: "Show or hide the strings",
@@ -5081,6 +5116,15 @@ const SHORTCUTS = [
       "Show or hide the functions of the project (project only); in the list, the arrows, Page keys, Home and End move over all of them, Enter goes to a function and / filters by name",
     available: needsProject,
     run: () => toggleFunctions(),
+  },
+  {
+    action: "imports",
+    match: [{ key: "i" }],
+    title: "Show or hide the imports",
+    description:
+      "Show or hide the imports of the image; in the list, the arrows, Page keys, Home and End move over all of them, / filters by name, Enter lists the references to an import (project) or goes to its address, and Shift+Enter goes to its address",
+    available: needsImage,
+    run: () => toggleImports(),
   },
 ];
 
@@ -5498,7 +5542,9 @@ function installEventHandlers() {
   installNoteHandlers();
   installXrefHandlers();
   installStringsHandlers();
+  installFindBytesHandlers();
   installFunctionsHandlers();
+  installImportsHandlers();
   installCallsHandlers();
   installPaletteHandlers();
   elements.hexButton.addEventListener("click", toggleHex);
@@ -6896,6 +6942,8 @@ function toggleStrings() {
   }
   // One panel at a time over the inspector column.
   closeFunctions();
+  closeFindBytes();
+  closeImports();
   stringsBox.opener = document.activeElement;
   elements.stringsPane.hidden = false;
   elements.stringsButton.setAttribute("aria-pressed", "true");
@@ -7076,6 +7124,496 @@ function installStringsHandlers() {
   );
   window.addEventListener("resize", placeStrings);
   document.addEventListener("scroll", placeStrings, { capture: true, passive: true });
+}
+
+// --- Find bytes: a byte pattern with wildcards in the image (#494).
+
+// The matches asked of the server at a time; the route cuts a page at 1000.
+const FIND_BYTES_PAGE = 100;
+// The most bytes a pattern may have: the route's limit.
+const FIND_BYTES_MAX = 256;
+
+// Checks a pattern the way the route does, so that a typo is told before a
+// request: hex digit pairs and `??` (any byte), with whitespace between
+// bytes. `{ bytes, error }`: the count of bytes, and what is wrong with the
+// pattern or null. An empty pattern has no bytes and no error: there is
+// nothing to ask yet.
+function parseBytePattern(text) {
+  const groups = typeof text === "string" ? text.split(/[ \t\n\r\f]+/).filter((group) => group !== "") : [];
+  let bytes = 0;
+  let fixed = 0;
+  const bad = (error) => ({ bytes: 0, error });
+  for (const group of groups) {
+    if (group.length % 2 !== 0) {
+      return bad(`"${group}" has an odd number of digits; write each byte as two hex digits or ??.`);
+    }
+    for (let at = 0; at < group.length; at += 2) {
+      const pair = group.slice(at, at + 2);
+      if (pair === "??") {
+        bytes += 1;
+      } else if (/^[0-9a-f]{2}$/i.test(pair)) {
+        bytes += 1;
+        fixed += 1;
+      } else {
+        return bad(`"${pair}" is no byte; write two hex digits or ??.`);
+      }
+    }
+  }
+  if (bytes > FIND_BYTES_MAX) {
+    return bad(`The pattern has ${bytes} bytes; at most ${FIND_BYTES_MAX} are allowed.`);
+  }
+  if (bytes > 0 && fixed === 0) {
+    return bad("The pattern has no fixed byte; every byte is ??.");
+  }
+  return { bytes, error: null };
+}
+
+// The URL of one page of matches of `pattern` in the image: after the
+// address `after` (the `next` of the page before, or null for the first
+// page), in the section `section` (all sections when ""). What is no
+// address is not sent.
+function findBytesRequest(
+  imageId,
+  { pattern, section = "", after = null, limit = FIND_BYTES_PAGE },
+) {
+  const query = new URLSearchParams({ pattern: String(pattern), limit: String(limit) });
+  if (typeof section === "string" && section !== "") {
+    query.set("section", section);
+  }
+  const from = after === null ? null : normalAddress(after);
+  if (from !== null) {
+    query.set("after", from);
+  }
+  return `/api/images/${encodeURIComponent(imageId)}/find-bytes?${query}`;
+}
+
+// A page of the find-bytes route as the panel keeps it: `{ matches,
+// truncated, next, scanned, stopped }`, each match `{ address, section,
+// function }` with the address as "0x..." in lower case and `function` null
+// or `{ name, address }`. A page that says it goes on but names no place to
+// continue from is taken as the last one. Entries the page cannot use are
+// left out; an answer of another form is null.
+function findBytesPage(answer) {
+  if (answer === null || typeof answer !== "object" || !Array.isArray(answer.matches)) {
+    return null;
+  }
+  const matches = [];
+  const seen = new Set();
+  for (const entry of answer.matches) {
+    const address = normalAddress(entry?.address);
+    // A row has the id of its address: one row for each address.
+    if (address === null || seen.has(address)) {
+      continue;
+    }
+    seen.add(address);
+    const start = normalAddress(entry.function?.address);
+    const name = entry.function?.name;
+    matches.push({
+      address,
+      section: typeof entry.section === "string" ? entry.section : "",
+      function:
+        start !== null && typeof name === "string" && name !== "" ? { name, address: start } : null,
+    });
+  }
+  const next = answer.truncated === true ? normalAddress(answer.next) : null;
+  return {
+    matches,
+    truncated: next !== null,
+    next,
+    scanned: Number.isSafeInteger(answer.scanned) ? answer.scanned : null,
+    stopped: typeof answer.stopped === "string" ? answer.stopped : null,
+  };
+}
+
+// Where a match is, as the function it is in and the offset in it
+// (`_main+0x14`), or "" where the image knows no function there.
+function findBytesWhere(match) {
+  const found = match?.function;
+  if (!found) {
+    return "";
+  }
+  const offset = BigInt(match.address) - BigInt(found.address);
+  return offset > 0n ? `${found.name}+0x${offset.toString(16)}` : found.name;
+}
+
+// The line over the list. A search the server cut short because it had
+// looked at as much as one request may is not an answer that there is no
+// more, and the line says so.
+function findBytesStatus({ shown, truncated, stopped }) {
+  const matches = `${shown} ${shown === 1 ? "match" : "matches"}`;
+  if (!truncated) {
+    return shown === 0 ? "No match." : `${matches}.`;
+  }
+  if (stopped === "scan_limit") {
+    return shown === 0
+      ? "No match in the part searched. The server stops a search after a set amount of work; More goes on."
+      : `${matches} in the part searched. More may follow.`;
+  }
+  return `${matches} so far. More may follow.`;
+}
+
+// The panel as the page has it. `rows` are the matches held; `query` the
+// search they answer (a later edit of the text box is a new search only
+// when Find runs), `next` the address the next page starts after, null on
+// the last page. `controller` is the request in flight, aborted when a new
+// search starts or the panel closes, because the server answers one request
+// at a time.
+const findBytesBox = {
+  controller: null,
+  loading: false,
+  image: null,
+  query: null,
+  rows: [],
+  next: null,
+  truncated: false,
+  stopped: null,
+  selected: null,
+  message: "",
+  opener: null,
+};
+
+function findBytesOpen() {
+  return !elements.findBytesPane.hidden;
+}
+
+function findBytesRows() {
+  return [...elements.findBytesList.querySelectorAll(".find-row")];
+}
+
+function selectedFindIndex() {
+  return findBytesBox.rows.findIndex((row) => row.address === findBytesBox.selected);
+}
+
+// The sections of the loaded image in the picker, the choice kept when the
+// section is still there.
+function populateFindBytesSections() {
+  const chosen = elements.findBytesSection.value;
+  const options = [new Option("All sections", "")];
+  for (const section of state.sections) {
+    options.push(new Option(section.name, section.name));
+  }
+  elements.findBytesSection.replaceChildren(...options);
+  elements.findBytesSection.value = state.sections.some((section) => section.name === chosen)
+    ? chosen
+    : "";
+}
+
+// The status line, the message, the button and the list again. The rows
+// are the binary's: written as text, never as markup.
+function renderFindBytes() {
+  elements.findBytesStatus.textContent = findBytesBox.loading
+    ? "Searching…"
+    : findBytesBox.query === null
+      ? ""
+      : findBytesStatus({
+          shown: findBytesBox.rows.length,
+          truncated: findBytesBox.truncated,
+          stopped: findBytesBox.stopped,
+        });
+  elements.findBytesMessage.textContent = findBytesBox.message;
+  elements.findBytesMessage.hidden = findBytesBox.message === "";
+  elements.findBytesMore.hidden = !findBytesBox.truncated;
+  elements.findBytesMore.disabled = findBytesBox.loading;
+  elements.findBytesList.replaceChildren(
+    ...findBytesBox.rows.map((match) => {
+      const row = document.createElement("li");
+      row.className = "find-row";
+      row.id = `find-${match.address}`;
+      row.dataset.address = match.address;
+      row.setAttribute("role", "option");
+      row.setAttribute("aria-selected", String(match.address === findBytesBox.selected));
+      const address = document.createElement("span");
+      address.className = "mono find-address";
+      address.textContent = shownAddress(match.address);
+      const where = document.createElement("span");
+      where.className = "mono find-where";
+      where.textContent = findBytesWhere(match);
+      const section = document.createElement("span");
+      section.className = "find-section";
+      section.textContent = match.section;
+      row.append(address, where, section);
+      return row;
+    }),
+  );
+  if (selectedFindIndex() >= 0) {
+    elements.findBytesList.setAttribute("aria-activedescendant", `find-${findBytesBox.selected}`);
+  } else {
+    elements.findBytesList.removeAttribute("aria-activedescendant");
+  }
+}
+
+// Stops the request in flight, if any. The browser drops it; the server may
+// finish it, but a stale search holds nothing else up.
+function abortFindBytes() {
+  findBytesBox.controller?.abort();
+  findBytesBox.controller = null;
+  findBytesBox.loading = false;
+}
+
+// A search: `fresh` starts one from the text box and the section picker,
+// else the next page of the one held. A search that starts aborts the one
+// before; an answer that is not of the newest search is dropped.
+async function runFindBytes({ fresh = false } = {}) {
+  if (!state.imageId) {
+    return;
+  }
+  if (!fresh && (findBytesBox.loading || !findBytesBox.truncated || findBytesBox.query === null)) {
+    return;
+  }
+  let query = findBytesBox.query;
+  if (fresh) {
+    const pattern = elements.findBytesPattern.value.trim();
+    const checked = parseBytePattern(pattern);
+    abortFindBytes();
+    if (checked.error !== null || checked.bytes === 0) {
+      Object.assign(findBytesBox, {
+        query: null,
+        rows: [],
+        next: null,
+        truncated: false,
+        stopped: null,
+        selected: null,
+        message: checked.error ?? "Type a pattern: hex bytes, with ?? for any byte.",
+      });
+      renderFindBytes();
+      return;
+    }
+    query = { pattern, section: elements.findBytesSection.value };
+    Object.assign(findBytesBox, {
+      image: state.imageId,
+      query,
+      rows: [],
+      next: null,
+      truncated: false,
+      stopped: null,
+      selected: null,
+    });
+    elements.findBytesList.scrollTop = 0;
+  }
+  const image = state.imageId;
+  const controller = new AbortController();
+  findBytesBox.controller?.abort();
+  findBytesBox.controller = controller;
+  findBytesBox.loading = true;
+  findBytesBox.message = "";
+  renderFindBytes();
+  let page = null;
+  let failure = "The server could not be reached.";
+  try {
+    const response = await apiFetch(
+      findBytesRequest(image, { ...query, after: fresh ? null : findBytesBox.next }),
+      { signal: controller.signal },
+    );
+    if (response.ok) {
+      page = findBytesPage(await response.json());
+      failure = "The server did not answer with matches.";
+    } else {
+      failure = await refusal(response);
+    }
+  } catch (error) {
+    if (controller.signal.aborted) {
+      return;
+    }
+  }
+  if (findBytesBox.controller !== controller || findBytesBox.image !== image) {
+    return;
+  }
+  findBytesBox.controller = null;
+  findBytesBox.loading = false;
+  if (page === null) {
+    findBytesBox.message = `The search failed. ${failure}`;
+    renderFindBytes();
+    return;
+  }
+  const held = new Set(findBytesBox.rows.map((row) => row.address));
+  findBytesBox.rows = [...findBytesBox.rows, ...page.matches.filter((row) => !held.has(row.address))];
+  findBytesBox.next = page.next;
+  findBytesBox.truncated = page.truncated;
+  findBytesBox.stopped = page.stopped;
+  renderFindBytes();
+  if (fresh && findBytesBox.rows.length > 0) {
+    selectFind(0, { scroll: false });
+  }
+}
+
+// Chooses held row `index`: marks it and brings it into view.
+function selectFind(index, { scroll = true } = {}) {
+  const match = findBytesBox.rows[index];
+  if (!match) {
+    return;
+  }
+  findBytesBox.selected = match.address;
+  for (const row of findBytesRows()) {
+    row.setAttribute("aria-selected", String(row.dataset.address === match.address));
+  }
+  elements.findBytesList.setAttribute("aria-activedescendant", `find-${match.address}`);
+  const row = document.getElementById(`find-${match.address}`);
+  if (row && scroll) {
+    revealInList(elements.findBytesList, row);
+  }
+}
+
+// Enter or a click: the listing goes to the match.
+function openFind(index) {
+  const match = findBytesBox.rows[index];
+  if (!match || !state.imageId) {
+    return;
+  }
+  selectFind(index);
+  showAddress(match.address);
+}
+
+function placeFindBytes() {
+  placeOverInspector(elements.findBytesPane);
+}
+
+// `b` or the Find bytes button: shows the panel, or hides it.
+function toggleFindBytes() {
+  if (findBytesOpen()) {
+    closeFindBytes();
+    return;
+  }
+  if (!state.imageId) {
+    setBanner("Load a binary to search its bytes.", "info");
+    return;
+  }
+  // One panel at a time over the inspector column.
+  closeStrings();
+  closeFunctions();
+  closeImports();
+  findBytesBox.opener = document.activeElement;
+  elements.findBytesPane.hidden = false;
+  elements.findBytesButton.setAttribute("aria-pressed", "true");
+  elements.body.dataset.findBytes = "on";
+  populateFindBytesSections();
+  placeFindBytes();
+  renderFindBytes();
+  elements.findBytesPattern.focus({ preventScroll: true });
+  if (window.matchMedia("(max-width: 80rem)").matches) {
+    // On a narrow window the panel is in the page flow, below the listing.
+    elements.findBytesPane.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function closeFindBytes() {
+  // A search still on its way is for a panel that is gone.
+  abortFindBytes();
+  if (!findBytesOpen()) {
+    return;
+  }
+  const inside = elements.findBytesPane.contains(document.activeElement);
+  elements.findBytesPane.hidden = true;
+  elements.findBytesButton.setAttribute("aria-pressed", "false");
+  delete elements.body.dataset.findBytes;
+  const opener = findBytesBox.opener;
+  findBytesBox.opener = null;
+  if (!inside) {
+    return;
+  }
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus({ preventScroll: true });
+  } else {
+    document.activeElement.blur();
+  }
+}
+
+// What Escape does with the focus in the panel: closes it. Returns false
+// when the focus is elsewhere.
+function escapeInFindBytes() {
+  if (!findBytesOpen() || !elements.findBytesPane.contains(document.activeElement)) {
+    return false;
+  }
+  closeFindBytes();
+  return true;
+}
+
+// The image the page shows changed: what the panel holds is of another.
+function forgetFindBytes() {
+  closeFindBytes();
+  Object.assign(findBytesBox, {
+    image: null,
+    query: null,
+    rows: [],
+    next: null,
+    truncated: false,
+    stopped: null,
+    selected: null,
+    message: "",
+  });
+  elements.findBytesPattern.value = "";
+  populateFindBytesSections();
+  renderFindBytes();
+}
+
+function installFindBytesHandlers() {
+  elements.findBytesButton.addEventListener("click", toggleFindBytes);
+  elements.findBytesClose.addEventListener("click", closeFindBytes);
+  elements.findBytesForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    runFindBytes({ fresh: true });
+  });
+  elements.findBytesPattern.addEventListener("input", () => {
+    // A typo is told while typing; a pattern that is fine says nothing.
+    const checked = parseBytePattern(elements.findBytesPattern.value);
+    elements.findBytesHint.textContent =
+      checked.error ??
+      (checked.bytes > 0
+        ? `${checked.bytes} ${checked.bytes === 1 ? "byte" : "bytes"}.`
+        : "Hex bytes, ?? matches any byte.");
+  });
+  elements.findBytesPattern.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" && findBytesBox.rows.length > 0) {
+      event.preventDefault();
+      if (selectedFindIndex() < 0) {
+        selectFind(0);
+      }
+      elements.findBytesList.focus();
+    }
+  });
+  elements.findBytesMore.addEventListener("click", () => runFindBytes());
+  elements.findBytesList.addEventListener("click", (event) => {
+    const row = event.target.closest(".find-row");
+    const index = row
+      ? findBytesBox.rows.findIndex((match) => match.address === row.dataset.address)
+      : -1;
+    if (index >= 0) {
+      openFind(index);
+    }
+  });
+  elements.findBytesList.addEventListener("keydown", (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+    const at = selectedFindIndex();
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (at >= 0) {
+        openFind(at);
+      }
+      return;
+    }
+    if (event.key === " ") {
+      // Space is the list's: it never toggles the listing's bookmark.
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (event.key === "/") {
+      event.preventDefault();
+      event.stopPropagation();
+      elements.findBytesPattern.focus();
+      elements.findBytesPattern.select();
+      return;
+    }
+    const step = stringsStep(findBytesBox.rows.length, at, event.key, 10);
+    if (step === null) {
+      return;
+    }
+    event.preventDefault();
+    selectFind(step);
+  });
+  window.addEventListener("resize", placeFindBytes);
+  document.addEventListener("scroll", placeFindBytes, { capture: true, passive: true });
 }
 
 // --- The functions of the bound project (WEB-F06).
@@ -7989,6 +8527,8 @@ function toggleFunctions() {
   }
   // One panel at a time over the inspector column.
   closeStrings();
+  closeFindBytes();
+  closeImports();
   functionsBox.opener = document.activeElement;
   elements.functionsPane.hidden = false;
   elements.functionsButton.setAttribute("aria-pressed", "true");
@@ -8154,6 +8694,537 @@ function installFunctionsHandlers() {
     (event) => {
       if (event.target !== elements.functionsList) {
         placeFunctions();
+      }
+    },
+    { capture: true, passive: true },
+  );
+}
+
+// --- The imports of the image (#493).
+
+// The imports asked of the server at a time; the route cuts a page at 1000.
+const IMPORTS_PAGE = 100;
+const IMPORTS_MAX_PAGE = 1000;
+
+// The URL of one page of the imports route: the imports of image `imageId`
+// whose name contains `filter`, `limit` of them from row `offset`. A value
+// the route would refuse is not sent.
+function importsRequest(imageId, { filter = "", offset = 0, limit = IMPORTS_PAGE } = {}) {
+  const rows = Number.isSafeInteger(limit) ? Math.min(Math.max(limit, 1), IMPORTS_MAX_PAGE) : IMPORTS_PAGE;
+  const from = Number.isSafeInteger(offset) && offset > 0 ? offset : 0;
+  const query = new URLSearchParams({ limit: String(rows), offset: String(from) });
+  if (typeof filter === "string" && filter !== "") {
+    query.set("q", filter);
+  }
+  return `/api/images/${encodeURIComponent(imageId)}/imports?${query}`;
+}
+
+// A page of the imports route as the list holds it, like a page of the
+// functions: `{ rows, next, total, sort }`, each row `{ name, library,
+// address, lazy, weak }` with what the image does not say as null. The pages
+// are read by position, so `next` is null. Entries without a name are left
+// out; an address that is no "0x.." text is none. Null for an answer of
+// another form.
+function importsPage(answer) {
+  if (
+    answer === null ||
+    typeof answer !== "object" ||
+    !Array.isArray(answer.imports) ||
+    !Number.isSafeInteger(answer.total) ||
+    answer.total < 0
+  ) {
+    return null;
+  }
+  const rows = [];
+  for (const entry of answer.imports) {
+    if (entry === null || typeof entry !== "object" || typeof entry.name !== "string" || entry.name === "") {
+      continue;
+    }
+    rows.push({
+      name: entry.name,
+      library: typeof entry.library === "string" && entry.library !== "" ? entry.library : null,
+      address:
+        typeof entry.address === "string" && /^0x[0-9a-f]+$/i.test(entry.address)
+          ? normalAddress(entry.address)
+          : null,
+      lazy: typeof entry.lazy === "boolean" ? entry.lazy : null,
+      weak: typeof entry.weak === "boolean" ? entry.weak : null,
+    });
+  }
+  return { rows, next: null, total: answer.total, sort: null };
+}
+
+// What a row shows, as text: the address (empty where the image has none),
+// the name with the characters that would hide or reorder text escaped (it
+// is the binary's own text), the file name of the library, and the flags.
+function importRowParts(row) {
+  const library = typeof row.library === "string" ? row.library : "";
+  const flags = [];
+  if (row.lazy === true) {
+    flags.push("lazy");
+  }
+  if (row.weak === true) {
+    flags.push("weak");
+  }
+  const name = stringDisplay(row.name) ?? "";
+  return {
+    address: row.address ?? "",
+    name,
+    library: stringDisplay(library.slice(library.lastIndexOf("/") + 1)) ?? "",
+    flags,
+    title: [row.address ?? "", name, stringDisplay(library) ?? "", ...flags].filter(Boolean).join(" "),
+  };
+}
+
+// The line over the list.
+function importsCountText({ total = null, filter = "", loading = false } = {}) {
+  if (!Number.isSafeInteger(total) || total < 0) {
+    return loading ? "Reading the imports…" : "";
+  }
+  const count = String(total).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  if (filter !== "") {
+    return total === 0 ? "No import matches" : `${count} match`;
+  }
+  if (total === 0) {
+    return "The image has no imports.";
+  }
+  return `${count} ${total === 1 ? "import" : "imports"}`;
+}
+
+// What Enter or a click on a row does: "references" lists the references to
+// the import's address in the project, "goto" goes there in the listing (the
+// only thing to do without a project, and what Shift does), "none" when the
+// image gives the import no address.
+function importOpenAction({ address = null, project = false, shift = false } = {}) {
+  if (address === null || address === undefined || address === "") {
+    return "none";
+  }
+  return project && !shift ? "references" : "goto";
+}
+
+// The list as the page has it, of the image `image`.
+const importsBox = {
+  list: createFunctionList(),
+  image: null,
+  active: null,
+  timer: null,
+  frame: 0,
+  opener: null,
+  requests: new Map(),
+  settleTimer: null,
+  watcher: null,
+};
+importsBox.fetcher = createFunctionFetcher(importsBox.list);
+
+function abortImportRequests() {
+  for (const controller of importsBox.requests.values()) {
+    controller?.abort();
+  }
+  importsBox.requests.clear();
+  clearTimeout(importsBox.settleTimer);
+  importsBox.settleTimer = null;
+}
+
+function importsOpen() {
+  return !elements.importsPane.hidden;
+}
+
+function importsRowsInView() {
+  return Math.max(Math.floor(elements.importsList.clientHeight / FUNCTIONS_ROW_HEIGHT) - 1, 1);
+}
+
+function importsView() {
+  return {
+    scrollTop: elements.importsList.scrollTop,
+    viewport: elements.importsList.clientHeight,
+    total: importsBox.list.total,
+  };
+}
+
+// One row of the list; the binary's text goes in as text nodes.
+function importRowNode(index, row, top, rowState = row === null ? "loading" : "loaded") {
+  const node = document.createElement("div");
+  node.className = "functions-row";
+  node.id = `import-${index}`;
+  node.dataset.index = String(index);
+  node.style.top = `${top}px`;
+  node.setAttribute("role", "option");
+  node.setAttribute("aria-posinset", String(index + 1));
+  node.setAttribute("aria-setsize", String(importsBox.list.total));
+  node.setAttribute("aria-selected", String(index === importsBox.active));
+  const address = document.createElement("span");
+  address.className = "mono functions-address";
+  const name = document.createElement("span");
+  name.className = "functions-name";
+  const library = document.createElement("span");
+  library.className = "imports-library";
+  if (row === null && rowState === "failed") {
+    node.classList.add("is-failed");
+    name.textContent = "Could not be read";
+  } else if (row === null) {
+    node.classList.add("is-pending");
+    node.setAttribute("aria-busy", "true");
+    name.textContent = "…";
+  } else {
+    const parts = importRowParts(row);
+    address.textContent = parts.address;
+    name.textContent = parts.name;
+    library.textContent = [parts.library, ...parts.flags].filter(Boolean).join(" · ");
+    node.title = parts.title;
+  }
+  node.append(address, name, library);
+  return node;
+}
+
+function renderImports({ immediate = false } = {}) {
+  const list = importsBox.list;
+  if (importsBox.active !== null && list.total !== null && importsBox.active >= list.total) {
+    importsBox.active = null;
+  }
+  const found = functionsWindow({ ...importsView() });
+  elements.importsSpace.style.height = `${found.height}px`;
+  const rows = [];
+  for (let index = found.first; index < found.last; index += 1) {
+    rows.push(
+      importRowNode(
+        index,
+        list.row(index),
+        found.top + (index - found.first) * FUNCTIONS_ROW_HEIGHT,
+        list.rowState(index),
+      ),
+    );
+  }
+  elements.importsSpace.replaceChildren(...rows);
+  const shown = importsBox.active !== null && document.getElementById(`import-${importsBox.active}`);
+  if (shown) {
+    elements.importsList.setAttribute("aria-activedescendant", `import-${importsBox.active}`);
+  } else if (elements.importsList.hasAttribute("aria-activedescendant")) {
+    elements.importsList.removeAttribute("aria-activedescendant");
+  }
+  setTextIfChanged(
+    elements.importsStatus,
+    importsCountText({
+      total: list.total,
+      filter: list.filter,
+      loading: importsBox.image !== null && !list.failed,
+    }),
+  );
+  const message = list.failed ? `The imports could not be read. ${list.failure}`.trim() : "";
+  setTextIfChanged(elements.importsMessage, message);
+  if (elements.importsMessage.hidden !== (message === "")) {
+    elements.importsMessage.hidden = message === "";
+  }
+  if (elements.importsRetry.hidden === list.failed) {
+    elements.importsRetry.hidden = !list.failed;
+  }
+  loadImports(found.first, found.last, immediate);
+}
+
+function scheduleImports() {
+  if (importsBox.frame !== 0) {
+    return;
+  }
+  importsBox.frame = window.requestAnimationFrame(() => {
+    importsBox.frame = 0;
+    if (importsOpen()) {
+      renderImports();
+    }
+  });
+}
+
+// Reads the pages the rows `first` up to `last` need, as the fetcher says;
+// the requests for pages the view has left are given up. The server is
+// asked a few pages at a time: it answers one request at a time.
+function loadImports(first, last, immediate = false) {
+  clearTimeout(importsBox.settleTimer);
+  importsBox.settleTimer = null;
+  if (importsBox.image === null) {
+    return;
+  }
+  const list = importsBox.list;
+  const { filter } = list;
+  const image = importsBox.image;
+  const seen = importsBox.fetcher.look({ first, last, now: performance.now(), immediate });
+  for (const ticket of seen.abort) {
+    importsBox.requests.get(ticket)?.abort();
+    importsBox.requests.delete(ticket);
+  }
+  for (const ticket of seen.send) {
+    readImportPage(ticket, image, filter);
+  }
+  if (seen.wait !== null) {
+    importsBox.settleTimer = window.setTimeout(() => {
+      importsBox.settleTimer = null;
+      if (importsOpen()) {
+        renderImports();
+      }
+    }, seen.wait);
+  }
+}
+
+async function readImportPage(ticket, image, filter) {
+  const list = importsBox.list;
+  const controller = typeof AbortController === "undefined" ? null : new AbortController();
+  importsBox.requests.set(ticket, controller);
+  let page = null;
+  let failure = "The server could not be reached.";
+  try {
+    const response = await apiFetch(
+      importsRequest(image, { filter, offset: ticket.page * list.size, limit: list.size }),
+      controller ? { signal: controller.signal } : {},
+    );
+    if (response.ok) {
+      failure = "The server did not answer with imports.";
+      page = importsPage(await response.json());
+    } else {
+      failure = await refusal(response);
+    }
+  } catch (error) {
+    // The message says so.
+  }
+  importsBox.requests.delete(ticket);
+  // Given up, or of a listing that is no more: nothing to show for it.
+  if (list.take(ticket, page, page === null ? failure : "") === "stale") {
+    return;
+  }
+  if (importsOpen()) {
+    renderImports();
+  }
+}
+
+// Starts the listing again with the filter of the box: the first page is
+// read, the list is at its top and no row is chosen. What is on its way for
+// the listing before is given up.
+function restartImports() {
+  abortImportRequests();
+  clearTimeout(importsBox.timer);
+  importsBox.timer = null;
+  importsBox.list.reset({ filter: elements.importsFilter.value.trim() });
+  importsBox.active = null;
+  importsBox.image = state.imageId;
+  elements.importsList.scrollTop = 0;
+  renderImports({ immediate: true });
+}
+
+function selectImport(index, { reveal = true } = {}) {
+  const total = importsBox.list.total;
+  if (!Number.isSafeInteger(total) || index < 0 || index >= total) {
+    return;
+  }
+  importsBox.active = index;
+  const scrollTop = reveal ? functionsScrollFor(index, importsView()) : null;
+  if (scrollTop !== null) {
+    elements.importsList.scrollTop = scrollTop;
+  }
+  renderImports({ immediate: true });
+}
+
+// Enter or a click: the references to the import's address in the project,
+// or the listing at that address (Shift always goes there).
+function openImport(index, { shift = false } = {}) {
+  const row = importsBox.list.row(index);
+  if (row === null) {
+    return;
+  }
+  selectImport(index);
+  const action = importOpenAction({ address: row.address, project: projectShown(), shift });
+  if (action === "none") {
+    setBanner(`The image gives ${stringDisplay(row.name)} no address to go to.`, "info");
+  } else if (action === "goto") {
+    showAddress(row.address);
+  } else {
+    if (!xrefsOpen()) {
+      xrefBox.opener = elements.importsList;
+    }
+    readXrefs({ address: row.address, label: stringDisplay(row.name) ?? "" }, null);
+  }
+}
+
+function firstImportInView() {
+  const found = functionsWindow({ ...importsView() });
+  const view = importsView();
+  return Math.min(
+    Math.max(Math.floor(found.first + (view.scrollTop - found.top) / FUNCTIONS_ROW_HEIGHT), 0),
+    Math.max((importsBox.list.total ?? 1) - 1, 0),
+  );
+}
+
+function placeImports() {
+  placeOverInspector(elements.importsPane);
+}
+
+// `i` or the Imports button: shows the panel, or hides it.
+function toggleImports() {
+  if (importsOpen()) {
+    closeImports();
+    return;
+  }
+  if (!state.imageId) {
+    setBanner("Load a binary first.", "info");
+    return;
+  }
+  // One panel at a time over the inspector column.
+  closeStrings();
+  closeFunctions();
+  closeFindBytes();
+  importsBox.opener = document.activeElement;
+  elements.importsPane.hidden = false;
+  elements.importsButton.setAttribute("aria-pressed", "true");
+  placeImports();
+  if (importsBox.image !== state.imageId) {
+    restartImports();
+  } else {
+    renderImports();
+  }
+  elements.importsList.focus({ preventScroll: true });
+  if (window.matchMedia("(max-width: 80rem)").matches) {
+    elements.importsPane.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function closeImports() {
+  if (!importsOpen()) {
+    return;
+  }
+  const inside = elements.importsPane.contains(document.activeElement);
+  elements.importsPane.hidden = true;
+  elements.importsButton.setAttribute("aria-pressed", "false");
+  const opener = importsBox.opener;
+  importsBox.opener = null;
+  if (!inside) {
+    return;
+  }
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus({ preventScroll: true });
+  } else {
+    document.activeElement.blur();
+  }
+}
+
+// What Escape does with the focus in the panel: clears a filter with text in
+// it, else closes the panel. False when the focus is elsewhere.
+function escapeInImports() {
+  if (!importsOpen() || !elements.importsPane.contains(document.activeElement)) {
+    return false;
+  }
+  if (document.activeElement === elements.importsFilter && elements.importsFilter.value !== "") {
+    elements.importsFilter.value = "";
+    restartImports();
+    return true;
+  }
+  closeImports();
+  return true;
+}
+
+// The file of the page changed: what the list holds is of another. The panel
+// closes, what is on its way is given up, the rows go, and the filter is the
+// one a new list starts with.
+function forgetImports() {
+  closeImports();
+  abortImportRequests();
+  clearTimeout(importsBox.timer);
+  importsBox.timer = null;
+  importsBox.list.reset();
+  Object.assign(importsBox, { image: null, active: null });
+  elements.importsFilter.value = "";
+  elements.importsSpace.replaceChildren();
+  elements.importsSpace.style.height = "0px";
+  elements.importsList.scrollTop = 0;
+  elements.importsList.removeAttribute("aria-activedescendant");
+  elements.importsStatus.textContent = "";
+  elements.importsMessage.textContent = "";
+  elements.importsMessage.hidden = true;
+  elements.importsRetry.hidden = true;
+}
+
+function installImportsHandlers() {
+  elements.importsButton.addEventListener("click", toggleImports);
+  elements.importsClose.addEventListener("click", closeImports);
+  elements.importsRetry.addEventListener("click", () => {
+    importsBox.list.retry();
+    renderImports({ immediate: true });
+  });
+  // The server is asked once no key has come for a moment; a newer filter
+  // drops what an older one is waiting for.
+  elements.importsFilter.addEventListener("input", () => {
+    clearTimeout(importsBox.timer);
+    importsBox.timer = window.setTimeout(restartImports, FUNCTIONS_FILTER_DELAY);
+  });
+  elements.importsFilter.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      restartImports();
+      elements.importsList.focus();
+    } else if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (importsBox.timer !== null) {
+        restartImports();
+      }
+      elements.importsList.focus();
+    }
+  });
+  elements.importsList.addEventListener("scroll", scheduleImports, { passive: true });
+  elements.importsList.addEventListener("click", (event) => {
+    const node = event.target instanceof Element ? event.target.closest(".functions-row") : null;
+    if (node) {
+      openImport(Number(node.dataset.index), { shift: event.shiftKey });
+    }
+  });
+  elements.importsList.addEventListener("keydown", (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+    const total = importsBox.list.total;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (importsBox.active !== null) {
+        openImport(importsBox.active, { shift: event.shiftKey });
+      }
+      return;
+    }
+    if (event.key === " ") {
+      // Space is the list's: it never toggles the listing's bookmark.
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (event.key === "/") {
+      event.preventDefault();
+      event.stopPropagation();
+      elements.importsFilter.focus();
+      elements.importsFilter.select();
+      return;
+    }
+    if (!Number.isSafeInteger(total)) {
+      return;
+    }
+    const relative = ["ArrowDown", "ArrowUp", "PageDown", "PageUp"].includes(event.key);
+    if (relative && importsBox.active === null) {
+      event.preventDefault();
+      selectImport(firstImportInView());
+      return;
+    }
+    const step = stringsStep(total, importsBox.active, event.key, importsRowsInView());
+    if (step === null) {
+      return;
+    }
+    event.preventDefault();
+    selectImport(step);
+  });
+  if (typeof ResizeObserver !== "undefined") {
+    importsBox.watcher = new ResizeObserver(() => {
+      if (importsOpen()) {
+        renderImports();
+      }
+    });
+    importsBox.watcher.observe(elements.importsList);
+  }
+  window.addEventListener("resize", placeImports);
+  document.addEventListener(
+    "scroll",
+    (event) => {
+      if (event.target !== elements.importsList) {
+        placeImports();
       }
     },
     { capture: true, passive: true },
@@ -11357,11 +12428,22 @@ function cancelLayers() {
   const strings = escapeClosesReferences(busy) && escapeInStrings();
   // The same for the calls panel; else the references close first, then
   // the calls.
-  const functions = !strings && escapeClosesReferences(busy) && escapeInFunctions();
-  const calls = !strings && !functions && escapeClosesReferences(busy) && escapeInCalls();
+  const found = !strings && escapeClosesReferences(busy) && escapeInFindBytes();
+  const functions = !strings && !found && escapeClosesReferences(busy) && escapeInFunctions();
+  const imports =
+    !strings && !found && !functions && escapeClosesReferences(busy) && escapeInImports();
+  const calls =
+    !strings &&
+    !found &&
+    !functions &&
+    !imports &&
+    escapeClosesReferences(busy) &&
+    escapeInCalls();
   const alone =
     !strings &&
+    !found &&
     !functions &&
+    !imports &&
     !calls &&
     escapeClosesReferences({ ...busy, typing: isTextEntry(document.activeElement) });
   elements.shortcutOverlay.hidden = true;
@@ -11506,6 +12588,8 @@ async function restorePlace() {
     if (launch === sessionToken) {
       state.project = project;
       forgetFunctions();
+      forgetFindBytes();
+      forgetImports();
       updateFileSummary();
       refreshNotes();
       resetPalette();
@@ -11514,6 +12598,8 @@ async function restorePlace() {
   }
   state.project = project;
   forgetFunctions();
+  forgetFindBytes();
+  forgetImports();
   resetPalette();
   state.notes = new Map();
   // The notes arrive on their own; the listing is drawn again with them.
@@ -13111,6 +14197,13 @@ export {
   filterStrings,
   stringDisplay,
   stringsHeld,
+  FIND_BYTES_PAGE,
+  FIND_BYTES_MAX,
+  parseBytePattern,
+  findBytesRequest,
+  findBytesPage,
+  findBytesStatus,
+  findBytesWhere,
   stringsPage,
   stringsRequest,
   stringsStatus,
@@ -13125,6 +14218,12 @@ export {
   setTextIfChanged,
   functionRowParts,
   functionsCountText,
+  IMPORTS_PAGE,
+  importOpenAction,
+  importRowParts,
+  importsCountText,
+  importsPage,
+  importsRequest,
   functionsPage,
   functionsRequest,
   functionsScrollFor,

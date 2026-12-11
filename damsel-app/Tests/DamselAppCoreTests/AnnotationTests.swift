@@ -1389,7 +1389,8 @@ final class AnnotationTests: XCTestCase {
         }
 
         XCTAssertEqual(found("rename function"), [.renameFunction])
-        XCTAssertEqual(found("function"), [.renameFunction])
+        // The Next and Previous Function commands have the word too.
+        XCTAssertEqual(found("function"), [.nextFunction, .previousFunction, .renameFunction])
         XCTAssertEqual(found("comment"), [.editFunctionComment])
         XCTAssertEqual(found("edit comment"), [.editFunctionComment])
         XCTAssertEqual(found("undo"), [.undoAnnotation])
@@ -1400,7 +1401,7 @@ final class AnnotationTests: XCTestCase {
         // Return on the word of a command runs it.
         for (query, command) in [
             ("comment", DamselCommandID.editFunctionComment),
-            ("function", .renameFunction),
+            ("rename function", .renameFunction),
             ("undo", .undoAnnotation),
             ("redo", .redoAnnotation),
         ] {
