@@ -478,18 +478,22 @@ mod bounded_maps {
 
     #[test]
     fn the_path_budget_comes_back_when_a_region_is_dropped() {
-        // Two paths of 500 bytes fill the budget of 1000. A line that
-        // begins before both replaces them; the path after it fits.
-        let path = format!("/work/{}", "x".repeat(494));
-        let text = format!(
-            "{}{}{}{}",
-            span_of(0x5000, 0x6000, &path),
-            span_of(0x7000, 0x8000, &path),
-            span_of(0x1000, 0x9000, "/s"),
-            span_of(0xa000, 0xb000, &path),
-        );
+        // Five paths of 200 bytes fill the budget of 1000. A line that
+        // begins before all of them replaces them; the path after it
+        // fits.
+        let path = format!("/work/{}", "x".repeat(194));
+        let mut text = String::new();
+        for index in 0..5u64 {
+            text.push_str(&span_of(
+                0x5000 + 0x2000 * index,
+                0x6000 + 0x2000 * index,
+                &path,
+            ));
+        }
+        text.push_str(&span_of(0x1000, 0x4f000, "/s"));
+        text.push_str(&span_of(0x50000, 0x51000, &path));
         let read = read_maps(text.as_bytes(), limits()).expect("reads");
-        assert_eq!(spans(&read), [(0x1000, 0x9000), (0xa000, 0xb000)]);
+        assert_eq!(spans(&read), [(0x1000, 0x4f000), (0x50000, 0x51000)]);
         assert_eq!(read.regions[1].backing, Backing::File(path));
         assert_eq!(read.notes.len(), 1, "{:?}", read.notes);
     }
@@ -497,18 +501,21 @@ mod bounded_maps {
     #[test]
     fn long_lines_and_paths_over_the_budget_that_were_dropped_are_not_counted() {
         let long = format!("/work/{}", "d/".repeat(5000));
-        let path = format!("/work/{}", "x".repeat(594));
-        // A long line and two paths over the budget (600 + 600 > 1000),
-        // all replaced by the line that begins before them.
-        let text = format!(
-            "{}{}{}{}",
-            span_of(0x5000, 0x6000, &long),
-            span_of(0x7000, 0x8000, &path),
-            span_of(0x9000, 0xa000, &path),
-            span_of(0x1000, 0xb000, "/s"),
-        );
+        let path = format!("/work/{}", "x".repeat(194));
+        // A long line and six paths of 200 bytes, one of them over the
+        // budget of 1000, all replaced by the line that begins before
+        // them.
+        let mut text = span_of(0x5000, 0x6000, &long);
+        for index in 0..6u64 {
+            text.push_str(&span_of(
+                0x7000 + 0x2000 * index,
+                0x8000 + 0x2000 * index,
+                &path,
+            ));
+        }
+        text.push_str(&span_of(0x1000, 0x20000, "/s"));
         let read = read_maps(text.as_bytes(), limits()).expect("reads");
-        assert_eq!(spans(&read), [(0x1000, 0xb000)]);
+        assert_eq!(spans(&read), [(0x1000, 0x20000)]);
         assert_eq!(read.notes.len(), 1, "{:?}", read.notes);
         assert!(
             read.notes[0].contains("changed while it was read"),
