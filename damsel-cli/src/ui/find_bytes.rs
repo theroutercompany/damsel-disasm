@@ -5,7 +5,8 @@
 //! A pattern is hex bytes with optional spaces between them and `??` for
 //! any byte (`48 8b ?? 24 ?? c3`), 1 to 256 bytes with at least one fixed
 //! byte. The server answers one request at a time, so the work of a request
-//! is bounded: at most [`MAX_SCAN_BYTES`] start positions are tried, and an
+//! is bounded: at most about [`MAX_SCAN_WORK`] units, where a start position
+//! tried costs one unit and a candidate costs the bytes compared on top. An
 //! answer that stops early says so (`truncated`, `stopped`) and gives the
 //! `next` address to continue after.
 
@@ -18,8 +19,10 @@ use std::collections::HashMap;
 
 /// The most bytes of a pattern.
 const MAX_PATTERN_BYTES: usize = 256;
-/// The most start positions one request tries.
-const MAX_SCAN_BYTES: u64 = 256 << 20;
+/// The most work one request does, in units of one byte looked at or
+/// compared. A request may pass it by the compares of one candidate (at most
+/// [`MAX_PATTERN_BYTES`]).
+const MAX_SCAN_WORK: u64 = 256 << 20;
 /// Matches in a page when the request names no `limit`, and the most it may
 /// name.
 const DEFAULT_LIMIT: usize = 100;
@@ -84,19 +87,24 @@ impl Pattern {
         self.bytes.len()
     }
 
-    /// Does the pattern match `hay` from its start? `hay` is at least as
-    /// long as the pattern.
-    fn matches_at(&self, hay: &[u8]) -> bool {
-        self.bytes
-            .iter()
-            .zip(hay)
-            .all(|(want, have)| want.is_none_or(|want| want == *have))
+    /// Does the pattern match `hay` from its start, and how many bytes were
+    /// compared to tell. `hay` is at least as long as the pattern.
+    fn matches_at(&self, hay: &[u8]) -> (bool, u64) {
+        for (index, (want, have)) in self.bytes.iter().zip(hay).enumerate() {
+            if want.is_some_and(|want| want != *have) {
+                return (false, index as u64 + 1);
+            }
+        }
+        (true, self.bytes.len() as u64)
     }
 
     /// The starts in `from..to` where the pattern matches `hay`, in order,
-    /// given to `found`; the scan ends when `found` answers false. `to` is
-    /// cut to the last start that leaves room for the whole pattern. The
-    /// answer is the first start not tried.
+    /// given to `found`; the scan ends when `found` answers false or when
+    /// `budget` units of work are done. `to` is cut to the last start that
+    /// leaves room for the whole pattern. The answer is the first start not
+    /// tried and the work done: one unit for each start passed over and the
+    /// bytes compared at each candidate. The last candidate may take the work
+    /// past `budget`, by at most the length of the pattern.
     ///
     /// The scan runs over the first byte of the longest fixed run, then
     /// checks the rest of the run and of the pattern at each hit.
@@ -105,10 +113,11 @@ impl Pattern {
         hay: &[u8],
         from: usize,
         to: usize,
+        budget: u64,
         mut found: impl FnMut(usize) -> bool,
-    ) -> usize {
+    ) -> (usize, u64) {
         let Some(room) = hay.len().checked_sub(self.len() - 1) else {
-            return to.max(from);
+            return (to.max(from), 0);
         };
         let to = to.min(room);
         let (offset, run) = self.anchor;
@@ -118,24 +127,40 @@ impl Pattern {
             .map(|byte| byte.expect("the anchor is fixed"))
             .collect();
         let mut start = from;
-        while start < to {
-            // The anchor of a match that starts in `start..to` lies in
-            // `start + offset..to + offset`.
-            let window = &hay[start + offset..to + offset];
+        let mut work = 0u64;
+        while start < to && work < budget {
+            // The anchor of a match that starts in `start..end` lies in
+            // `start + offset..end + offset`.
+            let end =
+                to.min(start.saturating_add(usize::try_from(budget - work).unwrap_or(usize::MAX)));
+            let window = &hay[start + offset..end + offset];
             let Some(hit) = window.iter().position(|byte| *byte == first) else {
-                return to;
+                work += (end - start) as u64;
+                start = end;
+                continue;
             };
             let at = start + hit;
+            work += hit as u64 + 1;
             let anchor_end = at + offset + run;
-            if hay[at + offset..anchor_end] == run_bytes[..]
-                && self.matches_at(&hay[at..at + self.len()])
-                && !found(at)
-            {
-                return at + 1;
+            let ran = hay[at + offset..anchor_end]
+                .iter()
+                .zip(&run_bytes)
+                .take_while(|(have, want)| have == want)
+                .count();
+            let matched = if ran == run {
+                let (matched, compared) = self.matches_at(&hay[at..at + self.len()]);
+                work += compared;
+                matched
+            } else {
+                work += ran as u64 + 1;
+                false
+            };
+            if matched && !found(at) {
+                return (at + 1, work);
             }
             start = at + 1;
         }
-        to.max(from)
+        (start.max(from), work)
     }
 }
 
@@ -198,14 +223,15 @@ pub(super) struct Found {
     pub(super) stopped: Option<Stop>,
     /// Continue after this address; set when `stopped` is.
     pub(super) next: Option<u64>,
-    /// The start positions tried.
+    /// The work done, in units of one start position passed or byte
+    /// compared.
     pub(super) scanned: u64,
 }
 
-/// Find `pattern` in `sections`, which are in address order, from the first
-/// address after `after`: at most `limit` matches and `budget` start
-/// positions. A match lies in one section: a match across the end of one
-/// is no match.
+/// Find `pattern` in `sections`, which are in address order and do not
+/// overlap, from the first address after `after`: at most `limit` matches and
+/// about `budget` units of work (see [`Pattern::scan`]). A match lies in one
+/// section: a match across the end of one is no match.
 pub(super) fn find(
     sections: &[SearchSection<'_>],
     pattern: &Pattern,
@@ -214,7 +240,9 @@ pub(super) fn find(
     budget: u64,
 ) -> Found {
     let mut matches: Vec<(usize, u64)> = Vec::new();
-    let mut scanned = 0u64;
+    let mut work = 0u64;
+    // The address of the last start position tried.
+    let mut last_tried: Option<u64> = None;
     for (index, section) in sections.iter().enumerate() {
         let first = match after {
             None => 0,
@@ -228,15 +256,21 @@ pub(super) fn find(
         if first >= starts {
             continue;
         }
-        let allowed = budget - scanned;
-        let capped = usize::try_from(allowed).unwrap_or(usize::MAX);
-        let to = starts.min(first.saturating_add(capped));
+        if work >= budget {
+            return Found {
+                matches,
+                stopped: Some(Stop::ScanLimit),
+                next: last_tried.or(after),
+                scanned: work,
+            };
+        }
         let mut full = false;
-        let reached = pattern.scan(section.bytes, first, to, |start| {
+        let (reached, spent) = pattern.scan(section.bytes, first, starts, budget - work, |start| {
             matches.push((index, section.address + start as u64));
             full = matches.len() > limit;
             !full
         });
+        work += spent;
         if full {
             // The match past the page is only the proof that more follow.
             matches.pop();
@@ -245,16 +279,18 @@ pub(super) fn find(
                 matches,
                 stopped: Some(Stop::Limit),
                 next: Some(last),
-                scanned: scanned + (reached - first) as u64,
+                scanned: work,
             };
         }
-        scanned += (reached - first) as u64;
-        if reached < starts && scanned >= budget {
+        if reached > first {
+            last_tried = Some(section.address + reached as u64 - 1);
+        }
+        if reached < starts {
             return Found {
                 matches,
                 stopped: Some(Stop::ScanLimit),
-                next: Some((section.address + reached as u64).saturating_sub(1)),
-                scanned,
+                next: last_tried.or(after),
+                scanned: work,
             };
         }
     }
@@ -262,8 +298,52 @@ pub(super) fn find(
         matches,
         stopped: None,
         next: None,
-        scanned,
+        scanned: work,
     }
+}
+
+/// A part of a section that no section before it holds: `(index of the
+/// section, address, size)`.
+type Piece = (usize, u64, usize);
+
+/// The parts of `sections` (`(name, address, size)`, in the order the image
+/// resolves an address: the first one that holds it answers) in address
+/// order, so that each address is in one part. A section that overlaps an
+/// earlier one keeps only what the earlier ones do not hold, which may be
+/// several parts.
+fn disjoint_pieces(sections: &[(String, u64, usize)]) -> Vec<Piece> {
+    // The ranges taken so far, by start; they do not overlap.
+    let mut taken: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    let mut pieces = Vec::new();
+    for (index, (_, address, size)) in sections.iter().enumerate() {
+        let end = address.saturating_add(*size as u64);
+        let mut at = *address;
+        // A range that starts before `at` may reach into the section.
+        if let Some((_, taken_end)) = taken.range(..=at).next_back() {
+            at = at.max(*taken_end);
+        }
+        if at >= end {
+            continue;
+        }
+        let mut free = Vec::new();
+        for (start, stop) in taken.range(at..end) {
+            if *start > at {
+                free.push((at, *start));
+            }
+            at = at.max(*stop);
+        }
+        if at < end {
+            free.push((at, end));
+        }
+        for (from, to) in free {
+            if from < to {
+                pieces.push((index, from, (to - from) as usize));
+                taken.insert(from, to);
+            }
+        }
+    }
+    pieces.sort_by_key(|(_, address, _)| *address);
+    pieces
 }
 
 /// The function that holds `address` where `starts` (see
@@ -280,16 +360,13 @@ fn function_of<'a>(
     covers.then(|| &starts[below - 1])
 }
 
-/// The sections of the image that have bytes, in address order.
-fn search_sections(image: &ServedImage, only: Option<&str>) -> Vec<(String, u64, usize)> {
-    let mut sections: Vec<_> = image
+/// The sections of the image in the order the image resolves an address.
+fn image_sections(image: &ServedImage) -> Vec<(String, u64, usize)> {
+    image
         .section_ranges()
         .into_iter()
-        .filter(|(name, _)| only.is_none_or(|only| only == name))
         .map(|(name, range)| (name, range.start, (range.end - range.start) as usize))
-        .collect();
-    sections.sort_by_key(|(_, address, _)| *address);
-    sections
+        .collect()
 }
 
 /// GET /api/images/{id}/find-bytes?pattern=..&section=..&after=0x..&limit=N
@@ -309,7 +386,7 @@ fn search_sections(image: &ServedImage, only: Option<&str>) -> Vec<(String, u64,
 ///
 /// `truncated` says that the search ended before the end of the image:
 /// `stopped` is `limit` (the page is full) or `scan_limit` (the request
-/// tried as many start positions as one request may, so a page with few
+/// did as much work as one request may, so a page with few
 /// matches, or none, is not the whole answer), and `next` is the address to
 /// give as `after` for the rest. Matches are in address order and a match
 /// lies in one section.
@@ -343,25 +420,30 @@ pub(super) async fn image_find_bytes(
     };
     let stored = lookup_image(&state, &image_id)?;
     let image = &*stored.image;
-    let only = query.get("section").map(String::as_str);
-    let listed = search_sections(image, only);
+    // An empty `section` names none: all sections are searched.
+    let only = query
+        .get("section")
+        .map(String::as_str)
+        .filter(|name| !name.is_empty());
+    let listed = image_sections(image);
     if let Some(name) = only
-        && listed.is_empty()
+        && !listed.iter().any(|(listed, _, _)| listed == name)
     {
         return Err(ApiError::not_found(
             "section_not_found",
             format!("the image has no section named `{name}`"),
         ));
     }
-    let sections: Vec<SearchSection<'_>> = listed
-        .iter()
-        .map(|(name, address, size)| SearchSection {
-            name,
-            address: *address,
-            bytes: image.bytes_at(*address, *size),
+    let sections: Vec<SearchSection<'_>> = disjoint_pieces(&listed)
+        .into_iter()
+        .filter(|(index, _, _)| only.is_none_or(|only| only == listed[*index].0))
+        .map(|(index, address, size)| SearchSection {
+            name: &listed[index].0,
+            address,
+            bytes: image.bytes_at(address, size),
         })
         .collect();
-    let found = find(&sections, &pattern, after, limit, MAX_SCAN_BYTES);
+    let found = find(&sections, &pattern, after, limit, MAX_SCAN_WORK);
     let starts = if found.matches.is_empty() {
         Vec::new()
     } else {
@@ -626,10 +708,11 @@ mod tests {
     fn the_scan_bound_at_the_end_of_the_image_is_no_truncation() {
         let bytes = [0u8; 10];
         let sections = [section(".a", 0x1000, &bytes)];
-        let found = find(&sections, &pattern("00 00"), None, 100, 9);
-        assert_eq!(found.scanned, 9);
+        // Each start costs one unit to pass and one to compare.
+        let found = find(&sections, &pattern("00"), None, 100, 20);
+        assert_eq!(found.scanned, 20);
         assert_eq!(found.stopped, None);
-        assert_eq!(found.matches.len(), 9);
+        assert_eq!(found.matches.len(), 10);
     }
 
     #[test]
@@ -700,5 +783,41 @@ mod tests {
         }
         assert_eq!(paged, [0x1000 + at as u64]);
         assert!(requests > 3);
+    }
+
+    #[test]
+    fn overlapping_sections_are_cut_into_disjoint_pieces_in_address_order() {
+        let list = |ranges: &[(u64, usize)]| -> Vec<(String, u64, usize)> {
+            ranges
+                .iter()
+                .enumerate()
+                .map(|(index, (address, size))| (format!("s{index}"), *address, *size))
+                .collect()
+        };
+        // The first section answers for the overlap.
+        assert_eq!(
+            disjoint_pieces(&list(&[(0x1000, 0x40), (0x1020, 0x40)])),
+            [(0, 0x1000, 0x40), (1, 0x1040, 0x20)]
+        );
+        // The later one in the list is lower: it keeps what lies below.
+        assert_eq!(
+            disjoint_pieces(&list(&[(0x1020, 0x40), (0x1000, 0x40)])),
+            [(1, 0x1000, 0x20), (0, 0x1020, 0x40)]
+        );
+        // One that encloses an earlier one keeps both sides.
+        assert_eq!(
+            disjoint_pieces(&list(&[(0x1010, 0x10), (0x1000, 0x40)])),
+            [(1, 0x1000, 0x10), (0, 0x1010, 0x10), (1, 0x1020, 0x20)]
+        );
+        // The same address twice and a section inside another are no part.
+        assert_eq!(
+            disjoint_pieces(&list(&[(0x1000, 0x40), (0x1000, 0x40), (0x1010, 8)])),
+            [(0, 0x1000, 0x40)]
+        );
+        // Sections that only touch stay whole.
+        assert_eq!(
+            disjoint_pieces(&list(&[(0x1000, 0x10), (0x1010, 0x10)])),
+            [(0, 0x1000, 0x10), (1, 0x1010, 0x10)]
+        );
     }
 }

@@ -7116,7 +7116,7 @@ const FIND_BYTES_MAX = 256;
 // pattern or null. An empty pattern has no bytes and no error: there is
 // nothing to ask yet.
 function parseBytePattern(text) {
-  const groups = typeof text === "string" ? text.split(/\s+/).filter((group) => group !== "") : [];
+  const groups = typeof text === "string" ? text.split(/[ \t\n\r\f]+/).filter((group) => group !== "") : [];
   let bytes = 0;
   let fixed = 0;
   const bad = (error) => ({ bytes: 0, error });
@@ -7175,11 +7175,14 @@ function findBytesPage(answer) {
     return null;
   }
   const matches = [];
+  const seen = new Set();
   for (const entry of answer.matches) {
     const address = normalAddress(entry?.address);
-    if (address === null) {
+    // A row has the id of its address: one row for each address.
+    if (address === null || seen.has(address)) {
       continue;
     }
+    seen.add(address);
     const start = normalAddress(entry.function?.address);
     const name = entry.function?.name;
     matches.push({
@@ -7220,7 +7223,7 @@ function findBytesStatus({ shown, truncated, stopped }) {
   }
   if (stopped === "scan_limit") {
     return shown === 0
-      ? "No match in the part searched. The server stops a search after a set number of bytes; More goes on."
+      ? "No match in the part searched. The server stops a search after a set amount of work; More goes on."
       : `${matches} in the part searched. More may follow.`;
   }
   return `${matches} so far. More may follow.`;
@@ -7399,7 +7402,8 @@ async function runFindBytes({ fresh = false } = {}) {
     renderFindBytes();
     return;
   }
-  findBytesBox.rows = [...findBytesBox.rows, ...page.matches];
+  const held = new Set(findBytesBox.rows.map((row) => row.address));
+  findBytesBox.rows = [...findBytesBox.rows, ...page.matches.filter((row) => !held.has(row.address))];
   findBytesBox.next = page.next;
   findBytesBox.truncated = page.truncated;
   findBytesBox.stopped = page.stopped;
