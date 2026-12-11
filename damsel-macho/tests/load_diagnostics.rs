@@ -268,3 +268,61 @@ fn a_dysymtab_range_outside_the_symbol_table_does_not_spin_the_load() {
         }
     }
 }
+
+const LC_SYMTAB: u32 = 0x02;
+
+fn table_names(image: &damsel_core::BinaryImage) -> Vec<&'static str> {
+    image
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| diagnostic.table.as_str())
+        .collect()
+}
+
+/// The file offset of `n_desc` of the first undefined symbol, read from the
+/// symbol table and dysymtab commands of the file.
+fn first_undefined_n_desc(bytes: &[u8]) -> usize {
+    let symoff = word(bytes, command(bytes, &[LC_SYMTAB]) + 8) as usize;
+    let first = word(bytes, dysymtab_field(bytes, 4)) as usize;
+    assert!(word(bytes, dysymtab_field(bytes, 5)) > 0);
+    symoff + first * 16 + 6
+}
+
+#[test]
+fn an_undefined_range_past_the_symbol_table_is_named_as_the_import_table() {
+    let reference = good("import-lazy");
+    let mut bytes = fixture("import-lazy");
+    let at = dysymtab_field(&bytes, 5);
+    put(&mut bytes, at, 0xFFFF_FFFF);
+    let image = load_bounded(bytes).expect("the image loads");
+    // The bind streams were read; the fault is in the dysymtab range, so
+    // no bind table is blamed for it.
+    assert_eq!(table_names(&image), vec!["imports"]);
+    assert_still_usable(&reference, &image);
+}
+
+#[test]
+fn a_bad_library_ordinal_is_named_as_the_import_table() {
+    let reference = good("import-lazy");
+    let mut bytes = fixture("import-lazy");
+    let at = first_undefined_n_desc(&bytes);
+    // Library ordinal 0x7f, far past the linked libraries.
+    bytes[at..at + 2].copy_from_slice(&0x7f00u16.to_le_bytes());
+    let image = load_bounded(bytes).expect("the image loads");
+    assert_eq!(table_names(&image), vec!["imports"]);
+    assert_still_usable(&reference, &image);
+}
+
+#[test]
+fn a_bad_import_table_is_reported_next_to_a_bad_bind_stream() {
+    let mut bytes = fixture("import-lazy");
+    let at = first_undefined_n_desc(&bytes);
+    bytes[at..at + 2].copy_from_slice(&0x7f00u16.to_le_bytes());
+    let size = dyld_info_field(&bytes, 3);
+    let len = bytes.len() as u32;
+    put(&mut bytes, size, len);
+    let image = load_bounded(bytes).expect("the image loads");
+    let names = table_names(&image);
+    assert!(names.contains(&"bind"), "{names:?}");
+    assert!(names.contains(&"imports"), "{names:?}");
+}
