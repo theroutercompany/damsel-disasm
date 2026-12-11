@@ -248,12 +248,45 @@ impl Pages {
         }
         if meter.runs_left == 0 {
             self.all = true;
+            meter.runs_given_up += 1;
             meter.runs_left += self.runs.len();
             self.runs.clear();
             return;
         }
         meter.runs_left -= 1;
         self.runs.insert(start, end);
+    }
+
+    /// Whether a page of `[from, to)` is in both this and `other`. A
+    /// run of this that is visited costs one unit of work; when the work
+    /// is out the answer is yes, which errs toward an alarm.
+    fn meets(&self, other: &Pages, from: u64, to: u64, meter: &mut Meter) -> bool {
+        if from >= to {
+            return false;
+        }
+        if self.all {
+            return other.touches(from, to);
+        }
+        if other.all {
+            return self.touches(from, to);
+        }
+        let first = self
+            .runs
+            .range(..=from)
+            .next_back()
+            .map_or(from, |(start, _)| *start);
+        for (start, end) in self.runs.range(first..to) {
+            if *end <= from {
+                continue;
+            }
+            if !meter.work(1) {
+                return true;
+            }
+            if other.touches((*start).max(from), (*end).min(to)) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Add what of `[from, to)` this holds to `other`.
@@ -356,6 +389,9 @@ struct Meter {
     exhausted: bool,
     /// Runs of pages the shared memories may still hold.
     runs_left: usize,
+    /// Memories that went past it and count as all of their pages from
+    /// then on.
+    runs_given_up: u64,
 }
 
 impl Meter {
@@ -1136,8 +1172,9 @@ fn descriptor_backing(argument: &str) -> Option<MemoryBacking> {
 }
 
 /// The size of the pages a `mmap` with `MAP_HUGETLB` maps, when its
-/// flags say it is one: the size they name (`MAP_HUGE_2MB`,
-/// `MAP_HUGE_1GB`, or the size as a shift in the flags), else the
+/// flags say it is one: the size they name as strace prints it
+/// (`21<<MAP_HUGE_SHIFT` for 2 MiB, `30<<MAP_HUGE_SHIFT` for 1 GiB, or
+/// a flags number with the shift in its bits), else the
 /// default size of huge pages for the base page of the kernel (2 MiB
 /// for 4 KiB pages, 32 MiB for 16 KiB, 512 MiB for 64 KiB: the
 /// sizes of x86_64 and arm64; other defaults are set by the kernel
@@ -1151,18 +1188,13 @@ fn huge_page_size(flags: &str, page: u64) -> Option<u64> {
         let flag = flag.trim();
         if flag == "MAP_HUGETLB" {
             huge = true;
-        } else if let Some(name) = flag.strip_prefix("MAP_HUGE_") {
-            let digits: String = name.chars().take_while(char::is_ascii_digit).collect();
-            let unit: u64 = match &name[digits.len()..] {
-                "KB" => 1 << 10,
-                "MB" => 1 << 20,
-                "GB" => 1 << 30,
-                _ => continue,
-            };
-            size = digits
-                .parse::<u64>()
+        } else if let Some(shift) = flag.strip_suffix("<<MAP_HUGE_SHIFT") {
+            size = shift
+                .trim()
+                .parse::<u32>()
                 .ok()
-                .and_then(|count| count.checked_mul(unit));
+                .filter(|shift| (1..=63).contains(shift))
+                .and_then(|shift| 1u64.checked_shl(shift));
         } else if flag.starts_with(|character: char| character.is_ascii_digit())
             && let Some(bits) = number(flag)
         {
@@ -1381,6 +1413,7 @@ impl Replay {
                         .max(MIN_REPLAY_WORK),
                     exhausted: false,
                     runs_left: MAX_LIVE_RANGES,
+                    runs_given_up: 0,
                 },
                 live: 0,
                 max_live: MAX_LIVE_RANGES,
@@ -1821,33 +1854,56 @@ impl Replay {
                 let Some(keys) = self.spaces[space_index].cut(first, end, &mut self.budget) else {
                     return Some(None);
                 };
+                // A space that another holds too gets its copy before
+                // the ranges are read: the copy marks the pages both
+                // map as mapped more than once, which the alarm below
+                // asks about.
+                if !keys.is_empty() && self.spaces[space_index].own(&mut self.budget).is_none() {
+                    return Some(None);
+                }
 
                 let mut kinds = Vec::new();
                 if protection.execute && protection.write {
                     kinds.push(AlarmKind::WritableAndExecutable);
                 }
-                // A call refused with `EACCES` for a write stopped at the
-                // first mapping of a file: only a shared mapping of a
-                // file that was not opened for writing is refused, and
-                // the call goes over the areas in order. The ranges
-                // from there on are as they were.
+                // A call refused with `EACCES` for a write was refused
+                // at a shared mapping of a file that was not opened for
+                // writing, and the call goes over the areas in order:
+                // the areas before that one are changed, that one and
+                // those after it are as they were. The last range that
+                // can have been the one refused at is the place from
+                // where nothing is known to have changed. Without one
+                // (a file mapping the log does not show as shared), the
+                // first mapping of a file stands for it.
                 let refused_from = (failed == Some("EACCES") && protection.write)
                     .then(|| {
-                        keys.iter().copied().find(|key| {
-                            self.spaces[space_index]
-                                .ranges
-                                .get(key)
-                                .is_some_and(|range| {
-                                    matches!(
-                                        self.backings.get(range.backing as usize),
-                                        Some(
-                                            MemoryBacking::File(_)
-                                                | MemoryBacking::DeletedFile(_)
-                                                | MemoryBacking::Memfd(_)
-                                        )
-                                    )
+                        let backed = |range: &Range| {
+                            matches!(
+                                self.backings.get(range.backing as usize),
+                                Some(
+                                    MemoryBacking::File(_)
+                                        | MemoryBacking::DeletedFile(_)
+                                        | MemoryBacking::Memfd(_)
+                                )
+                            )
+                        };
+                        let ranges = &self.spaces[space_index].ranges;
+                        keys.iter()
+                            .copied()
+                            .rev()
+                            .find(|key| {
+                                ranges.get(key).is_some_and(|range| {
+                                    range.shared.is_some()
+                                        && !range.private
+                                        && !range.were_writable
+                                        && backed(range)
                                 })
-                        })
+                            })
+                            .or_else(|| {
+                                keys.iter()
+                                    .copied()
+                                    .find(|key| ranges.get(key).is_some_and(backed))
+                            })
                     })
                     .flatten();
                 // One pass over the ranges the call covers: what they
@@ -1882,7 +1938,12 @@ impl Replay {
                                 && history.written.touches(from, to);
                             shared_executable |= !range.private
                                 && history.several.touches(from, to)
-                                && history.executable.touches(from, to);
+                                && history.several.meets(
+                                    &history.executable,
+                                    from,
+                                    to,
+                                    &mut self.budget.meter,
+                                );
                         }
                         if !unchanged {
                             memories.push((memory, from, to, range.private));
@@ -2069,7 +2130,7 @@ impl Replay {
                         return Some(Some(effect));
                     };
                     let (memory, offset) = match first.shared {
-                        Some(memory) => (memory, first.offset + (old - first_start)),
+                        Some(memory) => (memory, first.offset.saturating_add(old - first_start)),
                         None => {
                             // The kernel does this for shared memory
                             // only, and the replay did not know these
@@ -2879,11 +2940,17 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
     if page_size != PAGE {
         notes.push(format!("memory is followed in pages of {page_size} bytes"));
     }
-    if logs_of_day > 0 && !midnight_resolved {
+    if logs_of_day > 0 {
         let logs = if logs_of_day == 1 { "log" } else { "logs" };
-        notes.push(format!(
-            "{logs_of_day} {logs} with times of day (-tt): a time of day does not tell one day from the next, so events that ran past midnight, or past a day, may be out of order in the replay; record with -ttt for their order. The count of alarms may be incomplete"
-        ));
+        if midnight_resolved {
+            notes.push(format!(
+                "{logs_of_day} {logs} with times of day (-tt): the events are put in order on the assumption that the recording ran for less than a day, since a time of day does not tell one day from the next; if it ran longer they may be out of order in the replay. Record with -ttt for their order. The count of alarms may be incomplete"
+            ));
+        } else {
+            notes.push(format!(
+                "{logs_of_day} {logs} with times of day (-tt): a time of day does not tell one day from the next, so events that ran past midnight, or past a day, may be out of order in the replay; record with -ttt for their order. The count of alarms may be incomplete"
+            ));
+        }
     }
     if time_went_back > 0 {
         let lines = if time_went_back == 1 { "line" } else { "lines" };
@@ -2987,9 +3054,15 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
             replay.budget.dropped
         ));
     }
+    if replay.budget.meter.runs_given_up > 0 {
+        notes.push(format!(
+            "{} sets of pages of shared memory went past {MAX_LIVE_RANGES} runs of pages held for all of them: each counts as all of its pages from then on, so an alarm marked `shared_history` can name pages that were never written, executable or mapped twice",
+            replay.budget.meter.runs_given_up
+        ));
+    }
     if replay.budget.copies_left_out > 0 {
         notes.push(format!(
-            "{} forked processes start with no memory known: more than {MAX_LIVE_RANGES} ranges of memory were mapped at one time, all processes together; what such a process does to memory it had from its parent raises no alarm",
+            "{} forked processes start with no memory known (the child, or the parent when it changes its memory before the child does): more than {MAX_LIVE_RANGES} ranges of memory were mapped at one time, all processes together; what such a process does to memory it had from the process it forked from raises no alarm",
             replay.budget.copies_left_out
         ));
     }
@@ -3041,7 +3114,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
             || undecodable_lines > 0
             || text_limit_reached.is_some()
             || dropped_logs > 0
-            || (logs_of_day > 0 && !midnight_resolved)
+            || logs_of_day > 0
             || exec_unverified > 0
             || time_went_back > 0
             || started_before_creator > 0

@@ -1198,8 +1198,8 @@ impl StraceReader {
         } else {
             None
         };
-        self.log.midnight_resolved = early_end.is_some();
-        self.order
+        let times: Vec<u64> = self
+            .order
             .iter()
             .map(|key| {
                 let time = key.own.unwrap_or(key.at.time);
@@ -1213,7 +1213,26 @@ impl StraceReader {
                 };
                 time.saturating_add(days.saturating_mul(DAY_US))
             })
-            .collect()
+            .collect();
+        // A log whose times go back once they are put on their days has
+        // an order that the days did not give (a log with a line just
+        // after midnight and a later one just before it, in a trace that
+        // passes midnight in another log): not resolved.
+        let mut last = vec![0u64; self.logs.len()];
+        let mut back = false;
+        for (key, time) in self.order.iter().zip(&times) {
+            if self
+                .logs
+                .get(key.at.log as usize)
+                .is_some_and(|log| log.of_day)
+                && let Some(last) = last.get_mut(key.at.log as usize)
+            {
+                back |= *time < *last;
+                *last = (*last).max(*time);
+            }
+        }
+        self.log.midnight_resolved = early_end.is_some() && !back;
+        times
     }
 
     /// The events of every log read, in order of time. Events without a

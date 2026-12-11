@@ -91,7 +91,7 @@ fn many_sections(sections: u64) -> (SymbolIndex, u64) {
 
 fn time_of_lookups(index: &SymbolIndex, last: u64, lookups: u64) -> std::time::Duration {
     let mut best = std::time::Duration::MAX;
-    for _ in 0..3 {
+    for _ in 0..5 {
         let started = std::time::Instant::now();
         let mut hits = 0_u64;
         for step in 0..lookups {
@@ -108,14 +108,16 @@ fn time_of_lookups(index: &SymbolIndex, last: u64, lookups: u64) -> std::time::D
 #[test]
 fn a_symbol_of_unknown_size_costs_the_same_with_4096_code_sections_as_with_one() {
     // 1,280,000 frames in the symbol of a file with 4,096 executable
-    // sections take no more than twice the time of one section.
+    // sections take about the time of one section: the bound is 5 times
+    // (best of five rounds each), far above what a busy machine adds
+    // and far below the 177 times of a search over every section.
     const FRAMES: u64 = 1_280_000;
     let (one, one_last) = many_sections(1);
     let (many, many_last) = many_sections(4_096);
     let with_one = time_of_lookups(&one, one_last, FRAMES);
     let with_many = time_of_lookups(&many, many_last, FRAMES);
     assert!(
-        with_many <= with_one * 2,
+        with_many <= with_one * 5,
         "4,096 sections took {with_many:?}, one section {with_one:?}"
     );
     // The answers do not change: past the end of the section, none.
