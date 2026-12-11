@@ -1704,6 +1704,9 @@ impl ObjcMetadata {
 pub enum LoadTable {
     Bind,
     LazyBind,
+    /// The imports read from the symbol table: the dysymtab undefined
+    /// range, the symbol names and the library ordinals.
+    Imports,
     ExportTrie,
     ChainedFixups,
     IndirectSymbols,
@@ -1716,6 +1719,7 @@ impl LoadTable {
         match self {
             Self::Bind => "bind",
             Self::LazyBind => "lazy_bind",
+            Self::Imports => "imports",
             Self::ExportTrie => "export_trie",
             Self::ChainedFixups => "chained_fixups",
             Self::IndirectSymbols => "indirect_symbols",

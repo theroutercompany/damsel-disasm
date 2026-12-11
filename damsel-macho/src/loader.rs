@@ -819,9 +819,17 @@ fn collect_imports<'a>(
         );
     }
 
-    // The dependency reads the bind data again. When it cannot, the binds
-    // read above are all the image has, and the stream that stopped it is
-    // named unless the bind reader already named one.
+    // The dependency lists the imports of the symbol table: the dysymtab
+    // undefined range, the symbol names and the library ordinal of each
+    // symbol. It does not read the bind streams, so a fault here is not a
+    // bind fault and is named as its own table, whatever the bind reader
+    // found. The binds read above are then all the image has.
+    //
+    // A bad library ordinal degrades like a bad range and does not fail the
+    // load. The dependency rejects any ordinal past the linked libraries,
+    // and a valid linked image can carry one it does not count (flat or
+    // dynamic lookup, executable ordinals), so a hard error would refuse
+    // images that dyld loads. The symbol names stay a hard error.
     let file_imports = match file.imports() {
         Ok(file_imports) => file_imports,
         Err(error) => {
@@ -832,15 +840,10 @@ fn collect_imports<'a>(
                     "import table parse error: {error}"
                 )));
             }
-            if !diagnostics
-                .iter()
-                .any(|d| matches!(d.table, LoadTable::Bind | LoadTable::LazyBind))
-            {
-                diagnostics.push(LoadDiagnostic {
-                    table: LoadTable::Bind,
-                    message: format!("import table skipped: {error}"),
-                });
-            }
+            diagnostics.push(LoadDiagnostic {
+                table: LoadTable::Imports,
+                message: format!("import table skipped: malformed symbol table imports: {error}"),
+            });
             Vec::new()
         }
     };
