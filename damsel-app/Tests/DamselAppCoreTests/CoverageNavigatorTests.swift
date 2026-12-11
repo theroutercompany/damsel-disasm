@@ -334,6 +334,17 @@ final class CoverageNavigatorTests: XCTestCase {
         )
         XCTAssertEqual(covered.strip, [true])
         XCTAssertEqual(covered.gaps, [])
+        // A function that starts in a bucket makes it explored, whatever
+        // its bytes say.
+        let started = ProjectCoverageList.detail(
+            from: ProjectCoverageSectionResponse(
+                section: section,
+                bucketBytes: 0x10,
+                buckets: [ProjectCoverageBucket(start: 0x10, end: 0x20, functions: 1)]
+            )
+        )
+        XCTAssertEqual(started.strip, [true])
+        XCTAssertEqual(started.gaps, [])
         let none = ProjectCoverageList.detail(
             from: ProjectCoverageSectionResponse(section: section, bucketBytes: 0, buckets: [])
         )
@@ -555,6 +566,30 @@ final class CoverageNavigatorTests: XCTestCase {
         await store.toggleCoverageSection(store.projectCoverageSections[0])
         XCTAssertEqual(store.coverageDetailLoad, .loaded)
         XCTAssertEqual(store.coverageDetail?.gaps.count, 3)
+    }
+
+    /// The server answers the first section of a name. An answer for
+    /// another range is no answer for the row that was opened.
+    @MainActor
+    func testAnswerForAnotherSectionOfTheSameNameIsAFailure() async throws {
+        let servers = CoverageServers()
+        let (store, client) = try await openedStore(servers)
+        store.projectNavigator = .coverage
+        await store.loadProjectCoverageIfNeeded()
+        let row = store.projectCoverageSections[0]
+        await client.answerBuckets(
+            of: ProjectCoverageSection(name: row.name, start: row.start + 0x1000, end: row.end + 0x1000)
+        )
+
+        await store.toggleCoverageSection(row)
+
+        XCTAssertEqual(store.coverageDetailLoad, .failed(ProjectCoverageList.sameNameMessage))
+        XCTAssertEqual(
+            ProjectCoverageList.sameNameMessage,
+            "Another section has the same name; its ranges cannot be shown."
+        )
+        XCTAssertNil(store.coverageDetail)
+        XCTAssertEqual(store.expandedCoverageSectionID, row.id)
     }
 
     /// The same project opened again empties the list. The navigator
@@ -846,6 +881,7 @@ private actor CoverageClient: WorkbenchAPIClient {
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var sectionsRefusal: DamselClientError?
     private var bucketsRefusal: DamselClientError?
+    private var bucketsSectionOverride: ProjectCoverageSection?
     private(set) var sectionRequests: [String] = []
     private(set) var bucketRequests: [CoverageBucketsRequest] = []
 
@@ -879,6 +915,11 @@ private actor CoverageClient: WorkbenchAPIClient {
 
     /// Refuses the buckets requests with `error`, or answers them again
     /// for nil.
+    /// Makes the buckets answer name this section in place of the one asked.
+    func answerBuckets(of section: ProjectCoverageSection?) {
+        bucketsSectionOverride = section
+    }
+
     func refuseBuckets(_ error: DamselClientError?) {
         bucketsRefusal = error
     }
@@ -972,6 +1013,9 @@ private actor CoverageClient: WorkbenchAPIClient {
         }
         guard let found = sampleCoverageSections().first(where: { $0.name == section }) else {
             throw coverageRefusal(404, "section_not_found", "the image has no section named `\(section)`")
+        }
+        if let bucketsSectionOverride {
+            return sampleCoverageBuckets(of: bucketsSectionOverride)
         }
         return sampleCoverageBuckets(of: found)
     }

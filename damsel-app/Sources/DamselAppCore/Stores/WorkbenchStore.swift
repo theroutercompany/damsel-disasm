@@ -5722,6 +5722,11 @@ extension WorkbenchStore {
             guard requestID == coverageDetailRequestID, project?.id == opened.id else {
                 return
             }
+            guard answer.section.start == section.start, answer.section.end == section.end else {
+                // The server answers the first section of a name.
+                coverageDetailLoad = .failed(ProjectCoverageList.sameNameMessage)
+                return
+            }
             coverageDetail = ProjectCoverageList.detail(from: answer)
             coverageDetailLoad = .loaded
         } catch {

@@ -13,6 +13,7 @@ enum ProjectCoverageList {
     static let loadingText = "Loading coverage..."
     static let emptyText = "The image has no sections."
     static let loadingRangesText = "Loading ranges..."
+    static let sameNameMessage = "Another section has the same name; its ranges cannot be shown."
     static let noRangesText = "No unexplored range at this resolution."
 
     /// The part of the section that functions cover, from 0 to 1.
@@ -59,15 +60,15 @@ enum ProjectCoverageList {
     }
 
     /// The strip and the unexplored ranges of an answer. A bucket is
-    /// explored when a function covers a byte of it or a string starts in
-    /// it; a target of a reference alone does not make it so. Buckets that
+    /// explored when a function covers a byte of it or starts in it, or a
+    /// string starts in it; a target of a reference alone does not make it so. Buckets that
     /// do not touch do not make one range.
     static func detail(from answer: ProjectCoverageSectionResponse) -> ProjectCoverageDetail {
         var strip: [Bool] = []
         var gaps: [ProjectCoverageGap] = []
         var open: ProjectCoverageGap?
         for bucket in answer.buckets {
-            let explored = bucket.functionBytes > 0 || bucket.strings > 0
+            let explored = bucket.functionBytes > 0 || bucket.functions > 0 || bucket.strings > 0
             strip.append(explored)
             if explored {
                 if let run = open {

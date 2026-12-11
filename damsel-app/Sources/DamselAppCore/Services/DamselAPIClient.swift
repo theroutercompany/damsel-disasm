@@ -48,6 +48,14 @@ protocol WorkbenchAPIClient: AnyObject {
     func projectSummary(projectId: String, function: UInt64) async throws -> ProjectFunctionSummary
     /// The names of a project that a text matches, best first (issue 489).
     func projectSearch(projectId: String, query: ProjectSearchQuery) async throws -> ProjectSearchResponse
+    /// The sections of a project with what the analysis recovered in each (issue 531).
+    func projectCoverage(projectId: String) async throws -> ProjectCoverageResponse
+    /// One section cut into `buckets` buckets (issue 531).
+    func projectCoverageBuckets(
+        projectId: String,
+        section: String,
+        buckets: Int
+    ) async throws -> ProjectCoverageSectionResponse
 }
 
 extension WorkbenchAPIClient {

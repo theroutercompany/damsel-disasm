@@ -15,6 +15,7 @@ struct ProjectNavigatorPane: View {
                 }
             }
             .pickerStyle(.segmented)
+            .controlSize(.small)
             .labelsHidden()
             .padding(.horizontal, 18)
             .padding(.top, 10)
