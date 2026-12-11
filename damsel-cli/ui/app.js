@@ -819,6 +819,7 @@ async function showLoadedImage(payload, file) {
 
 // Drops the loaded image, after the server behind the page changed.
 function forgetImage() {
+  abortExport();
   state.file = null;
   state.openedPath = null;
   showOpenError("");
@@ -859,6 +860,7 @@ function forgetImage() {
 // Takes an upload answer, or the same data restored after a reload, as the
 // loaded image.
 function adoptImage(image) {
+  abortExport();
   // A file that came by path keeps its path; the field shows it, and an
   // error told for the file before is gone.
   state.openedPath = typeof image.path === "string" && image.path !== "" ? image.path : null;
@@ -5278,6 +5280,7 @@ function listingFileName(file, name) {
   const safe = (value) =>
     String(value ?? "")
       .replace(/[^A-Za-z0-9._-]/g, "_")
+      .replace(/^\.+/, "")
       .slice(0, 50);
   const parts = [safe(file), safe(name)].filter((part) => part !== "");
   return `${parts.length === 0 ? "listing" : parts.join("-")}.s`;
@@ -5379,6 +5382,9 @@ function listingExtent(instructions, index, sections, functions, notes) {
   }
   const start = BigInt(where.start);
   let end = null;
+  // Set when `end` is only the end of the section, a bound, not a place the
+  // page knows the function to end: a label further on still ends it.
+  let capOnly = false;
   if (Array.isArray(functions)) {
     const next = functions.find((entry) => BigInt(entry.address) > start);
     end = next === undefined ? null : next.address;
@@ -5400,9 +5406,10 @@ function listingExtent(instructions, index, sections, functions, notes) {
       addressBigInt(formatAddress(holder.address)) + addressBigInt(formatAddress(holder.size));
     if (end === null || sectionEnd < BigInt(end)) {
       end = `0x${sectionEnd.toString(16)}`;
+      capOnly = !Array.isArray(functions);
     }
   }
-  return { name: where.name, start: where.start, end };
+  return { name: where.name, start: where.start, end, capOnly };
 }
 
 function rowHasLabel(row) {
@@ -5410,8 +5417,9 @@ function rowHasLabel(row) {
 }
 
 // The rows of `rows` from the one at `start` up to, not including, `end`;
-// with no end, up to the next row that has a label after the first.
-function trimListing(rows, start, end) {
+// with no end, or an end that is only a cap (`capOnly`), up to the next row
+// that has a label after the first.
+function trimListing(rows, start, end, capOnly = false) {
   if (!Array.isArray(rows)) {
     return [];
   }
@@ -5423,7 +5431,10 @@ function trimListing(rows, start, end) {
     if (address === null || (from !== null && address < from)) {
       continue;
     }
-    if (to !== null ? address >= to : out.length > 0 && rowHasLabel(row)) {
+    if (to !== null && address >= to) {
+      break;
+    }
+    if ((to === null || capOnly) && out.length > 0 && rowHasLabel(row)) {
       break;
     }
     out.push(row);
@@ -12141,7 +12152,7 @@ function cancelLayers() {
   closeNote();
   elements.copyMenu.hidden = true;
   elements.exportMenu.hidden = true;
-  exportBox.request?.abort();
+  abortExport();
   closeSettings();
   hidePreview();
   minimapEndDrag();
@@ -12212,6 +12223,24 @@ const EXPORT_MODES = [
 // The export in flight, if any: one at a time, a new one aborts the old.
 const exportBox = { request: null };
 
+// Stops the export in flight and clears the "Reading…" banner it left.
+function abortExport() {
+  const request = exportBox.request;
+  if (request !== null) {
+    exportBox.request = null;
+    request.abort();
+    setBanner("");
+  }
+}
+
+// Whether an export that started on `started` still belongs to the loaded
+// image: a file opened in between makes its rows another file's.
+function exportIsCurrent(started, now) {
+  return (
+    typeof started?.imageId === "string" && started.imageId !== "" && now?.imageId === started.imageId
+  );
+}
+
 function showExportMenu() {
   hidePreview();
   elements.copyMenu.hidden = true;
@@ -12249,7 +12278,7 @@ async function fetchListingRows(extent, signal) {
     const payload = await response.json();
     const got = Array.isArray(payload?.instructions) ? payload.instructions : [];
     rows = rows.concat(got);
-    const trimmed = trimListing(rows, extent.start, extent.end);
+    const trimmed = trimListing(rows, extent.start, extent.end, extent.capOnly === true);
     const next = normalAddress(payload?.end_address);
     const finished =
       got.length === 0 ||
@@ -12265,7 +12294,7 @@ async function fetchListingRows(extent, signal) {
     }
     from = next;
   }
-  return { rows: trimListing(rows, extent.start, extent.end), over: true };
+  return { rows: trimListing(rows, extent.start, extent.end, extent.capOnly === true), over: true };
 }
 
 // Saves `text` as a file through a temporary link; the page is not left.
@@ -12300,7 +12329,12 @@ async function exportListing(mode) {
   const first = formatAddress(instructions[0]?.address);
   const last = formatAddress(instructions[instructions.length - 1]?.address);
   const name = extent?.name ?? `${first}-${last}`;
-  exportBox.request?.abort();
+  abortExport();
+  const started = {
+    imageId: state.imageId,
+    fileName: state.fileName,
+    architecture: state.architecture,
+  };
   const controller = new AbortController();
   exportBox.request = controller;
   setBanner(`Reading the listing of ${stringDisplay(name)}…`, "info");
@@ -12308,7 +12342,7 @@ async function exportListing(mode) {
   try {
     if (extent !== null) {
       const answer = await fetchListingRows(extent, controller.signal);
-      if (controller.signal.aborted) {
+      if (controller.signal.aborted || !exportIsCurrent(started, state)) {
         return;
       }
       if (answer === null) {
@@ -12322,7 +12356,7 @@ async function exportListing(mode) {
       }
     }
   } catch (error) {
-    if (!controller.signal.aborted) {
+    if (!controller.signal.aborted && exportIsCurrent(started, state)) {
       setBanner("The server did not return the function's listing.");
     }
     return;
@@ -12331,10 +12365,13 @@ async function exportListing(mode) {
       exportBox.request = null;
     }
   }
+  if (controller.signal.aborted || !exportIsCurrent(started, state)) {
+    return;
+  }
   const inProject = projectShown();
   const result = formatListing({
-    file: state.fileName ?? "",
-    architecture: state.architecture ?? "",
+    file: started.fileName ?? "",
+    architecture: started.architecture ?? "",
     name,
     rows,
     notes: inProject ? state.notes : null,
@@ -12346,12 +12383,15 @@ async function exportListing(mode) {
     return;
   }
   if (mode === "download") {
-    downloadText(listingFileName(state.fileName, name), result.text);
+    downloadText(listingFileName(started.fileName, name), result.text);
     setBanner(`Downloaded ${result.count} instructions of ${stringDisplay(name)}.`, "info");
     return;
   }
   try {
     await window.navigator.clipboard.writeText(result.text);
+    if (!exportIsCurrent(started, state)) {
+      return;
+    }
     setBanner(
       `Copied ${result.count} instructions of ${stringDisplay(name)} as ${mode === "copy-markdown" ? "Markdown" : "text"}.`,
       "info",
@@ -13948,6 +13988,7 @@ export {
   COPY_KINDS,
   LISTING_LIMIT,
   formatListing,
+  exportIsCurrent,
   listingExtent,
   listingFileName,
   trimListing,
