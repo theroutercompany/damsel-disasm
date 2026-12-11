@@ -57,10 +57,11 @@
 
 use super::image::{self, ServedImage};
 use super::{AppState, ImageStore, StoredImageHandle};
-use crate::{CliRunError, output};
+use crate::{CliRunError, map_macho_error, output};
 use axum::Json;
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
+use damsel_macho::MachoError;
 use serde::Deserialize;
 use serde_json::json;
 use std::fs::{File, Metadata, OpenOptions};
@@ -303,13 +304,77 @@ const PREFIX_BYTES: usize = 4096;
 /// Whether a loader knows the file that starts with `prefix`. For any
 /// other file the answer is the loader's own refusal of those first bytes,
 /// which names the kind as an upload of the same file does.
+///
+/// A file with a known magic whose header the loader refuses whatever
+/// follows it (an ELF of another class, byte order or machine, an object
+/// file, a 32-bit Mach-O, a thin Mach-O for another CPU, a universal file
+/// with no arm64 entry) is refused here too, with the refusal an upload
+/// of the whole file gets, so that it is not read first. Nothing the
+/// loader could take is refused: a header these checks cannot see in
+/// `prefix` passes, and the loader decides.
 fn known_format(prefix: &[u8], name: &str) -> Result<(), OpenFailure> {
-    if image::is_elf(prefix) || damsel_macho::has_macho_magic(prefix) {
-        return Ok(());
+    if image::is_elf(prefix) {
+        return image::check_uploaded_elf_header(prefix).map_err(OpenFailure::Format);
+    }
+    if damsel_macho::has_macho_magic(prefix) {
+        return macho_header_refusal(prefix).map_or(Ok(()), |error| {
+            Err(OpenFailure::Format(map_macho_error(error)))
+        });
     }
     match ServedImage::from_bytes(name.to_string(), prefix.to_vec()) {
         Err(error) => Err(OpenFailure::Format(error)),
         Ok(_) => Ok(()),
+    }
+}
+
+/// The loader's refusal of a Mach-O file that starts with `prefix`, when
+/// its header alone decides it; `None` when the loader has to see more.
+/// Each answer is the error the loader returns for the whole file.
+fn macho_header_refusal(prefix: &[u8]) -> Option<MachoError> {
+    const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+    const CPU_SUBTYPE_MASK: u32 = 0xff00_0000;
+    let magic = prefix.get(..4)?;
+    let word = |at: usize, big: bool| {
+        let bytes: [u8; 4] = prefix.get(at..at + 4)?.try_into().ok()?;
+        Some(if big {
+            u32::from_be_bytes(bytes)
+        } else {
+            u32::from_le_bytes(bytes)
+        })
+    };
+    match magic {
+        // A thin 32-bit file: the loader names its kind and stops.
+        [0xfe, 0xed, 0xfa, 0xce] | [0xce, 0xfa, 0xed, 0xfe] => {
+            Some(MachoError::UnsupportedInputKind("MachO32".to_string()))
+        }
+        // A thin 64-bit file for another CPU.
+        [0xfe, 0xed, 0xfa, 0xcf] | [0xcf, 0xfa, 0xed, 0xfe] => {
+            let big = magic[0] == 0xfe;
+            let cputype = word(4, big)?;
+            let cpusubtype = word(8, big)?;
+            (cputype != CPU_TYPE_ARM64).then_some(MachoError::UnsupportedThinArchitecture {
+                cputype,
+                cpusubtype: cpusubtype & !CPU_SUBTYPE_MASK,
+            })
+        }
+        // A universal file (big-endian header) whose whole entry table is
+        // in `prefix`: no entry, or no arm64 entry.
+        [0xca, 0xfe, 0xba, 0xbe] | [0xca, 0xfe, 0xba, 0xbf] => {
+            let entry = if magic[3] == 0xbe { 20 } else { 32 };
+            let count = usize::try_from(word(4, true)?).ok()?;
+            let table = prefix.get(8..count.checked_mul(entry)?.checked_add(8)?)?;
+            if count == 0 {
+                return Some(MachoError::MalformedFatBinary(
+                    "fat binary declares zero architecture entries".to_string(),
+                ));
+            }
+            let arm64 = table.chunks_exact(entry).any(|arch| {
+                arch.get(..4)
+                    .is_some_and(|cputype| cputype == CPU_TYPE_ARM64.to_be_bytes())
+            });
+            (!arm64).then_some(MachoError::MissingArm64SliceInUniversal)
+        }
+        _ => None,
     }
 }
 
@@ -704,7 +769,9 @@ mod tests {
 
     #[test]
     fn the_magic_of_a_binary_is_accepted_and_the_rest_is_read() {
-        let mut elf = b"\x7fELF".to_vec();
+        // An x86_64 executable's header: the class, byte order, type and
+        // machine an upload takes.
+        let mut elf = elf_header(2, 1, 2, 62);
         elf.resize(64, 1);
         let bytes = read_whole(elf.as_slice(), 64, |prefix| known_format(prefix, "x"));
         assert_eq!(bytes.expect("read"), elf);
