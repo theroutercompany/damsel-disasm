@@ -4,7 +4,7 @@
 //! fixtures.
 
 use reqwest::StatusCode;
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, multipart};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
@@ -111,6 +111,22 @@ impl UiServer {
         // A route the server does not have answers with no body.
         let text = response.text().expect("body text");
         (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    /// Upload a file; the answer is the image summary.
+    fn upload(&self, name: &str, bytes: Vec<u8>) -> Value {
+        let form = multipart::Form::new().part(
+            "file",
+            multipart::Part::bytes(bytes).file_name(name.to_string()),
+        );
+        let response = self
+            .client()
+            .post(self.url("/api/images"))
+            .multipart(form)
+            .send()
+            .expect("upload");
+        assert_eq!(response.status(), StatusCode::OK);
+        response.json().expect("json body")
     }
 
     /// `find-bytes` for `pattern` with more query parameters.
@@ -381,4 +397,97 @@ fn a_request_without_the_token_is_refused() {
         .send()
         .expect("request without a token");
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// An x86_64 ELF64 with two PT_LOADs and no section headers. The first holds
+/// 0x1000..0x1040 and the second 0x1020..0x1060, so 0x1020..0x1040 is in
+/// both. Returns the file and the byte each address of 0x1000..0x1060 holds
+/// where the first load answers for the overlap, as the image resolves it.
+fn overlapping_loads() -> (Vec<u8>, Vec<u8>) {
+    let first: Vec<u8> = (0..0x40)
+        .map(|index| if index % 5 == 0 { 0xaa } else { 0x00 })
+        .collect();
+    let second: Vec<u8> = (0..0x40)
+        .map(|index| if index % 3 == 0 { 0xaa } else { 0xbb })
+        .collect();
+    let mut file = Vec::new();
+    file.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    file.extend_from_slice(&[0; 8]);
+    file.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    file.extend_from_slice(&62u16.to_le_bytes()); // x86_64
+    file.extend_from_slice(&1u32.to_le_bytes());
+    file.extend_from_slice(&0x1000u64.to_le_bytes()); // entry
+    file.extend_from_slice(&64u64.to_le_bytes()); // phoff
+    file.extend_from_slice(&0u64.to_le_bytes()); // shoff
+    file.extend_from_slice(&0u32.to_le_bytes());
+    file.extend_from_slice(&64u16.to_le_bytes());
+    file.extend_from_slice(&56u16.to_le_bytes());
+    file.extend_from_slice(&2u16.to_le_bytes()); // phnum
+    file.extend_from_slice(&64u16.to_le_bytes());
+    file.extend_from_slice(&0u16.to_le_bytes()); // shnum
+    file.extend_from_slice(&0u16.to_le_bytes());
+    for (vaddr, offset) in [(0x1000u64, 0x100u64), (0x1020, 0x140)] {
+        file.extend_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        file.extend_from_slice(&5u32.to_le_bytes()); // R+X
+        file.extend_from_slice(&offset.to_le_bytes());
+        file.extend_from_slice(&vaddr.to_le_bytes());
+        file.extend_from_slice(&vaddr.to_le_bytes());
+        file.extend_from_slice(&0x40u64.to_le_bytes());
+        file.extend_from_slice(&0x40u64.to_le_bytes());
+        file.extend_from_slice(&1u64.to_le_bytes());
+    }
+    file.resize(0x100, 0);
+    file.extend_from_slice(&first);
+    file.extend_from_slice(&second);
+    let mut resolved = first;
+    resolved.extend_from_slice(&second[0x20..]);
+    (file, resolved)
+}
+
+#[test]
+fn overlapping_loads_are_searched_once_in_address_order() {
+    let server = UiServer::spawn();
+    let (file, resolved) = overlapping_loads();
+    let opened = server.upload("overlap.elf", file);
+    let image = image_id(&opened);
+    for (pattern, byte) in [("aa", 0xaa), ("bb", 0xbb)] {
+        let all = server.find_ok(&image, pattern, "&limit=1000");
+        assert_eq!(all["truncated"], false, "{all}");
+        let expected: Vec<u64> = resolved
+            .iter()
+            .enumerate()
+            .filter(|(_, have)| **have == byte)
+            .map(|(index, _)| 0x1000 + index as u64)
+            .collect();
+        let found: Vec<u64> = addresses(&all).iter().map(|a| number(a)).collect();
+        assert_eq!(found, expected, "{pattern}");
+        assert!(
+            found.windows(2).all(|pair| pair[0] < pair[1]),
+            "{pattern}: strictly increasing, {found:x?}"
+        );
+        for limit in [1, 5, 7] {
+            let mut paged = Vec::new();
+            let mut after = String::new();
+            for _ in 0..found.len() + 2 {
+                let answer = server.find_ok(&image, pattern, &format!("&limit={limit}{after}"));
+                paged.extend(addresses(&answer));
+                if answer["truncated"] != true {
+                    break;
+                }
+                after = format!("&after={}", answer["next"].as_str().expect("next"));
+            }
+            assert_eq!(addresses(&all), paged, "{pattern} limit {limit}");
+        }
+    }
+}
+
+#[test]
+fn an_empty_section_means_all_sections() {
+    let server = UiServer::spawn();
+    let opened = server.open("arm64-symbolized");
+    let image = image_id(&opened);
+    let all = server.find_ok(&image, SUB_SP_BYTES, "");
+    let empty = server.find_ok(&image, SUB_SP_BYTES, "&section=");
+    assert_eq!(addresses(&empty), addresses(&all));
+    assert!(!addresses(&empty).is_empty());
 }

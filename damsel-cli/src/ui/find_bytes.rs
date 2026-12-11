@@ -653,4 +653,52 @@ mod tests {
         assert_eq!(name(0x0fff), None);
         assert_eq!(function_of(&[], 0x1000, &sections[0]), None);
     }
+
+    #[test]
+    fn the_scan_bound_counts_the_work_not_the_start_positions() {
+        // 128 x `00 ??` ending `?? 01`, over zero bytes: every start is a
+        // candidate that compares about the whole pattern and fails at the
+        // last byte.
+        let mut text = "00 ?? ".repeat(126);
+        text.push_str("00 ?? ?? 01");
+        let worst = pattern(&text);
+        assert_eq!(worst.len(), 256);
+        let bytes = vec![0u8; 4 << 20];
+        let sections = [section(".a", 0x1000, &bytes)];
+        let budget = 1 << 20;
+        let found = find(&sections, &worst, None, 10, budget);
+        assert_eq!(found.stopped, Some(Stop::ScanLimit));
+        // The work stops at the budget, give or take one candidate.
+        assert!(found.scanned >= budget, "{}", found.scanned);
+        assert!(found.scanned <= budget + 256, "{}", found.scanned);
+        // That is a few thousand starts, not a million.
+        let next = found.next.expect("a resume point");
+        assert!(next - 0x1000 < (budget / 200), "next {next:#x}");
+    }
+
+    #[test]
+    fn a_bounded_walk_over_the_worst_pattern_reaches_the_end_and_finds_the_match() {
+        let mut text = "00 ?? ".repeat(63);
+        text.push_str("00 ?? ?? 01");
+        let worst = pattern(&text);
+        let mut bytes = vec![0u8; 5000];
+        let at = 4000;
+        bytes[at + worst.len() - 1] = 1;
+        let sections = [section(".a", 0x1000, &bytes)];
+        let mut paged = Vec::new();
+        let mut after = None;
+        let mut requests = 0;
+        loop {
+            requests += 1;
+            let page = find(&sections, &worst, after, 10, 20_000);
+            paged.extend(addresses(&page));
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+            assert!(requests < 1000, "the walk ends");
+        }
+        assert_eq!(paged, [0x1000 + at as u64]);
+        assert!(requests > 3);
+    }
 }
