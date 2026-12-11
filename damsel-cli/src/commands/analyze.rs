@@ -570,9 +570,7 @@ fn run_batch_target(
                 diagnostics = image
                     .diagnostics()
                     .iter()
-                    .map(|d| {
-                        serde_json::json!({"table": d.table.as_str(), "message": d.message})
-                    })
+                    .map(|d| serde_json::json!({"table": d.table.as_str(), "message": d.message}))
                     .collect();
                 crate::commands::common::warn_load_diagnostics(&image);
                 damsel_macho::ingest_binary_image(&mut store, &image, env!("CARGO_PKG_VERSION"))

@@ -2,8 +2,8 @@
 //!
 //! The ranges come from the file, so each is checked against it when its
 //! stream is read; a stream that fails is skipped and named in a load
-//! diagnostic, and the other tables still load. The bind streams are read here, with every length,
-//! index and sum checked, because the parsing dependency's interpreter
+//! diagnostic, and the other tables still load. The bind streams are read
+//! here, with every length, index and sum checked, because the parsing dependency's interpreter
 //! indexes its library and segment tables with values from the stream and
 //! pushes one import per described bind without a limit.
 
@@ -356,122 +356,120 @@ fn read_stream<'a>(
     segments: &[goblin::mach::segment::Segment<'_>],
     pointer_size: u64,
 ) -> Result<()> {
-    {
-        let name_bytes = *name_bytes_total;
-        let start = offset as usize;
-        let stream = bytes
-            .get(start..start.saturating_add(size as usize))
-            .ok_or_else(|| malformed(name, "the range is outside the file"))?;
-        let mut cursor = Cursor {
-            stream,
-            position: 0,
-            name,
-        };
-        let mut state = State::new();
-        let mut threaded = false;
-        let mut place = Place {
-            is_lazy,
-            name,
-            sequence: 0,
-            pointer_size,
-            limit,
-            name_bytes,
-            name_limit: name_limit(bytes.len()),
-            libs,
-            segments,
-        };
-        while cursor.position < stream.len() {
-            let opcode = cursor.byte()?;
-            let immediate = opcode & BIND_IMMEDIATE_MASK;
-            match opcode & BIND_OPCODE_MASK {
-                BIND_OPCODE_DONE => {
-                    state = State::new();
-                    place.sequence = cursor.position as u64;
-                }
-                BIND_OPCODE_SET_DYLIB_ORDINAL_IMM => {
-                    state.ordinal = usize::from(immediate);
-                    state.special = None;
-                }
-                BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB => {
-                    // The whole value: one past the library list is an
-                    // error when a bind uses it.
-                    state.ordinal = usize::try_from(cursor.uleb()?).unwrap_or(usize::MAX);
-                    state.special = None;
-                }
-                BIND_OPCODE_SET_DYLIB_SPECIAL_IMM => state.special = Some(immediate),
-                BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM => {
-                    state.flags = immediate;
-                    state.symbol = cursor.symbol()?;
-                }
-                BIND_OPCODE_SET_ADDEND_SLEB => state.addend = cursor.sleb()?,
-                BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB => {
-                    state.segment = usize::from(immediate);
-                    state.segment_offset = cursor.uleb()?;
-                }
-                BIND_OPCODE_ADD_ADDR_ULEB => {
-                    state.segment_offset = state.segment_offset.wrapping_add(cursor.uleb()?);
-                }
-                BIND_OPCODE_DO_BIND => {
-                    push(records, &state, &mut place, threaded)?;
-                    state.segment_offset = state.segment_offset.wrapping_add(pointer_size);
-                }
-                BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB => {
-                    push(records, &state, &mut place, threaded)?;
-                    let skip = cursor.uleb()?;
-                    state.segment_offset = state
-                        .segment_offset
-                        .wrapping_add(skip)
-                        .wrapping_add(pointer_size);
-                }
-                BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED => {
-                    push(records, &state, &mut place, threaded)?;
-                    state.segment_offset = state
-                        .segment_offset
-                        .wrapping_add(u64::from(immediate) * pointer_size)
-                        .wrapping_add(pointer_size);
-                }
-                BIND_OPCODE_THREADED => {
-                    // Sub-opcode 0 gives the size of the ordinal table and
-                    // turns threaded mode on: a bind then adds a name to
-                    // the table and has no slot. The chains that the apply
-                    // sub-opcode walks are not interpreted, so a threaded
-                    // bind lists its symbol and its slots stay unresolved.
-                    if immediate == BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB {
-                        let size = cursor.uleb()?;
-                        if size > limit as u64 {
-                            return Err(malformed(
-                                name,
-                                &format!(
-                                    "a threaded ordinal table of {size} entries is more than the file has room for"
-                                ),
-                            ));
-                        }
-                        threaded = true;
-                    }
-                }
-                BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB => {
-                    let count = cursor.uleb()?;
-                    let skip = cursor.uleb()?;
-                    let step = skip.wrapping_add(pointer_size);
-                    // Stops at the limit and does not loop `count` times.
-                    if count > limit.saturating_sub(records.len()) as u64 {
+    let name_bytes = *name_bytes_total;
+    let start = offset as usize;
+    let stream = bytes
+        .get(start..start.saturating_add(size as usize))
+        .ok_or_else(|| malformed(name, "the range is outside the file"))?;
+    let mut cursor = Cursor {
+        stream,
+        position: 0,
+        name,
+    };
+    let mut state = State::new();
+    let mut threaded = false;
+    let mut place = Place {
+        is_lazy,
+        name,
+        sequence: 0,
+        pointer_size,
+        limit,
+        name_bytes,
+        name_limit: name_limit(bytes.len()),
+        libs,
+        segments,
+    };
+    while cursor.position < stream.len() {
+        let opcode = cursor.byte()?;
+        let immediate = opcode & BIND_IMMEDIATE_MASK;
+        match opcode & BIND_OPCODE_MASK {
+            BIND_OPCODE_DONE => {
+                state = State::new();
+                place.sequence = cursor.position as u64;
+            }
+            BIND_OPCODE_SET_DYLIB_ORDINAL_IMM => {
+                state.ordinal = usize::from(immediate);
+                state.special = None;
+            }
+            BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB => {
+                // The whole value: one past the library list is an
+                // error when a bind uses it.
+                state.ordinal = usize::try_from(cursor.uleb()?).unwrap_or(usize::MAX);
+                state.special = None;
+            }
+            BIND_OPCODE_SET_DYLIB_SPECIAL_IMM => state.special = Some(immediate),
+            BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM => {
+                state.flags = immediate;
+                state.symbol = cursor.symbol()?;
+            }
+            BIND_OPCODE_SET_ADDEND_SLEB => state.addend = cursor.sleb()?,
+            BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB => {
+                state.segment = usize::from(immediate);
+                state.segment_offset = cursor.uleb()?;
+            }
+            BIND_OPCODE_ADD_ADDR_ULEB => {
+                state.segment_offset = state.segment_offset.wrapping_add(cursor.uleb()?);
+            }
+            BIND_OPCODE_DO_BIND => {
+                push(records, &state, &mut place, threaded)?;
+                state.segment_offset = state.segment_offset.wrapping_add(pointer_size);
+            }
+            BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB => {
+                push(records, &state, &mut place, threaded)?;
+                let skip = cursor.uleb()?;
+                state.segment_offset = state
+                    .segment_offset
+                    .wrapping_add(skip)
+                    .wrapping_add(pointer_size);
+            }
+            BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED => {
+                push(records, &state, &mut place, threaded)?;
+                state.segment_offset = state
+                    .segment_offset
+                    .wrapping_add(u64::from(immediate) * pointer_size)
+                    .wrapping_add(pointer_size);
+            }
+            BIND_OPCODE_THREADED => {
+                // Sub-opcode 0 gives the size of the ordinal table and
+                // turns threaded mode on: a bind then adds a name to
+                // the table and has no slot. The chains that the apply
+                // sub-opcode walks are not interpreted, so a threaded
+                // bind lists its symbol and its slots stay unresolved.
+                if immediate == BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB {
+                    let size = cursor.uleb()?;
+                    if size > limit as u64 {
                         return Err(malformed(
                             name,
                             &format!(
-                                "a repeat describes {count} binds, which is more than the file has room for"
+                                "a threaded ordinal table of {size} entries is more than the file has room for"
                             ),
                         ));
                     }
-                    for _ in 0..count {
-                        push(records, &state, &mut place, threaded)?;
-                        state.segment_offset = state.segment_offset.wrapping_add(step);
-                    }
+                    threaded = true;
                 }
-                _ => {}
             }
+            BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB => {
+                let count = cursor.uleb()?;
+                let skip = cursor.uleb()?;
+                let step = skip.wrapping_add(pointer_size);
+                // Stops at the limit and does not loop `count` times.
+                if count > limit.saturating_sub(records.len()) as u64 {
+                    return Err(malformed(
+                        name,
+                        &format!(
+                            "a repeat describes {count} binds, which is more than the file has room for"
+                        ),
+                    ));
+                }
+                for _ in 0..count {
+                    push(records, &state, &mut place, threaded)?;
+                    state.segment_offset = state.segment_offset.wrapping_add(step);
+                }
+            }
+            _ => {}
         }
-        *name_bytes_total = place.name_bytes;
     }
+    *name_bytes_total = place.name_bytes;
     Ok(())
 }
 

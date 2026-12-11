@@ -489,6 +489,17 @@ fn table_variants() -> Vec<(String, Vec<u8>)> {
     add("dyld-info-export-size-max", info_file.clone(), &|b| {
         put_u32(b, info + 44, u32::MAX)
     });
+    // The chained fixups walk leaves the data segment. This was a refused
+    // file; the loader now skips the table and names it.
+    let data_const = commands_of(&main, LC_SEGMENT_64)
+        .into_iter()
+        .find(|at| &main[at + 8..at + 20] == b"__DATA_CONST")
+        .expect("a data segment");
+    add(
+        "chained-fixups-walk-leaves-the-segment",
+        main.clone(),
+        &|b| put_u64(b, data_const + 48, 0),
+    );
     cases.extend(indirect_symbol_variants());
     cases
 }
@@ -732,7 +743,10 @@ fn header_oddities() -> Vec<(String, Vec<u8>)> {
 #[test]
 fn files_refused_for_a_reason_the_headers_show_are_refused_with_the_loaders_error() {
     let cases = header_refusals();
-    assert!(cases.len() > 15, "{} cases", cases.len());
+    // 21 cases remain refusals; the table cases that were refused here
+    // before the loader degraded for them are in `table_variants`, served
+    // by `files_the_loader_takes_are_still_served_from_their_headers`.
+    assert!(cases.len() > 20, "{} cases", cases.len());
     let mut wrong = Vec::new();
     for (name, bytes) in &cases {
         let file = temp_file(bytes);
