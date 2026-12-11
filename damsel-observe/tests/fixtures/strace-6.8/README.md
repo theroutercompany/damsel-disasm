@@ -245,3 +245,48 @@ int main(void) {
   return 0;
 }
 ```
+
+## Logs for the follow-up tests (`tests/trace_replay_followups.rs`)
+
+`over-midnight-tt/` and `over-midnight-ttt/`: one program (`mid.c`) that
+makes a page writable, executable and runs it in the parent, in a child that
+ends before midnight, in a child that runs after midnight only, and in the
+parent again after a 5 s sleep. The `-ttt` recording is plain. The `-tt`
+recording was made with the time zone set so that the local time at the
+start was 3 s before midnight (`TZ` is a POSIX string with an offset of
+`XXX-H:M:S`, computed from `date -u +%s`), so the parent's log passes
+midnight (`23:59:59` to `00:00:02`) and the log of the second child has times
+after it only. Both:
+
+    cc -O1 mid.c -o mid
+    strace -ff -tt  -T -yy --seccomp-bpf -e trace=%memory,%process -o over-midnight-tt/t ./mid
+    strace -ff -ttt -T -yy --seccomp-bpf -e trace=%memory,%process -o over-midnight-ttt/t ./mid
+
+```c
+/* mid.c */
+#define _GNU_SOURCE
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <string.h>
+#include <unistd.h>
+#include <stdio.h>
+static const unsigned char code[] = {0xb8,0x2a,0,0,0,0xc3};
+static void stage(void) {
+  unsigned char *p = mmap(0, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+  memcpy(p, code, sizeof code);
+  mprotect(p, 4096, PROT_READ|PROT_EXEC);
+  fprintf(stderr, "ran %d\n", ((int(*)(void))p)());
+}
+int main(void) {
+  stage();
+  pid_t early = fork();
+  if (early == 0) { stage(); _exit(0); }
+  waitpid(early, 0, 0);
+  sleep(5);
+  pid_t late = fork();
+  if (late == 0) { stage(); _exit(0); }
+  waitpid(late, 0, 0);
+  stage();
+  return 0;
+}
+```

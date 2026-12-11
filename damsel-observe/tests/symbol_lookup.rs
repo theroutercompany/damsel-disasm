@@ -77,3 +77,48 @@ fn an_address_past_the_end_of_a_sized_symbol_is_in_no_symbol() {
     assert_eq!(found(0x1400), None);
     assert_eq!(found(0x2000), None);
 }
+
+/// An index with `sections` code ranges of 0x800 bytes, 0x1000 apart,
+/// and one symbol of unknown size at the start of the last one.
+fn many_sections(sections: u64) -> (SymbolIndex, u64) {
+    let last = (sections - 1) * 0x1000;
+    let index = SymbolIndex::from_entries(
+        [(last, 0_u64, "label".to_string())],
+        (0..sections).map(|section| (section * 0x1000, section * 0x1000 + 0x800)),
+    );
+    (index, last)
+}
+
+fn time_of_lookups(index: &SymbolIndex, last: u64, lookups: u64) -> std::time::Duration {
+    let mut best = std::time::Duration::MAX;
+    for _ in 0..3 {
+        let started = std::time::Instant::now();
+        let mut hits = 0_u64;
+        for step in 0..lookups {
+            if index.lookup(last + 0x10 + step % 0x700).is_some() {
+                hits += 1;
+            }
+        }
+        assert_eq!(hits, lookups);
+        best = best.min(started.elapsed());
+    }
+    best
+}
+
+#[test]
+fn a_symbol_of_unknown_size_costs_the_same_with_4096_code_sections_as_with_one() {
+    // 1,280,000 frames in the symbol of a file with 4,096 executable
+    // sections take no more than twice the time of one section.
+    const FRAMES: u64 = 1_280_000;
+    let (one, one_last) = many_sections(1);
+    let (many, many_last) = many_sections(4_096);
+    let with_one = time_of_lookups(&one, one_last, FRAMES);
+    let with_many = time_of_lookups(&many, many_last, FRAMES);
+    assert!(
+        with_many <= with_one * 2,
+        "4,096 sections took {with_many:?}, one section {with_one:?}"
+    );
+    // The answers do not change: past the end of the section, none.
+    assert!(many.lookup(many_last + 0x800).is_none());
+    assert!(many.lookup(many_last + 0x7ff).is_some());
+}
