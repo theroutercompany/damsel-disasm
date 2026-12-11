@@ -221,3 +221,50 @@ fn a_bad_header_or_load_command_is_still_a_load_error() {
         Err(MachoError::MalformedFatBinary(_))
     ));
 }
+
+const LC_DYSYMTAB: u32 = 0x0b;
+
+/// Field `index` of the dysymtab command (u32 fields after the command
+/// header): 0 ilocalsym, 1 nlocalsym, 2 iextdefsym, 3 nextdefsym, 4
+/// iundefsym, 5 nundefsym, 12 indirectsymoff, 13 nindirectsyms.
+fn dysymtab_field(bytes: &[u8], index: usize) -> usize {
+    command(bytes, &[LC_DYSYMTAB]) + 8 + 4 * index
+}
+
+/// Load on a thread and give up waiting after a bound, so a regression
+/// that spins fails the test and does not hang the run.
+fn load_bounded(bytes: Vec<u8>) -> Result<damsel_core::BinaryImage, MachoError> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(load_bytes(Some("case".to_string()), bytes));
+    });
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the load returns; its cost is bound by the file, not by a header field")
+}
+
+#[test]
+fn a_dysymtab_range_outside_the_symbol_table_does_not_spin_the_load() {
+    // Each count is a 4-byte header field. A count far past the symbol
+    // table must end the load in time; it must not make the loader walk 4
+    // billion indices. The ranges the loader reads (undefined symbols,
+    // indirect table) must also say so: a diagnostic, or a plain error.
+    // The local and external ranges are not read by the loader, so they
+    // only have to stay cheap.
+    for (index, field, read_by_loader) in [
+        (1, "nlocalsym", false),
+        (3, "nextdefsym", false),
+        (5, "nundefsym", true),
+        (13, "nindirectsyms", true),
+    ] {
+        let mut bytes = fixture("import-lazy");
+        let at = dysymtab_field(&bytes, index);
+        put(&mut bytes, at, 0xFFFF_FFFF);
+        if let Ok(image) = load_bounded(bytes) {
+            assert!(
+                !read_by_loader || !image.diagnostics().is_empty(),
+                "{field}: an out-of-range table loads silently"
+            );
+        }
+    }
+}
