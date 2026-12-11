@@ -10,16 +10,19 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
-- Decompiler: a direct call to a function that never returns (`abort`,
-  `exit`, `_exit`, `_Exit`, `quick_exit`, `__stack_chk_fail`,
-  `__assert_rtn`, `__assert_fail`, `__cxa_throw`, `__cxa_rethrow`,
+- Decompiler: a direct call to an imported function that never returns
+  (`abort`, `exit`, `_exit`, `_Exit`, `quick_exit`, `__stack_chk_fail`,
+  `__chk_fail`, `__fortify_fail`, `__longjmp_chk`, `__assert_rtn`,
+  `__assert_fail`, `__cxa_throw`, `__cxa_rethrow`, `__cxa_pure_virtual`,
   `_Unwind_Resume`, `objc_terminate`, `objc_exception_throw`,
-  `pthread_exit`, `longjmp`, `siglongjmp`, `err`, `errx`, `verr`,
-  `verrx`, `swift_unexpectedError`) now ends its block with a trap, on
-  arm64 and x86_64. The call still renders; the bytes after it start a
-  block of their own instead of reading as running after the call. Names
-  match exactly, with or without the Mach-O leading underscore and the ELF
-  `@plt` / `@@VERSION` suffix.
+  `pthread_exit`, `longjmp`, `siglongjmp`, `err`, `errx`, `verr`, `verrx`,
+  `swift_unexpectedError`, `std::terminate`) now ends its block, on arm64
+  and x86_64. The call still renders, followed by `// does not return`;
+  the bytes after it start a block of their own instead of reading as
+  running after the call. Only an import counts, matched by exact C name
+  (one Mach-O leading underscore removed); a function defined in the image
+  or a name the user gave never ends a path. Today that is the Mach-O stub
+  imports; ELF PLT calls are not named yet (#515).
 - Annotations in bulk. `annotate <project> --at <place> --comment|--tag`
   puts a comment or tag on any address inside the image that the place
   resolver accepts
