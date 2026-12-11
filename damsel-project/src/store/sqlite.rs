@@ -147,14 +147,23 @@ pub fn open(
 
 /// Fails with [`StoreError::ProjectNotFound`] unless `conn` holds a damsel
 /// project: a schema version and a `project_meta` row for `project_id`.
+///
+/// A file another connection holds (an `analyze` filling it) fails with
+/// that error instead: it may well be a project.
 fn require_project(conn: &Connection, path: &Path) -> Result<(), StoreError> {
-    let not_project =
+    let none =
         || StoreError::ProjectNotFound(format!("{} is not a damsel project", path.display()));
+    let not_project = |error: rusqlite::Error| match error.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+            StoreError::Sqlite(error)
+        }
+        _ => none(),
+    };
     let version: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(|_| not_project())?;
+        .map_err(not_project)?;
     if version < 1 {
-        return Err(not_project());
+        return Err(none());
     }
     let has_id: bool = conn
         .query_row(
@@ -163,7 +172,7 @@ fn require_project(conn: &Connection, path: &Path) -> Result<(), StoreError> {
             [],
             |r| r.get(0),
         )
-        .map_err(|_| not_project())?;
+        .map_err(not_project)?;
     let has_id = has_id
         && conn
             .query_row(
@@ -171,9 +180,9 @@ fn require_project(conn: &Connection, path: &Path) -> Result<(), StoreError> {
                 [],
                 |r| r.get::<_, bool>(0),
             )
-            .map_err(|_| not_project())?;
+            .map_err(not_project)?;
     if !has_id {
-        return Err(not_project());
+        return Err(none());
     }
     Ok(())
 }
@@ -372,7 +381,11 @@ impl SqliteStore {
     /// batch. A process killed during the batch leaves `project.db` with
     /// the schema and a `-journal`; the next connection to open it rolls
     /// the batch back, which leaves the same store a killed batch under
-    /// the write-ahead log leaves.
+    /// the write-ahead log leaves. A reader that opens the store meanwhile
+    /// gets SQLite's busy error. A power loss during the batch can damage
+    /// the new store (rollback journal with `synchronous = NORMAL`), where
+    /// the write-ahead log would only lose the batch; the store holds
+    /// nothing else yet.
     pub fn begin_load(&mut self) -> Result<(), StoreError> {
         if self.created {
             // SQLite answers busy while another connection has the file
