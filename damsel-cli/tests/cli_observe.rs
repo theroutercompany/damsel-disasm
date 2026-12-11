@@ -870,6 +870,38 @@ mod snapshot {
             .code(1)
             .stderr(predicates::str::contains("error [process_not_found]"));
     }
+
+    /// A path that is not UTF-8 is carried as text and opened from that
+    /// text, so it would open another project than the one named: it is
+    /// refused, as the project beside a module already is.
+    #[test]
+    fn a_project_path_that_is_not_utf8_is_a_typed_error() {
+        use std::os::unix::ffi::OsStrExt;
+        let _alone = alone();
+        let dir = work_dir("odd-project");
+        let project = dir.join(std::ffi::OsStr::from_bytes(b"app\xff.damsel"));
+        std::fs::create_dir_all(&project).expect("project directory");
+        std::fs::write(project.join("project.db"), b"").expect("store");
+
+        let output = damsel()
+            .args(["observe", "snapshot"])
+            .arg(std::process::id().to_string())
+            .args(["--format", "json", "--project"])
+            .arg(&project)
+            .output()
+            .expect("run damsel-cli");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&output.stderr).expect("JSON on stderr");
+        assert_eq!(error["data"]["code"], "project_not_found");
+        assert!(
+            error["data"]["message"]
+                .as_str()
+                .expect("message")
+                .contains("UTF-8"),
+            "{error}"
+        );
+    }
 }
 
 #[cfg(not(target_os = "linux"))]

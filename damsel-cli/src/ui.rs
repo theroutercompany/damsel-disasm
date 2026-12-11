@@ -25,6 +25,7 @@ mod annotation_index_tests;
 mod coverage;
 mod functions;
 mod image;
+mod imports;
 mod open_path;
 #[cfg(test)]
 mod project_image_tests;
@@ -793,6 +794,10 @@ async fn run_async(
             get(project_cfg),
         )
         .route("/api/images/{image_id}/hex", get(image_hex))
+        .route(
+            "/api/images/{image_id}/imports",
+            get(imports::image_imports_page),
+        )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .with_state(state);
 
