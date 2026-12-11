@@ -20,6 +20,7 @@ if (inPage) {
       forgetStrings();
       forgetFunctions();
       forgetCalls();
+      forgetFindBytes();
       forgetImage();
       restorePlace().catch(() => forgetImage());
     }
@@ -155,6 +156,10 @@ const elements = !inPage ? {} : {
   inspectorTitle: document.getElementById("inspector-title"),
   inspectorWhere: document.getElementById("inspector-where"),
   inspectorContent: document.getElementById("inspector-content"),
+  dataInspector: document.getElementById("data-inspector"),
+  dataEndian: document.getElementById("data-endian"),
+  dataStatus: document.getElementById("data-status"),
+  dataRows: document.getElementById("data-rows"),
   sectionGroup: document.getElementById("section-group"),
   symbolGroup: document.getElementById("symbol-group"),
   addressGroup: document.getElementById("address-group"),
@@ -225,6 +230,17 @@ const elements = !inPage ? {} : {
   stringsList: document.getElementById("strings-list"),
   stringsMore: document.getElementById("strings-more"),
   stringsFirst: document.getElementById("strings-first"),
+  findBytesButton: document.getElementById("find-bytes-button"),
+  findBytesPane: document.getElementById("find-bytes-pane"),
+  findBytesClose: document.getElementById("find-bytes-close"),
+  findBytesForm: document.getElementById("find-bytes-form"),
+  findBytesPattern: document.getElementById("find-bytes-pattern"),
+  findBytesSection: document.getElementById("find-bytes-section"),
+  findBytesHint: document.getElementById("find-bytes-hint"),
+  findBytesStatus: document.getElementById("find-bytes-status"),
+  findBytesMessage: document.getElementById("find-bytes-message"),
+  findBytesList: document.getElementById("find-bytes-list"),
+  findBytesMore: document.getElementById("find-bytes-more"),
   functionsButton: document.getElementById("functions-button"),
   functionsPane: document.getElementById("functions-pane"),
   functionsClose: document.getElementById("functions-close"),
@@ -841,7 +857,9 @@ function forgetImage() {
   forgetFunctions();
   forgetImports();
   forgetCalls();
+  forgetFindBytes();
   forgetGraph();
+  forgetData();
   previews.clear();
   hidePreview();
   forgetSession(pageStorage("sessionStorage"));
@@ -881,7 +899,9 @@ function adoptImage(image) {
   forgetFunctions();
   forgetImports();
   forgetCalls();
+  forgetFindBytes();
   forgetGraph();
+  forgetData();
   previews.clear();
   forgetMinimap();
   populateSections();
@@ -1846,6 +1866,8 @@ function renderInspector() {
     elements.inspectorWhere.hidden = true;
     elements.inspectorContent.innerHTML =
       '<p class="inspector-empty">Select an instruction to inspect references and recovered values.</p>';
+    forgetData();
+    elements.inspectorContent.append(elements.dataInspector);
     renderHex();
     renderPseudocode();
     followCalls();
@@ -1880,6 +1902,9 @@ function renderInspector() {
     blocks.push(renderAnalysisBlock(data.analysis));
   }
   elements.inspectorContent.innerHTML = blocks.join("");
+  // The data section outlives the blocks above: it is put back after them.
+  elements.inspectorContent.append(elements.dataInspector);
+  renderData(instruction);
 
   elements.inspectorContent
     .querySelectorAll("[data-jump-target]")
@@ -4960,6 +4985,15 @@ const SHORTCUTS = [
     run: () => openXrefs(),
   },
   {
+    action: "find-bytes",
+    match: [{ key: "b" }],
+    title: "Find bytes in the image",
+    description:
+      "Show or hide the byte search: a hex pattern with ?? for any byte; in the list, Enter goes to a match",
+    available: needsImage,
+    run: () => toggleFindBytes(),
+  },
+  {
     action: "strings",
     match: [{ key: "s" }],
     title: "Show or hide the strings",
@@ -5519,6 +5553,7 @@ function installEventHandlers() {
   installNoteHandlers();
   installXrefHandlers();
   installStringsHandlers();
+  installFindBytesHandlers();
   installFunctionsHandlers();
   installImportsHandlers();
   installCallsHandlers();
@@ -6918,6 +6953,7 @@ function toggleStrings() {
   }
   // One panel at a time over the inspector column.
   closeFunctions();
+  closeFindBytes();
   closeImports();
   stringsBox.opener = document.activeElement;
   elements.stringsPane.hidden = false;
@@ -7099,6 +7135,496 @@ function installStringsHandlers() {
   );
   window.addEventListener("resize", placeStrings);
   document.addEventListener("scroll", placeStrings, { capture: true, passive: true });
+}
+
+// --- Find bytes: a byte pattern with wildcards in the image (#494).
+
+// The matches asked of the server at a time; the route cuts a page at 1000.
+const FIND_BYTES_PAGE = 100;
+// The most bytes a pattern may have: the route's limit.
+const FIND_BYTES_MAX = 256;
+
+// Checks a pattern the way the route does, so that a typo is told before a
+// request: hex digit pairs and `??` (any byte), with whitespace between
+// bytes. `{ bytes, error }`: the count of bytes, and what is wrong with the
+// pattern or null. An empty pattern has no bytes and no error: there is
+// nothing to ask yet.
+function parseBytePattern(text) {
+  const groups = typeof text === "string" ? text.split(/[ \t\n\r\f]+/).filter((group) => group !== "") : [];
+  let bytes = 0;
+  let fixed = 0;
+  const bad = (error) => ({ bytes: 0, error });
+  for (const group of groups) {
+    if (group.length % 2 !== 0) {
+      return bad(`"${group}" has an odd number of digits; write each byte as two hex digits or ??.`);
+    }
+    for (let at = 0; at < group.length; at += 2) {
+      const pair = group.slice(at, at + 2);
+      if (pair === "??") {
+        bytes += 1;
+      } else if (/^[0-9a-f]{2}$/i.test(pair)) {
+        bytes += 1;
+        fixed += 1;
+      } else {
+        return bad(`"${pair}" is no byte; write two hex digits or ??.`);
+      }
+    }
+  }
+  if (bytes > FIND_BYTES_MAX) {
+    return bad(`The pattern has ${bytes} bytes; at most ${FIND_BYTES_MAX} are allowed.`);
+  }
+  if (bytes > 0 && fixed === 0) {
+    return bad("The pattern has no fixed byte; every byte is ??.");
+  }
+  return { bytes, error: null };
+}
+
+// The URL of one page of matches of `pattern` in the image: after the
+// address `after` (the `next` of the page before, or null for the first
+// page), in the section `section` (all sections when ""). What is no
+// address is not sent.
+function findBytesRequest(
+  imageId,
+  { pattern, section = "", after = null, limit = FIND_BYTES_PAGE },
+) {
+  const query = new URLSearchParams({ pattern: String(pattern), limit: String(limit) });
+  if (typeof section === "string" && section !== "") {
+    query.set("section", section);
+  }
+  const from = after === null ? null : normalAddress(after);
+  if (from !== null) {
+    query.set("after", from);
+  }
+  return `/api/images/${encodeURIComponent(imageId)}/find-bytes?${query}`;
+}
+
+// A page of the find-bytes route as the panel keeps it: `{ matches,
+// truncated, next, scanned, stopped }`, each match `{ address, section,
+// function }` with the address as "0x..." in lower case and `function` null
+// or `{ name, address }`. A page that says it goes on but names no place to
+// continue from is taken as the last one. Entries the page cannot use are
+// left out; an answer of another form is null.
+function findBytesPage(answer) {
+  if (answer === null || typeof answer !== "object" || !Array.isArray(answer.matches)) {
+    return null;
+  }
+  const matches = [];
+  const seen = new Set();
+  for (const entry of answer.matches) {
+    const address = normalAddress(entry?.address);
+    // A row has the id of its address: one row for each address.
+    if (address === null || seen.has(address)) {
+      continue;
+    }
+    seen.add(address);
+    const start = normalAddress(entry.function?.address);
+    const name = entry.function?.name;
+    matches.push({
+      address,
+      section: typeof entry.section === "string" ? entry.section : "",
+      function:
+        start !== null && typeof name === "string" && name !== "" ? { name, address: start } : null,
+    });
+  }
+  const next = answer.truncated === true ? normalAddress(answer.next) : null;
+  return {
+    matches,
+    truncated: next !== null,
+    next,
+    scanned: Number.isSafeInteger(answer.scanned) ? answer.scanned : null,
+    stopped: typeof answer.stopped === "string" ? answer.stopped : null,
+  };
+}
+
+// Where a match is, as the function it is in and the offset in it
+// (`_main+0x14`), or "" where the image knows no function there.
+function findBytesWhere(match) {
+  const found = match?.function;
+  if (!found) {
+    return "";
+  }
+  const offset = BigInt(match.address) - BigInt(found.address);
+  return offset > 0n ? `${found.name}+0x${offset.toString(16)}` : found.name;
+}
+
+// The line over the list. A search the server cut short because it had
+// looked at as much as one request may is not an answer that there is no
+// more, and the line says so.
+function findBytesStatus({ shown, truncated, stopped }) {
+  const matches = `${shown} ${shown === 1 ? "match" : "matches"}`;
+  if (!truncated) {
+    return shown === 0 ? "No match." : `${matches}.`;
+  }
+  if (stopped === "scan_limit") {
+    return shown === 0
+      ? "No match in the part searched. The server stops a search after a set amount of work; More goes on."
+      : `${matches} in the part searched. More may follow.`;
+  }
+  return `${matches} so far. More may follow.`;
+}
+
+// The panel as the page has it. `rows` are the matches held; `query` the
+// search they answer (a later edit of the text box is a new search only
+// when Find runs), `next` the address the next page starts after, null on
+// the last page. `controller` is the request in flight, aborted when a new
+// search starts or the panel closes, because the server answers one request
+// at a time.
+const findBytesBox = {
+  controller: null,
+  loading: false,
+  image: null,
+  query: null,
+  rows: [],
+  next: null,
+  truncated: false,
+  stopped: null,
+  selected: null,
+  message: "",
+  opener: null,
+};
+
+function findBytesOpen() {
+  return !elements.findBytesPane.hidden;
+}
+
+function findBytesRows() {
+  return [...elements.findBytesList.querySelectorAll(".find-row")];
+}
+
+function selectedFindIndex() {
+  return findBytesBox.rows.findIndex((row) => row.address === findBytesBox.selected);
+}
+
+// The sections of the loaded image in the picker, the choice kept when the
+// section is still there.
+function populateFindBytesSections() {
+  const chosen = elements.findBytesSection.value;
+  const options = [new Option("All sections", "")];
+  for (const section of state.sections) {
+    options.push(new Option(section.name, section.name));
+  }
+  elements.findBytesSection.replaceChildren(...options);
+  elements.findBytesSection.value = state.sections.some((section) => section.name === chosen)
+    ? chosen
+    : "";
+}
+
+// The status line, the message, the button and the list again. The rows
+// are the binary's: written as text, never as markup.
+function renderFindBytes() {
+  elements.findBytesStatus.textContent = findBytesBox.loading
+    ? "Searching…"
+    : findBytesBox.query === null
+      ? ""
+      : findBytesStatus({
+          shown: findBytesBox.rows.length,
+          truncated: findBytesBox.truncated,
+          stopped: findBytesBox.stopped,
+        });
+  elements.findBytesMessage.textContent = findBytesBox.message;
+  elements.findBytesMessage.hidden = findBytesBox.message === "";
+  elements.findBytesMore.hidden = !findBytesBox.truncated;
+  elements.findBytesMore.disabled = findBytesBox.loading;
+  elements.findBytesList.replaceChildren(
+    ...findBytesBox.rows.map((match) => {
+      const row = document.createElement("li");
+      row.className = "find-row";
+      row.id = `find-${match.address}`;
+      row.dataset.address = match.address;
+      row.setAttribute("role", "option");
+      row.setAttribute("aria-selected", String(match.address === findBytesBox.selected));
+      const address = document.createElement("span");
+      address.className = "mono find-address";
+      address.textContent = shownAddress(match.address);
+      const where = document.createElement("span");
+      where.className = "mono find-where";
+      where.textContent = findBytesWhere(match);
+      const section = document.createElement("span");
+      section.className = "find-section";
+      section.textContent = match.section;
+      row.append(address, where, section);
+      return row;
+    }),
+  );
+  if (selectedFindIndex() >= 0) {
+    elements.findBytesList.setAttribute("aria-activedescendant", `find-${findBytesBox.selected}`);
+  } else {
+    elements.findBytesList.removeAttribute("aria-activedescendant");
+  }
+}
+
+// Stops the request in flight, if any. The browser drops it; the server may
+// finish it, but a stale search holds nothing else up.
+function abortFindBytes() {
+  findBytesBox.controller?.abort();
+  findBytesBox.controller = null;
+  findBytesBox.loading = false;
+}
+
+// A search: `fresh` starts one from the text box and the section picker,
+// else the next page of the one held. A search that starts aborts the one
+// before; an answer that is not of the newest search is dropped.
+async function runFindBytes({ fresh = false } = {}) {
+  if (!state.imageId) {
+    return;
+  }
+  if (!fresh && (findBytesBox.loading || !findBytesBox.truncated || findBytesBox.query === null)) {
+    return;
+  }
+  let query = findBytesBox.query;
+  if (fresh) {
+    const pattern = elements.findBytesPattern.value.trim();
+    const checked = parseBytePattern(pattern);
+    abortFindBytes();
+    if (checked.error !== null || checked.bytes === 0) {
+      Object.assign(findBytesBox, {
+        query: null,
+        rows: [],
+        next: null,
+        truncated: false,
+        stopped: null,
+        selected: null,
+        message: checked.error ?? "Type a pattern: hex bytes, with ?? for any byte.",
+      });
+      renderFindBytes();
+      return;
+    }
+    query = { pattern, section: elements.findBytesSection.value };
+    Object.assign(findBytesBox, {
+      image: state.imageId,
+      query,
+      rows: [],
+      next: null,
+      truncated: false,
+      stopped: null,
+      selected: null,
+    });
+    elements.findBytesList.scrollTop = 0;
+  }
+  const image = state.imageId;
+  const controller = new AbortController();
+  findBytesBox.controller?.abort();
+  findBytesBox.controller = controller;
+  findBytesBox.loading = true;
+  findBytesBox.message = "";
+  renderFindBytes();
+  let page = null;
+  let failure = "The server could not be reached.";
+  try {
+    const response = await apiFetch(
+      findBytesRequest(image, { ...query, after: fresh ? null : findBytesBox.next }),
+      { signal: controller.signal },
+    );
+    if (response.ok) {
+      page = findBytesPage(await response.json());
+      failure = "The server did not answer with matches.";
+    } else {
+      failure = await refusal(response);
+    }
+  } catch (error) {
+    if (controller.signal.aborted) {
+      return;
+    }
+  }
+  if (findBytesBox.controller !== controller || findBytesBox.image !== image) {
+    return;
+  }
+  findBytesBox.controller = null;
+  findBytesBox.loading = false;
+  if (page === null) {
+    findBytesBox.message = `The search failed. ${failure}`;
+    renderFindBytes();
+    return;
+  }
+  const held = new Set(findBytesBox.rows.map((row) => row.address));
+  findBytesBox.rows = [...findBytesBox.rows, ...page.matches.filter((row) => !held.has(row.address))];
+  findBytesBox.next = page.next;
+  findBytesBox.truncated = page.truncated;
+  findBytesBox.stopped = page.stopped;
+  renderFindBytes();
+  if (fresh && findBytesBox.rows.length > 0) {
+    selectFind(0, { scroll: false });
+  }
+}
+
+// Chooses held row `index`: marks it and brings it into view.
+function selectFind(index, { scroll = true } = {}) {
+  const match = findBytesBox.rows[index];
+  if (!match) {
+    return;
+  }
+  findBytesBox.selected = match.address;
+  for (const row of findBytesRows()) {
+    row.setAttribute("aria-selected", String(row.dataset.address === match.address));
+  }
+  elements.findBytesList.setAttribute("aria-activedescendant", `find-${match.address}`);
+  const row = document.getElementById(`find-${match.address}`);
+  if (row && scroll) {
+    revealInList(elements.findBytesList, row);
+  }
+}
+
+// Enter or a click: the listing goes to the match.
+function openFind(index) {
+  const match = findBytesBox.rows[index];
+  if (!match || !state.imageId) {
+    return;
+  }
+  selectFind(index);
+  showAddress(match.address);
+}
+
+function placeFindBytes() {
+  placeOverInspector(elements.findBytesPane);
+}
+
+// `b` or the Find bytes button: shows the panel, or hides it.
+function toggleFindBytes() {
+  if (findBytesOpen()) {
+    closeFindBytes();
+    return;
+  }
+  if (!state.imageId) {
+    setBanner("Load a binary to search its bytes.", "info");
+    return;
+  }
+  // One panel at a time over the inspector column.
+  closeStrings();
+  closeFunctions();
+  closeImports();
+  findBytesBox.opener = document.activeElement;
+  elements.findBytesPane.hidden = false;
+  elements.findBytesButton.setAttribute("aria-pressed", "true");
+  elements.body.dataset.findBytes = "on";
+  populateFindBytesSections();
+  placeFindBytes();
+  renderFindBytes();
+  elements.findBytesPattern.focus({ preventScroll: true });
+  if (window.matchMedia("(max-width: 80rem)").matches) {
+    // On a narrow window the panel is in the page flow, below the listing.
+    elements.findBytesPane.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function closeFindBytes() {
+  // A search still on its way is for a panel that is gone.
+  abortFindBytes();
+  if (!findBytesOpen()) {
+    return;
+  }
+  const inside = elements.findBytesPane.contains(document.activeElement);
+  elements.findBytesPane.hidden = true;
+  elements.findBytesButton.setAttribute("aria-pressed", "false");
+  delete elements.body.dataset.findBytes;
+  const opener = findBytesBox.opener;
+  findBytesBox.opener = null;
+  if (!inside) {
+    return;
+  }
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus({ preventScroll: true });
+  } else {
+    document.activeElement.blur();
+  }
+}
+
+// What Escape does with the focus in the panel: closes it. Returns false
+// when the focus is elsewhere.
+function escapeInFindBytes() {
+  if (!findBytesOpen() || !elements.findBytesPane.contains(document.activeElement)) {
+    return false;
+  }
+  closeFindBytes();
+  return true;
+}
+
+// The image the page shows changed: what the panel holds is of another.
+function forgetFindBytes() {
+  closeFindBytes();
+  Object.assign(findBytesBox, {
+    image: null,
+    query: null,
+    rows: [],
+    next: null,
+    truncated: false,
+    stopped: null,
+    selected: null,
+    message: "",
+  });
+  elements.findBytesPattern.value = "";
+  populateFindBytesSections();
+  renderFindBytes();
+}
+
+function installFindBytesHandlers() {
+  elements.findBytesButton.addEventListener("click", toggleFindBytes);
+  elements.findBytesClose.addEventListener("click", closeFindBytes);
+  elements.findBytesForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    runFindBytes({ fresh: true });
+  });
+  elements.findBytesPattern.addEventListener("input", () => {
+    // A typo is told while typing; a pattern that is fine says nothing.
+    const checked = parseBytePattern(elements.findBytesPattern.value);
+    elements.findBytesHint.textContent =
+      checked.error ??
+      (checked.bytes > 0
+        ? `${checked.bytes} ${checked.bytes === 1 ? "byte" : "bytes"}.`
+        : "Hex bytes, ?? matches any byte.");
+  });
+  elements.findBytesPattern.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" && findBytesBox.rows.length > 0) {
+      event.preventDefault();
+      if (selectedFindIndex() < 0) {
+        selectFind(0);
+      }
+      elements.findBytesList.focus();
+    }
+  });
+  elements.findBytesMore.addEventListener("click", () => runFindBytes());
+  elements.findBytesList.addEventListener("click", (event) => {
+    const row = event.target.closest(".find-row");
+    const index = row
+      ? findBytesBox.rows.findIndex((match) => match.address === row.dataset.address)
+      : -1;
+    if (index >= 0) {
+      openFind(index);
+    }
+  });
+  elements.findBytesList.addEventListener("keydown", (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+    const at = selectedFindIndex();
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (at >= 0) {
+        openFind(at);
+      }
+      return;
+    }
+    if (event.key === " ") {
+      // Space is the list's: it never toggles the listing's bookmark.
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (event.key === "/") {
+      event.preventDefault();
+      event.stopPropagation();
+      elements.findBytesPattern.focus();
+      elements.findBytesPattern.select();
+      return;
+    }
+    const step = stringsStep(findBytesBox.rows.length, at, event.key, 10);
+    if (step === null) {
+      return;
+    }
+    event.preventDefault();
+    selectFind(step);
+  });
+  window.addEventListener("resize", placeFindBytes);
+  document.addEventListener("scroll", placeFindBytes, { capture: true, passive: true });
 }
 
 // --- The functions of the bound project (WEB-F06).
@@ -8012,6 +8538,7 @@ function toggleFunctions() {
   }
   // One panel at a time over the inspector column.
   closeStrings();
+  closeFindBytes();
   closeImports();
   functionsBox.opener = document.activeElement;
   elements.functionsPane.hidden = false;
@@ -8550,6 +9077,7 @@ function toggleImports() {
   // One panel at a time over the inspector column.
   closeStrings();
   closeFunctions();
+  closeFindBytes();
   importsBox.opener = document.activeElement;
   elements.importsPane.hidden = false;
   elements.importsButton.setAttribute("aria-pressed", "true");
@@ -11612,6 +12140,363 @@ async function renderHex() {
   }
 }
 
+// --- The data inspector: the selected bytes read as typed values.
+
+const DATA_STRING_BYTES = 64;
+const DATA_NUMBER_BYTES = 16;
+const DATA_INTEGERS = [
+  [1, "int8", "uint8"],
+  [2, "int16", "uint16"],
+  [4, "int32", "uint32"],
+  [8, "int64", "uint64"],
+];
+
+// The byte order of the image. Every supported target (arm64, arm64e,
+// x86_64) is little-endian; the reader can flip it in the inspector.
+function dataEndianness(architecture) {
+  return "little";
+}
+
+// The integer of `width` bytes at the start of `bytes`, as a BigInt (a
+// Number would round above 2^53), or null if there are fewer bytes.
+function readInteger(bytes, width, signed, little) {
+  if (!Array.isArray(bytes) || bytes.length < width) {
+    return null;
+  }
+  let value = 0n;
+  for (let step = 0; step < width; step += 1) {
+    const byte = bytes[little ? width - 1 - step : step];
+    value = (value << 8n) | BigInt(byte & 0xff);
+  }
+  return signed ? BigInt.asIntN(width * 8, value) : value;
+}
+
+// The float of `width` bytes (4 or 8) at the start of `bytes`, or null.
+function readFloat(bytes, width, little) {
+  if (!Array.isArray(bytes) || bytes.length < width) {
+    return null;
+  }
+  const view = new DataView(new ArrayBuffer(width));
+  for (let at = 0; at < width; at += 1) {
+    view.setUint8(at, bytes[at] & 0xff);
+  }
+  return width === 4 ? view.getFloat32(0, little) : view.getFloat64(0, little);
+}
+
+// A float as text: the shortest form that reads back as the same value of
+// that width, "NaN", "Infinity", "-Infinity" and "-0" named.
+function formatFloat(value, width) {
+  if (Number.isNaN(value)) {
+    return "NaN";
+  }
+  if (value === Infinity || value === -Infinity) {
+    return value > 0 ? "Infinity" : "-Infinity";
+  }
+  if (value === 0) {
+    return Object.is(value, -0) ? "-0" : "0";
+  }
+  if (width === 4) {
+    for (let digits = 1; digits <= 9; digits += 1) {
+      const candidate = Number(value.toPrecision(digits));
+      if (Math.fround(candidate) === value) {
+        return String(candidate);
+      }
+    }
+  }
+  return String(value);
+}
+
+// The C string at the start of `bytes`: up to the first NUL or 64 bytes.
+// `text` holds printable ASCII; the rest is escaped, so the text is safe to
+// show. `length` counts the bytes read.
+function cstringPreview(bytes) {
+  const list = Array.isArray(bytes) ? bytes : [];
+  const escapes = { 9: "\\t", 10: "\\n", 13: "\\r", 34: '\\"', 92: "\\\\" };
+  let text = "";
+  let length = 0;
+  let terminated = false;
+  for (const byte of list) {
+    if (length >= DATA_STRING_BYTES) {
+      break;
+    }
+    if (byte === 0) {
+      terminated = true;
+      break;
+    }
+    text +=
+      escapes[byte] ??
+      (byte >= 0x20 && byte <= 0x7e
+        ? String.fromCharCode(byte)
+        : `\\x${(byte & 0xff).toString(16).padStart(2, "0")}`);
+    length += 1;
+  }
+  const truncated = !terminated && length >= DATA_STRING_BYTES && list.length > DATA_STRING_BYTES;
+  return { text, length, terminated, truncated };
+}
+
+// Where a 64-bit pointer lands in the image: `{ address, section, symbol }`,
+// or null if it lands in no section. `symbol` is the function (from the
+// project's list) that starts exactly there, else null.
+function pointerTarget(value, sections, functions) {
+  if (typeof value !== "bigint" || !Array.isArray(sections)) {
+    return null;
+  }
+  const holder = sections.find((section) => {
+    const start = addressBigInt(section?.address);
+    const size = addressBigInt(section?.size);
+    return start !== null && size !== null && value >= start && value - start < size;
+  });
+  if (!holder) {
+    return null;
+  }
+  const address = `0x${value.toString(16)}`;
+  const found = Array.isArray(functions)
+    ? functions.find((entry) => addressBigInt(entry?.address) === value && typeof entry?.name === "string")
+    : null;
+  return { address, section: String(holder.name ?? ""), symbol: found ? found.name : null };
+}
+
+// The bytes to ask the hex route for: from `address` to 64 bytes on, inside
+// the section that holds it. Null if no section does.
+function dataRequest(address, sections) {
+  const at = addressBigInt(address);
+  if (at === null || !Array.isArray(sections)) {
+    return null;
+  }
+  for (const section of sections) {
+    const start = addressBigInt(section?.address);
+    const size = addressBigInt(section?.size);
+    if (start === null || size === null || at < start || at - start >= size) {
+      continue;
+    }
+    const left = start + size - at;
+    const wanted = BigInt(DATA_STRING_BYTES);
+    return { address: `0x${at.toString(16)}`, length: Number(left < wanted ? left : wanted) };
+  }
+  return null;
+}
+
+// The bytes of a hex route answer as numbers, or null if it is damaged.
+function dataBytes(payload) {
+  const expanded = expandHex(payload);
+  if (!Array.isArray(expanded?.rows) || (typeof payload?.data === "string" && expanded.rows.length === 0 && payload.data !== "")) {
+    return null;
+  }
+  return expanded.rows.flatMap((row) => row.hex.map((byte) => Number.parseInt(byte, 16)));
+}
+
+// The rows of the inspector from `bytes`: `{ id, label, values, note,
+// short }`. Each value is `{ text, copy, jump? }`; `short` says what is
+// missing when the bytes run out, and then `values` is empty.
+function dataRows(bytes, { little, sections, functions }) {
+  const list = Array.isArray(bytes) ? bytes : [];
+  const numbers = list.slice(0, DATA_NUMBER_BYTES);
+  const missing = (width) => ({
+    values: [],
+    note: "",
+    short: `needs ${width} byte${width === 1 ? "" : "s"}, ${list.length} here`,
+  });
+  const rows = [];
+  for (const [width, signedId, unsignedId] of DATA_INTEGERS) {
+    for (const [id, signed] of [
+      [signedId, true],
+      [unsignedId, false],
+    ]) {
+      const value = readInteger(numbers, width, signed, little);
+      if (value === null) {
+        rows.push({ id, label: id, ...missing(width) });
+        continue;
+      }
+      const hex = `0x${BigInt.asUintN(width * 8, value).toString(16).padStart(width * 2, "0")}`;
+      rows.push({
+        id,
+        label: id,
+        note: "",
+        values: [
+          { text: value.toString(), copy: value.toString() },
+          { text: hex, copy: hex },
+        ],
+      });
+    }
+  }
+  for (const [id, width] of [
+    ["float32", 4],
+    ["float64", 8],
+  ]) {
+    const value = readFloat(numbers, width, little);
+    if (value === null) {
+      rows.push({ id, label: id, ...missing(width) });
+      continue;
+    }
+    const text = formatFloat(value, width);
+    rows.push({ id, label: id, note: "", values: [{ text, copy: text }] });
+  }
+  const pointer = readInteger(numbers, 8, false, little);
+  if (pointer === null) {
+    rows.push({ id: "pointer", label: "pointer", ...missing(8) });
+  } else {
+    const hex = `0x${pointer.toString(16)}`;
+    const target = pointerTarget(pointer, sections, functions);
+    const value = { text: hex, copy: hex };
+    if (target !== null) {
+      value.jump = target.address;
+    }
+    rows.push({
+      id: "pointer",
+      label: "pointer",
+      note: target === null ? "" : [target.symbol, target.section].filter((part) => part).join(" · "),
+      values: [value],
+    });
+  }
+  const preview = cstringPreview(list);
+  const shown = `"${preview.text}"${preview.truncated ? "…" : ""}`;
+  rows.push({
+    id: "string",
+    label: "string",
+    note: preview.terminated ? `${preview.length} bytes` : preview.truncated ? "first 64 bytes" : "no NUL in view",
+    values: [{ text: shown, copy: preview.text }],
+  });
+  return rows;
+}
+
+// What the inspector holds: the bytes of the selected row, the byte order
+// the reader picked (null: the image's own), and the request in flight.
+const dataBox = { key: null, bytes: null, little: null, controller: null, status: "" };
+
+function dataLittle() {
+  return dataBox.little ?? dataEndianness(state.architecture) === "little";
+}
+
+function forgetData() {
+  dataBox.controller?.abort();
+  Object.assign(dataBox, { key: null, bytes: null, little: null, controller: null, status: "" });
+  if (inPage) {
+    elements.dataInspector.hidden = true;
+    elements.dataRows.replaceChildren();
+    elements.dataStatus.textContent = "";
+  }
+}
+
+function drawData() {
+  const rows = elements.dataRows;
+  rows.replaceChildren();
+  elements.dataEndian.textContent = dataLittle() ? "little-endian" : "big-endian";
+  elements.dataEndian.setAttribute("aria-pressed", String(!dataLittle()));
+  elements.dataStatus.textContent = dataBox.status;
+  if (dataBox.bytes === null) {
+    return;
+  }
+  const functions = projectShown() ? state.functions : null;
+  for (const entry of dataRows(dataBox.bytes, { little: dataLittle(), sections: state.sections, functions })) {
+    const line = document.createElement("div");
+    line.className = "detail-row data-row";
+    line.dataset.dataRow = entry.id;
+    const label = document.createElement("span");
+    label.className = "detail-key";
+    label.textContent = entry.label;
+    line.append(label);
+    const cell = document.createElement("span");
+    cell.className = "mono data-values";
+    if (entry.short) {
+      cell.textContent = entry.short;
+      cell.classList.add("data-short");
+    }
+    for (const value of entry.values) {
+      const part = document.createElement(value.jump ? "button" : "span");
+      part.className = "data-value";
+      part.textContent = value.text;
+      if (value.jump) {
+        part.type = "button";
+        part.classList.add("data-link");
+        part.title = `Go to ${value.jump}`;
+        part.addEventListener("click", () => jumpToAddress(value.jump));
+      }
+      const copy = document.createElement("button");
+      copy.type = "button";
+      copy.className = "data-copy";
+      copy.textContent = "copy";
+      copy.title = `Copy ${entry.label} ${value.copy}`;
+      copy.setAttribute("aria-label", `Copy ${entry.label} value`);
+      copy.addEventListener("click", async () => {
+        try {
+          await window.navigator.clipboard.writeText(value.copy);
+          setBanner(`Copied ${entry.label} ${value.text}.`, "info");
+        } catch (error) {
+          setBanner("The browser did not allow writing to the clipboard.");
+        }
+      });
+      cell.append(part, copy);
+    }
+    if (entry.note) {
+      const note = document.createElement("span");
+      note.className = "data-note";
+      note.textContent = entry.note;
+      cell.append(note);
+    }
+    line.append(cell);
+    rows.append(line);
+  }
+}
+
+// Reads the bytes at the selected row, once per selection: the request of
+// the selection before is dropped.
+async function renderData(instruction) {
+  const section = elements.dataInspector;
+  const address = instruction ? formatAddress(instruction.address) : "n/a";
+  const request = dataRequest(address, state.sections);
+  if (request === null) {
+    const little = dataBox.little;
+    forgetData();
+    dataBox.little = little;
+    section.hidden = false;
+    dataBox.status = address === "n/a" ? "" : "This address is not inside a section of the file.";
+    drawData();
+    return;
+  }
+  section.hidden = false;
+  const key = `${state.imageId}:${request.address}`;
+  if (key === dataBox.key) {
+    drawData();
+    return;
+  }
+  dataBox.controller?.abort();
+  const controller = new AbortController();
+  Object.assign(dataBox, { key, bytes: null, controller, status: "Reading bytes…" });
+  drawData();
+  const imageId = state.imageId;
+  let bytes = null;
+  let status = null;
+  try {
+    const response = await apiFetch(
+      `/api/images/${imageId}/hex?address=${request.address}&length=${request.length}`,
+      { signal: controller.signal },
+    );
+    status = response.status;
+    bytes = response.ok ? dataBytes(await response.json()) : null;
+  } catch (error) {
+    bytes = null;
+  }
+  if (controller.signal.aborted || dataBox.controller !== controller || imageId !== state.imageId) {
+    return;
+  }
+  dataBox.controller = null;
+  if (!dataReadIsFinal(status)) {
+    // Selecting the row again reads it again.
+    dataBox.key = null;
+  }
+  dataBox.bytes = bytes;
+  dataBox.status = bytes === null ? "The bytes could not be read." : bytes.length === 0 ? "The file holds no bytes here." : "";
+  drawData();
+}
+
+// Whether the answer of a read of the inspector's bytes stands for the
+// row: an answer, or a refusal (4xx). No answer (`null`, the request
+// failed) or a server error may pass, so the row is read again when it is
+// selected again.
+export function dataReadIsFinal(status) {
+  return Number.isInteger(status) && status < 500;
+}
+
 // --- Hover preview.
 
 async function fetchPreview(address) {
@@ -11911,11 +12796,20 @@ function cancelLayers() {
   const strings = escapeClosesReferences(busy) && escapeInStrings();
   // The same for the calls panel; else the references close first, then
   // the calls.
-  const functions = !strings && escapeClosesReferences(busy) && escapeInFunctions();
-  const imports = !strings && !functions && escapeClosesReferences(busy) && escapeInImports();
-  const calls = !strings && !functions && !imports && escapeClosesReferences(busy) && escapeInCalls();
+  const found = !strings && escapeClosesReferences(busy) && escapeInFindBytes();
+  const functions = !strings && !found && escapeClosesReferences(busy) && escapeInFunctions();
+  const imports =
+    !strings && !found && !functions && escapeClosesReferences(busy) && escapeInImports();
+  const calls =
+    !strings &&
+    !found &&
+    !functions &&
+    !imports &&
+    escapeClosesReferences(busy) &&
+    escapeInCalls();
   const alone =
     !strings &&
+    !found &&
     !functions &&
     !imports &&
     !calls &&
@@ -12062,6 +12956,7 @@ async function restorePlace() {
     if (launch === sessionToken) {
       state.project = project;
       forgetFunctions();
+      forgetFindBytes();
       forgetImports();
       updateFileSummary();
       refreshNotes();
@@ -12071,7 +12966,9 @@ async function restorePlace() {
   }
   state.project = project;
   forgetFunctions();
+  forgetFindBytes();
   forgetImports();
+  forgetData();
   resetPalette();
   state.notes = new Map();
   // The notes arrive on their own; the listing is drawn again with them.
@@ -13482,6 +14379,10 @@ if (inPage) {
   installEventHandlers();
   state.recentFiles = loadRecentFiles(pageStorage("localStorage"));
   renderRecentFiles();
+  elements.dataEndian.addEventListener("click", () => {
+    dataBox.little = !dataLittle();
+    drawData();
+  });
   applySettings(loadSettings(pageStorage("localStorage")));
   updateTargetControls();
   updateFileSummary();
@@ -13496,6 +14397,15 @@ if (inPage) {
 
 // Pure helpers, for the tests in ui/test/. The page imports nothing from here.
 export {
+  cstringPreview,
+  dataBytes,
+  dataEndianness,
+  dataRequest,
+  dataRows,
+  formatFloat,
+  pointerTarget,
+  readFloat,
+  readInteger,
   MINIMAP_MAX_BUCKETS,
   MINIMAP_PIXELS_PER_BUCKET,
   createDragHistory,
@@ -13669,6 +14579,13 @@ export {
   filterStrings,
   stringDisplay,
   stringsHeld,
+  FIND_BYTES_PAGE,
+  FIND_BYTES_MAX,
+  parseBytePattern,
+  findBytesRequest,
+  findBytesPage,
+  findBytesStatus,
+  findBytesWhere,
   stringsPage,
   stringsRequest,
   stringsStatus,

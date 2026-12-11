@@ -79,6 +79,16 @@ public enum DamselFormat {
         return abbreviateMiddle(fileName, maxLength: maxFileNameLength)
     }
 
+    /// The subtitle of the window: the name of the function that holds
+    /// the selected instruction, empty when there is none (MAC-F30).
+    public static func workbenchWindowSubtitle(function: String?, maxLength: Int = 48) -> String {
+        guard let name = function?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
+            return ""
+        }
+
+        return abbreviateMiddle(name, maxLength: maxLength)
+    }
+
     public static func shortCount(_ value: Int?) -> String {
         guard let value else {
             return "0"

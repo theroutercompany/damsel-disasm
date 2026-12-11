@@ -413,6 +413,30 @@ impl ServedImage {
 }
 
 impl ServedImage {
+    /// The code symbols the image defines, as `(address, size, name)` in
+    /// address order: where it knows a function starts. A Mach-O symbol
+    /// has no size (0).
+    pub(super) fn function_starts(&self) -> Vec<(u64, u64, String)> {
+        let mut starts: Vec<(u64, u64, String)> = match self {
+            Self::MachO(image) => image
+                .symbols()
+                .iter()
+                .filter(|symbol| symbol.defined && symbol.kind == damsel_core::SymbolKind::Text)
+                .map(|symbol| (symbol.address, symbol.size, symbol.name.clone()))
+                .collect(),
+            Self::Elf(image) => image
+                .symbols
+                .iter()
+                .filter(|symbol| symbol.defined && symbol.is_text)
+                .map(|symbol| (symbol.address, symbol.size, symbol.name.clone()))
+                .collect(),
+        };
+        starts.sort();
+        starts
+    }
+}
+
+impl ServedImage {
     /// The sections of the image as the image routes list them, with
     /// their address ranges: the names the `image` of a project and the
     /// resolve route give (`__TEXT:__text`, `.text`). An ELF image lists
