@@ -54,7 +54,15 @@ public final class WorkbenchStore: ObservableObject {
     @Published public private(set) var statusText = "Awaiting local binary"
     /// Progress of the running upload or decode, nil when idle (MAC-F23).
     @Published public private(set) var operationProgress: OperationProgress?
-    @Published public private(set) var bannerMessage: String?
+    @Published public private(set) var bannerMessage: String? {
+        didSet {
+            // The offer belongs to the message that was set with it.
+            bannerOffersReopen = false
+        }
+    }
+    /// True while the banner says that the file changed on disk and
+    /// offers `reopenFile` (#519).
+    @Published public private(set) var bannerOffersReopen = false
 
     @Published public var targetKind: TargetKind = .section {
         didSet {
@@ -873,6 +881,14 @@ public final class WorkbenchStore: ObservableObject {
         case .revealBinary, .copyBinaryPath:
             guard selectedFileURL != nil else {
                 return .disabled("Load a local binary first.")
+            }
+            return .enabled
+        case .reloadFile:
+            guard selectedFileURL != nil else {
+                return .disabled("Load a local binary first.")
+            }
+            guard !isBusy else {
+                return .disabled("Wait for the current Damsel operation to finish.")
             }
             return .enabled
         case .runDisassembly, .refreshDisassembly:
@@ -3202,7 +3218,7 @@ public final class WorkbenchStore: ObservableObject {
             guard latestSurfaceRequests[surface] == requestID, loadedImage?.imageId == imageId else {
                 return
             }
-            bannerMessage = error.localizedDescription
+            showImageRequestFailure(error)
         }
     }
 
@@ -3265,10 +3281,71 @@ public final class WorkbenchStore: ObservableObject {
             guard requestID == disassemblyRequestID, loadedImage?.imageId == imageId else {
                 return false
             }
-            bannerMessage = error.localizedDescription
+            showImageRequestFailure(error)
             statusText = "Decode failed"
             return false
         }
+    }
+
+    /// Shows why a request for the loaded image failed. When the answer
+    /// is `409 file_changed` and the image is a file opened by its path,
+    /// the banner says so and offers Reopen.
+    private func showImageRequestFailure(_ error: Error) {
+        guard (error as? DamselClientError)?.isFileChanged == true, selectedFileURL != nil else {
+            bannerMessage = error.localizedDescription
+            return
+        }
+        bannerMessage = Self.fileChangedMessage
+        bannerOffersReopen = true
+    }
+
+    private static let fileChangedMessage = "The file changed on disk."
+
+    /// Opens the file of the loaded image again, through the open path
+    /// of Open Binary, for a file that changed on disk (#519). The
+    /// address or section that the listing showed is decoded again in
+    /// the new image; when it does not map there, the first listing of
+    /// the open stays and nothing is said about it. A file that is gone
+    /// shows the error of the open. Returns true when the file is open
+    /// again and nothing newer replaced it.
+    @discardableResult
+    public func reopenFile() async -> Bool {
+        guard let url = selectedFileURL, project == nil else {
+            return false
+        }
+        let route = lastDisassemblyRequest
+        let loads = loadRequestID
+        await loadFile(url)
+        guard loadRequestID == loads + 1,
+              selectedFileURL == url,
+              bannerMessage == nil,
+              disassembly != nil
+        else {
+            return false
+        }
+        guard let route else {
+            return true
+        }
+        let shown = lastDisassemblyRequest
+        if shown?.target == route.target, shown?.window == route.window {
+            // The first listing of the open is that place.
+            return true
+        }
+        let limit = route.window.limit.flatMap(AddressValue.init(text:)).map { String($0.rawValue) } ?? ""
+        let decodesBefore = disassemblyRequestID
+        let decoded = await decodeRoute(
+            route.target,
+            limitText: limit,
+            fromText: route.window.from ?? "",
+            toText: route.window.to ?? "",
+            bytesText: route.window.bytes ?? ""
+        )
+        if !decoded, disassemblyRequestID == decodesBefore + 1 {
+            // The place is not in the new file: its first listing stays.
+            bannerMessage = nil
+            statusText = resultSubtitle
+        }
+        return loadRequestID == loads + 1
     }
 
     public func fetchSymbolSuggestions() async {

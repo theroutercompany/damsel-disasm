@@ -28,7 +28,10 @@ public struct ContentView: View {
     public var body: some View {
         VStack(spacing: 0) {
             if let banner = store.bannerMessage {
-                BannerView(message: banner) {
+                BannerView(
+                    message: banner,
+                    reopen: store.bannerOffersReopen ? reopenFile : nil
+                ) {
                     store.clearBanner()
                 }
             }
@@ -172,6 +175,10 @@ public struct ContentView: View {
         symbolSuggestionTask = nil
     }
 
+    private func reopenFile() {
+        Task { await store.reopenFile() }
+    }
+
     private func activateDisassemblyAction() {
         if store.canCancelOperation {
             store.cancelCurrentOperation()
@@ -205,6 +212,8 @@ public struct ContentView: View {
                 return
             }
             copyToPasteboard(url.path)
+        case .reloadFile:
+            Task { await store.reopenFile() }
         case .runDisassembly, .refreshDisassembly:
             Task { try? await store.runDisassembly() }
         case .cancelAnalysis:
@@ -443,6 +452,8 @@ private struct TitlebarStatusView: View {
 
 private struct BannerView: View {
     let message: String
+    /// Opens the file again; set when the banner says the file changed.
+    let reopen: (() -> Void)?
     let dismiss: () -> Void
 
     var body: some View {
@@ -453,6 +464,10 @@ private struct BannerView: View {
                 .font(.system(.callout, design: .monospaced))
                 .lineLimit(3)
             Spacer(minLength: 16)
+            if let reopen {
+                Button("Reopen", action: reopen)
+                    .help("Open the file again")
+            }
             Button(action: dismiss) {
                 Image(systemName: "xmark")
             }

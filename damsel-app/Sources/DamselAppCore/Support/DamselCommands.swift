@@ -6,6 +6,7 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case showCommandPalette = "app.show_command_palette"
     case revealBinary = "app.reveal_binary"
     case copyBinaryPath = "app.copy_binary_path"
+    case reloadFile = "app.reload_file"
     case runDisassembly = "analysis.disassemble"
     case refreshDisassembly = "analysis.refresh_disassembly"
     case cancelAnalysis = "analysis.cancel"
@@ -228,6 +229,14 @@ public enum DamselCommandRegistry {
         DamselCommandDescriptor(
             id: .copyBinaryPath,
             title: "Copy Binary Path",
+            menuPath: ["File"]
+        ),
+        // Opens the file of the image again, for a file that changed on
+        // disk. Not "Reopen": the palette word "open" finds the two Open
+        // commands only.
+        DamselCommandDescriptor(
+            id: .reloadFile,
+            title: "Reload File",
             menuPath: ["File"]
         ),
         DamselCommandDescriptor(
