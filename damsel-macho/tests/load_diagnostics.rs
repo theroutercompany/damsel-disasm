@@ -31,7 +31,11 @@ fn put(bytes: &mut [u8], offset: usize, value: u32) {
 /// The file offset of the first load command `wanted` of a thin 64-bit
 /// little-endian Mach-O, found by walking the load commands.
 fn command(bytes: &[u8], wanted: &[u32]) -> usize {
-    assert_eq!(&bytes[..4], &[0xcf, 0xfa, 0xed, 0xfe], "thin 64-bit fixture");
+    assert_eq!(
+        &bytes[..4],
+        &[0xcf, 0xfa, 0xed, 0xfe],
+        "thin 64-bit fixture"
+    );
     let mut offset = 32usize;
     for _ in 0..word(bytes, 16) {
         if wanted.contains(&word(bytes, offset)) {
@@ -100,7 +104,8 @@ fn a_bind_stream_outside_the_file_is_skipped_and_named() {
     let mut bytes = fixture("import-lazy");
     let size = dyld_info_field(&bytes, 3);
     assert!(word(&bytes, size) > 0, "the fixture has a bind stream");
-    put(&mut bytes, size, bytes.len() as u32);
+    let len = bytes.len() as u32;
+    put(&mut bytes, size, len);
     let (image, tables) = tables(bytes);
     assert_eq!(tables, vec![LoadTable::Bind]);
     assert!(image.diagnostics()[0].message.contains("outside the file"));
@@ -129,7 +134,8 @@ fn a_lazy_bind_stream_outside_the_file_is_skipped_and_named() {
     let mut bytes = fixture("import-lazy");
     let size = dyld_info_field(&bytes, 7);
     assert!(word(&bytes, size) > 0, "the fixture has a lazy bind stream");
-    put(&mut bytes, size, bytes.len() as u32);
+    let len = bytes.len() as u32;
+    put(&mut bytes, size, len);
     let (image, tables) = tables(bytes);
     assert!(tables.contains(&LoadTable::LazyBind), "{tables:?}");
     assert_still_usable(&reference, &image);
@@ -141,7 +147,8 @@ fn an_export_trie_outside_the_file_is_skipped_and_named() {
     let mut bytes = fixture("import-lazy");
     let size = dyld_info_field(&bytes, 9);
     assert!(word(&bytes, size) > 0, "the fixture has an export trie");
-    put(&mut bytes, size, bytes.len() as u32);
+    let len = bytes.len() as u32;
+    put(&mut bytes, size, len);
     let (image, tables) = tables(bytes);
     assert_eq!(tables, vec![LoadTable::ExportTrie]);
     assert!(image.dyld().exported_symbols.is_empty());
@@ -153,7 +160,10 @@ fn an_export_trie_with_a_bad_node_is_skipped_and_named() {
     let reference = good("arm64-symbolized");
     let mut bytes = fixture("arm64-symbolized");
     let at = command(&bytes, &[LC_DYLD_EXPORTS_TRIE]);
-    let (offset, size) = (word(&bytes, at + 8) as usize, word(&bytes, at + 12) as usize);
+    let (offset, size) = (
+        word(&bytes, at + 8) as usize,
+        word(&bytes, at + 12) as usize,
+    );
     assert!(size > 8);
     // A ULEB128 that never ends: the root's terminal size.
     bytes[offset..offset + size].fill(0xff);

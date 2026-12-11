@@ -305,6 +305,16 @@ GitHub prerelease conventions:
 - Portable self-tests for the real-cache evidence packaging and audit gates.
 
 ### Changed
+- A Mach-O file with a malformed optional dyld table now loads. The bind
+  and lazy bind streams, the export trie, the chained fixups, the indirect
+  symbol table and the stub helpers are skipped when they cannot be read,
+  and the image lists what was skipped and why in `diagnostics()` (a
+  `LoadDiagnostic` with a table and a message). Before, the whole load
+  failed. Malformed headers, load commands, segments and symbol tables are
+  still load errors. `info` prints a `diagnostics:` section when there is
+  one and has an always-present `diagnostics` array in its JSON; every other
+  command that loads a file prints `warning: <table>: <message>` on stderr.
+  The `peek` string reader no longer refuses a file for these tables.
 - The server builds the lookup tables of a Mach-O image (its symbols,
   imports and stubs) once for each image it holds, on the first request
   that disassembles a function, and not on every request. The tables are

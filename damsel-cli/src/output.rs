@@ -2419,6 +2419,13 @@ fn print_info_text(image: &BinaryImage) {
             println!("  {dylib}");
         }
     }
+    // Only when the loader skipped a table, so a good file prints as before.
+    if !image.diagnostics().is_empty() {
+        println!("diagnostics:");
+        for diagnostic in image.diagnostics() {
+            println!("  {}: {}", diagnostic.table, diagnostic.message);
+        }
+    }
 }
 
 fn cache_lookup_kind_text(kind: CacheLookupKind) -> &'static str {
@@ -3249,6 +3256,27 @@ impl JsonDto for InfoJsonDto<'_> {
                         JsonValue::Bool(dyld.has_chained_fixups),
                     ),
                 ]),
+            ),
+            (
+                "diagnostics".to_string(),
+                JsonValue::Array(
+                    image
+                        .diagnostics()
+                        .iter()
+                        .map(|diagnostic| {
+                            JsonValue::Object(vec![
+                                (
+                                    "table".to_string(),
+                                    JsonValue::String(diagnostic.table.as_str().to_string()),
+                                ),
+                                (
+                                    "message".to_string(),
+                                    JsonValue::String(diagnostic.message.clone()),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
             ),
         ])
     }

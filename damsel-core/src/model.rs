@@ -1699,6 +1699,45 @@ impl ObjcMetadata {
     }
 }
 
+/// An optional table of the file that the loader did not use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LoadTable {
+    Bind,
+    LazyBind,
+    ExportTrie,
+    ChainedFixups,
+    IndirectSymbols,
+    StubHelpers,
+}
+
+impl LoadTable {
+    /// The name used in text and JSON output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bind => "bind",
+            Self::LazyBind => "lazy_bind",
+            Self::ExportTrie => "export_trie",
+            Self::ChainedFixups => "chained_fixups",
+            Self::IndirectSymbols => "indirect_symbols",
+            Self::StubHelpers => "stub_helpers",
+        }
+    }
+}
+
+impl fmt::Display for LoadTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A table the loader skipped because it is malformed, and why. The image
+/// holds what could be read without it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadDiagnostic {
+    pub table: LoadTable,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DyldMetadata {
     pub imported_dylibs: Vec<String>,
@@ -3716,6 +3755,7 @@ pub struct BinaryImageBuilder {
     objc: ObjcMetadata,
     dyld: DyldMetadata,
     data: Arc<[u8]>,
+    diagnostics: Vec<LoadDiagnostic>,
 }
 
 pub struct BinaryImage {
@@ -3736,6 +3776,7 @@ pub struct BinaryImage {
     objc: ObjcMetadata,
     dyld: DyldMetadata,
     data: Arc<[u8]>,
+    diagnostics: Vec<LoadDiagnostic>,
     section_name_index_cache: OnceLock<BTreeMap<String, Vec<usize>>>,
     symbol_name_index_cache: OnceLock<BTreeMap<String, Vec<usize>>>,
     import_name_index_cache: OnceLock<BTreeMap<String, Vec<usize>>>,
@@ -3762,6 +3803,7 @@ impl Clone for BinaryImage {
             objc: self.objc.clone(),
             dyld: self.dyld.clone(),
             data: self.data.clone(),
+            diagnostics: self.diagnostics.clone(),
             section_name_index_cache: OnceLock::new(),
             symbol_name_index_cache: OnceLock::new(),
             import_name_index_cache: OnceLock::new(),
@@ -3789,6 +3831,7 @@ impl fmt::Debug for BinaryImage {
             .field("relocations", &self.relocations)
             .field("objc", &self.objc)
             .field("dyld", &self.dyld)
+            .field("diagnostics", &self.diagnostics)
             .finish()
     }
 }
@@ -3832,6 +3875,7 @@ impl BinaryImage {
             objc,
             dyld,
             data,
+            diagnostics: Vec::new(),
         }
         .build()
         .expect("BinaryImage::new received invalid slice inventory")
@@ -3965,6 +4009,7 @@ impl BinaryImage {
             objc,
             dyld,
             data,
+            diagnostics: Vec::new(),
         }
     }
 
@@ -4024,6 +4069,17 @@ impl BinaryImage {
 
     pub fn with_available_slices(mut self, available_slices: Vec<SliceDescriptor>) -> Self {
         self.available_slices = available_slices;
+        self
+    }
+
+    /// What the loader skipped and why. Empty for a file whose optional
+    /// tables were all read.
+    pub fn diagnostics(&self) -> &[LoadDiagnostic] {
+        &self.diagnostics
+    }
+
+    pub fn with_diagnostics(mut self, diagnostics: Vec<LoadDiagnostic>) -> Self {
+        self.diagnostics = diagnostics;
         self
     }
 
@@ -4325,6 +4381,11 @@ fn objc_imported_class_name_from_symbol(symbol: &str) -> Option<&str> {
 }
 
 impl BinaryImageBuilder {
+    pub fn with_diagnostics(mut self, diagnostics: Vec<LoadDiagnostic>) -> Self {
+        self.diagnostics = diagnostics;
+        self
+    }
+
     pub fn with_available_slices(mut self, available_slices: Vec<SliceDescriptor>) -> Self {
         self.available_slices = available_slices;
         self
@@ -4379,6 +4440,7 @@ impl BinaryImageBuilder {
             objc: self.objc,
             dyld: self.dyld,
             data: self.data,
+            diagnostics: self.diagnostics,
             section_name_index_cache: OnceLock::new(),
             symbol_name_index_cache: OnceLock::new(),
             import_name_index_cache: OnceLock::new(),

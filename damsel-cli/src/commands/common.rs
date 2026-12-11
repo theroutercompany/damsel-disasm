@@ -813,8 +813,24 @@ impl AnalysisProjectMetaShim {
     }
 }
 
+/// Loads a file and says on stderr which optional tables it skipped, so no
+/// command that loads a file drops a load diagnostic silently. Stdout and
+/// JSON output are not changed.
 pub(crate) fn load_image(path: PathBuf) -> Result<BinaryImage, CliRunError> {
+    let image = load_image_quiet(path)?;
+    warn_load_diagnostics(&image);
+    Ok(image)
+}
+
+/// Like [`load_image`], for a command that prints the diagnostics itself.
+pub(crate) fn load_image_quiet(path: PathBuf) -> Result<BinaryImage, CliRunError> {
     load(path).map_err(map_macho_error)
+}
+
+pub(crate) fn warn_load_diagnostics(image: &BinaryImage) {
+    for diagnostic in image.diagnostics() {
+        eprintln!("warning: {}: {}", diagnostic.table, diagnostic.message);
+    }
 }
 
 pub(crate) fn map_cache_error(error: damsel_macho::MachoError) -> CliRunError {

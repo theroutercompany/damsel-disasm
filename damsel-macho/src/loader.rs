@@ -1,11 +1,12 @@
-use crate::bind::{BindRecord, read_binds, validate_dyld_info_ranges};
+use crate::bind::{BindRecord, read_binds};
 use crate::dyld::{DyldAnalysis, FLAT_LOOKUP_DYLIB, collect_dyld_metadata, detect_platform};
 use crate::errors::{MachoError, Result};
 use crate::objc::collect_objc_metadata;
 use damsel_core::{
     Architecture, BinaryFormat, BinaryImage, BinarySource, DyldMetadata, Endianness, Import,
-    ImportBindingKind, ImportBindingRecord, ImportBindingSource, Platform, Relocation, Section,
-    Segment, SliceDescriptor, SliceInfo, StubEntry, StubHelperEntry, StubKind, Symbol, SymbolKind,
+    ImportBindingKind, ImportBindingRecord, ImportBindingSource, LoadDiagnostic, LoadTable,
+    Platform, Relocation, Section, Segment, SliceDescriptor, SliceInfo, StubEntry, StubHelperEntry,
+    StubKind, Symbol, SymbolKind,
 };
 use goblin::mach::Mach;
 use object::macho::{
@@ -94,27 +95,44 @@ fn load_from_source(
     let segments = collect_segments(&object_file, slice_len);
     let sections = collect_sections(&object_file, slice_len, &segments);
     let symbols = collect_symbols(&object_file);
-    // The dyld info ranges are checked before anything reads them, and the
-    // bind streams are read once, here, with their own bounds.
-    validate_dyld_info_ranges(slice_bytes, &goblin_mach.load_commands)?;
-    let binds = read_binds(
+    // The bind streams are read once, here, with their own bounds. A stream
+    // that is malformed is skipped and named; the optional tables below
+    // degrade the same way, and none of them stops the load.
+    let (binds, mut diagnostics) = read_binds(
         slice_bytes,
         &goblin_mach.load_commands,
         &goblin_mach.libs,
         &goblin_mach.segments,
         if goblin_mach.is_64 { 8 } else { 4 },
-    )?;
-    let mut imports = collect_imports(&object_file, &goblin_mach, &binds)?;
+    );
+    let mut imports = collect_imports(&object_file, &goblin_mach, &binds, &mut diagnostics)?;
     let relocations = collect_relocations(&object_file)?;
     let objc = collect_objc_metadata(slice_bytes, &sections, &symbols);
-    let mut dyld = collect_dyld_metadata(&goblin_mach, slice_bytes, &segments)?;
-    augment_dysymtab_bindings_and_stubs(
+    let mut dyld = collect_dyld_metadata(&goblin_mach, slice_bytes, &segments, &mut diagnostics)?;
+    // The indirect symbol table and the stub helpers add to the metadata a
+    // piece at a time, so a failure puts back what the step started with.
+    let before = (
+        dyld.metadata.import_bindings.clone(),
+        dyld.metadata.stubs.clone(),
+    );
+    if let Err(error) = augment_dysymtab_bindings_and_stubs(
         slice_bytes,
         &goblin_mach,
         &binds,
         &imports,
         &mut dyld.metadata,
-    )?;
+        &mut diagnostics,
+    ) {
+        if !symbol_names_readable(&object_file) {
+            return Err(error);
+        }
+        (dyld.metadata.import_bindings, dyld.metadata.stubs) = before;
+        dyld.metadata.stub_helpers.clear();
+        diagnostics.push(LoadDiagnostic {
+            table: LoadTable::IndirectSymbols,
+            message: format!("indirect symbol table skipped: {error}"),
+        });
+    }
     merge_import_hints(&mut imports, &dyld);
     let platform = detect_platform(&goblin_mach.load_commands)
         .as_deref()
@@ -138,7 +156,8 @@ fn load_from_source(
         objc,
         dyld.metadata,
         bytes_arc,
-    ))
+    )
+    .with_diagnostics(diagnostics))
 }
 
 /// The entry point, when the file declares one. goblin reports 0 for a
@@ -745,10 +764,18 @@ fn map_symbol_kind(kind: object::SymbolKind) -> SymbolKind {
     }
 }
 
+/// True when every symbol name of the file can be read. The optional
+/// tables that resolve names degrade; a symbol table that cannot be read
+/// is a load error.
+fn symbol_names_readable<'a>(file: &object::File<'a, &'a [u8]>) -> bool {
+    file.symbols().all(|symbol| symbol.name_bytes().is_ok())
+}
+
 fn collect_imports<'a>(
     file: &object::File<'a, &'a [u8]>,
     macho: &goblin::mach::MachO<'_>,
     binds: &[BindRecord<'_>],
+    diagnostics: &mut Vec<LoadDiagnostic>,
 ) -> Result<Vec<Import>> {
     // An import without a library ordinal: in a linked flat-namespace
     // image (`MH_DYLDLINK` without `MH_TWOLEVEL`) it names no library, so
@@ -792,9 +819,32 @@ fn collect_imports<'a>(
         );
     }
 
-    for import in file.imports().map_err(|error| {
-        MachoError::MalformedDyldPayload(format!("import table parse error: {error}"))
-    })? {
+    // The dependency reads the bind data again. When it cannot, the binds
+    // read above are all the image has, and the stream that stopped it is
+    // named unless the bind reader already named one.
+    let file_imports = match file.imports() {
+        Ok(file_imports) => file_imports,
+        Err(error) => {
+            // An unreadable symbol table is not an optional table: it is
+            // a load error, as it always was.
+            if !symbol_names_readable(file) {
+                return Err(MachoError::MalformedDyldPayload(format!(
+                    "import table parse error: {error}"
+                )));
+            }
+            if !diagnostics
+                .iter()
+                .any(|d| matches!(d.table, LoadTable::Bind | LoadTable::LazyBind))
+            {
+                diagnostics.push(LoadDiagnostic {
+                    table: LoadTable::Bind,
+                    message: format!("import table skipped: {error}"),
+                });
+            }
+            Vec::new()
+        }
+    };
+    for import in file_imports {
         let dylib = if import.library().is_empty() {
             Cow::Borrowed(dylib_fallback)
         } else {
@@ -897,6 +947,7 @@ fn augment_dysymtab_bindings_and_stubs(
     binds: &[BindRecord<'_>],
     imports: &[Import],
     dyld: &mut DyldMetadata,
+    diagnostics: &mut Vec<LoadDiagnostic>,
 ) -> Result<()> {
     let macho_file = MachOFile64::<object::Endianness, &[u8]>::parse(bytes)?;
     let endian = macho_file.macho_header().endian()?;
@@ -1103,7 +1154,16 @@ fn augment_dysymtab_bindings_and_stubs(
         }
     }
 
-    populate_stub_helpers(&macho_file, &lazy_bindings_by_sequence, dyld)?;
+    let stubs_before = dyld.stubs.clone();
+    if let Err(error) = populate_stub_helpers(&macho_file, &lazy_bindings_by_sequence, dyld) {
+        // The helpers and the helper address of each stub go together.
+        dyld.stubs = stubs_before;
+        dyld.stub_helpers.clear();
+        diagnostics.push(LoadDiagnostic {
+            table: LoadTable::StubHelpers,
+            message: format!("stub helpers skipped: {error}"),
+        });
+    }
 
     dyld.import_bindings.sort_by_key(|binding| {
         (

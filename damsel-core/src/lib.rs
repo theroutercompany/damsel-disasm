@@ -30,6 +30,7 @@ pub use model::{
     DisassemblyTargetSummary, DisassemblyTargetUse, DyldMetadata, Endianness, ExportFlagName,
     ExportFlags, ExportKind, ExportRecord, ExportedSymbol, HostArchitecture, HostPlatform, Import,
     ImportBindingKind, ImportBindingRecord, ImportBindingSource, IndirectTargetReason,
+    LoadDiagnostic, LoadTable,
     ObjcCategoryRecord, ObjcCategoryRecordSource, ObjcClassRecord, ObjcIvarRecord, ObjcMetadata,
     ObjcMethodOwnerKind, ObjcMethodRecord, ObjcNameSource, ObjcPointerKind, ObjcPointerRef,
     ObjcPropertyRecord, ObjcProtocolRecord, ObjcSelectorSource, Operand, Platform,
