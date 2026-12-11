@@ -1,0 +1,1739 @@
+=== text []
+exit: Some(0)
+stdout:
+target: total_of_two start=0x100000460 end=0x1000004a0 bytes=0x40 decoded=0x40 instructions=16 stop=ByteLimitReached
+total_of_two:
+       0x100000460  d10083ff  sub sp, sp, #0x20 ; symbol total_of_two
+       0x100000464  a9017bfd  stp fp, lr, [sp, #0x10]
+       0x100000468  910043fd  add fp, sp, #0x10
+       0x10000046c  b81fc3a0  stur w0, [fp, #0xfffffffffffffffc]
+       0x100000470  b9000be1  str w1, [sp, #0x8]
+       0x100000474  b85fc3a8  ldur w8, [fp, #0xfffffffffffffffc]
+       0x100000478  b9400be9  ldr w9, [sp, #0x8]
+       0x10000047c  0b090108  add w8, w8, w9
+       0x100000480  b90007e8  str w8, [sp, #0x4]
+       0x100000484  52800020  mov w0, #0x1
+       0x100000488  94000006  bl 0x1000004a0 ; target _helper (0x1000004a0)
+       0x10000048c  b94007e8  ldr w8, [sp, #0x4]
+       0x100000490  0b000100  add w0, w8, w0
+       0x100000494  a9417bfd  ldp fp, lr, [sp, #0x10]
+       0x100000498  910083ff  add sp, sp, #0x20
+       0x10000049c  d65f03c0  ret
+stderr:
+=== text ["--no-annotations"]
+exit: Some(0)
+stdout:
+target: 0x100000460 start=0x100000460 end=0x1000004a0 bytes=0x40 decoded=0x40 instructions=16 stop=ByteLimitReached
+       0x100000460  d10083ff  sub sp, sp, #0x20
+       0x100000464  a9017bfd  stp fp, lr, [sp, #0x10]
+       0x100000468  910043fd  add fp, sp, #0x10
+       0x10000046c  b81fc3a0  stur w0, [fp, #0xfffffffffffffffc]
+       0x100000470  b9000be1  str w1, [sp, #0x8]
+       0x100000474  b85fc3a8  ldur w8, [fp, #0xfffffffffffffffc]
+       0x100000478  b9400be9  ldr w9, [sp, #0x8]
+       0x10000047c  0b090108  add w8, w8, w9
+       0x100000480  b90007e8  str w8, [sp, #0x4]
+       0x100000484  52800020  mov w0, #0x1
+       0x100000488  94000006  bl 0x1000004a0
+       0x10000048c  b94007e8  ldr w8, [sp, #0x4]
+       0x100000490  0b000100  add w0, w8, w0
+       0x100000494  a9417bfd  ldp fp, lr, [sp, #0x10]
+       0x100000498  910083ff  add sp, sp, #0x20
+       0x10000049c  d65f03c0  ret
+stderr:
+=== text ["--show-references"]
+exit: Some(0)
+stdout:
+target: total_of_two start=0x100000460 end=0x1000004a0 bytes=0x40 decoded=0x40 instructions=16 stop=ByteLimitReached
+total_of_two:
+       0x100000460  d10083ff  sub sp, sp, #0x20 ; symbol total_of_two
+       0x100000464  a9017bfd  stp fp, lr, [sp, #0x10]
+       0x100000468  910043fd  add fp, sp, #0x10
+       0x10000046c  b81fc3a0  stur w0, [fp, #0xfffffffffffffffc]
+       0x100000470  b9000be1  str w1, [sp, #0x8]
+       0x100000474  b85fc3a8  ldur w8, [fp, #0xfffffffffffffffc]
+       0x100000478  b9400be9  ldr w9, [sp, #0x8]
+       0x10000047c  0b090108  add w8, w8, w9
+       0x100000480  b90007e8  str w8, [sp, #0x4]
+       0x100000484  52800020  mov w0, #0x1
+       0x100000488  94000006  bl 0x1000004a0 ; target _helper (0x1000004a0) | ref call 0x1000004a0
+       0x10000048c  b94007e8  ldr w8, [sp, #0x4]
+       0x100000490  0b000100  add w0, w8, w0
+       0x100000494  a9417bfd  ldp fp, lr, [sp, #0x10]
+       0x100000498  910083ff  add sp, sp, #0x20
+       0x10000049c  d65f03c0  ret
+stderr:
+=== json []
+exit: Some(0)
+stdout:
+{"schema_version":1,"command":"disasm","data":{"target":"total_of_two","start_address":4294968416,"end_address":4294968480,"window_end":4294968480,"bytes_len":64,"decoded_bytes":64,"instruction_count":16,"stop_reason":"ByteLimitReached","instructions":[{"address":4294968416,"size":4,"opcode":3506471935,"mnemonic":"sub","operands":["sp","sp","#0x20"],"structured_operands":[{"type":"register","display":"sp","register":"sp"},{"type":"register","display":"sp","register":"sp"},{"type":"immediate_unsigned","display":"#0x20","value":32,"value_hex":"0x20"}],"rendered":"sub sp, sp, #0x20","references":[],"annotations":[{"type":"symbol","name":"total_of_two"}],"recovered_values":[],"label":"total_of_two","comment":null},{"address":4294968420,"size":4,"opcode":2835446781,"mnemonic":"stp","operands":["fp","lr","[sp, #0x10]"],"structured_operands":[{"type":"register","display":"fp","register":"fp"},{"type":"register","display":"lr","register":"lr"},{"type":"memory","display":"[sp, #0x10]","base":"sp","index":null,"index_modifier":null,"displacement":16,"displacement_hex":"0x10","writeback":false,"writeback_suffix":null}],"rendered":"stp fp, lr, [sp, #0x10]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968424,"size":4,"opcode":2432713725,"mnemonic":"add","operands":["fp","sp","#0x10"],"structured_operands":[{"type":"register","display":"fp","register":"fp"},{"type":"register","display":"sp","register":"sp"},{"type":"immediate_unsigned","display":"#0x10","value":16,"value_hex":"0x10"}],"rendered":"add fp, sp, #0x10","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968428,"size":4,"opcode":3089089440,"mnemonic":"stur","operands":["w0","[fp, #0xfffffffffffffffc]"],"structured_operands":[{"type":"register","display":"w0","register":"w0"},{"type":"memory","display":"[fp, #0xfffffffffffffffc]","base":"fp","index":null,"index_modifier":null,"displacement":-4,"displacement_hex":"0xfffffffffffffffc","writeback":false,"writeback_suffix":null}],"rendered":"stur w0, [fp, #0xfffffffffffffffc]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968432,"size":4,"opcode":3103788001,"mnemonic":"str","operands":["w1","[sp, #0x8]"],"structured_operands":[{"type":"register","display":"w1","register":"w1"},{"type":"memory","display":"[sp, #0x8]","base":"sp","index":null,"index_modifier":null,"displacement":8,"displacement_hex":"0x8","writeback":false,"writeback_suffix":null}],"rendered":"str w1, [sp, #0x8]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968436,"size":4,"opcode":3093283752,"mnemonic":"ldur","operands":["w8","[fp, #0xfffffffffffffffc]"],"structured_operands":[{"type":"register","display":"w8","register":"w8"},{"type":"memory","display":"[fp, #0xfffffffffffffffc]","base":"fp","index":null,"index_modifier":null,"displacement":-4,"displacement_hex":"0xfffffffffffffffc","writeback":false,"writeback_suffix":null}],"rendered":"ldur w8, [fp, #0xfffffffffffffffc]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968440,"size":4,"opcode":3107982313,"mnemonic":"ldr","operands":["w9","[sp, #0x8]"],"structured_operands":[{"type":"register","display":"w9","register":"w9"},{"type":"memory","display":"[sp, #0x8]","base":"sp","index":null,"index_modifier":null,"displacement":8,"displacement_hex":"0x8","writeback":false,"writeback_suffix":null}],"rendered":"ldr w9, [sp, #0x8]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968444,"size":4,"opcode":185139464,"mnemonic":"add","operands":["w8","w8","w9"],"structured_operands":[{"type":"register","display":"w8","register":"w8"},{"type":"register","display":"w8","register":"w8"},{"type":"register","display":"w9","register":"w9"}],"rendered":"add w8, w8, w9","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968448,"size":4,"opcode":3103786984,"mnemonic":"str","operands":["w8","[sp, #0x4]"],"structured_operands":[{"type":"register","display":"w8","register":"w8"},{"type":"memory","display":"[sp, #0x4]","base":"sp","index":null,"index_modifier":null,"displacement":4,"displacement_hex":"0x4","writeback":false,"writeback_suffix":null}],"rendered":"str w8, [sp, #0x4]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968452,"size":4,"opcode":1384120352,"mnemonic":"mov","operands":["w0","#0x1"],"structured_operands":[{"type":"register","display":"w0","register":"w0"},{"type":"immediate_unsigned","display":"#0x1","value":1,"value_hex":"0x1"}],"rendered":"mov w0, #0x1","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968456,"size":4,"opcode":2483027974,"mnemonic":"bl","operands":["0x1000004a0"],"structured_operands":[{"type":"label","display":"0x1000004a0","target":4294968480,"target_hex":"0x1000004a0"}],"rendered":"bl 0x1000004a0","references":[],"annotations":[{"type":"target_symbol","address":4294968480,"name":"_helper"}],"recovered_values":[],"label":null,"comment":null},{"address":4294968460,"size":4,"opcode":3107981288,"mnemonic":"ldr","operands":["w8","[sp, #0x4]"],"structured_operands":[{"type":"register","display":"w8","register":"w8"},{"type":"memory","display":"[sp, #0x4]","base":"sp","index":null,"index_modifier":null,"displacement":4,"displacement_hex":"0x4","writeback":false,"writeback_suffix":null}],"rendered":"ldr w8, [sp, #0x4]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968464,"size":4,"opcode":184549632,"mnemonic":"add","operands":["w0","w8","w0"],"structured_operands":[{"type":"register","display":"w0","register":"w0"},{"type":"register","display":"w8","register":"w8"},{"type":"register","display":"w0","register":"w0"}],"rendered":"add w0, w8, w0","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968468,"size":4,"opcode":2839641085,"mnemonic":"ldp","operands":["fp","lr","[sp, #0x10]"],"structured_operands":[{"type":"register","display":"fp","register":"fp"},{"type":"register","display":"lr","register":"lr"},{"type":"memory","display":"[sp, #0x10]","base":"sp","index":null,"index_modifier":null,"displacement":16,"displacement_hex":"0x10","writeback":false,"writeback_suffix":null}],"rendered":"ldp fp, lr, [sp, #0x10]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968472,"size":4,"opcode":2432730111,"mnemonic":"add","operands":["sp","sp","#0x20"],"structured_operands":[{"type":"register","display":"sp","register":"sp"},{"type":"register","display":"sp","register":"sp"},{"type":"immediate_unsigned","display":"#0x20","value":32,"value_hex":"0x20"}],"rendered":"add sp, sp, #0x20","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968476,"size":4,"opcode":3596551104,"mnemonic":"ret","operands":[],"structured_operands":[],"rendered":"ret","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null}],"stopped":null}}
+stderr:
+=== json ["--no-annotations"]
+exit: Some(0)
+stdout:
+{"schema_version":1,"command":"disasm","data":{"target":"0x100000460","start_address":4294968416,"end_address":4294968480,"window_end":4294968480,"bytes_len":64,"decoded_bytes":64,"instruction_count":16,"stop_reason":"ByteLimitReached","instructions":[{"address":4294968416,"size":4,"opcode":3506471935,"mnemonic":"sub","operands":["sp","sp","#0x20"],"structured_operands":[{"type":"register","display":"sp","register":"sp"},{"type":"register","display":"sp","register":"sp"},{"type":"immediate_unsigned","display":"#0x20","value":32,"value_hex":"0x20"}],"rendered":"sub sp, sp, #0x20","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968420,"size":4,"opcode":2835446781,"mnemonic":"stp","operands":["fp","lr","[sp, #0x10]"],"structured_operands":[{"type":"register","display":"fp","register":"fp"},{"type":"register","display":"lr","register":"lr"},{"type":"memory","display":"[sp, #0x10]","base":"sp","index":null,"index_modifier":null,"displacement":16,"displacement_hex":"0x10","writeback":false,"writeback_suffix":null}],"rendered":"stp fp, lr, [sp, #0x10]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968424,"size":4,"opcode":2432713725,"mnemonic":"add","operands":["fp","sp","#0x10"],"structured_operands":[{"type":"register","display":"fp","register":"fp"},{"type":"register","display":"sp","register":"sp"},{"type":"immediate_unsigned","display":"#0x10","value":16,"value_hex":"0x10"}],"rendered":"add fp, sp, #0x10","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968428,"size":4,"opcode":3089089440,"mnemonic":"stur","operands":["w0","[fp, #0xfffffffffffffffc]"],"structured_operands":[{"type":"register","display":"w0","register":"w0"},{"type":"memory","display":"[fp, #0xfffffffffffffffc]","base":"fp","index":null,"index_modifier":null,"displacement":-4,"displacement_hex":"0xfffffffffffffffc","writeback":false,"writeback_suffix":null}],"rendered":"stur w0, [fp, #0xfffffffffffffffc]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968432,"size":4,"opcode":3103788001,"mnemonic":"str","operands":["w1","[sp, #0x8]"],"structured_operands":[{"type":"register","display":"w1","register":"w1"},{"type":"memory","display":"[sp, #0x8]","base":"sp","index":null,"index_modifier":null,"displacement":8,"displacement_hex":"0x8","writeback":false,"writeback_suffix":null}],"rendered":"str w1, [sp, #0x8]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968436,"size":4,"opcode":3093283752,"mnemonic":"ldur","operands":["w8","[fp, #0xfffffffffffffffc]"],"structured_operands":[{"type":"register","display":"w8","register":"w8"},{"type":"memory","display":"[fp, #0xfffffffffffffffc]","base":"fp","index":null,"index_modifier":null,"displacement":-4,"displacement_hex":"0xfffffffffffffffc","writeback":false,"writeback_suffix":null}],"rendered":"ldur w8, [fp, #0xfffffffffffffffc]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968440,"size":4,"opcode":3107982313,"mnemonic":"ldr","operands":["w9","[sp, #0x8]"],"structured_operands":[{"type":"register","display":"w9","register":"w9"},{"type":"memory","display":"[sp, #0x8]","base":"sp","index":null,"index_modifier":null,"displacement":8,"displacement_hex":"0x8","writeback":false,"writeback_suffix":null}],"rendered":"ldr w9, [sp, #0x8]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968444,"size":4,"opcode":185139464,"mnemonic":"add","operands":["w8","w8","w9"],"structured_operands":[{"type":"register","display":"w8","register":"w8"},{"type":"register","display":"w8","register":"w8"},{"type":"register","display":"w9","register":"w9"}],"rendered":"add w8, w8, w9","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968448,"size":4,"opcode":3103786984,"mnemonic":"str","operands":["w8","[sp, #0x4]"],"structured_operands":[{"type":"register","display":"w8","register":"w8"},{"type":"memory","display":"[sp, #0x4]","base":"sp","index":null,"index_modifier":null,"displacement":4,"displacement_hex":"0x4","writeback":false,"writeback_suffix":null}],"rendered":"str w8, [sp, #0x4]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968452,"size":4,"opcode":1384120352,"mnemonic":"mov","operands":["w0","#0x1"],"structured_operands":[{"type":"register","display":"w0","register":"w0"},{"type":"immediate_unsigned","display":"#0x1","value":1,"value_hex":"0x1"}],"rendered":"mov w0, #0x1","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968456,"size":4,"opcode":2483027974,"mnemonic":"bl","operands":["0x1000004a0"],"structured_operands":[{"type":"label","display":"0x1000004a0","target":4294968480,"target_hex":"0x1000004a0"}],"rendered":"bl 0x1000004a0","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968460,"size":4,"opcode":3107981288,"mnemonic":"ldr","operands":["w8","[sp, #0x4]"],"structured_operands":[{"type":"register","display":"w8","register":"w8"},{"type":"memory","display":"[sp, #0x4]","base":"sp","index":null,"index_modifier":null,"displacement":4,"displacement_hex":"0x4","writeback":false,"writeback_suffix":null}],"rendered":"ldr w8, [sp, #0x4]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968464,"size":4,"opcode":184549632,"mnemonic":"add","operands":["w0","w8","w0"],"structured_operands":[{"type":"register","display":"w0","register":"w0"},{"type":"register","display":"w8","register":"w8"},{"type":"register","display":"w0","register":"w0"}],"rendered":"add w0, w8, w0","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968468,"size":4,"opcode":2839641085,"mnemonic":"ldp","operands":["fp","lr","[sp, #0x10]"],"structured_operands":[{"type":"register","display":"fp","register":"fp"},{"type":"register","display":"lr","register":"lr"},{"type":"memory","display":"[sp, #0x10]","base":"sp","index":null,"index_modifier":null,"displacement":16,"displacement_hex":"0x10","writeback":false,"writeback_suffix":null}],"rendered":"ldp fp, lr, [sp, #0x10]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968472,"size":4,"opcode":2432730111,"mnemonic":"add","operands":["sp","sp","#0x20"],"structured_operands":[{"type":"register","display":"sp","register":"sp"},{"type":"register","display":"sp","register":"sp"},{"type":"immediate_unsigned","display":"#0x20","value":32,"value_hex":"0x20"}],"rendered":"add sp, sp, #0x20","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968476,"size":4,"opcode":3596551104,"mnemonic":"ret","operands":[],"structured_operands":[],"rendered":"ret","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null}],"stopped":null}}
+stderr:
+=== json ["--show-references"]
+exit: Some(0)
+stdout:
+{"schema_version":1,"command":"disasm","data":{"target":"total_of_two","start_address":4294968416,"end_address":4294968480,"window_end":4294968480,"bytes_len":64,"decoded_bytes":64,"instruction_count":16,"stop_reason":"ByteLimitReached","instructions":[{"address":4294968416,"size":4,"opcode":3506471935,"mnemonic":"sub","operands":["sp","sp","#0x20"],"structured_operands":[{"type":"register","display":"sp","register":"sp"},{"type":"register","display":"sp","register":"sp"},{"type":"immediate_unsigned","display":"#0x20","value":32,"value_hex":"0x20"}],"rendered":"sub sp, sp, #0x20","references":[],"annotations":[{"type":"symbol","name":"total_of_two"}],"recovered_values":[],"label":"total_of_two","comment":null},{"address":4294968420,"size":4,"opcode":2835446781,"mnemonic":"stp","operands":["fp","lr","[sp, #0x10]"],"structured_operands":[{"type":"register","display":"fp","register":"fp"},{"type":"register","display":"lr","register":"lr"},{"type":"memory","display":"[sp, #0x10]","base":"sp","index":null,"index_modifier":null,"displacement":16,"displacement_hex":"0x10","writeback":false,"writeback_suffix":null}],"rendered":"stp fp, lr, [sp, #0x10]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968424,"size":4,"opcode":2432713725,"mnemonic":"add","operands":["fp","sp","#0x10"],"structured_operands":[{"type":"register","display":"fp","register":"fp"},{"type":"register","display":"sp","register":"sp"},{"type":"immediate_unsigned","display":"#0x10","value":16,"value_hex":"0x10"}],"rendered":"add fp, sp, #0x10","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968428,"size":4,"opcode":3089089440,"mnemonic":"stur","operands":["w0","[fp, #0xfffffffffffffffc]"],"structured_operands":[{"type":"register","display":"w0","register":"w0"},{"type":"memory","display":"[fp, #0xfffffffffffffffc]","base":"fp","index":null,"index_modifier":null,"displacement":-4,"displacement_hex":"0xfffffffffffffffc","writeback":false,"writeback_suffix":null}],"rendered":"stur w0, [fp, #0xfffffffffffffffc]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968432,"size":4,"opcode":3103788001,"mnemonic":"str","operands":["w1","[sp, #0x8]"],"structured_operands":[{"type":"register","display":"w1","register":"w1"},{"type":"memory","display":"[sp, #0x8]","base":"sp","index":null,"index_modifier":null,"displacement":8,"displacement_hex":"0x8","writeback":false,"writeback_suffix":null}],"rendered":"str w1, [sp, #0x8]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968436,"size":4,"opcode":3093283752,"mnemonic":"ldur","operands":["w8","[fp, #0xfffffffffffffffc]"],"structured_operands":[{"type":"register","display":"w8","register":"w8"},{"type":"memory","display":"[fp, #0xfffffffffffffffc]","base":"fp","index":null,"index_modifier":null,"displacement":-4,"displacement_hex":"0xfffffffffffffffc","writeback":false,"writeback_suffix":null}],"rendered":"ldur w8, [fp, #0xfffffffffffffffc]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968440,"size":4,"opcode":3107982313,"mnemonic":"ldr","operands":["w9","[sp, #0x8]"],"structured_operands":[{"type":"register","display":"w9","register":"w9"},{"type":"memory","display":"[sp, #0x8]","base":"sp","index":null,"index_modifier":null,"displacement":8,"displacement_hex":"0x8","writeback":false,"writeback_suffix":null}],"rendered":"ldr w9, [sp, #0x8]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968444,"size":4,"opcode":185139464,"mnemonic":"add","operands":["w8","w8","w9"],"structured_operands":[{"type":"register","display":"w8","register":"w8"},{"type":"register","display":"w8","register":"w8"},{"type":"register","display":"w9","register":"w9"}],"rendered":"add w8, w8, w9","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968448,"size":4,"opcode":3103786984,"mnemonic":"str","operands":["w8","[sp, #0x4]"],"structured_operands":[{"type":"register","display":"w8","register":"w8"},{"type":"memory","display":"[sp, #0x4]","base":"sp","index":null,"index_modifier":null,"displacement":4,"displacement_hex":"0x4","writeback":false,"writeback_suffix":null}],"rendered":"str w8, [sp, #0x4]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968452,"size":4,"opcode":1384120352,"mnemonic":"mov","operands":["w0","#0x1"],"structured_operands":[{"type":"register","display":"w0","register":"w0"},{"type":"immediate_unsigned","display":"#0x1","value":1,"value_hex":"0x1"}],"rendered":"mov w0, #0x1","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968456,"size":4,"opcode":2483027974,"mnemonic":"bl","operands":["0x1000004a0"],"structured_operands":[{"type":"label","display":"0x1000004a0","target":4294968480,"target_hex":"0x1000004a0"}],"rendered":"bl 0x1000004a0","references":[{"type":"call","target":4294968480}],"annotations":[{"type":"target_symbol","address":4294968480,"name":"_helper"}],"recovered_values":[],"label":null,"comment":null},{"address":4294968460,"size":4,"opcode":3107981288,"mnemonic":"ldr","operands":["w8","[sp, #0x4]"],"structured_operands":[{"type":"register","display":"w8","register":"w8"},{"type":"memory","display":"[sp, #0x4]","base":"sp","index":null,"index_modifier":null,"displacement":4,"displacement_hex":"0x4","writeback":false,"writeback_suffix":null}],"rendered":"ldr w8, [sp, #0x4]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968464,"size":4,"opcode":184549632,"mnemonic":"add","operands":["w0","w8","w0"],"structured_operands":[{"type":"register","display":"w0","register":"w0"},{"type":"register","display":"w8","register":"w8"},{"type":"register","display":"w0","register":"w0"}],"rendered":"add w0, w8, w0","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968468,"size":4,"opcode":2839641085,"mnemonic":"ldp","operands":["fp","lr","[sp, #0x10]"],"structured_operands":[{"type":"register","display":"fp","register":"fp"},{"type":"register","display":"lr","register":"lr"},{"type":"memory","display":"[sp, #0x10]","base":"sp","index":null,"index_modifier":null,"displacement":16,"displacement_hex":"0x10","writeback":false,"writeback_suffix":null}],"rendered":"ldp fp, lr, [sp, #0x10]","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968472,"size":4,"opcode":2432730111,"mnemonic":"add","operands":["sp","sp","#0x20"],"structured_operands":[{"type":"register","display":"sp","register":"sp"},{"type":"register","display":"sp","register":"sp"},{"type":"immediate_unsigned","display":"#0x20","value":32,"value_hex":"0x20"}],"rendered":"add sp, sp, #0x20","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null},{"address":4294968476,"size":4,"opcode":3596551104,"mnemonic":"ret","operands":[],"structured_operands":[],"rendered":"ret","references":[],"annotations":[],"recovered_values":[],"label":null,"comment":null}],"stopped":null}}
+stderr:
+=== json-pretty []
+exit: Some(0)
+stdout:
+{
+  "schema_version": 1,
+  "command": "disasm",
+  "data": {
+    "target": "total_of_two",
+    "start_address": 4294968416,
+    "end_address": 4294968480,
+    "window_end": 4294968480,
+    "bytes_len": 64,
+    "decoded_bytes": 64,
+    "instruction_count": 16,
+    "stop_reason": "ByteLimitReached",
+    "instructions": [
+      {
+        "address": 4294968416,
+        "size": 4,
+        "opcode": 3506471935,
+        "mnemonic": "sub",
+        "operands": [
+          "sp",
+          "sp",
+          "#0x20"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "sp",
+            "register": "sp"
+          },
+          {
+            "type": "register",
+            "display": "sp",
+            "register": "sp"
+          },
+          {
+            "type": "immediate_unsigned",
+            "display": "#0x20",
+            "value": 32,
+            "value_hex": "0x20"
+          }
+        ],
+        "rendered": "sub sp, sp, #0x20",
+        "references": [],
+        "annotations": [
+          {
+            "type": "symbol",
+            "name": "total_of_two"
+          }
+        ],
+        "recovered_values": [],
+        "label": "total_of_two",
+        "comment": null
+      },
+      {
+        "address": 4294968420,
+        "size": 4,
+        "opcode": 2835446781,
+        "mnemonic": "stp",
+        "operands": [
+          "fp",
+          "lr",
+          "[sp, #0x10]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "fp",
+            "register": "fp"
+          },
+          {
+            "type": "register",
+            "display": "lr",
+            "register": "lr"
+          },
+          {
+            "type": "memory",
+            "display": "[sp, #0x10]",
+            "base": "sp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": 16,
+            "displacement_hex": "0x10",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "stp fp, lr, [sp, #0x10]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968424,
+        "size": 4,
+        "opcode": 2432713725,
+        "mnemonic": "add",
+        "operands": [
+          "fp",
+          "sp",
+          "#0x10"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "fp",
+            "register": "fp"
+          },
+          {
+            "type": "register",
+            "display": "sp",
+            "register": "sp"
+          },
+          {
+            "type": "immediate_unsigned",
+            "display": "#0x10",
+            "value": 16,
+            "value_hex": "0x10"
+          }
+        ],
+        "rendered": "add fp, sp, #0x10",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968428,
+        "size": 4,
+        "opcode": 3089089440,
+        "mnemonic": "stur",
+        "operands": [
+          "w0",
+          "[fp, #0xfffffffffffffffc]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w0",
+            "register": "w0"
+          },
+          {
+            "type": "memory",
+            "display": "[fp, #0xfffffffffffffffc]",
+            "base": "fp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": -4,
+            "displacement_hex": "0xfffffffffffffffc",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "stur w0, [fp, #0xfffffffffffffffc]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968432,
+        "size": 4,
+        "opcode": 3103788001,
+        "mnemonic": "str",
+        "operands": [
+          "w1",
+          "[sp, #0x8]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w1",
+            "register": "w1"
+          },
+          {
+            "type": "memory",
+            "display": "[sp, #0x8]",
+            "base": "sp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": 8,
+            "displacement_hex": "0x8",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "str w1, [sp, #0x8]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968436,
+        "size": 4,
+        "opcode": 3093283752,
+        "mnemonic": "ldur",
+        "operands": [
+          "w8",
+          "[fp, #0xfffffffffffffffc]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w8",
+            "register": "w8"
+          },
+          {
+            "type": "memory",
+            "display": "[fp, #0xfffffffffffffffc]",
+            "base": "fp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": -4,
+            "displacement_hex": "0xfffffffffffffffc",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "ldur w8, [fp, #0xfffffffffffffffc]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968440,
+        "size": 4,
+        "opcode": 3107982313,
+        "mnemonic": "ldr",
+        "operands": [
+          "w9",
+          "[sp, #0x8]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w9",
+            "register": "w9"
+          },
+          {
+            "type": "memory",
+            "display": "[sp, #0x8]",
+            "base": "sp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": 8,
+            "displacement_hex": "0x8",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "ldr w9, [sp, #0x8]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968444,
+        "size": 4,
+        "opcode": 185139464,
+        "mnemonic": "add",
+        "operands": [
+          "w8",
+          "w8",
+          "w9"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w8",
+            "register": "w8"
+          },
+          {
+            "type": "register",
+            "display": "w8",
+            "register": "w8"
+          },
+          {
+            "type": "register",
+            "display": "w9",
+            "register": "w9"
+          }
+        ],
+        "rendered": "add w8, w8, w9",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968448,
+        "size": 4,
+        "opcode": 3103786984,
+        "mnemonic": "str",
+        "operands": [
+          "w8",
+          "[sp, #0x4]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w8",
+            "register": "w8"
+          },
+          {
+            "type": "memory",
+            "display": "[sp, #0x4]",
+            "base": "sp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": 4,
+            "displacement_hex": "0x4",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "str w8, [sp, #0x4]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968452,
+        "size": 4,
+        "opcode": 1384120352,
+        "mnemonic": "mov",
+        "operands": [
+          "w0",
+          "#0x1"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w0",
+            "register": "w0"
+          },
+          {
+            "type": "immediate_unsigned",
+            "display": "#0x1",
+            "value": 1,
+            "value_hex": "0x1"
+          }
+        ],
+        "rendered": "mov w0, #0x1",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968456,
+        "size": 4,
+        "opcode": 2483027974,
+        "mnemonic": "bl",
+        "operands": [
+          "0x1000004a0"
+        ],
+        "structured_operands": [
+          {
+            "type": "label",
+            "display": "0x1000004a0",
+            "target": 4294968480,
+            "target_hex": "0x1000004a0"
+          }
+        ],
+        "rendered": "bl 0x1000004a0",
+        "references": [],
+        "annotations": [
+          {
+            "type": "target_symbol",
+            "address": 4294968480,
+            "name": "_helper"
+          }
+        ],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968460,
+        "size": 4,
+        "opcode": 3107981288,
+        "mnemonic": "ldr",
+        "operands": [
+          "w8",
+          "[sp, #0x4]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w8",
+            "register": "w8"
+          },
+          {
+            "type": "memory",
+            "display": "[sp, #0x4]",
+            "base": "sp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": 4,
+            "displacement_hex": "0x4",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "ldr w8, [sp, #0x4]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968464,
+        "size": 4,
+        "opcode": 184549632,
+        "mnemonic": "add",
+        "operands": [
+          "w0",
+          "w8",
+          "w0"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w0",
+            "register": "w0"
+          },
+          {
+            "type": "register",
+            "display": "w8",
+            "register": "w8"
+          },
+          {
+            "type": "register",
+            "display": "w0",
+            "register": "w0"
+          }
+        ],
+        "rendered": "add w0, w8, w0",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968468,
+        "size": 4,
+        "opcode": 2839641085,
+        "mnemonic": "ldp",
+        "operands": [
+          "fp",
+          "lr",
+          "[sp, #0x10]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "fp",
+            "register": "fp"
+          },
+          {
+            "type": "register",
+            "display": "lr",
+            "register": "lr"
+          },
+          {
+            "type": "memory",
+            "display": "[sp, #0x10]",
+            "base": "sp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": 16,
+            "displacement_hex": "0x10",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "ldp fp, lr, [sp, #0x10]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968472,
+        "size": 4,
+        "opcode": 2432730111,
+        "mnemonic": "add",
+        "operands": [
+          "sp",
+          "sp",
+          "#0x20"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "sp",
+            "register": "sp"
+          },
+          {
+            "type": "register",
+            "display": "sp",
+            "register": "sp"
+          },
+          {
+            "type": "immediate_unsigned",
+            "display": "#0x20",
+            "value": 32,
+            "value_hex": "0x20"
+          }
+        ],
+        "rendered": "add sp, sp, #0x20",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968476,
+        "size": 4,
+        "opcode": 3596551104,
+        "mnemonic": "ret",
+        "operands": [],
+        "structured_operands": [],
+        "rendered": "ret",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      }
+    ],
+    "stopped": null
+  }
+}
+stderr:
+=== json-pretty ["--no-annotations"]
+exit: Some(0)
+stdout:
+{
+  "schema_version": 1,
+  "command": "disasm",
+  "data": {
+    "target": "0x100000460",
+    "start_address": 4294968416,
+    "end_address": 4294968480,
+    "window_end": 4294968480,
+    "bytes_len": 64,
+    "decoded_bytes": 64,
+    "instruction_count": 16,
+    "stop_reason": "ByteLimitReached",
+    "instructions": [
+      {
+        "address": 4294968416,
+        "size": 4,
+        "opcode": 3506471935,
+        "mnemonic": "sub",
+        "operands": [
+          "sp",
+          "sp",
+          "#0x20"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "sp",
+            "register": "sp"
+          },
+          {
+            "type": "register",
+            "display": "sp",
+            "register": "sp"
+          },
+          {
+            "type": "immediate_unsigned",
+            "display": "#0x20",
+            "value": 32,
+            "value_hex": "0x20"
+          }
+        ],
+        "rendered": "sub sp, sp, #0x20",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968420,
+        "size": 4,
+        "opcode": 2835446781,
+        "mnemonic": "stp",
+        "operands": [
+          "fp",
+          "lr",
+          "[sp, #0x10]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "fp",
+            "register": "fp"
+          },
+          {
+            "type": "register",
+            "display": "lr",
+            "register": "lr"
+          },
+          {
+            "type": "memory",
+            "display": "[sp, #0x10]",
+            "base": "sp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": 16,
+            "displacement_hex": "0x10",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "stp fp, lr, [sp, #0x10]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968424,
+        "size": 4,
+        "opcode": 2432713725,
+        "mnemonic": "add",
+        "operands": [
+          "fp",
+          "sp",
+          "#0x10"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "fp",
+            "register": "fp"
+          },
+          {
+            "type": "register",
+            "display": "sp",
+            "register": "sp"
+          },
+          {
+            "type": "immediate_unsigned",
+            "display": "#0x10",
+            "value": 16,
+            "value_hex": "0x10"
+          }
+        ],
+        "rendered": "add fp, sp, #0x10",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968428,
+        "size": 4,
+        "opcode": 3089089440,
+        "mnemonic": "stur",
+        "operands": [
+          "w0",
+          "[fp, #0xfffffffffffffffc]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w0",
+            "register": "w0"
+          },
+          {
+            "type": "memory",
+            "display": "[fp, #0xfffffffffffffffc]",
+            "base": "fp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": -4,
+            "displacement_hex": "0xfffffffffffffffc",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "stur w0, [fp, #0xfffffffffffffffc]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968432,
+        "size": 4,
+        "opcode": 3103788001,
+        "mnemonic": "str",
+        "operands": [
+          "w1",
+          "[sp, #0x8]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w1",
+            "register": "w1"
+          },
+          {
+            "type": "memory",
+            "display": "[sp, #0x8]",
+            "base": "sp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": 8,
+            "displacement_hex": "0x8",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "str w1, [sp, #0x8]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968436,
+        "size": 4,
+        "opcode": 3093283752,
+        "mnemonic": "ldur",
+        "operands": [
+          "w8",
+          "[fp, #0xfffffffffffffffc]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w8",
+            "register": "w8"
+          },
+          {
+            "type": "memory",
+            "display": "[fp, #0xfffffffffffffffc]",
+            "base": "fp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": -4,
+            "displacement_hex": "0xfffffffffffffffc",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "ldur w8, [fp, #0xfffffffffffffffc]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968440,
+        "size": 4,
+        "opcode": 3107982313,
+        "mnemonic": "ldr",
+        "operands": [
+          "w9",
+          "[sp, #0x8]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w9",
+            "register": "w9"
+          },
+          {
+            "type": "memory",
+            "display": "[sp, #0x8]",
+            "base": "sp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": 8,
+            "displacement_hex": "0x8",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "ldr w9, [sp, #0x8]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968444,
+        "size": 4,
+        "opcode": 185139464,
+        "mnemonic": "add",
+        "operands": [
+          "w8",
+          "w8",
+          "w9"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w8",
+            "register": "w8"
+          },
+          {
+            "type": "register",
+            "display": "w8",
+            "register": "w8"
+          },
+          {
+            "type": "register",
+            "display": "w9",
+            "register": "w9"
+          }
+        ],
+        "rendered": "add w8, w8, w9",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968448,
+        "size": 4,
+        "opcode": 3103786984,
+        "mnemonic": "str",
+        "operands": [
+          "w8",
+          "[sp, #0x4]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w8",
+            "register": "w8"
+          },
+          {
+            "type": "memory",
+            "display": "[sp, #0x4]",
+            "base": "sp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": 4,
+            "displacement_hex": "0x4",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "str w8, [sp, #0x4]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968452,
+        "size": 4,
+        "opcode": 1384120352,
+        "mnemonic": "mov",
+        "operands": [
+          "w0",
+          "#0x1"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w0",
+            "register": "w0"
+          },
+          {
+            "type": "immediate_unsigned",
+            "display": "#0x1",
+            "value": 1,
+            "value_hex": "0x1"
+          }
+        ],
+        "rendered": "mov w0, #0x1",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968456,
+        "size": 4,
+        "opcode": 2483027974,
+        "mnemonic": "bl",
+        "operands": [
+          "0x1000004a0"
+        ],
+        "structured_operands": [
+          {
+            "type": "label",
+            "display": "0x1000004a0",
+            "target": 4294968480,
+            "target_hex": "0x1000004a0"
+          }
+        ],
+        "rendered": "bl 0x1000004a0",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968460,
+        "size": 4,
+        "opcode": 3107981288,
+        "mnemonic": "ldr",
+        "operands": [
+          "w8",
+          "[sp, #0x4]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w8",
+            "register": "w8"
+          },
+          {
+            "type": "memory",
+            "display": "[sp, #0x4]",
+            "base": "sp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": 4,
+            "displacement_hex": "0x4",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "ldr w8, [sp, #0x4]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968464,
+        "size": 4,
+        "opcode": 184549632,
+        "mnemonic": "add",
+        "operands": [
+          "w0",
+          "w8",
+          "w0"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w0",
+            "register": "w0"
+          },
+          {
+            "type": "register",
+            "display": "w8",
+            "register": "w8"
+          },
+          {
+            "type": "register",
+            "display": "w0",
+            "register": "w0"
+          }
+        ],
+        "rendered": "add w0, w8, w0",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968468,
+        "size": 4,
+        "opcode": 2839641085,
+        "mnemonic": "ldp",
+        "operands": [
+          "fp",
+          "lr",
+          "[sp, #0x10]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "fp",
+            "register": "fp"
+          },
+          {
+            "type": "register",
+            "display": "lr",
+            "register": "lr"
+          },
+          {
+            "type": "memory",
+            "display": "[sp, #0x10]",
+            "base": "sp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": 16,
+            "displacement_hex": "0x10",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "ldp fp, lr, [sp, #0x10]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968472,
+        "size": 4,
+        "opcode": 2432730111,
+        "mnemonic": "add",
+        "operands": [
+          "sp",
+          "sp",
+          "#0x20"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "sp",
+            "register": "sp"
+          },
+          {
+            "type": "register",
+            "display": "sp",
+            "register": "sp"
+          },
+          {
+            "type": "immediate_unsigned",
+            "display": "#0x20",
+            "value": 32,
+            "value_hex": "0x20"
+          }
+        ],
+        "rendered": "add sp, sp, #0x20",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968476,
+        "size": 4,
+        "opcode": 3596551104,
+        "mnemonic": "ret",
+        "operands": [],
+        "structured_operands": [],
+        "rendered": "ret",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      }
+    ],
+    "stopped": null
+  }
+}
+stderr:
+=== json-pretty ["--show-references"]
+exit: Some(0)
+stdout:
+{
+  "schema_version": 1,
+  "command": "disasm",
+  "data": {
+    "target": "total_of_two",
+    "start_address": 4294968416,
+    "end_address": 4294968480,
+    "window_end": 4294968480,
+    "bytes_len": 64,
+    "decoded_bytes": 64,
+    "instruction_count": 16,
+    "stop_reason": "ByteLimitReached",
+    "instructions": [
+      {
+        "address": 4294968416,
+        "size": 4,
+        "opcode": 3506471935,
+        "mnemonic": "sub",
+        "operands": [
+          "sp",
+          "sp",
+          "#0x20"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "sp",
+            "register": "sp"
+          },
+          {
+            "type": "register",
+            "display": "sp",
+            "register": "sp"
+          },
+          {
+            "type": "immediate_unsigned",
+            "display": "#0x20",
+            "value": 32,
+            "value_hex": "0x20"
+          }
+        ],
+        "rendered": "sub sp, sp, #0x20",
+        "references": [],
+        "annotations": [
+          {
+            "type": "symbol",
+            "name": "total_of_two"
+          }
+        ],
+        "recovered_values": [],
+        "label": "total_of_two",
+        "comment": null
+      },
+      {
+        "address": 4294968420,
+        "size": 4,
+        "opcode": 2835446781,
+        "mnemonic": "stp",
+        "operands": [
+          "fp",
+          "lr",
+          "[sp, #0x10]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "fp",
+            "register": "fp"
+          },
+          {
+            "type": "register",
+            "display": "lr",
+            "register": "lr"
+          },
+          {
+            "type": "memory",
+            "display": "[sp, #0x10]",
+            "base": "sp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": 16,
+            "displacement_hex": "0x10",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "stp fp, lr, [sp, #0x10]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968424,
+        "size": 4,
+        "opcode": 2432713725,
+        "mnemonic": "add",
+        "operands": [
+          "fp",
+          "sp",
+          "#0x10"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "fp",
+            "register": "fp"
+          },
+          {
+            "type": "register",
+            "display": "sp",
+            "register": "sp"
+          },
+          {
+            "type": "immediate_unsigned",
+            "display": "#0x10",
+            "value": 16,
+            "value_hex": "0x10"
+          }
+        ],
+        "rendered": "add fp, sp, #0x10",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968428,
+        "size": 4,
+        "opcode": 3089089440,
+        "mnemonic": "stur",
+        "operands": [
+          "w0",
+          "[fp, #0xfffffffffffffffc]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w0",
+            "register": "w0"
+          },
+          {
+            "type": "memory",
+            "display": "[fp, #0xfffffffffffffffc]",
+            "base": "fp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": -4,
+            "displacement_hex": "0xfffffffffffffffc",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "stur w0, [fp, #0xfffffffffffffffc]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968432,
+        "size": 4,
+        "opcode": 3103788001,
+        "mnemonic": "str",
+        "operands": [
+          "w1",
+          "[sp, #0x8]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w1",
+            "register": "w1"
+          },
+          {
+            "type": "memory",
+            "display": "[sp, #0x8]",
+            "base": "sp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": 8,
+            "displacement_hex": "0x8",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "str w1, [sp, #0x8]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968436,
+        "size": 4,
+        "opcode": 3093283752,
+        "mnemonic": "ldur",
+        "operands": [
+          "w8",
+          "[fp, #0xfffffffffffffffc]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w8",
+            "register": "w8"
+          },
+          {
+            "type": "memory",
+            "display": "[fp, #0xfffffffffffffffc]",
+            "base": "fp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": -4,
+            "displacement_hex": "0xfffffffffffffffc",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "ldur w8, [fp, #0xfffffffffffffffc]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968440,
+        "size": 4,
+        "opcode": 3107982313,
+        "mnemonic": "ldr",
+        "operands": [
+          "w9",
+          "[sp, #0x8]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w9",
+            "register": "w9"
+          },
+          {
+            "type": "memory",
+            "display": "[sp, #0x8]",
+            "base": "sp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": 8,
+            "displacement_hex": "0x8",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "ldr w9, [sp, #0x8]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968444,
+        "size": 4,
+        "opcode": 185139464,
+        "mnemonic": "add",
+        "operands": [
+          "w8",
+          "w8",
+          "w9"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w8",
+            "register": "w8"
+          },
+          {
+            "type": "register",
+            "display": "w8",
+            "register": "w8"
+          },
+          {
+            "type": "register",
+            "display": "w9",
+            "register": "w9"
+          }
+        ],
+        "rendered": "add w8, w8, w9",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968448,
+        "size": 4,
+        "opcode": 3103786984,
+        "mnemonic": "str",
+        "operands": [
+          "w8",
+          "[sp, #0x4]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w8",
+            "register": "w8"
+          },
+          {
+            "type": "memory",
+            "display": "[sp, #0x4]",
+            "base": "sp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": 4,
+            "displacement_hex": "0x4",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "str w8, [sp, #0x4]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968452,
+        "size": 4,
+        "opcode": 1384120352,
+        "mnemonic": "mov",
+        "operands": [
+          "w0",
+          "#0x1"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w0",
+            "register": "w0"
+          },
+          {
+            "type": "immediate_unsigned",
+            "display": "#0x1",
+            "value": 1,
+            "value_hex": "0x1"
+          }
+        ],
+        "rendered": "mov w0, #0x1",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968456,
+        "size": 4,
+        "opcode": 2483027974,
+        "mnemonic": "bl",
+        "operands": [
+          "0x1000004a0"
+        ],
+        "structured_operands": [
+          {
+            "type": "label",
+            "display": "0x1000004a0",
+            "target": 4294968480,
+            "target_hex": "0x1000004a0"
+          }
+        ],
+        "rendered": "bl 0x1000004a0",
+        "references": [
+          {
+            "type": "call",
+            "target": 4294968480
+          }
+        ],
+        "annotations": [
+          {
+            "type": "target_symbol",
+            "address": 4294968480,
+            "name": "_helper"
+          }
+        ],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968460,
+        "size": 4,
+        "opcode": 3107981288,
+        "mnemonic": "ldr",
+        "operands": [
+          "w8",
+          "[sp, #0x4]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w8",
+            "register": "w8"
+          },
+          {
+            "type": "memory",
+            "display": "[sp, #0x4]",
+            "base": "sp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": 4,
+            "displacement_hex": "0x4",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "ldr w8, [sp, #0x4]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968464,
+        "size": 4,
+        "opcode": 184549632,
+        "mnemonic": "add",
+        "operands": [
+          "w0",
+          "w8",
+          "w0"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "w0",
+            "register": "w0"
+          },
+          {
+            "type": "register",
+            "display": "w8",
+            "register": "w8"
+          },
+          {
+            "type": "register",
+            "display": "w0",
+            "register": "w0"
+          }
+        ],
+        "rendered": "add w0, w8, w0",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968468,
+        "size": 4,
+        "opcode": 2839641085,
+        "mnemonic": "ldp",
+        "operands": [
+          "fp",
+          "lr",
+          "[sp, #0x10]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "fp",
+            "register": "fp"
+          },
+          {
+            "type": "register",
+            "display": "lr",
+            "register": "lr"
+          },
+          {
+            "type": "memory",
+            "display": "[sp, #0x10]",
+            "base": "sp",
+            "index": null,
+            "index_modifier": null,
+            "displacement": 16,
+            "displacement_hex": "0x10",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "ldp fp, lr, [sp, #0x10]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968472,
+        "size": 4,
+        "opcode": 2432730111,
+        "mnemonic": "add",
+        "operands": [
+          "sp",
+          "sp",
+          "#0x20"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "sp",
+            "register": "sp"
+          },
+          {
+            "type": "register",
+            "display": "sp",
+            "register": "sp"
+          },
+          {
+            "type": "immediate_unsigned",
+            "display": "#0x20",
+            "value": 32,
+            "value_hex": "0x20"
+          }
+        ],
+        "rendered": "add sp, sp, #0x20",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 4294968476,
+        "size": 4,
+        "opcode": 3596551104,
+        "mnemonic": "ret",
+        "operands": [],
+        "structured_operands": [],
+        "rendered": "ret",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "label": null,
+        "comment": null
+      }
+    ],
+    "stopped": null
+  }
+}
+stderr:
