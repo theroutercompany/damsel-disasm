@@ -1548,6 +1548,55 @@ mod tests {
     }
 
     #[test]
+    fn a_symbol_name_stays_when_the_name_of_the_project_does_not_fit() {
+        use super::NameBudget;
+        // The project's name is longer than the whole budget: the thread
+        // keeps the name the symbol table gave, with that source, and
+        // the budget still holds it.
+        let mut threads = threads_at(1, 1, 1, Some("parse"));
+        let mut names = NameBudget::after(&threads);
+        let before = names.left;
+        let mut project =
+            OneFunction::named("n".repeat(damsel_observe::FUNCTION_NAME_BUDGET as usize + 1));
+        project
+            .name_threads(&[0], &mut threads, &mut names)
+            .expect("named");
+        let function = function_of(&threads[0]);
+        assert_eq!(function.name.as_deref(), Some("parse"));
+        assert_eq!(function.source, damsel_observe::NameSource::ElfSymbols);
+        assert!(!function.name_left_out);
+        assert_eq!(names.left, before);
+    }
+
+    #[test]
+    fn a_name_that_did_not_fit_is_taken_once_room_is_freed() {
+        use super::NameBudget;
+        // 64 threads hold 1 MiB of symbol name each: the budget is used
+        // up. The thread with no name comes first, and the project's
+        // name does not fit for it. The next thread frees a MiB when the
+        // project's name takes the place of its own: the name fits for it.
+        let symbol = "s".repeat(MIB);
+        let mut threads = threads_at(65, 65, 64, Some(&symbol));
+        let mut placed: Vec<usize> = vec![64];
+        placed.extend(0..64);
+        let mut names = NameBudget::after(&threads);
+        assert_eq!(names.left, 0);
+        let mut project = OneFunction::named("p".repeat(MIB));
+        project
+            .name_threads(&placed, &mut threads, &mut names)
+            .expect("named");
+        assert_eq!(names_held(&threads), (64, 1, 64 * MIB as u64));
+        assert!(
+            function_of(&threads[0])
+                .name
+                .as_ref()
+                .is_some_and(|name| name.starts_with('p'))
+        );
+        assert!(function_of(&threads[64]).name_left_out);
+        assert_eq!(project.kept_bytes(), MIB as u64);
+    }
+
+    #[test]
     fn the_names_left_out_are_counted_once_after_projects_have_named_threads() {
         use super::NameBudget;
         use damsel_observe::names_left_out_note;
