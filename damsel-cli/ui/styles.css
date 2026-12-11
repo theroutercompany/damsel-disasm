@@ -2240,6 +2240,23 @@ body[data-density="compact"] #instruction-rows .label-row td {
   font-style: italic;
 }
 
+/* The imports panel is the function list's panel with a column for the
+   library and the flags, and a filter box alone in the tools row. */
+.imports-tools {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.imports-library {
+  flex: none;
+  max-width: 40%;
+  margin-left: auto;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  font-weight: 400;
+  text-overflow: ellipsis;
+}
+
 @media (max-width: 80rem) {
   .functions-pane {
     position: static;

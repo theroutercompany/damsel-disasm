@@ -26,6 +26,7 @@ mod coverage;
 mod find_bytes;
 mod functions;
 mod image;
+mod imports;
 mod open_path;
 #[cfg(test)]
 mod project_image_tests;
@@ -797,6 +798,10 @@ async fn run_async(
         .route(
             "/api/images/{image_id}/find-bytes",
             get(find_bytes::image_find_bytes),
+        )
+        .route(
+            "/api/images/{image_id}/imports",
+            get(imports::image_imports_page),
         )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .with_state(state);

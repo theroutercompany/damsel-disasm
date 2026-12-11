@@ -214,6 +214,15 @@
               >Functions</button>
               <button
                 class="tool-button"
+                id="imports-button"
+                type="button"
+                aria-pressed="false"
+                aria-controls="imports-pane"
+                title="The imports of the image (i)"
+                hidden
+              >Imports</button>
+              <button
+                class="tool-button"
                 id="calls-button"
                 type="button"
                 aria-pressed="false"
@@ -444,6 +453,36 @@
                 tabindex="0"
                 aria-labelledby="functions-title"
               ><div class="functions-space" id="functions-space" role="presentation"></div></div>
+            </section>
+            <section class="functions-pane imports-pane" id="imports-pane" aria-labelledby="imports-title" hidden>
+              <div class="section-head functions-head">
+                <p class="micro-label">Image</p>
+                <h2 id="imports-title">Imports</h2>
+                <button class="bookmark-remove functions-close" id="imports-close" type="button" title="Close the imports (Esc)" aria-label="Close the imports">×</button>
+              </div>
+              <div class="functions-tools imports-tools">
+                <input
+                  id="imports-filter"
+                  type="search"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="Filter by name"
+                  title="The imports whose name contains this text, in any case. The server filters all the imports of the image."
+                  aria-label="Filter the imports by name; the server is asked again"
+                >
+              </div>
+              <div class="functions-bar">
+                <p class="functions-status" id="imports-status" role="status" aria-live="polite"></p>
+                <button class="tool-button" id="imports-retry" type="button" hidden>Try again</button>
+              </div>
+              <p class="functions-message" id="imports-message" role="alert" hidden></p>
+              <div
+                class="functions-list"
+                id="imports-list"
+                role="listbox"
+                tabindex="0"
+                aria-labelledby="imports-title"
+              ><div class="functions-space" id="imports-space" role="presentation"></div></div>
             </section>
             <header class="pane-header">
               <div>
