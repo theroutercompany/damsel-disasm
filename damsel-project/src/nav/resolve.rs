@@ -1186,10 +1186,16 @@ impl<'a> Resolver<'a> {
     ///   is found when that prefix holds at most `MAX_PREFIX_ROWS`
     ///   names (and the half has room for them). The rest is names that contain a piece of the
     ///   query, from the trigram table ([`Nav::names_containing_pieces`],
-    ///   which lists what it misses). For a query of 1 or 2 characters
-    ///   the prefix probes also try the query in lower and in upper case,
-    ///   and the prefix of one character holds too many names to be
-    ///   read whole.
+    ///   which lists what it misses). Only the [`MAX_PROBES`] longest
+    ///   prefixes are tried, and the probes stop at the first prefix that
+    ///   fills its rows (a shorter one holds the same names and more). For
+    ///   a query of 1 or 2 characters the prefix probes also try the query
+    ///   in lower and in upper case, but not after a prefix that filled
+    ///   its rows, so for a short query on a large project the case
+    ///   variants are skipped and names that differ in case are missed;
+    ///   the prefix of one character holds too many names to be read
+    ///   whole. The pass is partial, and the "did you mean" it prints
+    ///   does not say so.
     fn names_near(&self, query: &str, kind: NameKind, share: usize) -> Vec<String> {
         let nav = match &self.functions {
             Functions::Index(nav) => nav,

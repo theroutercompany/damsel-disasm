@@ -947,6 +947,12 @@ const MAX_PIECE: usize = 12;
 /// common in the project: its rows are not the near names, and reading
 /// them is the cost of a miss.
 pub const MAX_PIECE_ROWS: usize = 512;
+/// The most matches of the trigram table one piece is asked for, of any
+/// kind, in row order (the rows of functions come first). A piece that
+/// names more is common in the project; names of the kind asked for that
+/// come after that many matches of other kinds are not seen. This bounds
+/// the cost of a probe by a number that does not grow with the project.
+pub const MAX_PIECE_MATCHES: usize = 2048;
 /// The longest query that is looked up whole.
 const MAX_WHOLE: usize = 8;
 
@@ -972,10 +978,13 @@ impl Nav {
     /// spread so that no piece of the query is intact in it (two typos in
     /// the middle of a short query; many in a long one); a name whose
     /// intact pieces are all common (name more rows than that, which are
-    /// read in row order); a query of 1 or 2 characters, which the trigram table
-    /// cannot answer (the names of at most 3 characters are read in row
-    /// order instead, except for functions, which the caller probes by
-    /// prefix). A piece of fewer than 3 characters is never looked up.
+    /// read in row order); a name of the kind that follows
+    /// [`MAX_PIECE_MATCHES`] matches of a piece, of any kind; a query of 1
+    /// or 2 characters, which the trigram table cannot answer and which
+    /// finds nothing here (the caller probes by prefix, so names that
+    /// start with it are seen, and names that merely are short or
+    /// contain it are not). A piece of fewer than 3 characters is never
+    /// looked up.
     pub fn names_containing_pieces(
         &self,
         query: &str,
@@ -1001,10 +1010,7 @@ impl Nav {
         };
         let mut pieces: Vec<String> = Vec::new();
         if n < 3 {
-            if kind != NameKind::Function {
-                let rows = self.short_names(kind, n + 1, left)?;
-                take(rows, &mut left);
-            }
+            // Nothing to look up: see above.
         } else if n <= MAX_PIECE {
             // The whole query is the dearest probe, and what it finds
             // that the suffixes do not is a name that contains it.
@@ -1062,29 +1068,23 @@ impl Nav {
         limit: usize,
     ) -> Result<Vec<String>, StoreError> {
         let query = format!("name : \"{}\"", text.replace('"', "\"\""));
+        // The inner `LIMIT` bounds the matches the table is asked for,
+        // whatever their kind; the outer one the names of `kind` among
+        // them. Without it a piece that names every function and no
+        // import would be walked to its end for the imports.
         let mut statement = self.conn.prepare_cached(
-            "SELECT nav_name.name FROM name_fts JOIN nav_name ON nav_name.id = name_fts.rowid
-             WHERE name_fts MATCH ?1 AND nav_name.kind = ?2 LIMIT ?3",
-        )?;
-        let rows =
-            statement.query_map(params![query, kind.code(), sql_limit(limit)], |r| r.get(0))?;
-        let names = rows.collect::<Result<_, _>>()?;
-        count_probe_steps(&statement);
-        Ok(names)
-    }
-
-    /// Up to `limit` names of `kind` of at most `longest` characters.
-    fn short_names(
-        &self,
-        kind: NameKind,
-        longest: usize,
-        limit: usize,
-    ) -> Result<Vec<String>, StoreError> {
-        let mut statement = self.conn.prepare_cached(
-            "SELECT name FROM nav_name WHERE kind = ?1 AND length(name) <= ?2 LIMIT ?3",
+            "SELECT n.name FROM
+               (SELECT rowid AS id FROM name_fts WHERE name_fts MATCH ?1 LIMIT ?4) m
+             JOIN nav_name n ON n.id = m.id
+             WHERE n.kind = ?2 LIMIT ?3",
         )?;
         let rows = statement.query_map(
-            params![kind.code(), sql_limit(longest), sql_limit(limit)],
+            params![
+                query,
+                kind.code(),
+                sql_limit(limit),
+                sql_limit(MAX_PIECE_MATCHES)
+            ],
             |r| r.get(0),
         )?;
         let names = rows.collect::<Result<_, _>>()?;
