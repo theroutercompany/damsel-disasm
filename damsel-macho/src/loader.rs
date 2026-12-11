@@ -1885,9 +1885,24 @@ fn build_indirect_symbol_metadata(
         return result;
     };
 
+    // The range is two 4-byte header fields. Past the symbol table every
+    // index fails, so the walk stops at the table's end and the work is set
+    // by the file, not by the header.
+    let symbol_count = macho
+        .load_commands
+        .iter()
+        .find_map(|command| match &command.command {
+            goblin::mach::load_command::CommandVariant::Symtab(command) => {
+                Some(command.nsyms as usize)
+            }
+            _ => None,
+        })
+        .unwrap_or(0);
     let start = dysymtab.iundefsym as usize;
-    let count = dysymtab.nundefsym as usize;
-    for symbol_index in start..start.saturating_add(count) {
+    let end = start
+        .saturating_add(dysymtab.nundefsym as usize)
+        .min(symbol_count);
+    for symbol_index in start..end {
         let Ok((name, nlist)) = symbols.get(symbol_index) else {
             continue;
         };
