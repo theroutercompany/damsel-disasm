@@ -1761,6 +1761,142 @@ body[data-density="compact"] #instruction-rows .label-row td {
   max-width: 100%;
 }
 
+/* Find bytes: the byte search of the image. Laid out like the strings pane,
+   over the inspector column on a wide window. */
+.find-pane {
+  position: fixed;
+  z-index: 10;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  /* Room at the bottom for the floating dock. */
+  padding: 24px 18px 11rem;
+  background: var(--background-weak);
+  border-left: 1px solid var(--border-weak);
+}
+
+.find-pane[hidden],
+.find-message[hidden],
+.find-paging .tool-button[hidden] {
+  display: none;
+}
+
+.find-head {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.find-head .micro-label {
+  grid-column: 1 / -1;
+}
+
+.find-tools {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 9rem) auto;
+  gap: 8px;
+}
+
+.find-tools input,
+.find-tools select,
+.find-tools .tool-button {
+  min-height: 34px;
+}
+
+.find-hint,
+.find-status {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+}
+
+.find-message {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: 2px solid var(--danger);
+  color: var(--danger);
+  background: rgba(255, 107, 92, 0.07);
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
+.find-list {
+  flex: 1 1 auto;
+  min-height: 6rem;
+  margin: 0;
+  padding: 2px;
+  overflow-y: auto;
+  list-style: none;
+  border: 1px solid var(--border-weak);
+  border-radius: var(--radius-sm);
+}
+
+.find-list:focus-visible {
+  outline: none;
+  box-shadow: var(--focus);
+}
+
+.find-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 10px;
+  align-items: baseline;
+  padding: 4px 8px;
+  border-left: 2px solid transparent;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.find-row:hover {
+  background: var(--interactive-softer);
+}
+
+.find-row[aria-selected="true"] {
+  border-left-color: var(--highlight-edge);
+  background: var(--highlight);
+}
+
+.find-list:focus .find-row[aria-selected="true"] {
+  box-shadow: inset 0 0 0 1px var(--interactive);
+}
+
+.find-address {
+  color: var(--text-strong);
+}
+
+.find-where {
+  color: var(--interactive);
+  overflow-wrap: anywhere;
+}
+
+.find-section {
+  margin-left: auto;
+  color: var(--text-dim);
+  font-size: 0.76rem;
+}
+
+.find-paging {
+  display: flex;
+  gap: 8px;
+}
+
+.find-paging .tool-button {
+  min-height: 30px;
+}
+
+@media (max-width: 80rem) {
+  .find-pane {
+    position: static;
+    max-height: 75vh;
+    padding-bottom: 18px;
+    border-left: 0;
+    border-bottom: 1px solid var(--border-weak);
+  }
+
+  .find-list {
+    max-height: 50vh;
+  }
+}
+
 /* The strings of the bound project. On a wide window app.js lays the panel
    over the inspector column, like the pseudocode, and over the pseudocode
    when both are on. */
