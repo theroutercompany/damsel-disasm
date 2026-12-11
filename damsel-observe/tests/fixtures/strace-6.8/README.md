@@ -361,3 +361,82 @@ unsigned char *c = mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
 mprotect(c, 4096, PROT_READ|PROT_EXEC);
 ((int(*)(void))c)();
 ```
+
+## Logs added for the review of the follow-ups (`tests/trace_replay_followups.rs`)
+
+Recorded here with strace 6.8 on Linux 6.18 (the review of the follow-ups
+recorded them first; the sources are below, their directory is replaced by
+`/work`, and the working files were in a scratch directory). Each is one run of
+
+    cc -O1 -g0 NAME.c -o NAME
+    strace -ff -ttt -T -yy -e trace=memory,process -o DIR/t ./NAME
+
+`eacces-two-files-shared/` and `eacces-two-files-private/` (`eacces.c`, the
+mapping of `a.bin` shared in one run and, with the argument `private`, private
+in the other): `mprotect`
+over a mapping of a file that can be written and a shared mapping of one that
+cannot fails with EACCES, and the kernel has made the first one writable.
+`fork-child-mprotects-whole-range/` (`forkwx.c`): the child makes exactly the
+shared mapping of its parent writable. `fork-child-mprotects-split-range/` is
+the same program with a mapping of 8192 bytes (so that the call splits it).
+
+```c
+/* eacces.c */
+// shared mapping of a file opened O_RDWR (mapped PROT_READ), then next to it a
+// shared mapping of a file opened O_RDONLY. One mprotect(RW) over both is
+// refused with EACCES at the second, after the first was changed.
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <errno.h>
+int main(int argc, char **argv) {
+  int priv = argc > 1 && !strcmp(argv[1], "private");
+  int a = open("/tmp/rv500x/a.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+  int b0 = open("/tmp/rv500x/b.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+  ftruncate(a, 4096); ftruncate(b0, 4096); close(b0);
+  int b = open("/tmp/rv500x/b.bin", O_RDONLY);
+  char *base = mmap(NULL, 8192, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  char *pa = mmap(base, 4096, PROT_READ, (priv ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, a, 0);
+  char *pb = mmap(base + 4096, 4096, PROT_READ, MAP_SHARED | MAP_FIXED, b, 0);
+  int r = mprotect(base, 8192, PROT_READ | PROT_WRITE);
+  int e = errno;
+  pa[0] = (char)0xc3; // ret: faults unless the first mapping became writable
+  fprintf(stderr, "mprotect=%d errno=%d wrote=%02x\n", r, e, (unsigned char)pa[0]);
+  r = mprotect(pa, 4096, PROT_READ | PROT_EXEC);
+  ((void (*)(void))pa)();
+  fprintf(stderr, "ran written code, mprotect rx=%d\n", r);
+  (void)pb;
+  return 0;
+}
+```
+
+```c
+/* forkwx.c */
+// parent holds a shared anonymous mapping r-x; the child makes exactly that
+// mapping writable and writes it; the parent then runs what the child wrote.
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <fcntl.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+int main(void) {
+  int fd = open("/tmp/rv500x/code.bin", 0102 | 01000, 0644); // O_RDWR|O_CREAT|O_TRUNC
+  ftruncate(fd, 4096);
+  char *p = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+  pid_t c = fork();
+  if (c == 0) {
+    int r = mprotect(p, 4096, PROT_READ | PROT_WRITE);
+    p[0] = (char)0xc3;
+    _exit(r ? 1 : 0);
+  }
+  int st; waitpid(c, &st, 0);
+  ((void (*)(void))p)();
+  fprintf(stderr, "parent ran code the child wrote (child status %d)\n", st);
+  return 0;
+}
+```

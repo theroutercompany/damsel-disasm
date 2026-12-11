@@ -399,16 +399,17 @@ fn a_recording_in_times_of_day_or_with_a_clock_that_went_back_leaves_the_count_i
         "{epoch:#}"
     );
     assert_eq!(epoch["alarms_incomplete"], false, "{epoch:#}");
-    // Past midnight, seen: the alarm of the epoch recording, and nothing to say.
+    // Past midnight, seen: the alarm of the epoch recording, and a note that the order
+    // assumes a recording of less than a day.
     let night = report_of("night");
-    assert_eq!(night["alarms_incomplete"], false, "{night:#}");
+    assert_eq!(night["alarms_incomplete"], true, "{night:#}");
     assert_eq!(
         night["alarms"].as_array().map(Vec::len),
         Some(1),
         "{night:#}"
     );
     assert!(
-        !night["notes"].to_string().contains("times of day"),
+        night["notes"].to_string().contains("less than a day"),
         "{night:#}"
     );
     let day = report_of("day");

@@ -3319,6 +3319,7 @@ mod replay_pins {
             work_left: u64::MAX,
             exhausted: false,
             runs_left: runs,
+            runs_given_up: 0,
         }
     }
 
@@ -3355,6 +3356,7 @@ mod replay_pins {
         assert!(pages.all);
         assert!(pages.runs.is_empty());
         assert_eq!(meter.runs_left, 4);
+        assert!(meter.runs_given_up > 0);
         assert!(pages.touches(1 << 40, (1 << 40) + 1));
     }
 

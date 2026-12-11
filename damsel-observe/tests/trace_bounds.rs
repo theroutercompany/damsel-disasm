@@ -603,3 +603,17 @@ fn only_so_many_functions_are_held_for_one_trace() {
         report.notes
     );
 }
+
+#[test]
+fn an_offset_in_a_file_that_a_mremap_would_carry_past_the_end_of_a_number_does_not_overflow() {
+    // Written: the offset is the sixth argument of `mmap`, as the log
+    // has it. A shared mapping at the last page a 64-bit offset can
+    // name, and a `mremap` with an old size of 0 that reaches the page
+    // after the first one.
+    let text = "1.000000 mmap(NULL, 8192, PROT_READ, MAP_SHARED, 3</tmp/f>, 0xfffffffffffff000) = 0x7f0000000000\n\
+                1.000001 mremap(0x7f0000001000, 0, 4096, MREMAP_MAYMOVE) = 0x7f0000010000\n\
+                1.000002 exit_group(0) = ?\n";
+    let report = report(read(&[(100, text)]), &mut Files::default());
+    assert_eq!(report["events"].as_array().map(Vec::len), Some(3));
+    assert!(report["alarms"].as_array().unwrap().is_empty());
+}

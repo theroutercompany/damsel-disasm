@@ -265,15 +265,82 @@ fn a_recorded_tt_trace_over_midnight_raises_the_alarms_of_the_same_trace_with_tt
         .map(|alarm| alarm["tid"].as_u64().unwrap())
         .collect();
     assert_eq!(tids, [20223, 20224, 20811, 20223], "{tids:?}");
-    // Nothing is marked for the order: midnight is seen.
+    // The order assumes a recording shorter than a day, and the report
+    // says so; a time of day cannot rule out a second midnight.
     let notes = notes(&day);
     assert!(
-        !notes.iter().any(|note| note.contains("midnight")
-            || note.contains("times of day")
-            || note.contains("time before the line")),
+        notes
+            .iter()
+            .any(|note| note.contains("less than a day") && note.contains("-ttt")),
         "{notes:?}"
     );
-    assert_eq!(day["alarms_incomplete"], false);
+    assert!(
+        !notes
+            .iter()
+            .any(|note| note.contains("time before the line")),
+        "{notes:?}"
+    );
+    assert_eq!(day["alarms_incomplete"], true);
+}
+
+#[test]
+fn a_tt_trace_of_two_days_is_marked_though_each_log_passes_midnight_once() {
+    // Written: a recording that ran from 20:00 of a day to 21:59 of the
+    // next. The leader has no line between 20:00:01 and 21:59:00 and
+    // passes no midnight in its log; thread 101 passes the first
+    // midnight and thread 102 the second. No time of day can tell them
+    // apart, so the report must not claim an order.
+    let leader = format!(
+        "20:00:00.000000 mmap({BASE:#x}, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS, -1, 0) = {BASE:#x}\n\
+         20:00:01.000000 clone(child_stack=0x7f0000100000, flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID, parent_tid=[101], tls=0x7f0000100700, child_tidptr=0x7f00001009d0) = 101\n\
+         21:59:00.000000 clone(child_stack=0x7f0000200000, flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID, parent_tid=[102], tls=0x7f0000200700, child_tidptr=0x7f00002009d0) = 102\n\
+         21:59:30.000000 exit(0) = ?\n"
+    );
+    let first = format!(
+        "23:00:00.000000 getpid() = 101\n\
+         01:00:00.000000 mprotect({BASE:#x}, 4096, PROT_READ|PROT_WRITE) = 0\n\
+         01:00:01.000000 exit(0) = ?\n"
+    );
+    let second = format!(
+        "22:00:00.000000 mprotect({BASE:#x}, 4096, PROT_READ|PROT_EXEC) = 0\n\
+         23:59:00.000000 getpid() = 102\n\
+         00:30:00.000000 getpid() = 102\n\
+         00:30:01.000000 exit(0) = ?\n"
+    );
+    let report = report(read(&[(100, &leader), (101, &first), (102, &second)]));
+    assert_eq!(report["alarms_incomplete"], true, "{:?}", report["notes"]);
+    assert!(
+        notes(&report)
+            .iter()
+            .any(|note| note.contains("-tt") && note.contains("a day")),
+        "{:?}",
+        notes(&report)
+    );
+}
+
+#[test]
+fn a_log_whose_times_go_back_after_the_midnight_was_resolved_is_not_called_ordered() {
+    // Written: one log passes midnight (23:50, 00:10), so the trace is
+    // taken to pass it once and logs without a wrap are put on the day
+    // they were on. A second log (00:05, then 23:58) does not wrap in
+    // itself, and put on the next day goes back in itself: the order
+    // is not known, and the report says that, not that it assumed a
+    // recording of less than a day.
+    let through = "23:50:00.000000 getpid() = 100\n00:10:00.000000 getpid() = 100\n";
+    let other = "00:05:00.000000 getpid() = 101\n23:58:00.000000 getpid() = 101\n";
+    let report = report(read(&[(100, through), (101, other)]));
+    assert_eq!(report["alarms_incomplete"], true);
+    let notes = notes(&report);
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("may be out of order")),
+        "{notes:?}"
+    );
+    assert!(
+        !notes.iter().any(|note| note.contains("less than a day")),
+        "{notes:?}"
+    );
 }
 
 #[test]
@@ -421,17 +488,119 @@ fn a_private_mapping_that_runs_pages_written_through_a_shared_mapping_raises_an_
     );
 }
 
+#[test]
+fn a_refused_mprotect_has_changed_the_mappings_before_the_one_it_was_refused_at() {
+    // Recorded: a mapping of a file that can be written (`a.bin`), then
+    // a shared mapping of one that cannot (`b.bin`). `mprotect` over
+    // both fails with EACCES at the second, and the first is writable
+    // by then: the program wrote a `ret` into it and ran it. The mapping
+    // of `a.bin` is shared in one run and private in the other.
+    for directory in ["eacces-two-files-shared/t", "eacces-two-files-private/t"] {
+        let report = recorded(directory);
+        assert_eq!(
+            kinds(&report),
+            [vec!["writable_to_executable"]],
+            "{directory}: {:?}",
+            report["alarms"]
+        );
+        assert_eq!(report["alarms_incomplete"], false, "{directory}");
+    }
+}
+
+#[test]
+fn a_child_that_makes_a_whole_shared_mapping_writable_as_its_first_change_raises_the_alarm() {
+    // Recorded: the parent maps a file shared and r-x, forks, and the
+    // child makes exactly that mapping writable (the first call of the
+    // child that changes memory). The pages are mapped by two processes
+    // and were executable. The second log maps 8192 bytes and the call
+    // names half of them, so the call splits the range (that case
+    // raised the alarm before).
+    for directory in [
+        "fork-child-mprotects-whole-range/t",
+        "fork-child-mprotects-split-range/t",
+    ] {
+        let report = recorded(directory);
+        assert_eq!(
+            kinds(&report),
+            [vec!["writable_and_executable"]],
+            "{directory}: {:?}",
+            report["alarms"]
+        );
+        assert_eq!(report["alarms"][0]["shared_history"], true, "{directory}");
+        assert_eq!(report["alarms_incomplete"], false, "{directory}");
+    }
+}
+
+#[test]
+fn pages_that_are_executable_in_one_part_of_a_range_and_mapped_twice_in_another_raise_no_alarm() {
+    // Written: a shared mapping of ten pages of a file; its page 0 is
+    // made executable and read-only again, and another mapping of the
+    // file reaches page 9. Making all ten pages writable: no page is
+    // both executable and mapped twice. With the second mapping at
+    // page 0 there is one.
+    let head = format!(
+        "1.000000 mmap({BASE:#x}, 40960, PROT_READ, MAP_SHARED|MAP_FIXED, 3</work/f.bin>, 0) = {BASE:#x}\n\
+         1.000001 mprotect({BASE:#x}, 4096, PROT_READ|PROT_EXEC) = 0\n\
+         1.000002 mprotect({BASE:#x}, 4096, PROT_READ) = 0\n"
+    );
+    let other = |offset: u64| {
+        format!(
+            "1.000003 mmap({:#x}, 4096, PROT_READ, MAP_SHARED|MAP_FIXED, 3</work/f.bin>, {offset:#x}) = {:#x}\n",
+            BASE + 0x10_0000,
+            BASE + 0x10_0000
+        )
+    };
+    let write = format!("1.000004 mprotect({BASE:#x}, 40960, PROT_READ|PROT_WRITE) = 0\n");
+    let apart = report(read(&[(100, &format!("{head}{}{write}", other(0x9000)))]));
+    assert_eq!(
+        kinds(&apart),
+        Vec::<Vec<&str>>::new(),
+        "{:?}",
+        apart["alarms"]
+    );
+    let together = report(read(&[(100, &format!("{head}{}{write}", other(0)))]));
+    assert_eq!(kinds(&together), [vec!["writable_and_executable"]]);
+}
+
+#[test]
+fn the_note_on_processes_that_start_with_no_memory_names_the_parent_too() {
+    // The side of a fork that changes its memory first is the one that
+    // gets the copy, or none at the limit: the parent as well as the
+    // child.
+    let mut text = pages_side_by_side(2_000);
+    for index in 0..1_000u32 {
+        text.push_str(&format!("2.{index:06} fork() = {}\n", 1_000 + index));
+    }
+    let child = format!("3.000000 mprotect({BASE:#x}, 4096, PROT_READ|PROT_WRITE) = 0\n");
+    let mut threads: Vec<(u32, &str)> = vec![(100, text.as_str())];
+    threads.extend((0..1_000u32).map(|index| (1_000 + index, child.as_str())));
+    let report = report(read(&threads));
+    let notes = notes(&report);
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("no memory known") && note.contains("or the parent when")),
+        "{notes:?}"
+    );
+}
+
 // Point 16: huge pages.
 
 #[test]
 fn the_alarm_of_a_huge_page_mapping_covers_the_whole_mapping() {
     // Written, not recorded: this machine has no huge pages reserved,
-    // so a `mmap` with `MAP_HUGETLB` fails here. On Linux 6.18 a call
-    // of 4,096 bytes maps 2 MiB (issue 386).
+    // so a `mmap` with `MAP_HUGETLB` fails here (the failed calls were
+    // recorded, with these flags). strace 6.8 prints the size as
+    // `N<<MAP_HUGE_SHIFT`. On Linux 6.18 a call of 4,096 bytes maps 2
+    // MiB (issue 386).
     let text = format!(
         "1.000000 mmap(NULL, 4096, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANONYMOUS|MAP_HUGETLB, -1, 0) = {BASE:#x}\n\
-         1.000001 mmap(NULL, 4096, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANONYMOUS|MAP_HUGETLB|MAP_HUGE_1GB, -1, 0) = {:#x}\n",
-        BASE + 0x4000_0000
+         1.000001 mmap(NULL, 4096, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANONYMOUS|MAP_HUGETLB|30<<MAP_HUGE_SHIFT, -1, 0) = {:#x}\n\
+         1.000002 mmap(NULL, 4096, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANONYMOUS|MAP_HUGETLB|21<<MAP_HUGE_SHIFT, -1, 0) = {:#x}\n\
+         1.000003 mmap(NULL, 4096, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANONYMOUS|MAP_HUGETLB|16<<MAP_HUGE_SHIFT, -1, 0) = {:#x}\n",
+        BASE + 0x4000_0000,
+        BASE + 0x8000_0000,
+        BASE + 0xc000_0000
     );
     let report = report(read(&[(100, &text)]));
     let lengths: Vec<u64> = report["alarms"]
@@ -440,5 +609,5 @@ fn the_alarm_of_a_huge_page_mapping_covers_the_whole_mapping() {
         .iter()
         .map(|alarm| alarm["length"].as_u64().unwrap())
         .collect();
-    assert_eq!(lengths, [0x20_0000, 0x4000_0000]);
+    assert_eq!(lengths, [0x20_0000, 0x4000_0000, 0x20_0000, 0x1_0000]);
 }
