@@ -185,7 +185,8 @@ impl ServedImage {
         // `damsel analyze` takes an object file, so its project is served
         // like any other, at the addresses the loader lays its sections
         // out at (from 0x1000, one after another).
-        load_elf(label, bytes, Linking::ObjectAllowed).map(|image| Some(Self::Elf(Box::new(image))))
+        load_elf(label, bytes, Linking::ObjectAllowed)
+            .map(|image| Some(Self::Elf(Box::new(image))))
     }
 
     /// The bytes the image holds beside its file: the lookup tables of its

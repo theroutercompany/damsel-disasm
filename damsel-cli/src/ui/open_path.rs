@@ -329,10 +329,19 @@ fn known_format(prefix: &[u8], name: &str) -> Result<(), OpenFailure> {
 
 /// The loader's refusal of a Mach-O file that starts with `prefix`, when
 /// its header alone decides it; `None` when the loader has to see more.
-/// Each answer is the error the loader returns for the whole file.
+/// For a well-formed file each answer is the error the loader returns for
+/// the whole file. A thin file for another CPU that is also malformed past
+/// its header is named here by its CPU, where the loader, which parses the
+/// load commands first, calls it malformed: both refuse it.
 fn macho_header_refusal(prefix: &[u8]) -> Option<MachoError> {
     const CPU_TYPE_ARM64: u32 = 0x0100_000c;
     const CPU_SUBTYPE_MASK: u32 = 0xff00_0000;
+    /// The loader reads 16 bytes to tell a kind; a shorter file gets its
+    /// own refusal from the loader, so it is left to it.
+    const KIND_BYTES: usize = 16;
+    if prefix.len() < KIND_BYTES {
+        return None;
+    }
     let magic = prefix.get(..4)?;
     let word = |at: usize, big: bool| {
         let bytes: [u8; 4] = prefix.get(at..at + 4)?.try_into().ok()?;
