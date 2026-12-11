@@ -213,8 +213,8 @@ final class FunctionSummaryTests: XCTestCase {
             "2 call · 1 data · 1 import · 1 indirect_call"
         )
         XCTAssertNil(FunctionSummaryList.unresolvedText(0))
-        XCTAssertEqual(FunctionSummaryList.unresolvedText(1), "1 call site has no known target")
-        XCTAssertEqual(FunctionSummaryList.unresolvedText(3), "3 call sites have no known target")
+        XCTAssertEqual(FunctionSummaryList.unresolvedText(1), "1 reference has no known target")
+        XCTAssertEqual(FunctionSummaryList.unresolvedText(3), "3 references have no known target")
         XCTAssertEqual(
             FunctionSummaryList.unresolvedCount([site("call"), site("indirect_call", unresolved: true)]),
             1
@@ -438,12 +438,13 @@ final class FunctionSummaryTests: XCTestCase {
         XCTAssertNil(store.functionSummary.summary)
         XCTAssertNil(store.bannerMessage, "the section says it")
 
-        // A move inside the function does not ask again after a refusal,
-        // Try Again does.
+        // Selecting again does not ask again after a refusal, Try Again
+        // does. (The sample function holds one row only, so there is no
+        // other instruction inside it to move to.)
         var requests = await client.summaryRequests
         XCTAssertEqual(requests.count, 2)
-        let inside = try XCTUnwrap(store.disassembly?.instructions.first { $0.address == Self.other })
-        XCTAssertTrue(store.selectInstruction(inside))
+        let again = try XCTUnwrap(store.disassembly?.instructions.first { $0.address == Self.other })
+        XCTAssertTrue(store.selectInstruction(again))
         await store.functionSummarySyncTask?.value
         requests = await client.summaryRequests
         XCTAssertEqual(requests.count, 2)
@@ -543,6 +544,9 @@ final class FunctionSummaryTests: XCTestCase {
             makeServerProcess: { servers.makeServer() },
             makeClient: { servers.makeClient(for: $0) }
         )
+        // No real wait: the syncs during the open find no function yet,
+        // so they ask nothing. A test that needs the wait sets its own.
+        store.functionSummarySyncDelay = {}
         await store.openProject(URL(fileURLWithPath: path))
         XCTAssertEqual(store.project?.id, path)
         XCTAssertNil(store.bannerMessage)
@@ -588,7 +592,7 @@ private let summaryJSON = #"""
 """#
 
 /// What the stand-in server answers for the function at `function`.
-/// `suffix` ends the name, so a test can tell two answers apart.
+/// `name` replaces the default name, so a test can tell two answers apart.
 private func summarySample(
     project: String?,
     of function: UInt64,

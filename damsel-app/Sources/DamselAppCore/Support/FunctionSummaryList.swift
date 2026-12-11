@@ -54,7 +54,7 @@ enum FunctionSummaryList {
         "\(size) \(size == 1 ? "byte" : "bytes")"
     }
 
-    /// The call sites by kind, in the order of the kind names, for
+    /// The references out of the function by kind, in the order of the kind names, for
     /// example `2 call · 1 data`. Nil when there are none.
     static func callTotalsText(_ calls: [ProjectFunctionCallSite]) -> String? {
         guard !calls.isEmpty else {
@@ -73,13 +73,13 @@ enum FunctionSummaryList {
         calls.filter(\.unresolved).count
     }
 
-    /// The line for the call sites that have no known target, nil when
+    /// The line for the references that have no known target, nil when
     /// there are none.
     static func unresolvedText(_ count: Int) -> String? {
         guard count > 0 else {
             return nil
         }
-        return count == 1 ? "1 call site has no known target" : "\(count) call sites have no known target"
+        return count == 1 ? "1 reference has no known target" : "\(count) references have no known target"
     }
 
     /// The address of a string object id (`string:0x..`), nil for any

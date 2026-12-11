@@ -13,7 +13,6 @@ struct InspectorPane: View {
                     VStack(alignment: .leading, spacing: 18) {
                         routeSection()
                         instructionSection(instruction)
-                        functionSection()
                         referenceSection(instruction)
                         linkageSection(instruction, analysis: store.disassembly?.analysis)
                         objcReferenceSection(instruction, analysis: store.disassembly?.analysis)
@@ -32,6 +31,7 @@ struct InspectorPane: View {
                             values: instruction.recoveredValues,
                             analysis: store.disassembly?.analysis
                         )
+                        functionSection()
                         analysisSection(store.disassembly?.analysis)
                         basicBlockSection(store.disassembly?.analysis)
                     }
@@ -166,7 +166,7 @@ struct InspectorPane: View {
             DetailRow("Found by", summary.seeds.joined(separator: ", "))
         }
         if let totals = FunctionSummaryList.callTotalsText(summary.calls) {
-            DetailRow("Call Sites", totals)
+            DetailRow("References Out", totals)
         }
         if let unresolved = FunctionSummaryList.unresolvedText(FunctionSummaryList.unresolvedCount(summary.calls)) {
             EmptyDetail(unresolved)
