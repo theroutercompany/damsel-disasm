@@ -110,7 +110,7 @@ test("subsequence_match_scores_the_better_match_higher", async () => {
 test("command_table_has_one_entry_per_command", async () => {
   const { SHORTCUTS } = await loadApp();
 
-  assert.equal(SHORTCUTS.length, 30);
+  assert.equal(SHORTCUTS.length, 31);
   assert.equal(new Set(SHORTCUTS.map((command) => command.action)).size, SHORTCUTS.length);
   for (const command of SHORTCUTS) {
     assert.equal(typeof command.action, "string");
