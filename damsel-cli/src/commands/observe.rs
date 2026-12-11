@@ -480,9 +480,10 @@ enum KnownName {
     /// Its name. The first thread in the function took it from the
     /// budget, so the names kept here are never more than the budget.
     Named(String),
-    /// Its name did not fit in what was left of the budget, and was not
-    /// kept.
-    LeftOut,
+    /// Its name, of this many bytes, did not fit in what was left of
+    /// the budget, and was not kept. A thread that comes when more is
+    /// left asks the project for it again.
+    LeftOut(u64),
 }
 
 /// A project opened for one snapshot, with what it has said so far.
@@ -542,16 +543,6 @@ impl NameBudget {
     /// `bytes` of names are held no longer.
     pub(crate) fn give_back(&mut self, bytes: u64) {
         self.left = self.left.saturating_add(bytes);
-    }
-
-    /// `name`, when it fits in what is left.
-    fn take(&mut self, name: &str) -> Option<String> {
-        let bytes = name.len() as u64;
-        if bytes > self.left {
-            return None;
-        }
-        self.left -= bytes;
-        Some(name.to_string())
     }
 
     /// Say in `notes` how many names are left out now that projects
@@ -621,7 +612,7 @@ impl<S: FunctionSource> OpenedProject<S> {
             .values()
             .map(|known| match known {
                 KnownName::Named(name) => name.len() as u64,
-                KnownName::Unnamed | KnownName::LeftOut => 0,
+                KnownName::Unnamed | KnownName::LeftOut(_) => 0,
             })
             .sum()
     }
@@ -665,8 +656,11 @@ impl<S: FunctionSource> OpenedProject<S> {
     /// The function of this project that holds `address`, with a copy
     /// of its name while the budget lasts. `held` is the bytes of name
     /// the asker holds for that address now: they go back to the budget
-    /// when the project has the function, because its answer takes
-    /// their place.
+    /// when the project's answer takes their place.
+    ///
+    /// `Ok(None)` when the project has no function there, and also when
+    /// the asker holds a name and the project's name does not fit: the
+    /// asker keeps the name it holds, and the budget is not changed.
     pub(crate) fn function_of(
         &mut self,
         address: u64,
@@ -676,44 +670,56 @@ impl<S: FunctionSource> OpenedProject<S> {
         let Some(start) = self.start_at(address)? else {
             return Ok(None);
         };
-        let read = if self.known.contains_key(&start) {
-            None
-        } else {
-            Some(self.source.name_of(start)?)
-        };
-        names.left = names.left.saturating_add(held);
-        let (name, name_left_out) = match read {
-            Some(None) => {
-                self.known.insert(start, KnownName::Unnamed);
-                (None, false)
+        // What would be left once the held name is given back.
+        let room = names.left.saturating_add(held);
+        let fits = |bytes: u64| bytes <= room;
+        let name = match self.known.get(&start) {
+            Some(KnownName::Unnamed) => None,
+            Some(KnownName::Named(name)) if fits(name.len() as u64) => Some(name.clone()),
+            Some(KnownName::Named(_)) => return Ok(self.left_out(start, address, held)),
+            Some(KnownName::LeftOut(bytes)) if !fits(*bytes) => {
+                return Ok(self.left_out(start, address, held));
             }
-            Some(Some(name)) => match names.take(&name) {
-                Some(copy) => {
-                    self.known.insert(start, KnownName::Named(name));
-                    (Some(copy), false)
-                }
+            // Not asked yet, or left out when there was less room: the
+            // name is read, once more at most, since it is kept or
+            // given out when it fits.
+            Some(KnownName::LeftOut(_)) | None => match self.source.name_of(start)? {
                 None => {
-                    self.known.insert(start, KnownName::LeftOut);
-                    (None, true)
+                    self.known.insert(start, KnownName::Unnamed);
+                    None
                 }
-            },
-            None => match self.known.get(&start) {
-                Some(KnownName::Named(name)) => {
-                    let copy = names.take(name);
-                    let left_out = copy.is_none();
-                    (copy, left_out)
+                Some(name) if fits(name.len() as u64) => {
+                    self.known.insert(start, KnownName::Named(name.clone()));
+                    Some(name)
                 }
-                Some(KnownName::LeftOut) => (None, true),
-                Some(KnownName::Unnamed) | None => (None, false),
+                Some(name) => {
+                    self.known
+                        .insert(start, KnownName::LeftOut(name.len() as u64));
+                    return Ok(self.left_out(start, address, held));
+                }
             },
         };
+        names.left = room - name.as_ref().map_or(0, |name| name.len() as u64);
         Ok(Some(FunctionName {
             name,
             address: start,
             offset: address - start,
             source: NameSource::Project,
-            name_left_out,
+            name_left_out: false,
         }))
+    }
+
+    /// The answer when the project's name for the function at `start`
+    /// does not fit: nothing when the asker holds a name (it keeps it),
+    /// else the function with its name left out.
+    fn left_out(&self, start: u64, address: u64, held: u64) -> Option<FunctionName> {
+        (held == 0).then_some(FunctionName {
+            name: None,
+            address: start,
+            offset: address - start,
+            source: NameSource::Project,
+            name_left_out: true,
+        })
     }
 
     /// Name the threads at `placed` with the function of this project
@@ -757,6 +763,18 @@ fn add_project_names(report: &mut ProcessReport, projects: &[PathBuf]) -> Result
         .iter()
         .map(|project| {
             let dir = resolve_project_dir(project)?;
+            // The path is carried as text and opened from that text: a
+            // path that is not UTF-8 would open another project than
+            // the one named.
+            if dir.to_str().is_none() {
+                return Err(CliRunError::command(
+                    "project_not_found",
+                    format!(
+                        "the project path `{}` is not valid UTF-8; name it with a path that is",
+                        shown(&dir.to_string_lossy())
+                    ),
+                ));
+            }
             let file_name = dir
                 .file_name()
                 .and_then(|name| name.to_str())
