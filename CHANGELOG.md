@@ -19,8 +19,12 @@ GitHub prerelease conventions:
   at its address that `analyze` opens, so `disasm` and the rest work on
   unpacked code. Limits for captures, bytes per region, bytes in all,
   stops and time. It is an unpacking and inspection aid; it changes
-  nothing in the program. Needs gdb with Python on Linux, tested with
-  gdb 15.1 on x86-64.
+  nothing in the program. Calls are caught by number (so arm64 works),
+  flips in two steps (RW, R, RX) are caught, a failed call is marked,
+  unreadable pages do not drop the rest, and nothing is left running
+  when the time limit passes or `damsel` is stopped or killed. A forked
+  child is not followed (noted). Needs gdb with Python on Linux, tested
+  with gdb 15.1 on x86-64 and arm64.
 - Annotations in bulk. `annotate <project> --at <place> --comment|--tag`
   puts a comment or tag on any address inside the image that the place
   resolver accepts

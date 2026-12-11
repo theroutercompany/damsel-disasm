@@ -562,16 +562,21 @@ fn catching_is_by_system_call_number_so_a_gdb_without_the_names_still_works() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_child_of_the_program_is_followed_and_its_flip_is_captured() {
+fn a_fork_is_noted_because_the_child_is_not_followed() {
     if !tools_here() {
         return;
     }
     let _guard = alone();
+    // gdb 15 does not catch system calls in a child that it keeps, and a
+    // parent that waits for a held child would not go on: the child runs
+    // untraced, and the report says so.
     let (report, _) = capture("forkflip", &[], &["forkflip"]);
-    assert_eq!(
-        report["captures"].as_array().expect("captures").len(),
-        1,
-        "{report:#}"
+    let notes = report["notes"].as_array().expect("notes");
+    assert!(
+        notes
+            .iter()
+            .any(|note| note["kind"] == "child_not_followed"),
+        "{notes:?}"
     );
     assert_eq!(report["exit_status"], 0);
     assert_eq!(report["ended"], "exited");

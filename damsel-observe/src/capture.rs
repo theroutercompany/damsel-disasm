@@ -131,6 +131,10 @@ pub enum CaptureError {
         "the program is built for {0}, and capture reads the registers of x86-64 and arm64 programs only"
     )]
     UnsupportedArchitecture(String),
+    #[error("the program {0} was not found")]
+    ProgramNotFound(String),
+    #[error("{0}")]
+    ProgramNotElf64(String),
     #[error("{0}")]
     Unwritable(String),
     #[error("{0}")]
@@ -208,6 +212,13 @@ pub struct CapturedRegion {
     pub image_file: Option<String>,
     /// Why there is no image.
     pub problem: Option<String>,
+    /// The call returned an error, so the pages did not become
+    /// executable: this is not a flip.
+    pub call_failed: bool,
+    /// Another thread wrote to the pages between the start of the call
+    /// and its end; the saved bytes are the later ones, which are the
+    /// ones that can run.
+    pub changed_after_capture: bool,
 }
 
 /// Something the run did not do, or did not save.
@@ -238,6 +249,9 @@ pub enum Ended {
     Timeout,
     /// gdb ended before the program did and before it said so.
     GdbStopped,
+    /// `damsel` was asked to stop (SIGINT, SIGTERM or SIGHUP): gdb and
+    /// the program were ended.
+    Interrupted,
 }
 
 /// What a run left.
@@ -277,6 +291,13 @@ enum Event {
     },
     Capture(Box<CaptureWire>),
     Note(CaptureNote),
+    Outcome {
+        index: u32,
+        #[serde(default)]
+        call_failed: bool,
+        #[serde(default)]
+        changed_after_capture: bool,
+    },
     Fatal {
         kind: String,
         arch: Option<String>,
@@ -305,6 +326,11 @@ struct CaptureWire {
     thread: u32,
     thread_name: Option<String>,
     frames: Vec<CaptureFrame>,
+    /// Set by an `outcome` line that follows.
+    #[serde(skip)]
+    call_failed: bool,
+    #[serde(skip)]
+    changed_after_capture: bool,
 }
 
 /// Most frames and longest name kept of what the script wrote.
@@ -427,6 +453,8 @@ struct Log {
     captures: Vec<CaptureWire>,
     notes: Vec<CaptureNote>,
     left_out: u64,
+    /// The log was longer than is read; the end of it is missing.
+    cut: bool,
 }
 
 fn read_log(bytes: &[u8], limits: &CaptureLimits) -> Log {
@@ -438,6 +466,7 @@ fn read_log(bytes: &[u8], limits: &CaptureLimits) -> Log {
         captures: Vec::new(),
         notes: Vec::new(),
         left_out: 0,
+        cut: false,
     };
     for line in bytes.split(|byte| *byte == b'\n') {
         if line.is_empty() {
@@ -495,6 +524,22 @@ fn read_log(bytes: &[u8], limits: &CaptureLimits) -> Log {
                 note.new_prot = clip_option(note.new_prot);
                 log.notes.push(note);
             }
+            Event::Outcome {
+                index,
+                call_failed,
+                changed_after_capture,
+            } => {
+                let wire = index
+                    .checked_sub(1)
+                    .and_then(|at| log.captures.get_mut(at as usize));
+                match wire {
+                    Some(wire) => {
+                        wire.call_failed |= call_failed;
+                        wire.changed_after_capture |= changed_after_capture;
+                    }
+                    None => log.left_out += 1,
+                }
+            }
             Event::Fatal { kind, arch } => log.fatal = Some((kind, arch)),
             Event::End {
                 reason,
@@ -527,6 +572,125 @@ fn read_regular(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
         }
         Ok(crate::linux::Opened::Other(_)) => Err("not a regular file".to_string()),
         Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Read the first `limit` bytes of `path`, a regular file, cut back to
+/// the last whole line when the file is longer. The flag says it was.
+#[cfg(target_os = "linux")]
+fn read_prefix(path: &Path, limit: u64) -> Result<(Vec<u8>, bool), String> {
+    use std::io::Read;
+    let Some(text) = path.to_str() else {
+        return Err("the path is not UTF-8".to_string());
+    };
+    match crate::linux::open_regular(text) {
+        Ok(crate::linux::Opened::File(file, _)) => {
+            let mut bytes = Vec::new();
+            file.take(limit + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|error| error.to_string())?;
+            if bytes.len() as u64 <= limit {
+                return Ok((bytes, false));
+            }
+            bytes.truncate(limit as usize);
+            let whole = bytes
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map_or(0, |at| at + 1);
+            bytes.truncate(whole);
+            Ok((bytes, true))
+        }
+        Ok(crate::linux::Opened::Other(_)) => Err("not a regular file".to_string()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// What an ELF header says about a program, from its first 20 bytes.
+/// `Ok(())` for a little-endian ELF64 of x86-64 or arm64.
+#[cfg(target_os = "linux")]
+fn check_header(name: &str, header: &[u8]) -> Result<(), CaptureError> {
+    if header.starts_with(b"#!") {
+        return Err(CaptureError::ProgramNotElf64(format!(
+            "{name} is a script (it starts with `#!`); capture runs a compiled program: name the interpreter and give the script as its argument"
+        )));
+    }
+    if header.len() < 20 || !header.starts_with(b"\x7fELF") {
+        return Err(CaptureError::ProgramNotElf64(format!(
+            "{name} is not an ELF file"
+        )));
+    }
+    if header[4] == 1 {
+        return Err(CaptureError::UnsupportedArchitecture(
+            "a 32-bit ELF file".to_string(),
+        ));
+    }
+    if header[4] != 2 {
+        return Err(CaptureError::ProgramNotElf64(format!(
+            "{name} is not an ELF64 file"
+        )));
+    }
+    if header[5] != 1 {
+        return Err(CaptureError::UnsupportedArchitecture(
+            "a big-endian ELF file".to_string(),
+        ));
+    }
+    let machine = u16::from_le_bytes([header[18], header[19]]);
+    if !matches!(machine, 62 | 183) {
+        return Err(CaptureError::UnsupportedArchitecture(format!(
+            "an ELF file of machine {machine}"
+        )));
+    }
+    Ok(())
+}
+
+/// The file the program names, searched in PATH when it has no slash.
+#[cfg(target_os = "linux")]
+fn resolve_program(name: &OsString) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    if name.as_bytes().contains(&b'/') {
+        return Some(PathBuf::from(name));
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Check, before gdb starts, that the program exists and is an ELF64 of
+/// a kind this reads. A failure here is a typed error, and nothing is
+/// created.
+#[cfg(target_os = "linux")]
+fn check_program(program: &[OsString]) -> Result<(), CaptureError> {
+    use std::io::Read;
+    let Some(name) = program.first() else {
+        return Err(CaptureError::ProgramNotFound(String::new()));
+    };
+    let shown_name = name.to_string_lossy().into_owned();
+    let Some(path) = resolve_program(name) else {
+        return Err(CaptureError::ProgramNotFound(shown_name));
+    };
+    let Some(text) = path.to_str() else {
+        return Err(CaptureError::ProgramNotElf64(format!(
+            "{shown_name}: the path is not UTF-8"
+        )));
+    };
+    match crate::linux::open_regular(text) {
+        Ok(crate::linux::Opened::File(file, _)) => {
+            let mut header = Vec::new();
+            file.take(20)
+                .read_to_end(&mut header)
+                .map_err(|error| CaptureError::ProgramNotElf64(format!("{shown_name}: {error}")))?;
+            check_header(&shown_name, &header)
+        }
+        Ok(crate::linux::Opened::Other(_)) => Err(CaptureError::ProgramNotElf64(format!(
+            "{shown_name} is not a regular file"
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(CaptureError::ProgramNotFound(shown_name))
+        }
+        Err(error) => Err(CaptureError::ProgramNotElf64(format!(
+            "{shown_name}: {error}"
+        ))),
     }
 }
 
@@ -660,7 +824,7 @@ fn finish(
     log: Log,
     out: &Path,
     limits: &CaptureLimits,
-    timed_out: bool,
+    forced: Option<Ended>,
     gdb_exit: Option<i32>,
 ) -> Result<CaptureReport, CaptureError> {
     use std::io::Write;
@@ -686,7 +850,7 @@ fn finish(
             "the script is version {script_version}, this adapter reads version {SCRIPT_VERSION}"
         )));
     }
-    if log.end.is_none() && log.pid.is_none() && !timed_out {
+    if log.end.is_none() && log.pid.is_none() && forced.is_none() {
         return Err(CaptureError::NotStarted(
             "the program did not run under gdb (its messages are hidden while it runs: try `gdb --args PROGRAM`; a container or the kernel's ptrace_scope setting can forbid ptrace)"
                 .to_string(),
@@ -694,6 +858,16 @@ fn finish(
     }
     let timeout_stops = log.end.as_ref().map_or(0, |end| end.3);
     let mut notes = log.notes;
+    if log.cut {
+        notes.push(CaptureNote {
+            kind: "log_cut".to_string(),
+            why: Some(format!(
+                "the script's log is longer than {} MiB and only the first part was read: later captures, notes and the end of the run are missing from this report (the files of later captures may still be in the output directory)",
+                MAX_EVENTS_BYTES >> 20
+            )),
+            ..CaptureNote::default()
+        });
+    }
     let mut captures = Vec::new();
     let mut bytes_total = 0u64;
     for wire in log.captures {
@@ -716,6 +890,8 @@ fn finish(
             bytes_file: bytes_file.clone(),
             image_file: None,
             problem: None,
+            call_failed: wire.call_failed,
+            changed_after_capture: wire.changed_after_capture,
         };
         bytes_total = bytes_total.saturating_add(region.size);
         if bytes_total > limits.max_total_bytes {
@@ -762,7 +938,7 @@ fn finish(
         });
     }
     let (ended, exit_status, stops) = match log.end {
-        _ if timed_out => (Ended::Timeout, None, timeout_stops),
+        _ if forced.is_some() => (forced.unwrap_or(Ended::Timeout), None, timeout_stops),
         Some((reason, true, exit_code, stops)) => (
             if reason == "limit" {
                 Ended::Limit
@@ -792,6 +968,7 @@ fn finish(
 mod linux_run {
     use super::*;
     use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
     fn signal(pid: u32, signal: i32) {
@@ -802,12 +979,95 @@ mod linux_run {
         }
     }
 
-    /// The parent of process `pid`, from its stat line.
-    fn parent_of(pid: u32) -> Option<u32> {
+    /// Set by the handler of SIGINT, SIGTERM and SIGHUP: the run is to end.
+    static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn on_signal(_: libc::c_int) {
+        INTERRUPTED.store(true, Ordering::Relaxed);
+    }
+
+    /// The handlers of the three signals while a run is going, and the
+    /// ones they replaced, which come back when this is dropped.
+    struct Handlers {
+        old: Vec<(libc::c_int, libc::sigaction)>,
+    }
+
+    impl Handlers {
+        fn install() -> Self {
+            INTERRUPTED.store(false, Ordering::Relaxed);
+            let mut old = Vec::new();
+            for number in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                // SAFETY: the action is zeroed and then given a handler that
+                // only stores to an atomic; `previous` is written by the call.
+                unsafe {
+                    let mut action: libc::sigaction = std::mem::zeroed();
+                    action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
+                    libc::sigemptyset(&mut action.sa_mask);
+                    let mut previous: libc::sigaction = std::mem::zeroed();
+                    if libc::sigaction(number, &action, &mut previous) == 0 {
+                        old.push((number, previous));
+                    }
+                }
+            }
+            Self { old }
+        }
+    }
+
+    impl Drop for Handlers {
+        fn drop(&mut self) {
+            for (number, previous) in &self.old {
+                // SAFETY: restores an action that `sigaction` returned.
+                unsafe {
+                    libc::sigaction(*number, previous, std::ptr::null_mut());
+                }
+            }
+        }
+    }
+
+    /// `(parent, start time)` of process `pid`, from its stat line. The
+    /// start time tells a process from a later one with the same number.
+    fn stat_of(pid: u32) -> Option<(u32, u64)> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         // The name can hold anything, up to the last closing bracket.
         let after = stat.get(stat.rfind(')')? + 1..)?;
-        after.split_whitespace().nth(1)?.parse().ok()
+        let mut fields = after.split_whitespace();
+        let parent = fields.nth(1)?.parse().ok()?;
+        let start = fields.nth(17)?.parse().ok()?;
+        Some((parent, start))
+    }
+
+    /// Most processes that are looked at when ending a run.
+    const MAX_PROCESSES: usize = 4096;
+
+    /// The processes below `root`, with their start times.
+    fn descendants(root: u32) -> Vec<(u32, u64)> {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        let mut family = std::collections::HashMap::<u32, Vec<(u32, u64)>>::new();
+        for entry in entries.flatten().take(10 * MAX_PROCESSES) {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse().ok())
+            else {
+                continue;
+            };
+            if let Some((parent, start)) = stat_of(pid) {
+                family.entry(parent).or_default().push((pid, start));
+            }
+        }
+        let mut found = Vec::new();
+        let mut queue = vec![root];
+        while let Some(parent) = queue.pop() {
+            for (pid, start) in family.get(&parent).into_iter().flatten() {
+                if found.len() < MAX_PROCESSES {
+                    found.push((*pid, *start));
+                    queue.push(*pid);
+                }
+            }
+        }
+        found
     }
 
     /// Whether this gdb can run Python scripts.
@@ -834,6 +1094,7 @@ mod linux_run {
         stdout_to_stderr: bool,
     ) -> Result<CaptureReport, CaptureError> {
         limits.check()?;
+        check_program(program)?;
         let tool = crate::check_tool("gdb", std::env::var_os("PATH").as_deref());
         let tool = match tool {
             Some(tool) if tool.state == crate::ToolState::Found => tool,
@@ -858,6 +1119,25 @@ mod linux_run {
         python_works(&gdb)?;
         let (script, driver) = prepare_dir(out)?;
         let mut command = Command::new(&gdb);
+        // gdb ends with `damsel`, even when `damsel` is killed: it gets
+        // SIGTERM, which makes it kill the program it started.
+        {
+            use std::os::unix::process::CommandExt;
+            let parent = std::process::id() as libc::pid_t;
+            // SAFETY: the closure runs between fork and exec and calls
+            // only `prctl` and `getppid`, which are async-signal-safe.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent {
+                        return Err(std::io::Error::other("damsel ended while gdb started"));
+                    }
+                    Ok(())
+                });
+            }
+        }
         command
             .args(gdb_arguments(&script, &driver, program))
             .env("LC_ALL", "C")
@@ -871,56 +1151,81 @@ mod linux_run {
                 command.stdout(Stdio::from(stderr));
             }
         }
+        let handlers = Handlers::install();
         let mut child = command
             .spawn()
             .map_err(|error| CaptureError::ToolUnusable(error.to_string()))?;
         let deadline = Instant::now() + Duration::from_secs(limits.timeout_seconds);
         let events = out.join(EVENTS_FILE);
-        let mut timed_out = false;
+        let mut forced = None;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
+                Ok(None) if INTERRUPTED.load(Ordering::Relaxed) => {
+                    forced = Some(Ended::Interrupted);
+                    break None;
+                }
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 Ok(None) => {
-                    timed_out = true;
+                    forced = Some(Ended::Timeout);
                     break None;
                 }
-                Err(error) => return Err(CaptureError::ToolUnusable(error.to_string())),
+                Err(error) => {
+                    end_run(&mut child, &events);
+                    return Err(CaptureError::ToolUnusable(error.to_string()));
+                }
             }
         };
-        if timed_out {
+        if forced.is_some() {
             end_run(&mut child, &events);
         }
-        let bytes = read_regular(&events, MAX_EVENTS_BYTES).unwrap_or_default();
-        let log = read_log(&bytes, limits);
+        drop(handlers);
+        let (bytes, cut) = read_prefix(&events, MAX_EVENTS_BYTES).unwrap_or_default();
+        let mut log = read_log(&bytes, limits);
+        log.cut = cut;
         let gdb_exit = status.and_then(|status| status.code());
-        finish(log, out, limits, timed_out, gdb_exit)
+        finish(log, out, limits, forced, gdb_exit)
     }
 
-    /// End gdb, and with it the program: first by asking (gdb kills the
-    /// program it started when it is asked to end), then, after a few
-    /// seconds, by killing the program, which is then the child of gdb,
-    /// and gdb.
+    /// End gdb, and with it the program and its children: first by
+    /// asking (gdb kills what it started when it is asked to end), then,
+    /// after a few seconds, by killing gdb. The processes below gdb are
+    /// looked up first and any that is left afterwards is killed, so that
+    /// nothing is left running, whichever way gdb ended.
     fn end_run(child: &mut std::process::Child, events: &Path) {
         let gdb = child.id();
+        let below = descendants(gdb);
         signal(gdb, libc::SIGTERM);
         let until = Instant::now() + Duration::from_secs(3);
+        let mut ended = false;
         while Instant::now() < until {
             if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
+                ended = true;
+                break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let log = read_regular(events, MAX_EVENTS_BYTES).unwrap_or_default();
-        if let Some(pid) = read_log(&log, &CaptureLimits::default()).pid
-            && parent_of(pid) == Some(gdb)
-        {
-            signal(pid, libc::SIGKILL);
+        if !ended {
+            let log = read_prefix(events, MAX_EVENTS_BYTES)
+                .map(|(bytes, _)| bytes)
+                .unwrap_or_default();
+            if let Some(pid) = read_log(&log, &CaptureLimits::default()).pid
+                && stat_of(pid).is_some_and(|(parent, _)| parent == gdb)
+            {
+                signal(pid, libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        // gdb ends what it follows when it quits; this is for what it
+        // did not reach.
+        for (pid, start) in below {
+            if stat_of(pid).is_some_and(|(_, now)| now == start) {
+                signal(pid, libc::SIGKILL);
+            }
+        }
     }
 }
 

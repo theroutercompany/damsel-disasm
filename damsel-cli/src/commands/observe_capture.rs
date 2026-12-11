@@ -35,6 +35,8 @@ fn map_capture_error(error: CaptureError) -> CliRunError {
         CaptureError::UnsupportedArchitecture(_) => {
             CliRunError::command("unsupported_architecture", message)
         }
+        CaptureError::ProgramNotFound(_) => CliRunError::command("program_not_found", message),
+        CaptureError::ProgramNotElf64(_) => CliRunError::command("program_not_elf64", message),
         CaptureError::Unwritable(_) => CliRunError::command("capture_unwritable", message),
         CaptureError::Events(_) => CliRunError::command("capture_unreadable", message),
     }
@@ -114,6 +116,9 @@ fn ended_text(report: &CaptureReport, limits: &CaptureLimits) -> String {
             "the time limit of {} s ended the run: gdb and the program were stopped",
             limits.timeout_seconds
         ),
+        Ended::Interrupted => {
+            "damsel was asked to stop (a signal): gdb and the program were stopped".to_string()
+        }
         Ended::GdbStopped => {
             "gdb ended before the program did and before the script said so".to_string()
         }
@@ -163,6 +168,18 @@ fn region_lines(region: &CapturedRegion, out: &Path) -> Vec<String> {
                 .collect::<Vec<_>>()
                 .join(" <- ")
         ));
+    }
+    if region.call_failed {
+        lines.push(
+            "   the call returned an error: the pages did not become executable, so this is not a flip"
+                .to_string(),
+        );
+    }
+    if region.changed_after_capture {
+        lines.push(
+            "   another thread wrote to the pages while the call ran; the saved bytes are the later ones"
+                .to_string(),
+        );
     }
     lines.push(format!(
         "   bytes: {}",
