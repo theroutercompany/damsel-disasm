@@ -1,7 +1,8 @@
 import SwiftUI
 
 /// The list at the bottom of the control pane of an open project: its
-/// functions or its strings (MAC-F27). The picker switches between them.
+/// functions, its strings (MAC-F27) or the search of its names (issue 489).
+/// The picker switches between them.
 struct ProjectNavigatorPane: View {
     @ObservedObject var store: WorkbenchStore
 
@@ -22,6 +23,8 @@ struct ProjectNavigatorPane: View {
                 ProjectFunctionsPane(store: store)
             case .strings:
                 ProjectStringsPane(store: store)
+            case .search:
+                ProjectSearchPane(store: store)
             }
         }
     }
