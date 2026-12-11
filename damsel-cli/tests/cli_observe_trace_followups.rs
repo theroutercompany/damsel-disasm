@@ -475,3 +475,37 @@ fn saved_logs_from_a_libdw_strace_are_read_and_named_as_such() {
         .expect("run damsel-cli");
     assert_eq!(refused.status.code(), Some(2), "{}", shown(&refused));
 }
+
+/// A saved log of a memfd that is mapped executable, the descriptor as
+/// strace printed it.
+fn memfd_run(dir: &Path, descriptor: &str) -> Value {
+    std::fs::write(
+        dir.join("trace.1"),
+        format!(
+            "1900000000.000100 memfd_create(\"stage2\", 0) = 3</memfd:stage2 (deleted)> <0.000010>\n1900000000.000200 mmap(NULL, 4096, PROT_READ|PROT_EXEC, MAP_PRIVATE, {descriptor}, 0) = 0x7f0000001000 <0.000010>\n"
+        ),
+    )
+    .expect("write log");
+    report_of_import(&dir.join("trace"))
+}
+
+#[test]
+fn a_memfd_is_one_in_the_form_strace_before_5_19_printed() {
+    // strace before 5.19 prints the mark inside the brackets, from 5.19
+    // it is after them; both are a memfd and both raise the alarm.
+    for (name, descriptor) in [
+        ("memfd-new", "3</memfd:stage2>(deleted)"),
+        ("memfd-old", "3</memfd:stage2 (deleted)>"),
+    ] {
+        let dir = work_dir(name);
+        let report = memfd_run(&dir, descriptor);
+        let alarms = report["alarms"].to_string();
+        assert!(
+            alarms.contains("executable_without_file"),
+            "{name}: no alarm: {alarms}"
+        );
+        let backings = report["backings"].to_string();
+        assert!(backings.contains(r#""kind":"memfd""#), "{name}: {backings}");
+        assert!(!backings.contains(r#""kind":"file""#), "{name}: {backings}");
+    }
+}
