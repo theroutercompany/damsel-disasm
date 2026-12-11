@@ -317,3 +317,128 @@ fn a_clock_set_back_by_a_little_is_still_marked() {
         notes(&report)
     );
 }
+
+// Points 8, 9 and 11: memory shared by pages, a refused `mprotect`, and
+// a private mapping of a file written through a shared one. Recorded
+// (see the README of the fixtures); each program ends by running the
+// pages it names.
+
+fn recorded(directory: &str) -> Value {
+    report(read_logs(&fixture(directory), ParseLimits::default()).expect("logs"))
+}
+
+/// The arguments of the call an alarm names.
+fn arguments_of<'a>(report: &'a Value, alarm: &Value) -> &'a str {
+    let event = alarm["event"].as_u64().expect("event") as usize;
+    report["events"][event]["arguments"]
+        .as_str()
+        .expect("arguments")
+}
+
+#[test]
+fn a_page_of_a_shared_file_that_was_not_written_raises_no_alarm_when_another_page_was() {
+    // Page 0 of a file is written through a shared mapping. Page 1 is
+    // mapped executable: no alarm. Page 0 is mapped executable: one.
+    let report = recorded("shared-other-page/t");
+    let alarms = report["alarms"].as_array().expect("alarms");
+    assert_eq!(alarms.len(), 1, "{alarms:?}");
+    assert_eq!(
+        kinds(&report),
+        [vec!["writable_to_executable"]],
+        "{alarms:?}"
+    );
+    assert_eq!(alarms[0]["shared_history"], true);
+    let arguments = arguments_of(&report, &alarms[0]);
+    assert!(
+        arguments.ends_with("</work/filemap.bin>, 0"),
+        "the alarm is for page 0: {arguments}"
+    );
+    assert_eq!(report["alarms_incomplete"], false);
+}
+
+#[test]
+fn a_page_made_executable_by_mprotect_that_no_mapping_wrote_raises_no_alarm() {
+    // Two mappings of a file: the second writes page 0. Page 1 of the
+    // first is made executable: no alarm. Page 0: one.
+    let report = recorded("shared-mprotect-other-page/t");
+    let alarms = report["alarms"].as_array().expect("alarms");
+    assert_eq!(alarms.len(), 1, "{alarms:?}");
+    assert_eq!(kinds(&report), [vec!["writable_to_executable"]]);
+    assert_eq!(alarms[0]["shared_history"], true);
+    assert_eq!(alarms[0]["length"], 4096);
+    // The last `mprotect` to executable of the log, the one on page 0.
+    let last = report["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rposition(|event| {
+            event["name"] == "mprotect"
+                && event["arguments"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("PROT_EXEC"))
+        })
+        .expect("mprotect");
+    assert_eq!(alarms[0]["event"], last);
+}
+
+#[test]
+fn a_mprotect_to_writable_that_fails_with_eacces_marks_nothing_written() {
+    // A file opened read-only: the mapping cannot be made writable.
+    // Mapping its page executable raises no alarm. A descriptor that
+    // can write does the same steps for page 1, and that raises one.
+    let report = recorded("mprotect-eacces/t");
+    let alarms = report["alarms"].as_array().expect("alarms");
+    assert_eq!(alarms.len(), 1, "{alarms:?}");
+    assert_eq!(kinds(&report), [vec!["writable_to_executable"]]);
+    let arguments = arguments_of(&report, &alarms[0]);
+    assert!(
+        arguments.ends_with("</work/filemap.bin>, 0x1000"),
+        "the alarm is for page 1: {arguments}"
+    );
+}
+
+#[test]
+fn a_private_mapping_that_runs_pages_written_through_a_shared_mapping_raises_an_alarm() {
+    // Page 0 is written through a shared mapping. A private mapping of
+    // page 1 runs: no alarm. A private mapping of page 0 runs, and a
+    // private read-only mapping of page 0 is made executable: two.
+    let report = recorded("private-runs-written-file/t");
+    let alarms = report["alarms"].as_array().expect("alarms");
+    assert_eq!(
+        kinds(&report),
+        [
+            vec!["writable_to_executable"],
+            vec!["writable_to_executable"]
+        ],
+        "{alarms:?}"
+    );
+    assert_eq!(alarms[0]["shared_history"], true);
+    assert!(arguments_of(&report, &alarms[0]).contains("MAP_PRIVATE"));
+    assert!(arguments_of(&report, &alarms[1]).contains("PROT_EXEC"));
+    assert_eq!(
+        report["events"][alarms[1]["event"].as_u64().unwrap() as usize]["name"],
+        "mprotect"
+    );
+}
+
+// Point 16: huge pages.
+
+#[test]
+fn the_alarm_of_a_huge_page_mapping_covers_the_whole_mapping() {
+    // Written, not recorded: this machine has no huge pages reserved,
+    // so a `mmap` with `MAP_HUGETLB` fails here. On Linux 6.18 a call
+    // of 4,096 bytes maps 2 MiB (issue 386).
+    let text = format!(
+        "1.000000 mmap(NULL, 4096, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANONYMOUS|MAP_HUGETLB, -1, 0) = {BASE:#x}\n\
+         1.000001 mmap(NULL, 4096, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANONYMOUS|MAP_HUGETLB|MAP_HUGE_1GB, -1, 0) = {:#x}\n",
+        BASE + 0x4000_0000
+    );
+    let report = report(read(&[(100, &text)]));
+    let lengths: Vec<u64> = report["alarms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|alarm| alarm["length"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lengths, [0x20_0000, 0x4000_0000]);
+}

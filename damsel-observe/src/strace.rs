@@ -121,6 +121,10 @@ pub struct TraceEvent {
     pub tid: u32,
     /// Time at which the call started (`-ttt`, `-tt`), in microseconds.
     pub time_us: Option<u64>,
+    /// `time_us` with the days a log of times of day has run through
+    /// added: what the events are put in order by.
+    #[serde(skip)]
+    pub ordered_us: Option<u64>,
     #[serde(flatten)]
     pub kind: EventKind,
     /// Innermost first.
@@ -159,9 +163,20 @@ pub struct StraceLog {
     /// (`-ttt`): a time of day does not tell one day from the next.
     pub logs_of_day: u64,
     /// Lines whose time is before the time of the line before them in
-    /// their log: the recording ran past midnight, the clock went back,
-    /// or the log was changed.
+    /// their log, by less than half a day: the clock went back, or the
+    /// log was changed. A time of day that goes back by more is a
+    /// midnight, and a day is added to the times after it.
     pub time_went_back: u64,
+    /// The logs with times of day pass midnight once, and the events
+    /// are in the order of the days: the times of every such log, also
+    /// those that do not pass midnight themselves, are put on the day
+    /// they were on.
+    pub midnight_resolved: bool,
+    /// The threads whose log ends in the first half of an `execve`
+    /// that did not return (`<pid changed to ...>`): the call that
+    /// takes the id of another thread.
+    #[serde(skip)]
+    pub exec_ended: std::collections::BTreeSet<u32>,
     /// Logs not opened, or not read to their end, because reading
     /// stopped at the limit on bytes of log; the log it stopped in counts.
     pub unread_logs: u64,
@@ -631,11 +646,43 @@ struct Pending {
     name: String,
     arguments: String,
     time_us: Option<u64>,
-    /// The time of the last timed line before it in its file, for the
-    /// order when the call has no time of its own.
-    order_time: u64,
+    /// Where it stands in the order: the time of the last timed line
+    /// before it in its file, when the call has no time of its own.
+    order_at: OrderAt,
     tid: u32,
 }
+
+/// What an event is ordered by besides its own time: the time of the
+/// last timed line before it in its log, the log it is in, and how many
+/// times of day went back across midnight in that log before it.
+#[derive(Debug, Clone, Copy)]
+struct OrderAt {
+    time: u64,
+    log: u32,
+    days: u32,
+}
+
+/// What the order of events needs to know of one log.
+#[derive(Debug, Clone, Copy, Default)]
+struct LogDays {
+    /// The times of the log are times of day.
+    of_day: bool,
+    /// Times of day that went back across midnight in it.
+    wraps: u32,
+}
+
+/// What an event is ordered by: see [`OrderAt`], and the place in the
+/// order of reading for equal times.
+#[derive(Debug, Clone, Copy)]
+struct OrderKey {
+    at: OrderAt,
+    /// The event's own time, when it has one.
+    own: Option<u64>,
+    sequence: u64,
+}
+
+/// A day in microseconds.
+const DAY_US: u64 = 86_400 * 1_000_000;
 
 /// The first half of an `execve` of a thread that is not the leader
 /// (`<pid changed to LEADER ...>`), kept until the second half in the
@@ -643,7 +690,7 @@ struct Pending {
 struct ExecHalf {
     arguments: String,
     time_us: Option<u64>,
-    order_time: u64,
+    order_at: OrderAt,
     /// Place in the order of reading, for the halves left at the end.
     read_at: u64,
     thread: u32,
@@ -662,12 +709,16 @@ struct ExecClaim {
 pub struct StraceReader {
     limits: ParseLimits,
     log: StraceLog,
-    /// For every event read and kept, the time it is ordered by and its
-    /// place in the order of reading, for the order of equal times.
-    order: Vec<(u64, u64)>,
+    /// For every event read and kept, what it is ordered by.
+    order: Vec<OrderKey>,
+    /// Every log read, in order of reading.
+    logs: Vec<LogDays>,
     next_sequence: u64,
     /// Time of the last timed line read in the log being read.
     file_time: u64,
+    /// Times of day that went back across midnight so far in the log
+    /// being read.
+    file_days: u32,
     /// First halves of `execve` by (leader, thread, name), oldest first.
     exec_halves:
         std::collections::HashMap<(u32, u32, String), std::collections::VecDeque<ExecHalf>>,
@@ -708,8 +759,10 @@ impl StraceReader {
                 ..StraceLog::default()
             },
             order: Vec::new(),
+            logs: Vec::new(),
             next_sequence: 0,
             file_time: 0,
+            file_days: 0,
             exec_halves: std::collections::HashMap::new(),
             exec_halves_held: 0,
             next_half: 0,
@@ -746,16 +799,29 @@ impl StraceReader {
         self.log.unread_bytes = self.log.unread_bytes.saturating_add(unread_bytes);
     }
 
-    /// Keep an event, unless the limit on events is reached. `order_time`
-    /// stands for its time when it has none.
-    fn push(&mut self, event: TraceEvent, order_time: u64) -> bool {
+    /// Where a line read now stands in the order.
+    fn order_at(&self) -> OrderAt {
+        OrderAt {
+            time: self.file_time,
+            log: u32::try_from(self.logs.len().saturating_sub(1)).unwrap_or(u32::MAX),
+            days: self.file_days,
+        }
+    }
+
+    /// Keep an event, unless the limit on events is reached. `at` stands
+    /// for its time when it has none.
+    fn push(&mut self, event: TraceEvent, at: OrderAt) -> bool {
         if self.log.events.len() >= self.limits.events {
             self.log.dropped_events += 1;
             return false;
         }
-        let time = event.time_us.unwrap_or(order_time);
+        let own = event.time_us;
         self.log.events.push(event);
-        self.order.push((time, self.next_sequence));
+        self.order.push(OrderKey {
+            at,
+            own,
+            sequence: self.next_sequence,
+        });
         self.next_sequence += 1;
         true
     }
@@ -787,6 +853,11 @@ impl StraceReader {
         let mut file_of_day = false;
         let mut buffer = Vec::new();
         self.file_time = 0;
+        self.file_days = 0;
+        self.logs.push(LogDays::default());
+        // Whether the last line that told something was the first half
+        // of an `execve` that took over the id of another thread.
+        let mut ends_in_exec = false;
         loop {
             if self.log.bytes >= self.limits.text_bytes {
                 // A log that ends here was read whole.
@@ -895,21 +966,34 @@ impl StraceReader {
             }
             if let Some((micros, of_day)) = stamp {
                 if micros < self.file_time {
-                    self.log.time_went_back += 1;
+                    if of_day && self.file_time - micros > DAY_US / 2 {
+                        // Midnight: the next day begins.
+                        self.file_days = self.file_days.saturating_add(1);
+                        if let Some(log) = self.logs.last_mut() {
+                            log.wraps = self.file_days;
+                        }
+                    } else {
+                        self.log.time_went_back += 1;
+                    }
                 }
                 if of_day && !file_of_day {
                     file_of_day = true;
                     self.log.logs_of_day += 1;
+                    if let Some(log) = self.logs.last_mut() {
+                        log.of_day = true;
+                    }
                 }
                 self.file_time = micros;
             }
-            let order_time = self.file_time;
+            let order_at = self.order_at();
             let this_tid = file_tid.unwrap_or(0);
             let Some(body) = parse_body(text) else {
                 self.unknown(line);
                 last_call = Attach::Nothing;
+                ends_in_exec = false;
                 continue;
             };
+            ends_in_exec = matches!(body, Body::PidChanged { .. });
             let kind = match body {
                 Body::Event(kind) => kind,
                 Body::Unfinished { name, arguments } => {
@@ -920,7 +1004,7 @@ impl StraceReader {
                         name,
                         arguments,
                         time_us: time,
-                        order_time,
+                        order_at,
                         tid: this_tid,
                     });
                     last_call = Attach::Nothing;
@@ -936,7 +1020,7 @@ impl StraceReader {
                         ExecHalf {
                             arguments,
                             time_us: time,
-                            order_time,
+                            order_at,
                             read_at: 0,
                             thread: this_tid,
                             name,
@@ -954,11 +1038,12 @@ impl StraceReader {
                                 let event = TraceEvent {
                                     tid: started.tid,
                                     time_us: started.time_us,
+                                    ordered_us: None,
                                     kind,
                                     frames: Vec::new(),
                                     frames_dropped: 0,
                                 };
-                                last_call = self.attach(event, started.order_time);
+                                last_call = self.attach(event, started.order_at);
                             }
                             _ => {
                                 self.unknown(line);
@@ -978,11 +1063,12 @@ impl StraceReader {
                             TraceEvent {
                                 tid: this_tid,
                                 time_us: time,
+                                ordered_us: None,
                                 kind,
                                 frames: Vec::new(),
                                 frames_dropped: 0,
                             },
-                            order_time,
+                            order_at,
                         );
                         if let Attach::Event(event) = attach {
                             self.exec_claims.push(ExecClaim {
@@ -1006,11 +1092,12 @@ impl StraceReader {
                 TraceEvent {
                     tid: this_tid,
                     time_us: time,
+                    ordered_us: None,
                     kind,
                     frames: Vec::new(),
                     frames_dropped: 0,
                 },
-                order_time,
+                order_at,
             );
             // strace prints the stack of `exit` and `exit_group` after
             // the line that says the thread ended: the stack stays with
@@ -1022,11 +1109,14 @@ impl StraceReader {
         if let Some(previous) = pending.take() {
             self.unfinished(previous);
         }
+        if ends_in_exec && let Some(tid) = file_tid {
+            self.log.exec_ended.insert(tid);
+        }
         Ok(stopped)
     }
 
-    fn attach(&mut self, event: TraceEvent, order_time: u64) -> Attach {
-        if self.push(event, order_time) {
+    fn attach(&mut self, event: TraceEvent, order_at: OrderAt) -> Attach {
+        if self.push(event, order_at) {
             Attach::Event(self.log.events.len() - 1)
         } else {
             Attach::Dropped
@@ -1038,6 +1128,7 @@ impl StraceReader {
             TraceEvent {
                 tid: pending.tid,
                 time_us: pending.time_us,
+                ordered_us: None,
                 kind: EventKind::Call(Call {
                     name: pending.name,
                     arguments: pending.arguments,
@@ -1047,7 +1138,7 @@ impl StraceReader {
                 frames: Vec::new(),
                 frames_dropped: 0,
             },
-            pending.order_time,
+            pending.order_at,
         );
     }
 
@@ -1065,6 +1156,64 @@ impl StraceReader {
             .entry((leader, half.thread, half.name.clone()))
             .or_default()
             .push_back(half);
+    }
+
+    /// The time each event is ordered by, in the order of reading. For
+    /// a log with times of day that went back across midnight, a day
+    /// is added to the times after each step back. A log of times of
+    /// day that has no such step is on a day of the logs that do: when
+    /// they all pass midnight once, its times before the gap in which
+    /// no event is (the middle of the day, after midnight and before
+    /// the start) are of the next day. That is known when the trace
+    /// shows such a gap; where it does not the log keeps its day.
+    fn ordered_times(&mut self) -> Vec<u64> {
+        let passes = self.logs.iter().filter(|log| log.of_day && log.wraps > 0);
+        let once = passes.clone().count() > 0 && passes.clone().all(|log| log.wraps == 1);
+        // The last time of the day that is before the empty part of it.
+        let early_end = if once {
+            let mut times: Vec<u64> = self
+                .order
+                .iter()
+                .filter(|key| {
+                    self.logs
+                        .get(key.at.log as usize)
+                        .is_some_and(|log| log.of_day)
+                })
+                .map(|key| key.own.unwrap_or(key.at.time))
+                .collect();
+            times.sort_unstable();
+            times.dedup();
+            // The largest empty part between two times, and the one
+            // across midnight, where the day ends and the next begins.
+            let across = times
+                .first()
+                .zip(times.last())
+                .map_or(0, |(first, last)| first + DAY_US - last);
+            times
+                .windows(2)
+                .map(|pair| (pair[1] - pair[0], pair[0]))
+                .max()
+                .filter(|(gap, _)| *gap > across)
+                .map(|(_, before)| before)
+        } else {
+            None
+        };
+        self.log.midnight_resolved = early_end.is_some();
+        self.order
+            .iter()
+            .map(|key| {
+                let time = key.own.unwrap_or(key.at.time);
+                let Some(log) = self.logs.get(key.at.log as usize).filter(|log| log.of_day) else {
+                    return time;
+                };
+                let days = if log.wraps > 0 {
+                    u64::from(key.at.days)
+                } else {
+                    u64::from(early_end.is_some_and(|end| time <= end))
+                };
+                time.saturating_add(days.saturating_mul(DAY_US))
+            })
+            .collect()
     }
 
     /// The events of every log read, in order of time. Events without a
@@ -1100,6 +1249,7 @@ impl StraceReader {
                 TraceEvent {
                     tid: half.thread,
                     time_us: half.time_us,
+                    ordered_us: None,
                     kind: EventKind::Call(Call {
                         name: half.name,
                         arguments: half.arguments,
@@ -1109,16 +1259,21 @@ impl StraceReader {
                     frames: Vec::new(),
                     frames_dropped: 0,
                 },
-                half.order_time,
+                half.order_at,
             );
         }
+        let times = self.ordered_times();
         let mut order: Vec<usize> = (0..self.log.events.len()).collect();
         let events = &self.log.events;
         let keys = &self.order;
-        order.sort_by_key(|index| (keys[*index].0, events[*index].tid, keys[*index].1));
+        order.sort_by_key(|index| (times[*index], events[*index].tid, keys[*index].sequence));
         let mut slots: Vec<Option<TraceEvent>> = std::mem::take(&mut self.log.events)
             .into_iter()
-            .map(Some)
+            .zip(&times)
+            .map(|(mut event, time)| {
+                event.ordered_us = event.time_us.map(|_| *time);
+                Some(event)
+            })
             .collect();
         self.log.events = order
             .into_iter()

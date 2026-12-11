@@ -141,7 +141,10 @@ impl Threads {
 #[test]
 fn the_thread_that_ran_execve_is_gone_and_its_id_does_not_keep_the_old_memory() {
     // Thread 101 shares the memory of 100, runs `execve` and takes the
-    // id 100; the line that says so is all the log holds of it. The id
+    // id 100; the line that says so, and the half of the call that its
+    // log ends in, are all the log holds of it (the lines under the id
+    // 101 stand for a later thread that got the id again; the half is
+    // written last here, so that it is not an event among them). The id
     // 101 is gone with the old program: a call under it is not in the
     // memory that was written before.
     let mut threads = Threads::new();
@@ -153,6 +156,10 @@ fn the_thread_that_ran_execve_is_gone_and_its_id_does_not_keep_the_old_memory() 
     threads.call(100, "+++ superseded by execve in pid 101 +++");
     let probe = threads.probe(101, A + 0x10);
     threads.protect(101, A, 4096, RX);
+    threads.call(
+        101,
+        "execve(\"./next\", [\"./next\"], 0x7ffd0 /* 1 var */ <pid changed to 100 ...>",
+    );
     let report = threads.report();
     assert_eq!(kinds(&report), Vec::<Vec<&str>>::new());
     assert!(frame_memory(&report, probe).is_null());

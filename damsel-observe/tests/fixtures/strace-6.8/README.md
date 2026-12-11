@@ -290,3 +290,74 @@ int main(void) {
   return 0;
 }
 ```
+
+`shared-other-page/`, `shared-mprotect-other-page/`, `mprotect-eacces/`,
+`private-runs-written-file/` (`p8a.c`, `p8b.c`, `p9.c`, `p11.c`, run in a
+directory with an 8,192-byte file `filemap.bin`, made with
+`head -c 8192 /dev/zero > filemap.bin`; the directory is `/work` in the logs).
+Each program ends by running the page it names, and each ran and printed
+`ran 42`. Every recording:
+
+    cc -O1 PROGRAM.c -o PROGRAM
+    strace -ff -ttt -T -yy -k --seccomp-bpf -e trace=%memory,openat -o DIR/t ./PROGRAM
+
+- `p8a.c`: page 0 of the file is written through a shared mapping; page 1 is
+  mapped executable (shared), then page 0.
+- `p8b.c`: a shared mapping of both pages, and a second one of page 0 that
+  writes; page 1 of the first is made executable by `mprotect`, then page 0.
+- `p9.c`: a file opened read-only, a shared mapping of page 0, a `mprotect`
+  to writable that fails with EACCES, then page 0 mapped executable; then a
+  descriptor that can write, the same steps for page 1, which succeed.
+- `p11.c`: page 0 written through a shared mapping; private mappings of
+  page 1 and of page 0 made executable at the `mmap`, and a private read-only
+  mapping of page 0 made executable by `mprotect`.
+
+The relevant lines of each program (`code` is `mov eax,42; ret`, as above):
+
+```c
+/* p8a.c */
+int fd = open("filemap.bin", O_RDWR);
+unsigned char *w = mmap(0, 4096, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
+memcpy(w, code, sizeof code);
+unsigned char *x = mmap(0, 4096, PROT_READ|PROT_EXEC, MAP_SHARED, fd, 4096);
+unsigned char *y = mmap(0, 4096, PROT_READ|PROT_EXEC, MAP_SHARED, fd, 0);
+((int(*)(void))y)();
+```
+
+```c
+/* p8b.c */
+int fd = open("filemap.bin", O_RDWR);
+unsigned char *m = mmap(0, 8192, PROT_READ, MAP_SHARED, fd, 0);
+unsigned char *w = mmap(0, 4096, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
+memcpy(w, code, sizeof code);
+mprotect(m + 4096, 4096, PROT_READ|PROT_EXEC);
+mprotect(m, 4096, PROT_READ|PROT_EXEC);
+((int(*)(void))m)();
+```
+
+```c
+/* p9.c */
+int ro = open("filemap.bin", O_RDONLY);
+unsigned char *p = mmap(0, 4096, PROT_READ, MAP_SHARED, ro, 0);
+mprotect(p, 4096, PROT_READ|PROT_WRITE);                       /* EACCES */
+unsigned char *q = mmap(0, 4096, PROT_READ|PROT_EXEC, MAP_SHARED, ro, 0);
+int rw = open("filemap.bin", O_RDWR);
+unsigned char *r = mmap(0, 4096, PROT_READ, MAP_SHARED, rw, 4096);
+mprotect(r, 4096, PROT_READ|PROT_WRITE);
+memcpy(r, code, sizeof code);
+unsigned char *s = mmap(0, 4096, PROT_READ|PROT_EXEC, MAP_SHARED, rw, 4096);
+((int(*)(void))s)();
+```
+
+```c
+/* p11.c */
+int fd = open("filemap.bin", O_RDWR);
+unsigned char *w = mmap(0, 4096, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
+memcpy(w, code, sizeof code);
+unsigned char *a = mmap(0, 4096, PROT_READ|PROT_EXEC, MAP_PRIVATE, fd, 4096);
+unsigned char *b = mmap(0, 4096, PROT_READ|PROT_EXEC, MAP_PRIVATE, fd, 0);
+((int(*)(void))b)();
+unsigned char *c = mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+mprotect(c, 4096, PROT_READ|PROT_EXEC);
+((int(*)(void))c)();
+```

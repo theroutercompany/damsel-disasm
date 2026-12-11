@@ -1190,10 +1190,10 @@ impl Replay {
     /// with nothing known, and the id `by` is gone. The line that says
     /// so is enough: the `execve` itself is in two halves in two logs
     /// and may not be read.
-    fn superseded(&mut self, tid: u32, by: u32) {
+    fn superseded(&mut self, tid: u32, by: u32, ended: bool) {
         let space = self.new_space(Space::default());
         self.enter(tid, space);
-        if by != tid {
+        if by != tid && ended {
             self.ended(by);
         }
     }
@@ -2093,6 +2093,8 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         dropped_logs,
         logs_of_day,
         time_went_back,
+        midnight_resolved,
+        exec_ended,
         unread_logs,
         unread_bytes,
         unknown_memory_lines,
@@ -2124,6 +2126,9 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
     let mut threads: BTreeMap<u32, ThreadSummary> = BTreeMap::new();
     // (a thread that ran `execve`, the thread it went on as)
     let mut became: Vec<(u32, u32)> = Vec::new();
+    // Lines that say a thread went on as another by `execve`, where the
+    // log of that thread does not end in the call.
+    let mut exec_unverified = 0u64;
     let started_us = events.iter().find_map(|event| event.time_us);
     let untimed_events = events
         .iter()
@@ -2135,7 +2140,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
     // midnight, or a log was changed.
     let mut first_time: HashMap<u32, u64> = HashMap::new();
     for event in &events {
-        if let Some(time) = event.time_us {
+        if let Some(time) = event.ordered_us.or(event.time_us) {
             let first = first_time.entry(event.tid).or_insert(time);
             *first = (*first).min(time);
         }
@@ -2146,6 +2151,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         let TraceEvent {
             tid,
             time_us,
+            ordered_us,
             kind,
             mut frames,
             frames_dropped,
@@ -2160,7 +2166,16 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
             // Another thread ran `execve` and goes on under this id:
             // that is the end of that thread, which has no line for it
             // in its own log.
-            EventKind::Superseded { by } if *by != tid => became.push((*by, tid)),
+            // The line is taken when the log of that thread ends in the
+            // call: a log cut before it, or none, leaves calls of the
+            // thread missing.
+            EventKind::Superseded { by } if *by != tid => {
+                if exec_ended.contains(by) {
+                    became.push((*by, tid));
+                } else {
+                    exec_unverified += 1;
+                }
+            }
             EventKind::Exited { code } => summary.end = Some(format!("exited with {code}")),
             EventKind::Killed { signal } => summary.end = Some(format!("killed by {signal}")),
             _ => {}
@@ -2310,11 +2325,13 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         match &kind {
             // Another thread of this process ran `execve`; it goes on
             // under this thread's id.
-            EventKind::Superseded { by } => replay.superseded(tid, *by),
+            EventKind::Superseded { by } => {
+                replay.superseded(tid, *by, exec_ended.contains(by))
+            }
             EventKind::Exited { .. } | EventKind::Killed { .. } => replay.ended(tid),
             EventKind::Call(call) => {
                 if matches!(call.name.as_str(), "clone" | "clone3" | "fork" | "vfork")
-                    && let (Some(made_at), Some(child)) = (time_us, returned(call))
+                    && let (Some(made_at), Some(child)) = (ordered_us.or(time_us), returned(call))
                     && let Ok(child) = u32::try_from(child)
                     && first_time.get(&child).is_some_and(|first| *first < made_at)
                 {
@@ -2495,7 +2512,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
     if page_size != PAGE {
         notes.push(format!("memory is followed in pages of {page_size} bytes"));
     }
-    if logs_of_day > 0 {
+    if logs_of_day > 0 && !midnight_resolved {
         let logs = if logs_of_day == 1 { "log" } else { "logs" };
         notes.push(format!(
             "{logs_of_day} {logs} with times of day (-tt): a time of day does not tell one day from the next, so events that ran past midnight, or past a day, may be out of order in the replay; record with -ttt for their order. The count of alarms may be incomplete"
@@ -2505,6 +2522,16 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         let lines = if time_went_back == 1 { "line" } else { "lines" };
         notes.push(format!(
             "{time_went_back} {lines} with a time before the line before them in their log: the recording ran past midnight, the clock went back, or the log was changed, so the order of the events after them is not known. The count of alarms may be incomplete"
+        ));
+    }
+    if exec_unverified > 0 {
+        let lines = if exec_unverified == 1 {
+            "line says"
+        } else {
+            "lines say"
+        };
+        notes.push(format!(
+            "{exec_unverified} {lines} that a thread went on as another by `execve`, but the log of that thread is not there or does not end in an execve that did not return: the log may be cut, and calls of that thread are missing. The count of alarms may be incomplete"
         ));
     }
     if started_before_creator > 0 {
@@ -2647,7 +2674,8 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
             || undecodable_lines > 0
             || text_limit_reached.is_some()
             || dropped_logs > 0
-            || logs_of_day > 0
+            || (logs_of_day > 0 && !midnight_resolved)
+            || exec_unverified > 0
             || time_went_back > 0
             || started_before_creator > 0
             || untimed_in_threads,
