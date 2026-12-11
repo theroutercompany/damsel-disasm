@@ -32,7 +32,7 @@ const EXPR_HELP: &str = "Address or expression: 0x1f00, 1f00h, 7936, a function 
 #[group(id = "Resolve")]
 #[command(
     about = "Resolve an expression to an address and its function, section and segment",
-    long_about = "Resolve an expression to an address and its function, section and segment.\n\nForms, the first that matches wins: a number (0x1f00, decimal 7936; never a name); a function name, a renamed name or a symbol name, tried as the whole text before any split; import:NAME (an import has no address); sub_1f00 (the printed name of a function without one); SECTION:offset (__TEXT:__text:0x40, __text:0x40, .text:0x40); 1f00h (a leading digit is required); and any of these with + or - one offset (_main+0x10).\n\nReads the project only, never the binary: the navigation index when it is up to date, the stored facts otherwise, with the same answer. An address in no section of the project is reported as `unmapped`."
+    long_about = "Resolve an expression to an address and its function, section and segment.\n\nForms, the first that matches wins: a number (0x1f00, decimal 7936; never a name); a function name, a renamed name or a symbol name, tried as the whole text before any split; import:NAME (an import has no address); sub_1f00 (the printed name of a function without one); SECTION:offset (__TEXT:__text:0x40, __text:0x40, .text:0x40); 1f00h (a leading digit is required); and any of these with + or - one offset (_main+0x10).\n\nReads the project only, never the binary: the navigation index when it is up to date, the stored facts otherwise, with the same answer. An address in no section of the project is reported as `unmapped`. DAMSEL_NAV_INDEX=auto|off|require picks the source; these commands never build the index, so require fails without a fresh one (`damsel functions` builds it)."
 )]
 pub(crate) struct ResolveArgs {
     #[arg(help = "Project directory or analyzed binary")]
@@ -45,7 +45,7 @@ pub(crate) struct ResolveArgs {
 #[group(id = "At")]
 #[command(
     about = "Show what is at an address: segment, section, function and offset, string",
-    long_about = "Show what is at an address: segment, section, function and offset, and the string that holds it.\n\nTakes the expressions of `damsel resolve`. The text of a string is read from the analyzed binary; when the binary cannot be read, the string is reported without it."
+    long_about = "Show what is at an address: segment, section, function and offset, and the string that holds it.\n\nTakes the expressions of `damsel resolve`. The text of a string is read from the analyzed binary; when the binary cannot be read, the string is reported without it. DAMSEL_NAV_INDEX=auto|off|require picks the source; these commands never build the index, so require fails without a fresh one (`damsel functions` builds it)."
 )]
 pub(crate) struct AtArgs {
     #[arg(help = "Project directory or analyzed binary")]
@@ -58,7 +58,7 @@ pub(crate) struct AtArgs {
 #[group(id = "Inspect")]
 #[command(
     about = "Report on one function: name, bound, seeds, callers, callees, strings",
-    long_about = "Report on one function: name, bound, seeds, callers, callees and the strings it refers to.\n\nThe target is an expression of `damsel resolve` that lands at or inside a function. Each list prints its exact total and at most --limit items. Callers and callees follow the stored bound, as `damsel query --callers-of` does."
+    long_about = "Report on one function: name, bound, seeds, callers, callees and the strings it refers to.\n\nThe target is an expression of `damsel resolve` that lands at or inside a function. Each list prints its exact total and at most --limit items. Callers and callees follow the stored bound, as `damsel query --callers-of` does. DAMSEL_NAV_INDEX=auto|off|require picks the source; these commands never build the index, so require fails without a fresh one (`damsel functions` builds it)."
 )]
 pub(crate) struct InspectArgs {
     #[arg(help = "Project directory or analyzed binary")]
@@ -159,7 +159,10 @@ fn open_resolver(store: &StoreHandle, mode: IndexMode) -> Result<Resolver<'_>, C
             .map_err(|reason| CliRunError {
                 code: "store_error",
                 message: format!("the navigation index is not ready ({reason:?})"),
-                details: None,
+                details: Some(
+                    "`damsel functions <project>` builds it; DAMSEL_NAV_INDEX=auto reads the stored facts instead"
+                        .to_string(),
+                ),
             }),
     }
 }

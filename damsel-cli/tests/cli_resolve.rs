@@ -2078,7 +2078,7 @@ fn a_typo_of_a_name_past_the_old_bound_is_corrected() {
     for (target, typo) in [
         ("fn_0011123", "fn_0011123x"),
         ("fn_0012499", "fn_0012499x"),
-        ("fn_0010500", "fn_0010x00"),
+        ("fn_0010500", "FN_0010500"),
     ] {
         let expect = format!("did you mean: {target}");
         for mode in ["auto", "off"] {

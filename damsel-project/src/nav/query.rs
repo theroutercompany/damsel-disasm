@@ -935,3 +935,156 @@ impl Nav {
             .optional()?)
     }
 }
+
+/// The most pieces one suggestion probe looks up.
+pub const MAX_PROBES: usize = 24;
+/// The longest piece of a query that is looked up in the trigram table, in
+/// characters. A phrase costs a lookup per trigram in it, and in a project
+/// whose names share a long start every one of them names every row, so
+/// the cost of a long phrase is large where its answer is not.
+const MAX_PIECE: usize = 12;
+/// The most rows one piece is asked for. A piece that names more rows is
+/// common in the project: its rows are not the near names, and reading
+/// them is the cost of a miss.
+pub const MAX_PIECE_ROWS: usize = 512;
+/// The longest query that is looked up whole.
+const MAX_WHOLE: usize = 8;
+
+impl Nav {
+    /// Names of `kind` that contain a piece of `query`, for a "did you
+    /// mean" pass: at most `budget` rows are read, through the trigram
+    /// table (which folds case), not in row order. The caller compares
+    /// each name with the query; this only decides which names it sees.
+    ///
+    /// A piece is at most [`MAX_PIECE`] characters. For a query of up to
+    /// that many characters the pieces are the whole query (up to 8
+    /// characters), then its suffixes, of every other length, longest
+    /// first, and for kinds other than functions (which the caller
+    /// probes by prefix) its prefixes; for a longer query they are
+    /// windows of that length from the end of the query towards its
+    /// start, then the first window. A probe reads at most
+    /// [`MAX_PIECE_ROWS`] rows, so that a piece that is common in the
+    /// project (it names every row) cannot use the budget.
+    ///
+    /// A typo leaves the pieces on both sides of it intact, so names with
+    /// a typo are found when an intact piece is rare enough. What can be
+    /// missed, and is: a name whose differences from the query are
+    /// spread so that no piece of the query is intact in it (two typos in
+    /// the middle of a short query; many in a long one); a name whose
+    /// intact pieces are all common (name more rows than that, which are
+    /// read in row order); a query of 1 or 2 characters, which the trigram table
+    /// cannot answer (the names of at most 3 characters are read in row
+    /// order instead, except for functions, which the caller probes by
+    /// prefix). A piece of fewer than 3 characters is never looked up.
+    pub fn names_containing_pieces(
+        &self,
+        query: &str,
+        kind: NameKind,
+        budget: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        if budget == 0 || query.is_empty() || has_nul(query) {
+            return Ok(Vec::new());
+        }
+        let chars: Vec<char> = query.chars().collect();
+        let n = chars.len();
+        let piece = |from: usize, to: usize| chars[from..to].iter().collect::<String>();
+        let mut left = budget;
+        let mut names: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = Default::default();
+        let mut take = |rows: Vec<String>, left: &mut usize| {
+            *left = left.saturating_sub(rows.len());
+            for row in rows {
+                if seen.insert(row.clone()) {
+                    names.push(row);
+                }
+            }
+        };
+        let mut pieces: Vec<String> = Vec::new();
+        if n < 3 {
+            if kind != NameKind::Function {
+                let rows = self.short_names(kind, n + 1, left)?;
+                take(rows, &mut left);
+            }
+        } else if n <= MAX_PIECE {
+            // The whole query is the dearest probe, and what it finds
+            // that the suffixes do not is a name that contains it.
+            if n <= MAX_WHOLE {
+                pieces.push(piece(0, n));
+            }
+            pieces.extend((1..=n - 3).step_by(2).map(|from| piece(from, n)));
+            if kind != NameKind::Function {
+                pieces.extend((3..n).rev().step_by(2).map(|to| piece(0, to)));
+            }
+        } else {
+            let mut end = n;
+            while end >= MAX_PIECE && pieces.len() < MAX_PROBES {
+                pieces.push(piece(end - MAX_PIECE, end));
+                end -= 4;
+            }
+            pieces.push(piece(0, MAX_PIECE));
+        }
+        let mut tried: std::collections::HashSet<String> = Default::default();
+        for text in pieces {
+            if left == 0 {
+                break;
+            }
+            if !tried.insert(text.clone()) {
+                continue;
+            }
+            let cap = left.min(MAX_PIECE_ROWS);
+            let rows = self.name_phrase(&text, kind, cap)?;
+            take(rows, &mut left);
+        }
+        Ok(names)
+    }
+
+    /// Up to `limit` function names that start with `prefix`.
+    pub fn function_names_with_prefix(
+        &self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut upper = prefix.to_string();
+        upper.push('\u{10FFFF}');
+        let mut statement = self.conn.prepare_cached(
+            "SELECT name FROM nav_function
+             WHERE name IS NOT NULL AND name >= ?1 AND name < ?2 LIMIT ?3",
+        )?;
+        let rows = statement.query_map(params![prefix, upper, sql_limit(limit)], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+    /// Up to `limit` names of `kind` that contain `text` (3 characters or
+    /// more), in the trigram table.
+    fn name_phrase(
+        &self,
+        text: &str,
+        kind: NameKind,
+        limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        let query = format!("name : \"{}\"", text.replace('"', "\"\""));
+        let mut statement = self.conn.prepare_cached(
+            "SELECT nav_name.name FROM name_fts JOIN nav_name ON nav_name.id = name_fts.rowid
+             WHERE name_fts MATCH ?1 AND nav_name.kind = ?2 LIMIT ?3",
+        )?;
+        let rows =
+            statement.query_map(params![query, kind.code(), sql_limit(limit)], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Up to `limit` names of `kind` of at most `longest` characters.
+    fn short_names(
+        &self,
+        kind: NameKind,
+        longest: usize,
+        limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut statement = self.conn.prepare_cached(
+            "SELECT name FROM nav_name WHERE kind = ?1 AND length(name) <= ?2 LIMIT ?3",
+        )?;
+        let rows = statement.query_map(
+            params![kind.code(), sql_limit(longest), sql_limit(limit)],
+            |r| r.get(0),
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
