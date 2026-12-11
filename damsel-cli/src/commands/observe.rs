@@ -192,6 +192,13 @@ pub(crate) fn owned_by(path: &Path, uid: Option<u32>) -> bool {
 /// looked at; in a directory another user can change, that user could
 /// put another project there in between.
 pub(crate) fn trusted_dir(dir: &Path, uid: Option<u32>) -> bool {
+    trusted_dir_in(dir, uid, None)
+}
+
+/// As `trusted_dir`, with the text of `/etc/passwd` and `/etc/group`
+/// given (in this order) instead of read: a test can then say whose
+/// private group a group is, whoever runs it.
+fn trusted_dir_in(dir: &Path, uid: Option<u32>, files: Option<(&str, &str)>) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -214,7 +221,8 @@ pub(crate) fn trusted_dir(dir: &Path, uid: Option<u32>) -> bool {
         }
         // A directory of the user that only the user's private group can
         // write is the user's alone (umask 002 with user private groups).
-        let mut files: Option<(String, String)> = None;
+        let mut files: Option<(String, String)> =
+            files.map(|(passwd, group)| (passwd.to_string(), group.to_string()));
         let mut private_to_user = |gid: u32| {
             let (passwd, group) = files.get_or_insert_with(|| {
                 let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
@@ -248,7 +256,7 @@ pub(crate) fn trusted_dir(dir: &Path, uid: Option<u32>) -> bool {
     }
     #[cfg(not(unix))]
     {
-        let _ = (dir, uid);
+        let _ = (dir, uid, files);
         false
     }
 }
@@ -485,9 +493,10 @@ enum KnownName {
     /// Its name. The first thread in the function took it from the
     /// budget, so the names kept here are never more than the budget.
     Named(String),
-    /// Its name did not fit in what was left of the budget, and was not
-    /// kept.
-    LeftOut,
+    /// Its name, of this many bytes, did not fit in what was left of
+    /// the budget, and was not kept. A thread that comes when more is
+    /// left asks the project for it again.
+    LeftOut(u64),
 }
 
 /// A project opened for one snapshot, with what it has said so far.
@@ -547,16 +556,6 @@ impl NameBudget {
     /// `bytes` of names are held no longer.
     pub(crate) fn give_back(&mut self, bytes: u64) {
         self.left = self.left.saturating_add(bytes);
-    }
-
-    /// `name`, when it fits in what is left.
-    fn take(&mut self, name: &str) -> Option<String> {
-        let bytes = name.len() as u64;
-        if bytes > self.left {
-            return None;
-        }
-        self.left -= bytes;
-        Some(name.to_string())
     }
 
     /// Say in `notes` how many names are left out now that projects
@@ -626,7 +625,7 @@ impl<S: FunctionSource> OpenedProject<S> {
             .values()
             .map(|known| match known {
                 KnownName::Named(name) => name.len() as u64,
-                KnownName::Unnamed | KnownName::LeftOut => 0,
+                KnownName::Unnamed | KnownName::LeftOut(_) => 0,
             })
             .sum()
     }
@@ -670,8 +669,11 @@ impl<S: FunctionSource> OpenedProject<S> {
     /// The function of this project that holds `address`, with a copy
     /// of its name while the budget lasts. `held` is the bytes of name
     /// the asker holds for that address now: they go back to the budget
-    /// when the project has the function, because its answer takes
-    /// their place.
+    /// when the project's answer takes their place.
+    ///
+    /// `Ok(None)` when the project has no function there, and also when
+    /// the asker holds a name and the project's name does not fit: the
+    /// asker keeps the name it holds, and the budget is not changed.
     pub(crate) fn function_of(
         &mut self,
         address: u64,
@@ -681,44 +683,56 @@ impl<S: FunctionSource> OpenedProject<S> {
         let Some(start) = self.start_at(address)? else {
             return Ok(None);
         };
-        let read = if self.known.contains_key(&start) {
-            None
-        } else {
-            Some(self.source.name_of(start)?)
-        };
-        names.left = names.left.saturating_add(held);
-        let (name, name_left_out) = match read {
-            Some(None) => {
-                self.known.insert(start, KnownName::Unnamed);
-                (None, false)
+        // What would be left once the held name is given back.
+        let room = names.left.saturating_add(held);
+        let fits = |bytes: u64| bytes <= room;
+        let name = match self.known.get(&start) {
+            Some(KnownName::Unnamed) => None,
+            Some(KnownName::Named(name)) if fits(name.len() as u64) => Some(name.clone()),
+            Some(KnownName::Named(_)) => return Ok(self.left_out(start, address, held)),
+            Some(KnownName::LeftOut(bytes)) if !fits(*bytes) => {
+                return Ok(self.left_out(start, address, held));
             }
-            Some(Some(name)) => match names.take(&name) {
-                Some(copy) => {
-                    self.known.insert(start, KnownName::Named(name));
-                    (Some(copy), false)
-                }
+            // Not asked yet, or left out when there was less room: the
+            // name is read, once more at most, since it is kept or
+            // given out when it fits.
+            Some(KnownName::LeftOut(_)) | None => match self.source.name_of(start)? {
                 None => {
-                    self.known.insert(start, KnownName::LeftOut);
-                    (None, true)
+                    self.known.insert(start, KnownName::Unnamed);
+                    None
                 }
-            },
-            None => match self.known.get(&start) {
-                Some(KnownName::Named(name)) => {
-                    let copy = names.take(name);
-                    let left_out = copy.is_none();
-                    (copy, left_out)
+                Some(name) if fits(name.len() as u64) => {
+                    self.known.insert(start, KnownName::Named(name.clone()));
+                    Some(name)
                 }
-                Some(KnownName::LeftOut) => (None, true),
-                Some(KnownName::Unnamed) | None => (None, false),
+                Some(name) => {
+                    self.known
+                        .insert(start, KnownName::LeftOut(name.len() as u64));
+                    return Ok(self.left_out(start, address, held));
+                }
             },
         };
+        names.left = room - name.as_ref().map_or(0, |name| name.len() as u64);
         Ok(Some(FunctionName {
             name,
             address: start,
             offset: address - start,
             source: NameSource::Project,
-            name_left_out,
+            name_left_out: false,
         }))
+    }
+
+    /// The answer when the project's name for the function at `start`
+    /// does not fit: nothing when the asker holds a name (it keeps it),
+    /// else the function with its name left out.
+    fn left_out(&self, start: u64, address: u64, held: u64) -> Option<FunctionName> {
+        (held == 0).then_some(FunctionName {
+            name: None,
+            address: start,
+            offset: address - start,
+            source: NameSource::Project,
+            name_left_out: true,
+        })
     }
 
     /// Name the threads at `placed` with the function of this project
@@ -762,6 +776,18 @@ fn add_project_names(report: &mut ProcessReport, projects: &[PathBuf]) -> Result
         .iter()
         .map(|project| {
             let dir = resolve_project_dir(project)?;
+            // The path is carried as text and opened from that text: a
+            // path that is not UTF-8 would open another project than
+            // the one named.
+            if dir.to_str().is_none() {
+                return Err(CliRunError::command(
+                    "project_not_found",
+                    format!(
+                        "the project path `{}` is not valid UTF-8; name it with a path that is",
+                        shown(&dir.to_string_lossy())
+                    ),
+                ));
+            }
             let file_name = dir
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -1283,7 +1309,7 @@ mod tests {
         if let Err(error) =
             std::fs::create_dir_all(odd_dir.join(std::ffi::OsStr::from_bytes(b"\xff.damsel")))
         {
-            assert_eq!(error.raw_os_error(), Some(libc_eilseq()), "{error}");
+            assert_eq!(error.raw_os_error(), Some(libc::EILSEQ), "{error}");
             eprintln!("skipped the non-UTF-8 case: {error}");
             std::fs::remove_dir_all(&base).expect("remove");
             return;
@@ -1305,11 +1331,6 @@ mod tests {
         std::fs::write(other.join("lib2.so"), b"").expect("file");
         assert!(beside_project(&other.join("lib2.so")).is_none());
         std::fs::remove_dir_all(&base).expect("remove");
-    }
-
-    /// EILSEQ, "illegal byte sequence": 84 on Linux, 92 on macOS.
-    fn libc_eilseq() -> i32 {
-        if cfg!(target_os = "macos") { 92 } else { 84 }
     }
 
     /// A project with one function, which starts at 0x1000 and holds
@@ -1553,6 +1574,55 @@ mod tests {
     }
 
     #[test]
+    fn a_symbol_name_stays_when_the_name_of_the_project_does_not_fit() {
+        use super::NameBudget;
+        // The project's name is longer than the whole budget: the thread
+        // keeps the name the symbol table gave, with that source, and
+        // the budget still holds it.
+        let mut threads = threads_at(1, 1, 1, Some("parse"));
+        let mut names = NameBudget::after(&threads);
+        let before = names.left;
+        let mut project =
+            OneFunction::named("n".repeat(damsel_observe::FUNCTION_NAME_BUDGET as usize + 1));
+        project
+            .name_threads(&[0], &mut threads, &mut names)
+            .expect("named");
+        let function = function_of(&threads[0]);
+        assert_eq!(function.name.as_deref(), Some("parse"));
+        assert_eq!(function.source, damsel_observe::NameSource::ElfSymbols);
+        assert!(!function.name_left_out);
+        assert_eq!(names.left, before);
+    }
+
+    #[test]
+    fn a_name_that_did_not_fit_is_taken_once_room_is_freed() {
+        use super::NameBudget;
+        // 64 threads hold 1 MiB of symbol name each: the budget is used
+        // up. The thread with no name comes first, and the project's
+        // name does not fit for it. The next thread frees a MiB when the
+        // project's name takes the place of its own: the name fits for it.
+        let symbol = "s".repeat(MIB);
+        let mut threads = threads_at(65, 65, 64, Some(&symbol));
+        let mut placed: Vec<usize> = vec![64];
+        placed.extend(0..64);
+        let mut names = NameBudget::after(&threads);
+        assert_eq!(names.left, 0);
+        let mut project = OneFunction::named("p".repeat(MIB));
+        project
+            .name_threads(&placed, &mut threads, &mut names)
+            .expect("named");
+        assert_eq!(names_held(&threads), (64, 1, 64 * MIB as u64));
+        assert!(
+            function_of(&threads[0])
+                .name
+                .as_ref()
+                .is_some_and(|name| name.starts_with('p'))
+        );
+        assert!(function_of(&threads[64]).name_left_out);
+        assert_eq!(project.kept_bytes(), MIB as u64);
+    }
+
+    #[test]
     fn the_names_left_out_are_counted_once_after_projects_have_named_threads() {
         use super::NameBudget;
         use damsel_observe::names_left_out_note;
@@ -1671,7 +1741,7 @@ mod tests {
     }
 
     #[test]
-    fn a_private_group_helps_a_user_but_not_root_and_not_through_an_acl() {
+    fn a_private_group_helps_a_user_but_not_root() {
         use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!(
             "damsel-observe-group-{}-{:?}",
@@ -1698,22 +1768,83 @@ mod tests {
             own != 0 && private && cfg!(target_os = "linux")
         );
 
-        // An ACL shows in the group bits as its mask, and names other
-        // users: the private group says nothing about them.
         #[cfg(target_os = "linux")]
         assert!(!super::has_acl(&project));
-        let acl = std::process::Command::new("setfacl")
-            .args(["-m", "u:65534:rwx"])
-            .arg(&project)
-            .status();
-        if acl.is_ok_and(|status| status.success()) {
-            assert!(super::has_acl(&project));
-            assert!(!trusted_dir(&project, Some(own)));
+        std::fs::remove_dir_all(&base).expect("remove");
+    }
+
+    /// An ACL shows in the group bits as its mask, and names other
+    /// users: the private group says nothing about them. The files the
+    /// group is read from are given, so that this tells the check for
+    /// an ACL apart whoever runs it and whatever groups the machine has.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_acl_makes_the_directory_of_a_private_group_untrusted() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "damsel-observe-acl-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let project = base.join("app.damsel");
+        std::fs::create_dir_all(&project).expect("create");
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o775)).expect("chmod");
+        // Root gives the directory to an ordinary user; any other user
+        // already is that user.
+        if std::fs::metadata(&project).expect("metadata").uid() == 0 {
+            std::os::unix::fs::chown(&project, Some(65534), Some(65534)).expect("chown");
+        }
+        let metadata = std::fs::metadata(&project).expect("metadata");
+        let (own, gid) = (metadata.uid(), metadata.gid());
+        let passwd = format!("someone:x:{own}:{gid}::/nonexistent:/bin/sh\n");
+        let group = format!("someone:x:{gid}:\n");
+        let files = Some((passwd.as_str(), group.as_str()));
+        assert!(!super::has_acl(&project));
+        assert!(
+            super::trusted_dir_in(&project, Some(own), files),
+            "a group-writable directory of the user's private group is trusted"
+        );
+
+        // `system.posix_acl_access` of an ACL that gives another user
+        // access: version 2, then (tag, permissions, id) entries.
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, permissions, id) in [
+            (0x01u16, 7u16, u32::MAX),
+            (0x02, 7, 12345),
+            (0x04, 7, u32::MAX),
+            (0x10, 7, u32::MAX),
+            (0x20, 5, u32::MAX),
+        ] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&permissions.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        let path = {
+            use std::os::unix::ffi::OsStrExt;
+            std::ffi::CString::new(project.as_os_str().as_bytes()).expect("no NUL")
+        };
+        // SAFETY: the strings are NUL-terminated and the value is a
+        // buffer of the length given, all alive for the call.
+        let set = unsafe {
+            libc::lsetxattr(
+                path.as_ptr(),
+                c"system.posix_acl_access".as_ptr(),
+                acl.as_ptr().cast(),
+                acl.len(),
+                0,
+            )
+        };
+        if set != 0 {
+            // A file system without ACLs: nothing to tell apart here.
+            eprintln!("skipped the ACL case: {}", std::io::Error::last_os_error());
         } else {
-            eprintln!("skipped the ACL case: setfacl did not run");
+            assert!(super::has_acl(&project));
+            assert!(!super::trusted_dir_in(&project, Some(own), files));
         }
         std::fs::remove_dir_all(&base).expect("remove");
     }
+
     use std::os::unix::fs::MetadataExt;
 
     #[test]

@@ -108,6 +108,9 @@ final class DamselAPIClientTests: XCTestCase {
         let upload = try await DamselAPIClient(baseURL: url).uploadImage(fileURL: fixture)
         XCTAssertEqual(upload.imageId, "1")
 
+        let opened = try await DamselAPIClient(baseURL: url).openImageByPath(fileURL: fixture)
+        XCTAssertEqual(opened.fileName, "arm64-symbolized")
+
         let anonymous = try XCTUnwrap(URL(string: "api/images/1/symbols?q=main", relativeTo: url))
         let (_, response) = try await URLSession.shared.data(from: anonymous)
         XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 401)
