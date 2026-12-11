@@ -10,6 +10,16 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- Decompiler: a direct call to a function that never returns (`abort`,
+  `exit`, `_exit`, `_Exit`, `quick_exit`, `__stack_chk_fail`,
+  `__assert_rtn`, `__assert_fail`, `__cxa_throw`, `__cxa_rethrow`,
+  `_Unwind_Resume`, `objc_terminate`, `objc_exception_throw`,
+  `pthread_exit`, `longjmp`, `siglongjmp`, `err`, `errx`, `verr`,
+  `verrx`, `swift_unexpectedError`) now ends its block with a trap, on
+  arm64 and x86_64. The call still renders; the bytes after it start a
+  block of their own instead of reading as running after the call. Names
+  match exactly, with or without the Mach-O leading underscore and the ELF
+  `@plt` / `@@VERSION` suffix.
 - Annotations in bulk. `annotate <project> --at <place> --comment|--tag`
   puts a comment or tag on any address inside the image that the place
   resolver accepts

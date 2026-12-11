@@ -160,6 +160,7 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
                 current
                     .statements
                     .extend(statements.into_iter().map(|s| s.with_site(site)));
+                let noreturn = current.statements.last().is_some_and(super::is_noreturn_call);
                 match flags {
                     Flags::Unchanged => {}
                     Flags::Exact(expression) => {
@@ -176,6 +177,28 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
                             end: current.statements.len(),
                             site,
                         });
+                    }
+                }
+                // A call that never returns ends the path: the block closes
+                // with a trap and the bytes after it start a block of their
+                // own. The call statement stays, so it still renders.
+                if noreturn {
+                    let next = original.address.checked_add(original.size as u64);
+                    current.terminator = IrTerminator::Trap;
+                    current.terminator_site = Some(site);
+                    blocks.push(std::mem::replace(
+                        &mut current,
+                        IrBlock {
+                            id: blocks.len() + 1,
+                            start_address: next.unwrap_or(original.address),
+                            statements: Vec::new(),
+                            terminator: IrTerminator::WindowEnd,
+                            terminator_site: None,
+                        },
+                    ));
+                    writer = None;
+                    if next.is_none() {
+                        break;
                     }
                 }
             }

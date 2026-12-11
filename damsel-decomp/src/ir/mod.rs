@@ -185,6 +185,16 @@ pub(crate) fn direct_call_target(
     }
 }
 
+/// Whether the statement is a direct call to a function that never
+/// returns (see `prototypes`). The lift ends the block after it.
+pub(crate) fn is_noreturn_call(statement: &IrStatement) -> bool {
+    matches!(
+        statement,
+        IrStatement::Call { target: IrCallTarget::Named { name, .. }, .. }
+            if crate::prototypes::is_noreturn_function(name)
+    )
+}
+
 fn callee_name(instruction: &damsel_core::DecodedInstruction, address: u64) -> Option<String> {
     let stub = instruction.references.iter().find_map(|r| match r {
         damsel_core::Reference::Stub {
