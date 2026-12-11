@@ -216,11 +216,13 @@ fn explain_with_a_held_index_follows_the_mode() {
 // ---------------------------------------------------------------------------
 
 const SEGMENT_TEXT: u64 = 0x40_1000;
+/// Filled with bytes, not instructions, so that the size is the same on
+/// every host.
 const SEGMENT_TEXT_SIZE: u64 = 8;
 const SEGMENT_PAD_SIZE: u64 = 0x40;
 
-/// A static x86_64 ELF whose only code segment ends `SEGMENT_PAD_SIZE`
-/// bytes after its last section, written to `out`. The file is linked with
+/// A static ELF, of the host's architecture, whose only code segment ends
+/// `SEGMENT_PAD_SIZE` bytes after its last section, written to `out`. The file is linked with
 /// a section after `.text` that the segment holds, and the section's header
 /// then says it is not allocated, so that no section ends where the segment
 /// does. `None` without a C compiler.
@@ -229,10 +231,9 @@ fn build_elf_with_a_gap(out: &Path) -> Option<()> {
     std::fs::write(
         &source,
         format!(
-            ".text\n.globl _start\n.type _start,@function\n_start:\n\t.rept {}\n\tnop\n\t.endr\n\
-             \tret\n\t.size _start, .-_start\n\
+            ".text\n.globl _start\n.type _start,@function\n_start:\n\t.fill {SEGMENT_TEXT_SIZE},1,0x90\n\
+             \t.size _start, .-_start\n\
              .section .pad,\"a\",@progbits\n\t.fill {SEGMENT_PAD_SIZE},1,0xab\n",
-            SEGMENT_TEXT_SIZE - 1
         ),
     )
     .ok()?;

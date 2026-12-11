@@ -586,7 +586,9 @@ impl<'a> Listing<'a> {
         };
         let end = start + wanted.min(available);
         let piece_bytes = (rows as u64).saturating_mul(ARM64_WORD);
-        let piece_count = (end - start).div_ceil(piece_bytes);
+        // Pieces count whole words, so that the last one always holds an
+        // instruction; bytes left over after the last word stay with it.
+        let piece_count = ((end - start) / ARM64_WORD).div_ceil(rows as u64);
         // The last piece, and what comes before it.
         let before_rows = piece_count.saturating_sub(1) * rows as u64;
         let last_start = start + before_rows * ARM64_WORD;

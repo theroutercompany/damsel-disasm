@@ -343,7 +343,7 @@ fn closed_stdout_ends_a_long_project_listing_quietly() {
     const SIGPIPE: i32 = 13;
     let scratch = Scratch::new("long");
     let Some(project) = build_long_elf(&scratch) else {
-        eprintln!("skipped: no C compiler for x86_64");
+        eprintln!("skipped: needs an x86_64 host with a C compiler");
         return;
     };
     for format in [&[][..], &["--format", "json"][..]] {
@@ -377,7 +377,7 @@ fn closed_stdout_ends_a_long_project_listing_quietly() {
 fn a_long_project_listing_runs_in_a_small_address_space() {
     let scratch = Scratch::new("long-read");
     let Some(project) = build_long_elf(&scratch) else {
-        eprintln!("skipped: no C compiler for x86_64");
+        eprintln!("skipped: needs an x86_64 host with a C compiler");
         return;
     };
     for format in [&[][..], &["--format", "json"][..]] {
