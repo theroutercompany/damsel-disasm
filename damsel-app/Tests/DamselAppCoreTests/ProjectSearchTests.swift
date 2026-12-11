@@ -7,7 +7,8 @@ import XCTest
 /// store flow against a stand-in server, and the command.
 final class ProjectSearchTests: XCTestCase {
     private static let helper: UInt64 = 0x100000460
-    private static let other: UInt64 = 0x100000468
+    /// An address that the sample listing does not hold.
+    private static let far: UInt64 = 0x100000904
 
     private static let needsProject =
         "Open an analysed project first. The search reads a project."
@@ -419,19 +420,19 @@ final class ProjectSearchTests: XCTestCase {
     func testOpeningAFunctionHitJumpsToItsAddressAndBackReturns() async throws {
         let servers = SearchServers()
         let (store, _) = try await openedStore(servers)
-        let hit = ProjectSearchHit(kind: "function", name: "other", address: Self.other)
+        let hit = ProjectSearchHit(kind: "function", name: "far", address: Self.far)
         XCTAssertEqual(store.selectedInstruction?.address, Self.helper)
         XCTAssertEqual(store.backAddressRoutes, [])
 
         let opened = await store.openProjectSearchHit(hit)
 
         XCTAssertTrue(opened)
-        XCTAssertEqual(store.selectedInstruction?.address, Self.other)
+        XCTAssertEqual(store.selectedInstruction?.address, Self.far)
         XCTAssertEqual(store.backAddressRoutes, [Self.helper])
 
         await store.navigateBack()
         XCTAssertEqual(store.selectedInstruction?.address, Self.helper)
-        XCTAssertEqual(store.forwardAddressRoutes, [Self.other])
+        XCTAssertEqual(store.forwardAddressRoutes, [Self.far])
     }
 
     /// A symbol has no address in the answer: it is decoded by its name,
@@ -750,15 +751,14 @@ private final class SearchServer: DamselServerStarting, @unchecked Sendable {
 
 /// Answers as the server of one project does: the hits of
 /// `searchSampleAnswers` for the text of the request. The request of a
-/// text that was held waits until it is released, for about five seconds
-/// at most, and does not end when its task is cancelled, as a request
-/// that is on its way. A refusal that was set is thrown in place of the
+/// text that was held waits until it is released, and does not end when
+/// its task is cancelled, as a request that is on its way. A refusal that was set is thrown in place of the
 /// answer. Every request is kept.
 private actor SearchClient: WorkbenchAPIClient {
     private let projectId: String?
     private var heldText: String?
     private var held = false
-    private var waiting = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
     private var refusal: DamselClientError?
     private(set) var requests: [ProjectSearchQuery] = []
     private(set) var projectIDs: [String] = []
@@ -776,10 +776,15 @@ private actor SearchClient: WorkbenchAPIClient {
 
     func release() {
         held = false
+        let released = waiters
+        waiters = []
+        for continuation in released {
+            continuation.resume()
+        }
     }
 
     var isWaiting: Bool {
-        waiting > 0
+        !waiters.isEmpty
     }
 
     /// Refuses the search requests with `error`, or answers them again
@@ -858,12 +863,8 @@ private actor SearchClient: WorkbenchAPIClient {
         let answer = searchSampleAnswers[query.text]
             ?? ProjectSearchResponse(results: [], count: 0, total: 0, truncated: false)
         if held, heldText == query.text {
-            waiting += 1
-            defer { waiting -= 1 }
-            var turns = 0
-            while held, turns < 5000 {
-                try? await Task.sleep(nanoseconds: 1_000_000)
-                turns += 1
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                waiters.append(continuation)
             }
         }
         return answer

@@ -55,6 +55,8 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     // MARK: - Calls panel (issue 402)
     case showCallers = "navigation.show_callers"
     case showCallees = "navigation.show_callees"
+    // MARK: - Search the names of a project (issue 489)
+    case searchNames = "view.search_names"
 }
 
 public struct DamselCommandShortcut: Equatable, Sendable {
@@ -531,6 +533,14 @@ public enum DamselCommandRegistry {
             id: .showCallees,
             title: "Show Callees",
             menuPath: ["Navigate"]
+        ),
+        // Shows the Search list beside the Functions and Strings lists.
+        // It has no shortcut: a free one is not worth the risk of a clash
+        // with the keymap rules.
+        DamselCommandDescriptor(
+            id: .searchNames,
+            title: "Search Names",
+            menuPath: ["View"]
         ),
     ]
 
