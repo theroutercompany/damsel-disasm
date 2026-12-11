@@ -509,3 +509,230 @@ fn a_memfd_is_one_in_the_form_strace_before_5_19_printed() {
         assert!(!backings.contains(r#""kind":"file""#), "{name}: {backings}");
     }
 }
+
+// ---- signals while and after a program runs (review of #497, 2 to 4, 7) ----
+
+fn alive(pid: i32) -> bool {
+    // A zombie of another parent counts as gone: its state is Z.
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        !stat
+            .rsplit(')')
+            .next()
+            .unwrap_or("")
+            .trim_start()
+            .starts_with('Z')
+    })
+}
+
+fn number_in(path: &Path) -> Option<i32> {
+    std::fs::read_to_string(path)
+        .ok()
+        .filter(|text| text.ends_with('\n'))
+        .and_then(|text| text.trim().parse().ok())
+}
+
+/// `damsel observe trace -- /bin/sh -c SCRIPT sh ARGS...` started with its
+/// logs in `tmp`; stdout and stderr are files so that nothing blocks.
+fn spawn_traced_sh(tmp: &Path, work: &Path, script: &str, args: &[&Path]) -> std::process::Child {
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("damsel-cli"));
+    command
+        .env("TMPDIR", tmp)
+        .args([
+            "observe", "trace", "--format", "json", "--", "/bin/sh", "-c",
+        ])
+        .arg(script)
+        .arg("sh")
+        .args(args)
+        .stdout(std::fs::File::create(work.join("out")).expect("out"))
+        .stderr(std::fs::File::create(work.join("err")).expect("err"));
+    command.spawn().expect("start damsel-cli")
+}
+
+fn wait_for(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < limit, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn end_of(child: &mut std::process::Child, limit: Duration) -> Option<std::process::ExitStatus> {
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            return Some(status);
+        }
+        if started.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn kill(pid: i32, signal: i32) {
+    // SAFETY: plain system call with the id of a process this test started.
+    unsafe {
+        libc::kill(pid, signal);
+    }
+}
+
+#[test]
+fn a_program_that_survives_the_signal_gives_a_report() {
+    use std::os::unix::process::ExitStatusExt;
+    let _alone = alone();
+    if !strace_present() {
+        return;
+    }
+    let work = work_dir("survive");
+    let tmp = work.join("tmp");
+    std::fs::create_dir(&tmp).expect("tmp");
+    let (ready, got) = (work.join("ready"), work.join("got"));
+    let mut child = spawn_traced_sh(
+        &tmp,
+        &work,
+        "trap 'echo got > \"$2\"' INT TERM; echo $$ > \"$1\"; while [ ! -s \"$2\" ]; do sleep 0.05; done; exit 0",
+        &[&ready, &got],
+    );
+    wait_for("the program", Duration::from_secs(20), || {
+        number_in(&ready).is_some()
+    });
+    kill(child.id() as i32, libc::SIGINT);
+    let status = end_of(&mut child, Duration::from_secs(20)).expect("damsel ended");
+    let out = std::fs::read_to_string(work.join("out")).unwrap_or_default();
+    let err = std::fs::read_to_string(work.join("err")).unwrap_or_default();
+    assert_eq!(status.signal(), None, "{err}");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "stdout {out:.300} stderr {err:.300}"
+    );
+    let report: Value = serde_json::from_str(&out).expect("a report on stdout");
+    assert!(
+        report["notes"].to_string().contains("signal"),
+        "no note of the signal: {:#}",
+        report["notes"]
+    );
+    assert!(logs_left(&tmp).is_empty(), "left: {:?}", logs_left(&tmp));
+}
+
+#[test]
+fn a_signal_reaches_every_process_of_the_program() {
+    let _alone = alone();
+    if !strace_present() {
+        return;
+    }
+    let work = work_dir("grandchild");
+    let tmp = work.join("tmp");
+    std::fs::create_dir(&tmp).expect("tmp");
+    let grandchild = work.join("grandchild");
+    let mut child = spawn_traced_sh(
+        &tmp,
+        &work,
+        "sleep 60 & echo $! > \"$1\"; wait",
+        &[&grandchild],
+    );
+    wait_for("the grandchild", Duration::from_secs(20), || {
+        number_in(&grandchild).is_some()
+    });
+    let sleeper = number_in(&grandchild).expect("pid");
+    // Let strace attach to the grandchild.
+    std::thread::sleep(Duration::from_millis(500));
+    kill(child.id() as i32, libc::SIGTERM);
+    let ended = end_of(&mut child, Duration::from_secs(10));
+    let still = alive(sleeper);
+    kill(sleeper, libc::SIGKILL);
+    assert!(ended.is_some(), "damsel waits for a process that went on");
+    assert!(!still, "the grandchild runs on");
+    assert!(logs_left(&tmp).is_empty(), "left: {:?}", logs_left(&tmp));
+}
+
+#[test]
+fn a_program_that_ignores_the_signal_is_ended_by_the_third() {
+    let _alone = alone();
+    if !strace_present() {
+        return;
+    }
+    let work = work_dir("ignoring");
+    let tmp = work.join("tmp");
+    std::fs::create_dir(&tmp).expect("tmp");
+    let ready = work.join("ready");
+    let mut child = spawn_traced_sh(
+        &tmp,
+        &work,
+        "trap '' INT TERM HUP; echo $$ > \"$1\"; while true; do sleep 1; done",
+        &[&ready],
+    );
+    wait_for("the program", Duration::from_secs(20), || {
+        number_in(&ready).is_some()
+    });
+    let program = number_in(&ready).expect("pid");
+    for _ in 0..3 {
+        kill(child.id() as i32, libc::SIGINT);
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let ended = end_of(&mut child, Duration::from_secs(10));
+    let still = alive(program);
+    kill(program, libc::SIGKILL);
+    assert!(ended.is_some(), "three signals did not end the command");
+    assert!(!still, "the program runs on");
+    assert!(logs_left(&tmp).is_empty(), "left: {:?}", logs_left(&tmp));
+}
+
+#[test]
+fn two_signals_after_strace_ended_leave_no_log_directory() {
+    use std::os::unix::process::ExitStatusExt;
+    let _alone = alone();
+    if !strace_present() {
+        return;
+    }
+    let work = work_dir("after");
+    let tmp = work.join("tmp");
+    std::fs::create_dir(&tmp).expect("tmp");
+    let done = work.join("done");
+    // Many short processes: the logs are large and reading them takes
+    // time after strace has ended.
+    let mut child = spawn_traced_sh(
+        &tmp,
+        &work,
+        "i=0; while [ $i -lt 1500 ]; do /bin/true; i=$((i+1)); done; echo $$ > \"$1\"",
+        &[&done],
+    );
+    wait_for("the program", Duration::from_secs(60), || {
+        number_in(&done).is_some()
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    for _ in 0..2 {
+        kill(child.id() as i32, libc::SIGINT);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let status = end_of(&mut child, Duration::from_secs(60)).expect("damsel ended");
+    let _ = status.signal();
+    assert!(logs_left(&tmp).is_empty(), "left: {:?}", logs_left(&tmp));
+}
+
+#[test]
+fn a_quit_signal_leaves_no_log_directory() {
+    use std::os::unix::process::ExitStatusExt;
+    let _alone = alone();
+    if !strace_present() {
+        return;
+    }
+    let work = work_dir("quit");
+    let tmp = work.join("tmp");
+    std::fs::create_dir(&tmp).expect("tmp");
+    let ready = work.join("ready");
+    let mut child = spawn_traced_sh(&tmp, &work, "echo $$ > \"$1\"; exec sleep 60", &[&ready]);
+    wait_for("the program", Duration::from_secs(20), || {
+        number_in(&ready).is_some()
+    });
+    let program = number_in(&ready).expect("pid");
+    std::thread::sleep(Duration::from_millis(300));
+    kill(child.id() as i32, libc::SIGQUIT);
+    let ended = end_of(&mut child, Duration::from_secs(15));
+    kill(program, libc::SIGKILL);
+    let status = ended.expect("damsel ended");
+    assert_eq!(status.signal(), None, "ended by the signal itself");
+    assert!(logs_left(&tmp).is_empty(), "left: {:?}", logs_left(&tmp));
+}
