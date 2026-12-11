@@ -199,6 +199,25 @@ pub(crate) fn trusted_dir(dir: &Path, uid: Option<u32>) -> bool {
 /// given (in this order) instead of read: a test can then say whose
 /// private group a group is, whoever runs it.
 fn trusted_dir_in(dir: &Path, uid: Option<u32>, files: Option<(&str, &str)>) -> bool {
+    trusted_dir_at(dir, uid, files, 0)
+}
+
+/// As `trusted_dir`, for a directory that is on the way to the one a
+/// caller will use (the nearest one that exists, when the rest is yet to
+/// be made): a sticky directory such as `/tmp` is fine there, as it is
+/// on the way in `trusted_dir`.
+pub(crate) fn trusted_dir_on_the_way(dir: &Path, uid: Option<u32>) -> bool {
+    trusted_dir_at(dir, uid, None, 1)
+}
+
+/// `first_depth` is the depth the last component of `dir` counts as;
+/// the project directory itself is depth 0.
+fn trusted_dir_at(
+    dir: &Path,
+    uid: Option<u32>,
+    files: Option<(&str, &str)>,
+    first_depth: usize,
+) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -231,6 +250,7 @@ fn trusted_dir_in(dir: &Path, uid: Option<u32>, files: Option<(&str, &str)>) -> 
             private_group(gid, uid, passwd, group)
         };
         dir.ancestors().enumerate().all(|(depth, component)| {
+            let depth = depth + first_depth;
             std::fs::symlink_metadata(component).is_ok_and(|metadata| {
                 let owner = metadata.uid();
                 if !metadata.is_dir() || (owner != uid && owner != 0) {
@@ -256,7 +276,7 @@ fn trusted_dir_in(dir: &Path, uid: Option<u32>, files: Option<(&str, &str)>) -> 
     }
     #[cfg(not(unix))]
     {
-        let _ = (dir, uid, files);
+        let _ = (dir, uid, files, first_depth);
         false
     }
 }

@@ -2166,6 +2166,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         module_limit,
         page_size,
         frame_addresses,
+        unwinder_known,
     } = log;
     // A size no supported kernel has is not taken.
     let page_size = page_size
@@ -2498,7 +2499,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
                         module.outside,
                         module.disagreements - module.outside,
                         module.first_disagreement.unwrap_or_default()
-                    ) + if frame_addresses == FrameAddresses::FileOffset {
+                    ) + if frame_addresses == FrameAddresses::FileOffset && !unwinder_known {
                         "; if the log was written by a strace built with libdw, whose numbers are addresses, read it with `--unwinder libdw`"
                     } else {
                         ""

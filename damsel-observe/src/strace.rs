@@ -198,6 +198,9 @@ pub struct StraceLog {
     /// What the bracketed number of a stack frame is; the offset in the
     /// file unless the caller knows strace unwound with libdw.
     pub frame_addresses: FrameAddresses,
+    /// Whether the unwinder of the strace that wrote the log is known
+    /// (a run): a hint to read the log with another one is then not given.
+    pub unwinder_known: bool,
 }
 
 /// Why a log was refused as a whole.
