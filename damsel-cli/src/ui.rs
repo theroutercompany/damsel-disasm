@@ -23,6 +23,7 @@ const SHUTDOWN_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs
 #[cfg(test)]
 mod annotation_index_tests;
 mod coverage;
+mod find_bytes;
 mod functions;
 mod image;
 mod open_path;
@@ -793,6 +794,10 @@ async fn run_async(
             get(project_cfg),
         )
         .route("/api/images/{image_id}/hex", get(image_hex))
+        .route(
+            "/api/images/{image_id}/find-bytes",
+            get(find_bytes::image_find_bytes),
+        )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .with_state(state);
 

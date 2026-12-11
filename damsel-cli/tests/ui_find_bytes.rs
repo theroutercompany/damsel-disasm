@@ -199,7 +199,7 @@ fn spaced(bytes: &[u8]) -> String {
 
 /// The first instruction of `_exported_sum` in `arm64-symbolized`:
 /// `sub sp, sp, #0x20` (0xd10083ff), little-endian.
-const SUB_SP_ADDRESS: &str = "0x100000be0";
+const SUB_SP_ADDRESS: &str = "0x100000460";
 const SUB_SP_BYTES: &str = "ff 83 00 d1";
 
 #[test]
@@ -314,7 +314,7 @@ fn a_section_restricts_the_search() {
     assert!(!addresses(&outside).iter().any(|a| a == SUB_SP_ADDRESS));
     let (status, body) = server.find(&image, SUB_SP_BYTES, "&section=__NO:__such");
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["error"]["code"], "section_not_found");
+    assert_eq!(body["code"], "section_not_found");
 }
 
 #[test]
@@ -335,9 +335,9 @@ fn a_pattern_that_is_no_pattern_is_refused() {
     ] {
         let (status, body) = server.find(&image, pattern, "");
         assert_eq!(status, StatusCode::BAD_REQUEST, "{why}: {body}");
-        assert_eq!(body["error"]["code"], "invalid_args", "{why}: {body}");
+        assert_eq!(body["code"], "invalid_args", "{why}: {body}");
         assert!(
-            !body["error"]["message"].as_str().unwrap_or("").is_empty(),
+            !body["message"].as_str().unwrap_or("").is_empty(),
             "{why}: {body}"
         );
     }
@@ -355,7 +355,7 @@ fn a_missing_pattern_a_bad_limit_or_a_bad_after_is_refused() {
     for extra in ["&limit=0", "&limit=abc", "&after=zz"] {
         let (status, body) = server.find(&image, SUB_SP_BYTES, extra);
         assert_eq!(status, StatusCode::BAD_REQUEST, "{extra}: {body}");
-        assert_eq!(body["error"]["code"], "invalid_args", "{extra}: {body}");
+        assert_eq!(body["code"], "invalid_args", "{extra}: {body}");
     }
     // A limit over 1000 is cut to 1000.
     let answer = server.find_ok(&image, SUB_SP_BYTES, "&limit=5000");
@@ -367,7 +367,7 @@ fn an_unknown_image_is_not_found() {
     let server = UiServer::spawn();
     let (status, body) = server.find("nope", SUB_SP_BYTES, "");
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["error"]["code"], "image_not_found");
+    assert_eq!(body["code"], "image_not_found");
 }
 
 #[test]
