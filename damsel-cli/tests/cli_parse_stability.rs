@@ -914,6 +914,25 @@ observe trace --page-size 4096
 observe trace --page-size 4096 -- /bin/true
 observe trace --no-such-flag -- /bin/true
 
+# observe capture
+observe capture --out dir -- /bin/true
+observe capture --out dir -- /bin/true arg --flag
+observe capture --out dir --max-captures 4 --max-bytes 4096 --max-total-bytes 8192 --max-stops 10 --timeout 5 -- /bin/true
+# rejected
+observe capture -- /bin/true
+observe capture --out dir
+observe capture --out -- /bin/true
+observe capture --out dir /bin/true
+observe capture --out dir --max-captures -1 -- /bin/true
+observe capture --out dir --max-captures nope -- /bin/true
+observe capture --out dir --max-bytes -1 -- /bin/true
+observe capture --out dir --max-bytes nope -- /bin/true
+observe capture --out dir --max-total-bytes nope -- /bin/true
+observe capture --out dir --max-stops -1 -- /bin/true
+observe capture --out dir --max-stops nope -- /bin/true
+observe capture --out dir --timeout nope -- /bin/true
+observe capture --out dir --no-such-flag -- /bin/true
+
 # resolve
 resolve project expr
 resolve project -[Speaker-init]

@@ -9,6 +9,9 @@
  *   wx                    map memory writable and executable at once, write
  *                         the code there and call it: no flip
  *   hang                  flip once, then sleep for a minute
+ *   env                   print how many variables of its environment start
+ *                         with DAMSEL_CAPTURE_ (the settings of the capture
+ *                         script, which the program must not see)
  *   none                  do nothing out of the ordinary
  */
 #include <stdio.h>
@@ -16,6 +19,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+extern char **environ;
 
 #if defined(__x86_64__)
 /* mov eax, 42 ; ret */
@@ -52,6 +57,8 @@ static int write_and_run(void) {
     return call(region);
 }
 
+
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "flip";
     if (strcmp(mode, "flip") == 0 || strcmp(mode, "hang") == 0) {
@@ -68,6 +75,12 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "wx") == 0) {
         printf("wx: code returned %d\n", write_and_run());
         return 0;
+    }
+    if (strcmp(mode, "env") == 0) {
+        int count = 0;
+        for (char **entry = environ; *entry; entry++)
+            if (strncmp(*entry, "DAMSEL_CAPTURE_", 15) == 0) count++;
+        printf("env: %d\n", count);
     }
     return 0;
 }

@@ -163,7 +163,7 @@ fn the_bytes_a_program_wrote_are_saved_at_the_flip_and_disassemble_at_their_addr
     assert!(stack.contains("unpack_and_run"), "{stack}");
     // The program wrote the code at the start of a zero-filled page.
     let size = region["size"].as_u64().expect("size") as usize;
-    assert!(size >= 4096 && size % 4096 == 0, "{region:#}");
+    assert!(size >= 4096 && size.is_multiple_of(4096), "{region:#}");
     let bytes = std::fs::read(out.join("capture-0001.bin")).expect("saved bytes");
     assert_eq!(bytes.len(), size);
     assert_eq!(&bytes[..written_code().len()], written_code());
@@ -172,10 +172,23 @@ fn the_bytes_a_program_wrote_are_saved_at_the_flip_and_disassemble_at_their_addr
     let address = address_of(region);
     let image = out.join("capture-0001.elf");
     assert_eq!(region["image_file"], "capture-0001.elf");
-    let output = damsel()
-        .args(["disasm"])
+    // `analyze` makes a project of it and finds the function at the
+    // address the code had in the program.
+    let analyzed = damsel()
+        .arg("analyze")
         .arg(&image)
-        .args(["--addr", &format!("{address:#x}"), "--count", "2"])
+        .output()
+        .expect("run analyze");
+    assert!(
+        analyzed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&analyzed.stderr)
+    );
+    let project = out.join("capture-0001.elf.damsel");
+    let output = damsel()
+        .arg("disasm")
+        .arg(&project)
+        .args(["--at", &format!("{address:#x}"), "--count", "2"])
         .output()
         .expect("run disasm");
     assert!(
@@ -184,11 +197,11 @@ fn the_bytes_a_program_wrote_are_saved_at_the_flip_and_disassemble_at_their_addr
         String::from_utf8_lossy(&output.stderr)
     );
     let text = String::from_utf8_lossy(&output.stdout);
-    assert!(text.contains(&format!("{address:x}")), "{text}");
+    assert!(text.contains(&format!("{address:#x}")), "{text}");
     let expected = if cfg!(target_arch = "x86_64") {
-        ["mov", "0x2a", "ret"]
+        ["mov eax", "0x2a", "ret"]
     } else {
-        ["mov", "#0x2a", "ret"]
+        ["mov w0", "#0x2a", "ret"]
     };
     for word in expected {
         assert!(text.contains(word), "{word} not in:\n{text}");
@@ -302,6 +315,27 @@ fn memory_mapped_writable_and_executable_at_once_is_listed_without_bytes() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn the_program_does_not_see_the_settings_of_the_capture_script() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let out = work_dir("env").join("out");
+    let output = damsel()
+        .args(["observe", "capture", "--out"])
+        .arg(&out)
+        .arg("--")
+        .arg(fixture())
+        .arg("env")
+        .output()
+        .expect("run damsel-cli");
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).expect("text");
+    assert!(text.contains("env: 0"), "{text}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn text_output_names_each_capture_and_how_to_open_it() {
     if !tools_here() {
         return;
@@ -320,6 +354,7 @@ fn text_output_names_each_capture_and_how_to_open_it() {
     assert!(text.contains("writable_to_executable"), "{text}");
     assert!(text.contains("unpack_and_run"), "{text}");
     assert!(text.contains("capture-0001.elf"), "{text}");
+    assert!(text.contains("damsel analyze"), "{text}");
     assert!(text.contains("damsel disasm"), "{text}");
     // The program's own output stays the program's.
     assert!(text.contains("flip 0: code returned 42"), "{text}");

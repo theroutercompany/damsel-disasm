@@ -8069,6 +8069,7 @@ Commands:
   snapshot  One snapshot of a running process: modules, threads, memory
   check     Report the tracing tools installed and what the kernel allows
   trace     Run a program under strace and show what it did, in the terms of the static analysis
+  capture   Run a program under gdb and save the memory it makes executable after writing it
   help      Print this message or the help of the given subcommand(s)
 
 Options:
@@ -8523,6 +8524,167 @@ error: unexpected argument '--no-such-flag' found
   tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
 
 Usage: damsel-cli observe trace [OPTIONS] [-- <PROGRAM>...]
+
+For more information, try '--help'.
+
+$ damsel-cli observe capture --out dir -- /bin/true
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Capture {
+            out: "dir",
+            max_captures: 64,
+            max_bytes: 16777216,
+            max_total_bytes: 268435456,
+            max_stops: 200000,
+            timeout: 120,
+            program: [
+                "/bin/true",
+            ],
+        },
+    },
+}
+
+$ damsel-cli observe capture --out dir -- /bin/true arg --flag
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Capture {
+            out: "dir",
+            max_captures: 64,
+            max_bytes: 16777216,
+            max_total_bytes: 268435456,
+            max_stops: 200000,
+            timeout: 120,
+            program: [
+                "/bin/true",
+                "arg",
+                "--flag",
+            ],
+        },
+    },
+}
+
+$ damsel-cli observe capture --out dir --max-captures 4 --max-bytes 4096 --max-total-bytes 8192 --max-stops 10 --timeout 5 -- /bin/true
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Capture {
+            out: "dir",
+            max_captures: 4,
+            max_bytes: 4096,
+            max_total_bytes: 8192,
+            max_stops: 10,
+            timeout: 5,
+            program: [
+                "/bin/true",
+            ],
+        },
+    },
+}
+
+$ damsel-cli observe capture -- /bin/true
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --out <DIR>
+
+Usage: damsel-cli observe capture --out <DIR> -- <PROGRAM>...
+
+For more information, try '--help'.
+
+$ damsel-cli observe capture --out dir
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROGRAM>...
+
+Usage: damsel-cli observe capture --out <DIR> -- <PROGRAM>...
+
+For more information, try '--help'.
+
+$ damsel-cli observe capture --out -- /bin/true
+InvalidValue, exit code 2
+error: a value is required for '--out <DIR>' but none was supplied
+
+For more information, try '--help'.
+
+$ damsel-cli observe capture --out dir /bin/true
+UnknownArgument, exit code 2
+error: unexpected argument '/bin/true' found
+
+Usage: damsel-cli observe capture [OPTIONS] --out <DIR> -- <PROGRAM>...
+
+For more information, try '--help'.
+
+$ damsel-cli observe capture --out dir --max-captures -1 -- /bin/true
+UnknownArgument, exit code 2
+error: unexpected argument '-1' found
+
+  tip: to pass '-1' as a value, use '-- -1'
+
+Usage: damsel-cli observe capture [OPTIONS] --out <DIR> -- <PROGRAM>...
+
+For more information, try '--help'.
+
+$ damsel-cli observe capture --out dir --max-captures nope -- /bin/true
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--max-captures <N>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli observe capture --out dir --max-bytes -1 -- /bin/true
+UnknownArgument, exit code 2
+error: unexpected argument '-1' found
+
+  tip: to pass '-1' as a value, use '-- -1'
+
+Usage: damsel-cli observe capture [OPTIONS] --out <DIR> -- <PROGRAM>...
+
+For more information, try '--help'.
+
+$ damsel-cli observe capture --out dir --max-bytes nope -- /bin/true
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--max-bytes <BYTES>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli observe capture --out dir --max-total-bytes nope -- /bin/true
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--max-total-bytes <BYTES>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli observe capture --out dir --max-stops -1 -- /bin/true
+UnknownArgument, exit code 2
+error: unexpected argument '-1' found
+
+  tip: to pass '-1' as a value, use '-- -1'
+
+Usage: damsel-cli observe capture [OPTIONS] --out <DIR> -- <PROGRAM>...
+
+For more information, try '--help'.
+
+$ damsel-cli observe capture --out dir --max-stops nope -- /bin/true
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--max-stops <N>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli observe capture --out dir --timeout nope -- /bin/true
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--timeout <SECONDS>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli observe capture --out dir --no-such-flag -- /bin/true
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli observe capture --out <DIR> -- <PROGRAM>...
 
 For more information, try '--help'.
 

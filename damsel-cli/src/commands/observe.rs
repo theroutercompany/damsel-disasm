@@ -75,6 +75,33 @@ pub(crate) enum ObserveCommand {
         #[arg(last = true, value_name = "PROGRAM", required_unless_present = "import")]
         program: Vec<std::ffi::OsString>,
     },
+    /// Run a program under gdb and save the memory it makes executable after writing it
+    #[command(
+        long_about = "Run a program under `gdb` and save the memory it makes executable after writing it, at the moment it does so, before the program runs it. This is an aid for unpacking and inspecting programs that unpack themselves: it reads memory and changes nothing in the program.\n\nA generated gdb Python script (version 1, written to the output directory as `capture.py` with its driver `driver.gdb`) runs the program and stops it at `mprotect`, `pkey_mprotect`, `mmap` and `mremap`. Where pages that are writable are made executable (`writable_to_executable`), where pages are made writable and executable at once by `mprotect` (`writable_and_executable`), or where a mapping that is both is moved by `mremap` (`writable_and_executable_moved`), the pages are read before the call runs and saved, with the address, the size, the protection before and after, the thread and its stack. A mapping made writable and executable by `mmap` holds no code yet, so it is listed in the notes without bytes (`writable_and_executable_mapping`): there is no flip to stop at, and a later capture is not made for it. A call made by a child process after `fork` is not followed.\n\nFor each region the output directory holds `capture-NNNN.bin` (the bytes as they were) and `capture-NNNN.elf`, the same bytes as a small ELF64 image with one executable segment at the address the region had in the program, so that `damsel` opens it: `damsel analyze capture-0001.elf` makes a project of it (`capture-0001.elf.damsel`) that `damsel disasm`, `decompile`, `functions`, `xrefs` and the rest read, at the addresses the code had. A region is saved in whole pages, so it also holds the zero bytes after the code the program wrote. `capture.jsonl` is the script's own log. The directory is created by this command, readable by this user only, and must not exist.\n\nThe program's standard input, output and error are its own; with `--format json` its output and gdb's go to standard error so that standard output stays JSON. gdb runs with `-nx` and with auto-loading of scripts off: neither your init files nor files next to the program are read.\n\nLimits, for everything the program controls: `--max-captures` regions (default 64, at most 4096), `--max-bytes` per region (default 16 MiB, whole pages, at least 4096, at most 1 GiB), `--max-total-bytes` in all (default 256 MiB), `--max-stops` stops at the four calls (default 200,000) and `--timeout` seconds for the whole run, the program included (default 120, at most 86,400). When a count or size limit is reached, a note says which, the catching ends and the program runs on untraced; at the time limit gdb is asked to end, which kills the program, and killed after 3 s if it does not. Stacks are cut at 16 frames, names at 256 characters, the memory map read at 8 MiB.\n\nOne ptrace tracer per process: this cannot run together with `observe trace`, which uses strace, so it is a command of its own. The program can see that it is being debugged. A program that knows it is traced can also write to the output directory, which is a directory of the user it runs as, so a clean result proves nothing about what was not captured. A program that unpacks without a system call that changes protection (for example by running from memory that was executable from the start) is not caught.\n\nChecked with gdb 15.1 on x86-64 Linux; another version runs with a note. arm64 programs use the arm64 registers but have not been run. Needs gdb with Python support on PATH; `observe check` shows what is installed.\n\nExit codes:\n  0 => success (the program's own exit status is in the output)\n  1 => typed command error (`invalid_args` for a limit out of range, `tool_missing`, `tool_failed`, `unsupported_architecture`, `capture_unwritable`, `capture_unreadable`, `output_failed`, `unsupported_platform`)\n  2 => argument parsing failure"
+    )]
+    Capture {
+        /// Directory to create for the captures (must not exist)
+        #[arg(long = "out", value_name = "DIR")]
+        out: PathBuf,
+        /// Most regions saved
+        #[arg(long = "max-captures", value_name = "N", default_value_t = 64)]
+        max_captures: u32,
+        /// Most bytes saved of one region
+        #[arg(long = "max-bytes", value_name = "BYTES", default_value_t = 16 << 20)]
+        max_bytes: u64,
+        /// Most bytes saved in all
+        #[arg(long = "max-total-bytes", value_name = "BYTES", default_value_t = 256 << 20)]
+        max_total_bytes: u64,
+        /// Most stops at the memory calls before catching ends
+        #[arg(long = "max-stops", value_name = "N", default_value_t = 200_000)]
+        max_stops: u64,
+        /// Seconds the whole run may take, the program included
+        #[arg(long = "timeout", value_name = "SECONDS", default_value_t = 120)]
+        timeout: u64,
+        /// The program to run and its arguments, after `--`
+        #[arg(last = true, value_name = "PROGRAM", required = true)]
+        program: Vec<std::ffi::OsString>,
+    },
 }
 
 pub(crate) fn handle_observe(
@@ -106,6 +133,28 @@ pub(crate) fn handle_observe(
                 keep: keep.as_deref(),
                 page_size: page_size.and_then(|size| size.parse().ok()),
                 timeline,
+            },
+            output_settings,
+        ),
+        ObserveCommand::Capture {
+            out,
+            max_captures,
+            max_bytes,
+            max_total_bytes,
+            max_stops,
+            timeout,
+            program,
+        } => super::observe_capture::handle_capture(
+            super::observe_capture::CaptureRequest {
+                program: &program,
+                out: &out,
+                limits: damsel_observe::capture::CaptureLimits {
+                    max_captures,
+                    max_bytes,
+                    max_total_bytes,
+                    max_stops,
+                    timeout_seconds: timeout,
+                },
             },
             output_settings,
         ),
