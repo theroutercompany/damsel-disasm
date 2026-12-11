@@ -125,6 +125,13 @@ pub enum MapsReadError {
     Parse(#[from] ProcfsParseError),
 }
 
+/// What one kept region took from the budget and the counts of a read.
+struct Taken {
+    path_bytes: u64,
+    long: bool,
+    over_budget: bool,
+}
+
 /// The stand-in for a path that was left out.
 pub const PATH_LEFT_OUT: &str = "[path left out]";
 
@@ -143,13 +150,18 @@ pub const PATH_LEFT_OUT: &str = "[path left out]";
 /// that grew is printed a second time, for one). Such a line is the
 /// newer one: the earlier regions it begins before are dropped, the one
 /// it begins inside is cut short at its start, and a note says that the
-/// map changed while it was read.
+/// map changed while it was read. A dropped region takes back what it
+/// took from the path budget and is no longer counted among the long
+/// lines or the paths over the budget.
 pub fn read_maps(
     mut reader: impl std::io::BufRead,
     limits: MapsLimits,
 ) -> Result<MapsRead, MapsReadError> {
     use std::io::BufRead as _;
-    let mut regions = Vec::new();
+    let mut regions: Vec<MemoryRegion> = Vec::new();
+    // What each kept region took from the counts below, by position in
+    // `regions`: a dropped region gives it back.
+    let mut taken: Vec<Taken> = Vec::new();
     let mut long_lines = 0u64;
     let mut over_budget = 0u64;
     let mut path_bytes = 0u64;
@@ -205,14 +217,8 @@ pub fn read_maps(
         } else {
             parse_maps_line(text).map_err(|reason| error("maps", number, reason))?
         };
-        if let Backing::File(path) = &region.backing {
-            path_bytes = path_bytes.saturating_add(path.len() as u64);
-            if path_bytes > limits.path_bytes {
-                over_budget += 1;
-                region.backing = Backing::Named(PATH_LEFT_OUT.to_string());
-                region.deleted = false;
-            }
-        }
+        // What the line replaces gives back what it took first, so that
+        // the line is judged by the budget as it is then.
         if regions
             .last()
             .is_some_and(|last: &MemoryRegion| region.start < last.end)
@@ -225,17 +231,38 @@ pub fn read_maps(
                 .is_some_and(|last| last.start >= region.start)
             {
                 regions.pop();
+                if let Some(gone) = taken.pop() {
+                    path_bytes = path_bytes.saturating_sub(gone.path_bytes);
+                    long_lines -= u64::from(gone.long);
+                    over_budget -= u64::from(gone.over_budget);
+                }
             }
             if let Some(last) = regions.last_mut() {
                 last.end = last.end.min(region.start);
             }
         }
+        let mut took = Taken {
+            path_bytes: 0,
+            long,
+            over_budget: false,
+        };
+        if let Backing::File(path) = &region.backing {
+            took.path_bytes = path.len() as u64;
+            path_bytes = path_bytes.saturating_add(took.path_bytes);
+            if path_bytes > limits.path_bytes {
+                took.over_budget = true;
+                over_budget += 1;
+                region.backing = Backing::Named(PATH_LEFT_OUT.to_string());
+                region.deleted = false;
+            }
+        }
         regions.push(region);
+        taken.push(took);
     }
     let mut notes = Vec::new();
     if changed > 0 {
         notes.push(format!(
-            "the memory map changed while it was read: {changed} {} inside a mapping printed before; the later lines are kept, and the map may mix two moments",
+            "the memory map changed while it was read: {changed} {} before the end of a mapping printed before; the later lines are kept, and the map may mix two moments",
             if changed == 1 { "line begins" } else { "lines begin" }
         ));
     }
@@ -253,10 +280,10 @@ pub fn read_maps(
     }
     if cut {
         notes.push(format!(
-            "the memory map is longer than {} MiB or {} regions; only the first {} regions were read",
+            "the memory map is longer than {} MiB or {} regions; only the first {} lines were read",
             limits.total_bytes >> 20,
             limits.regions,
-            regions.len()
+            number - 1
         ));
     }
     Ok(MapsRead { regions, notes })

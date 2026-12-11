@@ -221,6 +221,34 @@ final class PaletteGoToTests: XCTestCase {
         XCTAssertNil(asked(String(repeating: "a", count: 1025)))
     }
 
+    /// The route reads white space before a number as `+`, so the palette
+    /// does too (issue 484).
+    func testSpaceBeforeANumberIsAnOffset() {
+        func asked(_ query: String) -> DamselGoToQuery? {
+            DamselCommandPalette.goToQuery(query)
+        }
+
+        XCTAssertEqual(asked("main 4"), DamselGoToQuery(expression: "main 4", hasOffset: true))
+        XCTAssertEqual(asked("  main 4  "), DamselGoToQuery(expression: "main 4", hasOffset: true))
+        XCTAssertEqual(asked("_main   0x10"), DamselGoToQuery(expression: "_main   0x10", hasOffset: true))
+        XCTAssertEqual(asked("_main 4096"), DamselGoToQuery(expression: "_main 4096", hasOffset: true))
+        XCTAssertEqual(asked("-[Foo bar] 4"), DamselGoToQuery(expression: "-[Foo bar] 4", hasOffset: true))
+        XCTAssertEqual(asked("a-b 4"), DamselGoToQuery(expression: "a-b 4", hasOffset: true))
+
+        // A word after the base is no offset, and `0x` alone is a number
+        // that is still being typed.
+        XCTAssertEqual(asked("main four"), DamselGoToQuery(expression: "main four", hasOffset: false))
+        XCTAssertEqual(asked("-[Foo bar]"), DamselGoToQuery(expression: "-[Foo bar]", hasOffset: false))
+        XCTAssertEqual(asked("operator+"), DamselGoToQuery(expression: "operator+", hasOffset: false))
+        XCTAssertEqual(asked("main 0x"), DamselGoToQuery(expression: "main 0x", hasOffset: false))
+
+        // Digits and spaces alone are still no query.
+        XCTAssertNil(asked("12"))
+        XCTAssertNil(asked("12 4"))
+        XCTAssertNil(asked("4096"))
+        XCTAssertNil(asked("100 200"))
+    }
+
     // MARK: - The row
 
     func testFoundRowShowsTheAddressTheFunctionAndTheSection() {
