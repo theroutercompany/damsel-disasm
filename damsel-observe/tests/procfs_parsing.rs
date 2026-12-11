@@ -478,10 +478,10 @@ mod bounded_maps {
 
     #[test]
     fn the_path_budget_comes_back_when_a_region_is_dropped() {
-        // Five paths of 200 bytes fill the budget of 1000. A line that
+        // Five paths of 180 bytes fill most of the budget of 1000. A line that
         // begins before all of them replaces them; the path after it
         // fits.
-        let path = format!("/work/{}", "x".repeat(194));
+        let path = format!("/work/{}", "x".repeat(174));
         let mut text = String::new();
         for index in 0..5u64 {
             text.push_str(&span_of(
@@ -501,8 +501,8 @@ mod bounded_maps {
     #[test]
     fn long_lines_and_paths_over_the_budget_that_were_dropped_are_not_counted() {
         let long = format!("/work/{}", "d/".repeat(5000));
-        let path = format!("/work/{}", "x".repeat(194));
-        // A long line and six paths of 200 bytes, one of them over the
+        let path = format!("/work/{}", "x".repeat(174));
+        // A long line and six paths of 180 bytes, one of them over the
         // budget of 1000, all replaced by the line that begins before
         // them.
         let mut text = span_of(0x5000, 0x6000, &long);
