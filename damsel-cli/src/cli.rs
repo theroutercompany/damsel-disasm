@@ -140,9 +140,17 @@ pub fn main() {
         pretty: cli.pretty,
     };
 
+    // A long-running server has no end of run to flush at.
+    output::set_json_stderr(
+        output_settings.format == output::OutputFormat::Json
+            && !matches!(cli.command, Command::Ui { .. } | Command::Serve { .. }),
+    );
     match run(cli, output_settings) {
-        Ok(CliRunOutcome::Success) => {}
-        Ok(CliRunOutcome::DoctorCheckFailed) => std::process::exit(2),
+        Ok(CliRunOutcome::Success) => output::flush_load_diagnostics(&output_settings),
+        Ok(CliRunOutcome::DoctorCheckFailed) => {
+            output::flush_load_diagnostics(&output_settings);
+            std::process::exit(2)
+        }
         Err(error) => {
             output::print_error(
                 output::ErrorResponse {

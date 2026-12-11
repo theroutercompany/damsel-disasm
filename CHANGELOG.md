@@ -312,9 +312,18 @@ GitHub prerelease conventions:
   `LoadDiagnostic` with a table and a message). Before, the whole load
   failed. Malformed headers, load commands, segments and symbol tables are
   still load errors. `info` prints a `diagnostics:` section when there is
-  one and has an always-present `diagnostics` array in its JSON; every other
-  command that loads a file prints `warning: <table>: <message>` on stderr.
-  The `peek` string reader no longer refuses a file for these tables.
+  one and has an always-present `diagnostics` array in its JSON. Every other
+  command that loads a file prints `warning: <table>: <message>` on stderr;
+  with `--format json` stderr stays one JSON value instead: the diagnostics
+  are in a `diagnostics` array of the error envelope when the command fails,
+  and in a `load_diagnostics` envelope when it succeeds. `batch` adds a
+  `diagnostics` array to the result line of a target that skipped a table.
+  A fault in the imports of the symbol table (the undefined range of the
+  dysymtab or a library ordinal) is its own table, `imports`. The web UI
+  server still does not report them. The `peek` string reader no longer
+  refuses a file for these tables.
+- A `nundefsym` or `nindirectsyms` far past the symbol table no longer keeps
+  the Mach-O loader busy: the walk ends at the end of the symbol table.
 - The server builds the lookup tables of a Mach-O image (its symbols,
   imports and stubs) once for each image it holds, on the first request
   that disassembles a function, and not on every request. The tables are

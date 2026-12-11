@@ -90,10 +90,18 @@ fn info_text_has_a_diagnostics_section_only_when_there_is_one() {
 fn another_loading_command_reports_the_skipped_table_on_stderr() {
     let dir = tempfile_dir("stderr");
     let path = with_broken_bind_stream(&dir);
+    // Text mode: a plain warning line. JSON mode: one JSON value, so a
+    // reader that parses the whole of stderr still can.
     for command in ["sections", "symbols", "dyld"] {
-        let (_, err) = run(&["--format", "json", command, path.to_str().unwrap()]);
+        let (_, err) = run(&[command, path.to_str().unwrap()]);
         assert!(
             err.contains("warning: bind:"),
+            "{command}: stderr was {err:?}"
+        );
+        let (_, err) = run(&["--format", "json", command, path.to_str().unwrap()]);
+        let json: Value = serde_json::from_str(err.trim()).expect("one JSON value");
+        assert_eq!(
+            json["data"]["diagnostics"][0]["table"], "bind",
             "{command}: stderr was {err:?}"
         );
     }

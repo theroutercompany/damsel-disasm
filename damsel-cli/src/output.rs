@@ -399,6 +399,58 @@ impl DoctorReport {
     }
 }
 
+/// Load diagnostics of a run in `--format json`. Plain `warning:` lines
+/// would break a reader that parses the whole of stderr as JSON, so the run
+/// collects them: a failure carries them in its error envelope, and a
+/// success writes them as one `load_diagnostics` envelope when it ends.
+static JSON_LOAD_DIAGNOSTICS: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+static JSON_STDERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_json_stderr(on: bool) {
+    JSON_STDERR.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Tells the user which optional tables of a loaded file were skipped: a
+/// `warning:` line at once in text mode, collected for the end of the run in
+/// JSON mode.
+pub(crate) fn report_load_diagnostics(diagnostics: &[damsel_core::LoadDiagnostic]) {
+    if JSON_STDERR.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut pending = JSON_LOAD_DIAGNOSTICS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.extend(
+            diagnostics
+                .iter()
+                .map(|d| (d.table.as_str().to_string(), d.message.clone())),
+        );
+    } else {
+        for diagnostic in diagnostics {
+            eprintln!("warning: {}: {}", diagnostic.table, diagnostic.message);
+        }
+    }
+}
+
+fn take_json_load_diagnostics() -> Vec<(String, String)> {
+    std::mem::take(
+        &mut *JSON_LOAD_DIAGNOSTICS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
+}
+
+/// At the end of a successful run: the collected load diagnostics, as one
+/// JSON envelope on stderr. Nothing is written when there are none.
+pub(crate) fn flush_load_diagnostics(output: &OutputSettings) {
+    let pending = take_json_load_diagnostics();
+    if output.format == OutputFormat::Json && !pending.is_empty() {
+        let dto = LoadDiagnosticsJsonDto {
+            diagnostics: &pending,
+        };
+        emit_json_response_to_stderr("load_diagnostics", &dto, output);
+    }
+}
+
 pub(crate) fn print_error(error: ErrorResponse, output: &OutputSettings) {
     match output.format {
         OutputFormat::Text => {
@@ -409,7 +461,11 @@ pub(crate) fn print_error(error: ErrorResponse, output: &OutputSettings) {
             }
         }
         OutputFormat::Json => {
-            let dto = ErrorJsonDto { error: &error };
+            let pending = take_json_load_diagnostics();
+            let dto = ErrorJsonDto {
+                error: &error,
+                diagnostics: &pending,
+            };
             emit_json_response_to_stderr("error", &dto, output);
         }
     }
@@ -518,7 +574,12 @@ impl Drop for ExactIntegers {
 }
 
 pub(crate) fn render_error_json(error: &ErrorResponse, pretty: bool) -> String {
-    ErrorJsonDto { error }.to_json_value().render(pretty)
+    ErrorJsonDto {
+        error,
+        diagnostics: &[],
+    }
+    .to_json_value()
+    .render(pretty)
 }
 
 pub(crate) fn print_doctor(
@@ -6521,12 +6582,42 @@ fn target_use_json(entry: &damsel_core::DisassemblyTargetUse) -> JsonValue {
 
 struct ErrorJsonDto<'a> {
     error: &'a ErrorResponse,
+    /// Load diagnostics of the run, `(table, message)`; the key is left out
+    /// when there are none.
+    diagnostics: &'a [(String, String)],
+}
+
+fn load_diagnostics_json(diagnostics: &[(String, String)]) -> JsonValue {
+    JsonValue::Array(
+        diagnostics
+            .iter()
+            .map(|(table, message)| {
+                JsonValue::Object(vec![
+                    ("table".to_string(), JsonValue::String(table.clone())),
+                    ("message".to_string(), JsonValue::String(message.clone())),
+                ])
+            })
+            .collect(),
+    )
+}
+
+struct LoadDiagnosticsJsonDto<'a> {
+    diagnostics: &'a [(String, String)],
+}
+
+impl JsonDto for LoadDiagnosticsJsonDto<'_> {
+    fn to_json_value(&self) -> JsonValue {
+        JsonValue::Object(vec![(
+            "diagnostics".to_string(),
+            load_diagnostics_json(self.diagnostics),
+        )])
+    }
 }
 
 impl JsonDto for ErrorJsonDto<'_> {
     fn to_json_value(&self) -> JsonValue {
         let error = self.error;
-        JsonValue::Object(vec![
+        let mut fields = vec![
             (
                 "code".to_string(),
                 JsonValue::String(error.code.to_string()),
@@ -6543,7 +6634,14 @@ impl JsonDto for ErrorJsonDto<'_> {
                     .map(|value| JsonValue::String(value.to_string()))
                     .unwrap_or(JsonValue::Null),
             ),
-        ])
+        ];
+        if !self.diagnostics.is_empty() {
+            fields.push((
+                "diagnostics".to_string(),
+                load_diagnostics_json(self.diagnostics),
+            ));
+        }
+        JsonValue::Object(fields)
     }
 }
 

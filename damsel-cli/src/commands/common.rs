@@ -827,10 +827,11 @@ pub(crate) fn load_image_quiet(path: PathBuf) -> Result<BinaryImage, CliRunError
     load(path).map_err(map_macho_error)
 }
 
+/// Says which optional tables of the image were skipped. Text mode prints a
+/// `warning:` line; JSON mode keeps stderr one JSON value (see
+/// [`output::report_load_diagnostics`]).
 pub(crate) fn warn_load_diagnostics(image: &BinaryImage) {
-    for diagnostic in image.diagnostics() {
-        eprintln!("warning: {}: {}", diagnostic.table, diagnostic.message);
-    }
+    output::report_load_diagnostics(image.diagnostics());
 }
 
 pub(crate) fn map_cache_error(error: damsel_macho::MachoError) -> CliRunError {

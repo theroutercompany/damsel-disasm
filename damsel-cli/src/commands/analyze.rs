@@ -554,6 +554,7 @@ fn run_batch_target(
             serde_json::json!({"input": line_of(path), "status": "error", "error": error.to_string()}),
         );
     }
+    let mut diagnostics: Vec<serde_json::Value> = Vec::new();
     let outcome = if is_elf {
         match damsel_elf::load(path) {
             Ok(image) => {
@@ -566,6 +567,14 @@ fn run_batch_target(
     } else {
         match damsel_macho::load(path) {
             Ok(image) => {
+                diagnostics = image
+                    .diagnostics()
+                    .iter()
+                    .map(|d| {
+                        serde_json::json!({"table": d.table.as_str(), "message": d.message})
+                    })
+                    .collect();
+                crate::commands::common::warn_load_diagnostics(&image);
                 damsel_macho::ingest_binary_image(&mut store, &image, env!("CARGO_PKG_VERSION"))
                     .map(|o| (o.source_id, o.fact_count))
                     .map_err(|e| e.to_string())
@@ -589,14 +598,22 @@ fn run_batch_target(
     };
 
     match outcome {
-        Ok((_source_id, fact_count)) => Ok(serde_json::json!({
-            "input": line_of(path),
-            "status": "ok",
-            "project": project_dir.display().to_string(),
-            "target": name,
-            "format": if is_elf { "elf" } else { "macho" },
-            "facts": fact_count,
-        })),
+        Ok((_source_id, fact_count)) => {
+            let mut entry = serde_json::json!({
+                "input": line_of(path),
+                "status": "ok",
+                "project": project_dir.display().to_string(),
+                "target": name,
+                "format": if is_elf { "elf" } else { "macho" },
+                "facts": fact_count,
+            });
+            // The tables the loader skipped, so a result line does not
+            // look cleaner than the file was.
+            if !diagnostics.is_empty() {
+                entry["diagnostics"] = serde_json::Value::Array(diagnostics);
+            }
+            Ok(entry)
+        }
         Err(error) => Err(serde_json::json!({
             "input": line_of(path),
             "status": "error",
