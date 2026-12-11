@@ -212,7 +212,7 @@ fn keep_refuses_a_directory_that_others_can_write() {
     if !strace_present() {
         return;
     }
-    for mode in [0o777, 0o770, 0o707, 0o1777] {
+    for mode in [0o777, 0o707, 0o772, 0o1777] {
         let work = work_dir("keep-open");
         let logs = work.join("logs");
         std::fs::create_dir(&logs).expect("logs");
@@ -312,7 +312,8 @@ fn a_file_in_a_directory_named_like_a_memfd_is_a_file() {
         "taken for a memfd: {frame:#}"
     );
     let backings = report["backings"].to_string();
-    assert!(!backings.contains("memfd"), "{backings}");
+    assert!(backings.contains(r#""kind":"file""#), "{backings}");
+    assert!(!backings.contains(r#""kind":"memfd""#), "{backings}");
     // A real memfd is shown with (deleted), and stays in memory only.
     let report = log_with_frame(&dir, "3</memfd:stage2>(deleted)", "/memfd:stage2 (deleted)");
     let frame = &report["events"][0]["frames"][0];
@@ -436,4 +437,41 @@ fn the_help_says_what_happens_at_a_mount_that_does_not_answer_and_at_the_limits(
     ] {
         assert!(help.contains(wanted), "help lacks `{wanted}`");
     }
+}
+
+#[test]
+fn saved_logs_from_a_libdw_strace_are_read_and_named_as_such() {
+    let prefix = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../damsel-observe/tests/fixtures/strace-6.8/libdw/t");
+    let output = damsel()
+        .args([
+            "observe",
+            "trace",
+            "--format",
+            "json",
+            "--unwinder",
+            "libdw",
+            "--import",
+        ])
+        .arg(&prefix)
+        .output()
+        .expect("run damsel-cli");
+    assert!(output.status.success(), "{}", shown(&output));
+    let report: Value = serde_json::from_slice(&output.stdout).expect("JSON on stdout");
+    assert_eq!(report["run"]["unwinder"], "libdw", "{}", report["run"]);
+    assert!(
+        report["notes"]
+            .to_string()
+            .contains("unwinds stacks with libdw"),
+        "{}",
+        report["notes"]
+    );
+    // The line libdw ends a stack with is not a line that was not understood.
+    assert_eq!(report["unknown_lines"], 0, "{}", report["notes"]);
+    // Only for saved logs.
+    let refused = damsel()
+        .args(["observe", "trace", "--unwinder", "libdw", "--", "/bin/true"])
+        .output()
+        .expect("run damsel-cli");
+    assert_eq!(refused.status.code(), Some(2), "{}", shown(&refused));
 }

@@ -78,6 +78,146 @@ impl Drop for LogDir {
     }
 }
 
+/// Signals to this command while a program runs under strace.
+///
+/// strace, when it runs a program, ignores SIGINT, SIGTERM and SIGHUP:
+/// they are for the program, which ends and takes strace with it. A
+/// signal that reaches this command alone (`kill`, not the terminal)
+/// would end it at once with the default action and leave the directory
+/// of the logs behind. So this command takes the signal, passes it to
+/// the program (the processes strace started), waits for strace to end,
+/// and removes the directory.
+#[cfg(unix)]
+mod interrupt {
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+    static SIGNALLED: AtomicBool = AtomicBool::new(false);
+    /// A signal sent by a process, to pass on; 0 for none.
+    static PENDING: AtomicI32 = AtomicI32::new(0);
+    /// Whether strace runs.
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn on_signal(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+        let before = SIGNALLED.swap(true, Ordering::SeqCst);
+        // SAFETY: the kernel gives a valid `info`.
+        let from_a_process = !info.is_null() && unsafe { (*info).si_code } <= 0;
+        if RUNNING.load(Ordering::SeqCst) {
+            // The terminal sends its signal to the program as well; only
+            // one that a process sent is passed on.
+            if from_a_process {
+                PENDING.store(signal, Ordering::SeqCst);
+            }
+        } else if before {
+            // A second signal while no strace runs: this command is slow
+            // or stuck (a mount that does not answer), so it ends the way
+            // it would have.
+            // SAFETY: `signal` and `raise` are async-signal-safe.
+            unsafe {
+                libc::signal(signal, libc::SIG_DFL);
+                libc::raise(signal);
+            }
+        }
+    }
+
+    pub(super) fn install() {
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: a zeroed `sigaction` with a handler, no flags
+            // that need more, and a handler that uses atomics only.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = on_signal as *const () as usize;
+                action.sa_flags = libc::SA_SIGINFO;
+                libc::sigemptyset(&mut action.sa_mask);
+                libc::sigaction(signal, &action, std::ptr::null_mut());
+            }
+        }
+    }
+
+    pub(super) fn set_running(running: bool) {
+        RUNNING.store(running, Ordering::SeqCst);
+    }
+
+    pub(super) fn happened() -> bool {
+        SIGNALLED.load(Ordering::SeqCst)
+    }
+
+    /// Pass a signal that a process sent to this command on to the
+    /// program: the processes `strace` started. When there are none to
+    /// be found, strace itself ends (the program is then left running,
+    /// as strace leaves it).
+    pub(super) fn pass_on(strace: u32) {
+        let signal = PENDING.swap(0, Ordering::SeqCst);
+        if signal == 0 {
+            return;
+        }
+        let mut passed = false;
+        // At most this many threads of strace and children of each.
+        if let Ok(tasks) = std::fs::read_dir(format!("/proc/{strace}/task")) {
+            for task in tasks.flatten().take(64) {
+                let Ok(children) = std::fs::read_to_string(task.path().join("children")) else {
+                    continue;
+                };
+                for child in children
+                    .split_whitespace()
+                    .take(64)
+                    .filter_map(|pid| pid.parse::<i32>().ok())
+                {
+                    // SAFETY: a signal to a child of the process this
+                    // command started.
+                    passed |= unsafe { libc::kill(child, signal) } == 0;
+                }
+            }
+        }
+        if !passed {
+            // SAFETY: a signal to the process this command started.
+            unsafe {
+                libc::kill(strace as i32, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod interrupt {
+    pub(super) fn install() {}
+    pub(super) fn set_running(_: bool) {}
+    pub(super) fn pass_on(_: u32) {}
+    pub(super) fn happened() -> bool {
+        false
+    }
+}
+
+/// The error of a run that a signal ended; the directory of the logs
+/// goes with the value that holds it.
+fn interrupted(dir: &LogDir) -> CliRunError {
+    CliRunError::command(
+        "interrupted",
+        if dir.keep {
+            format!(
+                "interrupted; the logs written so far are in {}",
+                dir.path.display()
+            )
+        } else {
+            "interrupted; the logs of the run were removed".to_string()
+        },
+    )
+}
+
+/// Whether strace takes the `-o` name `name` as a command to run: a
+/// name that begins with `|` or `!`.
+fn names_a_command(name: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        matches!(name.as_os_str().as_bytes().first(), Some(b'|' | b'!'))
+    }
+    #[cfg(not(unix))]
+    {
+        name.to_str()
+            .is_some_and(|name| name.starts_with('|') || name.starts_with('!'))
+    }
+}
+
 fn log_dir(keep: Option<&Path>) -> Result<LogDir, CliRunError> {
     #[cfg(unix)]
     use std::os::unix::fs::DirBuilderExt;
@@ -85,12 +225,33 @@ fn log_dir(keep: Option<&Path>) -> Result<LogDir, CliRunError> {
     #[cfg(unix)]
     builder.mode(0o700);
     if let Some(keep) = keep {
-        builder.recursive(true).create(keep).map_err(|error| {
-            CliRunError::command(
-                "trace_unwritable",
-                format!("cannot create {}: {error}", keep.display()),
-            )
-        })?;
+        let unwritable = |detail: String| CliRunError::command("trace_unwritable", detail);
+        // strace reads a name that begins with `|` or `!` as a command,
+        // and `-o` gets this name with `/trace` after it.
+        if names_a_command(keep) {
+            return Err(unwritable(format!(
+                "{}: a name that begins with `|` or `!` is a command to strace; write ./ before it",
+                keep.display()
+            )));
+        }
+        builder
+            .recursive(true)
+            .create(keep)
+            .map_err(|error| unwritable(format!("cannot create {}: {error}", keep.display())))?;
+        // The logs are written where this path leads now, by its whole
+        // name: no link or `..` in it is looked at again.
+        let keep = keep
+            .canonicalize()
+            .map_err(|error| unwritable(format!("cannot look up {}: {error}", keep.display())))?;
+        let keep = keep.as_path();
+        // Others who can write in the directory can add logs, which are
+        // read as threads of this run.
+        if !super::observe::trusted_dir(keep, KernelSettings::read().effective_uid) {
+            return Err(unwritable(format!(
+                "{}: others can write in this directory or in one it is in, or it is not yours; name a directory only you can write",
+                keep.display()
+            )));
+        }
         // Logs of an earlier run would be read as threads of this one.
         if thread_logs(&keep.join("trace")).is_ok() {
             return Err(CliRunError::command(
@@ -145,6 +306,7 @@ fn run_strace(
     let dir = log_dir(keep)?;
     let prefix = dir.path.join("trace");
     let arguments = strace_arguments(&prefix, set.as_deref(), stacks, program);
+    interrupt::install();
 
     let mut command = std::process::Command::new("strace");
     command.args(&arguments);
@@ -159,12 +321,40 @@ fn run_strace(
             }
         }
     }
-    let status = command.status().map_err(|error| {
+    let mut child = command.spawn().map_err(|error| {
         map_trace_error(TraceError::ToolFailed {
             tool: "strace",
             message: error.to_string(),
         })
     })?;
+    let strace_id = child.id();
+    interrupt::set_running(true);
+    // The wait is in a thread so that this one can pass signals on while
+    // it goes on, and learns of the end of strace at once.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let _ = sender.send(child.wait());
+    });
+    let waited = loop {
+        match receiver.recv_timeout(std::time::Duration::from_millis(20)) {
+            Ok(waited) => break waited,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => interrupt::pass_on(strace_id),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                break Err(std::io::Error::other("the wait for strace ended early"));
+            }
+        }
+    };
+    let _ = waiter.join();
+    interrupt::set_running(false);
+    let status = waited.map_err(|error| {
+        map_trace_error(TraceError::ToolFailed {
+            tool: "strace",
+            message: error.to_string(),
+        })
+    })?;
+    if interrupt::happened() {
+        return Err(interrupted(&dir));
+    }
     let log = read_logs(&prefix, ParseLimits::default()).map_err(|error| match error {
         TraceError::NoLogs { .. } => CliRunError::command(
             "tool_failed",
@@ -177,6 +367,9 @@ fn run_strace(
         ),
         other => map_trace_error(other),
     })?;
+    if interrupt::happened() {
+        return Err(interrupted(&dir));
+    }
     let info = RunInfo {
         mode: "run",
         tool: "strace",
@@ -193,6 +386,10 @@ fn run_strace(
         exit_status: status.code(),
         logs: dir.keep.then(|| dir.path.display().to_string()),
     };
+    let mut log = log;
+    if info.unwinder == Some("libdw") {
+        log.frame_addresses = damsel_observe::strace::FrameAddresses::StaticAddress;
+    }
     Ok((log, info, dir))
 }
 
@@ -522,6 +719,8 @@ pub(crate) struct TraceRequest<'a> {
     pub(crate) keep: Option<&'a Path>,
     /// The size of a page where imported logs were recorded.
     pub(crate) page_size: Option<u64>,
+    /// What the saved logs were unwound with: `libunwind` or `libdw`.
+    pub(crate) unwinder: Option<&'a str>,
     pub(crate) timeline: usize,
 }
 
@@ -539,6 +738,14 @@ pub(crate) fn handle_trace(
             // A log does not say how large a page was where it was
             // recorded.
             log.page_size = request.page_size;
+            let unwinder = match request.unwinder {
+                Some("libdw") => Some("libdw"),
+                Some(_) => Some("libunwind"),
+                None => None,
+            };
+            if unwinder == Some("libdw") {
+                log.frame_addresses = damsel_observe::strace::FrameAddresses::StaticAddress;
+            }
             let info = RunInfo {
                 mode: "import",
                 tool: "strace",
@@ -546,7 +753,7 @@ pub(crate) fn handle_trace(
                 program: Vec::new(),
                 syscalls: None,
                 stacks: log.events.iter().any(|event| !event.frames.is_empty()),
-                unwinder: None,
+                unwinder,
                 exit_status: None,
                 logs: Some(path.display().to_string()),
             };
@@ -566,7 +773,17 @@ pub(crate) fn handle_trace(
         }
     };
     let mut report = damsel_observe::trace_report(log).map_err(map_trace_error)?;
+    if let Some(dir) = &_dir
+        && interrupt::happened()
+    {
+        return Err(interrupted(dir));
+    }
     let notes = add_trace_project_names(&mut report, request.projects)?;
+    if let Some(dir) = &_dir
+        && interrupt::happened()
+    {
+        return Err(interrupted(dir));
+    }
     report.notes.extend(notes);
     if info.mode == "run" && !info.stacks {
         report.notes.push(
@@ -595,7 +812,7 @@ pub(crate) fn handle_trace(
     }
     if info.unwinder == Some("libdw") {
         report.notes.push(
-            "this strace unwinds stacks with libdw; the placing of frames was checked against libunwind builds only, so check a frame against the file before relying on its address".to_string(),
+            "this strace unwinds stacks with libdw: the number after a frame is taken as an address in its file, and libdw gives the address of the call, one byte before the place the call returns to; the placing was checked on strace 6.8".to_string(),
         );
     }
 
