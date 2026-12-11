@@ -875,15 +875,25 @@ fn pages(start: u64, length: u64, page: u64) -> Option<(u64, u64)> {
 }
 
 /// The descriptor argument of `mmap` as `-yy` printed it:
-/// `3</usr/lib/libc.so.6>`, `3</memfd:stage2>(deleted)`, `-1`.
+/// `3</usr/lib/libc.so.6>`, `3</memfd:stage2>(deleted)` (before strace 5.19
+/// `3</memfd:stage2 (deleted)>`), `-1`.
 fn descriptor_backing(argument: &str) -> Option<MemoryBacking> {
     let open = argument.find('<')?;
     let close = argument.rfind('>')?;
     if close <= open {
         return None;
     }
-    let path = unescape(&argument[open + 1..close]);
-    let deleted = argument[close + 1..].trim_start().starts_with("(deleted)");
+    let mut path = unescape(&argument[open + 1..close]);
+    let mut deleted = argument[close + 1..].trim_start().starts_with("(deleted)");
+    // strace before 5.19 prints the mark inside the brackets:
+    // `3</memfd:stage2 (deleted)>`.
+    if !deleted
+        && path.starts_with("/memfd:")
+        && let Some(bare) = path.strip_suffix(" (deleted)")
+    {
+        path = bare.to_string();
+        deleted = true;
+    }
     // A memfd is always shown as deleted; a file that is not is a file, in a
     // directory that may be named `/memfd:...`.
     Some(
