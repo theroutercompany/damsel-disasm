@@ -151,6 +151,11 @@ struct Range {
     backing: u32,
     /// The pages were writable at some time since they were mapped.
     were_writable: bool,
+    /// A `mmap` with write, or a `mprotect` that returned 0 with write,
+    /// made the pages writable: the kernel let the file be written
+    /// through them. A refused call sets `were_writable` (it may have
+    /// changed them) and not this.
+    ever_written: bool,
     /// Event that mapped the range, when it was traced.
     mapped_by: Option<u32>,
     /// The memory the pages are of, for a mapping of a file or a shared
@@ -176,6 +181,7 @@ impl Range {
         self.protection == other.protection
             && self.backing == other.backing
             && self.were_writable == other.were_writable
+            && self.ever_written == other.ever_written
             && self.shared == other.shared
             && self.private == other.private
     }
@@ -1178,12 +1184,15 @@ fn descriptor_backing(argument: &str) -> Option<MemoryBacking> {
 /// default size of huge pages for the base page of the kernel (2 MiB
 /// for 4 KiB pages, 32 MiB for 16 KiB, 512 MiB for 64 KiB: the
 /// sizes of x86_64 and arm64; other defaults are set by the kernel
-/// command line and not in a log).
-fn huge_page_size(flags: &str, page: u64) -> Option<u64> {
+/// command line and not in a log). `None` when the size is not one a
+/// kernel returns from (an operand that is not 1 to 63, below a page,
+/// above 16 GiB): the call is then not followed.
+fn huge_page_size(flags: &str, page: u64) -> Option<Option<u64>> {
     const MAP_HUGETLB: u64 = 0x4_0000;
     const MAP_HUGE_SHIFT: u32 = 26;
     let mut huge = false;
     let mut size = None;
+    let mut understood = true;
     for flag in flags.split('|') {
         let flag = flag.trim();
         if flag == "MAP_HUGETLB" {
@@ -1195,6 +1204,7 @@ fn huge_page_size(flags: &str, page: u64) -> Option<u64> {
                 .ok()
                 .filter(|shift| (1..=63).contains(shift))
                 .and_then(|shift| 1u64.checked_shl(shift));
+            understood &= size.is_some();
         } else if flag.starts_with(|character: char| character.is_ascii_digit())
             && let Some(bits) = number(flag)
         {
@@ -1205,17 +1215,25 @@ fn huge_page_size(flags: &str, page: u64) -> Option<u64> {
             }
         }
     }
-    huge.then(|| {
-        size.filter(|size| size.is_power_of_two() && *size >= page)
-            .unwrap_or(if page <= 4096 {
-                2 << 20
-            } else if page <= 16384 {
-                32 << 20
-            } else {
-                512 << 20
-            })
-    })
+    if !huge {
+        return Some(None);
+    }
+    // A size below a page or above the largest any kernel has (16 GiB)
+    // is not one a kernel returns from: the call is not followed.
+    if size.is_some_and(|size| !(page..=MAX_HUGE_PAGE).contains(&size)) || !understood {
+        return None;
+    }
+    Some(Some(size.unwrap_or(if page <= 4096 {
+        2 << 20
+    } else if page <= 16384 {
+        32 << 20
+    } else {
+        512 << 20
+    })))
 }
+
+/// The largest huge page of any kernel (`34<<MAP_HUGE_SHIFT`, 16 GiB).
+const MAX_HUGE_PAGE: u64 = 16 << 30;
 
 /// What a `mmap` that returned maps: its pages, their protection and
 /// what stands behind them.
@@ -1237,7 +1255,7 @@ fn mapping(
             .unwrap_or(MemoryBacking::Unknown)
     };
     // Huge pages are mapped whole: a call for 4,096 bytes maps one.
-    if let Some(huge) = huge_page_size(flags, page) {
+    if let Some(huge) = huge_page_size(flags, page)? {
         length = round_up(length, huge)?;
     }
     let (first, end) = pages(start, length, page)?;
@@ -1823,6 +1841,7 @@ impl Replay {
                         protection,
                         backing,
                         were_writable: protection.write,
+                        ever_written: protection.write,
                         mapped_by: by,
                         shared: memory,
                         offset,
@@ -1866,46 +1885,57 @@ impl Replay {
                 if protection.execute && protection.write {
                     kinds.push(AlarmKind::WritableAndExecutable);
                 }
-                // A call refused with `EACCES` for a write was refused
-                // at a shared mapping of a file that was not opened for
-                // writing, and the call goes over the areas in order:
-                // the areas before that one are changed, that one and
-                // those after it are as they were. The last range that
-                // can have been the one refused at is the place from
-                // where nothing is known to have changed. Without one
-                // (a file mapping the log does not show as shared), the
-                // first mapping of a file stands for it.
-                let refused_from = (failed == Some("EACCES") && protection.write)
-                    .then(|| {
-                        let backed = |range: &Range| {
-                            matches!(
-                                self.backings.get(range.backing as usize),
-                                Some(
-                                    MemoryBacking::File(_)
-                                        | MemoryBacking::DeletedFile(_)
-                                        | MemoryBacking::Memfd(_)
-                                )
-                            )
-                        };
-                        let ranges = &self.spaces[space_index].ranges;
-                        keys.iter()
-                            .copied()
-                            .rev()
-                            .find(|key| {
+                // A call refused with `EACCES` for a write (without
+                // execute) was refused at a shared mapping of a file
+                // that was not opened for writing, and the call goes
+                // over the areas in order: the areas before that one
+                // are changed, that one and those after it are as they
+                // were. The last range that can have been the one
+                // refused at (shared, of a file or a memory file, never
+                // made writable by a call that succeeded) is the place
+                // from where nothing is known to have changed. Pages no
+                // traced call mapped, or a range with something behind
+                // it the replay does not know, can be the place too:
+                // then every range may have changed. With execute in
+                // the request the kernel also refuses at private
+                // mappings (a file on a `noexec` mount, a security
+                // module), which are not candidates: the same.
+                let refused_from =
+                    (failed == Some("EACCES") && protection.write && !protection.execute)
+                        .then(|| {
+                            let ranges = &self.spaces[space_index].ranges;
+                            let mut cursor = first;
+                            let mut hole = false;
+                            for key in &keys {
+                                if let Some(range) = ranges.get(key) {
+                                    hole |= *key > cursor
+                                        || matches!(
+                                            self.backings.get(range.backing as usize),
+                                            Some(MemoryBacking::Unknown) | None
+                                        );
+                                    cursor = range.end;
+                                }
+                            }
+                            if hole || cursor < end {
+                                return None;
+                            }
+                            keys.iter().copied().rev().find(|key| {
                                 ranges.get(key).is_some_and(|range| {
                                     range.shared.is_some()
                                         && !range.private
-                                        && !range.were_writable
-                                        && backed(range)
+                                        && !range.ever_written
+                                        && matches!(
+                                            self.backings.get(range.backing as usize),
+                                            Some(
+                                                MemoryBacking::File(_)
+                                                    | MemoryBacking::DeletedFile(_)
+                                                    | MemoryBacking::Memfd(_)
+                                            )
+                                        )
                                 })
                             })
-                            .or_else(|| {
-                                keys.iter()
-                                    .copied()
-                                    .find(|key| ranges.get(key).is_some_and(backed))
-                            })
-                    })
-                    .flatten();
+                        })
+                        .flatten();
                 // One pass over the ranges the call covers: what they
                 // were, and the pages between them that no traced call
                 // mapped.
@@ -1974,6 +2004,7 @@ impl Replay {
                                 range.protection = protection;
                             }
                             range.were_writable |= protection.write;
+                            range.ever_written |= protection.write && failed.is_none();
                         });
                     }
                     no_file |= self.without_file(range.backing);
@@ -2024,6 +2055,7 @@ impl Replay {
                                 protection,
                                 backing,
                                 were_writable: protection.write,
+                                ever_written: protection.write,
                                 mapped_by: None,
                                 shared: None,
                                 offset: 0,
@@ -2328,6 +2360,7 @@ impl Replay {
                             protection,
                             backing: heap,
                             were_writable: true,
+                            ever_written: true,
                             mapped_by,
                             shared: None,
                             offset: 0,
@@ -2509,6 +2542,16 @@ fn check_name(
 /// Turn a parsed log into a report: memory replayed, alarms raised,
 /// frames placed in their files, files and endpoints listed.
 pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> TraceReport {
+    build_report(log, loader, MAX_LIVE_RANGES)
+}
+
+/// [`build_trace_report`] with the runs of pages of shared memory the
+/// replay may hold set (a test gives a small one).
+fn build_report(
+    log: StraceLog,
+    loader: &mut dyn TraceFileLoader,
+    runs_limit: usize,
+) -> TraceReport {
     let StraceLog {
         events,
         unknown_lines,
@@ -2541,6 +2584,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
     let mut names_left_out = 0usize;
 
     let mut replay = Replay::new(bytes);
+    replay.budget.meter.runs_left = runs_limit;
     replay.page = page_size;
     let mut alarms = Vec::new();
     let mut loaded: HashMap<Arc<str>, Loaded> = HashMap::new();
@@ -3458,6 +3502,57 @@ mod replay_pins {
         let mut meter = work_meter(1);
         assert!(!held.meets(&other, 0, 40, &mut meter));
         assert_eq!(meter.work_left, 0);
+    }
+
+    #[test]
+    fn a_report_says_when_sets_of_pages_of_shared_memory_went_past_the_runs_held() {
+        struct NoFiles;
+        impl TraceFileLoader for NoFiles {
+            fn load(&mut self, path: &str) -> TraceFile {
+                TraceFile {
+                    state: "deleted",
+                    detail: Some(format!("{path} is not there any more")),
+                    image: None,
+                    changed_us: None,
+                }
+            }
+        }
+        // One file mapped shared and writable at every other page: each
+        // is a run of pages written. Two runs may be held.
+        let mut text = String::new();
+        for page in 0..6u64 {
+            text.push_str(&format!(
+                "1.0000{page:02} mmap({:#x}, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 3</work/f.bin>, {:#x}) = {:#x}\n",
+                A + page * 0x10_0000,
+                page * 2 * PAGE_BYTES,
+                A + page * 0x10_0000,
+            ));
+        }
+        let log = |text: &str| {
+            let mut reader =
+                crate::strace::StraceReader::new(crate::strace::ParseLimits::default());
+            reader
+                .read_thread_log(Some(100), text.as_bytes())
+                .expect("log");
+            reader.finish()
+        };
+        let note = |report: &TraceReport| {
+            report
+                .notes
+                .iter()
+                .find(|note| note.contains("sets of pages of shared memory went past"))
+                .cloned()
+        };
+        let report = build_report(log(&text), &mut NoFiles, 2);
+        let text_of_note = note(&report).expect("a note");
+        assert!(
+            text_of_note.starts_with("3 sets of pages"),
+            "{text_of_note}"
+        );
+        assert!(text_of_note.contains("`shared_history`"), "{text_of_note}");
+        // With room for the runs there is no note.
+        let report = build_report(log(&text), &mut NoFiles, 100);
+        assert_eq!(note(&report), None);
     }
 
     #[test]
