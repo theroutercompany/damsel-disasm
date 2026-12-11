@@ -695,16 +695,40 @@ fn open_by_path_refuses_a_file_that_cannot_be_read() {
     let scratch = Scratch::new("unreadable");
     let file = scratch.copy_fixture("semantic-switch");
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).expect("chmod");
-    // The superuser reads it anyway: there is nothing to refuse then.
-    if std::fs::File::open(&file).is_ok() {
-        return;
-    }
+    let file = if std::fs::File::open(&file).is_err() {
+        file
+    } else {
+        // The superuser reads a mode-000 file anyway. A write-only sysfs
+        // attribute is a regular file that nobody opens for reading.
+        root_unreadable_file()
+    };
+    assert!(
+        std::fs::File::open(&file).is_err(),
+        "{} can be read",
+        file.display()
+    );
     assert_error(
         open(&server, &file),
         StatusCode::BAD_REQUEST,
         "file_unreadable",
     );
     assert_nothing_stored(&server);
+}
+
+/// A regular file that not even the superuser can open for reading.
+#[cfg(target_os = "linux")]
+fn root_unreadable_file() -> PathBuf {
+    let file = PathBuf::from("/sys/bus/platform/uevent");
+    assert!(
+        std::fs::metadata(&file).is_ok_and(|metadata| metadata.is_file()),
+        "no write-only sysfs attribute to test an unreadable file as root"
+    );
+    file
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn root_unreadable_file() -> PathBuf {
+    panic!("run this test as a user other than root: root reads a mode-000 file")
 }
 
 #[test]
