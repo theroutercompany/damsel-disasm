@@ -1219,7 +1219,10 @@ mod tests {
         };
         let mut store = open_store(Path::new(&path), Create::New, &meta()).unwrap();
         store.begin_load().unwrap();
-        write_facts(&mut store, 20_000);
+        // Enough rows to spill SQLite's page cache, so the killed load
+        // leaves its pages in `project.db` and the originals in the
+        // `-journal`.
+        write_facts(&mut store, 200_000);
         std::process::exit(0);
     }
 
@@ -1291,6 +1294,33 @@ mod tests {
         store.commit_batch().unwrap();
         assert_eq!(store.fact_count().unwrap(), 10);
         drop(reader);
+    }
+
+    /// A reader that opens a store while a load holds it is told the file
+    /// is busy, not that it is no damsel project.
+    #[test]
+    fn a_store_held_by_a_load_opens_as_busy() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("project.db");
+        let mut store = open_store(&db, Create::New, &meta()).unwrap();
+        store.begin_load().unwrap();
+        // Enough rows to spill SQLite's page cache: the load then holds
+        // the file exclusively until its commit.
+        write_facts(&mut store, 200_000);
+        let Err(error) = open_store(&db, Create::Existing, &meta()) else {
+            panic!("a store held by a load opened");
+        };
+        assert!(
+            matches!(
+                &error,
+                crate::StoreError::Sqlite(error)
+                    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+            ),
+            "{error:?}"
+        );
+        store.commit_batch().unwrap();
+        let reader = open_store(&db, Create::Existing, &meta()).unwrap();
+        assert_eq!(reader.fact_count().unwrap(), 200_000);
     }
 
     /// A load killed before its commit leaves the schema in `project.db`
