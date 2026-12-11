@@ -381,7 +381,7 @@ fn index_and_facts_resolve_alike() {
     };
     assert_eq!(suggestions("_tabel", NameSpace::All), ["_table"]);
     assert!(suggestions("_tabel", NameSpace::Functions).is_empty());
-    assert_eq!(suggestions("import:_mallok", NameSpace::All), ["_malloc"]);
+    assert_eq!(suggestions("import:_mallok", NameSpace::All), ["import:_malloc"]);
     assert_eq!(suggestions("__txt:0", NameSpace::All), ["__TEXT,__text"]);
     assert_eq!(
         suggestions("_f9", NameSpace::Functions),
