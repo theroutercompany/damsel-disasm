@@ -49,6 +49,24 @@ Sources:
   name exact addresses and bytes: rebuild only to change the fixture, and
   update the tests and the manifest hashes with it.
 
+- `src/elf-plt.c` and `src/elf-plt-stub.c` build the three dynamically linked
+  ELF64 fixtures with a PLT (`elf-plt-x86_64`, `elf-plt-x86_64-ibt`,
+  `elf-plt-aarch64`). They are built on a Linux host from `fixtures/src`
+  with clang 18.1.3 and LLD 18.1.3 (Ubuntu 1ubuntu1), and checked in as
+  built. `elf-plt-stub.c` is first linked into a throwaway shared object
+  `libstub.so` (the linker needs one to bind the imports `printf`, `puts`,
+  `abort` and `exit` to; it is not checked in), then, for each target:
+  - `clang --target=<arch>-linux-gnu -O1 -fno-builtin -fno-stack-protector
+    -fPIC -fno-ident -nostdlib -fuse-ld=lld -shared -Wl,--build-id=none
+    -Wl,-soname,libstub.so elf-plt-stub.c -o libstub.so`
+  - `clang --target=<arch>-linux-gnu -O1 -fno-builtin -fno-stack-protector
+    -fPIE -fno-ident -nostdlib -fuse-ld=lld -Wl,--build-id=none -pie
+    elf-plt.c libstub.so -o ../bin/elf-plt-<arch>`, with
+    `-fcf-protection=full` added for `elf-plt-x86_64-ibt` (an IBT PLT:
+    `.plt` plus `.plt.sec`).
+  The tests name exact addresses: rebuild only to change the fixture, and
+  update the tests and the manifest hashes with it.
+
 Script usage:
 - `fixtures/build-fixtures.sh`: rebuild fixtures (`macOS` + Xcode tooling only).
 - `fixtures/build-fixtures.sh --check`: portable drift-check mode; verifies
