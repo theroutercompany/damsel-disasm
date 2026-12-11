@@ -59,7 +59,8 @@ struct RunInfo {
     unwinder: Option<&'static str>,
     /// Exit status strace returned: the program's.
     exit_status: Option<i32>,
-    /// Where the logs are, when they were kept or imported.
+    /// Where the logs are, when they were kept or imported: the real
+    /// path of the directory, which can differ from the name given.
     logs: Option<String>,
     /// Whether a signal was passed on to the program during the run.
     #[serde(skip)]
@@ -338,8 +339,8 @@ fn interrupted(dir: &LogDir) -> CliRunError {
     )
 }
 
-/// Whether strace takes the `-o` name `name` as a command to run: a
-/// name that begins with `|` or `!`.
+/// Whether `name` begins with `|` or `!`, which strace takes for a
+/// command to run (or, with `-ff`, refuses).
 fn names_a_command(name: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -361,13 +362,36 @@ fn log_dir(keep: Option<&Path>) -> Result<LogDir, CliRunError> {
     builder.mode(0o700);
     if let Some(keep) = keep {
         let unwritable = |detail: String| CliRunError::command("trace_unwritable", detail);
-        // strace reads a name that begins with `|` or `!` as a command,
-        // and `-o` gets this name with `/trace` after it.
+        // strace takes an `-o` name that begins with `|` or `!` for a
+        // command (with `-ff` it refuses it instead); the name given to it
+        // here begins with `/` after the lookup, but the name is refused
+        // as it is typed, with a clearer error.
         if names_a_command(keep) {
             return Err(unwritable(format!(
                 "{}: a name that begins with `|` or `!` is a command to strace; write ./ before it",
                 keep.display()
             )));
+        }
+        // Nothing is made in a place that is refused: the nearest
+        // directory that exists is looked at first, by its real path.
+        if let Some(near) = keep
+            .ancestors()
+            .find(|near| near.as_os_str().is_empty() || near.exists())
+        {
+            let near = if near.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                near
+            };
+            let real = near.canonicalize().map_err(|error| {
+                unwritable(format!("cannot look up {}: {error}", near.display()))
+            })?;
+            if !super::observe::trusted_dir(&real, KernelSettings::read().effective_uid) {
+                return Err(unwritable(format!(
+                    "{}: others can write in this directory or in one it is in, or it is not yours; name a directory only you can write",
+                    real.display()
+                )));
+            }
         }
         builder
             .recursive(true)
@@ -970,7 +994,7 @@ pub(crate) fn handle_trace(
     }
     if info.unwinder == Some("libdw") {
         report.notes.push(
-            "this strace unwinds stacks with libdw: the number after a frame is taken as an address in its file, and libdw gives the address of the call, one byte before the place the call returns to; the placing was checked on strace 6.8".to_string(),
+            "this strace unwinds stacks with libdw: the number after a frame is taken as an address in its file, and libdw gives the address of the call, one byte before the place the call returns to, for every frame but the innermost; the placing was checked on strace 6.8".to_string(),
         );
     }
 

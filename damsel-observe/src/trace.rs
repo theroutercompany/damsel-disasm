@@ -2022,11 +2022,40 @@ pub fn static_address_of_address(image: &ModuleImage, address: u64) -> Result<u6
     let mut holders = segments.iter().filter(|segment| {
         address >= segment.address && address - segment.address < segment.file_size
     });
-    holders.next().ok_or("outside_segments")?;
+    if holders.next().is_none() {
+        // As for an offset: the address just after the last byte of an
+        // executable segment is where a call made by its last instruction
+        // returns to, and the innermost frame can be there.
+        let mut ends = segments.iter().filter(|segment| {
+            segment.executable
+                && segment.file_size > 0
+                && segment.address.checked_add(segment.file_size) == Some(address)
+        });
+        ends.next().ok_or("outside_segments")?;
+        return if ends.next().is_some() {
+            Err("ambiguous_offset")
+        } else {
+            Ok(address)
+        };
+    }
     if holders.next().is_some() {
         return Err("ambiguous_offset");
     }
     Ok(address)
+}
+
+/// The most segments searched, with a comma for thousands as the help
+/// writes it.
+fn segment_limit_text() -> String {
+    let digits = crate::resolve::MAX_SEGMENTS.to_string();
+    let mut text = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
 }
 
 /// A module's file while frames are placed in it.
@@ -2469,7 +2498,11 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
                         module.outside,
                         module.disagreements - module.outside,
                         module.first_disagreement.unwrap_or_default()
-                    )
+                    ) + if frame_addresses == FrameAddresses::FileOffset {
+                        "; if the log was written by a strace built with libdw, whose numbers are addresses, read it with `--unwinder libdw`"
+                    } else {
+                        ""
+                    }
                 }),
             )
         } else if module.too_many_segments > 0 {
@@ -2478,8 +2511,10 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
             (
                 module.file.state,
                 Some(format!(
-                    "{} of the {} frames in this file are not placed: it has more loadable segments than are searched for a frame (1,024)",
-                    module.too_many_segments, module.frames
+                    "{} of the {} frames in this file are not placed: it has more loadable segments than are searched for a frame ({})",
+                    module.too_many_segments,
+                    module.frames,
+                    segment_limit_text()
                 )),
             )
         } else if module.changed_frames > 0 {
@@ -2609,7 +2644,8 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
             format!("{files_too_many_segments} files")
         };
         notes.push(format!(
-            "{frames_too_many_segments} stack frames are in {files} with more loadable segments than are searched for a frame (1,024): they are not placed and show the file offset only"
+            "{frames_too_many_segments} stack frames are in {files} with more loadable segments than are searched for a frame ({}): they are not placed and show the number strace printed only",
+            segment_limit_text()
         ));
     }
     if frames_past_module_limit > 0 {
