@@ -179,11 +179,17 @@ fn arm64_leaf_with_frame_folds_sub_sp_and_frame_pointer() {
         RET,
     ]);
     let lines = body(&rendered.pseudocode);
-    assert_eq!(lines[1], format!("{FOLD} (5 instructions)"));
+    // The body names the frame pointer (`[x29, #-4]`), so its setup stays
+    // visible and the fold line has no frame pointer reason.
+    assert_eq!(
+        lines[1],
+        "// elided: callee-saved register save/restore, stack frame setup/teardown (4 instructions)"
+    );
     assert_eq!(
         elided_addresses(&rendered.pseudocode),
-        [0x1000, 0x1004, 0x1008, 0x1018, 0x101c]
+        [0x1000, 0x1004, 0x1018, 0x101c]
     );
+    assert!(lines.contains(&"fp = sp + 0x10;"), "{lines:#?}");
     // The local stays visible.
     assert!(
         lines
@@ -231,17 +237,18 @@ fn x86_leave_epilogue_folds() {
         0xc3, // ret
     ]);
     let lines = body(&rendered.pseudocode);
-    assert_eq!(lines[1], format!("{FOLD} (3 instructions)"));
+    // `[rbp-4]` is in the body, so `mov rbp, rsp` stays visible.
+    assert_eq!(
+        lines[1],
+        "// elided: callee-saved register save/restore, stack frame setup/teardown (2 instructions)"
+    );
+    assert!(lines.contains(&"fp = sp;") || lines.contains(&"rbp = sp;"), "{lines:#?}");
     assert_eq!(
         elided(&rendered.pseudocode)
             .into_iter()
             .map(|(address, mnemonic, _)| (address, mnemonic))
             .collect::<Vec<_>>(),
-        [
-            (0x1000, "push".to_string()),
-            (0x1001, "mov".to_string()),
-            (0x100e, "leave".to_string()),
-        ]
+        [(0x1000, "push".to_string()), (0x100e, "leave".to_string())]
     );
     assert_coverage(&rendered);
 }
@@ -342,5 +349,213 @@ fn x86_frame_instructions_are_in_the_json_elided_array() {
             {"address": 0x1004, "mnemonic": "pop", "reason": "callee-saved register restore and stack frame teardown"},
         ])
     );
+    assert_coverage(&rendered);
+}
+
+// ---------------------------------------------------------------------------
+// Review findings (H1, H2, M1, M2, M3, L4)
+// ---------------------------------------------------------------------------
+
+fn not_folded(rendered: &Rendered, addresses: &[u64]) {
+    let folded = elided_addresses(&rendered.pseudocode);
+    for address in addresses {
+        assert!(
+            !folded.contains(address),
+            "{address:#x} must stay visible: {:#?}",
+            rendered.pseudocode
+        );
+    }
+}
+
+#[test]
+fn h1_x86_sp_access_between_two_sp_adjustments_keeps_the_adjustments() {
+    // mov [rsp-4], edi sits at a different sp than mov [rsp+12], esi, and
+    // both would render against one sp if the adjustments folded.
+    let rendered = x86(&[
+        0x53, // push rbx
+        0x48, 0x89, 0xfb, // mov rbx, rdi
+        0x89, 0x7c, 0x24, 0xfc, // mov dword ptr [rsp-4], edi
+        0x48, 0x83, 0xec, 0x10, // sub rsp, 16
+        0x89, 0x74, 0x24, 0x0c, // mov dword ptr [rsp+12], esi
+        0xe8, 0x00, 0x00, 0x00, 0x00, // call .+5
+        0x48, 0x83, 0xc4, 0x10, // add rsp, 16
+        0x8b, 0x44, 0x24, 0xfc, // mov eax, dword ptr [rsp-4]
+        0x5b, // pop rbx
+        0xc3, // ret
+    ]);
+    not_folded(&rendered, &[0x1008, 0x1015]);
+    let lines = body(&rendered.pseudocode);
+    assert!(lines.iter().any(|l| l.starts_with("sp = ")), "{lines:#?}");
+    assert_coverage(&rendered);
+}
+
+#[test]
+fn h1_arm64_sp_access_between_two_sp_adjustments_keeps_the_adjustments() {
+    let rendered = arm64(&[
+        [0xff, 0x83, 0x00, 0xd1], // sub sp, sp, #32
+        [0xe0, 0x0b, 0x00, 0xb9], // str w0, [sp, #8]
+        [0xe1, 0x1b, 0x00, 0xb9], // str w1, [sp, #24]
+        [0xff, 0x43, 0x00, 0x91], // add sp, sp, #16
+        [0xe0, 0x0b, 0x40, 0xb9], // ldr w0, [sp, #8]
+        [0xff, 0x43, 0x00, 0x91], // add sp, sp, #16
+        RET,
+    ]);
+    not_folded(&rendered, &[0x1000, 0x100c, 0x1014]);
+    let lines = body(&rendered.pseudocode);
+    assert!(lines.iter().any(|l| l.starts_with("sp = ")), "{lines:#?}");
+    assert_coverage(&rendered);
+}
+
+#[test]
+fn h2_frame_pointer_setup_stays_while_the_body_names_the_frame_pointer() {
+    // The `_exported_sum` shape, with fp - 4 and sp + 12 the same slot.
+    let rendered = arm64(&[
+        [0xff, 0x83, 0x00, 0xd1], // sub sp, sp, #32
+        [0xfd, 0x7b, 0x01, 0xa9], // stp x29, x30, [sp, #16]
+        [0xfd, 0x43, 0x00, 0x91], // add x29, sp, #16
+        [0xa0, 0xc3, 0x1f, 0xb8], // stur w0, [x29, #-4]
+        [0xe1, 0x0f, 0x00, 0xb9], // str w1, [sp, #12]
+        [0xe0, 0x0f, 0x40, 0xb9], // ldr w0, [sp, #12]
+        [0xfd, 0x7b, 0x41, 0xa9], // ldp x29, x30, [sp, #16]
+        [0xff, 0x83, 0x00, 0x91], // add sp, sp, #32
+        RET,
+    ]);
+    not_folded(&rendered, &[0x1008]);
+    let lines = body(&rendered.pseudocode);
+    assert!(lines.contains(&"fp = sp + 0x10;"), "{lines:#?}");
+    // Everything else of the boilerplate still folds.
+    assert_eq!(
+        elided_addresses(&rendered.pseudocode),
+        [0x1000, 0x1004, 0x101c, 0x1020]
+    );
+    assert_coverage(&rendered);
+}
+
+#[test]
+fn h2_x86_frame_pointer_setup_stays_while_the_body_names_the_frame_pointer() {
+    // push rbp; mov rbp, rsp; sub rsp, 8; mov [rbp-4], edi; ...; leave
+    let rendered = x86(&[
+        0x55, // push rbp
+        0x48, 0x89, 0xe5, // mov rbp, rsp
+        0x48, 0x83, 0xec, 0x08, // sub rsp, 8
+        0x89, 0x7d, 0xfc, // mov dword ptr [rbp-4], edi
+        0x8b, 0x45, 0xfc, // mov eax, dword ptr [rbp-4]
+        0xc9, // leave
+        0xc3, // ret
+    ]);
+    not_folded(&rendered, &[0x1001]);
+    assert_coverage(&rendered);
+}
+
+#[test]
+fn m1_x86_r12_save_and_restore_report_push_and_pop() {
+    let rendered = x86(&[
+        0x41, 0x54, // push r12
+        0x4d, 0x89, 0xc4, // mov r12, r8
+        0xe8, 0x00, 0x00, 0x00, 0x00, // call .+5
+        0x4d, 0x89, 0xe1, // mov r9, r12
+        0x41, 0x5c, // pop r12
+        0xc3, // ret
+    ]);
+    let entries: Vec<(u64, String)> = elided(&rendered.pseudocode)
+        .into_iter()
+        .map(|(a, m, _)| (a, m))
+        .collect();
+    assert_eq!(
+        entries,
+        [(0x1000, "push".to_string()), (0x100d, "pop".to_string())]
+    );
+    assert_coverage(&rendered);
+}
+
+#[test]
+fn m1_arm64_stur_and_ldur_saves_report_stur_and_ldur() {
+    let rendered = arm64(&[
+        [0xff, 0x83, 0x00, 0xd1], // sub sp, sp, #32
+        [0xfd, 0x7b, 0x01, 0xa9], // stp x29, x30, [sp, #16]
+        [0xfd, 0x43, 0x00, 0x91], // add x29, sp, #16
+        [0xb3, 0x83, 0x1f, 0xf8], // stur x19, [x29, #-8]
+        [0xf3, 0x03, 0x00, 0xaa], // mov x19, x0
+        [0x10, 0x00, 0x00, 0x94], // bl .+64
+        [0xb3, 0x83, 0x5f, 0xf8], // ldur x19, [x29, #-8]
+        [0xfd, 0x7b, 0x41, 0xa9], // ldp x29, x30, [sp, #16]
+        [0xff, 0x83, 0x00, 0x91], // add sp, sp, #32
+        RET,
+    ]);
+    let mnemonics: Vec<(u64, String)> = elided(&rendered.pseudocode)
+        .into_iter()
+        .map(|(a, m, _)| (a, m))
+        .collect();
+    assert!(
+        mnemonics.contains(&(0x100c, "stur".to_string()))
+            && mnemonics.contains(&(0x1018, "ldur".to_string())),
+        "{mnemonics:#?}"
+    );
+    assert_coverage(&rendered);
+}
+
+#[test]
+fn m2_fold_line_counts_exactly_the_elided_entries_it_names() {
+    // pacibsp and autibsp are DEC-F07 entries: in `elided`, not in the
+    // fold line, and not in its count.
+    let rendered = arm64(&[
+        [0x7f, 0x23, 0x03, 0xd5], // pacibsp
+        [0xfd, 0x7b, 0xbf, 0xa9], // stp x29, x30, [sp, #-16]!
+        [0x10, 0x00, 0x00, 0x94], // bl .+64
+        [0xfd, 0x7b, 0xc1, 0xa8], // ldp x29, x30, [sp], #16
+        [0xff, 0x23, 0x03, 0xd5], // autibsp
+        RET,
+    ]);
+    let fold = rendered
+        .pseudocode
+        .lines
+        .iter()
+        .find(|line| line.kind == "elided")
+        .expect("fold line");
+    let frame_entries = rendered
+        .pseudocode
+        .elided
+        .iter()
+        .filter(|entry| {
+            entry.reason.contains("callee-saved") || entry.reason.contains("frame")
+        })
+        .count();
+    assert_eq!(fold.source_addresses.len(), frame_entries);
+    assert!(
+        fold.text.ends_with(&format!("({frame_entries} instructions)")),
+        "{}",
+        fold.text
+    );
+    assert!(rendered.pseudocode.elided.len() > frame_entries);
+    assert_coverage(&rendered);
+}
+
+#[test]
+fn m3_saved_slot_read_through_a_copy_of_sp_is_not_folded() {
+    let rendered = arm64(&[
+        [0xff, 0x83, 0x00, 0xd1], // sub sp, sp, #32
+        [0xfe, 0x0f, 0x00, 0xf9], // str x30, [sp, #24]
+        [0xe9, 0x03, 0x00, 0x91], // mov x9, sp
+        [0x20, 0x0d, 0x40, 0xf9], // ldr x0, [x9, #24]
+        [0xfe, 0x0f, 0x40, 0xf9], // ldr x30, [sp, #24]
+        [0xff, 0x83, 0x00, 0x91], // add sp, sp, #32
+        RET,
+    ]);
+    not_folded(&rendered, &[0x1004, 0x1010]);
+    assert_coverage(&rendered);
+}
+
+#[test]
+fn m3_indexed_read_through_a_copy_of_sp_is_not_folded() {
+    let rendered = arm64(&[
+        [0xff, 0x83, 0x00, 0xd1], // sub sp, sp, #32
+        [0xfe, 0x0f, 0x00, 0xf9], // str x30, [sp, #24]
+        [0xe9, 0x03, 0x00, 0x91], // mov x9, sp
+        [0x20, 0x79, 0x61, 0xf8], // ldr x0, [x9, x1, lsl #3]
+        [0xfe, 0x0f, 0x40, 0xf9], // ldr x30, [sp, #24]
+        [0xff, 0x83, 0x00, 0x91], // add sp, sp, #32
+        RET,
+    ]);
+    not_folded(&rendered, &[0x1004, 0x1010]);
     assert_coverage(&rendered);
 }

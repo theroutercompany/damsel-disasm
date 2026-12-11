@@ -1140,13 +1140,16 @@ fn exported_sum_prologue_and_epilogue_fold_into_one_line() {
         .map(|line| line["text"].as_str().unwrap())
         .collect();
     assert_eq!(texts[0], "fn _exported_sum() {");
+    // The body names the frame pointer (`[x29, #-4]`), so `add x29, sp,
+    // #0x10` stays visible.
     assert_eq!(
         texts[1],
-        "// elided: callee-saved register save/restore, stack frame setup/teardown, \
-         frame pointer setup (5 instructions)"
+        "// elided: callee-saved register save/restore, stack frame setup/teardown \
+         (4 instructions)"
     );
+    assert!(texts.contains(&"fp = sp + 0x10;"), "{texts:#?}");
     assert!(
-        texts.iter().all(|t| !t.contains("sp = (sp") && !t.contains("= fp;")),
+        texts.iter().all(|t| !t.contains("sp = (sp")),
         "{texts:#?}"
     );
     // The spills and the call stay.
@@ -1162,9 +1165,23 @@ fn exported_sum_prologue_and_epilogue_fold_into_one_line() {
         [
             (0x100000460, "sub"),
             (0x100000464, "stp"),
-            (0x100000468, "add"),
             (0x100000494, "ldp"),
             (0x100000498, "add"),
         ]
     );
+}
+
+#[test]
+fn addresses_column_of_the_fold_line_is_the_first_folded_instruction() {
+    // The fold line names the prologue first; `--addresses` shows that
+    // address, not the epilogue's.
+    let target = analyzed_fixture("arm64-symbolized", "prologue-fold-address");
+    let out = decompile_text(&target, &["--function", "_exported_sum", "--addresses"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    let fold = text
+        .lines()
+        .find(|line| line.contains("// elided:"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(fold.trim_start().starts_with("0x100000460"), "{fold}");
 }
