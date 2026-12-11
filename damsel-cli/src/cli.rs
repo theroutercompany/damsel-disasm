@@ -2,6 +2,7 @@ use crate::commands::analyze::{
     AnalyzeArgs, BatchArgs, ProjectArgs, handle_analyze, handle_batch, handle_project_command,
 };
 use crate::commands::annotate::{AnnotateArgs, handle_annotate};
+use crate::commands::annotate_import::{ImportSymbolsArgs, handle_import_symbols};
 use crate::commands::binary::{
     CodesignArgs, HeadersArgs, KernelcacheArgs, SwiftArgs, handle_codesign, handle_headers,
     handle_kernelcache, handle_swift,
@@ -114,6 +115,7 @@ enum Command {
     Summary(SummaryArgs),
     Search(SearchArgs),
     Annotate(AnnotateArgs),
+    ImportSymbols(ImportSymbolsArgs),
     Strings(StringsArgs),
     Xrefs(XrefsArgs),
     Cache(CacheArgs),
@@ -226,26 +228,8 @@ fn run(cli: Cli, output_settings: output::OutputSettings) -> Result<CliRunOutcom
         Command::Functions(args) => handle_functions(args, &output_settings)?,
         Command::Xrefs(args) => handle_xrefs(args, &output_settings)?,
         Command::Strings(args) => handle_strings(args, &output_settings)?,
-        Command::Annotate(AnnotateArgs {
-            project,
-            function,
-            rename,
-            comment,
-            tag,
-            list,
-            undo,
-        }) => {
-            handle_annotate(
-                project,
-                function.as_deref(),
-                rename.as_deref(),
-                comment.as_deref(),
-                tag.as_deref(),
-                list,
-                undo,
-                &output_settings,
-            )?;
-        }
+        Command::Annotate(args) => handle_annotate(args, &output_settings)?,
+        Command::ImportSymbols(args) => handle_import_symbols(args, &output_settings)?,
         Command::Search(args) => handle_search(args, &output_settings)?,
         Command::Summary(SummaryArgs {
             project,

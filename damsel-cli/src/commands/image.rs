@@ -3,7 +3,7 @@ use super::common::{
     load_image, sort_imports, sort_sections, sort_symbols,
 };
 use super::demangle;
-use super::name_filter::{CaseMode, NameMatcher};
+use super::name_filter::{CaseMode, NameMatcher, pattern_error};
 use crate::output;
 use clap::{Args, ValueEnum};
 use damsel_core::{
@@ -348,7 +348,8 @@ pub(crate) fn handle_symbols(
                 CaseMode::from_flags(ignore_case, smart_case, CaseMode::AsciiInsensitive),
             )
         })
-        .transpose()?;
+        .transpose()
+        .map_err(pattern_error(output_settings.format))?;
     let image = load_image(path)?;
     let mut symbols = image.symbols().to_vec();
     if defined {

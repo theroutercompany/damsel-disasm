@@ -426,7 +426,7 @@ fn remove_if_present(path: &Path) -> std::io::Result<()> {
 /// itself. The index is derived data, so a failure is one warning line on
 /// stderr, naming the project, and the next use builds it.
 pub(crate) fn rebuild_nav_index(store: &damsel_project::StoreHandle, project_dir: &Path) {
-    if let Err(error) = damsel_project::nav::rebuild(store) {
+    if let Err(error) = super::demangle::rebuild_index(store) {
         // One line, whatever the directory name or the error holds.
         let one_line = |text: String| -> String {
             text.chars()

@@ -1,5 +1,7 @@
 pub(crate) mod analyze;
 pub(crate) mod annotate;
+pub(crate) mod annotate_bulk;
+pub(crate) mod annotate_import;
 pub(crate) mod binary;
 pub(crate) mod cache;
 pub(crate) mod callgraph;

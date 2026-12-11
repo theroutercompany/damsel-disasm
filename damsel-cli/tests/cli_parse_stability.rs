@@ -507,11 +507,61 @@ search project query extra
 
 # annotate
 annotate project
-annotate project --function target --rename rename --comment comment --tag tag --list --undo
+annotate project --function target --rename rename --comment comment --tag tag --list
+annotate project --undo
+annotate project --at place --rename rename --comment comment --tag tag
+annotate project --list --kind rename --kind comment --kind tag --value text --actor actor --function target
+annotate project --rename-regex pattern --to template --apply --max-changes 7
+annotate project --rename-regex pattern --to -
+annotate project --export file
+annotate project --export -
+annotate project --import file --apply --max-changes 1000000
+annotate project --import file --skip-duplicates --apply
 # rejected
 annotate
 annotate project --no-such-flag
 annotate project extra
+annotate project --at place --function target
+annotate project --at place --list
+annotate project --at place --undo
+annotate project --undo --function target
+annotate project --undo --rename rename
+annotate project --undo --comment comment
+annotate project --undo --tag tag
+annotate project --skip-duplicates
+annotate project --rename-regex pattern --to template --skip-duplicates
+annotate project --list --skip-duplicates
+annotate project --list --kind nope
+annotate project --kind rename
+annotate project --value text
+annotate project --actor name
+annotate project --rename-regex pattern
+annotate project --to template
+annotate project --rename-regex pattern --to template --list
+annotate project --rename-regex pattern --to template --function target
+annotate project --export file --import file
+annotate project --rename-regex pattern --import file
+annotate project --export file --list
+annotate project --import file --rename rename
+annotate project --apply
+annotate project --max-changes 5
+annotate project --function target --rename rename --apply
+annotate project --import file --max-changes 0
+annotate project --import file --max-changes 1000001
+annotate project --import file --max-changes many
+
+# import-symbols
+import-symbols project file --from csv
+import-symbols project file --from idc --apply --max-changes 7
+import-symbols project file --from csv --skip-duplicates
+# rejected
+import-symbols
+import-symbols project
+import-symbols project file
+import-symbols project file --from xml
+import-symbols project file --from csv --max-changes 0
+import-symbols project file --from csv --no-such-flag
+import-symbols project file extra --from csv
 
 # strings
 strings project

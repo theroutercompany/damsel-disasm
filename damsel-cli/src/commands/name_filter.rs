@@ -4,7 +4,9 @@
 //! through the regex engine for literals too, so the literal and the regex
 //! path fold case the same way (Unicode simple case folding).
 
+use super::annotate_bulk::escape_error;
 use super::common::CliRunError;
+use crate::output::OutputFormat;
 use regex::{Regex, RegexBuilder};
 
 /// How a pattern compares case.
@@ -90,16 +92,7 @@ impl NameMatcher {
         } else {
             regex::escape(pattern)
         };
-        let compile = |expression: &str| {
-            RegexBuilder::new(expression)
-                .case_insensitive(insensitive)
-                .build()
-                .map_err(|error| CliRunError {
-                    code: "invalid_args",
-                    message: format!("invalid regular expression `{pattern}`"),
-                    details: Some(error.to_string()),
-                })
-        };
+        let compile = |expression: &str| compile_regex(pattern, expression, insensitive);
         let any = compile(&source)?;
         // The anchored forms for ranking. A verbose-mode (`(?x)`) pattern
         // that ends in a comment swallows the closing parenthesis; a newline
@@ -169,6 +162,33 @@ impl NameMatcher {
             }
         }
     }
+}
+
+/// The error of a bad pattern as `format` shows it. The text error holds
+/// the pattern and goes to a terminal, so its control characters are
+/// escaped; JSON carries the text as it is.
+pub(crate) fn pattern_error(format: OutputFormat) -> impl FnOnce(CliRunError) -> CliRunError {
+    move |error| match format {
+        OutputFormat::Text => escape_error(error),
+        OutputFormat::Json => error,
+    }
+}
+
+/// The regex of a search: `expression` built with the default size limits.
+/// `pattern` is what the error names.
+pub(crate) fn compile_regex(
+    pattern: &str,
+    expression: &str,
+    insensitive: bool,
+) -> Result<Regex, CliRunError> {
+    RegexBuilder::new(expression)
+        .case_insensitive(insensitive)
+        .build()
+        .map_err(|error| CliRunError {
+            code: "invalid_args",
+            message: format!("invalid regular expression `{pattern}`"),
+            details: Some(error.to_string()),
+        })
 }
 
 /// Whether smart case sees an upper-case letter. In a regex only literal

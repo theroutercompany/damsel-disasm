@@ -2,12 +2,12 @@ use super::common::{
     AnalysisProjectMetaShim, CliRunError, StringValues, analyzer_version, map_store_error,
     parse_address, project_image_source, project_json, resolve_project_dir,
 };
-use super::demangle::{display_name, display_names};
+use super::demangle::{display_from_index, display_name, display_names, report_listing_renders};
 use super::listing_source::{
-    FunctionQuery, IndexMode, ListingSource, SearchKinds, SearchQuery, StringQuery, StringRow,
-    XrefQuery, target_looks_loadable,
+    FunctionQuery, IndexMode, ListingSource, Readable, SearchKinds, SearchQuery, StringQuery,
+    StringRow, XrefQuery, target_looks_loadable,
 };
-use super::name_filter::{CaseMode, NameMatcher, split_kind_list};
+use super::name_filter::{CaseMode, NameMatcher, pattern_error, split_kind_list};
 use crate::output;
 use clap::Args;
 use std::path::PathBuf;
@@ -77,7 +77,8 @@ pub(crate) fn handle_search(
         query,
         regex,
         CaseMode::from_flags(ignore_case, smart_case, CaseMode::Sensitive),
-    )?;
+    )
+    .map_err(pattern_error(output_settings.format))?;
     let mode = IndexMode::from_env()?;
     let kinds: Option<Vec<String>> = kind_filter.as_deref().map(split_kind_list);
     if let Some(kinds) = &kinds {
@@ -137,7 +138,8 @@ pub(crate) fn handle_search(
                     kind: &'static str,
                     name: &str,
                     object: String,
-                    address: Option<u64>| {
+                    address: Option<u64>,
+                    readable: Readable| {
         if !wants(kind) {
             return;
         }
@@ -152,8 +154,12 @@ pub(crate) fn handle_search(
         };
         if !raw_names && matches!(kind, "function" | "symbol" | "import") {
             // The readable form of one row at a time: it is dropped as soon
-            // as the row is ranked, and kept only when the row matches.
-            let display = display_name(&row.name);
+            // as the row is ranked, and kept only when the row matches. The
+            // index's stored form is taken as it is, never made again.
+            let display = match readable {
+                Readable::Stored(stored) => display_from_index(&row.name, stored),
+                Readable::Unknown => display_name(&row.name),
+            };
             let display_rank = if display == row.name {
                 None
             } else {
@@ -219,8 +225,10 @@ pub(crate) fn handle_search(
             &candidate.name,
             candidate.object,
             candidate.address,
+            candidate.readable,
         );
     }
+    report_listing_renders();
 
     rows.sort();
     // Rows of the built-in kinds with the same object always share kind and
@@ -324,7 +332,8 @@ pub(crate) fn handle_strings(
                 CaseMode::from_flags(ignore_case, smart_case, CaseMode::Sensitive),
             )
         })
-        .transpose()?;
+        .transpose()
+        .map_err(pattern_error(output_settings.format))?;
     let mode = IndexMode::from_env()?;
 
     let project_dir = resolve_project_dir(&project)?;
@@ -550,7 +559,8 @@ pub(crate) fn handle_functions(
                 CaseMode::from_flags(ignore_case, smart_case, CaseMode::Sensitive),
             )
         })
-        .transpose()?;
+        .transpose()
+        .map_err(pattern_error(output_settings.format))?;
     // A non-empty, case-sensitive literal goes to the index as it is.
     let literal = name_filter
         .as_deref()

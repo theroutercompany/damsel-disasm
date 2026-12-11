@@ -65,7 +65,34 @@ damsel annotate <project> --function _main --rename main_entry
                                    # User rename (comment/tag too)
 damsel annotate <project> --list   # List annotations
 damsel annotate <project> --undo   # Undo newest (set DAMSEL_ACTOR)
+damsel annotate <project> --at _main+0x10 --comment "loads the key"
+                                   # Comment or tag on any address
+damsel annotate <project> --list --kind comment --function _main
+                                   # Filter: --kind --value --actor --function
+damsel annotate <project> --rename-regex '^_(.*)' --to 'fn_$1' [--apply]
+                                   # Rename by pattern (dry run without --apply)
+damsel annotate <project> --export notes.jsonl
+damsel annotate <project> --import notes.jsonl [--apply]
+                                   # Move annotations between projects
+damsel import-symbols <project> names.csv --from csv [--apply]
+                                   # Names from CSV or IDC (--from idc)
 ```
+
+Bulk commands (`--rename-regex`, `--import`, `import-symbols`) write
+nothing unless `--apply` is passed, read and check everything before the
+first write, and refuse input over their limits: a file of at most 64 MiB,
+a line of at most 64 KiB, a name or value of at most 4096 bytes, and at
+most `--max-changes` changes (default 10,000, at most 1,000,000). Each
+annotation is written on its own, so a large `--apply` takes time (see the
+change log). After a bulk change no two functions have the same name,
+the functions the command leaves as they are included: the command is
+refused and lists the first 20 collisions, or, with `--skip-duplicates`
+(`--import`, `import-symbols`), leaves those rows out, counts them and
+writes the rest. In a `--to` template a group number followed by a letter,
+a digit or an underscore needs braces: `${1}_x`, because `$1_x` names the
+group `1_`, and a template that names a group the pattern lacks is refused.
+`--at` refuses an address that no section of the project holds. Bare digits
+in a symbol file are decimal (`4096` is 0x1000).
 
 ### Running Processes (Linux)
 ```sh
@@ -137,7 +164,7 @@ damsel functions fixtures/bin/swift-sample
   0x1000008b0  Swift.print
 ```
 
-**C++ demangling** — Itanium C++ names (`_Z…`, and `__Z…` on Mach-O) display as readable names in the same places, and a search matches the readable or the raw form. `--raw-names` keeps the raw names:
+**C++ demangling** — Itanium C++ names (`_Z…`, and `__Z…` on Mach-O) display as readable names in the same places, and a search matches the readable or the raw form (the navigation index stores the readable form, made once when the index is built, so a search does not make names readable again). Names are made readable within a budget for one command; past it the remaining names stay raw and one line on stderr says so. `--raw-names` keeps the raw names:
 
 ```sh
 damsel functions ./your-binary

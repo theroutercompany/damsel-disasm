@@ -8,55 +8,56 @@ Static Mach-O arm64 disassembler
 Usage: damsel-cli [OPTIONS] <COMMAND>
 
 Commands:
-  doctor         Report host compatibility and optionally enforce capability thresholds
-  info           
-  sections       
-  symbols        
-  imports        
-  relocs         
-  dyld           
-  slices         
-  kernelcache    Kernelcache (MH_FILESET) inventory and entry projection
-  codesign       Inspect the code signature: entitlements, TeamID, hardened runtime
-  headers        Reconstruct interface headers from runtime metadata
-  swift          Swift semantic surface: symbols, protocols, types, conformances, fields
-  objc           
-  disasm         
-  ui             
-  analyze        Analyze a binary into a persistent project database (RE Power Wave 4)
-  project        Inspect or export an analysis project database
-  index          Bring a project's navigation index up to date
-  functions      List functions discovered in an analyzed project
-  recon          First-touch triage: stripped-ness, entropy, packers, anti-analysis (Wave 7)
-  identify       
-  corpus-export  
-  trace          Time-travel debugging: deterministic trace with write queries
-  frida          Frida bridge: spawn under Frida with ObjC method tracing
-  debug          Debug under lldb: breakpoint from bounds, registers as facts
-  emulate        Emulate a function's IR in a bounded sandbox
-  type           Declare and list user struct types (applied in pseudocode)
-  refine         Model-refine function names from context (provenance-tagged, undoable)
-  query          Query the call graph: paths, reachability, callers/callees
-  callgraph      Export the neighbourhood of a function in the call graph (edges, JSON, DOT)
-  match          Match functions across two analyzed projects and transfer annotations
-  timeline       Version timeline: chain diffs across N analyzed builds
-  diff           Diff two analyzed projects (function-level, Wave 7)
-  serve          Run as an MCP server exposing typed analysis tools (Wave 7)
-  batch          Batch-analyze a list of binaries, writing JSONL results (Wave 7)
-  decompile      Decompile a function to provenance-carrying pseudocode (Wave 6 D5)
-  summary        D0 function summary: calls, imports, strings, problems (Wave 6)
-  search         Search functions, symbols, imports, sections, and strings
-  annotate       Add, list, or undo user annotations (renames, comments, tags)
-  strings        List strings harvested from an analyzed project
-  xrefs          Query stored cross-references by direction
-  cache          
-  observe        Observe a running process (Linux)
-  resolve        Resolve an expression to an address and its function, section and segment
-  at             Show what is at an address: segment, section, function and offset, string
-  inspect        Report on one function: name, bound, seeds, callers, callees, strings
-  hexdump        Show the bytes at a place of a project as hex and text
-  explain        Explain one instruction: operands, class, target, function, references
-  help           Print this message or the help of the given subcommand(s)
+  doctor          Report host compatibility and optionally enforce capability thresholds
+  info            
+  sections        
+  symbols         
+  imports         
+  relocs          
+  dyld            
+  slices          
+  kernelcache     Kernelcache (MH_FILESET) inventory and entry projection
+  codesign        Inspect the code signature: entitlements, TeamID, hardened runtime
+  headers         Reconstruct interface headers from runtime metadata
+  swift           Swift semantic surface: symbols, protocols, types, conformances, fields
+  objc            
+  disasm          
+  ui              
+  analyze         Analyze a binary into a persistent project database (RE Power Wave 4)
+  project         Inspect or export an analysis project database
+  index           Bring a project's navigation index up to date
+  functions       List functions discovered in an analyzed project
+  recon           First-touch triage: stripped-ness, entropy, packers, anti-analysis (Wave 7)
+  identify        
+  corpus-export   
+  trace           Time-travel debugging: deterministic trace with write queries
+  frida           Frida bridge: spawn under Frida with ObjC method tracing
+  debug           Debug under lldb: breakpoint from bounds, registers as facts
+  emulate         Emulate a function's IR in a bounded sandbox
+  type            Declare and list user struct types (applied in pseudocode)
+  refine          Model-refine function names from context (provenance-tagged, undoable)
+  query           Query the call graph: paths, reachability, callers/callees
+  callgraph       Export the neighbourhood of a function in the call graph (edges, JSON, DOT)
+  match           Match functions across two analyzed projects and transfer annotations
+  timeline        Version timeline: chain diffs across N analyzed builds
+  diff            Diff two analyzed projects (function-level, Wave 7)
+  serve           Run as an MCP server exposing typed analysis tools (Wave 7)
+  batch           Batch-analyze a list of binaries, writing JSONL results (Wave 7)
+  decompile       Decompile a function to provenance-carrying pseudocode (Wave 6 D5)
+  summary         D0 function summary: calls, imports, strings, problems (Wave 6)
+  search          Search functions, symbols, imports, sections, and strings
+  annotate        Add, list, or undo user annotations (renames, comments, tags); bulk rename, export, import
+  import-symbols  Rename functions from a symbol list of another tool (CSV or IDC)
+  strings         List strings harvested from an analyzed project
+  xrefs           Query stored cross-references by direction
+  cache           
+  observe         Observe a running process (Linux)
+  resolve         Resolve an expression to an address and its function, section and segment
+  at              Show what is at an address: segment, section, function and offset, string
+  inspect         Report on one function: name, bound, seeds, callers, callees, strings
+  hexdump         Show the bytes at a place of a project as hex and text
+  explain         Explain one instruction: operands, class, target, function, references
+  help            Print this message or the help of the given subcommand(s)
 
 Options:
       --format <FORMAT>  [default: text] [possible values: text, json]
@@ -980,6 +981,14 @@ Add, list, or undo user annotations.
 
 Annotations are user_asserted facts with a full audit trail and appear in canonical exports. Renames immediately replace the displayed function name in `functions`, `search`, and exports. Undo pops the newest annotation for the acting user (set DAMSEL_ACTOR to attribute writes).
 
+A comment or tag goes on any address inside the image: --function takes 0xADDR or a function name, --at takes any place inside the image that `damsel resolve` accepts (0x1f00, _main+0x10, sub_1f00). A rename needs the start of a function.
+
+--list prints every annotation; --kind (repeatable), --value (contains the text), --actor (is the name) and --function (addresses inside that function) narrow it.
+
+Bulk changes: --rename-regex PATTERN --to TEMPLATE renames every function whose current name matches the pattern (the regex of `search --regex`; the first match is replaced, and the template may use $1 or ${name}; a group number followed by a letter, a digit or an underscore needs braces, so write ${1}_x, not $1_x, which names the group `1_`; a template that names a group the pattern lacks is refused). --export FILE (`-` for stdout) writes every annotation as one JSON object per line: address, kind, value, actor, and source (the source number) when the project has more than one source. --import FILE reads that format and adds what the project does not hold yet; a rename replaces the function's rename. Names stay unique: no name the command writes is held by another function, counting the functions the command leaves as they are; --import (and `import-symbols`) take --skip-duplicates to leave out the rows that would break that, count them and list the first 20, and write the rest. Rename by pattern and import write nothing unless --apply is passed; everything is read and checked before the first write, and a write that fails part way says how many were written. For names from another tool, see `import-symbols`.
+
+Limits: an input file is at most 64 MiB, a line at most 64 KiB (65536 bytes), a name, comment, tag or actor at most 4096 bytes; a change set is at most --max-changes (default 10000, at most 1000000). Over a limit the command stops before it writes anything.
+
 Usage: damsel-cli annotate [OPTIONS] <PROJECT>
 
 Arguments:
@@ -992,7 +1001,10 @@ Options:
           [possible values: text, json]
 
       --function <TARGET>
-          Target function (0xADDR or current name)
+          Target function (0xADDR or current name); with --list, only annotations inside it
+
+      --at <PLACE>
+          Target place inside the image: an address or name that `resolve` accepts (a rename needs a function start)
 
       --pretty
           
@@ -1011,6 +1023,85 @@ Options:
 
       --undo
           Undo the newest annotation for the acting user
+
+      --kind <KIND>
+          With --list: only this kind (repeat for several)
+          
+          [possible values: rename, comment, tag]
+
+      --value <TEXT>
+          With --list: only values that contain TEXT
+
+      --actor <NAME>
+          With --list: only annotations of this actor
+
+      --rename-regex <PATTERN>
+          Rename every function whose name matches PATTERN (dry run unless --apply)
+
+      --to <TEMPLATE>
+          With --rename-regex: the new name, with $1 or ${name} for groups
+
+      --export <FILE>
+          Write every annotation as one JSON object per line (`-` for stdout)
+
+      --import <FILE>
+          Add the annotations of an --export file that the project lacks, each under the actor of its own line, not the acting user (dry run unless --apply)
+
+      --skip-duplicates
+          With --import: leave out the renames whose new name another function has, instead of refusing
+
+      --apply
+          Write the changes of --rename-regex or --import (without it nothing is written)
+
+      --max-changes <N>
+          Refuse a bulk change of more than N annotations (1 to 1000000)
+          
+          [default: 10000]
+
+  -h, --help
+          Print help (see a summary with '-h')
+===== damsel-cli import-symbols --help
+Rename functions from a symbol list of another tool.
+
+--from csv: rows of `address,name`, an optional header line (`address,name`), addresses in hex with 0x (0x1f00) or decimal (bare digits are decimal, not hex: 1f00 is refused and 4096 is 0x1000), fields in double quotes when they hold a comma (a quote inside is written twice).
+--from idc: the lines `MakeName(0x1f00, "name");` and `set_name(0x1f00, "name", flags);`, with optional spaces, single or double quotes, and backslash escapes (\\ \" \' \n \t \r \xHH). Every other line is counted as ignored.
+
+A row whose address is the start of a function becomes a rename of that function. Any other row is reported as skipped (the first 20 are listed) and creates nothing. A name that the function already has is counted as unchanged. The command refuses, before it writes, a malformed CSV row, one address with two names, and a new name that another function has (a function that the command leaves as it is counts); with --skip-duplicates the rows with such a name are left out instead, counted, and the first 20 listed. Nothing is written unless --apply is passed; the last line of a dry run says so.
+
+Limits: an input file is at most 64 MiB, a line at most 64 KiB (65536 bytes), a name, comment, tag or actor at most 4096 bytes; a change set is at most --max-changes (default 10000, at most 1000000). Over a limit the command stops before it writes anything.
+
+Usage: damsel-cli import-symbols [OPTIONS] --from <FROM> <PROJECT> <FILE>
+
+Arguments:
+  <PROJECT>
+          Project directory or analyzed binary
+
+  <FILE>
+          The symbol file
+
+Options:
+      --format <FORMAT>
+          [default: text]
+          [possible values: text, json]
+
+      --from <FROM>
+          Format of the symbol file
+          
+          [possible values: csv, idc]
+
+      --apply
+          Write the renames (without it nothing is written)
+
+      --pretty
+          
+
+      --max-changes <N>
+          Refuse a change of more than N renames (1 to 1000000)
+          
+          [default: 10000]
+
+      --skip-duplicates
+          Leave out the rows whose new name another function has, instead of refusing
 
   -h, --help
           Print help (see a summary with '-h')

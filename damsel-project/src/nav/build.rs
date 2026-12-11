@@ -107,6 +107,17 @@ const INDEXES: &str = r#"
     INSERT INTO name_fts (name_fts) VALUES ('rebuild');
 "#;
 
+/// The Swift names (`$s` or `_$s` first), with every column a search
+/// reads: [`super::Nav::swift_names`] reads these rows and no other. The
+/// condition is the text of [`super::query::SWIFT_NAME`], so that the
+/// planner takes this index for it.
+fn swift_name_index() -> String {
+    format!(
+        "CREATE INDEX nav_name_swift ON nav_name (name, kind, addr, display) WHERE {};",
+        super::query::SWIFT_NAME
+    )
+}
+
 #[derive(Default)]
 struct Function {
     /// Smallest `symbol_table` seed name.
@@ -552,6 +563,7 @@ pub(super) fn build(
     drop(insert_annotation);
     drop(insert_name);
     nav.execute_batch(INDEXES)?;
+    nav.execute_batch(&swift_name_index())?;
     nav.execute(
         "INSERT INTO nav_meta (key, value) VALUES ('key', ?1)",
         [key],

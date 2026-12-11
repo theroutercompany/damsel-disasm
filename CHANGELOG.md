@@ -10,6 +10,50 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- Annotations in bulk. `annotate <project> --at <place> --comment|--tag`
+  puts a comment or tag on any address inside the image that the place
+  resolver accepts
+  (`_main+0x10`, `0x1f04`); `--rename` with `--at` needs the start of a
+  function. `annotate --list` takes `--kind` (repeatable), `--value`,
+  `--actor` and `--function` (annotations on addresses inside that
+  function); with `--list`, `--function` is a filter and was ignored
+  before. `--rename-regex PATTERN --to TEMPLATE` renames every function
+  whose name matches (the first match is replaced; `$1` and `${name}` work)
+  and, like `--import FILE` and the new
+  `import-symbols <project> <file> --from csv|idc`, writes nothing unless
+  `--apply` is passed. They refuse, before any write, duplicate new names,
+  empty names, names with control characters, files over 64 MiB, lines
+  over 64 KiB, values over 4096 bytes and more than `--max-changes`
+  changes (default 10,000, at most 1,000,000). `--export FILE` (`-` for
+  stdout) writes one JSON object per annotation (`address`, `kind`,
+  `value`, `actor`, and `source` when the project has several sources);
+  `--import` adds what the project lacks and adds nothing the second time.
+  Measured on a project of 13,146 functions (x86_64 Linux container,
+  debug build): 1,000 renames applied in about 9 s and 10,000 in about
+  280 s, because each annotation was a transaction of its own. The bulk
+  commands now store each actor's annotations in one transaction through
+  `put_annotations`. On a project of 128,686 functions (debug build), 1,000
+  renames took 9.9 s with one write at a time and 3.4 s with the batch;
+  10,000 took 6.7 s with the batch.
+  A bulk change never gives a name that another function holds, counting
+  the functions it leaves as they are; the command is refused with the
+  first 20 collisions listed, or with `--skip-duplicates` (`--import`,
+  `import-symbols`) the rows that collide are left out and counted. A
+  `--to` template that names a group the pattern lacks is refused (write
+  `${1}_x`, not `$1_x`). `--at` refuses an address that no section holds,
+  and conflicts with `--list`. `--undo` conflicts with `--at`, `--function`,
+  `--rename`, `--comment`, `--tag` and `--list`, which it ignored before. An
+  `--import` dry run shows `old -> new` for renames (JSON rows carry
+  `previous`); of several renames for one address the last counts; a rename
+  to the name the function has is already present and not written; a byte
+  order mark is accepted; rows at an address no section holds are skipped.
+  `--export` writes a temporary file and renames
+  it over the target. `import-symbols` says when no line was recognised
+  (wrong `--from`). A bulk command counts the functions it leaves out
+  because another source has a function at the same address.
+  `search --regex` and the name filters (`--name --regex`) of `functions`,
+  `strings` and `symbols` escape control characters in the text error of a
+  bad pattern.
 - The terminal navigator has a session state and an update function (no
   command uses them yet).
 - `damsel_project::put_annotations` writes many annotations of one actor in
@@ -83,10 +127,29 @@ GitHub prerelease conventions:
   JSON of `functions`, `search` and `symbols`, as Swift names are. A
   search matches the readable or the raw form. `--raw-names` keeps the
   raw output byte for byte. A name the demangler does not read, or one
-  over 4096 bytes, keeps its raw name. Readable names in the navigation
-  index are tracked in #371. `inspect` shows the readable form of a C++
-  function name too: a `readable:` line in the text output, and
+  over 4096 bytes, keeps its raw name. `inspect` shows the readable form
+  of a C++ function name too: a `readable:` line in the text output, and
   `display_name` in the JSON.
+- The navigation index stores the readable form of C++ names, made when
+  the index is built (`index`, the rebuild after `analyze`, and the
+  listings, `callgraph` and `observe` when they build it). `search` matches
+  and shows the stored form and makes no C++ name readable per search, so
+  a default `search` costs about what `--raw-names` costs and a query with
+  no match pays nothing for readable names. An index built before this
+  change, or by another version of the C++ reader, is built again by the
+  next command that builds one; the commands that only read it (`resolve`,
+  `at`, `inspect`, `hexdump`, `explain`, `disasm` on a project) leave it as
+  it is. The output of every listing is unchanged.
+- One index build, and one listing command, spend a bounded amount on
+  readable C++ names in all: 1 MiB of text and 1,048,576 steps, plus 1,536
+  bytes and 1,024 steps for every C++ name offered so far. A system LLVM
+  library of 49,626 names needs 6.3 MB and 3.6 million steps, so real
+  binaries stay far below it. Past the budget the remaining names have no
+  readable form (they are shown and found raw), the command still
+  succeeds, and it prints one line on stderr saying so. The index marks
+  each such name, so a later search that shows one of them prints the same
+  line once. The same budget applies to the listings with
+  `DAMSEL_NAV_INDEX=off`.
 - Pseudocode prints an Objective-C message send in bracket form:
   `[x0 title];`, `[x0 setName:x2 age:x3]; /* arguments as integer
   registers */`. It used to print the stub name with two fixed
