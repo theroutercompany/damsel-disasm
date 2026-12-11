@@ -2051,3 +2051,90 @@ fn nav_index_mode_is_honoured() {
     let off = run_with_index("off", &["resolve", &project.arg, "_main"]);
     assert_eq!(off.code, Some(0), "{off:?}");
 }
+
+/// A project of `count` functions `fn_0000000`, `fn_0000001`, ... written
+/// through the store, with a fresh navigation index.
+fn many_functions(scratch: &Scratch, count: usize) -> String {
+    let functions: Vec<(u64, String)> = (0..count)
+        .map(|i| (0x1000 + 0x20 * i as u64, format!("fn_{i:07}")))
+        .collect();
+    let project = named_project(scratch, &[], &functions, &["_puts"]);
+    let built = run(&["functions", &project, "--limit", "1"]);
+    assert_eq!(built.code, Some(0), "{built:?}");
+    assert!(
+        std::path::Path::new(&project).join("nav.db").exists(),
+        "no index"
+    );
+    project
+}
+
+/// Past the first 10,000 names of a project the nearest name is still
+/// found, by every command that suggests function names, with the index
+/// and without it.
+#[test]
+fn a_typo_of_a_name_past_the_old_bound_is_corrected() {
+    let scratch = Scratch::new("many");
+    let project = many_functions(&scratch, 12_500);
+    for (target, typo) in [
+        ("fn_0011123", "fn_0011123x"),
+        ("fn_0012499", "fn_0012499x"),
+        ("fn_0010500", "fn_0010x00"),
+    ] {
+        let expect = format!("did you mean: {target}");
+        for mode in ["auto", "off"] {
+            for command in [
+                vec!["resolve", &project, typo],
+                vec!["inspect", &project, typo],
+                vec!["query", &project, "--callers-of", typo],
+                vec!["callgraph", &project, "--root", typo],
+            ] {
+                let mut args = vec!["--format", "json"];
+                args.extend(command.iter().copied());
+                let done = run_with_index(mode, &args);
+                assert_eq!(done.code, Some(1), "{mode} {command:?}: {done:?}");
+                let envelope: Value = serde_json::from_str(&done.stderr).expect("envelope");
+                let details = envelope["data"]["details"].as_str().unwrap_or_default();
+                assert!(
+                    details.starts_with(&expect),
+                    "{mode} {command:?}: `{details}` for {typo}"
+                );
+            }
+        }
+    }
+}
+
+/// `off` reads the facts even when a fresh index exists: an index whose
+/// name was changed behind the store's back (it stays fresh, its key is
+/// the store's) is read by `auto` and `require`, and not by `off`.
+#[test]
+fn off_reads_the_facts_when_an_index_exists() {
+    let scratch = Scratch::new("off");
+    let project = named_project(&scratch, &[], &[(0x1000, "_main".to_string())], &[]);
+    assert_eq!(run(&["functions", &project]).code, Some(0));
+    let index = Path::new(&project).join("nav.db");
+    assert!(index.exists());
+    {
+        let conn = rusqlite::Connection::open(&index).expect("open index");
+        let changed = conn
+            .execute(
+                "UPDATE nav_function SET name = '_indexed' WHERE name = '_main'",
+                [],
+            )
+            .expect("update function");
+        assert_eq!(changed, 1);
+        conn.execute(
+            "UPDATE nav_name SET name = '_indexed' WHERE name = '_main'",
+            [],
+        )
+        .expect("update name");
+    }
+    let found = |mode: &str, name: &str| {
+        run_with_index(mode, &["--format", "json", "resolve", &project, name]).code
+    };
+    for mode in ["auto", "require"] {
+        assert_eq!(found(mode, "_indexed"), Some(0), "{mode}");
+        assert_eq!(found(mode, "_main"), Some(1), "{mode}");
+    }
+    assert_eq!(found("off", "_main"), Some(0));
+    assert_eq!(found("off", "_indexed"), Some(1));
+}
