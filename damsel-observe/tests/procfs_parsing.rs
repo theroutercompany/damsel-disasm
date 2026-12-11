@@ -455,6 +455,104 @@ mod bounded_maps {
         );
     }
 
+    fn span_of(start: u64, end: u64, path: &str) -> String {
+        format!("{start:x}-{end:x} r--p 00000000 fe:00 688186                     {path}\n")
+    }
+
+    // Not reachable from a real kernel as far as known: a line that
+    // sorts before earlier lines without overlapping them. The note must
+    // not say that it begins inside a mapping.
+    #[test]
+    fn a_line_that_sorts_before_earlier_ones_without_overlap_is_told_as_that() {
+        let text = format!("{}{}", span(0x3000, 0x4000), span(0x1000, 0x2000));
+        let read = read_maps(text.as_bytes(), limits()).expect("reads");
+        assert_eq!(spans(&read), [(0x1000, 0x2000)]);
+        assert_eq!(read.notes.len(), 1, "{:?}", read.notes);
+        assert!(
+            read.notes[0].contains("before the end of a mapping printed before"),
+            "{:?}",
+            read.notes
+        );
+        assert!(!read.notes[0].contains("inside"), "{:?}", read.notes);
+    }
+
+    #[test]
+    fn the_path_budget_comes_back_when_a_region_is_dropped() {
+        // Five paths of 180 bytes fill most of the budget of 1000. A line that
+        // begins before all of them replaces them; the path after it
+        // fits.
+        let path = format!("/work/{}", "x".repeat(174));
+        let mut text = String::new();
+        for index in 0..5u64 {
+            text.push_str(&span_of(
+                0x5000 + 0x2000 * index,
+                0x6000 + 0x2000 * index,
+                &path,
+            ));
+        }
+        text.push_str(&span_of(0x1000, 0x4f000, "/s"));
+        text.push_str(&span_of(0x50000, 0x51000, &path));
+        let read = read_maps(text.as_bytes(), limits()).expect("reads");
+        assert_eq!(spans(&read), [(0x1000, 0x4f000), (0x50000, 0x51000)]);
+        assert_eq!(read.regions[1].backing, Backing::File(path));
+        assert_eq!(read.notes.len(), 1, "{:?}", read.notes);
+    }
+
+    #[test]
+    fn long_lines_and_paths_over_the_budget_that_were_dropped_are_not_counted() {
+        let long = format!("/work/{}", "d/".repeat(5000));
+        let path = format!("/work/{}", "x".repeat(174));
+        // A long line and six paths of 180 bytes, one of them over the
+        // budget of 1000, all replaced by the line that begins before
+        // them.
+        let mut text = span_of(0x5000, 0x6000, &long);
+        for index in 0..6u64 {
+            text.push_str(&span_of(
+                0x7000 + 0x2000 * index,
+                0x8000 + 0x2000 * index,
+                &path,
+            ));
+        }
+        text.push_str(&span_of(0x1000, 0x20000, "/s"));
+        let read = read_maps(text.as_bytes(), limits()).expect("reads");
+        assert_eq!(spans(&read), [(0x1000, 0x20000)]);
+        assert_eq!(read.notes.len(), 1, "{:?}", read.notes);
+        assert!(
+            read.notes[0].contains("changed while it was read"),
+            "{:?}",
+            read.notes
+        );
+    }
+
+    #[test]
+    fn the_note_for_a_cut_map_counts_the_lines_read() {
+        // The second line replaces the first: four lines are read and
+        // three regions kept before the fifth is left unread.
+        let text = format!(
+            "{}{}{}{}{}",
+            span(0x1000, 0x2000),
+            span(0x1000, 0x3000),
+            span(0x4000, 0x5000),
+            span(0x6000, 0x7000),
+            span(0x8000, 0x9000),
+        );
+        let read = read_maps(
+            text.as_bytes(),
+            MapsLimits {
+                regions: 3,
+                ..limits()
+            },
+        )
+        .expect("reads");
+        assert_eq!(read.regions.len(), 3);
+        let note = read.notes.last().expect("a note");
+        assert!(
+            note.contains("only the first 4 lines were read"),
+            "{:?}",
+            read.notes
+        );
+    }
+
     #[test]
     fn a_map_within_the_limits_reads_as_the_plain_parser_reads_it() {
         let read = read_maps(super::MAPS.as_bytes(), MapsLimits::default()).expect("reads");

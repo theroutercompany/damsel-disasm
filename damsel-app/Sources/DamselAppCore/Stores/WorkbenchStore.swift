@@ -235,6 +235,10 @@ public final class WorkbenchStore: ObservableObject {
     /// Counts the requests for the first page of the Functions list. An
     /// answer for an older request is dropped.
     private var projectFunctionsGeneration = 0
+    /// True while a step to the next or the previous function waits for
+    /// the server or for the jump it asked for (MAC-F30). A step asked
+    /// for in that time is dropped.
+    private var isSteppingFunction = false
     /// Counts the requests for a first page of strings, and the images
     /// and projects that were shown. An answer for an older count is
     /// dropped (MAC-F27).
@@ -983,6 +987,14 @@ public final class WorkbenchStore: ObservableObject {
             return referenceStepAvailability(.next)
         case .previousReference:
             return referenceStepAvailability(.previous)
+        case .nextFunction, .previousFunction:
+            guard project != nil else {
+                return .disabled(FunctionStep.needsProjectReason)
+            }
+            guard functionStepOrigin != nil else {
+                return .disabled(FunctionStep.noListingReason)
+            }
+            return .enabled
         case .followSelection:
             return .enabled
         case .graphSuccessorBlock, .graphPredecessorBlock, .graphNextBlockInLayer, .graphPreviousBlockInLayer,
@@ -2245,6 +2257,69 @@ public final class WorkbenchStore: ObservableObject {
         return await projectFunction(holding: instruction.address)
     }
 
+    // MARK: - Next and previous function (MAC-F30)
+
+    /// The address a step to a neighbouring function starts from: the
+    /// selected instruction, else the first row of the listing.
+    private var functionStepOrigin: UInt64? {
+        selectedInstruction?.address ?? disassembly?.instructions.first?.address
+    }
+
+    /// Goes to the next or the previous function of the open project.
+    /// Next goes to the function that starts after the selected
+    /// instruction (the first row of the listing without a selection).
+    /// Previous goes to the last function that starts before it, which
+    /// from inside a function is the start of that function. The server
+    /// is asked, because the Functions list holds only the pages and the
+    /// filter it shows. A row of the listing is selected in place and any
+    /// other address takes the jump path, which decodes it and records
+    /// the place it left. Returns false when there is no such function,
+    /// the request failed, the selection moved while it waited, or the
+    /// jump did not happen. Without such a function the banner says so.
+    @discardableResult
+    public func selectFunction(_ direction: FindDirection) async -> Bool {
+        guard !isSteppingFunction, let origin = functionStepOrigin else {
+            return false
+        }
+        isSteppingFunction = true
+        defer { isSteppingFunction = false }
+        guard let context = await annotationContextStartingServer() else {
+            return false
+        }
+        let target: ProjectFunction?
+        do {
+            target = try await FunctionStep.find(direction, from: origin) { query in
+                try await context.client.projectFunctions(projectId: context.projectId, query: query)
+            }
+        } catch {
+            return annotationRequestFailed(error, in: context)
+        }
+        guard isCurrent(context), functionStepOrigin == origin else {
+            return false
+        }
+        guard let target else {
+            bannerMessage = direction == .next ? FunctionStep.noNextMessage : FunctionStep.noPreviousMessage
+            return false
+        }
+        return await jumpReportingResult(to: target.address)
+    }
+
+    /// The name of the function that holds the selected instruction, for
+    /// the subtitle of the window. The Functions list gives the current
+    /// name, a rename included, else the listing gives its symbol. A
+    /// function without either is `sub_` and its start. Nil when the
+    /// listing, its analysis and the Functions list tell no function.
+    public var currentFunctionName: String? {
+        guard let function = selectionFunction else {
+            return nil
+        }
+        return FunctionStep.displayName(
+            start: function.start,
+            listedName: projectFunctions.first { $0.address == function.start }?.name,
+            symbol: function.symbol
+        )
+    }
+
     /// The text Edit Comment starts with: the comments of the function
     /// that the actor of the server wrote, one after the other. Empty
     /// when it wrote none.
@@ -2764,7 +2839,7 @@ public final class WorkbenchStore: ObservableObject {
             // The checks read the disk, so they run off the main actor
             // (MAC-D24).
             let validationMessage = await Task.detached(priority: .userInitiated) {
-                LocalFileValidator.message(for: url)
+                LocalFileValidator.message(for: url, enforcesUploadLimit: false)
             }.value
             guard requestID == loadRequestID else {
                 // A newer load replaced this one while the checks ran.
@@ -2777,8 +2852,8 @@ public final class WorkbenchStore: ObservableObject {
             }
         }
 
-        // The key describes the file that is uploaded, so it is read
-        // before the upload starts.
+        // The key describes the file that is opened, so it is read
+        // before the request starts.
         var loadedBookmarkKey: BookmarkFileKey?
         if bookmarkStore != nil {
             loadedBookmarkKey = await Self.readBookmarkFileKey(for: url)
@@ -2835,8 +2910,21 @@ public final class WorkbenchStore: ObservableObject {
                     self?.noteUploadProgress(operationID: busyID, sent: sent, total: total)
                 }
             }
+            // A local file is opened by its path, so the upload limit
+            // applies only when the file has to be uploaded (#482).
+            let checksUploadLimit = validatesLocalFiles
             let upload = try await cancellableRequest(busyID) {
-                try await uploadClient.uploadImage(fileURL: url, onProgress: onProgress)
+                try await uploadClient.openLocalFile(url, onProgress: onProgress) {
+                    guard checksUploadLimit else {
+                        return
+                    }
+                    let message = await Task.detached(priority: .userInitiated) {
+                        LocalFileValidator.uploadLimitMessage(for: url)
+                    }.value
+                    if let message {
+                        throw WorkbenchValidationError(message)
+                    }
+                }
             }
             guard requestID == loadRequestID else {
                 return
@@ -4702,9 +4790,9 @@ private final class ServerExitFlag {
     var exited = false
 }
 
-/// The checks on a file the user chose, before it is uploaded. They read
-/// the disk, so they are not tied to the main actor and `loadFile` awaits
-/// them on another thread (MAC-D24).
+/// The checks on a file the user chose, before it is opened or uploaded.
+/// They read the disk, so they are not tied to the main actor and
+/// `loadFile` awaits them on another thread (MAC-D24).
 enum LocalFileValidator {
     /// The server refuses a request body above this size
     /// (`MAX_UPLOAD_BYTES` in the server).
@@ -4712,11 +4800,13 @@ enum LocalFileValidator {
 
     /// The largest file the app sends (MAC-D08). The limit applies to the
     /// whole request, so room is left for the multipart framing around
-    /// the file. A larger file is refused before it is read.
+    /// the file. A larger file is refused before it is uploaded.
     static let maxFileBytes: UInt64 = maxUploadBytes - 64 * 1024
 
-    /// The reason the file cannot be loaded, nil when it can.
-    static func message(for url: URL) -> String? {
+    /// The reason the file cannot be loaded, nil when it can. The upload
+    /// limit is left out when the file is opened by its path, which has
+    /// no such limit (#482); `uploadLimitMessage` checks it for an upload.
+    static func message(for url: URL, enforcesUploadLimit: Bool = true) -> String? {
         let path = url.path
         let fileManager = FileManager.default
         var isDirectory: ObjCBool = false
@@ -4734,9 +4824,8 @@ enum LocalFileValidator {
             if size.uint64Value == 0 {
                 return "Selected file is empty: \(url.lastPathComponent)"
             }
-            if size.uint64Value > maxFileBytes {
-                let limit = maxUploadBytes / (1024 * 1024)
-                return "Selected file is too large for the \(limit) MiB upload limit: \(url.lastPathComponent)"
+            if enforcesUploadLimit, let message = uploadLimitMessage(forSize: size.uint64Value, of: url) {
+                return message
             }
         }
         switch headerKind(of: url) {
@@ -4747,6 +4836,24 @@ enum LocalFileValidator {
         case .unsupported:
             return "Selected file is not a Mach-O, universal or ELF64 binary: \(url.lastPathComponent)"
         }
+    }
+
+    /// The reason the file is too large to upload, nil when it fits.
+    static func uploadLimitMessage(for url: URL) -> String? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attributes[.size] as? NSNumber
+        else {
+            return nil
+        }
+        return uploadLimitMessage(forSize: size.uint64Value, of: url)
+    }
+
+    private static func uploadLimitMessage(forSize size: UInt64, of url: URL) -> String? {
+        guard size > maxFileBytes else {
+            return nil
+        }
+        let limit = maxUploadBytes / (1024 * 1024)
+        return "Selected file is too large for the \(limit) MiB upload limit: \(url.lastPathComponent)"
     }
 
     /// The format the first bytes of the file name; `.unsupported` when

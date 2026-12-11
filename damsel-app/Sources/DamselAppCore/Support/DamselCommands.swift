@@ -24,6 +24,8 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case showReferences = "navigation.references_to"
     case nextReference = "navigation.next_reference"
     case previousReference = "navigation.previous_reference"
+    case nextFunction = "navigation.next_function"
+    case previousFunction = "navigation.previous_function"
     case graphSuccessorBlock = "graph.successor_block"
     case graphPredecessorBlock = "graph.predecessor_block"
     case graphNextBlockInLayer = "graph.next_block_in_layer"
@@ -345,6 +347,21 @@ public enum DamselCommandRegistry {
             title: "Previous Reference",
             menuPath: ["Navigate"],
             shortcut: DamselCommandShortcut("g", modifiers: [.command, .control, .shift])
+        ),
+        // Go to the next or the previous function of the open project
+        // (MAC-F30). Control with an arrow alone is Mission Control and
+        // the windows of the app, so the keys have Command too.
+        DamselCommandDescriptor(
+            id: .nextFunction,
+            title: "Next Function",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("\u{F701}", modifiers: [.command, .control])
+        ),
+        DamselCommandDescriptor(
+            id: .previousFunction,
+            title: "Previous Function",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("\u{F700}", modifiers: [.command, .control])
         ),
         // Move the selected block of the graph and go to it (MAC-F09).
         // The arrow keys and Return do the same while the graph has the
