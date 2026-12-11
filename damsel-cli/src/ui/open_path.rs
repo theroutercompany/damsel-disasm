@@ -309,7 +309,8 @@ const PREFIX_BYTES: usize = 4096;
 /// follows it (an ELF of another class, byte order or machine, an object
 /// file, a 32-bit Mach-O, a thin Mach-O for another CPU, a universal file
 /// with no arm64 entry) is refused here too, with the refusal an upload
-/// of the whole file gets, so that it is not read first. Nothing the
+/// of the whole file gets (see [`macho_header_refusal`] for where the
+/// words can differ), so that it is not read first. Nothing the
 /// loader could take is refused: a header these checks cannot see in
 /// `prefix` passes, and the loader decides.
 fn known_format(prefix: &[u8], name: &str) -> Result<(), OpenFailure> {
@@ -790,6 +791,17 @@ mod tests {
             [0xfe, 0xed, 0xfa, 0xcf],
         ] {
             assert!(known_format(&magic, "x").is_ok(), "{magic:x?}");
+        }
+        // Under the 16 bytes the loader reads to tell a kind, a file is
+        // left to the loader, which refuses it in its own words.
+        let mut thin_x86_64 = macho_header(0x0100_0007, 3);
+        thin_x86_64.truncate(12);
+        for short in [
+            &[0xfe, 0xed, 0xfa, 0xce][..],
+            &thin_x86_64,
+            &fat_header(&[]),
+        ] {
+            assert!(known_format(short, "x").is_ok(), "{short:x?}");
         }
         for short in [&b""[..], b"\x7fE", b"MZ"] {
             assert!(
