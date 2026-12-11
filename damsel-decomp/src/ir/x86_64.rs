@@ -160,7 +160,10 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
                 current
                     .statements
                     .extend(statements.into_iter().map(|s| s.with_site(site)));
-                let noreturn = current.statements.last().is_some_and(super::is_noreturn_call);
+                let noreturn = current
+                    .statements
+                    .last()
+                    .is_some_and(|statement| super::is_noreturn_call(statement, original));
                 match flags {
                     Flags::Unchanged => {}
                     Flags::Exact(expression) => {

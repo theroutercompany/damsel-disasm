@@ -21,12 +21,12 @@ const X86_64: [u8; 11] = [
 /// How the disassembly names the callee of the first instruction.
 #[derive(Clone, Copy)]
 enum Naming {
-    /// A target-symbol annotation on the call.
+    /// A target-symbol annotation on the call: a function defined in the
+    /// image, or a name the user gave.
     Symbol,
-    /// A stub reference whose section is a Mach-O one (leading `__`).
+    /// A stub reference whose section is a Mach-O one (leading `__`): an
+    /// import. This is the only shape a noreturn call has today.
     MachOStub,
-    /// A stub reference of an ELF PLT.
-    ElfStub,
 }
 
 fn name_callee(call: &mut damsel_core::DecodedInstruction, callee: &str, naming: Naming) {
@@ -45,14 +45,10 @@ fn name_callee(call: &mut damsel_core::DecodedInstruction, callee: &str, naming:
                 address: target,
                 name: callee.to_string(),
             }),
-        Naming::MachOStub | Naming::ElfStub => {
-            let section = match naming {
-                Naming::MachOStub => "__stubs",
-                _ => ".plt",
-            };
+        Naming::MachOStub => {
             call.references.push(damsel_core::Reference::Stub {
                 stub_address: target,
-                section: Some(section.to_string()),
+                section: Some("__stubs".to_string()),
                 pointer_section: None,
                 pointer_address: None,
                 helper_address: None,
@@ -115,36 +111,26 @@ fn assert_ends_path(function: &IrFunction, call_text: &str, next: u64) {
         .iter()
         .position(|line| line.ends_with("();") && line.contains(call_text))
         .unwrap_or_else(|| panic!("no call to `{call_text}` in {listing:#?}"));
-    assert_eq!(listing[call + 1], "trap;", "{listing:#?}");
+    assert_eq!(listing[call + 1], "// does not return", "{listing:#?}");
+    assert!(!listing.contains(&"trap;".to_string()), "{listing:#?}");
 }
 
 #[test]
 fn arm64_bl_abort_ends_the_path() {
-    for (name, naming) in [
-        ("_abort", Naming::Symbol),
-        ("abort", Naming::Symbol),
-        ("_abort", Naming::MachOStub),
-        ("abort", Naming::ElfStub),
-        ("abort@plt", Naming::Symbol),
-        ("abort@@GLIBC_2.2.5", Naming::Symbol),
-    ] {
+    for (name, naming) in [("_abort", Naming::MachOStub), ("_exit", Naming::MachOStub)] {
         let function = arm64(name, naming);
-        assert_ends_path(&function, "abort", 0x1004);
+        assert_ends_path(&function, name.trim_start_matches('_'), 0x1004);
     }
 }
 
 #[test]
 fn x86_64_call_stack_chk_fail_ends_the_path() {
     for (name, naming) in [
-        ("___stack_chk_fail", Naming::Symbol),
-        ("__stack_chk_fail", Naming::Symbol),
         ("___stack_chk_fail", Naming::MachOStub),
-        ("__stack_chk_fail", Naming::ElfStub),
-        ("__stack_chk_fail@plt", Naming::Symbol),
-        ("__stack_chk_fail@@GLIBC_2.4", Naming::Symbol),
+        ("___longjmp_chk", Naming::MachOStub),
     ] {
         let function = x86_64(name, naming);
-        assert_ends_path(&function, "stack_chk_fail", 0x1005);
+        assert_ends_path(&function, name.trim_start_matches('_'), 0x1005);
     }
 }
 
@@ -152,7 +138,7 @@ fn x86_64_call_stack_chk_fail_ends_the_path() {
 fn a_call_to_an_ordinary_function_falls_through() {
     for function in [
         arm64("_printf", Naming::MachOStub),
-        x86_64("printf@plt", Naming::Symbol),
+        x86_64("printf", Naming::Symbol),
     ] {
         assert_eq!(function.blocks.len(), 1, "{function:#?}");
         assert_eq!(calls_in(&function, 0), 1, "{function:#?}");
@@ -257,4 +243,38 @@ fn x86_64_renamed(import: &str, new_name: &str) -> IrFunction {
     let mut instructions = damsel_core::decode_x86_64(&X86_64, 0x1000, None).unwrap();
     renamed(&mut instructions[0], import, new_name);
     lift_x86_64(&instructions)
+}
+
+/// Mach-O C symbols carry exactly one underscore: `__abort` is the C name
+/// `_abort`, which is not in the table.
+#[test]
+fn a_second_underscore_is_part_of_the_name() {
+    for function in [
+        arm64("__abort", Naming::MachOStub),
+        x86_64("__abort", Naming::MachOStub),
+    ] {
+        assert_eq!(function.blocks.len(), 1, "{function:#?}");
+        assert_eq!(function.blocks[0].terminator, IrTerminator::Return);
+    }
+}
+
+/// A real trap instruction keeps `trap;`; only the end of a path at a
+/// noreturn call reads `// does not return`.
+#[test]
+fn a_trap_instruction_still_renders_as_trap() {
+    // 1000: brk #1
+    let arm = lift_arm64(
+        &damsel_core::decode_aarch64(&0xd4200020u32.to_le_bytes(), 0x1000, None).unwrap(),
+    );
+    // 1000: ud2
+    let x86 = lift_x86_64(&damsel_core::decode_x86_64(&[0x0f, 0x0b], 0x1000, None).unwrap());
+    for function in [arm, x86] {
+        assert_eq!(function.blocks[0].terminator, IrTerminator::Trap);
+        let listing = lines(&function);
+        assert!(listing.contains(&"trap;".to_string()), "{listing:#?}");
+        assert!(
+            !listing.iter().any(|l| l.contains("does not return")),
+            "{listing:#?}"
+        );
+    }
 }

@@ -676,7 +676,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
             // own. The call statement stays, so it still renders.
             if current.statements[first_statement..]
                 .iter()
-                .any(super::is_noreturn_call)
+                .any(|statement| super::is_noreturn_call(statement, instruction))
             {
                 let next = instruction.address.checked_add(instruction.size as u64);
                 current.terminator = IrTerminator::Trap;
