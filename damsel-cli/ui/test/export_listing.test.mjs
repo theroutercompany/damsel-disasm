@@ -163,7 +163,7 @@ test("file_name_is_file_dash_function_with_unsafe_characters_replaced", async ()
   const { listingFileName } = await loadApp();
   assert.equal(listingFileName("arm64-symbolized", "_main"), "arm64-symbolized-_main.s");
   assert.equal(listingFileName("a b/c", "std::foo<int>"), "a_b_c-std__foo_int_.s");
-  assert.equal(listingFileName("..\\x:y", "?*|\"\u0000z"), ".._x_y-_____z.s");
+  assert.equal(listingFileName("..\\x:y", "?*|\"\u0000z"), "_x_y-_____z.s");
   assert.equal(listingFileName("", ""), "listing.s");
   assert.equal(listingFileName("a.out", ""), "a.out.s");
   const long = listingFileName("f".repeat(300), "g".repeat(300));
@@ -185,12 +185,14 @@ test("the_extent_of_a_function_runs_to_the_next_function_of_the_project", async 
     name: "_a",
     start: "0x100",
     end: "0x108",
+    capOnly: false,
   });
   // The last function has no end the page knows.
   assert.deepEqual(listingExtent(instructions, 3, [], functions, new Map()), {
     name: "_b",
     start: "0x108",
     end: null,
+    capOnly: false,
   });
 });
 
@@ -203,11 +205,13 @@ test("without_a_project_the_extent_runs_to_the_next_label", async () => {
     name: "_a",
     start: "0x100",
     end: "0x108",
+    capOnly: false,
   });
   assert.deepEqual(listingExtent(instructions, 3, [], null, new Map()), {
     name: "_b",
     start: "0x108",
     end: null,
+    capOnly: false,
   });
 });
 
@@ -247,8 +251,53 @@ test("the_end_of_the_section_ends_a_function_that_nothing_else_ends", async () =
     name: "_a",
     start: "0x100",
     end: "0x108",
+    capOnly: true,
   });
   // A label that comes earlier still wins.
   instructions[1].labels = ["_b"];
   assert.equal(listingExtent(instructions, 0, sections, null, new Map()).end, "0x104");
+});
+
+test("a_section_end_is_only_a_cap_when_no_label_or_function_ends_the_function", async () => {
+  const { listingExtent, trimListing } = await loadApp();
+  // The window ends inside the function: no later label is loaded.
+  const instructions = rowsOf("0x100", "0x104");
+  instructions[0].labels = ["_a"];
+  const sections = [{ name: ".text", address: "0x100", size: "0x10000" }];
+  const extent = listingExtent(instructions, 1, sections, null, new Map());
+  assert.equal(extent.end, "0x10100");
+  assert.equal(extent.capOnly, true);
+  // With a project the next function (or the section end) is the known end.
+  const project = listingExtent(instructions, 1, sections, [{ address: "0x100", name: "_a" }], new Map());
+  assert.equal(project.capOnly, false);
+  // Rows fetched later: a label before the cap still ends the function.
+  const fetched = rowsOf("0x100", "0x104", "0x108", "0x10c");
+  fetched[0].labels = ["_a"];
+  fetched[2].labels = ["_b"];
+  assert.deepEqual(
+    trimListing(fetched, "0x100", "0x10100", true).map((r) => r.address),
+    ["0x100", "0x104"],
+  );
+  // A known end is not cut by a label inside the function.
+  assert.deepEqual(
+    trimListing(fetched, "0x100", "0x10c", false).map((r) => r.address),
+    ["0x100", "0x104", "0x108"],
+  );
+});
+
+test("a_file_name_has_no_leading_dots", async () => {
+  const { listingFileName } = await loadApp();
+  assert.equal(listingFileName(".bashrc", "main"), "bashrc-main.s");
+  assert.equal(listingFileName("...", "main"), "main.s");
+  assert.equal(listingFileName("...", "..."), "listing.s");
+  assert.equal(listingFileName("a.out", ".x"), "a.out-x.s");
+});
+
+test("an_export_is_current_only_for_the_image_it_started_on", async () => {
+  const { exportIsCurrent } = await loadApp();
+  const started = { imageId: "img-1", fileName: "a", architecture: "arm64" };
+  assert.equal(exportIsCurrent(started, { imageId: "img-1" }), true);
+  assert.equal(exportIsCurrent(started, { imageId: "img-2" }), false);
+  assert.equal(exportIsCurrent(started, { imageId: null }), false);
+  assert.equal(exportIsCurrent({ imageId: null }, { imageId: null }), false);
 });
