@@ -212,3 +212,15 @@ test("data_rows_include_the_string_preview", async () => {
   });
   assert.equal(row(rows, "string").values[0].text, '"ok\\n"');
 });
+
+// A read that failed for a reason that may pass (no answer, a server error)
+// is read again when the row is selected again; a refusal (4xx) is kept.
+test("data_read_retries_only_a_failure_that_may_pass", async () => {
+  const { dataReadIsFinal } = await loadApp();
+  assert.equal(dataReadIsFinal(200), true);
+  assert.equal(dataReadIsFinal(404), true);
+  assert.equal(dataReadIsFinal(400), true);
+  assert.equal(dataReadIsFinal(500), false);
+  assert.equal(dataReadIsFinal(503), false);
+  assert.equal(dataReadIsFinal(null), false);
+});
