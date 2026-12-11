@@ -176,6 +176,7 @@ test("the_extent_of_a_function_runs_to_the_next_function_of_the_project", async 
   const { listingExtent } = await loadApp();
   const instructions = rowsOf("0x100", "0x104", "0x108", "0x10c");
   instructions[0].labels = ["_a"];
+  instructions[2].labels = ["_b"];
   const functions = [
     { address: "0x100", name: "_a" },
     { address: "0x108", name: "_b" },
@@ -235,4 +236,19 @@ test("trimming_keeps_the_rows_from_the_start_up_to_the_end", async () => {
     ["0x100", "0x104"],
   );
   assert.deepEqual(trimListing([], "0x100", null), []);
+});
+
+test("the_end_of_the_section_ends_a_function_that_nothing_else_ends", async () => {
+  const { listingExtent } = await loadApp();
+  const instructions = rowsOf("0x100", "0x104", "0x108");
+  instructions[0].labels = ["_a"];
+  const sections = [{ name: "__TEXT:__text", address: "0x100", size: "0x8" }];
+  assert.deepEqual(listingExtent(instructions, 1, sections, null, new Map()), {
+    name: "_a",
+    start: "0x100",
+    end: "0x108",
+  });
+  // A label that comes earlier still wins.
+  instructions[1].labels = ["_b"];
+  assert.equal(listingExtent(instructions, 0, sections, null, new Map()).end, "0x104");
 });
