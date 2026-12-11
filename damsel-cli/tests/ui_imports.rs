@@ -277,6 +277,9 @@ fn imports_with_a_malformed_paging_value_is_refused() {
     for query in ["?offset=-1", "?limit=abc", "?offset=1.5"] {
         let response = server.imports(&image, query);
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+        let body: Value = response.json().expect("json body");
+        assert_eq!(body["code"], "invalid_args", "{query}");
+        assert!(body["message"].as_str().is_some_and(|m| !m.is_empty()));
     }
 }
 

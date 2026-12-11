@@ -223,4 +223,35 @@ mod tests {
         assert_eq!(rows[1].address, None);
         assert_eq!(rows[1].library, None);
     }
+
+    #[test]
+    fn an_elf_drops_a_versioned_name_when_the_bare_name_is_listed() {
+        let bytes = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("workspace root")
+                .join("fixtures/bin/elf-x86_64-sample"),
+        )
+        .expect("fixture");
+        let mut elf = damsel_elf::load_bytes(None, bytes).expect("elf image");
+        let undefined = |name: &str, dynamic: bool| damsel_elf::ElfSymbol {
+            name: name.to_string(),
+            address: 0,
+            size: 0,
+            defined: false,
+            is_text: false,
+            dynamic,
+            is_import: true,
+            version: None,
+        };
+        elf.symbols.extend([
+            undefined("free", true),
+            undefined("free@GLIBC_2.2.5", false),
+            undefined("memcpy@@GLIBC_2.14", false),
+            undefined("only@GLIBC_2.2.5", false),
+        ]);
+        let rows = filtered_sorted(image_imports(&ServedImage::Elf(Box::new(elf))), "");
+        let names: Vec<_> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, ["free", "memcpy@@GLIBC_2.14", "only@GLIBC_2.2.5"]);
+    }
 }
