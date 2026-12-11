@@ -54,6 +54,11 @@ pub fn annotation_facts_sql() -> String {
 
 pub struct SqliteStore {
     conn: Connection,
+    /// This handle created the store and has not begun a batch yet.
+    created: bool,
+    /// A batch of [`SqliteStore::begin_load`] runs without the
+    /// write-ahead log.
+    loading: bool,
 }
 
 /// Open (or create) the store at `path`.
@@ -219,7 +224,11 @@ fn init(
         }
     }
 
-    Ok(SqliteStore { conn })
+    Ok(SqliteStore {
+        conn,
+        created: create == Create::New,
+        loading: false,
+    })
 }
 
 /// See [`super::is_project_store`].
@@ -341,19 +350,72 @@ impl SqliteStore {
     /// [`Self::rollback_batch`]; single-writer discipline means the caller
     /// already owns exclusivity.
     pub fn begin_batch(&mut self) -> Result<(), StoreError> {
+        self.created = false;
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         Ok(())
     }
 
-    /// Commit the batch opened by [`Self::begin_batch`].
+    /// [`Self::begin_batch`] for the first write to a store this handle
+    /// created ([`Create::New`]), such as an analysis filling a new
+    /// project. The batch runs in SQLite's rollback-journal mode: its pages
+    /// go to the file once, where the write-ahead log would take every page
+    /// and copy it into the file again at the next checkpoint.
+    /// [`Self::commit_batch`] and [`Self::rollback_batch`] switch the store
+    /// back to the write-ahead log.
+    ///
+    /// On any other store, or when SQLite refuses the switch (another
+    /// connection has the file open), it is [`Self::begin_batch`].
+    ///
+    /// What differs while the batch runs: a reader that opens the file
+    /// waits for the batch or is told the file is busy, where under the
+    /// write-ahead log it would read the store as it was before the
+    /// batch. A process killed during the batch leaves `project.db` with
+    /// the schema and a `-journal`; the next connection to open it rolls
+    /// the batch back, which leaves the same store a killed batch under
+    /// the write-ahead log leaves.
+    pub fn begin_load(&mut self) -> Result<(), StoreError> {
+        if self.created {
+            // SQLite answers busy while another connection has the file
+            // open; the batch then stays in the log.
+            let mode = self
+                .conn
+                .query_row("PRAGMA journal_mode = DELETE", [], |r| {
+                    r.get::<_, String>(0)
+                });
+            self.loading = mode.is_ok_and(|mode| mode.eq_ignore_ascii_case("delete"));
+        }
+        let begun = self.begin_batch();
+        if begun.is_err() {
+            self.end_load();
+        }
+        begun
+    }
+
+    /// Back to the write-ahead log after a batch of [`Self::begin_load`].
+    /// A failure is left alone: the batch has ended, and every later open
+    /// of the store sets the write-ahead log again.
+    fn end_load(&mut self) {
+        if std::mem::take(&mut self.loading) {
+            let _ = self
+                .conn
+                .query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0));
+        }
+    }
+
+    /// Commit the batch opened by [`Self::begin_batch`] or
+    /// [`Self::begin_load`].
     pub fn commit_batch(&mut self) -> Result<(), StoreError> {
         self.conn.execute_batch("COMMIT")?;
+        self.end_load();
         Ok(())
     }
 
-    /// Roll back the batch opened by [`Self::begin_batch`].
+    /// Roll back the batch opened by [`Self::begin_batch`] or
+    /// [`Self::begin_load`].
     pub fn rollback_batch(&mut self) -> Result<(), StoreError> {
-        self.conn.execute_batch("ROLLBACK")?;
+        let rolled_back = self.conn.execute_batch("ROLLBACK");
+        self.end_load();
+        rolled_back?;
         Ok(())
     }
 
@@ -995,8 +1057,8 @@ impl SqliteStore {
 mod tests {
     use crate::{
         AddressSpaceId, AnalysisFact, AnalysisProjectMeta, AnalysisSourceKind, Confidence, Create,
-        FactKind, FactProvenance, ObjectId, ProjectId, SourceRecord, TypedStore, is_project_store,
-        names, open_store,
+        FactKind, FactProvenance, ObjectId, ProjectId, ProjectStore, SourceRecord, TypedStore,
+        is_project_store, names, open_store,
     };
     use rusqlite::{Connection, OpenFlags};
     use std::collections::BTreeMap;
@@ -1006,6 +1068,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const INTERRUPT_DB: &str = "DAMSEL_TEST_INTERRUPT_DB";
+    const INTERRUPT_LOAD_DB: &str = "DAMSEL_TEST_INTERRUPT_LOAD_DB";
     const LOCK_DB: &str = "DAMSEL_TEST_LOCK_DB";
     const LOCK_JOURNAL_MODE: &str = "DAMSEL_TEST_LOCK_JOURNAL_MODE";
     const LOCK_READY: &str = "DAMSEL_TEST_LOCK_READY";
@@ -1113,6 +1176,149 @@ mod tests {
             store.put_fact(fact).unwrap();
         }
         std::process::exit(0);
+    }
+
+    /// One source and `count` seed facts, as an analysis writes them.
+    fn write_facts(store: &mut super::SqliteStore, count: u64) {
+        let source_id = store
+            .add_source(SourceRecord {
+                source_id: 0,
+                kind: AnalysisSourceKind::MachOImage,
+                label: Some("tool".to_string()),
+                content_hash: None,
+                parent_source_id: None,
+                address_spaces: vec![AddressSpaceId::new(names::IMAGE_VMADDR)],
+            })
+            .unwrap();
+        for address in 0..count {
+            store
+                .put_fact(AnalysisFact {
+                    source_id,
+                    object_id: Some(ObjectId::new("function", format!("{address:#x}"))),
+                    kind: FactKind::new("seed"),
+                    payload: "symbol_table".to_string(),
+                    confidence: Confidence::Exact,
+                    provenance: FactProvenance::analyzer("test", "0"),
+                })
+                .unwrap();
+        }
+    }
+
+    fn journal_mode(store: &super::SqliteStore) -> String {
+        store.pragmas().unwrap().0.to_ascii_lowercase()
+    }
+
+    /// Child of `spawn_child`: creates the store at
+    /// `$DAMSEL_TEST_INTERRUPT_LOAD_DB`, writes a source and facts in a
+    /// load and exits with neither commit nor close, as an `analyze` that
+    /// is killed does.
+    #[test]
+    fn child_interrupts_a_load() {
+        let Some(path) = std::env::var_os(INTERRUPT_LOAD_DB) else {
+            return;
+        };
+        let mut store = open_store(Path::new(&path), Create::New, &meta()).unwrap();
+        store.begin_load().unwrap();
+        write_facts(&mut store, 20_000);
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn a_load_on_a_new_store_bypasses_the_wal_and_ends_in_it() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("project.db");
+        let mut store = open_store(&db, Create::New, &meta()).unwrap();
+        store.begin_load().unwrap();
+        assert_eq!(journal_mode(&store), "delete");
+        write_facts(&mut store, 5_000);
+        // The rows went to the file, not to a log.
+        assert!(!sibling(&db, "-wal").exists());
+        store.commit_batch().unwrap();
+        assert_eq!(journal_mode(&store), "wal");
+        assert_eq!(store.fact_count().unwrap(), 5_000);
+        assert!(!sibling(&db, "-journal").exists());
+
+        // A later batch of the same handle uses the log.
+        store.begin_load().unwrap();
+        assert_eq!(journal_mode(&store), "wal");
+        store.rollback_batch().unwrap();
+        drop(store);
+
+        let store = open_store(&db, Create::Existing, &meta()).unwrap();
+        assert_eq!(journal_mode(&store), "wal");
+        assert_eq!(store.fact_count().unwrap(), 5_000);
+    }
+
+    #[test]
+    fn a_rolled_back_load_leaves_an_empty_store_in_the_wal() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("project.db");
+        let mut store = open_store(&db, Create::New, &meta()).unwrap();
+        store.begin_load().unwrap();
+        write_facts(&mut store, 1_000);
+        store.rollback_batch().unwrap();
+        assert_eq!(journal_mode(&store), "wal");
+        assert_eq!(store.fact_count().unwrap(), 0);
+        assert!(store.sources().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_load_on_an_existing_store_is_a_batch() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("project.db");
+        drop(open_store(&db, Create::New, &meta()).unwrap());
+        let mut store = open_store(&db, Create::Existing, &meta()).unwrap();
+        store.begin_load().unwrap();
+        assert_eq!(journal_mode(&store), "wal");
+        write_facts(&mut store, 10);
+        store.commit_batch().unwrap();
+        assert_eq!(store.fact_count().unwrap(), 10);
+    }
+
+    #[test]
+    fn a_load_beside_another_connection_is_a_batch() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("project.db");
+        let mut store = open_store(&db, Create::New, &meta()).unwrap();
+        // A reader holds the file open: SQLite refuses to leave the log.
+        let reader = Connection::open(&db).unwrap();
+        reader
+            .query_row("SELECT COUNT(*) FROM facts", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+        store.begin_load().unwrap();
+        assert_eq!(journal_mode(&store), "wal");
+        write_facts(&mut store, 10);
+        store.commit_batch().unwrap();
+        assert_eq!(store.fact_count().unwrap(), 10);
+        drop(reader);
+    }
+
+    /// A load killed before its commit leaves the schema in `project.db`
+    /// and a `-journal`. The store still reads as a project, and the next
+    /// open rolls the load back to an empty project in the log.
+    #[test]
+    fn a_killed_load_leaves_an_empty_project() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = new_dir(root.path(), "killed");
+        let db = dir.join("project.db");
+        let status = spawn_child(
+            "store::sqlite::tests::child_interrupts_a_load",
+            &[(INTERRUPT_LOAD_DB, db.as_os_str())],
+        )
+        .wait()
+        .unwrap();
+        assert!(status.success());
+        assert!(std::fs::metadata(sibling(&db, "-journal")).unwrap().len() > 0);
+        assert!(!sibling(&db, "-wal").exists());
+        assert!(main_file_tables(&db) > 0);
+        assert!(check(&db));
+
+        let store = open_store(&db, Create::Existing, &meta()).unwrap();
+        assert_eq!(journal_mode(&store), "wal");
+        assert_eq!(store.fact_count().unwrap(), 0);
+        assert!(store.sources().unwrap().is_empty());
+        drop(store);
+        assert!(!sibling(&db, "-journal").exists());
     }
 
     /// Child of `spawn_child`: another application's database, mid-write,
