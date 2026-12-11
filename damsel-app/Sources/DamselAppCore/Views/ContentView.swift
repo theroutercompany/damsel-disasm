@@ -104,7 +104,8 @@ public struct ContentView: View {
         .background(
             WindowMetadataBridge(
                 fileURL: store.selectedFileURL,
-                fileName: store.loadedImage?.fileName
+                fileName: store.loadedImage?.fileName,
+                functionName: store.currentFunctionName
             )
         )
         .sheet(isPresented: $isCommandPalettePresented) {
@@ -263,6 +264,10 @@ public struct ContentView: View {
             Task { await store.selectReference(.next) }
         case .previousReference:
             Task { await store.selectReference(.previous) }
+        case .nextFunction:
+            Task { await store.selectFunction(.next) }
+        case .previousFunction:
+            Task { await store.selectFunction(.previous) }
         case .undoAnnotation:
             Task { await store.undoAnnotation() }
         case .redoAnnotation:
@@ -467,6 +472,8 @@ private struct BannerView: View {
 private struct WindowMetadataBridge: NSViewRepresentable {
     let fileURL: URL?
     let fileName: String?
+    /// The function that holds the selected instruction (MAC-F30).
+    let functionName: String?
 
     func makeNSView(context: Context) -> NSView {
         NSView()
@@ -480,6 +487,7 @@ private struct WindowMetadataBridge: NSViewRepresentable {
 
             window.representedURL = fileURL
             window.title = DamselFormat.workbenchWindowTitle(fileName: fileName)
+            window.subtitle = DamselFormat.workbenchWindowSubtitle(function: functionName)
         }
     }
 }
