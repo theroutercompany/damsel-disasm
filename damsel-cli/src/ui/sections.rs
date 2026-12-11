@@ -38,7 +38,7 @@ struct Entropy {
 /// last ending at its end).
 fn sample_ranges(len: usize, cap: usize) -> Vec<Range<usize>> {
     if len <= cap {
-        return vec![0..len];
+        return std::iter::once(0..len).collect();
     }
     let chunks = SAMPLE_CHUNKS.min(cap.max(1));
     let size = (cap / chunks).max(1);
