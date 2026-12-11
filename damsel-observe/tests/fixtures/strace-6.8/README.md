@@ -543,3 +543,65 @@ int main(int argc, char **argv) {
   return 0;
 }
 ```
+
+## Round 3
+
+    cc -O1 -g0 eacces4.c -o eacces4
+    strace -ff -ttt -T -yy -e trace=memory,process -o eacces-private-btf/t ./eacces4
+
+`eacces-private-btf/` (`eacces4.c`, recorded on Linux 6.18; the kernel must map
+`/sys/kernel/btf/vmlinux`): a shared mapping of `a.bin` (opened O_RDWR, mapped
+PROT_READ) and right after it a private PROT_READ mapping of
+`/sys/kernel/btf/vmlinux`, which the kernel maps without the right to write.
+`mprotect` over both is refused with EACCES at the second mapping, after the
+first was made writable. The program writes a `ret` into the first mapping,
+makes it r-x and runs it.
+
+Written by hand (not recordings), one thread, no dates:
+
+- `eacces-anon-between/`: a shared mapping of `a.bin`, a private anonymous page,
+  a private mapping of `/dev/binder` (a driver that takes the right to write
+  away; not run here). `mprotect(RW)` over all three is refused; the anonymous
+  page is made r-x afterwards.
+- `eacces-exec/`: two shared mappings (`a.bin`, `b.bin`); `mprotect` over both
+  with PROT_READ|PROT_WRITE|PROT_EXEC is refused (a write with execute, so the
+  call is judged as a call that may have changed everything), then the first
+  page is made r-- and r-x.
+- `eacces-nopath/`: a shared mapping of `a.bin` and one of a descriptor strace
+  printed without a path; `mprotect(RW)` over both is refused, then the first
+  page is made r-x.
+
+```c
+// Round 3 probe for refused_from. A shared mapping W of a file opened O_RDWR
+// (mapped PROT_READ), and right after it a PRIVATE read-only mapping P of
+// /sys/kernel/btf/vmlinux, which the kernel maps without VM_MAYWRITE
+// (seen on Linux 6.18). One mprotect(RW) over W and P is
+// refused with EACCES at P, after W was made writable. The program writes a
+// ret into W, makes it r-x and runs it.
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <errno.h>
+int main(int argc, char **argv) {
+  int a = open("/work/a.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+  ftruncate(a, 4096);
+  int b = open("/sys/kernel/btf/vmlinux", O_RDONLY);
+  if (a < 0 || b < 0) return 2;
+  char *base = mmap(NULL, 8192, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  char *pw = mmap(base, 4096, PROT_READ, MAP_SHARED | MAP_FIXED, a, 0);
+  char *pp = mmap(base + 4096, 4096, PROT_READ, MAP_PRIVATE | MAP_FIXED, b, 0);
+  if (pw == MAP_FAILED || pp == MAP_FAILED) { perror("mmap"); return 3; }
+  int r = mprotect(pw, 8192, PROT_READ | PROT_WRITE);
+  int e = errno;
+  if (r == 0) { fprintf(stderr, "mprotect was not refused\n"); return 4; }
+  pw[0] = (char)0xc3; // faults unless W became writable
+  fprintf(stderr, "mprotect=%d errno=%d wrote=%02x\n", r, e, (unsigned char)pw[0]);
+  int r3 = mprotect(pw, 4096, PROT_READ | PROT_EXEC);
+  ((void (*)(void))pw)();
+  fprintf(stderr, "ran written code, mprotect rx=%d\n", r3);
+  return 0;
+}
+```

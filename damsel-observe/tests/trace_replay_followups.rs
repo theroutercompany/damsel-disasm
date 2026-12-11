@@ -691,3 +691,96 @@ fn a_huge_page_size_the_log_does_not_give_as_strace_prints_it_is_a_call_not_foll
     assert_eq!(report["alarms_incomplete"], false, "{:?}", report["notes"]);
     assert_eq!(report["alarms"][0]["length"], 1u64 << 34);
 }
+
+#[test]
+fn a_refused_mprotect_at_a_private_mapping_nobody_may_write_may_have_changed_the_one_before_it() {
+    // Recorded (`eacces4.c`, Linux 6.18): a shared mapping of `a.bin`
+    // (opened O_RDWR, mapped PROT_READ) and right after it a private
+    // PROT_READ mapping of `/sys/kernel/btf/vmlinux`, which the kernel
+    // maps without the right to write. `mprotect` over both is refused
+    // at the second, after the first was made writable: the program
+    // wrote a `ret` into the first, made it r-x and ran it.
+    let report = recorded("eacces-private-btf/t");
+    assert_eq!(
+        kinds(&report),
+        [vec!["writable_to_executable"]],
+        "{:?}",
+        report["alarms"]
+    );
+    assert_eq!(report["alarms_incomplete"], false);
+}
+
+#[test]
+fn a_refused_mprotect_with_an_anonymous_page_between_keeps_both_alarms() {
+    // Written (not a recording): a shared mapping of `a.bin`, a private
+    // anonymous page, a private mapping of `/dev/binder`. `mprotect(RW)`
+    // over the three is refused; the anonymous page is made r-x after.
+    // The file mapping may have been made writable by then, and the
+    // anonymous page was never written by a traced call.
+    let report = recorded("eacces-anon-between/t");
+    let mut found = kinds(&report);
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            vec!["executable_without_file"],
+            vec!["writable_to_executable"]
+        ],
+        "{:?}",
+        report["alarms"]
+    );
+    assert_eq!(report["alarms_incomplete"], false);
+}
+
+#[test]
+fn a_refused_mprotect_for_write_and_execute_is_judged_as_a_call_that_may_have_changed_everything() {
+    // Written: two shared file mappings; `mprotect(RWX)` over both is
+    // refused. A refusal for write with execute cannot be placed, so
+    // the call keeps its own alarm, and the first page made r-x after
+    // it was possibly writable.
+    let report = recorded("eacces-exec/t");
+    let mut found: Vec<(Vec<&str>, Option<&str>)> = report["alarms"]
+        .as_array()
+        .expect("alarms")
+        .iter()
+        .map(|alarm| {
+            (
+                alarm["kinds"]
+                    .as_array()
+                    .expect("kinds")
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect(),
+                alarm["call_failed"].as_str(),
+            )
+        })
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            (vec!["writable_and_executable"], Some("EACCES")),
+            (vec!["writable_to_executable"], None)
+        ],
+        "{:?}",
+        report["alarms"]
+    );
+    assert_eq!(report["alarms_incomplete"], false);
+}
+
+#[test]
+fn a_refused_mprotect_over_a_mapping_without_a_path_may_have_changed_the_one_before_it() {
+    // Written: a shared mapping of `a.bin` and one of a descriptor
+    // strace printed without a path. `mprotect(RW)` over both is
+    // refused; the first is made r-x after. The mapping without a path
+    // is a range of unknown backing, so the call is judged as one that
+    // may have changed everything.
+    let report = recorded("eacces-nopath/t");
+    assert_eq!(
+        kinds(&report),
+        [vec!["writable_to_executable"]],
+        "{:?}",
+        report["alarms"]
+    );
+    assert_eq!(report["alarms_incomplete"], false);
+}
